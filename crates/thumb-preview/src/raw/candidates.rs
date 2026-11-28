@@ -78,8 +78,20 @@ pub(super) fn candidate_from_range(
     let (width, height) = match crate::jpeg::jpeg_dimensions(&probe) {
         Some(dimensions) => dimensions,
         None if probe_len < len => {
-            let full = source.read_range(start, len)?;
-            crate::jpeg::jpeg_dimensions(&full)?
+            let middle_len = len.min(JPEG_MIDDLE_PROBE_BYTES);
+            let middle_probe = if middle_len > probe_len {
+                source.read_range(start, middle_len)?
+            } else {
+                probe
+            };
+            match crate::jpeg::jpeg_dimensions(&middle_probe) {
+                Some(dimensions) => dimensions,
+                None if middle_len < len => {
+                    let full = source.read_range(start, len)?;
+                    crate::jpeg::jpeg_dimensions(&full)?
+                }
+                None => return None,
+            }
         }
         None => return None,
     };
@@ -189,11 +201,40 @@ mod tests {
         assert_eq!(source.reads.into_inner(), vec![4096]);
     }
 
+    fn max_length_app_segment(marker: u8) -> Vec<u8> {
+        let mut segment = vec![0xFF, marker, 0xFF, 0xFF];
+        // Marker plus a maximum-length segment (length field and payload).
+        segment.resize(2 + 65535, 0);
+        segment
+    }
+
+    #[test]
+    fn middle_sof_needs_only_the_middle_probe() {
+        let mut data = vec![0xFF, 0xD8];
+        data.extend_from_slice(&max_length_app_segment(0xE0));
+        // APP0 ends at 65539, just past the 64 KiB probe boundary.
+        data.extend_from_slice(&sof0(640, 480));
+        data.extend_from_slice(&[0xFF, 0xD9]);
+        data.resize(JPEG_MIDDLE_PROBE_BYTES, 0);
+        let source = RecordingSource {
+            data,
+            reads: RefCell::new(Vec::new()),
+        };
+        let candidate = candidate_from_range(&source, 0, source.data.len()).unwrap();
+        assert_eq!((candidate.width, candidate.height), (640, 480));
+        assert_eq!(
+            source.reads.into_inner(),
+            vec![JPEG_PROBE_BYTES, JPEG_MIDDLE_PROBE_BYTES]
+        );
+    }
+
     #[test]
     fn late_sof_falls_back_without_losing_dimensions() {
-        let mut data = vec![0xFF, 0xD8, 0xFF, 0xE0, 0xFF, 0xFF];
-        // APP0 payload ends after the 64 KiB probe boundary.
-        data.resize(2 + 2 + 65535, 0);
+        let mut data = vec![0xFF, 0xD8];
+        // Four maximum-length APP segments push the SOF just past 256 KiB.
+        for marker in [0xE0, 0xE1, 0xE0, 0xE1] {
+            data.extend_from_slice(&max_length_app_segment(marker));
+        }
         data.extend_from_slice(&sof0(640, 480));
         data.extend_from_slice(&[0xFF, 0xD9]);
         let total = data.len();
@@ -204,6 +245,9 @@ mod tests {
         let candidate = candidate_from_range(&source, 0, total).unwrap();
         assert_eq!((candidate.width, candidate.height), (640, 480));
         assert_eq!(candidate.byte_len, total);
-        assert_eq!(source.reads.into_inner(), vec![JPEG_PROBE_BYTES, total]);
+        assert_eq!(
+            source.reads.into_inner(),
+            vec![JPEG_PROBE_BYTES, JPEG_MIDDLE_PROBE_BYTES, total]
+        );
     }
 }
