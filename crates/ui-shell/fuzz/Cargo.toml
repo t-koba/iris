@@ -10,7 +10,20 @@ cargo-fuzz = true
 [workspace]
 
 [patch.crates-io]
+# block 0.1.6 models _NSConcreteStackBlock as an uninhabited enum, which is
+# rejected by future Rust versions. Use the same public MIT-licensed fork and
+# pinned commit as the root workspace until metal-rs migrates.
+block = { git = "https://github.com/vaimeai/rust-block", rev = "b88ec0f" }
+# Scoped cryoglyph vendor waiver: lru 0.16 has a use-after-free in pop_lru,
+# which the text atlas calls. Keep the detached fuzz build on the same fixed
+# vendored copy as the root workspace.
+cryoglyph = { path = "../../../vendor/cryoglyph" }
+# Temporary jpegxr 0.3.1 vendor copy: bindgen support for newer libclang and
+# the fuzz-discovered decoder initialization leak fix must apply here too.
 jpegxr = { path = "../../../vendor/jpegxr" }
+# RUSTSEC-2024-0436: paste is unmaintained; use the same Iris-owned pastey
+# facade as the root workspace until rav1e migrates.
+paste = { path = "../../../crates/paste-compat" }
 
 [dependencies]
 iris-ui-shell = { path = "..", default-features = false, features = ["minimal"] }
