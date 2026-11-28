@@ -47,6 +47,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check detached preview-smoke lockfile (no native build)
+        shell: pwsh
+        working-directory: prototype/windows-ffmpeg/preview-smoke
+        run: cargo metadata --locked --format-version 1 > $null
+
       - name: Check prototype overlay derivation (no native build)
         shell: pwsh
         run: ./prototype/windows-ffmpeg/test-overlay-derivation.ps1
