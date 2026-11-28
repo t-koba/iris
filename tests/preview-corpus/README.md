@@ -142,17 +142,17 @@ and `paired_j2k` are produced on the same runner with the same harness and nativ
 runtime recorded in each pair. Those medians are a legitimate same-runner source
 comparison of the jpeg2k migration, not proof of shipped-release parity. The
 release gate consumes them only when all three platform reports pass identity
-binding, exact SHA/source checks and no-slowdown checks. This diagnostic makes no
-parity claim by itself, and the release hold remains until that gate passes.
+binding, exact SHA/source checks and the balanced effect test. This diagnostic
+makes no parity claim by itself, and the release hold remains until that gate passes.
 Its `Cargo.lock` resolves `jpeg2k 0.10.1` with `openjpeg-sys` instead of the
 candidate's pure-Rust `jpeg2k 0.11.0`. That makes it a candidate reference for a
 paired, same-runner comparison of the pinned corpus, not parity evidence by itself:
 it was never a shipped release, its dependencies are not in the local offline
-cache, and no paired coverage or latency record from that revision has been
-retained. The paired run must stage the same native runtimes and
-fixtures for both revisions, keep the exact source and runner identities in the
-report, and preserve the release hold until every platform and media type is
-accounted for.
+cache, and the pinned-head paired record retained since then records
+all-platform acceptance for that head, not a release/tag run. The paired run
+must stage the same native runtimes and fixtures for both revisions, keep the
+exact source and runner identities in the report, and preserve the release hold
+until every platform and media type is accounted for.
 
 The six pinned fixtures still contain no JPEG 2000 input (`jp2`, `j2k` or
 `jpx`), and `fixtures.json` is unchanged. The separate overlay is generated,
@@ -177,15 +177,19 @@ candidate examples and `build.rs` into both worktrees as untracked files, genera
 the JP2 once from the candidate generator, and runs both revisions' pinned corpus
 and J2K smokes on the same inputs:
 
+The producer fixes a budget of 2 warmups, 3 samples per block, 8 rounds and
+24 chronological samples per side; other values are rejected. The command
+uses those defaults:
+
 ```sh
 python3 scripts/parity_source_compare.py \
   --candidate <full-commit-sha> --corpus "$parent/corpus" \
-  --output "$parent/parity-source.json" --warmups 2 --samples 21
+  --output "$parent/parity-source.json"
 ```
 
 The bounded JSON (at most 266,240 bytes) retains the full records, source and
-`Cargo.lock` digests, harness/fixture pins, `build_script_sha256`, paired median
-deltas and a fail-closed input/operation/identity/output comparison. The release
+`Cargo.lock` digests, harness/fixture pins, `build_script_sha256`, paired round
+medians and a fail-closed input/operation/identity/output comparison. The release
 verifier recomputes that build-script digest from the repository and rejects a
 report whose value differs; the build script itself fails closed if RUSTFLAGS
 carries an `opt-level` codegen override that `OPT_LEVEL` cannot see. Baseline dependencies
@@ -199,8 +203,11 @@ force.
 prerequisite on its own. Publication uses the separate `scripts/release-parity.py`
 verifier, which requires all three same-platform linux/macos/windows pairs, zero
 unpaired sections, exact source/revision/harness binding, PDFium library attribution
-on Linux and Windows, and no candidate median slowdown. FFmpeg-bearing identities
-(corpus correctness and every `uses_ffmpeg` timing) additionally record codec ABI,
+on Linux and Windows, and an effect test over four order-balanced round
+estimates with a 2% baseline-relative floor and a Bonferroni-calibrated
+variance threshold; the pooled median delta is a diagnostic, not the gate.
+FFmpeg-bearing identities (corpus correctness and every `uses_ffmpeg` timing)
+additionally record codec ABI,
 configure flags and license; the verifier derives the expected values from
 `packaging/linux/ffmpeg.json` for the POSIX builds and checks the pinned vcpkg
 MSVC/LGPL invariants on Windows, rejecting a pair even when both sides used the
