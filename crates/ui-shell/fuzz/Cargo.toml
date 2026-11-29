@@ -14,10 +14,9 @@ cargo-fuzz = true
 # rejected by future Rust versions. Use the same public MIT-licensed fork and
 # pinned commit as the root workspace until metal-rs migrates.
 block = { git = "https://github.com/vaimeai/rust-block", rev = "b88ec0f" }
-# Scoped cryoglyph vendor waiver: lru 0.16 has a use-after-free in pop_lru,
-# which the text atlas calls. Keep the detached fuzz build on the same fixed
-# vendored copy as the root workspace.
-cryoglyph = { path = "../../../vendor/cryoglyph" }
+# RUSTSEC-2026-0253: use the same Iris-owned lru facade as the root workspace,
+# so the detached fuzz build also resolves cryoglyph against fixed lru 0.18.5.
+lru = { path = "../../../crates/lru-compat" }
 # Temporary jpegxr 0.3.1 vendor copy: bindgen support for newer libclang and
 # the fuzz-discovered decoder initialization leak fix must apply here too.
 jpegxr = { path = "../../../vendor/jpegxr" }

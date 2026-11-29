@@ -6,7 +6,7 @@ block 0.1.6, whose upstream release declares an uninhabited FFI marker; a
 public MIT-licensed fork keeps the same API/ABI with an inhabited marker and
 is pinned by commit. This check binds the root manifest and lock to that seam
 and verifies that the detached `crates/ui-shell/fuzz` workspace uses the same
-four patches (block, cryoglyph, jpegxr and paste) with matching locked sources.
+four patches (block, lru, jpegxr and paste) with matching locked sources.
 Detached fuzz workspaces that declare `[patch.crates-io]` are also checked
 against the root manifest's canonical patch sources, so a patch cannot be
 silently relocated to a different vendor copy in only one graph.
@@ -23,6 +23,9 @@ fuzz_lock = "crates/ui-shell/fuzz/Cargo.lock"
 fork_url = "https://github.com/vaimeai/rust-block"
 fork_rev = "b88ec0f"
 fork_commit = "b88ec0fad1ed2a675bef651e8e23d49b649ba0be"
+registry_source = "registry+https://github.com/rust-lang/crates.io-index"
+cryoglyph_checksum = "08bc795bdbccdbd461736fb163930a009da6597b226d6f6fce33e7a8eb6ec519"
+lru_checksum = "ef9ac18847474e638e3702b76c65d4eb93428471a74778ef0f1be711717f89b5"
 
 
 def read(relative):
@@ -105,9 +108,12 @@ class BlockDependency(unittest.TestCase):
 class FuzzCompatibilityPatches(unittest.TestCase):
     """The detached fuzz workspace must not silently drop a root compatibility patch."""
 
-    def locked(self, packages, name):
-        matches = [package for package in packages if package.get("name") == name]
-        self.assertEqual(len(matches), 1, f"expected one locked {name} package")
+    def locked(self, packages, name, version=None):
+        matches = [
+            package for package in packages
+            if package.get("name") == name and (version is None or package.get("version") == version)
+        ]
+        self.assertEqual(len(matches), 1, f"expected one locked {name} {version or ''} package")
         return matches[0]
 
     def test_manifest_has_all_four_patches(self):
@@ -116,7 +122,7 @@ class FuzzCompatibilityPatches(unittest.TestCase):
             patches,
             {
                 "block": {"git": fork_url, "rev": fork_rev},
-                "cryoglyph": {"path": "../../../vendor/cryoglyph"},
+                "lru": {"path": "../../../crates/lru-compat"},
                 "jpegxr": {"path": "../../../vendor/jpegxr"},
                 "paste": {"path": "../../../crates/paste-compat"},
             },
@@ -129,11 +135,23 @@ class FuzzCompatibilityPatches(unittest.TestCase):
         self.assertEqual(block["source"], f"git+{fork_url}?rev={fork_rev}#{fork_commit}")
         self.assertNotIn("checksum", block)
 
-        for name, version in (("cryoglyph", "0.1.0"), ("jpegxr", "0.3.1"), ("paste", "1.0.15")):
-            package = self.locked(packages, name)
-            self.assertEqual(package["version"], version)
+        for name, version in (("jpegxr", "0.3.1"), ("paste", "1.0.15")):
+            package = self.locked(packages, name, version)
             self.assertNotIn("source", package, f"{name} no longer resolves from the local patch")
             self.assertNotIn("checksum", package)
+
+        cryoglyph = self.locked(packages, "cryoglyph", "0.1.0")
+        self.assertEqual(cryoglyph["source"], registry_source)
+        self.assertEqual(cryoglyph["checksum"], cryoglyph_checksum)
+        self.assertIn("lru 0.16.4", cryoglyph["dependencies"])
+
+        facade = self.locked(packages, "lru", "0.16.4")
+        self.assertNotIn("source", facade, "lru facade must resolve from the local patch")
+        self.assertNotIn("checksum", facade)
+        self.assertEqual(facade["dependencies"], ["lru 0.18.5"])
+        fixed = self.locked(packages, "lru", "0.18.5")
+        self.assertEqual(fixed["source"], registry_source)
+        self.assertEqual(fixed["checksum"], lru_checksum)
 
 
 class DetachedPatchSources(unittest.TestCase):
@@ -154,10 +172,10 @@ class DetachedPatchSources(unittest.TestCase):
 
         relocated = root_text.replace(
             'jpegxr = { path = "vendor/jpegxr" }',
-            'jpegxr = { path = "vendor/cryoglyph" }',
+            'jpegxr = { path = "crates/lru-compat" }',
         )
         self.assertNotEqual(root_text, relocated, "root jpegxr patch literal not found")
-        self.assertTrue((root / "vendor/cryoglyph").is_dir(), "replacement directory must exist")
+        self.assertTrue((root / "crates/lru-compat").is_dir(), "replacement directory must exist")
 
         failures = patch_source_mismatches(relocated, detached)
         expected_manifests = sorted(

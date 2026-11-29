@@ -22,6 +22,7 @@ version = "0.4.0"
 members = [
     "crates/core-domain",
     "crates/paste-compat",
+    "crates/lru-compat",
     "crates/platform-integration",
     "crates/catalog",
     "crates/jobstore",
@@ -153,12 +154,11 @@ iris-transfer = { path = "crates/transfer" }
 # rejected by future Rust versions. Pin a public MIT-licensed fork with the
 # same API/ABI and an inhabited opaque FFI marker until metal-rs migrates.
 block = { git = "https://github.com/vaimeai/rust-block", rev = "b88ec0f" }
-# Scoped cryoglyph vendor waiver: lru 0.16 has a use-after-free in pop_lru,
-# which the text atlas calls. Upstream's lru>=0.18.2 fix exists only on the
-# wgpu>=29 line that iced 0.14 cannot accept. Revisit when Cargo.lock resolves
-# iced_wgpu against wgpu>=29 with a cryoglyph that requires lru>=0.18.2; remove
-# this copy only after preview latency and format parity are confirmed.
-cryoglyph = { path = "vendor/cryoglyph" }
+# RUSTSEC-2026-0253: lru 0.16 has a use-after-free in pop_lru, which the
+# cryoglyph text atlas calls. Iris-owned facade re-exports the fixed lru 0.18.5
+# under the 0.16 version unmodified cryoglyph 0.1.0 requires, so no third-party
+# source is vendored. Revisit when cryoglyph requires lru>=0.18.2 directly.
+lru = { path = "crates/lru-compat" }
 # Temporary jpegxr 0.3.1 vendor copy: update bindgen for newer libclang and
 # release the C decoder when initialization fails (the fuzz-discovered leak).
 jpegxr = { path = "vendor/jpegxr" }

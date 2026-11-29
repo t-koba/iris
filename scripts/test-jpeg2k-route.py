@@ -8,9 +8,9 @@ pinning either crate (including the detached Windows prototype workspace) pins
 the unmodified crates.io crates by checksum, that no in-repo copy or path patch
 remains, and that the Rust TLM/SOT guard and its tests remain wired into CI. It
 also checks that the verbatim upstream BSD-2-Clause notice, the font notices,
-the SPDX MIT notice for the pinned `block` fork and the verbatim license texts
-of the linked vendored crates reach the Linux, macOS and Windows release notice
-sets with unchanged bytes. This is
+the SPDX MIT notice for the pinned `block` fork, the packaged cryoglyph license
+texts and the verbatim jpegxr vendored license text reach the Linux, macOS and
+Windows release notice sets with unchanged bytes. This is
 configuration evidence, not execution evidence: it does not establish that an
 advisory proof of concept was reproduced or that a particular input is safe.
 """
@@ -209,12 +209,14 @@ class ReleaseNoticeSet(unittest.TestCase):
          "packaging/third-party-notices/jpegxr-bsd-2-clause.txt",
          "f7a19d880e5c4cd98701970ae9550775b66fce292e7946b4af6a15f4887151d6"),
     )
-    # The four appended notices are verbatim copies of files in the linked
-    # vendored crates; the original four keep their positions.
-    vendored_sources = {
-        "packaging/third-party-notices/cryoglyph-mit.txt": "vendor/cryoglyph/LICENSE-MIT",
-        "packaging/third-party-notices/cryoglyph-apache-2.0.txt": "vendor/cryoglyph/LICENSE-APACHE",
-        "packaging/third-party-notices/cryoglyph-zlib.txt": "vendor/cryoglyph/LICENSE-ZLIB",
+    # The four appended notices keep their positions. cryoglyph is now used
+    # from crates.io with no vendored source, so its notice bytes are checked
+    # directly in packaging/third-party-notices; jpegxr remains vendored and
+    # its packaged notice must still match the upstream license file verbatim.
+    notice_sources = {
+        "packaging/third-party-notices/cryoglyph-mit.txt": "packaging/third-party-notices/cryoglyph-mit.txt",
+        "packaging/third-party-notices/cryoglyph-apache-2.0.txt": "packaging/third-party-notices/cryoglyph-apache-2.0.txt",
+        "packaging/third-party-notices/cryoglyph-zlib.txt": "packaging/third-party-notices/cryoglyph-zlib.txt",
         "packaging/third-party-notices/jpegxr-bsd-2-clause.txt": "vendor/jpegxr/license.md",
     }
 
@@ -264,17 +266,17 @@ class ReleaseNoticeSet(unittest.TestCase):
         self.assertNotRegex(text, r"\b(?:19|20)\d{2}\b", "invented copyright year")
         self.assertIn("Copyright (c) Steven Sheldon\n".encode("utf-8"), data)
 
-    def test_linked_vendored_notices_are_verbatim_vendor_bytes(self):
-        """The four staged notices match the linked vendored license files."""
+    def test_pinned_license_notices_are_verbatim(self):
+        """The four staged notices match their pinned source bytes."""
         ffmpeg = self.module("scripts/linux-ffmpeg.py")
         bundle = self.module("scripts/windows-release-source-bundle.py")
         appended = self.notices[4:]
         self.assertEqual(len(appended), 4)
         self.assertEqual({relative for _, relative, _ in appended},
-                         set(self.vendored_sources))
+                         set(self.notice_sources))
         for name, relative, sha256 in appended:
             with self.subTest(notice=name):
-                expected = (root / self.vendored_sources[relative]).read_bytes()
+                expected = (root / self.notice_sources[relative]).read_bytes()
                 staged = (root / relative).read_bytes()
                 self.assertEqual(staged, expected, "staged notice is not verbatim")
                 self.assertEqual(hashlib.sha256(expected).hexdigest(), sha256)
@@ -288,8 +290,8 @@ class ReleaseNoticeSet(unittest.TestCase):
                 self.assertEqual(members[name], expected)
                 self.assertEqual(inputs["third-party-notices/" + name]["sha256"], sha256)
 
-    def test_linked_vendored_notice_staging_refuses_changed_or_absent_source(self):
-        """Staging fails closed when a vendored source notice changes or vanishes."""
+    def test_pinned_license_notice_staging_refuses_changed_or_absent_source(self):
+        """Staging fails closed when a pinned notice source changes or vanishes."""
         ffmpeg = self.module("scripts/linux-ffmpeg.py")
         with tempfile.TemporaryDirectory() as temporary:
             sources = Path(temporary) / "sources"
@@ -301,7 +303,7 @@ class ReleaseNoticeSet(unittest.TestCase):
                 target.write_bytes((root / relative).read_bytes())
             with mock.patch.object(ffmpeg, "ROOT", sources):
                 ffmpeg.stage_rust_notices(docs)
-                for relative in self.vendored_sources:
+                for relative in self.notice_sources:
                     path = sources / relative
                     original = path.read_bytes()
                     with self.subTest(source_absent=relative):
