@@ -949,6 +949,20 @@ mod tests {
     }
 
     #[test]
+    fn decodes_heic_through_iris_entry_point() {
+        // This 64x64 flat-red HEIC is the upstream 0.2.0 fixture: a limited-range
+        // BT.709 sample with a `colr` box. It exercises Iris's whole HEIC path,
+        // not just a direct call into heif-oxide.
+        let image = decode_bytes(include_bytes!("../tests/fixtures/flat_red_64.heic"))
+            .expect("HEIC fixture should decode through Iris");
+        let rgba = image.to_rgba8();
+        assert_eq!(rgba.dimensions(), (64, 64));
+        for (x, y, pixel) in rgba.enumerate_pixels() {
+            assert_eq!(pixel.0, [254, 0, 0, 255], "pixel at ({x}, {y})");
+        }
+    }
+
+    #[test]
     fn unsupported_jpeg2000_color_spaces_stay_rejected() {
         let component = openjp2::ImageComponent::new(1, 1, 8, false, vec![128]).unwrap();
         for color_space in [
