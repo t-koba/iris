@@ -211,6 +211,31 @@ class JxrReleaseRoute(unittest.TestCase):
             self.assertIn(f'source = "{registry_source}"', block)
             self.assertIn(f'checksum = "{checksum}"', block)
 
+    def test_every_lockfile_uses_the_local_facade(self):
+        guard = load_module("scripts/test-jxr-vendor-hardening.py")
+        locks = sorted(
+            path for path in root.rglob("Cargo.lock")
+            if "target" not in path.relative_to(root).parts
+        )
+        self.assertTrue(locks, "no lockfiles found")
+        for lock in locks:
+            text = lock.read_text(encoding="utf-8")
+            block = package_block(text, "jpegxr")
+            if not block:
+                continue
+            relative = lock.relative_to(root).as_posix()
+            self.assertNotIn("source =", block, f"{relative} pins a registry jpegxr")
+            self.assertNotIn("checksum =", block, f"{relative} pins a registry jpegxr")
+            self.assertIn('"jxr",', block, f"{relative} misses the jxr dependency")
+            for name, version, checksum in (
+                ("jxr", guard.jxr_version, guard.jxr_checksum),
+                ("jxr-native", guard.jxr_version, guard.jxr_native_checksum),
+            ):
+                pinned = package_block(text, name)
+                self.assertIn(f'version = "{version}"', pinned, relative)
+                self.assertIn(f'source = "{registry_source}"', pinned, relative)
+                self.assertIn(f'checksum = "{checksum}"', pinned, relative)
+
 
 class ReleaseNoticeSet(unittest.TestCase):
     """The pinned notice bytes reach every shipped notice set."""
