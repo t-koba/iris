@@ -1158,9 +1158,12 @@ class WorkflowContractTests(unittest.TestCase):
                            "IRIS_PREVIEW_CORPUS_TIMEOUT_SECONDS:",
                            "IRIS_PREVIEW_CORPUS_RETRIES:",
                            "IRIS_PREVIEW_CORPUS_RETRY_DELAY_SECONDS:",
-                           "IRIS_PREVIEW_LATENCY_WARMUPS:",
-                           "IRIS_PREVIEW_LATENCY_SAMPLES:"):
+                           ):
                 self.assertIn(needle, block, f"{job} misses corpus/latency env {needle}")
+            # The producer fixes 2 warmups and 8x3 samples; workflow variables
+            # for them were inert and must not be offered as choices again.
+            self.assertNotIn("IRIS_PREVIEW_LATENCY_WARMUPS:", block)
+            self.assertNotIn("IRIS_PREVIEW_LATENCY_SAMPLES:", block)
             self.assertIn("IRIS_PREVIEW_CORPUS_MAX_BYTES: ${{ vars.IRIS_PREVIEW_CORPUS_MAX_BYTES", block)
             self.assertIn("        run: python3 scripts/fetch-preview-corpus.py --output", block)
             self.assertNotIn("--corpus tests/preview-corpus", block)
