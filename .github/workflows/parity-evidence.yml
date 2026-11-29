@@ -43,6 +43,9 @@ jobs:
         run: |
           git fetch origin refs/heads/main
           git cat-file -e 8e55c491f27b3cb9ca7c7245610812d3e7dcb5cc^{commit}
+      - name: Verify PDFium provenance contracts before native builds
+        shell: bash
+        run: python3 scripts/test-parity-source-compare.py CanonicalPdfiumRuntimeTests ParitySourceCompareTests.test_linux_pdfium_path_matches_map_file_names_not_the_gate_value
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13'
@@ -197,6 +200,9 @@ jobs:
         run: |
           git fetch origin refs/heads/main
           git cat-file -e 8e55c491f27b3cb9ca7c7245610812d3e7dcb5cc^{commit}
+      - name: Verify PDFium provenance contracts before native builds
+        shell: pwsh
+        run: python3 scripts/test-parity-source-compare.py CanonicalPdfiumRuntimeTests ParitySourceCompareTests.test_linux_pdfium_path_matches_map_file_names_not_the_gate_value
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13'
