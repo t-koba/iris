@@ -160,7 +160,7 @@ pub(super) fn parse_stsz(
     }
 
     let mut sizes = Vec::with_capacity(sample_count);
-    for chunk in bytes[12..required_len].chunks_exact(4) {
+    for chunk in bytes[12..required_len].as_chunks::<4>().0 {
         let size = read_u32_be(chunk)? as usize;
         if size == 0 {
             return None;
@@ -235,7 +235,7 @@ pub(super) fn parse_stz2_bytes(bytes: &[u8]) -> Option<SampleSizeTable> {
             if bytes.len() < required_len {
                 return None;
             }
-            for chunk in bytes[12..required_len].chunks_exact(2) {
+            for chunk in bytes[12..required_len].as_chunks::<2>().0 {
                 let size = read_u16_endian(chunk, Endian::Big)? as usize;
                 if size == 0 {
                     return None;
@@ -286,7 +286,7 @@ pub(super) fn parse_stsc(
 
     let mut entries = Vec::with_capacity(entry_count);
     let mut last_first_chunk = 0u32;
-    for chunk in bytes[8..required_len].chunks_exact(12) {
+    for chunk in bytes[8..required_len].as_chunks::<12>().0 {
         let first_chunk = read_u32_be(&chunk[0..4])?;
         let samples_per_chunk = read_u32_be(&chunk[4..8])?;
         if first_chunk == 0 || samples_per_chunk == 0 || first_chunk <= last_first_chunk {

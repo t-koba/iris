@@ -28,7 +28,7 @@ Rust と [iced](https://iced.rs) で作ったクロスプラットフォーム�
 | Linux（Wayland / X11） | 標準 feature でビルド。配布パッケージには検証済み PDFium を同梱 |
 | Windows | 署名検証済み FFmpeg/PDFium を含む検証済み product stage を同梱。動画・PDF preview 有効 |
 
-ソースビルドに使う Rust は `rust-toolchain.toml` で指定しています（1.97.1）。
+ソースビルドに使う Rust は `rust-toolchain.toml` で指定しています（1.99.0）。
 
 ### ソースから標準ビルドする場合
 

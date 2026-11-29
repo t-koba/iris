@@ -2,7 +2,7 @@
 
 ## 準備
 
-- Rust は `rust-toolchain.toml` の版（1.97.1）を使います。`rustup` があれば自動で入ります。
+- Rust は `rust-toolchain.toml` の版（1.99.0）を使います。`rustup` があれば自動で入ります。
 - 標準ビルドには FFmpeg の開発用ライブラリと `pkg-config` が必要です。
   - macOS: `brew install ffmpeg pkg-config`
   - Ubuntu: `sudo apt-get install pkg-config clang libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev libavdevice-dev libswscale-dev libswresample-dev`

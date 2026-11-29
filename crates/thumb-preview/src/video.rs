@@ -313,7 +313,7 @@ mod tests {
         assert_eq!((rgb.width(), rgb.height()), (2, 2));
         for y in 0..2 {
             let start = y * rgb.stride(0);
-            for pixel in rgb.data(0)[start..start + 6].chunks_exact(3) {
+            for pixel in rgb.data(0)[start..start + 6].as_chunks::<3>().0 {
                 assert!(pixel[0] >= 252 && pixel[1] <= 2 && pixel[2] <= 2);
             }
         }

@@ -22,14 +22,14 @@ type MultipartUploadFuture<'a> = Pin<
 // failures must never be mistaken for permission to replay a whole upload.
 struct MultipartFailure {
     status: Option<u16>,
-    error: BackendError,
+    error: Box<BackendError>,
 }
 
 impl From<BackendError> for MultipartFailure {
     fn from(error: BackendError) -> Self {
         Self {
             status: None,
-            error,
+            error: Box::new(error),
         }
     }
 }
@@ -132,7 +132,7 @@ impl S3Adapter {
     ) -> Result<(), BackendError> {
         self.complete_multipart_upload_attempt(key, upload_id, parts, on_conflict)
             .await
-            .map_err(|failure| failure.error)
+            .map_err(|failure| *failure.error)
     }
 
     async fn complete_multipart_upload_attempt(
@@ -165,13 +165,13 @@ impl S3Adapter {
                     .map(|response| response.status().as_u16());
                 MultipartFailure {
                     status,
-                    error: self.write_error(
+                    error: Box::new(self.write_error(
                         "complete_multipart_upload",
                         key,
                         !matches!(on_conflict, ConflictResolution::Overwrite),
                         status,
                         error,
-                    ),
+                    )),
                 }
             })?;
         Ok(())
@@ -202,7 +202,7 @@ impl S3Adapter {
     ) -> Result<(), BackendError> {
         self.upload_multipart_attempt(key, chunks, reader, on_conflict)
             .await
-            .map_err(|failure| failure.error)
+            .map_err(|failure| *failure.error)
     }
 
     async fn upload_multipart_attempt(
@@ -296,7 +296,7 @@ impl S3Adapter {
                     )
                     .await?;
             } else {
-                return Err(failure.error);
+                return Err(*failure.error);
             }
         }
         unreachable!("bounded multipart loop always returns")

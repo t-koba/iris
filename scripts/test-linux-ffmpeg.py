@@ -621,7 +621,7 @@ exit "${PDFIUM_TEST_GH_EXIT:-0}"
         self.assertNotIn("release.yml", workflow)
         self.assertNotIn("GH_TOKEN", workflow)
         self.assertIn("ref: ${{ github.sha }}", workflow)
-        self.assertIn("toolchain: 1.97.1", workflow)
+        self.assertIn("toolchain: 1.99.0", workflow)
         self.assertIn('IRIS_MAX_LINUX_RELEASE_BYTES: "35651584"', workflow)
         self.assertIn("vars.IRIS_FFMPEG_MAX_REPORT_BYTES || 266240", workflow)
         for setting, default in (("MAX_REPORT_BYTES", 2097152),

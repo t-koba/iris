@@ -233,7 +233,10 @@ impl Segment {
         let strings = StringTable::new(&bytes[strings_start..signatures_start])?;
         let signatures = &bytes[signatures_start..end];
         let mut records = Vec::with_capacity(header.record_count as usize);
-        for chunk in bytes[HEADER_BYTES..strings_start].chunks_exact(RECORD_BYTES) {
+        for chunk in bytes[HEADER_BYTES..strings_start]
+            .as_chunks::<RECORD_BYTES>()
+            .0
+        {
             let encoded = decode_record(chunk)?;
             let content_signature = if encoded.signature_ref == u32::MAX {
                 None

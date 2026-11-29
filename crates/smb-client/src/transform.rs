@@ -427,7 +427,7 @@ fn ccm_mac(
         encoded.extend_from_slice(&(aad.len() as u16).to_be_bytes());
         encoded.extend_from_slice(aad);
         encoded.resize(encoded.len().next_multiple_of(16), 0);
-        for block in encoded.chunks_exact(16) {
+        for block in encoded.as_chunks::<16>().0 {
             ccm_mac_block(cipher, &mut state, block);
         }
     }

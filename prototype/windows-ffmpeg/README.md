@@ -68,7 +68,7 @@ behavior, or licensing conclusions, and it never publishes.
   mutable: the gate asserts OS build and VS major and records the exact
   observed compiler/SDK/Git/CMake/Ninja/Python versions, but does not yet pin their
   minor versions or a runner-image revision. Capture a Windows run before
-  establishing those assertions. Rust 1.97.1, Inno Setup 6.7.1.
+  establishing those assertions. Rust 1.99.0, Inno Setup 6.7.1.
 
 ## Gates (all fail closed)
 

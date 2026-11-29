@@ -492,8 +492,10 @@ impl TextOutput {
             .filter(|data| data.len() % 2 == 0)
         {
             for ch in char::decode_utf16(
-                data.chunks_exact(2)
-                    .map(|p| u16::from_be_bytes([p[0], p[1]])),
+                data.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|p| u16::from_be_bytes(*p)),
             ) {
                 if !self.push_char(ch.unwrap_or(char::REPLACEMENT_CHARACTER)) {
                     return false;

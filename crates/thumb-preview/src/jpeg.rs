@@ -262,7 +262,12 @@ fn dynamic_from_fast_pixels(
             if !pixels.len().is_multiple_of(2) {
                 return None;
             }
-            let gray: Vec<u8> = pixels.chunks_exact(2).map(|chunk| chunk[0]).collect();
+            let gray: Vec<u8> = pixels
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|chunk| chunk[0])
+                .collect();
             let img = image::GrayImage::from_raw(width, height, gray)?;
             Some(image::DynamicImage::ImageLuma8(img))
         }
@@ -272,7 +277,7 @@ fn dynamic_from_fast_pixels(
 fn cmyk_to_rgb(input: &[u8]) -> Vec<u8> {
     let mut output = Vec::with_capacity(input.len().saturating_sub(input.len() / 4));
 
-    for pixel in input.chunks_exact(4) {
+    for pixel in input.as_chunks::<4>().0 {
         let c = pixel[0] as f32 / 255.0;
         let m = pixel[1] as f32 / 255.0;
         let y = pixel[2] as f32 / 255.0;

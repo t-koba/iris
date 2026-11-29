@@ -1428,7 +1428,7 @@ mod tests {
             part_number: i32,
             data: Arc<[u8]>,
         ) -> Result<MultipartPart, BackendError> {
-            let allowed = self.multipart_successes_remaining.fetch_update(
+            let allowed = self.multipart_successes_remaining.try_update(
                 Ordering::Relaxed,
                 Ordering::Relaxed,
                 |remaining| {
@@ -1636,7 +1636,7 @@ mod tests {
 
     fn consume_failure(remaining: &AtomicU32) -> bool {
         remaining
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 count.checked_sub(1)
             })
             .is_ok()

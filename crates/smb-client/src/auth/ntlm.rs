@@ -115,9 +115,9 @@ fn md4(input: &[u8]) -> [u8; 16] {
     let mut c = 0x98ba_dcfeu32;
     let mut d = 0x1032_5476u32;
 
-    for block in message.chunks_exact(64) {
+    for block in message.as_chunks::<64>().0 {
         let mut x = [0; 16];
-        for (index, chunk) in block.chunks_exact(4).enumerate() {
+        for (index, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
             x[index] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
 

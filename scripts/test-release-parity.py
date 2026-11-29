@@ -83,7 +83,7 @@ def identity(platform, revision, run_id=RUN_ID):
     platform_identity = m.PLATFORM_IDENTITY[platform]
     return dict(
         identity_schema=m.IDENTITY_SCHEMA, source_revision=revision,
-        workflow_run_id=run_id, rustc="rustc 1.97.1",
+        workflow_run_id=run_id, rustc="rustc 1.99.0",
         target_os=platform_identity["target_os"], target_arch="x86_64",
         runner_name="runner", runner_os=platform_identity["runner_os"],
         runner_arch="X64", runner_image_os="image", runner_image_version="1",
@@ -1168,7 +1168,7 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertIn(f"      - uses: {SETUP_PYTHON}\n", block)
             self.assertIn("          python-version: '3.13'\n", block)
             self.assertIn(f"      - uses: {RUST_TOOLCHAIN}\n", block)
-            self.assertIn("          toolchain: 1.97.1\n", block)
+            self.assertIn("          toolchain: 1.99.0\n", block)
             self.assertIn(f"      - uses: {RUST_CACHE}\n", block)
             self.assertIn("cargo fetch --locked", block)
             for needle in ("IRIS_PREVIEW_CORPUS_MAX_BYTES:",

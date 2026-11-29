@@ -115,7 +115,9 @@ fn has_ftyp_brand(data: &[u8], expected: &[[u8; 4]]) -> bool {
 
     // Skip the 4-byte minor version between the major and compatible brands.
     data[brand_offset + 8..box_end]
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .any(|brand| expected.iter().any(|expected| brand == expected))
 }
 
@@ -787,7 +789,7 @@ fn unpack_channels(
 }
 
 fn unpremultiply_rgba(pixels: &mut [u8]) {
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         let alpha = pixel[3] as u32;
         if alpha == 0 || alpha == 255 {
             continue;

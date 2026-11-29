@@ -254,7 +254,10 @@ fn aes_cmac(key: &[u8; AES_CMAC_BLOCK_BYTES], data: &[u8]) -> [u8; AES_CMAC_BLOC
     }
 
     let mut state = [0; AES_CMAC_BLOCK_BYTES];
-    for block in data[..last_block_start].chunks_exact(AES_CMAC_BLOCK_BYTES) {
+    for block in data[..last_block_start]
+        .as_chunks::<AES_CMAC_BLOCK_BYTES>()
+        .0
+    {
         for index in 0..AES_CMAC_BLOCK_BYTES {
             state[index] ^= block[index];
         }
