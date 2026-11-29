@@ -43,9 +43,6 @@ jobs:
         run: |
           git fetch origin refs/heads/main
           git cat-file -e 8e55c491f27b3cb9ca7c7245610812d3e7dcb5cc^{commit}
-      - name: Verify PDFium provenance contracts before native builds
-        shell: bash
-        run: python3 scripts/test-parity-source-compare.py CanonicalPdfiumRuntimeTests ParitySourceCompareTests.test_linux_pdfium_path_matches_map_file_names_not_the_gate_value
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13'
@@ -55,6 +52,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: parity-linux-cargo
+      - name: Verify PDFium provenance contracts before native builds
+        shell: bash
+        run: python3 scripts/test-parity-source-compare.py CanonicalPdfiumRuntimeTests ParitySourceCompareTests.test_linux_pdfium_path_matches_map_file_names_not_the_gate_value
       - name: Install product build tools (no system FFmpeg)
         run: |
           sudo apt-get update
@@ -200,12 +200,12 @@ jobs:
         run: |
           git fetch origin refs/heads/main
           git cat-file -e 8e55c491f27b3cb9ca7c7245610812d3e7dcb5cc^{commit}
-      - name: Verify PDFium provenance contracts before native builds
-        shell: pwsh
-        run: python3 scripts/test-parity-source-compare.py CanonicalPdfiumRuntimeTests ParitySourceCompareTests.test_linux_pdfium_path_matches_map_file_names_not_the_gate_value
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13'
+      - name: Verify PDFium provenance contracts before native builds
+        shell: pwsh
+        run: python3 scripts/test-parity-source-compare.py CanonicalPdfiumRuntimeTests
       - name: Checkout pinned vcpkg source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

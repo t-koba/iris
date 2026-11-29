@@ -1037,6 +1037,23 @@ class WorkflowContractTests(unittest.TestCase):
         return [job for job in self.JOBS
                 if expected not in self.job_block(text, job)]
 
+    def test_pdfium_contracts_run_after_pinned_tools_and_before_builds(self):
+        linux = self.job_block(self.evidence, "parity-linux")
+        windows = self.job_block(self.evidence, "parity-windows")
+        maps = ("python3 scripts/test-parity-source-compare.py "
+                "CanonicalPdfiumRuntimeTests "
+                "ParitySourceCompareTests.test_linux_pdfium_path_matches_map_file_names_not_the_gate_value")
+        filesystem = "python3 scripts/test-parity-source-compare.py CanonicalPdfiumRuntimeTests"
+        self.assertIn(maps, linux)
+        self.assertLess(linux.index("uses: dtolnay/rust-toolchain@"), linux.index(maps))
+        self.assertLess(linux.index(maps),
+                        linux.index("name: Install product build tools (no system FFmpeg)"))
+        self.assertIn(filesystem, windows)
+        self.assertNotIn(maps, windows)
+        self.assertLess(windows.index("uses: actions/setup-python@"), windows.index(filesystem))
+        self.assertLess(windows.index(filesystem),
+                        windows.index("name: Checkout pinned vcpkg source"))
+
     def test_each_parity_job_fetches_pinned_baseline_after_checkout(self):
         self.assertIn(BASELINE_SHA, baseline_fetch_step())
         self.assertEqual(self.missing_baseline_fetches(self.evidence), [])
