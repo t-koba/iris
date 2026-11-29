@@ -177,7 +177,7 @@ impl<'a> Preview<'a> {
                 "JPEG XR preview row stride",
             ));
         }
-        let bytes = native_bytes(&image.samples);
+        let mut bytes = native_bytes(image.samples);
         let stride = plane.row_stride_bytes;
         let end = stride
             .checked_mul(height as usize)
@@ -192,6 +192,11 @@ impl<'a> Preview<'a> {
                 "JPEG XR preview plane range",
             ));
         }
+        // `native_bytes` has already produced one host-order buffer. Trim the
+        // validated plane range in place instead of cloning it into a second
+        // full-frame allocation.
+        bytes.drain(..start);
+        bytes.truncate(end);
         Ok(DecodedPreview {
             info: PixelInfo {
                 width,
@@ -199,7 +204,7 @@ impl<'a> Preview<'a> {
                 ..descriptor
             },
             stride,
-            samples: bytes[start..start + end].to_vec(),
+            samples: bytes,
         })
     }
 }
@@ -303,16 +308,17 @@ fn pixel_info(info: &ImageInfo, output: PixelFormat) -> Result<PixelInfo, JxrErr
     })
 }
 
-fn native_bytes(samples: &jxr::DecodedSamples) -> Vec<u8> {
-    fn flatten<T: Copy, const N: usize>(values: &[T], bytes: fn(T) -> [u8; N]) -> Vec<u8> {
+fn native_bytes(samples: jxr::DecodedSamples) -> Vec<u8> {
+    fn flatten<T: Copy, const N: usize>(values: Vec<T>, bytes: fn(T) -> [u8; N]) -> Vec<u8> {
         let mut out = Vec::with_capacity(values.len() * N);
-        for &value in values {
+        for value in values {
             out.extend_from_slice(&bytes(value));
         }
         out
     }
     match samples {
-        jxr::DecodedSamples::BitPacked(values) | jxr::DecodedSamples::U8(values) => values.clone(),
+        // Byte formats need no conversion: move jxr's own allocation forward.
+        jxr::DecodedSamples::BitPacked(values) | jxr::DecodedSamples::U8(values) => values,
         jxr::DecodedSamples::U16(values) => flatten(values, u16::to_le_bytes),
         jxr::DecodedSamples::I16(values) => flatten(values, i16::to_le_bytes),
         jxr::DecodedSamples::I32(values) => flatten(values, i32::to_le_bytes),
@@ -368,6 +374,12 @@ mod tests {
         assert!(decoded.info.has_alpha);
         assert!(!decoded.info.premultiplied_alpha);
         assert_eq!(decoded.samples.len(), decoded.stride * 1440);
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for &byte in &decoded.samples {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        assert_eq!(hash, 0x050a86b184ada325, "pinned fixture preview bytes");
         let (started_after, finished_after) = decoder_counts();
         assert_eq!(
             started_after - started_before,
