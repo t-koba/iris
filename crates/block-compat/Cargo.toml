@@ -1,0 +1,13 @@
+[package]
+name = "block"
+version = "0.1.6"
+edition = "2021"
+description = "Iris-owned Apple Blocks ABI glue for the block 0.1.6 API required by metal and wgpu-hal."
+publish = false
+
+# Only the public runtime FFI symbols are used; no third-party block source is
+# included or adapted. block2 is released MIT-licensed code by Mads Marquart.
+# objc2 (and therefore block2) only compiles for Apple targets, while Iris CI
+# type-checks the workspace on Linux as well.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+block2 = "=0.6.2"

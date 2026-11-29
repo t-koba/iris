@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """Regression guard for Iris dependency compatibility patches.
 
-Iris no longer carries a modified `vendor/block` copy. metal-rs still needs
-block 0.1.6, whose upstream release declares an uninhabited FFI marker; a
-public MIT-licensed fork keeps the same API/ABI with an inhabited marker and
-is pinned by commit. This check binds the root manifest and lock to that seam
-and verifies that the detached `crates/ui-shell/fuzz` workspace uses the same
-four patches (block, lru, jpegxr and paste) with matching locked sources.
-Detached fuzz workspaces that declare `[patch.crates-io]` are also checked
-against the root manifest's canonical patch sources, so a patch cannot be
-silently relocated to a different vendor copy in only one graph.
+Iris no longer carries a modified `vendor/block` copy or a git-pinned third
+party fork. metal-rs 0.32 and wgpu-hal 27 still need the block 0.1.6 API, so
+Iris owns a small ABI facade at `crates/block-compat` built over released
+block2 0.6.2 runtime symbols. This check binds both manifests and locks to
+that local patch and verifies that the detached `crates/ui-shell/fuzz`
+workspace uses the same four patches (block, lru, jpegxr and paste) with
+matching locked sources. Detached fuzz workspaces that declare
+`[patch.crates-io]` are also compared against the root manifest's canonical
+patch sources, so a patch cannot be silently relocated to a different source
+in only one graph.
 """
 
 from pathlib import Path
-import re
 import tomllib
 import unittest
 
@@ -24,12 +24,25 @@ fork_url = "https://github.com/vaimeai/rust-block"
 fork_rev = "b88ec0f"
 fork_commit = "b88ec0fad1ed2a675bef651e8e23d49b649ba0be"
 registry_source = "registry+https://github.com/rust-lang/crates.io-index"
+block2_checksum = "cdeb9d870516001442e364c5220d3574d2da8dc765554b4a617230d33fa58ef5"
 cryoglyph_checksum = "08bc795bdbccdbd461736fb163930a009da6597b226d6f6fce33e7a8eb6ec519"
 lru_checksum = "ef9ac18847474e638e3702b76c65d4eb93428471a74778ef0f1be711717f89b5"
 
 
 def read(relative):
     return (root / relative).read_text(encoding="utf-8")
+
+
+def manifest_files():
+    return [root / "Cargo.toml", *(root / "crates").glob("*/Cargo.toml")]
+
+
+def lockfile_bytes():
+    return {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in sorted(root.rglob("Cargo.lock"))
+        if "target" not in path.parts
+    }
 
 
 def canonical_source(entry, manifest):
@@ -75,31 +88,67 @@ def patch_source_mismatches(root_text, detached_texts):
     return mismatches
 
 
-def lockfile_bytes():
-    return {
-        path.relative_to(root).as_posix(): path.read_bytes()
-        for path in sorted(root.rglob("Cargo.lock"))
-    }
-
-
 class BlockDependency(unittest.TestCase):
     def test_in_repo_copy_is_removed(self):
         self.assertFalse((root / "vendor/block").exists(), "modified vendor/block copy is still present")
         for relative in ("Cargo.toml", "docs/architecture.md", ".gitattributes", ".github/workflows/ci.yml"):
             self.assertNotIn("vendor/block", read(relative), f"{relative} still names vendor/block")
 
-    def test_manifest_uses_pinned_public_fork(self):
-        patch = re.search(r"\[patch\.crates-io\]\n(.*?)(?=\n\[|\Z)", read("Cargo.toml"), re.S).group(1)
-        entry = next(line for line in patch.splitlines() if line.startswith("block = "))
-        self.assertIn(f'git = "{fork_url}"', entry)
-        self.assertIn(f'rev = "{fork_rev}"', entry)
-        self.assertNotIn("path =", entry)
-        self.assertIn("MIT", patch)
+    def test_no_git_fork_in_manifests_or_locks(self):
+        for manifest in manifest_files():
+            with self.subTest(manifest=manifest.relative_to(root).as_posix()):
+                text = manifest.read_text(encoding="utf-8")
+                for marker in (fork_url, fork_rev, fork_commit):
+                    self.assertNotIn(marker, text, f"{marker} remains in {manifest.name}")
+        for relative, data in lockfile_bytes().items():
+            with self.subTest(lock=relative):
+                text = data.decode("utf-8")
+                for marker in (fork_url, fork_rev, fork_commit):
+                    self.assertNotIn(marker, text, f"{marker} remains in {relative}")
 
-    def test_lock_pins_the_fork_commit(self):
-        lock = read("Cargo.lock")
-        package = re.search(r'\[\[package\]\]\nname = "block"\n(.*?)(?=\n\[\[package\]\]|\Z)', lock, re.S).group(1)
-        self.assertIn(f"git+{fork_url}?rev={fork_rev}#{fork_commit}", package)
+    def test_manifests_use_the_local_facade(self):
+        workspace = tomllib.loads(read("Cargo.toml"))
+        self.assertIn("crates/block-compat", workspace["workspace"]["members"])
+        root_entry = workspace["patch"]["crates-io"]["block"]
+        self.assertEqual(root_entry, {"path": "crates/block-compat"})
+
+        fuzz = tomllib.loads(read(fuzz_manifest))
+        self.assertEqual(
+            fuzz["patch"]["crates-io"]["block"],
+            {"path": "../../../crates/block-compat"},
+        )
+        self.assertEqual((root / "crates/block-compat").resolve(),
+                         (root / "crates/ui-shell/fuzz" / "../../../crates/block-compat").resolve())
+        self.assertTrue((root / "crates/block-compat/src/lib.rs").is_file())
+
+    def test_locks_resolve_local_block_with_registry_block2(self):
+        for lock in ("Cargo.lock", fuzz_lock):
+            with self.subTest(lock=lock):
+                packages = tomllib.loads(read(lock))["package"]
+                matches = [package for package in packages if package.get("name") == "block"]
+                self.assertEqual(len(matches), 1, "expected one locked block package")
+                block = matches[0]
+                self.assertEqual(block["version"], "0.1.6")
+                self.assertNotIn("source", block, "block must resolve from the local patch")
+                self.assertNotIn("checksum", block)
+                self.assertEqual(block["dependencies"], ["block2 0.6.2"])
+
+                matches = [
+                    package for package in packages
+                    if package.get("name") == "block2" and package.get("version") == "0.6.2"
+                ]
+                self.assertEqual(len(matches), 1, "expected one locked block2 0.6.2 package")
+                block2 = matches[0]
+                self.assertEqual(block2["source"], registry_source)
+                self.assertEqual(block2["checksum"], block2_checksum)
+
+                for dependent, version in (("metal", "0.32.0"), ("wgpu-hal", "27.0.4")):
+                    matches = [
+                        package for package in packages
+                        if package.get("name") == dependent and package.get("version") == version
+                    ]
+                    self.assertEqual(len(matches), 1, f"expected one locked {dependent}")
+                    self.assertIn("block", matches[0]["dependencies"])
 
     def test_guard_runs_in_ci(self):
         self.assertIn("python3 scripts/test-block-dependency.py", read(".github/workflows/ci.yml"))
@@ -121,7 +170,7 @@ class FuzzCompatibilityPatches(unittest.TestCase):
         self.assertEqual(
             patches,
             {
-                "block": {"git": fork_url, "rev": fork_rev},
+                "block": {"path": "../../../crates/block-compat"},
                 "lru": {"path": "../../../crates/lru-compat"},
                 "jpegxr": {"path": "../../../vendor/jpegxr"},
                 "paste": {"path": "../../../crates/paste-compat"},
@@ -132,8 +181,9 @@ class FuzzCompatibilityPatches(unittest.TestCase):
         packages = tomllib.loads(read(fuzz_lock))["package"]
         block = self.locked(packages, "block")
         self.assertEqual(block["version"], "0.1.6")
-        self.assertEqual(block["source"], f"git+{fork_url}?rev={fork_rev}#{fork_commit}")
+        self.assertNotIn("source", block, "local block facade is not used in the fuzz graph")
         self.assertNotIn("checksum", block)
+        self.assertEqual(block["dependencies"], ["block2 0.6.2"])
 
         for name, version in (("jpegxr", "0.3.1"), ("paste", "1.0.15")):
             package = self.locked(packages, name, version)

@@ -51,7 +51,7 @@ graph TD
 | `platform-integration` | OS ごとの機能。マウント一覧、ごみ箱、資格情報ストア、ファイル監視、更新日時の設定、既定アプリ |
 | `ui-shell` | アプリ本体（実行ファイル `Iris`）。画面、状態、設定、i18n と、各クレートをつなぐ `AppRuntime` |
 
-描画に使う metal-rs が依存する `block` 0.1.6 は、元の版が将来の Rust で拒否される型の書き方をしているため、API と ABI を保った MIT ライセンスの公開フォークを `Cargo.toml` のコミット固定で利用します。Iris 内に修正版を置かず、`Cargo.lock` が解決したコミットとソースを固定します（metal-rs がこのクレートを使わなくなれば不要になります）。
+描画に使う metal-rs 0.32 と wgpu-hal 27 が依存する `block` 0.1.6 は、`crates/block-compat` の Iris 所有の ABI glue で提供します。サードパーティーのフォークは固定せず、リリース済みの block2 0.6.2 から実行時 FFI シンボル `_NSConcreteStackBlock`、`_Block_copy`、`_Block_release` だけを使います。Iris 内にコピーしたソースは置きません（metal がこのクレートを使わなくなれば不要になります）。
 
 `crates/lru-compat` は lru 0.16 の `pop_lru` に解放後使用（RUSTSEC-2026-0253）があるための Iris 所有のファサードです。iced_wgpu 経由で使われる `cryoglyph` 0.1.0 は lru 0.16 を要求しますが、修正済みの lru 0.18.5 を `lru_fixed` として再エクスポートし、ファサード自身は 0.16.4 として解決されます。これにより上流の `cryoglyph` を crates.io のチェックサム付きソースのまま使い、テキスト描画の実装をコピーせずに修正を適用します。ルートと detached fuzz の両方の `[patch.crates-io]` が同じファサードを指し、テキストアトラスの描画経路と同梱フォントは変えません。`cryoglyph` が lru 0.18.2 以上を直接要求するようになったら、このファサードとパッチを削除できます。
 
@@ -151,12 +151,13 @@ SIL OFL 1.1 と Apache-2.0 の通知 bytes を
 の bytes をそのまま使い、SHA-256
 `58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd` で固定します。
 
-`Cargo.toml` の git pin（`block` 0.1.6 のフォーク、b88ec0f）にはフォーク側にも
-上流側にも LICENSE ファイルがありません。pin 先 Cargo.toml の
-`license = "MIT"` と作者 Steven Sheldon に基づき、SPDX の MIT License 本文を
+Iris 所有の `crates/block-compat` が使う block2 0.6.2 にも、元の `block`
+クレートにも LICENSE ファイルがありません。両方の Cargo.toml の
+`license = "MIT"` と作者 Steven Sheldon（`block`）および Mads Marquart
+（block2）に基づき、SPDX の MIT License 本文を
 `packaging/third-party-notices/block-mit.txt` に保管します。年号は書かず、
 上流 LICENSE の verbatim bytes ではないことをヘッダーに明記します。同じ 3 つの
-通知 set に同じ bytes を同梱し、SHA-256 `3dbb61cc50fd61a7114cc3dc10ab58d981228790d50e4dba2d537f87839b1acb` で固定します。
+通知 set に同じ bytes を同梱し、SHA-256 `c03279ae97d85e23e2431cd9d949f7f95a8655bd0ba8d70a20685b79ef0c1afb` で固定します。
 
 `iced_wgpu` が依存する `cryoglyph` 0.1.0（MIT OR Apache-2.0 OR Zlib）は crates.io のソースをそのまま使い、`vendor/cryoglyph` は残していません。JPEG XR プレビューにリンクされる vendored `jpegxr` 0.3.1 の crate metadata は BSD-3-Clause と宣言しますが、同梱された jxrlib の C sources と `license.md` の text は条件が 2 つの BSD-2-Clause です。通知 bytes は `packaging/third-party-notices/` を正とし、`cryoglyph-mit.txt`、`cryoglyph-apache-2.0.txt`、`cryoglyph-zlib.txt` は削除した vendored コピーの `LICENSE-MIT`、`LICENSE-APACHE`、`LICENSE-ZLIB` とバイト単位で一致していたことを確認してから保持し、`jpegxr-bsd-2-clause.txt` は `vendor/jpegxr/license.md` とバイト単位で一致します。SHA-256 は順に `23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3`、`a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2`、`b3ec01ad0869c5c50937bc68780cd0bb44e235ad858dfa54a7a381dced9b115a`、`f7a19d880e5c4cd98701970ae9550775b66fce292e7946b4af6a15f4887151d6` で固定し、Linux の AppDir、macOS の app bundle、Windows の ZIP の通知 set に同じ bytes を staging します。
 

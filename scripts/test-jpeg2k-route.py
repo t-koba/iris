@@ -195,7 +195,7 @@ class ReleaseNoticeSet(unittest.TestCase):
          "packaging/third-party-notices/material-symbols-apache-2.0.txt",
          "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd"),
         ("block-mit.txt", "packaging/third-party-notices/block-mit.txt",
-         "3dbb61cc50fd61a7114cc3dc10ab58d981228790d50e4dba2d537f87839b1acb"),
+         "c03279ae97d85e23e2431cd9d949f7f95a8655bd0ba8d70a20685b79ef0c1afb"),
         ("cryoglyph-mit.txt",
          "packaging/third-party-notices/cryoglyph-mit.txt",
          "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"),
@@ -258,9 +258,10 @@ class ReleaseNoticeSet(unittest.TestCase):
                         "SPDX MIT License text changed")
         text = data.decode("utf-8")
         for marker in ("canonical MIT License text from SPDX",
-                       "https://spdx.org/licenses/MIT.html", "b88ec0f",
+                       "https://spdx.org/licenses/MIT.html",
+                       "Iris-owned Apple", "Blocks ABI glue", "block2 0.6.2",
                        "license = \"MIT\"", "author Steven Sheldon",
-                       "upstream ships a LICENSE file",
+                       "author Mads Marquart", "upstream ships a LICENSE file",
                        "not a verbatim upstream LICENSE", "copyright year is asserted"):
             self.assertIn(marker, text, "block notice provenance changed")
         self.assertNotRegex(text, r"\b(?:19|20)\d{2}\b", "invented copyright year")

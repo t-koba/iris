@@ -10,10 +10,9 @@ cargo-fuzz = true
 [workspace]
 
 [patch.crates-io]
-# block 0.1.6 models _NSConcreteStackBlock as an uninhabited enum, which is
-# rejected by future Rust versions. Use the same public MIT-licensed fork and
-# pinned commit as the root workspace until metal-rs migrates.
-block = { git = "https://github.com/vaimeai/rust-block", rev = "b88ec0f" }
+# Use the same Iris-owned block 0.1.6 ABI glue as the root workspace, with
+# released block2 supplying the runtime FFI symbols.
+block = { path = "../../../crates/block-compat" }
 # RUSTSEC-2026-0253: use the same Iris-owned lru facade as the root workspace,
 # so the detached fuzz build also resolves cryoglyph against fixed lru 0.18.5.
 lru = { path = "../../../crates/lru-compat" }

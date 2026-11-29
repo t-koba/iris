@@ -23,6 +23,7 @@ members = [
     "crates/core-domain",
     "crates/paste-compat",
     "crates/lru-compat",
+    "crates/block-compat",
     "crates/platform-integration",
     "crates/catalog",
     "crates/jobstore",
@@ -150,10 +151,10 @@ iris-thumb-preview = { path = "crates/thumb-preview", default-features = false }
 iris-transfer = { path = "crates/transfer" }
 
 [patch.crates-io]
-# block 0.1.6 models _NSConcreteStackBlock as an uninhabited enum, which is
-# rejected by future Rust versions. Pin a public MIT-licensed fork with the
-# same API/ABI and an inhabited opaque FFI marker until metal-rs migrates.
-block = { git = "https://github.com/vaimeai/rust-block", rev = "b88ec0f" }
+# Iris-owned ABI glue for the block 0.1.6 API that metal 0.32 and wgpu-hal 27
+# still use; the released block2 0.6.2 crate supplies only the runtime FFI
+# symbols. No third-party fork is pinned.
+block = { path = "crates/block-compat" }
 # RUSTSEC-2026-0253: lru 0.16 has a use-after-free in pop_lru, which the
 # cryoglyph text atlas calls. Iris-owned facade re-exports the fixed lru 0.18.5
 # under the 0.16 version unmodified cryoglyph 0.1.0 requires, so no third-party

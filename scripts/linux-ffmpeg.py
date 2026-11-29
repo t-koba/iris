@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 POLICY = json.loads((ROOT / "packaging/linux/ffmpeg.json").read_text())
 # Notices for code and fonts compiled into Iris. Each staged file is pinned by
 # its exact SHA-256: upstream notices are copied verbatim, while the SPDX MIT
-# notice for the pinned `block` fork carries its own provenance header.
+# notice for Iris-owned block ABI glue carries its own provenance header.
 RUST_NOTICES = (
     ("openjpeg2-pure-rs-license.txt",
      "packaging/third-party-notices/openjpeg2-pure-rs-license.txt",
@@ -28,7 +28,7 @@ RUST_NOTICES = (
      "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd"),
     ("block-mit.txt",
      "packaging/third-party-notices/block-mit.txt",
-     "3dbb61cc50fd61a7114cc3dc10ab58d981228790d50e4dba2d537f87839b1acb"),
+     "c03279ae97d85e23e2431cd9d949f7f95a8655bd0ba8d70a20685b79ef0c1afb"),
     ("cryoglyph-mit.txt",
      "packaging/third-party-notices/cryoglyph-mit.txt",
      "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"),

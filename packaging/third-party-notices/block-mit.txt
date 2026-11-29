@@ -1,9 +1,10 @@
 Provenance: the license text below is the canonical MIT License text from SPDX
-(https://spdx.org/licenses/MIT.html). It accompanies the `block` crate fork
-pinned at b88ec0f in Cargo.toml. The attribution comes from that pinned fork's
-Cargo.toml (`license = "MIT"`, author Steven Sheldon): neither the fork nor
-upstream ships a LICENSE file, so this is not a verbatim upstream LICENSE. No
-copyright year is asserted.
+(https://spdx.org/licenses/MIT.html). It accompanies the Iris-owned Apple
+Blocks ABI glue in crates/block-compat, which uses released block2 0.6.2 only
+for runtime FFI symbols. The original `block` author Steven Sheldon and the
+released `block2` author Mads Marquart are credited here; both crates declare
+`license = "MIT"`. Neither crate nor its upstream ships a LICENSE file, so
+this is not a verbatim upstream LICENSE. No copyright year is asserted.
 
 MIT License
 
