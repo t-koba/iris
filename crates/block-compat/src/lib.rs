@@ -325,3 +325,46 @@ impl<A, R, F> DerefMut for ConcreteBlock<A, R, F> {
         unsafe { &mut *(&mut self.header as *mut _ as *mut Block<A, R>) }
     }
 }
+
+// Emptying `dispose_closure` must make this test fail: only the final
+// release may drop the captured closure, and it must do so exactly once.
+#[cfg(all(test, target_vendor = "apple"))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct DropSignal(Arc<AtomicUsize>);
+
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn final_release_drops_captured_closure_once() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let signal = DropSignal(Arc::clone(&counter));
+        let block = ConcreteBlock::new(move |status: c_int, info: *mut c_void| -> c_int {
+            let _ = (&signal, info);
+            status
+        });
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+
+        let owned = block.copy();
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+        assert_eq!(unsafe { owned.call((7, ptr::null_mut())) }, 7);
+
+        let clone = owned.clone();
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+        assert_eq!(unsafe { clone.call((9, ptr::null_mut())) }, 9);
+
+        drop(owned);
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+        assert_eq!(unsafe { clone.call((11, ptr::null_mut())) }, 11);
+
+        drop(clone);
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+    }
+}
