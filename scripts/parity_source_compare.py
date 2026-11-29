@@ -33,6 +33,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import tomllib
 import sys
 import tempfile
 
@@ -676,12 +677,28 @@ def worktree(repo, sha, scratch, name):
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
 
-def cargo_env(sha, warmups, samples, pdfium_library=None):
+def pinned_toolchain(checkout):
+    """Read the candidate's Rust pin so paired worktrees use one toolchain."""
+    path = checkout / 'rust-toolchain.toml'
+    require(path.is_file(), f'{checkout}: rust-toolchain.toml is missing')
+    with path.open('rb') as handle:
+        data = tomllib.load(handle)
+    channel = data.get('toolchain', {}).get('channel')
+    require(isinstance(channel, str) and bool(channel),
+            f'{checkout}: rust-toolchain.toml has no channel')
+    return channel
+
+
+def cargo_env(sha, warmups, samples, pdfium_library=None, toolchain=None):
     env = os.environ.copy()
     env.update(IRIS_PREVIEW_LATENCY_WARMUPS=str(warmups),
                IRIS_PREVIEW_LATENCY_SAMPLES=str(samples), GITHUB_SHA=sha)
     if pdfium_library is not None:
         env[PDFIUM_REQUIRE_ENV] = str(Path(pdfium_library).resolve())
+    if toolchain is not None:
+        # A baseline worktree may pin an older toolchain; pairing requires both
+        # sides to run with the candidate's pin, not a relaxed identity check.
+        env['RUSTUP_TOOLCHAIN'] = toolchain
     return env
 
 
@@ -708,12 +725,13 @@ def smoke(checkout, example, argument, env, label, pdfium_library=None):
 
 
 def measure_round(number, order, checkouts, shas, libraries, corpus, fixture,
-                  warmups, samples_per_block):
+                  warmups, samples_per_block, toolchain=None):
     """Run the full corpus and J2K smokes for both sides in this round's order."""
     collected = {}
     for side in order:
         label = f'round {number} {side}'
-        env = cargo_env(shas[side], warmups, samples_per_block, libraries[side])
+        env = cargo_env(shas[side], warmups, samples_per_block, libraries[side],
+                        toolchain)
         collected[side] = dict(
             corpus=smoke(checkouts[side], CORPUS_HARNESS, corpus, env,
                          f'{label} corpus smoke', libraries[side]),
@@ -777,6 +795,7 @@ def compare(args):
         baseline = stack.enter_context(worktree(repo, args.baseline, scratch, 'baseline'))
         candidate = stack.enter_context(worktree(repo, args.candidate, scratch, 'candidate'))
         sources = stage_common_examples(repo, baseline, candidate)
+        toolchain = pinned_toolchain(candidate)
         harness = sources[HARNESS]
         harness_sha = digest(harness)
         build_script_sha = digest(sources[str(BUILD_SCRIPT)])
@@ -786,7 +805,8 @@ def compare(args):
 
         fixture = scratch / FIXTURE
         run(cargo_example_command(GENERATOR, fixture), candidate,
-            cargo_env(args.candidate, args.warmups, args.samples), 'J2K fixture generation')
+            cargo_env(args.candidate, args.warmups, args.samples, toolchain=toolchain),
+            'J2K fixture generation')
         require(digest(fixture) == FIXTURE_SHA256 and fixture.stat().st_size == FIXTURE_SIZE,
                 'generated J2K fixture does not match its pin')
 
@@ -799,7 +819,7 @@ def compare(args):
         }
         rounds = [
             measure_round(number, order, checkouts, shas, libraries, corpus, fixture,
-                          args.warmups, BLOCK_SAMPLES)
+                          args.warmups, BLOCK_SAMPLES, toolchain)
             for number, order in enumerate(ROUND_ORDER, 1)
         ]
         reports = {

@@ -392,6 +392,20 @@ class ParitySourceCompareTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             m.pairing_plan(reports["baseline"], reports["candidate"])
 
+    def test_paired_smokes_use_the_candidate_toolchain_pin(self):
+        with tempfile.TemporaryDirectory(prefix='iris-parity-toolchain-') as temporary:
+            candidate = Path(temporary)
+            (candidate / 'rust-toolchain.toml').write_text(
+                '[toolchain]\nchannel = "1.99.0"\n')
+            toolchain = m.pinned_toolchain(candidate)
+            self.assertEqual(toolchain, '1.99.0')
+            for sha in ('a' * 40, 'b' * 40):
+                env = m.cargo_env(sha, 2, 3, toolchain=toolchain)
+                self.assertEqual(env['RUSTUP_TOOLCHAIN'], '1.99.0')
+            (candidate / 'rust-toolchain.toml').write_text('[toolchain]\n')
+            with self.assertRaises(ValueError):
+                m.pinned_toolchain(candidate)
+
     def test_staged_pdfium_library_binds_the_required_smoke_path(self):
         name = m.pdfium_library_name()
         with tempfile.TemporaryDirectory(prefix='iris-pdfium-staging-') as temporary:
