@@ -7,6 +7,9 @@ public MIT-licensed fork keeps the same API/ABI with an inhabited marker and
 is pinned by commit. This check binds the root manifest and lock to that seam
 and verifies that the detached `crates/ui-shell/fuzz` workspace uses the same
 four patches (block, cryoglyph, jpegxr and paste) with matching locked sources.
+Detached fuzz workspaces that declare `[patch.crates-io]` are also checked
+against the root manifest's canonical patch sources, so a patch cannot be
+silently relocated to a different vendor copy in only one graph.
 """
 
 from pathlib import Path
@@ -24,6 +27,56 @@ fork_commit = "b88ec0fad1ed2a675bef651e8e23d49b649ba0be"
 
 def read(relative):
     return (root / relative).read_text(encoding="utf-8")
+
+
+def canonical_source(entry, manifest):
+    """Identify a patch source independently of how the manifest spells it."""
+    if "path" in entry:
+        return ("path", str((manifest.parent / entry["path"]).resolve()))
+    if "git" in entry:
+        selectors = tuple(
+            sorted((key, entry[key]) for key in ("rev", "branch", "tag") if key in entry)
+        )
+        return ("git", entry["git"], selectors)
+    return ("other", tuple(sorted((key, repr(value)) for key, value in entry.items())))
+
+
+def patch_sources(text, relative):
+    patches = tomllib.loads(text).get("patch", {}).get("crates-io", {})
+    manifest = root / relative
+    return {name: canonical_source(entry, manifest) for name, entry in patches.items()}
+
+
+def detached_patch_manifests():
+    """Fuzz workspace manifests that actually declare a crates-io patch table."""
+    manifests = {}
+    for path in sorted((root / "crates").glob("*/fuzz/Cargo.toml")):
+        text = path.read_text(encoding="utf-8")
+        if "crates-io" in tomllib.loads(text).get("patch", {}):
+            manifests[path.relative_to(root).as_posix()] = text
+    return manifests
+
+
+def patch_source_mismatches(root_text, detached_texts):
+    root_sources = patch_sources(root_text, "Cargo.toml")
+    mismatches = []
+    for relative, text in detached_texts.items():
+        for name, source in patch_sources(text, relative).items():
+            if name not in root_sources:
+                continue
+            expected = root_sources[name]
+            if source != expected:
+                mismatches.append(
+                    f"{relative}: patch {name} resolves to {source}, root resolves to {expected}"
+                )
+    return mismatches
+
+
+def lockfile_bytes():
+    return {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in sorted(root.rglob("Cargo.lock"))
+    }
 
 
 class BlockDependency(unittest.TestCase):
@@ -81,6 +134,47 @@ class FuzzCompatibilityPatches(unittest.TestCase):
             self.assertEqual(package["version"], version)
             self.assertNotIn("source", package, f"{name} no longer resolves from the local patch")
             self.assertNotIn("checksum", package)
+
+
+class DetachedPatchSources(unittest.TestCase):
+    """Detached fuzz graphs must patch the same source as the product graph."""
+
+    def test_detached_patches_match_root_sources(self):
+        self.assertEqual(
+            patch_source_mismatches(read("Cargo.toml"), detached_patch_manifests()), [],
+        )
+
+    def test_root_only_jpegxr_relocation_is_detected(self):
+        detached = detached_patch_manifests()
+        root_text = read("Cargo.toml")
+        locks_before = lockfile_bytes()
+        self.assertEqual(
+            patch_source_mismatches(root_text, detached), [], "current sources must agree",
+        )
+
+        relocated = root_text.replace(
+            'jpegxr = { path = "vendor/jpegxr" }',
+            'jpegxr = { path = "vendor/cryoglyph" }',
+        )
+        self.assertNotEqual(root_text, relocated, "root jpegxr patch literal not found")
+        self.assertTrue((root / "vendor/cryoglyph").is_dir(), "replacement directory must exist")
+
+        failures = patch_source_mismatches(relocated, detached)
+        expected_manifests = sorted(
+            relative
+            for relative, text in detached.items()
+            if "jpegxr" in patch_sources(text, relative)
+        )
+        self.assertTrue(expected_manifests, "no detached manifest declares a jpegxr patch")
+        self.assertEqual(
+            sorted(failure.split(":", 1)[0] for failure in failures), expected_manifests,
+        )
+        self.assertTrue(all("patch jpegxr " in failure for failure in failures))
+
+        # The relocation is comparison input only: no manifest or lockfile was written.
+        self.assertEqual(detached, detached_patch_manifests())
+        self.assertEqual(root_text, read("Cargo.toml"))
+        self.assertEqual(locks_before, lockfile_bytes())
 
 
 if __name__ == "__main__":
