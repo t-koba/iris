@@ -114,45 +114,60 @@ No retained evidence establishes preview feature or latency parity with a previo
 shipped default-feature product. As checked on 2026-11-23, the public GitHub API
 reported no releases or tags for `t-koba/iris`; that leaves no public tagged release
 baseline to recover, but does not establish that no builds were distributed by other
-means. The macOS paired diagnostic identifies its baseline as an existing Homebrew
-FFmpeg selection, not an approved compatible runtime. Linux and Windows retain
-single-runtime staged diagnostics without a paired latency baseline. The corpus
-exercises embedded RAW previews rather than demosaiced sensor data and measures
-crate-level extraction rather than UI latency. A same-platform baseline/candidate
-pair with exact source, runtime, input and hardware identity is required before any
-parity conclusion; until then parity remains unknown and the all-platform release
-hold stays in force.
+means. The corpus exercises embedded RAW previews rather than demosaiced sensor data
+and measures crate-level extraction rather than UI latency. Parity with a shipped
+product therefore remains unknown and the all-platform release hold stays in force.
 
-A defensible rebuilt reference is available in source history even though no shipped
-baseline was found. Workspace commit `12fb51a0ba07c299ea4e9b08890a895797148e11`
-(2026-11-23, "Reload visual preview when Quick Look opens from Properties") is the
-parent of the pure-Rust JPEG 2000 migration `7d0b311`. Publication replays the same
-tree on the `mizu` branch as `8e55c491f27b3cb9ca7c7245610812d3e7dcb5cc`; that
-published SHA is the pin CI fetches, because workspace commit IDs do not exist on
-GitHub. It pins the same
-`tests/preview-corpus/fixtures.json` bytes (SHA-256
+Two different kinds of measurement are kept distinct here. Older *single-runtime*
+diagnostics stage one revision on a runner: the macOS one measured a candidate
+against an existing Homebrew FFmpeg selection rather than an approved compatible
+runtime, and the Linux and Windows staging runs had no paired baseline. They remain
+single-runtime diagnostics and support no parity conclusion. The current
+*paired-source comparison* rebuilds two exact source revisions on the same runner,
+with the same harness, fixtures and native runtimes, so each `paired_latency` and
+`paired_j2k` record is a same-platform source comparison rather than a shipped
+release measurement.
+
+The current candidate decodes JPEG 2000 with `openjp2::Decoder` from the
+`openjpeg2-pure-rs` dependency (`openjp2` in `Cargo.toml`), used by
+`crates/thumb-preview/src/modern_image.rs`; `jpeg2k 0.11.0` remains only as the
+paired-fixture encoder in test and example code, not the decode path, so calling it
+the candidate decoder is stale. The rebuilt reference
+is workspace commit `12fb51a0ba07c299ea4e9b08890a895797148e11` (2026-11-23,
+"Reload visual preview when Quick Look opens from Properties"), replayed on the
+`mizu` branch as `8e55c491f27b3cb9ca7c7245610812d3e7dcb5cc`; that published SHA is
+the pin CI fetches, because workspace commit IDs do not exist on GitHub. Its
+`Cargo.lock` resolves `jpeg2k 0.10.1` with `openjpeg-sys` (the pre-migration decoder),
+so the comparison isolates the decoder change while holding the corpus constant. It
+pins the same `tests/preview-corpus/fixtures.json` bytes (SHA-256
 `349e9b98e5a959bf0915493e631b58e8927dd574d31349a97031fc3cdf635dd1`) and the same
 fetch script bytes (SHA-256
-`8ad5eab2099d7bd7358d3b9e1448a330fe7c271a6efb4c3212270a9347d8d2b3`); its
-preview smoke predates the v2 identity schema (`iris.preview_identity.v2`) and
-the later `PREVIEW_PDFIUM_RUNTIME` attribution line. The paired-source verifier
-therefore stages the candidate's corpus smoke, J2K smoke, fixture generator and
-preview `build.rs` into both detached worktrees; both sides emit v2 identities, so `paired_latency`
-and `paired_j2k` are produced on the same runner with the same harness and native
-runtime recorded in each pair. Those medians are a legitimate same-runner source
-comparison of the jpeg2k migration, not proof of shipped-release parity. The
-release gate consumes them only when all three platform reports pass identity
-binding, exact SHA/source checks and the balanced effect test. This diagnostic
-makes no parity claim by itself, and the release hold remains until that gate passes.
-Its `Cargo.lock` resolves `jpeg2k 0.10.1` with `openjpeg-sys` instead of the
-candidate's pure-Rust `jpeg2k 0.11.0`. That makes it a candidate reference for a
-paired, same-runner comparison of the pinned corpus, not parity evidence by itself:
-it was never a shipped release, its dependencies are not in the local offline
-cache, and the pinned-head paired record retained since then records
-all-platform acceptance for that head, not a release/tag run. The paired run
-must stage the same native runtimes and fixtures for both revisions, keep the
-exact source and runner identities in the report, and preserve the release hold
-until every platform and media type is accounted for.
+`8ad5eab2099d7bd7358d3b9e1448a330fe7c271a6efb4c3212270a9347d8d2b3`); its preview
+smoke predates the v2 identity schema (`iris.preview_identity.v2`) and the later
+`PREVIEW_PDFIUM_RUNTIME` attribution line, so the verifier stages the candidate's
+corpus smoke, J2K smoke, fixture generator and preview `build.rs` into both detached
+worktrees and both sides emit v2 identities.
+
+The retained exact-SHA rehearsal at candidate head
+`4ad57fe5e6fcb7c9ee50c408541407d967fbe5da`, CI run `46270240888`, holds the three
+same-platform paired reports (`parity-linux/linux.json`, `parity-macos/macos.json`,
+`parity-windows/windows.json`) and the accepting verifier
+`parity-verifier/verifier.txt` (SHA-256
+`beb8f9a88d4e1079ef85394d9a57c5ad0b6709df0e928fc84f5cc11328a9f0c7`, "release parity
+evidence accepted for linux, macos and windows"). Each report binds the exact
+baseline and candidate source, harness, fixture and runner identities, records
+`unpaired: []` and carries `parity_claim: none; report-only diagnostic, release hold
+unchanged`. The release gate consumes them only when all three platform reports pass
+identity binding, exact SHA/source checks and the balanced effect test. This is a
+same-runner source comparison of the decoder migration, not shipped-release parity:
+the reference was never a shipped release, and the reports cover that exact source
+pair and workflow run only.
+
+What still requires the release tag's own evidence is separate and unresolved: a
+green `v<version>` tag build on `main`, real signed and notarized installers,
+downloaded-package Gatekeeper/notarization evidence, and the observed published
+archives and checksums. None of that is established by this rehearsal or by the
+paired-source report; the release hold remains until it is.
 
 The six pinned fixtures still contain no JPEG 2000 input (`jp2`, `j2k` or
 `jpx`), and `fixtures.json` is unchanged. The separate overlay is generated,
