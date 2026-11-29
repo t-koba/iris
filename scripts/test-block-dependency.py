@@ -6,7 +6,7 @@ party fork. metal-rs 0.32 and wgpu-hal 27 still need the block 0.1.6 API, so
 Iris owns a small ABI facade at `crates/block-compat` built over released
 block2 0.6.2 runtime symbols. This check binds both manifests and locks to
 that local patch and verifies that the detached `crates/ui-shell/fuzz`
-workspace uses the same four patches (block, lru, jpegxr and paste) with
+workspace uses the same three patches (block, lru and paste) with
 matching locked sources. Detached fuzz workspaces that declare
 `[patch.crates-io]` are also compared against the root manifest's canonical
 patch sources, so a patch cannot be silently relocated to a different source
@@ -165,17 +165,20 @@ class FuzzCompatibilityPatches(unittest.TestCase):
         self.assertEqual(len(matches), 1, f"expected one locked {name} {version or ''} package")
         return matches[0]
 
-    def test_manifest_has_all_four_patches(self):
+    def test_manifest_has_all_three_patches(self):
         patches = tomllib.loads(read(fuzz_manifest))["patch"]["crates-io"]
         self.assertEqual(
             patches,
             {
                 "block": {"path": "../../../crates/block-compat"},
                 "lru": {"path": "../../../crates/lru-compat"},
-                "jpegxr": {"path": "../../../vendor/jpegxr"},
                 "paste": {"path": "../../../crates/paste-compat"},
             },
         )
+        for relative, text in detached_patch_manifests().items():
+            self.assertNotIn("jpegxr", patch_sources(text, relative),
+                             f"{relative} still patches jpegxr")
+        self.assertNotIn("jpegxr", patch_sources(read("Cargo.toml"), "Cargo.toml"))
 
     def test_lock_resolves_patched_sources(self):
         packages = tomllib.loads(read(fuzz_lock))["package"]
@@ -185,10 +188,9 @@ class FuzzCompatibilityPatches(unittest.TestCase):
         self.assertNotIn("checksum", block)
         self.assertEqual(block["dependencies"], ["block2 0.6.2"])
 
-        for name, version in (("jpegxr", "0.3.1"), ("paste", "1.0.15")):
-            package = self.locked(packages, name, version)
-            self.assertNotIn("source", package, f"{name} no longer resolves from the local patch")
-            self.assertNotIn("checksum", package)
+        paste = self.locked(packages, "paste", "1.0.15")
+        self.assertNotIn("source", paste, "paste no longer resolves from the local patch")
+        self.assertNotIn("checksum", paste)
 
         cryoglyph = self.locked(packages, "cryoglyph", "0.1.0")
         self.assertEqual(cryoglyph["source"], registry_source)
@@ -212,7 +214,7 @@ class DetachedPatchSources(unittest.TestCase):
             patch_source_mismatches(read("Cargo.toml"), detached_patch_manifests()), [],
         )
 
-    def test_root_only_jpegxr_relocation_is_detected(self):
+    def test_root_only_block_relocation_is_detected(self):
         detached = detached_patch_manifests()
         root_text = read("Cargo.toml")
         locks_before = lockfile_bytes()
@@ -221,23 +223,23 @@ class DetachedPatchSources(unittest.TestCase):
         )
 
         relocated = root_text.replace(
-            'jpegxr = { path = "vendor/jpegxr" }',
-            'jpegxr = { path = "crates/lru-compat" }',
+            'block = { path = "crates/block-compat" }',
+            'block = { path = "crates/lru-compat" }',
         )
-        self.assertNotEqual(root_text, relocated, "root jpegxr patch literal not found")
+        self.assertNotEqual(root_text, relocated, "root block patch literal not found")
         self.assertTrue((root / "crates/lru-compat").is_dir(), "replacement directory must exist")
 
         failures = patch_source_mismatches(relocated, detached)
         expected_manifests = sorted(
             relative
             for relative, text in detached.items()
-            if "jpegxr" in patch_sources(text, relative)
+            if "block" in patch_sources(text, relative)
         )
-        self.assertTrue(expected_manifests, "no detached manifest declares a jpegxr patch")
+        self.assertTrue(expected_manifests, "no detached manifest declares a block patch")
         self.assertEqual(
             sorted(failure.split(":", 1)[0] for failure in failures), expected_manifests,
         )
-        self.assertTrue(all("patch jpegxr " in failure for failure in failures))
+        self.assertTrue(all("patch block " in failure for failure in failures))
 
         # The relocation is comparison input only: no manifest or lockfile was written.
         self.assertEqual(detached, detached_patch_manifests())

@@ -1,6 +1,6 @@
 # アーキテクチャ
 
-Iris は Cargo ワークスペースで、14 のクレートに分かれています。画面は [iced](https://iced.rs) の Elm 型アーキテクチャ（状態 → メッセージ → 更新 → 描画）で作り、ファイル操作やサムネイル生成などの重い処理は Tokio のタスクで UI スレッドの外で動かします。
+Iris は Cargo ワークスペースで、18 のクレートに分かれています。画面は [iced](https://iced.rs) の Elm 型アーキテクチャ（状態 → メッセージ → 更新 → 描画）で作り、ファイル操作やサムネイル生成などの重い処理は Tokio のタスクで UI スレッドの外で動かします。
 
 ## クレートの構成
 
@@ -159,7 +159,7 @@ Iris 所有の `crates/block-compat` が使う block2 0.6.2 にも、元の `blo
 上流 LICENSE の verbatim bytes ではないことをヘッダーに明記します。同じ 3 つの
 通知 set に同じ bytes を同梱し、SHA-256 `c03279ae97d85e23e2431cd9d949f7f95a8655bd0ba8d70a20685b79ef0c1afb` で固定します。
 
-`iced_wgpu` が依存する `cryoglyph` 0.1.0（MIT OR Apache-2.0 OR Zlib）は crates.io のソースをそのまま使い、`vendor/cryoglyph` は残していません。JPEG XR プレビューにリンクされる vendored `jpegxr` 0.3.1 の crate metadata は BSD-3-Clause と宣言しますが、同梱された jxrlib の C sources と `license.md` の text は条件が 2 つの BSD-2-Clause です。通知 bytes は `packaging/third-party-notices/` を正とし、`cryoglyph-mit.txt`、`cryoglyph-apache-2.0.txt`、`cryoglyph-zlib.txt` は削除した vendored コピーの `LICENSE-MIT`、`LICENSE-APACHE`、`LICENSE-ZLIB` とバイト単位で一致していたことを確認してから保持し、`jpegxr-bsd-2-clause.txt` は `vendor/jpegxr/license.md` とバイト単位で一致します。SHA-256 は順に `23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3`、`a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2`、`b3ec01ad0869c5c50937bc68780cd0bb44e235ad858dfa54a7a381dced9b115a`、`f7a19d880e5c4cd98701970ae9550775b66fce292e7946b4af6a15f4887151d6` で固定し、Linux の AppDir、macOS の app bundle、Windows の ZIP の通知 set に同じ bytes を staging します。
+`iced_wgpu` が依存する `cryoglyph` 0.1.0（MIT OR Apache-2.0 OR Zlib）は crates.io のソースをそのまま使い、`vendor/cryoglyph` は残していません。JPEG XR プレビューは、Iris 所有の `crates/jpegxr` ファサード（名前とバージョンは従来の依存に合わせて `jpegxr` 0.3.1）経由でリリース済みの `jxr` 0.5.2（MIT OR Apache-2.0、純 Rust）を使います。旧 vendored コピーの jxrlib C sources とそのパッチは削除し、ルートと 2 つの detached fuzz workspace の `[patch.crates-io]` からも `jpegxr` を外しました。したがって jxrlib 由来の C コードは同梱されず、その BSD-2-Clause 通知も出荷 set から外しています。ファサードは入力形式に応じた jxr 出力形式の選択と `DecodeLimits` の適用だけを行い、Iris 侧のトーンマップとアルファ処理・寸法ガードはそのままです。通知 bytes は `packaging/third-party-notices/` を正とし、`cryoglyph-mit.txt`、`cryoglyph-apache-2.0.txt`、`cryoglyph-zlib.txt` は削除した vendored コピーの `LICENSE-MIT`、`LICENSE-APACHE`、`LICENSE-ZLIB` とバイト単位で一致していたことを確認してから保持します。SHA-256 は順に `23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3`、`a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2`、`b3ec01ad0869c5c50937bc68780cd0bb44e235ad858dfa54a7a381dced9b115a` で固定し、Linux の AppDir、macOS の app bundle、Windows の ZIP の通知 set に同じ bytes を staging します。ピンは `scripts/linux-ffmpeg.py::RUST_NOTICES` の 1 か所に置き、他はそれを参照します。
 
 `crates/paste-compat` の背後で使う `pastey` 0.1.1 はビルド時に動作する proc macro で、ランタイム成果物には同梱されません。
 

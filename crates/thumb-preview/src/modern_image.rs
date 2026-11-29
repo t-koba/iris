@@ -603,44 +603,45 @@ fn preview_dimensions_supported(width: u32, height: u32) -> bool {
 #[cold]
 #[inline(never)]
 fn decode_jpeg_xr(data: &[u8]) -> Option<DynamicImage> {
-    use jpegxr::{BitDepthBits, ColorFormat, ImageDecode, PixelFormat, PixelInfo};
+    use jpegxr::{Color, SampleDepth};
 
-    let mut decoder = ImageDecode::with_reader(Cursor::new(data)).ok()?;
-    let (width, height) = decoder.get_size().ok()?;
-    let (width, height) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
+    // Parsing is header-only. Iris checks the declared size before asking the
+    // facade to allocate decoded samples; the facade repeats the same ceilings
+    // through jxr's DecodeLimits so both layers fail closed.
+    let preview = jpegxr::Preview::parse(data).ok()?;
+    let (width, height) = preview.dimensions();
     if !preview_dimensions_supported(width, height) {
         return None;
     }
+    let limits = jpegxr::DecodeLimits {
+        max_width: JXR_MAX_DIMENSION,
+        max_height: JXR_MAX_DIMENSION,
+        max_pixels: JXR_MAX_PIXELS,
+        ..jpegxr::DecodeLimits::default()
+    };
+    let decoded = preview.decode(limits).ok()?;
 
-    let format = decoder.get_pixel_format().ok()?;
-    let info = PixelInfo::from_format(format);
-    let row_bits = (width as usize).checked_mul(info.bits_per_pixel())?;
-    let stride = row_bits.checked_add(7)? / 8;
-    let mut pixels = vec![0u8; stride.checked_mul(height as usize)?];
-    decoder.copy_all(&mut pixels, stride).ok()?;
-
+    let info = decoded.info;
+    let pixels = decoded.samples;
+    let stride = decoded.stride;
     let plane = Plane {
         data: &pixels,
         width,
         height,
         stride,
     };
-    let mut rgba = match format {
-        PixelFormat::PixelFormatBlackWhite => unpack_monochrome(&pixels, width, height, stride),
-        PixelFormat::PixelFormat16bppRGB555 => map_pixels(plane, 2, |px| Some(rgb16(px, false))),
-        PixelFormat::PixelFormat16bppRGB565 => map_pixels(plane, 2, |px| Some(rgb16(px, true))),
-        PixelFormat::PixelFormat32bppRGB101010 => map_pixels(plane, 4, rgb101010),
-        _ if info.bit_depth() == BitDepthBits::Eight => {
-            unpack_channels(plane, &info, 1, |s| s[0], |s| s[0])
-        }
-        _ if info.bit_depth() == BitDepthBits::Sixteen => {
+    let mut rgba = match info.depth {
+        SampleDepth::Bit1 => unpack_monochrome(&pixels, width, height, stride),
+        SampleDepth::Rgb555 => map_pixels(plane, 2, |px| Some(rgb16(px, false))),
+        SampleDepth::Rgb565 => map_pixels(plane, 2, |px| Some(rgb16(px, true))),
+        SampleDepth::Rgb101010 => map_pixels(plane, 4, rgb101010),
+        SampleDepth::Eight => unpack_channels(plane, &info, 1, |s| s[0], |s| s[0]),
+        SampleDepth::Sixteen => {
             let to_u8 =
                 |s: &[u8]| ((u32::from(u16::from_le_bytes([s[0], s[1]])) + 128) / 257) as u8;
             unpack_channels(plane, &info, 2, to_u8, to_u8)
         }
-        _ if info.bit_depth() == BitDepthBits::ThirtyTwoF
-            && matches!(info.color_format(), ColorFormat::RGB | ColorFormat::YOnly) =>
-        {
+        SampleDepth::ThirtyTwoF if matches!(info.color, Color::Rgb | Color::Luma) => {
             let value = |s: &[u8]| f32::from_le_bytes([s[0], s[1], s[2], s[3]]);
             // scRGB is linear and may exceed 1.0. Reinhard keeps HDR highlights visible.
             let tone_map = |s: &[u8]| {
@@ -655,7 +656,7 @@ fn decode_jpeg_xr(data: &[u8]) -> Option<DynamicImage> {
         _ => None,
     }?;
 
-    if info.premultiplied_alpha() {
+    if info.premultiplied_alpha {
         unpremultiply_rgba(&mut rgba);
     }
 
@@ -749,34 +750,39 @@ fn unpack_channels(
     color: impl Fn(&[u8]) -> u8,
     alpha: impl Fn(&[u8]) -> u8,
 ) -> Option<Vec<u8>> {
-    use jpegxr::ColorFormat;
-    let channels = info.channels();
+    use jpegxr::Color;
+    let channels = info.channels;
     if channels == 0 || channels > 5 {
         return None;
     }
-    let bytes_per_pixel = info.bits_per_pixel().checked_add(7)? / 8;
+    let bytes_per_pixel = info.bits_per_pixel.checked_add(7)? / 8;
     map_pixels(plane, bytes_per_pixel, |px| {
         let channel = |index: usize| px.get(index * unit..(index + 1) * unit);
         let c = |index: usize| channel(index).map(&color);
-        Some(match info.color_format() {
-            ColorFormat::YOnly => {
+        Some(match info.color {
+            Color::Luma => {
                 let y = c(0)?;
-                [y, y, y, 255]
+                let a = if info.has_alpha && channels >= 2 {
+                    channel(1).map(&alpha)?
+                } else {
+                    255
+                };
+                [y, y, y, a]
             }
-            ColorFormat::RGB if channels >= 3 => {
-                let (r, b) = if info.bgr() { (2, 0) } else { (0, 2) };
-                let a = if info.has_alpha() {
+            Color::Rgb if channels >= 3 => {
+                let (r, b) = if info.bgr { (2, 0) } else { (0, 2) };
+                let a = if info.has_alpha {
                     channel(channels - 1).map(&alpha)?
                 } else {
                     255
                 };
                 [c(r)?, c(1)?, c(b)?, a]
             }
-            ColorFormat::CMYK if channels >= 4 => {
+            Color::Cmyk if channels >= 4 => {
                 let k = 255 - u16::from(c(3)?);
                 let convert =
                     |component: u8| (((255 - u16::from(component)) * k + 127) / 255) as u8;
-                let a = if info.has_alpha() && channels >= 5 {
+                let a = if info.has_alpha && channels >= 5 {
                     channel(4).map(&alpha)?
                 } else {
                     255
@@ -1324,28 +1330,69 @@ mod tests {
 
     #[test]
     fn jpeg_xr_decoder_releases_after_failed_initialization() {
-        // Workspace-crate guard for the vendored decoder-ownership fix. The
-        // counters observe C allocation and Release calls, so reverting the
-        // error-path ownership cannot silently pass this test.
-        let (created_before, released_before) = jpegxr::decoder_counts();
-        let result = jpegxr::ImageDecode::with_reader(std::io::Cursor::new([0u8; 2]));
-        assert!(matches!(result, Err(jpegxr::JXRError::UnsupportedFormat)));
-        let (created_after, released_after) = jpegxr::decoder_counts();
+        // Iris-owned accounting guard: the facade counts both parse and decode
+        // sessions, including the failure path, so an invalid header cannot
+        // leave unfinished work behind. Released jxr owns its own Rust
+        // allocations; there is no C decoder to Release any more.
+        let (started_before, finished_before) = jpegxr::decoder_counts();
+        let result = jpegxr::Preview::parse(&[0u8; 2]);
+        assert!(result.is_err(), "invalid input must fail closed");
+        let (started_after, finished_after) = jpegxr::decoder_counts();
         assert!(
-            created_after > created_before,
-            "invalid input did not allocate a C decoder"
+            started_after > started_before,
+            "invalid input did not start a counted session"
         );
         assert_eq!(
-            created_after - created_before,
-            released_after - released_before,
-            "decoder allocated during failed initialization was not released"
+            started_after - started_before,
+            finished_after - finished_before,
+            "session started during failed initialization was not finished"
         );
     }
 
     #[test]
-    fn jxr_sample_still_decodes_under_the_cap() {
-        let sample = include_bytes!("../../../vendor/jpegxr/samples/panel-hdr.jxr");
-        assert!(decode_bytes(sample).is_some());
+    fn jxr_sample_fixture_decodes_to_pinned_thumbnails() {
+        use sha2::{Digest, Sha256};
+        let hex = |bytes: &[u8]| {
+            Sha256::digest(bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        let sample = include_bytes!("../tests/fixtures/panel-hdr.jxr");
+        assert_eq!(sample.len(), 17_287);
+        assert_eq!(
+            hex(sample),
+            "ea358a1d7d69ae1119bb6c99aa51717bc0995ae3dfdcf94fec3ca8bc85ed0b85"
+        );
+        let decoded = decode_bytes(sample)
+            .expect("JPEG XR fixture preview")
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (3440, 1440));
+        assert_eq!(
+            hex(decoded.as_raw()),
+            "3f576a7860eea7bd3a9bbfadef0743e4d0401f9732c000b0dc791afee0e758c6"
+        );
+        // These three hints were checked against the retired vendored decoder:
+        // released jxr produced byte-identical tone-mapped thumbnails.
+        for (hint, expected) in [
+            (
+                128usize,
+                "0a182a88ffcf20dcc892515a01db9af1a707814b982b9c21e1d9b3b4b203ceef",
+            ),
+            (
+                256usize,
+                "50305cea98c5f6e54be85caf11f04ca853e900d6582b7d14203d8b84677db855",
+            ),
+            (
+                1280usize,
+                "d2d11192862d5664fdda94938550b0f2dc645e1ad0eefeb54adc3e9042572e04",
+            ),
+        ] {
+            let thumbnail = image::DynamicImage::ImageRgba8(decoded.clone())
+                .thumbnail(hint as u32, hint as u32)
+                .to_rgba8();
+            assert_eq!(hex(thumbnail.as_raw()), expected, "thumbnail hint {hint}");
+        }
     }
 
     #[test]

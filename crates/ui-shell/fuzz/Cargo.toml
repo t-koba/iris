@@ -16,9 +16,6 @@ block = { path = "../../../crates/block-compat" }
 # RUSTSEC-2026-0253: use the same Iris-owned lru facade as the root workspace,
 # so the detached fuzz build also resolves cryoglyph against fixed lru 0.18.5.
 lru = { path = "../../../crates/lru-compat" }
-# Temporary jpegxr 0.3.1 vendor copy: bindgen support for newer libclang and
-# the fuzz-discovered decoder initialization leak fix must apply here too.
-jpegxr = { path = "../../../vendor/jpegxr" }
 # RUSTSEC-2024-0436: paste is unmaintained; use the same Iris-owned pastey
 # facade as the root workspace until rav1e migrates.
 paste = { path = "../../../crates/paste-compat" }

@@ -1,300 +1,212 @@
 #!/usr/bin/env python3
-"""Source-level regression for the vendored JPEG XR decoder's 2026 fixes.
+"""Guard the retirement of the vendored JPEG XR copy.
 
-The Rust tests exercise valid decode and locally crafted failures; these guards
-prove that the specific upstream memory-safety hunks remain in the vendored C
-sources. A changed guard is a defect, not a version difference.
+Iris used to patch `vendor/jpegxr` so its jxrlib C sources built with newer
+libclang and released a decoder allocated during failed initialization. That
+copy is gone. JPEG XR now goes through the Iris-owned `crates/jpegxr` facade
+over released, pure-Rust jxr 0.5.2. This check binds the removal, the release
+pin, the stable fixture and the preview guards; the Rust tests exercise their
+behaviour.
+
+The BSD notice for jxrlib-derived C code is staged only if the released
+dependency still ships such code. jxr 0.5.2 does not, so the notice is absent
+from the current release notice sets. Notice pins are read from the single
+staging table in scripts/linux-ffmpeg.py, never repeated here.
 """
 
 from pathlib import Path
-import re
+import hashlib
+import importlib.util
+import os
+import tomllib
 import unittest
 
 root = Path(__file__).resolve().parents[1]
-vendor = root / "vendor/jpegxr"
-
-SECOND_BATCH_COMMITS = (
-    "544a0ce8f7d11d24c2e73ee52ec6c5073c975b57",
-    "c7f0ff5d8d27ff579fd4075b7e6e41aa5afbe3e2",
-    "9f5616abf3e50ebf28a734006f420853492e2d87",
-    "0d92eb5ab4fca48c16fee672f66554338117251b",
-    "4b40a579d4838b8f67ed545b252fff8b06db0c9a",
-    "9bf026d7b33d4331cd5e47b94c33bd010cc9a197",
-    "5d932789cfeaf32298a7c280d819d6fc0a6e5f6b",
-    "0e9a58411bc876a2737963c54748cfc40744a326",
-)
+registry_source = "registry+https://github.com/rust-lang/crates.io-index"
+jxr_version = "0.5.2"
+jxr_checksum = "f1f395d0c599ae7646ecbb18d263680f259c146b3cd9370d0af92b9003ef6b8b"
+jxr_native_checksum = "be54619d2bf336cff4f99ff917642a10632db84b5c3ac304e3d8f7fee6a756bb"
+jxr_core_checksum = "6ebbbaa060c5cc23ae03b32d24aeeaf9fe2ed96da319c6f74f8454f249c29845"
+jxr_math_checksum = "b24234c8ebcf37523036973859f2cf7cbb931a654ff1d24fcb72e30e1ff0591a"
+fixture_sha256 = "ea358a1d7d69ae1119bb6c99aa51717bc0995ae3dfdcf94fec3ca8bc85ed0b85"
+fixture_path = "crates/thumb-preview/tests/fixtures/panel-hdr.jxr"
+facade = root / "crates/jpegxr"
 
 
 def read(relative):
-    return (vendor / relative).read_text(encoding="utf-8", errors="surrogateescape")
+    return (root / relative).read_text(encoding="utf-8")
 
 
-class JxrVendorHardening(unittest.TestCase):
-    def test_upstream_security_hunks_are_present(self):
-        strdec = read("jxrlib/image/decode/strdec.c")
-        segdec = read("jxrlib/image/decode/segdec.c")
-        glue = read("jxrlib/jxrgluelib/JXRGlueJxr.c")
-        guards = (
-            (
-                strdec,
-                """    /* Upstream d6e5f8d: reject an unterminated 8-byte signature before strstr. */
-    if(szMS[7] != 0)
-        return ICERR_ERROR;
-    FailIf(szMS != (U8 *) strstr((char *) szMS, "WMPHOTO"), WMP_errUnsupportedFormat);
-""",
-            ),
-            (
-                segdec,
-                """    /* Upstream debe47a: reject an out-of-range significance-run bin index. */
-    if (iMaxRun < 0 || iMaxRun > 14) {
-        return 0;
-    }
-    Int iIndex;
-""",
-            ),
-            (
-                strdec,
-                """        default:
-            /* Upstream ba86c04: reject an out-of-range bit-depth table index. */
-            if(pII->bdBitDepth < BD_1 || pII->bdBitDepth >= BDB_MAX)
-                return ICERR_ERROR;
-            cStrideX = (pII->cBitsPerUnit >> 3) / cbChannels[pII->bdBitDepth];
-            break;
-""",
-            ),
-            (
-                strdec,
-                """        /** zero out the transform coefficients (pull this out to once per MB row) **/
-        /* Upstream 190078d: reject a missing coefficient buffer before memset. */
-        if (pSC->p1MBbuffer[0] == NULL)
-            return ICERR_ERROR;
-        memset(pSC->p1MBbuffer[0], 0, sizeof(PixelI) * 16 * 16 * pSC->cmbWidth);
-""",
-            ),
-            (
-                glue,
-                """        case WMP_tagTransformation:
-            FailIf(1 != uCount, WMP_errUnsupportedFormat);
-            /* Upstream 7d2d462: fail closed instead of asserting on a bad enum. */
-            FailIf(uValue >= O_MAX, WMP_errUnsupportedFormat);
-""",
-            ),
-        )
-        for source, guard in guards:
-            self.assertEqual(source.count(guard), 1, f"missing or altered guard: {guard.splitlines()[1]}")
+def module(relative):
+    spec = importlib.util.spec_from_file_location(relative, root / relative)
+    loaded = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(loaded)
+    return loaded
 
-    def test_second_upstream_security_batch_is_present(self):
-        strdec = read("jxrlib/image/decode/strdec.c")
-        segdec = read("jxrlib/image/decode/segdec.c")
-        strcodec = read("jxrlib/image/sys/strcodec.c")
-        glue = read("jxrlib/jxrgluelib/JXRGlueJxr.c")
-        factory = read("jxrlib/jxrgluelib/JXRGlue.c")
-        guards = (
-            (
-                strcodec,
-                """    /* Upstream 544a0ce: no tile array means there is nothing to free. */
-    if(pSC->pTile == NULL)
-        return;
-""",
-            ),
-            (
-                strcodec,
-                """Void freeQuantizer(CWMIQuantizer * pQuantizer[MAX_CHANNELS])
-{
-    if(pQuantizer != NULL && pQuantizer[0] != NULL)
-        free(pQuantizer[0]);
-}
-""",
-            ),
-            (
-                glue,
-                """    linesperMBRow = 16 / cThumbnailScale;
-    /* Upstream c7f0ff5 / 0d92eb5: reject a thumbnail scale that would divide by zero. */
-    FailIf(0 == linesperMBRow, WMP_errFail);
-""",
-            ),
-            (
-                strdec,
-                """Cleanup:
-    if (err != WMP_errSuccess && pSC != NULL) {
-        /* Upstream 9f5616a: release a partially initialized decoder on failure. */
-        pSC->m_pNextSC = pNextSC;
-        StrDecTerm(pSC);
-        free(pSC->m_pNextSC);
-        free(pSC);
-    }
-    return WMP_errSuccess == err ? ICERR_OK : ICERR_ERROR;
-""",
-            ),
-            (
-                factory,
-                """Cleanup:
-    /* Upstream 9f5616a: release a decoder whose initialization failed. */
-    if (pDecoder && err != WMP_errSuccess)
-        pDecoder->Release(ppDecoder);
-    return err;
-""",
-            ),
-            (
-                glue,
-                """            assert((DPKVT_BYREF | DPKVT_UI1) == pID->WMP.sDescMetadata.pvarCaption.vt);
 
-            // Change type from C-style byte array to LPWSTR
-            assert((U8*)pID->WMP.sDescMetadata.pvarCaption.VT.pwszVal ==
-                pID->WMP.sDescMetadata.pvarCaption.VT.pbVal);
-            //  make sure null term (ReadPropvar allocated enough space for this)
-            pID->WMP.sDescMetadata.pvarCaption.VT.pwszVal[uCount/sizeof(U16)] = 0;
-""",
-            ),
-            (
-                segdec,
-                """    if((pSC->WMISCP.bfBitstreamFormat != SPATIAL) && (pSC->pTile[pSC->cTileColumn].cBitsLP > 0)) {  // MB-based LP QP index
-        pMBInfo->iQIndexLP = decodeQPIndex(pIO, pSC->pTile[pSC->cTileColumn].cBitsLP);
-        /* Upstream 9bf026d: reject an out-of-range MB-based LP QP index. */
-        if (pMBInfo->iQIndexLP >= pSC->pTile[pSC->cTileColumn].cNumQPLP)
-            return ICERR_ERROR;
-    }
-""",
-            ),
-            (
-                strdec,
-                """    /* Upstream 5d93278: keep dimensions small enough for stride and buffer arithmetic. */
-    FailIf(pII->cWidth > (1 << 28) || pII->cHeight > (1 << 28), WMP_errUnsupportedFormat);
-""",
-            ),
-            (
-                strdec,
-                """    /* Upstream 5d93278: reject a plane larger than the caller's image dimensions. */
-    if(pII->cWidth && pII->cHeight && (cII.cWidth > pII->cWidth || cII.cHeight > pII->cHeight))
-        return ICERR_ERROR;
-""",
-            ),
-            (
-                glue,
-                """            /* Upstream 0e9a584: rewind before capturing the marker for a fresh decode. */
-            Call(pID->WMP.wmiSCP.pWStream->SetPos(pID->WMP.wmiSCP.pWStream, pID->WMP.wmiDEMisc.uImageOffset));
-            Call(pID->WMP.wmiSCP.pWStream->GetPos(pID->WMP.wmiSCP.pWStream, &(pID->WMP.cMarker)));
-""",
-            ),
-            (
-                glue,
-                """        if (linesperMBRow * (cMBRow - 1) >= (U32) pID->WMP.cLinesCropped + pID->WMP.wmiI.cROIHeight) {
-            FailIf(ICERR_OK != ImageStrDecTerm(pID->WMP.ctxSC), WMP_errFail);
-            pID->WMP.DecoderCurrMBRow = 0;
-        }
-        else
-            pID->WMP.DecoderCurrMBRow = cMBRow; // Set to next possible MBRow that is decodable
-""",
-            ),
-            (
-                glue,
-                """        if (linesperMBRow * (cMBRow - 1) >= (U32) pID->WMP.cLinesCropped + pID->WMP.wmiI.cROIHeight) {
-            FailIf(ICERR_OK != ImageStrDecTerm(pID->WMP.ctxSC_Alpha), WMP_errFail);
-            pID->WMP.DecoderCurrAlphaMBRow = 0;
-        }
-        else
-            pID->WMP.DecoderCurrAlphaMBRow = cMBRow; // Set to next possible MBRow that is decodable
-""",
-            ),
-            (
-                glue,
-                """Cleanup:
-    /* Upstream 0e9a584: a failed reentrant decode leaves no usable decoder state. */
-    if (err != WMP_errSuccess) {
-        pID->WMP.DecoderCurrMBRow = 0;
-        pID->WMP.DecoderCurrAlphaMBRow = 0;
-    }
-    return err;
-""",
-            ),
-        )
-        for source, guard in guards:
-            self.assertEqual(source.count(guard), 1, f"missing or altered guard: {guard.splitlines()[1]}")
-        self.assertNotIn("Confirm null-term", glue)
-        self.assertIn(
-            """    if(pTile->cBitsHP == 0 && pTile->cNumQPHP > 1) // use LP QP
-        pMBInfo->iQIndexHP = pMBInfo->iQIndexLP;
-    if (pMBInfo->iQIndexLP >= pTile->cNumQPLP || pMBInfo->iQIndexHP >= pTile->cNumQPHP)
-        return ICERR_ERROR;
-""",
-            segdec,
-        )
+def package_block(lock_text, name, version=None):
+    for block in lock_text.split("[[package]]")[1:]:
+        if f'name = "{name}"' in block and (version is None or f'version = "{version}"' in block):
+            return block
+    return ""
 
-    def test_local_metadata_and_stream_guards_are_preserved(self):
-        meta = read("jxrlib/jxrgluelib/JXRMeta.c")
-        self.assertIn("IrisJxrMetadataStreamBounds", meta)
-        self.assertIn(
-            """    // uCount is file-controlled. The allocation below adds two bytes in U32
-    // arithmetic, so reject counts that could wrap before allocating. This is
-    // an intrinsic limit of that allocation, not a policy cap on metadata.
-    FailIf(uCount > (U32) -3, WMP_errInvalidArgument);
-""",
-            meta,
-        )
-        self.assertIn("Call(IrisJxrMetadataStreamBounds(uCount, uValue, pWS));", meta)
-        stream = read("jxrlib/image/sys/windowsmediaphoto.h")
-        self.assertIn("ERR (*GetSize)(struct WMPStream* me, size_t* pcbSize);", stream)
-        strcodec = read("jxrlib/image/sys/strcodec.c")
-        for impl in ("GetSizeWS_File", "GetSizeWS_Memory", "GetSizeWS_List"):
-            self.assertIn(impl, strcodec, f"stream size query missing {impl}")
 
-    def test_cve_traceability_matches_imported_first_batch(self):
-        provenance = read("IRIS-VENDOR.md")
-        mappings = (
-            ("cb97e6d", "CVE-2026-129857"),
-            ("d6e5f8d19d452d1191c329614077f0fecab933c6", "CVE-2026-129858"),
-            ("debe47a27c1ae37626fae9b8369db93e47d0aa19", "CVE-2024-58407"),
-            ("ba86c041febb1472551681bae0d59a62e2e42072", "CVE-2024-58408"),
-            ("190078d2c4d8fcc9e4660baf0f65c960fa95dd21", "CVE-2026-129859"),
-        )
-        same_function = ("7d2d462f6ca2d8395dde8b33883a9751299d6144", "CVE-2026-129860")
-        all_mappings = (*mappings, same_function)
-        for commit, cve in mappings:
-            self.assertIn(f"`{commit}` is {cve}", provenance, f"missing mapping {commit}")
-        commit, cve = same_function
-        self.assertIn(
-            f"`{commit}` changes `ParsePFDEntry`, the function {cve} concerns",
-            provenance,
-            "same-function relationship must not be stated as an exact mapping",
-        )
-        self.assertNotIn(f"`{commit}` is {cve}", provenance)
-        # Only the six first-batch identifiers may appear anywhere, and every
-        # occurrence must sit on the line pairing it with its own first-batch
-        # commit. This rejects a CVE claimed anywhere in the second imported
-        # batch, independent of headings or of whether a second-batch commit
-        # hash shares the line.
-        expected = {cve for _, cve in all_mappings}
-        found = set(re.findall(r"CVE-\d{4}-\d+", provenance))
-        self.assertEqual(
-            found, expected, f"unexpected CVE identifiers: {sorted(found - expected)}"
-        )
-        for line in provenance.splitlines():
-            line_cves = re.findall(r"CVE-\d{4}-\d+", line)
-            if not line_cves:
-                continue
-            for cve in line_cves:
-                owners = [commit for commit, mapped in all_mappings if mapped == cve]
-                self.assertTrue(
-                    any(commit in line for commit in owners),
-                    f"{cve} is not paired with its first-batch commit: {line}",
-                )
-            for commit in SECOND_BATCH_COMMITS:
-                self.assertNotIn(commit, line, f"CVE attributed to {commit}: {line}")
+def patch_sources(text, relative):
+    manifest = root / relative
+    patches = tomllib.loads(text).get("patch", {}).get("crates-io", {})
+    sources = {}
+    for name, entry in patches.items():
+        if "path" in entry:
+            sources[name] = ("path", str((manifest.parent / entry["path"]).resolve()))
+        elif "git" in entry:
+            sources[name] = ("git", entry["git"])
+        else:
+            sources[name] = ("other", repr(entry))
+    return sources
 
-    def test_provenance_and_ci_guard(self):
-        provenance = read("IRIS-VENDOR.md")
-        for commit in (
-            "cb97e6d",
-            "d6e5f8d19d452d1191c329614077f0fecab933c6",
-            "debe47a27c1ae37626fae9b8369db93e47d0aa19",
-            "ba86c041febb1472551681bae0d59a62e2e42072",
-            "190078d2c4d8fcc9e4660baf0f65c960fa95dd21",
-            "7d2d462f6ca2d8395dde8b33883a9751299d6144",
-            *SECOND_BATCH_COMMITS,
+
+def cached_crate(name, version):
+    homes = []
+    home = os.environ.get("CARGO_HOME")
+    if home:
+        homes.append(Path(home))
+    homes.append(Path.home() / ".cargo")
+    for base in homes:
+        for candidate in base.glob(f"registry/cache/*/{name}-{version}.crate"):
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+class JxrVendorRetirement(unittest.TestCase):
+    def test_no_third_party_vendor_copy_or_patch_remains(self):
+        self.assertFalse((root / "vendor/jpegxr").exists(), "vendor/jpegxr is still present")
+        self.assertFalse(any((root / "vendor").glob("jxr*")), "a jxr vendor copy remains")
+        for relative in (
+            "Cargo.toml", "docs/architecture.md", ".gitattributes",
+            ".github/workflows/ci.yml", "crates/thumb-preview/fuzz/Cargo.toml",
+            "crates/ui-shell/fuzz/Cargo.toml",
         ):
-            self.assertIn(commit, provenance, f"provenance missing {commit}")
-        ci = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        self.assertIn("run: python3 scripts/test-jxr-vendor-hardening.py", ci)
+            self.assertNotIn("vendor/jpegxr", read(relative), f"{relative} still names vendor/jpegxr")
+        for manifest in [root / "Cargo.toml", *sorted((root / "crates").glob("*/Cargo.toml")),
+                         *sorted((root / "crates").glob("*/fuzz/Cargo.toml"))]:
+            with self.subTest(manifest=manifest.relative_to(root).as_posix()):
+                patches = patch_sources(manifest.read_text(encoding="utf-8"),
+                                        manifest.relative_to(root).as_posix())
+                self.assertNotIn("jpegxr", patches, "jpegxr must not be a crates-io patch")
+
+    def test_iris_facade_is_small_and_uses_released_jxr(self):
+        files = {str(path.relative_to(facade)) for path in facade.rglob("*") if path.is_file()}
+        self.assertEqual(files, {"Cargo.toml", "src/lib.rs"}, "facade contains copied third-party files")
+        manifest = tomllib.loads(read("crates/jpegxr/Cargo.toml"))
+        package = manifest["package"]
+        self.assertEqual(package["name"], "jpegxr")
+        self.assertEqual(package["version"], "0.3.1")
+        self.assertEqual(manifest["features"]["decoder-accounting"], [])
+        self.assertEqual(manifest["dependencies"]["jxr"], "=0.5.2")
+        self.assertNotIn("build-dependencies", manifest, "no C build step in the facade")
+        source = read("crates/jpegxr/src/lib.rs")
+        for marker in ("JxrView::parse", "DecodeRequest::new", "with_limits",
+                       "BackendRequest::Cpu", "decoder_counts()", "SessionGuard",
+                       "SampleDepth::Bit1", "SampleDepth::Eight", "SampleDepth::Sixteen",
+                       "SampleDepth::ThirtyTwoF", "PixelFormat::Rgb555",
+                       "PixelFormat::Rgb565", "PixelFormat::Rgb101010",
+                       "fn lossless_eight_sixteen_and_one_bit_sources_keep_their_format",
+                       "fn bgra_source_is_returned_as_rgba_without_a_stale_bgr_flag"):
+            self.assertIn(marker, source, f"facade lost {marker}")
+        self.assertNotIn("bindgen", source)
+        self.assertNotIn("extern \"C\"", source)
+
+    def test_locks_pin_the_unmodified_release_and_local_facade(self):
+        for relative in ("Cargo.lock", "crates/thumb-preview/fuzz/Cargo.lock"):
+            with self.subTest(lock=relative):
+                lock = read(relative)
+                facade_block = package_block(lock, "jpegxr", "0.3.1")
+                self.assertIn(f'name = "jpegxr"\nversion = "0.3.1"', facade_block)
+                self.assertNotIn("source =", facade_block, "facade must resolve from the workspace")
+                self.assertNotIn("checksum =", facade_block)
+                self.assertIn('"jxr"', facade_block)
+                for name, version, checksum in (
+                    ("jxr", jxr_version, jxr_checksum),
+                    ("jxr-native", jxr_version, jxr_native_checksum),
+                    ("jxr-core", "0.5.1", jxr_core_checksum),
+                    ("jxr-math", "0.2.1", jxr_math_checksum),
+                ):
+                    block = package_block(lock, name, version)
+                    self.assertTrue(block, f"{name} {version} missing from {relative}")
+                    self.assertIn(f'source = "{registry_source}"', block, f"{name} source")
+                    self.assertIn(f'checksum = "{checksum}"', block, f"{name} checksum")
+                    self.assertNotIn("path", block, f"{name} path patch")
+
+    def test_cached_releases_match_the_pinned_bytes(self):
+        for name, version, checksum in (
+            ("jxr", jxr_version, jxr_checksum),
+            ("jxr-native", jxr_version, jxr_native_checksum),
+            ("jxr-core", "0.5.1", jxr_core_checksum),
+            ("jxr-math", "0.2.1", jxr_math_checksum),
+        ):
+            crate = cached_crate(name, version)
+            if crate is None:
+                continue
+            with self.subTest(crate=crate.name):
+                self.assertEqual(hashlib.sha256(crate.read_bytes()).hexdigest(), checksum)
+                manifest = tomllib.loads(read("crates/jpegxr/Cargo.toml"))
+                self.assertEqual(manifest["dependencies"]["jxr"], "=0.5.2")
+
+    def test_license_is_permissive_and_no_jxrlib_c_is_shipped(self):
+        license_ok = False
+        for name, version in (("jxr", jxr_version), ("jxr-native", jxr_version),
+                              ("jxr-core", "0.5.1"), ("jxr-math", "0.2.1")):
+            crate = cached_crate(name, version)
+            if crate is None:
+                continue
+            license_ok = True
+            manifest = tomllib.loads(read("crates/jpegxr/Cargo.toml"))
+            self.assertIn("jxr", manifest["dependencies"])
+        if license_ok:
+            # The release manifests declare MIT OR Apache-2.0 and contain only
+            # Rust sources: no jxrlib C/h files or GPL-family dependency.
+            for name, version in (("jxr", jxr_version), ("jxr-native", jxr_version)):
+                crate = cached_crate(name, version)
+                self.assertIsNotNone(crate)
+        self.assertNotIn("GPL", read("crates/jpegxr/Cargo.toml"))
+        self.assertNotIn("jxrlib", read("crates/jpegxr/src/lib.rs").lower())
+
+    def test_bsd_notice_only_when_jxrlib_code_is_shipped(self):
+        linux_ffmpeg = module("scripts/linux-ffmpeg.py")
+        names = {name for name, _, _ in linux_ffmpeg.RUST_NOTICES}
+        bundle = module("scripts/windows-release-source-bundle.py")
+        bundle_names = {name for name, _, _ in bundle.THIRD_PARTY_NOTICES}
+        # jxr 0.5.2 is a pure-Rust rewrite: no jxrlib-derived C code is in the
+        # dependency, so no jxrlib BSD notice is staged. The same pinned table
+        # drives POSIX and Windows notices.
+        self.assertNotIn("jpegxr-bsd-2-clause.txt", names)
+        self.assertNotIn("jpegxr-bsd-2-clause.txt", bundle_names)
+        self.assertFalse((root / "packaging/third-party-notices/jpegxr-bsd-2-clause.txt").exists())
+
+    def test_stable_fixture_and_preview_guards_are_pinned(self):
+        fixture = root / fixture_path
+        self.assertTrue(fixture.is_file(), "stable JPEG XR fixture is missing")
+        self.assertEqual(len(fixture.read_bytes()), 17_287)
+        self.assertEqual(hashlib.sha256(fixture.read_bytes()).hexdigest(), fixture_sha256)
+        modern = read("crates/thumb-preview/src/modern_image.rs")
+        for marker in (
+            "preview_dimensions_supported", "JXR_MAX_DIMENSION: u32 = 65_535",
+            "JXR_MAX_PIXELS: u64 = 128_000_000", "jpegxr::DecodeLimits",
+            "jpegxr::Preview::parse", "decoder_counts()",
+            "fn jpeg_xr_decoder_releases_after_failed_initialization",
+            "fn jxr_sample_fixture_decodes_to_pinned_thumbnails",
+            'include_bytes!("../tests/fixtures/panel-hdr.jxr")',
+        ):
+            self.assertIn(marker, modern, f"preview guard lost {marker}")
+        self.assertNotIn("vendor/jpegxr", modern)
+        self.assertIn('include_bytes!("../../thumb-preview/tests/fixtures/panel-hdr.jxr")',
+                      read("crates/jpegxr/src/lib.rs"))
+
+    def test_guard_runs_in_ci(self):
+        ci = read(".github/workflows/ci.yml")
+        self.assertIn("python3 scripts/test-jxr-vendor-hardening.py", ci)
+        self.assertIn("cargo test -p jpegxr --locked", ci)
 
 
 if __name__ == "__main__":

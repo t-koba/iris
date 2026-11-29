@@ -7,10 +7,12 @@ vendored, patched or statically linked. This checks that every Cargo.lock
 pinning either crate (including the detached Windows prototype workspace) pins
 the unmodified crates.io crates by checksum, that no in-repo copy or path patch
 remains, and that the Rust TLM/SOT guard and its tests remain wired into CI. It
-also checks that the verbatim upstream BSD-2-Clause notice, the font notices,
-the SPDX MIT notice for the pinned `block` fork, the packaged cryoglyph license
-texts and the verbatim jpegxr vendored license text reach the Linux, macOS and
-Windows release notice sets with unchanged bytes. This is
+also checks that the font notices, the SPDX MIT notice for the pinned `block`
+fork and the packaged cryoglyph license texts reach the Linux, macOS and Windows
+release notice sets with unchanged bytes. The notice pins come from the single
+`scripts/linux-ffmpeg.py::RUST_NOTICES` table. JPEG XR moved from a vendored
+jxrlib copy to released jxr 0.5.2, so its jxrlib BSD notice is no longer staged.
+This is
 configuration evidence, not execution evidence: it does not establish that an
 advisory proof of concept was reproduced or that a particular input is safe.
 """
@@ -55,6 +57,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 """
+
+
+def load_module(relative):
+    spec = importlib.util.spec_from_file_location(relative, root / relative)
+    loaded = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(loaded)
+    return loaded
 
 
 def read(relative):
@@ -180,51 +189,46 @@ class Jpeg2kRegistryRoute(unittest.TestCase):
         self.assertNotIn("vendor/openjpeg-sys", read("docs/architecture.md"))
 
 
+class JxrReleaseRoute(unittest.TestCase):
+    """JPEG XR must use released jxr, never a third-party vendor copy."""
+
+    def test_no_vendor_copy_or_patch(self):
+        self.assertFalse((root / "vendor/jpegxr").exists())
+        self.assertFalse(any((root / "vendor").glob("jxr*")))
+        guard = load_module("scripts/test-jxr-vendor-hardening.py")
+        for relative, text in guard.patch_sources(read("Cargo.toml"), "Cargo.toml").items():
+            self.assertNotEqual(relative, "jpegxr")
+        manifests = [root / "Cargo.toml", *sorted((root / "crates").glob("*/fuzz/Cargo.toml"))]
+        for manifest in manifests:
+            relative = manifest.relative_to(root).as_posix()
+            self.assertNotIn("jpegxr", guard.patch_sources(manifest.read_text(), relative))
+        for name, version, checksum in (
+            ("jxr", guard.jxr_version, guard.jxr_checksum),
+            ("jxr-native", guard.jxr_version, guard.jxr_native_checksum),
+        ):
+            block = package_block(read("Cargo.lock"), name)
+            self.assertIn(f'version = "{version}"', block)
+            self.assertIn(f'source = "{registry_source}"', block)
+            self.assertIn(f'checksum = "{checksum}"', block)
+
+
 class ReleaseNoticeSet(unittest.TestCase):
     """The pinned notice bytes reach every shipped notice set."""
 
     name = "openjpeg2-pure-rs-license.txt"
     sha256 = "a6af136f3e15038a666b61f376612a07d9a4e48cb7c01adbf3e33b3f14ab49b6"
     vendored = "packaging/third-party-notices/openjpeg2-pure-rs-license.txt"
-    notices = (
-        (name, vendored, sha256),
-        ("noto-sans-cjk-jp-OFL.txt",
-         "packaging/third-party-notices/noto-sans-cjk-jp-OFL.txt",
-         "1c05c68c34f9708415aada51f17e1b0092d2cea709bf4a94cd38114f9e73d7d9"),
-        ("material-symbols-apache-2.0.txt",
-         "packaging/third-party-notices/material-symbols-apache-2.0.txt",
-         "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd"),
-        ("block-mit.txt", "packaging/third-party-notices/block-mit.txt",
-         "c03279ae97d85e23e2431cd9d949f7f95a8655bd0ba8d70a20685b79ef0c1afb"),
-        ("cryoglyph-mit.txt",
-         "packaging/third-party-notices/cryoglyph-mit.txt",
-         "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"),
-        ("cryoglyph-apache-2.0.txt",
-         "packaging/third-party-notices/cryoglyph-apache-2.0.txt",
-         "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"),
-        ("cryoglyph-zlib.txt",
-         "packaging/third-party-notices/cryoglyph-zlib.txt",
-         "b3ec01ad0869c5c50937bc68780cd0bb44e235ad858dfa54a7a381dced9b115a"),
-        ("jpegxr-bsd-2-clause.txt",
-         "packaging/third-party-notices/jpegxr-bsd-2-clause.txt",
-         "f7a19d880e5c4cd98701970ae9550775b66fce292e7946b4af6a15f4887151d6"),
-    )
-    # The four appended notices keep their positions. cryoglyph is now used
-    # from crates.io with no vendored source, so its notice bytes are checked
-    # directly in packaging/third-party-notices; jpegxr remains vendored and
-    # its packaged notice must still match the upstream license file verbatim.
+    # One staging table defines the release notice set; do not repeat its pins.
+    notices = load_module("scripts/linux-ffmpeg.py").RUST_NOTICES
+    # The notices appended after the original four keep their positions.
     notice_sources = {
-        "packaging/third-party-notices/cryoglyph-mit.txt": "packaging/third-party-notices/cryoglyph-mit.txt",
-        "packaging/third-party-notices/cryoglyph-apache-2.0.txt": "packaging/third-party-notices/cryoglyph-apache-2.0.txt",
-        "packaging/third-party-notices/cryoglyph-zlib.txt": "packaging/third-party-notices/cryoglyph-zlib.txt",
-        "packaging/third-party-notices/jpegxr-bsd-2-clause.txt": "vendor/jpegxr/license.md",
+        relative: relative
+        for _, relative, _ in notices
+        if Path(relative).name.startswith("cryoglyph-")
     }
 
     def module(self, relative):
-        spec = importlib.util.spec_from_file_location(relative, root / relative)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module
+        return load_module(relative)
 
     def test_vendored_notice_is_the_pinned_upstream_license(self):
         data = (root / self.vendored).read_bytes()
@@ -252,6 +256,7 @@ class ReleaseNoticeSet(unittest.TestCase):
 
     def test_block_notice_is_spdx_mit_with_pinned_attribution(self):
         _, relative, sha256 = self.notices[3]
+        self.assertEqual(Path(relative).name, "block-mit.txt")
         data = (root / relative).read_bytes()
         self.assertEqual(hashlib.sha256(data).hexdigest(), sha256)
         self.assertTrue(data.endswith(SPDX_MIT_BODY.encode("utf-8")),
@@ -272,7 +277,7 @@ class ReleaseNoticeSet(unittest.TestCase):
         ffmpeg = self.module("scripts/linux-ffmpeg.py")
         bundle = self.module("scripts/windows-release-source-bundle.py")
         appended = self.notices[4:]
-        self.assertEqual(len(appended), 4)
+        self.assertEqual(len(appended), len(self.notice_sources))
         self.assertEqual({relative for _, relative, _ in appended},
                          set(self.notice_sources))
         for name, relative, sha256 in appended:

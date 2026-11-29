@@ -1,0 +1,15 @@
+[package]
+name = "jpegxr"
+version = "0.3.1"
+edition = "2021"
+description = "Iris-owned JPEG XR preview facade over released jxr 0.5.2."
+publish = false
+
+[features]
+# Kept so dependents that enabled the old vendored crate's accounting feature
+# keep building. Accounting is unconditional here: both successful and failed
+# decode attempts must be observable without a special build.
+decoder-accounting = []
+
+[dependencies]
+jxr = "=0.5.2"

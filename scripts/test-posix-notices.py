@@ -35,7 +35,7 @@ CASES = (("linux", "dir"), ("linux", "tar.gz"), ("macos", "dir"),
 DOCS = {"linux": "Iris.AppDir/usr/share/doc/iris/ffmpeg",
         "macos": "Iris.app/Contents/Resources/ffmpeg"}
 MISSING = "block-mit.txt"
-ALTERED = "jpegxr-bsd-2-clause.txt"
+ALTERED = "cryoglyph-zlib.txt"
 
 
 def sha256(data):

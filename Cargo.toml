@@ -24,6 +24,7 @@ members = [
     "crates/paste-compat",
     "crates/lru-compat",
     "crates/block-compat",
+    "crates/jpegxr",
     "crates/platform-integration",
     "crates/catalog",
     "crates/jobstore",
@@ -94,7 +95,7 @@ image = { version = "0.25", default-features = false, features = [
 avif-rust = "0.1.2"
 jpeg2k = { version = "0.11.0", default-features = false, features = ["image"] }
 openjp2 = { package = "openjpeg2-pure-rs", version = "0.1.1", default-features = false }
-jpegxr = "0.3.1"
+jpegxr = { path = "crates/jpegxr" }
 jxl-oxide = { version = "0.12.6", default-features = false, features = ["image"] }
 heif-oxide = "0.2.0"
 kamadak-exif = "=0.6.2"
@@ -160,9 +161,6 @@ block = { path = "crates/block-compat" }
 # under the 0.16 version unmodified cryoglyph 0.1.0 requires, so no third-party
 # source is vendored. Revisit when cryoglyph requires lru>=0.18.2 directly.
 lru = { path = "crates/lru-compat" }
-# Temporary jpegxr 0.3.1 vendor copy: update bindgen for newer libclang and
-# release the C decoder when initialization fails (the fuzz-discovered leak).
-jpegxr = { path = "vendor/jpegxr" }
 # RUSTSEC-2024-0436: paste is unmaintained; a small Iris-owned facade re-exports
 # maintained pastey 0.1.1 under the paste name until rav1e migrates.
 paste = { path = "crates/paste-compat" }

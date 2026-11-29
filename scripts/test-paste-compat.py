@@ -41,10 +41,10 @@ class PasteFacade(unittest.TestCase):
         for relative in ("Cargo.toml", "docs/architecture.md", ".gitattributes", ".github/workflows/ci.yml"):
             self.assertNotIn("vendor/paste", read(relative), f"{relative} still names vendor/paste")
         self.assertNotIn("vendor/paste", patch_section())
-        # jpegxr is the only remaining vendored copy; block and lru use a
-        # public fork and an Iris-owned facade instead.
-        self.assertIn('jpegxr = { path = "vendor/jpegxr" }', patch_section())
-        self.assertTrue((root / "vendor/jpegxr").is_dir(), "vendor/jpegxr is missing")
+        # jpegxr is no longer vendored either: it uses an Iris-owned facade
+        # over the unmodified jxr 0.5.2 release, with no patch entry.
+        self.assertFalse((root / "vendor/jpegxr").exists(), "vendor/jpegxr is still present")
+        self.assertNotIn("jpegxr", patch_section())
 
     def test_facade_contains_no_third_party_source(self):
         files = {str(path.relative_to(facade)) for path in facade.rglob("*") if path.is_file()}
