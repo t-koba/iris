@@ -58,6 +58,9 @@ jobs:
       - name: Dependency audit guard regression
         if: matrix.os == 'ubuntu-latest'
         run: python3 scripts/test-audit-dependencies.py
+      - name: Fuzz lockfile regression
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 scripts/test-fuzz-lockfiles.py
 
       - name: Release policy gate regression
         if: matrix.os == 'ubuntu-latest'
