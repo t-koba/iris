@@ -21,7 +21,7 @@ pub(crate) use transfer_driver::tests::{
 use crate::input::dnd::DndOperation;
 use crate::state::{CacheEncryptionPolicy, PendingFileItem};
 use dnd::forced_dnd_operation;
-use iris_auth::credential_manager::CredentialManager;
+use iris_auth::credential_manager::{CredentialError, CredentialManager};
 use iris_auth::token::TokenSet;
 use iris_backends::localfs::adapter::LocalFsAdapter;
 use iris_backends::localfs::stable_id::get_stable_id as get_local_stable_id;
@@ -338,13 +338,35 @@ pub fn shutdown() {
     }
 }
 
+pub(super) fn user_facing_credential_error(error: CredentialError) -> String {
+    match error {
+        CredentialError::NotFound { .. } => crate::i18n::tr("backend-error-auth"),
+        CredentialError::StoreInitializationFailed => {
+            crate::i18n::tr("backend-error-credential-store-initialization")
+        }
+        CredentialError::StoreUnavailable { .. } => {
+            crate::i18n::tr("backend-error-credential-store")
+        }
+        CredentialError::InvalidSavedCredential { .. } => {
+            crate::i18n::tr("backend-error-credential-repair")
+        }
+        other => other.to_string(),
+    }
+}
+
 fn user_facing_backend_error(error: BackendError) -> String {
     let detail = error.to_string();
     tracing::debug!(error = %detail, "backend operation failed");
     match error {
         BackendError::Auth(_) => crate::i18n::tr("backend-error-auth"),
+        BackendError::CredentialStoreInitializationFailed => {
+            crate::i18n::tr("backend-error-credential-store-initialization")
+        }
         BackendError::CredentialStoreUnavailable { .. } => {
             crate::i18n::tr("backend-error-credential-store")
+        }
+        BackendError::CredentialRepairRequired { .. } => {
+            crate::i18n::tr("backend-error-credential-repair")
         }
         BackendError::Network(detail) if detail.is_timeout => {
             crate::i18n::tr("backend-error-network-timeout")
@@ -765,6 +787,72 @@ fn cloud_account_backend_id(config: &CloudAccountConfig) -> &str {
 
 fn is_cloud_backend_id(backend_id: &BackendId) -> bool {
     backend_id.0.starts_with("s3:") || backend_id.0.starts_with("pcloud:")
+}
+
+#[cfg(test)]
+mod credential_error_guidance_tests {
+    use super::*;
+
+    #[test]
+    fn credential_store_initialization_and_access_failures_route_to_distinct_guidance() {
+        use crate::i18n::{initialize, translations_of};
+
+        let restart = translations_of("backend-error-credential-store-initialization");
+        let retry = translations_of("backend-error-credential-store");
+        assert_eq!(restart.len(), 2);
+        assert_eq!(retry.len(), 2);
+        assert!(restart[0].contains("Restore your system credential manager"));
+        assert!(restart[0].contains("restart Iris"));
+        assert!(retry[0].contains("try again"));
+        assert!(!retry[0].contains("restart Iris"));
+
+        for (i, locale) in ["en", "ja"].into_iter().enumerate() {
+            initialize(Some(locale));
+            assert_ne!(restart[i], retry[i]);
+            assert_eq!(
+                user_facing_credential_error(CredentialError::StoreInitializationFailed),
+                restart[i]
+            );
+            assert_eq!(
+                user_facing_backend_error(BackendError::CredentialStoreInitializationFailed),
+                restart[i]
+            );
+            assert_eq!(
+                user_facing_credential_error(CredentialError::StoreUnavailable {
+                    message: "store locked".into(),
+                }),
+                retry[i]
+            );
+            assert_eq!(
+                user_facing_backend_error(BackendError::CredentialStoreUnavailable {
+                    message: "store locked".into(),
+                }),
+                retry[i]
+            );
+        }
+    }
+
+    #[test]
+    fn known_credential_failures_use_specific_localized_guidance() {
+        assert_eq!(
+            user_facing_credential_error(CredentialError::InvalidSavedCredential {
+                message: "bad data".into(),
+            }),
+            crate::i18n::tr("backend-error-credential-repair")
+        );
+        assert_eq!(
+            user_facing_credential_error(CredentialError::NotFound {
+                key: "pcloud:account".into(),
+            }),
+            crate::i18n::tr("backend-error-auth")
+        );
+        assert_eq!(
+            user_facing_backend_error(BackendError::CredentialRepairRequired {
+                message: "invalid token data".into(),
+            }),
+            crate::i18n::tr("backend-error-credential-repair")
+        );
+    }
 }
 
 #[cfg(test)]

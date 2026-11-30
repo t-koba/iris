@@ -295,7 +295,7 @@ impl AppRuntime {
             |backend_id, account_id, candidate| {
                 CredentialManager::new()
                     .save_token(backend_id, account_id, candidate)
-                    .map_err(|error| error.to_string())
+                    .map_err(super::user_facing_credential_error)
             },
         )
         .await?;
@@ -468,7 +468,7 @@ impl AppRuntime {
                 let adapter = if verify_connection {
                     let token = CredentialManager::new()
                         .load_token(&backend_id.0, &account_id)
-                        .map_err(|error| error.to_string())?;
+                        .map_err(super::user_facing_credential_error)?;
                     Arc::new(
                         PCloudAdapter::new_with_base_and_transfer_idle_timeout(
                             token.access_token,

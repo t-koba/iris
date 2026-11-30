@@ -12,8 +12,17 @@ pub enum PlatformError {
     #[error("credential not found in store: {message}")]
     CredentialNotFound { message: String },
 
+    #[error("OS credential store could not be initialized")]
+    CredentialStoreInitializationFailed,
+
     #[error("credential store unavailable: {message}")]
     CredentialStoreUnavailable { message: String },
+
+    #[error("saved credential data unreadable: {message}")]
+    CredentialDataUnreadable { message: String },
+
+    #[error("credential store operation failed: {message}")]
+    CredentialStoreOperation { message: String },
 
     #[error("mount operation failed: {message}")]
     Mount { message: String },

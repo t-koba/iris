@@ -35,8 +35,14 @@ fn credential_backend_error(error: CredentialError) -> BackendError {
             message: error.to_string(),
             is_token_expired: false,
         }),
+        CredentialError::StoreInitializationFailed => {
+            BackendError::CredentialStoreInitializationFailed
+        }
         CredentialError::StoreUnavailable { message } => {
             BackendError::CredentialStoreUnavailable { message }
+        }
+        CredentialError::InvalidSavedCredential { message } => {
+            BackendError::CredentialRepairRequired { message }
         }
         error => BackendError::Internal(Box::new(error)),
     }
@@ -834,6 +840,14 @@ mod tests {
     }
 
     #[test]
+    fn credential_store_initialization_failure_is_preserved() {
+        assert!(matches!(
+            credential_backend_error(CredentialError::StoreInitializationFailed),
+            BackendError::CredentialStoreInitializationFailed
+        ));
+    }
+
+    #[test]
     fn unavailable_credential_store_is_not_an_auth_error() {
         let error = credential_backend_error(CredentialError::StoreUnavailable {
             message: "keychain locked".into(),
@@ -844,6 +858,18 @@ mod tests {
             BackendError::CredentialStoreUnavailable { ref message } if message == "keychain locked"
         ));
         assert!(!matches!(error, BackendError::Auth(_)));
+    }
+
+    #[test]
+    fn invalid_saved_credential_requires_repair_not_auth_or_store_access() {
+        let error = credential_backend_error(CredentialError::InvalidSavedCredential {
+            message: "invalid token data".into(),
+        });
+
+        assert!(matches!(
+            error,
+            BackendError::CredentialRepairRequired { message } if message == "invalid token data"
+        ));
     }
 
     #[test]

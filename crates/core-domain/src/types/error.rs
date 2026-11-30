@@ -32,8 +32,14 @@ pub enum BackendError {
     #[error("authentication error: {0}")]
     Auth(AuthErrorDetail),
 
+    #[error("OS credential store could not be initialized")]
+    CredentialStoreInitializationFailed,
+
     #[error("credential store unavailable: {message}")]
     CredentialStoreUnavailable { message: String },
+
+    #[error("saved credential must be replaced: {message}")]
+    CredentialRepairRequired { message: String },
 
     /// Unreachable or timed out.
     #[error("network error: {0}")]
