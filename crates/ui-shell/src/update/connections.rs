@@ -2,7 +2,9 @@ use super::helpers::navigate_to_path;
 use super::pane::navigate_pane_to_path;
 use crate::i18n::{tr, tr_with};
 use crate::messages::{ConnectionMessage, Message};
-use crate::runtime::{app_runtime, CloudSidebarLocation, SmbNativeConnectRequest};
+use crate::runtime::{
+    app_runtime, CloudSidebarLocation, CredentialErrorGuidance, SmbNativeConnectRequest,
+};
 use crate::state::{
     parse_smb_port_input, AppState, CloudConnectFormState, CloudProvider, DialogState,
     NetworkConnectFormState, NetworkProtocol, NotificationAction, NotificationSeverity,
@@ -496,6 +498,9 @@ pub fn perform_connect_cloud(state: &mut AppState) -> Task<Message> {
         let s3_conditional_writes_confirmed = form.s3_conditional_writes_confirmed;
         let s3_prefix = form.s3_prefix.clone();
         let pcloud_callback_url = form.pcloud_callback_url.clone();
+        // Capture localized credential messages on the UI thread before entering Task::perform;
+        // async workers have their own thread-local locale and may migrate between threads.
+        let credential_guidance = CredentialErrorGuidance::localized();
         return Task::perform(
             async move {
                 match provider {
@@ -511,7 +516,11 @@ pub fn perform_connect_cloud(state: &mut AppState) -> Task<Message> {
                         .await
                         .map(cloud_sidebar_item),
                     CloudProvider::PCloud => app_runtime()
-                        .connect_pcloud_account(display_name, pcloud_callback_url)
+                        .connect_pcloud_account(
+                            display_name,
+                            pcloud_callback_url,
+                            credential_guidance,
+                        )
                         .await
                         .map(cloud_sidebar_item),
                 }

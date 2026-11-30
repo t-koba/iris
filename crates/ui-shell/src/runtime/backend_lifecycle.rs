@@ -192,7 +192,10 @@ impl AppRuntime {
             .collect::<HashSet<_>>();
         let mut locations = Vec::new();
         for config in configs {
-            if let Ok(location) = self.register_cloud_account(config, false).await {
+            if let Ok(location) = self
+                .register_cloud_account(config, false, CredentialErrorGuidance::localized())
+                .await
+            {
                 locations.push(location);
             }
         }
@@ -238,7 +241,9 @@ impl AppRuntime {
             custom_endpoint_conditional_writes_confirmed,
             prefix,
         };
-        let location = self.register_cloud_account(config.clone(), true).await?;
+        let location = self
+            .register_cloud_account(config.clone(), true, CredentialErrorGuidance::localized())
+            .await?;
         self.save_or_replace_cloud_account(config)?;
         Ok(location)
     }
@@ -261,10 +266,11 @@ impl AppRuntime {
         ))
     }
 
-    pub async fn connect_pcloud_account(
+    pub(crate) async fn connect_pcloud_account(
         &self,
         display_name: String,
         callback_url: String,
+        credential_guidance: CredentialErrorGuidance,
     ) -> Result<CloudSidebarLocation, String> {
         let token_response = parse_pcloud_callback(&callback_url)?;
         let api_base = PCloudApiClient::canonical_api_base(&token_response.api_base)
@@ -295,7 +301,7 @@ impl AppRuntime {
             |backend_id, account_id, candidate| {
                 CredentialManager::new()
                     .save_token(backend_id, account_id, candidate)
-                    .map_err(super::user_facing_credential_error)
+                    .map_err(|error| credential_guidance.format(error))
             },
         )
         .await?;
@@ -307,7 +313,9 @@ impl AppRuntime {
             api_base,
             transfer_idle_timeout_secs: DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS,
         };
-        let location = self.register_cloud_account(config.clone(), false).await?;
+        let location = self
+            .register_cloud_account(config.clone(), false, credential_guidance)
+            .await?;
         self.save_or_replace_cloud_account(config)?;
         Ok(location)
     }
@@ -423,6 +431,7 @@ impl AppRuntime {
         &self,
         config: CloudAccountConfig,
         verify_connection: bool,
+        credential_guidance: CredentialErrorGuidance,
     ) -> Result<CloudSidebarLocation, String> {
         match config {
             CloudAccountConfig::S3 {
@@ -468,7 +477,7 @@ impl AppRuntime {
                 let adapter = if verify_connection {
                     let token = CredentialManager::new()
                         .load_token(&backend_id.0, &account_id)
-                        .map_err(super::user_facing_credential_error)?;
+                        .map_err(|error| credential_guidance.format(error))?;
                     Arc::new(
                         PCloudAdapter::new_with_base_and_transfer_idle_timeout(
                             token.access_token,

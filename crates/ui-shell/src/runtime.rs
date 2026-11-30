@@ -338,19 +338,34 @@ pub fn shutdown() {
     }
 }
 
-pub(super) fn user_facing_credential_error(error: CredentialError) -> String {
-    match error {
-        CredentialError::NotFound { .. } => crate::i18n::tr("backend-error-auth"),
-        CredentialError::StoreInitializationFailed => {
-            crate::i18n::tr("backend-error-credential-store-initialization")
+/// Snapshot user-facing translations before async work; workers must not consult their own
+/// thread-local locale for a message intended for the UI.
+#[derive(Clone, Debug)]
+pub(crate) struct CredentialErrorGuidance {
+    not_found: String,
+    store_initialization: String,
+    store_unavailable: String,
+    repair: String,
+}
+
+impl CredentialErrorGuidance {
+    pub(crate) fn localized() -> Self {
+        Self {
+            not_found: crate::i18n::tr("backend-error-auth"),
+            store_initialization: crate::i18n::tr("backend-error-credential-store-initialization"),
+            store_unavailable: crate::i18n::tr("backend-error-credential-store"),
+            repair: crate::i18n::tr("backend-error-credential-repair"),
         }
-        CredentialError::StoreUnavailable { .. } => {
-            crate::i18n::tr("backend-error-credential-store")
+    }
+
+    pub(crate) fn format(&self, error: CredentialError) -> String {
+        match error {
+            CredentialError::NotFound { .. } => self.not_found.clone(),
+            CredentialError::StoreInitializationFailed => self.store_initialization.clone(),
+            CredentialError::StoreUnavailable { .. } => self.store_unavailable.clone(),
+            CredentialError::InvalidSavedCredential { .. } => self.repair.clone(),
+            other => other.to_string(),
         }
-        CredentialError::InvalidSavedCredential { .. } => {
-            crate::i18n::tr("backend-error-credential-repair")
-        }
-        other => other.to_string(),
     }
 }
 
@@ -796,7 +811,6 @@ mod credential_error_guidance_tests {
     #[test]
     fn credential_store_initialization_and_access_failures_route_to_distinct_guidance() {
         use crate::i18n::{initialize, translations_of};
-
         let restart = translations_of("backend-error-credential-store-initialization");
         let retry = translations_of("backend-error-credential-store");
         assert_eq!(restart.len(), 2);
@@ -808,9 +822,10 @@ mod credential_error_guidance_tests {
 
         for (i, locale) in ["en", "ja"].into_iter().enumerate() {
             initialize(Some(locale));
+            let guidance = CredentialErrorGuidance::localized();
             assert_ne!(restart[i], retry[i]);
             assert_eq!(
-                user_facing_credential_error(CredentialError::StoreInitializationFailed),
+                guidance.format(CredentialError::StoreInitializationFailed),
                 restart[i]
             );
             assert_eq!(
@@ -818,7 +833,7 @@ mod credential_error_guidance_tests {
                 restart[i]
             );
             assert_eq!(
-                user_facing_credential_error(CredentialError::StoreUnavailable {
+                guidance.format(CredentialError::StoreUnavailable {
                     message: "store locked".into(),
                 }),
                 retry[i]
@@ -833,15 +848,32 @@ mod credential_error_guidance_tests {
     }
 
     #[test]
+    fn captured_credential_guidance_is_independent_of_worker_locale() {
+        for (ui_locale, worker_locale) in [("en", "ja"), ("ja", "en")] {
+            crate::i18n::initialize(Some(ui_locale));
+            let expected = crate::i18n::tr("backend-error-credential-store-initialization");
+            let guidance = CredentialErrorGuidance::localized();
+            let actual = std::thread::spawn(move || {
+                crate::i18n::initialize(Some(worker_locale));
+                guidance.format(CredentialError::StoreInitializationFailed)
+            })
+            .join()
+            .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
     fn known_credential_failures_use_specific_localized_guidance() {
+        let guidance = CredentialErrorGuidance::localized();
         assert_eq!(
-            user_facing_credential_error(CredentialError::InvalidSavedCredential {
+            guidance.format(CredentialError::InvalidSavedCredential {
                 message: "bad data".into(),
             }),
             crate::i18n::tr("backend-error-credential-repair")
         );
         assert_eq!(
-            user_facing_credential_error(CredentialError::NotFound {
+            guidance.format(CredentialError::NotFound {
                 key: "pcloud:account".into(),
             }),
             crate::i18n::tr("backend-error-auth")
