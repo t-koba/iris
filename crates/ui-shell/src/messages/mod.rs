@@ -362,18 +362,23 @@ pub enum Message {
     RenameCompleted {
         original_path: PathBuf,
         renamed_path: PathBuf,
+        failure_title: String,
         result: Result<(), String>,
     },
     BatchRenameCompleted {
         items: Vec<UndoItem>,
         failures: Vec<String>,
+        failure_title: String,
+        failure_message: String,
     },
     CreateFolderCompleted {
         path: PathBuf,
+        failure_title: String,
         result: Result<(), String>,
     },
     DeleteCompleted {
         trashed_items: Vec<crate::undo::UndoItem>,
+        failure_title: String,
         result: Result<(), String>,
     },
     RecordUndoOp {
@@ -383,11 +388,13 @@ pub enum Message {
     UndoCompleted {
         op: crate::undo::UndoableOp,
         redo_op: Option<crate::undo::UndoableOp>,
+        failure_title: String,
         result: Result<(), String>,
     },
     RedoCompleted {
         op: crate::undo::UndoableOp,
         undo_op: Option<crate::undo::UndoableOp>,
+        failure_title: String,
         result: Result<(), String>,
     },
     OpenObjectCompleted(Result<(), String>),

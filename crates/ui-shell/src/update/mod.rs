@@ -1295,6 +1295,7 @@ mod tests {
             Message::RenameCompleted {
                 original_path: PathBuf::from("/tmp/old.txt"),
                 renamed_path: PathBuf::from("/tmp/new.txt"),
+                failure_title: tr("notification-rename-failed-title"),
                 result: Err("failed".to_string()),
             },
         );
@@ -1380,6 +1381,7 @@ mod tests {
             Message::UndoCompleted {
                 op,
                 redo_op: None,
+                failure_title: tr("notification-undo-failed-title"),
                 result: Ok(()),
             },
         );
@@ -1411,6 +1413,7 @@ mod tests {
             Message::UndoCompleted {
                 op: op.clone(),
                 redo_op: Some(op.clone()),
+                failure_title: tr("notification-undo-failed-title"),
                 result: Err("delete failed".to_string()),
             },
         );
@@ -1442,6 +1445,7 @@ mod tests {
             Message::RedoCompleted {
                 op: op.clone(),
                 undo_op: None,
+                failure_title: tr("notification-redo-failed-title"),
                 result: Err("create failed".to_string()),
             },
         );

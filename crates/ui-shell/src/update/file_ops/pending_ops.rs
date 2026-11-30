@@ -148,8 +148,10 @@ pub fn process_pending_operation(state: &mut AppState) -> Task<Message> {
         };
         let item = pending.items[index].clone();
         let job_id = pending.job_id.clone();
+        let failure_title = tr("file-operation-failed-title");
         if let Some(pending) = &mut state.pending_operation {
             pending.conflict_check_pending = true;
+            pending.failure_titles.insert(index, failure_title);
         }
         let guidance = app_runtime().backend_error_guidance();
         return Task::perform(
@@ -250,6 +252,9 @@ pub fn process_pending_operation(state: &mut AppState) -> Task<Message> {
         let Some(index) = pending.take_next_index() else {
             break;
         };
+        pending
+            .failure_titles
+            .insert(index, tr("file-operation-failed-title"));
         tasks.push(spawn_apply_one_item(
             &pending.job_id,
             index,
@@ -588,7 +593,7 @@ fn spawn_apply_one_item(
     )
 }
 
-pub fn fail_pending_job(state: &mut AppState, job_id: &JobId, reason: &str) {
+pub fn fail_pending_job(state: &mut AppState, job_id: &JobId, failure_title: String, reason: &str) {
     app_runtime().fail_job(job_id);
     if let Some(job) = state.jobs.iter_mut().find(|j| j.id == *job_id) {
         job.state = JobState::Failed;
@@ -596,7 +601,7 @@ pub fn fail_pending_job(state: &mut AppState, job_id: &JobId, reason: &str) {
     }
     state.add_notification(
         NotificationSeverity::Error,
-        tr("file-operation-failed-title"),
+        failure_title,
         reason.to_string(),
         vec![
             NotificationAction::Retry(job_id.clone()),

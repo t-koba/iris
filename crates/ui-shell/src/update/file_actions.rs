@@ -2,7 +2,7 @@ use super::file_ops;
 use super::file_ops::*;
 use super::undo_ops::*;
 use super::update;
-use crate::i18n::{tr, tr_args};
+use crate::i18n::{capture_locale, tr, tr_with_locale, LocaleSnapshot};
 use crate::messages::{Message, PaneMessage, SidebarMessage};
 use crate::runtime::{
     app_runtime, BackendErrorGuidance, TransferFailure, TransferWriteOutcome,
@@ -15,13 +15,14 @@ use crate::state::{
 };
 use crate::undo::{UndoItem, UndoOpKind};
 use chrono::{DateTime, Local};
-use fluent_bundle::{FluentArgs, FluentValue};
+use fluent_bundle::FluentValue;
 use iced::Task;
 use iris_core_domain::types::object::ObjectRef;
 use iris_core_domain::types::options::ConflictResolution;
 use iris_core_domain::types::transfer::JobState;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -38,6 +39,8 @@ struct BatchRenameOperation {
 struct BatchRenameRunResult {
     items: Vec<UndoItem>,
     failures: Vec<String>,
+    failure_title: String,
+    failure_message: String,
 }
 
 fn begin_batch_rename(state: &mut AppState) {
@@ -339,6 +342,7 @@ fn batch_rename_operations(dialog: &BatchRenameDialogState) -> Vec<BatchRenameOp
 async fn run_batch_rename(
     operations: Vec<BatchRenameOperation>,
     guidance: Arc<BackendErrorGuidance>,
+    locale: LocaleSnapshot,
 ) -> BatchRenameRunResult {
     let mut items = Vec::new();
     let mut failures = Vec::new();
@@ -367,19 +371,48 @@ async fn run_batch_rename(
             )),
         }
     }
-    BatchRenameRunResult { items, failures }
+    let failure_title = tr_with_locale(locale, "notification-batch-rename-failed-title", &[]);
+    let failure_message = if failures.is_empty() {
+        String::new()
+    } else {
+        batch_rename_failure_message(failures.len(), failures.first(), locale)
+    };
+    BatchRenameRunResult {
+        items,
+        failures,
+        failure_title,
+        failure_message,
+    }
 }
 
-fn batch_rename_failure_message(count: usize, first_failure: Option<&String>) -> String {
+fn batch_rename_failure_message(
+    count: usize,
+    first_failure: Option<&String>,
+    locale: LocaleSnapshot,
+) -> String {
     if count == 1 {
         first_failure
             .cloned()
-            .unwrap_or_else(|| tr("notification-batch-rename-failed-body"))
+            .unwrap_or_else(|| tr_with_locale(locale, "notification-batch-rename-failed-body", &[]))
     } else {
-        let mut args = FluentArgs::new();
-        args.set("count", FluentValue::from(count as i64));
-        tr_args("notification-batch-rename-failed-many", Some(&args))
+        tr_with_locale(
+            locale,
+            "notification-batch-rename-failed-many",
+            &[("count", FluentValue::from(count as i64))],
+        )
     }
+}
+
+fn create_folder_completion_task(
+    path: PathBuf,
+    operation: impl Future<Output = Result<(), String>> + Send + 'static,
+) -> Task<Message> {
+    let failure_title = tr("notification-create-folder-failed-title");
+    Task::perform(operation, move |result| Message::CreateFolderCompleted {
+        path,
+        failure_title,
+        result,
+    })
 }
 
 pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
@@ -558,23 +591,27 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                 return Task::none();
             }
             state.active_dialog = None;
+            let locale = capture_locale();
             let guidance = app_runtime().backend_error_guidance();
-            return Task::perform(run_batch_rename(operations, guidance), |result| {
+            return Task::perform(run_batch_rename(operations, guidance, locale), |result| {
                 Message::BatchRenameCompleted {
                     items: result.items,
                     failures: result.failures,
+                    failure_title: result.failure_title,
+                    failure_message: result.failure_message,
                 }
             });
         }
         Message::RenameCompleted {
             original_path,
             renamed_path,
+            failure_title,
             result,
         } => {
             if let Err(e) = result {
                 state.add_notification(
                     NotificationSeverity::Error,
-                    tr("notification-rename-failed-title"),
+                    failure_title,
                     e,
                     vec![NotificationAction::Dismiss],
                 );
@@ -598,7 +635,12 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             }
             return update(state, Message::Refresh);
         }
-        Message::BatchRenameCompleted { items, failures } => {
+        Message::BatchRenameCompleted {
+            items,
+            failures,
+            failure_title,
+            failure_message,
+        } => {
             if !failures.is_empty() {
                 state.add_notification(
                     if items.is_empty() {
@@ -606,8 +648,8 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                     } else {
                         NotificationSeverity::Warning
                     },
-                    tr("notification-batch-rename-failed-title"),
-                    batch_rename_failure_message(failures.len(), failures.first()),
+                    failure_title,
+                    failure_message,
                     vec![NotificationAction::Dismiss],
                 );
             }
@@ -626,23 +668,21 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             let created_path = PathBuf::from(&current_path).join(&name);
             state.active_dialog = None;
             let guidance = app_runtime().backend_error_guidance();
-            return Task::perform(
-                async move {
-                    app_runtime()
-                        .create_folder(&current_path, &name, &guidance)
-                        .await
-                },
-                move |result| Message::CreateFolderCompleted {
-                    path: created_path,
-                    result,
-                },
-            );
+            return create_folder_completion_task(created_path, async move {
+                app_runtime()
+                    .create_folder(&current_path, &name, &guidance)
+                    .await
+            });
         }
-        Message::CreateFolderCompleted { path, result } => {
+        Message::CreateFolderCompleted {
+            path,
+            failure_title,
+            result,
+        } => {
             if let Err(e) = result {
                 state.add_notification(
                     NotificationSeverity::Error,
-                    tr("notification-create-folder-failed-title"),
+                    failure_title,
                     e,
                     vec![NotificationAction::Dismiss],
                 );
@@ -679,6 +719,7 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
 
             state.active_dialog = None;
             if let Some((targets, use_trash)) = delete_info {
+                let failure_title = tr("notification-delete-failed-title");
                 state.active_pane_mut().clear_selection();
                 // Trash bypasses the adapter and flattens refs into paths for undo.
                 if let Some(error) = targets
@@ -687,6 +728,7 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                 {
                     return Task::done(Message::DeleteCompleted {
                         trashed_items: Vec::new(),
+                        failure_title,
                         result: Err(error.to_string()),
                     });
                 }
@@ -699,6 +741,7 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                         let trashed_items = result.clone().unwrap_or_default();
                         Message::DeleteCompleted {
                             trashed_items,
+                            failure_title,
                             result: result.map(|_| ()),
                         }
                     });
@@ -712,6 +755,7 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                     },
                     move |result| Message::DeleteCompleted {
                         trashed_items: Vec::new(),
+                        failure_title,
                         result,
                     },
                 );
@@ -729,12 +773,13 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
         }
         Message::DeleteCompleted {
             trashed_items,
+            failure_title,
             result,
         } => {
             if let Err(e) = result {
                 state.add_notification(
                     NotificationSeverity::Error,
-                    tr("notification-delete-failed-title"),
+                    failure_title,
                     e,
                     vec![NotificationAction::Dismiss],
                 );
@@ -752,6 +797,7 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
         Message::UndoCompleted {
             op,
             redo_op,
+            failure_title,
             result,
         } => {
             match result {
@@ -782,7 +828,7 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                     }
                     state.add_notification(
                         NotificationSeverity::Warning,
-                        tr("notification-undo-failed-title"),
+                        failure_title,
                         error,
                         vec![NotificationAction::Dismiss],
                     );
@@ -793,6 +839,7 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
         Message::RedoCompleted {
             op,
             undo_op,
+            failure_title,
             result,
         } => {
             match result {
@@ -823,7 +870,7 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                     }
                     state.add_notification(
                         NotificationSeverity::Warning,
-                        tr("notification-redo-failed-title"),
+                        failure_title,
                         error,
                         vec![NotificationAction::Dismiss],
                     );
@@ -913,6 +960,7 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                         return Task::none();
                     }
                     if let Some(pending) = &mut state.pending_operation {
+                        pending.failure_titles.remove(&index);
                         if !item_result.applied {
                             pending.mark_skipped(index);
                         } else if let Some(item) = pending.items.get_mut(index) {
@@ -960,15 +1008,27 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                     if !is_current_job {
                         return Task::none();
                     }
-                    let first_failure = state.pending_operation.as_mut().is_some_and(|pending| {
-                        pending.in_flight = pending.in_flight.saturating_sub(1);
-                        pending.failed.push(index);
-                        pending.failed.len() == 1
-                    });
+                    let (first_failure, failure_title) =
+                        state
+                            .pending_operation
+                            .as_mut()
+                            .map_or((false, None), |pending| {
+                                pending.in_flight = pending.in_flight.saturating_sub(1);
+                                pending.failed.push(index);
+                                (
+                                    pending.failed.len() == 1,
+                                    pending.failure_titles.remove(&index),
+                                )
+                            });
                     // Transfers already running finish; nothing new starts until the user
                     // decides. One notification covers every failure of the job.
                     if first_failure {
-                        fail_pending_job(state, &job_id, failure.message());
+                        fail_pending_job(
+                            state,
+                            &job_id,
+                            failure_title.unwrap_or_else(|| tr("file-operation-failed-title")),
+                            failure.message(),
+                        );
                     }
                 }
             }
@@ -980,6 +1040,10 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             if pending.job_id != job_id || pending.next_index() != Some(task_index) {
                 return Task::none();
             }
+            let failure_title = pending
+                .failure_titles
+                .remove(&task_index)
+                .unwrap_or_else(|| tr("file-operation-failed-title"));
             if result.is_err() {
                 // The file cannot even be checked: it fails like a transfer, so Retry checks it
                 // again and Skip moves past it.
@@ -1006,7 +1070,7 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                     );
                 }
                 Err(error) => {
-                    fail_pending_job(state, &job_id, &error);
+                    fail_pending_job(state, &job_id, failure_title, &error);
                 }
             }
         }
@@ -1203,6 +1267,63 @@ mod tests {
             preview: Vec::new(),
             error_message: None,
         }
+    }
+
+    #[tokio::test]
+    async fn delayed_backend_failure_keeps_notification_in_launch_locale() {
+        use iced::futures::StreamExt;
+
+        crate::i18n::initialize(Some("ja-JP"));
+        let expected_title = tr("notification-create-folder-failed-title");
+        // The backend error guidance supplies this localized backend failure text.
+        let expected_body = tr("backend-error-not-found");
+        let failure_body = expected_body.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let task = create_folder_completion_task(PathBuf::from("/tmp/unused"), async move {
+            started_tx.send(()).expect("test receiver remains alive");
+            release_rx.await.expect("test releases delayed backend");
+            Err(failure_body)
+        });
+        let mut messages = Box::pin(async move {
+            let Some(mut stream) = iced_runtime::task::into_stream(task) else {
+                return Vec::new();
+            };
+            let mut messages = Vec::new();
+            while let Some(action) = stream.next().await {
+                if let iced_runtime::Action::Output(message) = action {
+                    messages.push(message);
+                }
+            }
+            messages
+        });
+
+        tokio::select! {
+            _ = &mut messages => panic!("injected backend operation completed before release"),
+            started = started_rx => started.expect("backend operation reached delay"),
+        }
+        crate::i18n::initialize(Some("en-US"));
+        release_tx
+            .send(())
+            .expect("backend operation is still waiting");
+        let completion = messages
+            .await
+            .into_iter()
+            .find(|message| matches!(message, Message::CreateFolderCompleted { .. }))
+            .expect("create-folder completion");
+
+        let mut state = AppState::default();
+        let _ = handle(&mut state, completion);
+        assert_eq!(state.notifications.len(), 1);
+        let notification = &state.notifications[0];
+        assert_eq!(notification.title, expected_title);
+        assert_eq!(notification.message, expected_body);
+        assert_eq!(notification.severity, NotificationSeverity::Error);
+        assert!(matches!(
+            notification.actions.as_slice(),
+            [NotificationAction::Dismiss]
+        ));
+        crate::i18n::initialize(None);
     }
 
     #[test]

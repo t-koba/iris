@@ -790,6 +790,7 @@ fn rename_object_task(target: ObjectRef, new_name: String) -> Task<Message> {
         .parent()
         .map(|parent| parent.join(&new_name))
         .unwrap_or_else(|| PathBuf::from(&new_name));
+    let failure_title = crate::i18n::tr("notification-rename-failed-title");
     let guidance = app_runtime().backend_error_guidance();
     Task::perform(
         async move {
@@ -800,6 +801,7 @@ fn rename_object_task(target: ObjectRef, new_name: String) -> Task<Message> {
         move |result| Message::RenameCompleted {
             original_path: original_path.clone(),
             renamed_path,
+            failure_title,
             result,
         },
     )

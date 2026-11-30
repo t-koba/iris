@@ -10,7 +10,7 @@ use iris_core_domain::types::object::ObjectRef;
 use iris_core_domain::types::options::ConflictResolution;
 use iris_core_domain::types::progress::ProgressInfo;
 use iris_core_domain::types::transfer::{JobId, JobState};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime};
 
@@ -211,6 +211,8 @@ pub struct PendingFileOperation {
     /// Items whose destination was left untouched (conflict Skip or a skipped failure).
     /// They must not enter the Undo record even when the rest of the job was applied.
     pub skipped: BTreeSet<usize>,
+    /// Launch-locale notification titles for active conflict checks and item transfers.
+    pub failure_titles: HashMap<usize, String>,
 }
 
 impl PendingFileOperation {
@@ -236,6 +238,7 @@ impl PendingFileOperation {
             max_in_flight: max_in_flight.max(1),
             persisted: false,
             skipped: BTreeSet::new(),
+            failure_titles: HashMap::new(),
         }
     }
 

@@ -51,6 +51,7 @@ pub(crate) fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message
                 return undo_failure_task(op, error);
             }
             let op_for_task = op.clone();
+            let failure_title = tr("notification-undo-failed-title");
             let guidance = app_runtime().backend_error_guidance();
             Task::perform(
                 async move {
@@ -68,6 +69,7 @@ pub(crate) fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message
                 move |result| Message::UndoCompleted {
                     op: op.clone(),
                     redo_op: Some(op),
+                    failure_title,
                     result,
                 },
             )
@@ -79,9 +81,10 @@ pub(crate) fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message
             if op.items.is_empty() {
                 return undo_failure_task(op, "nothing to undo".to_string());
             }
+            let failure_title = tr("notification-undo-failed-title");
             let guidance = app_runtime().backend_error_guidance();
             Task::perform(
-                async move { replay_rename(op, RenameDirection::Undo, &guidance).await },
+                async move { replay_rename(op, RenameDirection::Undo, &guidance, failure_title).await },
                 |message| message,
             )
         }
@@ -94,12 +97,14 @@ pub(crate) fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message
                 .iter()
                 .map(|item| item.destination_path.clone())
                 .collect();
+            let failure_title = tr("notification-undo-failed-title");
             let guidance = app_runtime().backend_error_guidance();
             Task::perform(
                 async move { delete_empty_directories(paths, &guidance).await },
                 move |result| Message::UndoCompleted {
                     op: op.clone(),
                     redo_op: Some(op),
+                    failure_title,
                     result,
                 },
             )
@@ -110,11 +115,13 @@ pub(crate) fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message
                 return undo_failure_task(op, error);
             }
             let receipts = trash_receipts_for_undo(&op.items);
+            let failure_title = tr("notification-undo-failed-title");
             Task::perform(
                 async move { restore_trash_receipts(receipts).await },
                 move |result| Message::UndoCompleted {
                     op: op.clone(),
                     redo_op: Some(op),
+                    failure_title,
                     result,
                 },
             )
@@ -147,9 +154,10 @@ pub(crate) fn perform_redo(state: &mut AppState, op: UndoableOp) -> Task<Message
             if op.items.is_empty() {
                 return redo_failure_task(op, "nothing to redo".to_string());
             }
+            let failure_title = tr("notification-redo-failed-title");
             let guidance = app_runtime().backend_error_guidance();
             Task::perform(
-                async move { replay_rename(op, RenameDirection::Redo, &guidance).await },
+                async move { replay_rename(op, RenameDirection::Redo, &guidance, failure_title).await },
                 |message| message,
             )
         }
@@ -163,12 +171,14 @@ pub(crate) fn perform_redo(state: &mut AppState, op: UndoableOp) -> Task<Message
                     format!("{} already exists", item.destination_path.display()),
                 );
             }
+            let failure_title = tr("notification-redo-failed-title");
             let guidance = app_runtime().backend_error_guidance();
             Task::perform(
                 async move { create_folder_path(item.destination_path, &guidance).await },
                 move |result| Message::RedoCompleted {
                     op: op.clone(),
                     undo_op: Some(op),
+                    failure_title,
                     result,
                 },
             )
@@ -182,14 +192,19 @@ pub(crate) fn perform_redo(state: &mut AppState, op: UndoableOp) -> Task<Message
                 .iter()
                 .map(|item| item.source_path.clone())
                 .collect();
+            let failure_title = tr("notification-redo-failed-title");
             Task::perform(trash_paths_for_undo(paths), move |result| {
-                trash_redo_completed(op, result)
+                trash_redo_completed(op, result, failure_title)
             })
         }
     }
 }
 
-fn trash_redo_completed(op: UndoableOp, result: Result<Vec<UndoItem>, String>) -> Message {
+fn trash_redo_completed(
+    op: UndoableOp,
+    result: Result<Vec<UndoItem>, String>,
+    failure_title: String,
+) -> Message {
     match result {
         Ok(items) => Message::RedoCompleted {
             undo_op: Some(UndoableOp {
@@ -197,11 +212,13 @@ fn trash_redo_completed(op: UndoableOp, result: Result<Vec<UndoItem>, String>) -
                 ..op.clone()
             }),
             op,
+            failure_title,
             result: Ok(()),
         },
         Err(error) => Message::RedoCompleted {
             op,
             undo_op: None,
+            failure_title,
             result: Err(error),
         },
     }
@@ -317,6 +334,7 @@ fn undo_failure_task(op: UndoableOp, error: String) -> Task<Message> {
     Task::done(Message::UndoCompleted {
         op,
         redo_op: None,
+        failure_title: tr("notification-undo-failed-title"),
         result: Err(error),
     })
 }
@@ -325,6 +343,7 @@ fn redo_failure_task(op: UndoableOp, error: String) -> Task<Message> {
     Task::done(Message::RedoCompleted {
         op,
         undo_op: None,
+        failure_title: tr("notification-redo-failed-title"),
         result: Err(error),
     })
 }
@@ -355,6 +374,7 @@ async fn replay_rename(
     op: UndoableOp,
     direction: RenameDirection,
     guidance: &BackendErrorGuidance,
+    failure_title: String,
 ) -> Message {
     let mut indices = (0..op.items.len()).collect::<Vec<_>>();
     if matches!(direction, RenameDirection::Undo) {
@@ -383,7 +403,7 @@ async fn replay_rename(
             remaining.push(item);
         }
     }
-    rename_completion(direction, op, moved, remaining, error)
+    rename_completion(direction, op, moved, remaining, error, failure_title)
 }
 
 fn rename_completion(
@@ -392,6 +412,7 @@ fn rename_completion(
     moved: Vec<UndoItem>,
     remaining: Vec<UndoItem>,
     error: Option<String>,
+    failure_title: String,
 ) -> Message {
     match error {
         None => {
@@ -400,11 +421,13 @@ fn rename_completion(
                 RenameDirection::Undo => Message::UndoCompleted {
                     op,
                     redo_op: Some(completed),
+                    failure_title,
                     result: Ok(()),
                 },
                 RenameDirection::Redo => Message::RedoCompleted {
                     op,
                     undo_op: Some(completed),
+                    failure_title,
                     result: Ok(()),
                 },
             }
@@ -424,11 +447,13 @@ fn rename_completion(
                 RenameDirection::Undo => Message::UndoCompleted {
                     op: retry,
                     redo_op: moved,
+                    failure_title,
                     result: Err(error),
                 },
                 RenameDirection::Redo => Message::RedoCompleted {
                     op: retry,
                     undo_op: moved,
+                    failure_title,
                     result: Err(error),
                 },
             }
@@ -640,11 +665,16 @@ mod tests {
                 item
             })
             .collect();
-        let message = trash_redo_completed(journal.pop_redo().unwrap(), Ok(fresh_items.clone()));
+        let message = trash_redo_completed(
+            journal.pop_redo().unwrap(),
+            Ok(fresh_items.clone()),
+            tr("notification-redo-failed-title"),
+        );
         let Message::RedoCompleted {
             op: completed_op,
             undo_op,
             result,
+            ..
         } = message
         else {
             panic!("expected redo completion");
@@ -677,7 +707,12 @@ mod tests {
             op: failed_op,
             undo_op,
             result,
-        } = trash_redo_completed(next_undo.clone(), Err("delete failed".into()))
+            ..
+        } = trash_redo_completed(
+            next_undo.clone(),
+            Err("delete failed".into()),
+            tr("notification-redo-failed-title"),
+        )
         else {
             panic!("expected redo completion");
         };
@@ -769,7 +804,13 @@ mod tests {
         state.undo_journal.record(op.clone());
 
         let undo = state.undo_journal.pop_undo().unwrap();
-        let message = replay_rename(undo, RenameDirection::Undo, &guidance).await;
+        let message = replay_rename(
+            undo,
+            RenameDirection::Undo,
+            &guidance,
+            tr("notification-undo-failed-title"),
+        )
+        .await;
         let _ = super::super::file_actions::handle(&mut state, message);
 
         assert_eq!(fs::read_to_string(&first).unwrap(), "first bytes");
@@ -783,7 +824,13 @@ mod tests {
         assert_eq!(state.notifications[0].severity, NotificationSeverity::Info);
 
         assert!(validate_undo_op(&redo, UndoValidationTarget::Source).is_ok());
-        let message = replay_rename(redo, RenameDirection::Redo, &guidance).await;
+        let message = replay_rename(
+            redo,
+            RenameDirection::Redo,
+            &guidance,
+            tr("notification-redo-failed-title"),
+        )
+        .await;
         let _ = super::super::file_actions::handle(&mut state, message);
 
         assert!(!first.exists());
@@ -830,7 +877,13 @@ mod tests {
         state.undo_journal.record(op.clone());
 
         let undo = state.undo_journal.pop_undo().unwrap();
-        let message = replay_rename(undo, RenameDirection::Undo, &guidance).await;
+        let message = replay_rename(
+            undo,
+            RenameDirection::Undo,
+            &guidance,
+            tr("notification-undo-failed-title"),
+        )
+        .await;
         let _ = super::super::file_actions::handle(&mut state, message);
 
         // The second replay step (the first item) hit the sentinel and stopped.
@@ -883,7 +936,13 @@ mod tests {
         let mut state = AppState::default();
         state.undo_journal.push_redo(op.clone());
         let redo = state.undo_journal.pop_redo().unwrap();
-        let message = replay_rename(redo, RenameDirection::Redo, &guidance).await;
+        let message = replay_rename(
+            redo,
+            RenameDirection::Redo,
+            &guidance,
+            tr("notification-redo-failed-title"),
+        )
+        .await;
         let _ = super::super::file_actions::handle(&mut state, message);
 
         assert!(!first.exists());
@@ -938,12 +997,22 @@ mod tests {
             }
             let message = match direction {
                 RenameDirection::Undo => {
-                    replay_rename(state.undo_journal.pop_undo().unwrap(), direction, &guidance)
-                        .await
+                    replay_rename(
+                        state.undo_journal.pop_undo().unwrap(),
+                        direction,
+                        &guidance,
+                        tr("notification-undo-failed-title"),
+                    )
+                    .await
                 }
                 RenameDirection::Redo => {
-                    replay_rename(state.undo_journal.pop_redo().unwrap(), direction, &guidance)
-                        .await
+                    replay_rename(
+                        state.undo_journal.pop_redo().unwrap(),
+                        direction,
+                        &guidance,
+                        tr("notification-redo-failed-title"),
+                    )
+                    .await
                 }
             };
             let _ = super::super::file_actions::handle(&mut state, message);
@@ -1013,12 +1082,22 @@ mod tests {
             }
             let message = match direction {
                 RenameDirection::Undo => {
-                    replay_rename(state.undo_journal.pop_undo().unwrap(), direction, &guidance)
-                        .await
+                    replay_rename(
+                        state.undo_journal.pop_undo().unwrap(),
+                        direction,
+                        &guidance,
+                        tr("notification-undo-failed-title"),
+                    )
+                    .await
                 }
                 RenameDirection::Redo => {
-                    replay_rename(state.undo_journal.pop_redo().unwrap(), direction, &guidance)
-                        .await
+                    replay_rename(
+                        state.undo_journal.pop_redo().unwrap(),
+                        direction,
+                        &guidance,
+                        tr("notification-redo-failed-title"),
+                    )
+                    .await
                 }
             };
             let _ = super::super::file_actions::handle(&mut state, message);
