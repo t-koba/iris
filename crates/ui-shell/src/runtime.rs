@@ -287,6 +287,7 @@ struct TrackedThumbnailTask {
 pub struct AppRuntime {
     event_bus: Arc<EventBus>,
     registry: Mutex<BackendRegistry>,
+    backend_error_guidance: Mutex<Arc<BackendErrorGuidance>>,
     registered_backends: Mutex<Vec<RegisteredBackend>>,
     job_store: Arc<JobStore>,
     job_manager: Arc<JobManager>,
@@ -309,6 +310,28 @@ pub struct AppRuntime {
 }
 
 impl AppRuntime {
+    /// Apply the selected locale and refresh the guidance on the UI thread.
+    pub(crate) fn set_ui_locale(&self, locale: Option<&str>) {
+        crate::i18n::initialize(locale);
+        let guidance = Arc::new(BackendErrorGuidance::localized());
+        *self
+            .backend_error_guidance
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = guidance;
+    }
+
+    pub(crate) fn backend_error_guidance(&self) -> Arc<BackendErrorGuidance> {
+        self.backend_error_guidance
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn user_facing_backend_error(&self, error: BackendError) -> String {
+        tracing::debug!(error = %error, "backend operation failed");
+        self.backend_error_guidance().format_backend(error)
+    }
+
     /// Returns the in-memory cancellation generation for a job.
     pub fn cancel_generation(&self, job_id: &JobId) -> u64 {
         self.job_manager.cancel_generation(job_id)
@@ -340,64 +363,74 @@ pub fn shutdown() {
 
 /// Snapshot user-facing translations before async work; workers must not consult their own
 /// thread-local locale for a message intended for the UI.
-#[derive(Clone, Debug)]
-pub(crate) struct CredentialErrorGuidance {
-    not_found: String,
+pub(crate) struct BackendErrorGuidance {
+    auth: String,
     store_initialization: String,
     store_unavailable: String,
     repair: String,
+    network_timeout: String,
+    network: String,
+    not_found: String,
+    permission: String,
+    storage_full: String,
+    conditional_writes_required: String,
+    unsupported: String,
+    conflict: String,
+    internal: String,
 }
 
-impl CredentialErrorGuidance {
-    pub(crate) fn localized() -> Self {
+impl BackendErrorGuidance {
+    fn localized() -> Self {
+        use crate::i18n::tr;
         Self {
-            not_found: crate::i18n::tr("backend-error-auth"),
-            store_initialization: crate::i18n::tr("backend-error-credential-store-initialization"),
-            store_unavailable: crate::i18n::tr("backend-error-credential-store"),
-            repair: crate::i18n::tr("backend-error-credential-repair"),
+            auth: tr("backend-error-auth"),
+            store_initialization: tr("backend-error-credential-store-initialization"),
+            store_unavailable: tr("backend-error-credential-store"),
+            repair: tr("backend-error-credential-repair"),
+            network_timeout: tr("backend-error-network-timeout"),
+            network: tr("backend-error-network"),
+            not_found: tr("backend-error-not-found"),
+            permission: tr("backend-error-permission"),
+            storage_full: tr("backend-error-storage-full"),
+            conditional_writes_required: tr("connections-s3-conditional-writes-required"),
+            unsupported: tr("backend-error-unsupported"),
+            conflict: tr("backend-error-conflict"),
+            internal: tr("backend-error-internal"),
         }
     }
 
-    pub(crate) fn format(&self, error: CredentialError) -> String {
+    fn format_credential(&self, error: CredentialError) -> String {
         match error {
-            CredentialError::NotFound { .. } => self.not_found.clone(),
-            CredentialError::StoreInitializationFailed => self.store_initialization.clone(),
-            CredentialError::StoreUnavailable { .. } => self.store_unavailable.clone(),
-            CredentialError::InvalidSavedCredential { .. } => self.repair.clone(),
-            other => other.to_string(),
+            CredentialError::NotFound { .. } => &self.auth,
+            CredentialError::StoreInitializationFailed => &self.store_initialization,
+            CredentialError::StoreUnavailable { .. } => &self.store_unavailable,
+            CredentialError::InvalidSavedCredential { .. } => &self.repair,
+            other => return other.to_string(),
         }
+        .clone()
     }
-}
 
-fn user_facing_backend_error(error: BackendError) -> String {
-    let detail = error.to_string();
-    tracing::debug!(error = %detail, "backend operation failed");
-    match error {
-        BackendError::Auth(_) => crate::i18n::tr("backend-error-auth"),
-        BackendError::CredentialStoreInitializationFailed => {
-            crate::i18n::tr("backend-error-credential-store-initialization")
+    fn format_backend(&self, error: BackendError) -> String {
+        match error {
+            BackendError::Auth(_) => &self.auth,
+            BackendError::CredentialStoreInitializationFailed => &self.store_initialization,
+            BackendError::CredentialStoreUnavailable { .. } => &self.store_unavailable,
+            BackendError::CredentialRepairRequired { .. } => &self.repair,
+            BackendError::Network(detail) if detail.is_timeout => &self.network_timeout,
+            BackendError::Network(_) => &self.network,
+            BackendError::NotFound { .. } => &self.not_found,
+            BackendError::PermissionDenied { .. } => &self.permission,
+            BackendError::StorageFull => &self.storage_full,
+            BackendError::Unsupported { operation }
+                if operation == S3_CUSTOM_ENDPOINT_CONDITIONAL_WRITES_UNCONFIRMED =>
+            {
+                &self.conditional_writes_required
+            }
+            BackendError::Unsupported { .. } => &self.unsupported,
+            BackendError::Conflict { .. } => &self.conflict,
+            BackendError::Internal(_) => &self.internal,
         }
-        BackendError::CredentialStoreUnavailable { .. } => {
-            crate::i18n::tr("backend-error-credential-store")
-        }
-        BackendError::CredentialRepairRequired { .. } => {
-            crate::i18n::tr("backend-error-credential-repair")
-        }
-        BackendError::Network(detail) if detail.is_timeout => {
-            crate::i18n::tr("backend-error-network-timeout")
-        }
-        BackendError::Network(_) => crate::i18n::tr("backend-error-network"),
-        BackendError::NotFound { .. } => crate::i18n::tr("backend-error-not-found"),
-        BackendError::PermissionDenied { .. } => crate::i18n::tr("backend-error-permission"),
-        BackendError::StorageFull => crate::i18n::tr("backend-error-storage-full"),
-        BackendError::Unsupported { operation }
-            if operation == S3_CUSTOM_ENDPOINT_CONDITIONAL_WRITES_UNCONFIRMED =>
-        {
-            crate::i18n::tr("connections-s3-conditional-writes-required")
-        }
-        BackendError::Unsupported { .. } => crate::i18n::tr("backend-error-unsupported"),
-        BackendError::Conflict { .. } => crate::i18n::tr("backend-error-conflict"),
-        BackendError::Internal(_) => crate::i18n::tr("backend-error-internal"),
+        .clone()
     }
 }
 
@@ -822,24 +855,24 @@ mod credential_error_guidance_tests {
 
         for (i, locale) in ["en", "ja"].into_iter().enumerate() {
             initialize(Some(locale));
-            let guidance = CredentialErrorGuidance::localized();
+            let guidance = BackendErrorGuidance::localized();
             assert_ne!(restart[i], retry[i]);
             assert_eq!(
-                guidance.format(CredentialError::StoreInitializationFailed),
+                guidance.format_credential(CredentialError::StoreInitializationFailed),
                 restart[i]
             );
             assert_eq!(
-                user_facing_backend_error(BackendError::CredentialStoreInitializationFailed),
+                guidance.format_backend(BackendError::CredentialStoreInitializationFailed),
                 restart[i]
             );
             assert_eq!(
-                guidance.format(CredentialError::StoreUnavailable {
+                guidance.format_credential(CredentialError::StoreUnavailable {
                     message: "store locked".into(),
                 }),
                 retry[i]
             );
             assert_eq!(
-                user_facing_backend_error(BackendError::CredentialStoreUnavailable {
+                guidance.format_backend(BackendError::CredentialStoreUnavailable {
                     message: "store locked".into(),
                 }),
                 retry[i]
@@ -852,10 +885,10 @@ mod credential_error_guidance_tests {
         for (ui_locale, worker_locale) in [("en", "ja"), ("ja", "en")] {
             crate::i18n::initialize(Some(ui_locale));
             let expected = crate::i18n::tr("backend-error-credential-store-initialization");
-            let guidance = CredentialErrorGuidance::localized();
+            let guidance = BackendErrorGuidance::localized();
             let actual = std::thread::spawn(move || {
                 crate::i18n::initialize(Some(worker_locale));
-                guidance.format(CredentialError::StoreInitializationFailed)
+                guidance.format_credential(CredentialError::StoreInitializationFailed)
             })
             .join()
             .unwrap();
@@ -865,21 +898,21 @@ mod credential_error_guidance_tests {
 
     #[test]
     fn known_credential_failures_use_specific_localized_guidance() {
-        let guidance = CredentialErrorGuidance::localized();
+        let guidance = BackendErrorGuidance::localized();
         assert_eq!(
-            guidance.format(CredentialError::InvalidSavedCredential {
+            guidance.format_credential(CredentialError::InvalidSavedCredential {
                 message: "bad data".into(),
             }),
             crate::i18n::tr("backend-error-credential-repair")
         );
         assert_eq!(
-            guidance.format(CredentialError::NotFound {
+            guidance.format_credential(CredentialError::NotFound {
                 key: "pcloud:account".into(),
             }),
             crate::i18n::tr("backend-error-auth")
         );
         assert_eq!(
-            user_facing_backend_error(BackendError::CredentialRepairRequired {
+            guidance.format_backend(BackendError::CredentialRepairRequired {
                 message: "invalid token data".into(),
             }),
             crate::i18n::tr("backend-error-credential-repair")

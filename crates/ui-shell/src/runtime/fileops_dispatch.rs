@@ -28,7 +28,7 @@ impl AppRuntime {
             .adapter
             .mkdir(&parent, name)
             .await
-            .map_err(user_facing_backend_error)?;
+            .map_err(|error| self.user_facing_backend_error(error))?;
         let created_display_path = created_path.to_string_lossy();
         self.clear_negative_path(&resolved.backend_id, &created_display_path);
         self.clear_negative_path(&resolved.backend_id, directory_path);
@@ -86,7 +86,7 @@ impl AppRuntime {
                 },
             )
             .await
-            .map_err(user_facing_backend_error)?;
+            .map_err(|error| self.user_facing_backend_error(error))?;
         self.rebind_cached_display_path_prefix(
             &resolved.backend_id,
             &target.display_path,
@@ -179,7 +179,7 @@ impl AppRuntime {
                 );
                 Ok(None)
             }
-            Err(error) => Err(user_facing_backend_error(error)),
+            Err(error) => Err(self.user_facing_backend_error(error)),
         }
     }
 
@@ -201,7 +201,7 @@ impl AppRuntime {
                     .adapter
                     .list_names(&object_ref, cursor.clone())
                     .await
-                    .map_err(user_facing_backend_error)?;
+                    .map_err(|error| self.user_facing_backend_error(error))?;
                 for child in page.entries {
                     let child = child.name();
                     let child_object = ObjectRef {
@@ -230,7 +230,7 @@ impl AppRuntime {
                 },
             )
             .await
-            .map_err(user_facing_backend_error)?;
+            .map_err(|error| self.user_facing_backend_error(error))?;
         self.purge_cached_display_path_prefix(&resolved.backend_id, &object.display_path);
         self.remember_negative_path(
             &resolved.backend_id,

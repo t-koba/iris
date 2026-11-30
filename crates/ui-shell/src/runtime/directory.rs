@@ -368,7 +368,7 @@ impl AppRuntime {
                 .adapter
                 .list_names(&dir, cursor.clone())
                 .await
-                .map_err(user_facing_backend_error)?;
+                .map_err(|error| self.user_facing_backend_error(error))?;
             let mut snapshot_page = Vec::with_capacity(page.entries.len());
             let mut metadata_page = Vec::with_capacity(page.entries.len());
             for listed_entry in page.entries {
@@ -472,7 +472,7 @@ impl AppRuntime {
             .adapter
             .stat(&source)
             .await
-            .map_err(user_facing_backend_error)
+            .map_err(|error| self.user_facing_backend_error(error))
     }
 
     pub async fn stat_objects(
@@ -539,27 +539,24 @@ impl AppRuntime {
                 break;
             };
             tasks.spawn(async move {
-                let result = adapter
-                    .stat(&source)
-                    .await
-                    .map_err(user_facing_backend_error);
+                let result = adapter.stat(&source).await;
                 (object, result)
             });
         }
 
         while let Some(joined) = tasks.join_next().await {
-            if let Ok(update) = joined {
-                updates.push(update);
+            if let Ok((object, result)) = joined {
+                updates.push((
+                    object,
+                    result.map_err(|error| self.user_facing_backend_error(error)),
+                ));
             }
 
             let Some((object, adapter, source)) = remote_iter.next() else {
                 continue;
             };
             tasks.spawn(async move {
-                let result = adapter
-                    .stat(&source)
-                    .await
-                    .map_err(user_facing_backend_error);
+                let result = adapter.stat(&source).await;
                 (object, result)
             });
         }

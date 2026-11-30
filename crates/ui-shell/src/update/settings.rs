@@ -231,7 +231,7 @@ pub fn set_remote_copy_undo_enabled(state: &mut AppState, enabled: bool) -> Task
 
 pub fn set_locale_choice(state: &mut AppState, choice: LocaleChoice) -> Task<Message> {
     state.locale = choice.to_locale();
-    crate::i18n::initialize(state.locale.as_deref());
+    app_runtime().set_ui_locale(state.locale.as_deref());
     if let Some(DialogState::Settings { locale_choice, .. }) = &mut state.active_dialog {
         *locale_choice = choice;
     }

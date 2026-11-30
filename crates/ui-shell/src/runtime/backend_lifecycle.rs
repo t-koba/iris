@@ -18,6 +18,7 @@ where
 }
 
 impl AppRuntime {
+    /// The GUI initializes the runtime on the UI thread before launching its startup tasks.
     pub(super) fn initialize() -> Arc<Self> {
         let event_bus = Arc::new(EventBus::new(1024));
         let mut registry = BackendRegistry::new();
@@ -66,6 +67,7 @@ impl AppRuntime {
         let runtime = Arc::new(Self {
             event_bus,
             registry: Mutex::new(registry),
+            backend_error_guidance: Mutex::new(Arc::new(BackendErrorGuidance::localized())),
             registered_backends: Mutex::new(Vec::new()),
             job_store,
             job_manager,
@@ -192,10 +194,7 @@ impl AppRuntime {
             .collect::<HashSet<_>>();
         let mut locations = Vec::new();
         for config in configs {
-            if let Ok(location) = self
-                .register_cloud_account(config, false, CredentialErrorGuidance::localized())
-                .await
-            {
+            if let Ok(location) = self.register_cloud_account(config, false).await {
                 locations.push(location);
             }
         }
@@ -241,9 +240,7 @@ impl AppRuntime {
             custom_endpoint_conditional_writes_confirmed,
             prefix,
         };
-        let location = self
-            .register_cloud_account(config.clone(), true, CredentialErrorGuidance::localized())
-            .await?;
+        let location = self.register_cloud_account(config.clone(), true).await?;
         self.save_or_replace_cloud_account(config)?;
         Ok(location)
     }
@@ -270,7 +267,7 @@ impl AppRuntime {
         &self,
         display_name: String,
         callback_url: String,
-        credential_guidance: CredentialErrorGuidance,
+        guidance: &BackendErrorGuidance,
     ) -> Result<CloudSidebarLocation, String> {
         let token_response = parse_pcloud_callback(&callback_url)?;
         let api_base = PCloudApiClient::canonical_api_base(&token_response.api_base)
@@ -301,7 +298,7 @@ impl AppRuntime {
             |backend_id, account_id, candidate| {
                 CredentialManager::new()
                     .save_token(backend_id, account_id, candidate)
-                    .map_err(|error| credential_guidance.format(error))
+                    .map_err(|error| guidance.format_credential(error))
             },
         )
         .await?;
@@ -313,9 +310,7 @@ impl AppRuntime {
             api_base,
             transfer_idle_timeout_secs: DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS,
         };
-        let location = self
-            .register_cloud_account(config.clone(), false, credential_guidance)
-            .await?;
+        let location = self.register_cloud_account(config.clone(), false).await?;
         self.save_or_replace_cloud_account(config)?;
         Ok(location)
     }
@@ -431,7 +426,6 @@ impl AppRuntime {
         &self,
         config: CloudAccountConfig,
         verify_connection: bool,
-        credential_guidance: CredentialErrorGuidance,
     ) -> Result<CloudSidebarLocation, String> {
         match config {
             CloudAccountConfig::S3 {
@@ -477,7 +471,7 @@ impl AppRuntime {
                 let adapter = if verify_connection {
                     let token = CredentialManager::new()
                         .load_token(&backend_id.0, &account_id)
-                        .map_err(|error| credential_guidance.format(error))?;
+                        .map_err(|error| self.backend_error_guidance().format_credential(error))?;
                     Arc::new(
                         PCloudAdapter::new_with_base_and_transfer_idle_timeout(
                             token.access_token,
@@ -593,9 +587,64 @@ impl AppRuntime {
 
 #[cfg(test)]
 mod tests {
-    use super::{commit_validated_pcloud_token, TokenSet};
-    use std::collections::HashMap;
-    use std::sync::Mutex;
+    use super::*;
+    use crate::i18n::{initialize, tr};
+
+    #[test]
+    fn async_backend_errors_follow_ui_locale_at_startup_and_after_change() {
+        initialize(Some("ja"));
+        let runtime = AppRuntime::initialize();
+        let temp = tempfile::tempdir().expect("tempdir");
+        // Exercise virtual backend dispatch with a missing local root: no network or keychain.
+        let backend_id = BackendId("guidance-test".into());
+        let location = runtime.register_remote_backend(
+            backend_id.clone(),
+            "Guidance test".into(),
+            StableId("root".into()),
+            VolumeKind::OtherNetwork,
+            Arc::new(LocalFsAdapter::new(temp.path().join("missing"), backend_id)),
+        );
+        let path = location.path;
+        let mut object = runtime
+            .object_ref_for_display_path(Path::new(&path), true)
+            .unwrap();
+        object.display_path.clone_from(&path);
+
+        for (changed_locale, worker_locale) in [(None, "en"), (Some("en"), "ja")] {
+            if changed_locale.is_some() {
+                runtime.set_ui_locale(changed_locale);
+            }
+            let expected = tr("backend-error-internal");
+            let (runtime, path, object) = (runtime.clone(), path.clone(), object.clone());
+            std::thread::spawn(move || {
+                initialize(Some(worker_locale));
+                assert_ne!(tr("backend-error-internal"), expected);
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        assert_eq!(
+                            runtime
+                                .read_directory_entries(&path, true, None)
+                                .await
+                                .unwrap_err(),
+                            expected,
+                        );
+                        assert_eq!(runtime.stat_object(&object).await.unwrap_err(), expected);
+                        let results = runtime.stat_objects(vec![object]).await;
+                        assert_eq!(results.len(), 1);
+                        assert_eq!(results[0].1.as_ref().unwrap_err(), &expected);
+                        assert_eq!(
+                            runtime.create_folder(&path, "child").await.unwrap_err(),
+                            expected
+                        );
+                    });
+            })
+            .join()
+            .unwrap();
+        }
+    }
 
     struct CredentialStore {
         tokens: HashMap<(String, String), TokenSet>,

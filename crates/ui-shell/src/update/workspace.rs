@@ -419,7 +419,7 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             state.notification_timeout_secs = config.notification_timeout_secs;
             state.pdf_text_search = config.pdf_text_search;
             state.refresh_notification_expirations();
-            crate::i18n::initialize(state.locale.as_deref());
+            app_runtime().set_ui_locale(state.locale.as_deref());
             trim_thumbnail_cache_to_limits(state);
             app_runtime().set_cache_encryption_policy(config.cache_encryption_policy);
             let restored_tabs =
