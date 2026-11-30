@@ -369,14 +369,19 @@ async fn ensure_log_directory(
     Ok(dir)
 }
 
-fn open_log_folder() -> Task<Message> {
+fn open_log_folder_future(
+    log_dir: impl FnOnce() -> Option<std::path::PathBuf> + Send + 'static,
+) -> impl std::future::Future<Output = Result<(), String>> + Send + 'static {
     let unavailable_message = tr("notification-open-log-folder-unavailable-body");
+    async move {
+        let dir = ensure_log_directory(log_dir(), unavailable_message).await?;
+        open::that(dir).map_err(|error| error.to_string())
+    }
+}
+
+fn open_log_folder() -> Task<Message> {
     Task::perform(
-        async move {
-            let dir =
-                ensure_log_directory(crate::observability::log_dir(), unavailable_message).await?;
-            open::that(dir).map_err(|error| error.to_string())
-        },
+        open_log_folder_future(crate::observability::log_dir),
         |result| SettingsMessage::OpenLogFolderCompleted(result).into(),
     )
 }
@@ -399,23 +404,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn log_directory_unavailable_message_keeps_ui_locale_after_worker_handoff() {
+    fn log_folder_future_captures_ui_locale_before_worker_handoff() {
         for (ui_locale, worker_locale) in [("en", "ja"), ("ja", "en")] {
             crate::i18n::initialize(Some(ui_locale));
             let expected = tr("notification-open-log-folder-unavailable-body");
-            let future = ensure_log_directory(None, expected.clone());
-            let error = std::thread::spawn(move || {
+            let future = open_log_folder_future(|| None);
+            let (error, worker_locale_message) = std::thread::spawn(move || {
                 crate::i18n::initialize(Some(worker_locale));
-                tokio::runtime::Builder::new_current_thread()
+                let worker_locale_message = tr("notification-open-log-folder-unavailable-body");
+                let error = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .expect("worker runtime")
                     .block_on(future)
-                    .expect_err("missing log directory")
+                    .expect_err("missing log directory");
+                (error, worker_locale_message)
             })
             .join()
             .expect("worker");
             assert_eq!(error, expected);
+            assert_ne!(error, worker_locale_message);
         }
         crate::i18n::initialize(None);
     }
