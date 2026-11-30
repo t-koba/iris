@@ -233,6 +233,7 @@ filter-gps-bounds-toggle = GPS...
 filter-gps-bounds-label = GPS 範囲
 filter-gps-bounds-summary = 中心 { $center } / タイル { $tile }
 backend-error-auth = 認証に失敗しました。保存済みアカウントまたは認証情報を確認してください。
+backend-error-credential-store = OS の認証情報ストアを利用できません。キーチェーンまたは Secret Service を確認して再試行してください。
 backend-error-network = ネットワーク接続に失敗しました。接続を確認して再試行してください。
 backend-error-network-timeout = ネットワーク接続がタイムアウトしました。接続を確認して再試行してください。
 backend-error-not-found = 対象の項目は利用できません。

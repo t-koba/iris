@@ -9,8 +9,11 @@ pub enum PlatformError {
     #[error("default app launch failed: {message}")]
     DefaultApp { message: String },
 
-    #[error("credential store error: {message}")]
-    CredentialStore { message: String },
+    #[error("credential not found in store: {message}")]
+    CredentialNotFound { message: String },
+
+    #[error("credential store unavailable: {message}")]
+    CredentialStoreUnavailable { message: String },
 
     #[error("mount operation failed: {message}")]
     Mount { message: String },

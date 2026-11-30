@@ -32,6 +32,9 @@ pub enum BackendError {
     #[error("authentication error: {0}")]
     Auth(AuthErrorDetail),
 
+    #[error("credential store unavailable: {message}")]
+    CredentialStoreUnavailable { message: String },
+
     /// Unreachable or timed out.
     #[error("network error: {0}")]
     Network(NetworkErrorDetail),

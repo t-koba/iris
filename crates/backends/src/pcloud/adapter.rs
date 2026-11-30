@@ -4,10 +4,10 @@ use crate::pcloud::api_client::{
 };
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use iris_auth::credential_manager::CredentialManager;
+use iris_auth::credential_manager::{CredentialError, CredentialManager};
 use iris_core_domain::backend_adapter::BackendAdapter;
 use iris_core_domain::types::capability::CapabilitySet;
-use iris_core_domain::types::error::{BackendError, NetworkErrorDetail};
+use iris_core_domain::types::error::{AuthErrorDetail, BackendError, NetworkErrorDetail};
 use iris_core_domain::types::list::{
     EntryNameOnly, EntryWithMeta, ListCursor, ListPage, ListedEntry,
 };
@@ -28,6 +28,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::AsyncRead;
 use tokio::sync::OnceCell;
+
+fn credential_backend_error(error: CredentialError) -> BackendError {
+    match error {
+        CredentialError::NotFound { .. } => BackendError::Auth(AuthErrorDetail {
+            message: error.to_string(),
+            is_token_expired: false,
+        }),
+        CredentialError::StoreUnavailable { message } => {
+            BackendError::CredentialStoreUnavailable { message }
+        }
+        error => BackendError::Internal(Box::new(error)),
+    }
+}
 
 /// pCloud adapter.
 pub struct PCloudAdapter {
@@ -142,12 +155,7 @@ impl PCloudAdapter {
                 })
                 .await
                 .map_err(|error| BackendError::Internal(Box::new(error)))?
-                .map_err(|error| {
-                    BackendError::Auth(iris_core_domain::types::error::AuthErrorDetail {
-                        message: error.to_string(),
-                        is_token_expired: false,
-                    })
-                })?;
+                .map_err(credential_backend_error)?;
                 PCloudApiClient::with_base_url_and_transfer_idle_timeout(
                     token.access_token,
                     credentials.api_base.clone(),
@@ -811,6 +819,31 @@ mod tests {
             headers.push(stream.read_u8().await.expect("read HTTP request"));
             assert!(headers.len() <= 8192, "bounded HTTP request headers");
         }
+    }
+
+    #[test]
+    fn missing_credential_maps_to_auth_without_expiry() {
+        let error = credential_backend_error(CredentialError::NotFound {
+            key: "pcloud:account".into(),
+        });
+
+        match error {
+            BackendError::Auth(detail) => assert!(!detail.is_token_expired),
+            other => panic!("missing credential must map to auth, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unavailable_credential_store_is_not_an_auth_error() {
+        let error = credential_backend_error(CredentialError::StoreUnavailable {
+            message: "keychain locked".into(),
+        });
+
+        assert!(matches!(
+            error,
+            BackendError::CredentialStoreUnavailable { ref message } if message == "keychain locked"
+        ));
+        assert!(!matches!(error, BackendError::Auth(_)));
     }
 
     #[test]

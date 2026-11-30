@@ -343,6 +343,9 @@ fn user_facing_backend_error(error: BackendError) -> String {
     tracing::debug!(error = %detail, "backend operation failed");
     match error {
         BackendError::Auth(_) => crate::i18n::tr("backend-error-auth"),
+        BackendError::CredentialStoreUnavailable { .. } => {
+            crate::i18n::tr("backend-error-credential-store")
+        }
         BackendError::Network(detail) if detail.is_timeout => {
             crate::i18n::tr("backend-error-network-timeout")
         }

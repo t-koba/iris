@@ -233,6 +233,7 @@ filter-gps-bounds-toggle = GPS...
 filter-gps-bounds-label = GPS bounds
 filter-gps-bounds-summary = Center { $center } / tile { $tile }
 backend-error-auth = Authentication failed. Check the saved account or credential.
+backend-error-credential-store = The OS credential store is unavailable. Check the keychain or Secret Service and try again.
 backend-error-network = Network access failed. Check the connection and try again.
 backend-error-network-timeout = Network access timed out. Check the connection and try again.
 backend-error-not-found = The item is no longer available.
