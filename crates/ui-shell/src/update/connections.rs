@@ -10,7 +10,29 @@ use crate::state::{
 };
 use iced::Task;
 use iris_platform_integration::mount::MountedVolume;
+use std::future::Future;
 use std::path::Path;
+
+fn unmount_completion_task(
+    operation: impl Future<Output = Result<Result<String, String>, String>> + Send + 'static,
+) -> Task<Message> {
+    let locale = capture_locale();
+    let failure_title = tr("notification-eject-failed-title");
+    Task::perform(operation, move |result| {
+        let result = result.unwrap_or_else(|error| {
+            Err(tr_with_locale(
+                locale,
+                "connections-internal-error",
+                &[("error", error.into())],
+            ))
+        });
+        ConnectionMessage::UnmountVolumeCompleted {
+            result,
+            failure_title,
+        }
+        .into()
+    })
+}
 
 pub fn handle(state: &mut AppState, message: ConnectionMessage) -> Task<Message> {
     match message {
@@ -109,38 +131,34 @@ pub fn handle(state: &mut AppState, message: ConnectionMessage) -> Task<Message>
         }
         ConnectionMessage::ConnectCloudCompleted(result) => connect_cloud_completed(state, result),
         ConnectionMessage::UnmountVolume(path) => {
-            let locale = capture_locale();
             let unmount_path = path;
-            Task::perform(
+            unmount_completion_task(async move {
                 tokio::task::spawn_blocking(move || {
                     iris_platform_integration::mount::unmount_volume(Path::new(&unmount_path))
                         .map(|_| unmount_path)
                         .map_err(|error| error.to_string())
-                }),
-                move |result| {
-                    ConnectionMessage::UnmountVolumeCompleted(result.unwrap_or_else(|error| {
-                        Err(tr_with_locale(
-                            locale,
-                            "connections-internal-error",
-                            &[("error", error.to_string().into())],
-                        ))
-                    }))
-                    .into()
-                },
-            )
+                })
+                .await
+                .map_err(|error| error.to_string())
+            })
         }
-        ConnectionMessage::UnmountVolumeCompleted(Ok(path)) => {
+        ConnectionMessage::UnmountVolumeCompleted {
+            result: Ok(path), ..
+        } => {
             app_runtime().unregister_mount(Path::new(&path));
             for group in &mut state.sidebar_groups {
                 group.items.retain(|item| item.path != path);
             }
             leave_unmounted_volume(state, Path::new(&path))
         }
-        ConnectionMessage::UnmountVolumeCompleted(Err(message)) => {
+        ConnectionMessage::UnmountVolumeCompleted {
+            result: Err(message),
+            failure_title,
+        } => {
             // The volume is still mounted, so the listings stay as they are.
             state.add_notification(
                 NotificationSeverity::Error,
-                tr("notification-eject-failed-title"),
+                failure_title,
                 message,
                 vec![NotificationAction::Dismiss],
             );
@@ -749,7 +767,10 @@ mod tests {
 
         let _ = handle(
             &mut state,
-            ConnectionMessage::UnmountVolumeCompleted(Ok("/Volumes/Card".to_string())),
+            ConnectionMessage::UnmountVolumeCompleted {
+                result: Ok("/Volumes/Card".to_string()),
+                failure_title: String::new(),
+            },
         );
 
         let pane0 = state.pane_tabs(0).tabs();
@@ -825,6 +846,72 @@ mod tests {
         crate::i18n::initialize(None);
     }
 
+    #[tokio::test]
+    async fn delayed_eject_failure_keeps_notification_in_launch_locale() {
+        use iced::futures::StreamExt;
+
+        crate::i18n::initialize(Some("ja-JP"));
+        let expected_title = tr("notification-eject-failed-title");
+        let expected_message = tr_with(
+            "connections-internal-error",
+            &[("error", "injected worker failure".into())],
+        );
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let task = unmount_completion_task(async move {
+            started_tx.send(()).expect("test receiver remains alive");
+            release_rx.await.expect("test releases delayed operation");
+            Err("injected worker failure".to_string())
+        });
+        let mut messages = Box::pin(async move {
+            let Some(mut stream) = iced_runtime::task::into_stream(task) else {
+                return Vec::new();
+            };
+            let mut messages = Vec::new();
+            while let Some(action) = stream.next().await {
+                if let iced_runtime::Action::Output(message) = action {
+                    messages.push(message);
+                }
+            }
+            messages
+        });
+
+        tokio::select! {
+            _ = &mut messages => panic!("injected unmount operation completed before release"),
+            started = started_rx => started.expect("unmount operation reached delay"),
+        }
+        crate::i18n::initialize(Some("en-US"));
+        release_tx
+            .send(())
+            .expect("unmount operation is still waiting");
+        let completion = messages
+            .await
+            .into_iter()
+            .find(|message| {
+                matches!(
+                    message,
+                    Message::Connection(ConnectionMessage::UnmountVolumeCompleted { .. })
+                )
+            })
+            .expect("unmount completion");
+        let Message::Connection(completion) = completion else {
+            panic!("expected connection completion");
+        };
+        let mut state = AppState::default();
+        let _ = handle(&mut state, completion);
+
+        assert_eq!(state.notifications.len(), 1);
+        let notification = &state.notifications[0];
+        assert_eq!(notification.title, expected_title);
+        assert_eq!(notification.message, expected_message);
+        assert_eq!(notification.severity, NotificationSeverity::Error);
+        assert!(matches!(
+            notification.actions.as_slice(),
+            [NotificationAction::Dismiss]
+        ));
+        crate::i18n::initialize(None);
+    }
+
     #[test]
     fn failed_eject_reports_a_notification_and_keeps_the_listing() {
         let mut state = AppState::default();
@@ -833,7 +920,10 @@ mod tests {
 
         let _ = handle(
             &mut state,
-            ConnectionMessage::UnmountVolumeCompleted(Err("busy".to_string())),
+            ConnectionMessage::UnmountVolumeCompleted {
+                result: Err("busy".to_string()),
+                failure_title: tr("notification-eject-failed-title"),
+            },
         );
 
         assert_eq!(state.pane(0).load_state, PaneLoadState::Loaded);

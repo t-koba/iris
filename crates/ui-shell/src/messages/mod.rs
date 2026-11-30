@@ -147,7 +147,10 @@ pub enum ConnectionMessage {
     ConnectNetworkCompleted(Result<SidebarItem, String>),
     ConnectCloudCompleted(Result<SidebarItem, String>),
     UnmountVolume(String),
-    UnmountVolumeCompleted(Result<String, String>),
+    UnmountVolumeCompleted {
+        result: Result<String, String>,
+        failure_title: String,
+    },
 }
 
 #[derive(Debug, Clone)]
