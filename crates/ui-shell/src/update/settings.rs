@@ -358,14 +358,23 @@ pub fn cache_clear_completed(state: &mut AppState, result: Result<(), String>) -
     }
 }
 
+async fn ensure_log_directory(
+    dir: Option<std::path::PathBuf>,
+    unavailable_message: String,
+) -> Result<std::path::PathBuf, String> {
+    let dir = dir.ok_or(unavailable_message)?;
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(dir)
+}
+
 fn open_log_folder() -> Task<Message> {
+    let unavailable_message = tr("notification-open-log-folder-unavailable-body");
     Task::perform(
-        async {
-            let dir = crate::observability::log_dir()
-                .ok_or_else(|| tr("notification-open-log-folder-unavailable-body"))?;
-            tokio::fs::create_dir_all(&dir)
-                .await
-                .map_err(|error| error.to_string())?;
+        async move {
+            let dir =
+                ensure_log_directory(crate::observability::log_dir(), unavailable_message).await?;
             open::that(dir).map_err(|error| error.to_string())
         },
         |result| SettingsMessage::OpenLogFolderCompleted(result).into(),
@@ -383,4 +392,31 @@ fn open_log_folder_completed(state: &mut AppState, result: Result<(), String>) -
     }
 
     Task::none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_directory_unavailable_message_keeps_ui_locale_after_worker_handoff() {
+        for (ui_locale, worker_locale) in [("en", "ja"), ("ja", "en")] {
+            crate::i18n::initialize(Some(ui_locale));
+            let expected = tr("notification-open-log-folder-unavailable-body");
+            let future = ensure_log_directory(None, expected.clone());
+            let error = std::thread::spawn(move || {
+                crate::i18n::initialize(Some(worker_locale));
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("worker runtime")
+                    .block_on(future)
+                    .expect_err("missing log directory")
+            })
+            .join()
+            .expect("worker");
+            assert_eq!(error, expected);
+        }
+        crate::i18n::initialize(None);
+    }
 }
