@@ -1,6 +1,6 @@
 use super::helpers::navigate_to_path;
 use super::pane::navigate_pane_to_path;
-use crate::i18n::{tr, tr_with};
+use crate::i18n::{capture_locale, tr, tr_with, tr_with_locale};
 use crate::messages::{ConnectionMessage, Message};
 use crate::runtime::{app_runtime, CloudSidebarLocation, SmbNativeConnectRequest};
 use crate::state::{
@@ -109,6 +109,7 @@ pub fn handle(state: &mut AppState, message: ConnectionMessage) -> Task<Message>
         }
         ConnectionMessage::ConnectCloudCompleted(result) => connect_cloud_completed(state, result),
         ConnectionMessage::UnmountVolume(path) => {
+            let locale = capture_locale();
             let unmount_path = path;
             Task::perform(
                 tokio::task::spawn_blocking(move || {
@@ -116,9 +117,10 @@ pub fn handle(state: &mut AppState, message: ConnectionMessage) -> Task<Message>
                         .map(|_| unmount_path)
                         .map_err(|error| error.to_string())
                 }),
-                |result| {
+                move |result| {
                     ConnectionMessage::UnmountVolumeCompleted(result.unwrap_or_else(|error| {
-                        Err(tr_with(
+                        Err(tr_with_locale(
+                            locale,
                             "connections-internal-error",
                             &[("error", error.to_string().into())],
                         ))
@@ -231,6 +233,7 @@ pub fn browse_network_shares(state: &mut AppState) -> Task<Message> {
         let protocol = form.protocol;
         let server = form.server.clone();
         let username = form.username.clone();
+        let locale = capture_locale();
         return Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
@@ -247,7 +250,8 @@ pub fn browse_network_shares(state: &mut AppState) -> Task<Message> {
                 })
                 .await
                 .map_err(|error| {
-                    tr_with(
+                    tr_with_locale(
+                        locale,
                         "connections-internal-error",
                         &[("error", error.to_string().into())],
                     )
@@ -434,6 +438,7 @@ pub fn perform_connect_network(state: &mut AppState) -> Task<Message> {
             );
         }
 
+        let locale = capture_locale();
         return Task::perform(
             async move {
                 let mounted = tokio::task::spawn_blocking(move || {
@@ -452,7 +457,8 @@ pub fn perform_connect_network(state: &mut AppState) -> Task<Message> {
                 })
                 .await
                 .map_err(|error| {
-                    tr_with(
+                    tr_with_locale(
+                        locale,
                         "connections-internal-error",
                         &[("error", error.to_string().into())],
                     )

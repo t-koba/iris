@@ -56,6 +56,28 @@ pub fn tr_with(key: &str, args: &[(&'static str, FluentValue<'_>)]) -> String {
     tr_args(key, Some(&fluent_args))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct LocaleSnapshot(Locale);
+
+pub(crate) fn capture_locale() -> LocaleSnapshot {
+    I18N.with(|i18n| LocaleSnapshot(i18n.borrow().locale))
+}
+
+pub(crate) fn tr_with_locale(
+    locale: LocaleSnapshot,
+    key: &str,
+    args: &[(&'static str, FluentValue<'_>)],
+) -> String {
+    let mut fluent_args = FluentArgs::new();
+    for (name, value) in args {
+        fluent_args.set(*name, value.clone());
+    }
+    I18N.with(|i18n| {
+        i18n.borrow()
+            .format_for_locale(locale.0, key, Some(&fluent_args))
+    })
+}
+
 pub(crate) fn translations_of(key: &str) -> Vec<String> {
     I18N.with(|i18n| {
         let i18n = i18n.borrow();
@@ -87,20 +109,26 @@ impl I18n {
     }
 
     fn format(&self, key: &str, args: Option<&FluentArgs<'_>>) -> String {
-        self.format_from(self.primary_bundle(), key, args)
+        self.format_for_locale(self.locale, key, args)
+    }
+
+    fn format_for_locale(
+        &self,
+        locale: Locale,
+        key: &str,
+        args: Option<&FluentArgs<'_>>,
+    ) -> String {
+        let primary_bundle = match locale {
+            Locale::En => &self.en,
+            Locale::Ja => &self.ja,
+        };
+        self.format_from(primary_bundle, key, args)
             .or_else(|| self.format_from(&self.en, key, args))
             .unwrap_or_else(|| {
                 #[cfg(not(test))]
                 debug_assert!(false, "missing i18n key: {key}");
                 key.to_string()
             })
-    }
-
-    fn primary_bundle(&self) -> &FluentBundle<FluentResource> {
-        match self.locale {
-            Locale::En => &self.en,
-            Locale::Ja => &self.ja,
-        }
     }
 
     fn format_from(
@@ -148,6 +176,30 @@ mod tests {
     fn locale_override_selects_japanese() {
         let i18n = I18n::new(Locale::Ja);
         assert_eq!(i18n.format("settings-title", None), "\u{8a2d}\u{5b9a}");
+    }
+
+    #[test]
+    fn captured_locale_formats_worker_errors_independently_of_worker_locale() {
+        initialize(Some("ja-JP"));
+        let locale = capture_locale();
+        let expected = I18N.with(|i18n| {
+            let mut args = FluentArgs::new();
+            args.set("error", "worker failure");
+            i18n.borrow()
+                .format_for_locale(Locale::Ja, "connections-internal-error", Some(&args))
+        });
+
+        let worker = std::thread::spawn(move || {
+            initialize(Some("en-US"));
+            tr_with_locale(
+                locale,
+                "connections-internal-error",
+                &[("error", "worker failure".into())],
+            )
+        });
+
+        assert_eq!(worker.join().expect("worker should finish"), expected);
+        initialize(None);
     }
 
     #[test]
