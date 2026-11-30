@@ -112,7 +112,7 @@ fn schedule_directory_refresh(state: &AppState, pane_idx: usize, path: String) -
 
     let show_hidden = state.show_hidden_files;
     Task::perform(
-        read_directory(path.clone(), show_hidden),
+        read_directory_task(path.clone(), show_hidden),
         move |result| match result {
             Ok(entries) if pane_idx == 0 => DirectoryMessage::Polled { path, entries }.into(),
             Ok(entries) => Message::Pane(pane_idx, PaneMessage::DirectoryLoaded { path, entries }),

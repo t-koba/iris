@@ -540,7 +540,7 @@ mod tests {
         let runtime = app_runtime();
         let root = temp.path().to_str().unwrap();
         // Exercise the progressive L0 listing and its persistent directory snapshot.
-        let entries = crate::update::helpers::read_directory(root.into(), true)
+        let entries = crate::update::helpers::read_directory_task(root.into(), true)
             .await
             .unwrap();
         let cached = runtime.cached_directory_entries(root, true);

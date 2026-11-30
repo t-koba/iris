@@ -26,7 +26,7 @@ fn refresh_pane(state: &mut AppState, pane_index: usize) -> Task<Message> {
     let show_hidden = state.show_hidden_files;
     if pane_index == 0 {
         return Task::perform(
-            read_directory(path.clone(), show_hidden),
+            read_directory_task(path.clone(), show_hidden),
             move |result| match result {
                 Ok(entries) => DirectoryMessage::Polled { path, entries }.into(),
                 Err(error) => DirectoryMessage::LoadFailed { path, error }.into(),
@@ -35,7 +35,7 @@ fn refresh_pane(state: &mut AppState, pane_index: usize) -> Task<Message> {
     }
 
     Task::perform(
-        read_directory(path.clone(), show_hidden),
+        read_directory_task(path.clone(), show_hidden),
         move |result| match result {
             Ok(entries) => Message::Pane(1, PaneMessage::DirectoryLoaded { path, entries }),
             Err(error) => Message::Pane(1, PaneMessage::DirectoryLoadFailed { path, error }),

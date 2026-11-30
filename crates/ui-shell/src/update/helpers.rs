@@ -105,7 +105,35 @@ pub fn refresh_breadcrumbs(state: &mut AppState, pane_idx: usize) {
         app_runtime().breadcrumbs_for_display_path(&current_path);
 }
 
-pub async fn read_directory(path: String, show_hidden: bool) -> Result<Vec<ListEntry>, String> {
+struct FolderOpenGuidance {
+    not_found: String,
+    permission: String,
+    not_a_folder: String,
+}
+
+impl FolderOpenGuidance {
+    fn localized() -> Self {
+        Self {
+            not_found: tr("folder-error-not-found"),
+            permission: tr("folder-error-permission"),
+            not_a_folder: tr("folder-error-not-a-folder"),
+        }
+    }
+}
+
+pub(crate) fn read_directory_task(
+    path: String,
+    show_hidden: bool,
+) -> impl std::future::Future<Output = Result<Vec<ListEntry>, String>> + Send + 'static {
+    let guidance = FolderOpenGuidance::localized();
+    async move { read_directory_with_guidance(path, show_hidden, &guidance).await }
+}
+
+async fn read_directory_with_guidance(
+    path: String,
+    show_hidden: bool,
+    guidance: &FolderOpenGuidance,
+) -> Result<Vec<ListEntry>, String> {
     if app_runtime().is_virtual_display_path(&path) {
         return app_runtime()
             .read_directory_entries(&path, show_hidden, None)
@@ -115,7 +143,7 @@ pub async fn read_directory(path: String, show_hidden: bool) -> Result<Vec<ListE
     let path = PathBuf::from(&path);
     let mut rd = tokio::fs::read_dir(&path)
         .await
-        .map_err(|error| folder_open_error(&error))?;
+        .map_err(|error| folder_open_error(&error, guidance))?;
 
     let mut entries = Vec::new();
     let backend_id = app_runtime().backend_id_for_path(&path);
@@ -159,12 +187,12 @@ pub async fn read_directory(path: String, show_hidden: bool) -> Result<Vec<ListE
 
 /// What the pane shows when a local folder cannot be listed. The pane already shows the path,
 /// so the common causes get a plain sentence; anything else keeps the OS message.
-pub(crate) fn folder_open_error(error: &std::io::Error) -> String {
+fn folder_open_error(error: &std::io::Error, guidance: &FolderOpenGuidance) -> String {
     tracing::debug!("failed to open folder: {error}");
     match error.kind() {
-        std::io::ErrorKind::NotFound => tr("folder-error-not-found"),
-        std::io::ErrorKind::PermissionDenied => tr("folder-error-permission"),
-        std::io::ErrorKind::NotADirectory => tr("folder-error-not-a-folder"),
+        std::io::ErrorKind::NotFound => guidance.not_found.clone(),
+        std::io::ErrorKind::PermissionDenied => guidance.permission.clone(),
+        std::io::ErrorKind::NotADirectory => guidance.not_a_folder.clone(),
         _ => error.to_string(),
     }
 }
@@ -847,6 +875,7 @@ pub fn load_directory_progressively(path: String, show_hidden: bool) -> Task<Mes
 
 pub fn load_secondary_directory_task(path: String, show_hidden: bool) -> Task<Message> {
     use crate::messages::PaneMessage;
+    let folder_open_guidance = FolderOpenGuidance::localized();
     Task::run(
         stream::channel::<Message>(
             2,
@@ -880,7 +909,13 @@ pub fn load_secondary_directory_task(path: String, show_hidden: bool) -> Task<Me
                 {
                     return;
                 }
-                let message = match read_directory(path.clone(), show_hidden).await {
+                let message = match read_directory_with_guidance(
+                    path.clone(),
+                    show_hidden,
+                    &folder_open_guidance,
+                )
+                .await
+                {
                     Ok(entries) => Message::Pane(
                         1,
                         PaneMessage::DirectoryLoaded {
@@ -1043,11 +1078,76 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let missing = temp.path().join("gone");
 
-        let error = read_directory(missing.to_string_lossy().into_owned(), false)
+        let error = read_directory_task(missing.to_string_lossy().into_owned(), false)
             .await
             .expect_err("missing folder");
 
         assert_eq!(error, tr("folder-error-not-found"));
+    }
+
+    #[test]
+    fn folder_open_guidance_uses_captured_ui_locale_on_worker() {
+        for (ui_locale, worker_locale) in [("en", "ja"), ("ja", "en")] {
+            crate::i18n::initialize(Some(ui_locale));
+            let guidance = FolderOpenGuidance::localized();
+            let cases = [
+                (std::io::ErrorKind::NotFound, tr("folder-error-not-found")),
+                (
+                    std::io::ErrorKind::PermissionDenied,
+                    tr("folder-error-permission"),
+                ),
+                (
+                    std::io::ErrorKind::NotADirectory,
+                    tr("folder-error-not-a-folder"),
+                ),
+            ];
+            std::thread::spawn(move || {
+                crate::i18n::initialize(Some(worker_locale));
+                for (kind, expected) in cases {
+                    assert_ne!(
+                        expected,
+                        tr(match kind {
+                            std::io::ErrorKind::NotFound => "folder-error-not-found",
+                            std::io::ErrorKind::PermissionDenied => "folder-error-permission",
+                            std::io::ErrorKind::NotADirectory => "folder-error-not-a-folder",
+                            _ => unreachable!(),
+                        })
+                    );
+                    let error = std::io::Error::from(kind);
+                    assert_eq!(folder_open_error(&error, &guidance), expected);
+                }
+                let error = std::io::Error::other("raw OS failure");
+                assert_eq!(folder_open_error(&error, &guidance), "raw OS failure");
+            })
+            .join()
+            .unwrap();
+        }
+        crate::i18n::initialize(None);
+    }
+
+    #[test]
+    fn read_directory_task_captures_locale_before_worker_handoff() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let missing = temp.path().join("gone");
+
+        for (ui_locale, worker_locale) in [("en", "ja"), ("ja", "en")] {
+            crate::i18n::initialize(Some(ui_locale));
+            let expected = tr("folder-error-not-found");
+            let future = read_directory_task(missing.to_string_lossy().into_owned(), false);
+            let error = std::thread::spawn(move || {
+                crate::i18n::initialize(Some(worker_locale));
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("worker runtime")
+                    .block_on(future)
+                    .expect_err("missing folder")
+            })
+            .join()
+            .expect("worker");
+            assert_eq!(error, expected);
+        }
+        crate::i18n::initialize(None);
     }
 
     #[cfg(unix)]
@@ -1079,7 +1179,7 @@ mod tests {
         std::fs::write(temp.path().join(".hidden.txt"), b"hidden").expect("hidden file");
         let root = temp.path().to_string_lossy().to_string();
 
-        let visible = read_directory(root.clone(), false)
+        let visible = read_directory_task(root.clone(), false)
             .await
             .expect("read directory");
         assert_eq!(visible.len(), 1);
@@ -1101,7 +1201,7 @@ mod tests {
                         \u{30d5}\u{30a1}\u{30a4}\u{30eb}\u{540d}.txt";
         std::fs::File::create(temp.path().join(cjk_name)).expect("create CJK fixture");
 
-        let entries = read_directory(temp.path().to_string_lossy().to_string(), false)
+        let entries = read_directory_task(temp.path().to_string_lossy().to_string(), false)
             .await
             .expect("read directory");
 
