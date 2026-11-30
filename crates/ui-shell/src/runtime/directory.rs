@@ -338,11 +338,12 @@ impl AppRuntime {
         local_breadcrumbs(Path::new(path))
     }
 
-    pub async fn read_directory_entries(
+    pub(crate) async fn read_directory_entries(
         &self,
         path: &str,
         show_hidden: bool,
         limit: Option<usize>,
+        guidance: &BackendErrorGuidance,
     ) -> Result<Vec<iris_core_domain::types::list::ListEntry>, String> {
         let resolved = self.resolve_backend(Path::new(path));
         if !self.is_virtual_display_path(path) {
@@ -368,7 +369,7 @@ impl AppRuntime {
                 .adapter
                 .list_names(&dir, cursor.clone())
                 .await
-                .map_err(|error| self.user_facing_backend_error(error))?;
+                .map_err(|error| guidance.format_backend(error))?;
             let mut snapshot_page = Vec::with_capacity(page.entries.len());
             let mut metadata_page = Vec::with_capacity(page.entries.len());
             for listed_entry in page.entries {
@@ -453,7 +454,11 @@ impl AppRuntime {
         Ok(entries)
     }
 
-    pub async fn stat_object(&self, object: &ObjectRef) -> Result<MetadataResult, String> {
+    pub(crate) async fn stat_object(
+        &self,
+        object: &ObjectRef,
+        guidance: &BackendErrorGuidance,
+    ) -> Result<MetadataResult, String> {
         object
             .ensure_operable()
             .map_err(|error| error.to_string())?;
@@ -472,12 +477,13 @@ impl AppRuntime {
             .adapter
             .stat(&source)
             .await
-            .map_err(|error| self.user_facing_backend_error(error))
+            .map_err(|error| guidance.format_backend(error))
     }
 
-    pub async fn stat_objects(
+    pub(crate) async fn stat_objects(
         &self,
         objects: Vec<ObjectRef>,
+        guidance: &BackendErrorGuidance,
     ) -> Vec<(ObjectRef, Result<MetadataResult, String>)> {
         if objects.is_empty() {
             return Vec::new();
@@ -548,7 +554,7 @@ impl AppRuntime {
             if let Ok((object, result)) = joined {
                 updates.push((
                     object,
-                    result.map_err(|error| self.user_facing_backend_error(error)),
+                    result.map_err(|error| guidance.format_backend(error)),
                 ));
             }
 

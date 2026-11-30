@@ -1,5 +1,5 @@
 use crate::messages::Message;
-use crate::runtime::app_runtime;
+use crate::runtime::{app_runtime, BackendErrorGuidance};
 use crate::state::{AppState, EntryCacheStamp, FolderStats, PreviewData};
 use iced::widget::image as iced_image;
 use iced::Task;
@@ -7,6 +7,7 @@ use iris_core_domain::media::MediaFormat;
 use iris_core_domain::types::object::ObjectRef;
 use iris_core_domain::types::thumbnail::{ImageFormat, ThumbnailHint};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 const PREVIEW_JPEG_MAX_DIMENSION: u32 = 1280;
 const PREVIEW_RAW_MAX_DIMENSION: u32 = 2048;
@@ -171,12 +172,14 @@ pub fn start_preview_load(state: &mut AppState, version: u64) -> Task<Message> {
         .map(|thumbnail| thumbnail.handle.clone());
 
     let unknown_file_type = crate::i18n::tr("preview-unknown-file-type");
+    let guidance = app_runtime().backend_error_guidance();
     Task::perform(
         load_preview_data(
             preview_entry.object_ref,
             mode,
             cached_thumbnail,
             unknown_file_type,
+            guidance,
         ),
         move |data| Message::PreviewLoaded(version, path, data),
     )
@@ -226,6 +229,7 @@ async fn load_preview_data(
     mode: PreviewLoadMode,
     cached_thumbnail: Option<iced_image::Handle>,
     unknown_file_type: String,
+    guidance: Arc<BackendErrorGuidance>,
 ) -> Option<PreviewData> {
     object_ref.ensure_operable().ok()?;
     let path = object_ref.display_path.clone();
@@ -323,7 +327,10 @@ async fn load_preview_data(
     }
 
     let file_type = preview_file_type(&ext, &unknown_file_type);
-    let metadata = app_runtime().stat_object(&object_ref).await.ok()?;
+    let metadata = app_runtime()
+        .stat_object(&object_ref, &guidance)
+        .await
+        .ok()?;
     Some(PreviewData::Unknown {
         file_type,
         size: metadata.size.unwrap_or(0),

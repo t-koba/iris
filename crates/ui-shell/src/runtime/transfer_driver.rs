@@ -43,6 +43,7 @@ struct TransferExecutionContext<'a> {
     progress_tx: &'a watch::Sender<ProgressInfo>,
     control: &'a TransferControl,
     evidence: &'a DestinationWriteEvidence,
+    guidance: &'a BackendErrorGuidance,
 }
 
 /// Tracks the strongest destination-write knowledge reached by one item. The state only
@@ -336,7 +337,8 @@ impl AppRuntime {
         })
     }
 
-    /// Captures the job's cancellation generation before the returned future is polled.
+    /// On the UI thread, captures the job's cancellation generation and error guidance
+    /// before the returned future is polled.
     pub fn apply_pending_item(
         self: Arc<Self>,
         job_id: JobId,
@@ -348,6 +350,7 @@ impl AppRuntime {
     ) -> impl std::future::Future<Output = Result<TransferItemOutcome, TransferFailure>> + Send + 'static
     {
         let dispatch_generation = self.job_manager.cancel_generation(&job_id);
+        let guidance = self.backend_error_guidance();
         async move {
             let result = self
                 .clone()
@@ -359,6 +362,7 @@ impl AppRuntime {
                     resolution,
                     base_bytes_completed,
                     dispatch_generation,
+                    &guidance,
                 )
                 .await;
             // An admitted dispatch keeps its canceled control even after the job resumes.
@@ -376,7 +380,7 @@ impl AppRuntime {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "Carries the captured generation alongside the transfer arguments"
+        reason = "Carries the captured generation and guidance alongside the transfer arguments"
     )]
     async fn apply_pending_item_inner(
         self: Arc<Self>,
@@ -387,6 +391,7 @@ impl AppRuntime {
         resolution: ConflictResolution,
         base_bytes_completed: u64,
         dispatch_generation: u64,
+        guidance: &BackendErrorGuidance,
     ) -> Result<TransferItemOutcome, TransferFailure> {
         #[cfg(test)]
         tests::pause_admission(&job_id, tests::AdmissionStage::BeforeRegistration).await;
@@ -445,6 +450,7 @@ impl AppRuntime {
             progress_tx: &progress_tx,
             control,
             evidence: &evidence,
+            guidance,
         };
         let transfer_result = self
             .transfer_path(
@@ -539,7 +545,9 @@ impl AppRuntime {
             }
 
             if matches!(resolution, ConflictResolution::Skip)
-                && self.destination_entry_exists(dst_path).await?
+                && self
+                    .destination_entry_exists(dst_path, context.guidance)
+                    .await?
             {
                 self.update_task_state(job_id, task_index, TaskState::Skipped, None);
                 return Ok(TransferItemOutcome {
@@ -551,7 +559,7 @@ impl AppRuntime {
             }
 
             let final_dst = self
-                .resolve_destination_path_async(dst_path, &resolution)
+                .resolve_destination_path_async(dst_path, &resolution, context.guidance)
                 .await?;
             // Record the exact installed path, including when it equals the requested
             // destination: a completion without this proof cannot support Undo later.
@@ -640,6 +648,7 @@ impl AppRuntime {
                 progress_tx: context.progress_tx,
                 control,
                 evidence: context.evidence,
+                guidance: context.guidance,
             };
             let TransferDirectoryRequest {
                 source,
@@ -689,7 +698,7 @@ impl AppRuntime {
             }
 
             let created = self
-                .create_directory_if_missing(&dst_resolved, destination)
+                .create_directory_if_missing(&dst_resolved, destination, context.guidance)
                 .await?;
             // Only a directory this copy created takes the source's time; merging into an
             // existing directory leaves that directory's metadata to the file system.
@@ -755,7 +764,7 @@ impl AppRuntime {
                     Ok(())
                 })
                 .await?;
-                self.delete_object(source, false).await?;
+                self.delete_object(source, false, context.guidance).await?;
             }
 
             Ok(TransferItemOutcome {
@@ -818,7 +827,7 @@ impl AppRuntime {
                     return self
                         .finish_server_side_transfer(
                             dst,
-                            progress_tx,
+                            context,
                             &src_resolved,
                             &dst_resolved,
                             started_at,
@@ -851,7 +860,7 @@ impl AppRuntime {
                     return self
                         .finish_server_side_transfer(
                             dst,
-                            progress_tx,
+                            context,
                             &src_resolved,
                             &dst_resolved,
                             started_at,
@@ -908,7 +917,7 @@ impl AppRuntime {
                     .map_err(|error| error.to_string())?;
                 self.finish_server_side_transfer(
                     dst,
-                    progress_tx,
+                    context,
                     &src_resolved,
                     &dst_resolved,
                     started_at,
@@ -975,19 +984,19 @@ impl AppRuntime {
     async fn finish_server_side_transfer(
         &self,
         dst: &Path,
-        progress_tx: &watch::Sender<ProgressInfo>,
+        context: &TransferExecutionContext<'_>,
         src_resolved: &ResolvedBackend,
         dst_resolved: &ResolvedBackend,
         started_at: std::time::Instant,
     ) -> Result<TransferResult, String> {
         let total_bytes = self
-            .stat_path(dst.to_string_lossy().as_ref())
+            .stat_path(dst.to_string_lossy().as_ref(), context.guidance)
             .await?
             .and_then(|meta| meta.size)
             .unwrap_or(0);
         record_transfer_sample(src_resolved, dst_resolved, total_bytes, started_at);
         Ok(iris_transfer::executor::finish_file(
-            progress_tx,
+            context.progress_tx,
             total_bytes,
         ))
     }
@@ -1844,18 +1853,28 @@ pub(crate) mod tests {
             // Read metadata still follows links and may cache a missing target. Neither
             // that negative cache nor a dangling Rename candidate may hide occupied entries.
             assert!(runtime
-                .stat_path(destination.to_str().unwrap())
+                .stat_path(
+                    destination.to_str().unwrap(),
+                    &runtime.backend_error_guidance()
+                )
                 .await
                 .unwrap()
                 .is_none());
             assert!(runtime
-                .destination_entry_exists(&destination)
+                .destination_entry_exists(&destination, &runtime.backend_error_guidance())
                 .await
                 .unwrap());
-            assert!(!runtime.destination_entry_exists(&renamed).await.unwrap());
+            assert!(!runtime
+                .destination_entry_exists(&renamed, &runtime.backend_error_guidance())
+                .await
+                .unwrap());
             let sync = resolve_destination_path(&destination, &resolution);
             let asynchronous = runtime
-                .resolve_destination_path_async(&destination, &resolution)
+                .resolve_destination_path_async(
+                    &destination,
+                    &resolution,
+                    &runtime.backend_error_guidance(),
+                )
                 .await;
             if matches!(resolution, ConflictResolution::Fail) {
                 assert!(sync.unwrap_err().contains("destination already exists"));
@@ -1956,7 +1975,7 @@ pub(crate) mod tests {
         let probe_error = std::fs::symlink_metadata(&destination).unwrap_err();
         assert_ne!(probe_error.kind(), std::io::ErrorKind::NotFound);
         assert!(app_runtime()
-            .destination_entry_exists(&destination)
+            .destination_entry_exists(&destination, &app_runtime().backend_error_guidance())
             .await
             .is_err());
         for resolution in [
@@ -1967,7 +1986,11 @@ pub(crate) mod tests {
         ] {
             assert!(resolve_destination_path(&destination, &resolution).is_err());
             assert!(app_runtime()
-                .resolve_destination_path_async(&destination, &resolution)
+                .resolve_destination_path_async(
+                    &destination,
+                    &resolution,
+                    &app_runtime().backend_error_guidance()
+                )
                 .await
                 .is_err());
             assert!(Arc::clone(app_runtime())

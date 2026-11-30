@@ -516,6 +516,7 @@ pub fn perform_connect_cloud(state: &mut AppState) -> Task<Message> {
                             (!s3_endpoint_url.is_empty()).then_some(s3_endpoint_url),
                             s3_conditional_writes_confirmed,
                             (!s3_prefix.is_empty()).then_some(s3_prefix),
+                            &guidance,
                         )
                         .await
                         .map(cloud_sidebar_item),

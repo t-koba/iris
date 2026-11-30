@@ -1,7 +1,7 @@
 use super::file_ops::start_pending_file_operation_with_undo_action;
 use crate::i18n::tr;
 use crate::messages::Message;
-use crate::runtime::app_runtime;
+use crate::runtime::{app_runtime, BackendErrorGuidance};
 use crate::state::{AppState, PendingFileItem, PendingUndoAction};
 use crate::undo::{UndoItem, UndoOpKind, UndoableOp};
 use fluent_bundle::FluentArgs;
@@ -51,6 +51,7 @@ pub(crate) fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message
                 return undo_failure_task(op, error);
             }
             let op_for_task = op.clone();
+            let guidance = app_runtime().backend_error_guidance();
             Task::perform(
                 async move {
                     delete_paths(
@@ -60,6 +61,7 @@ pub(crate) fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message
                             .map(|item| item.destination_path.clone())
                             .collect(),
                         true,
+                        &guidance,
                     )
                     .await
                 },
@@ -77,7 +79,11 @@ pub(crate) fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message
             if op.items.is_empty() {
                 return undo_failure_task(op, "nothing to undo".to_string());
             }
-            Task::perform(replay_rename(op, RenameDirection::Undo), |message| message)
+            let guidance = app_runtime().backend_error_guidance();
+            Task::perform(
+                async move { replay_rename(op, RenameDirection::Undo, &guidance).await },
+                |message| message,
+            )
         }
         UndoOpKind::CreateFolder => {
             if let Err(error) = validate_undo_op(&op, UndoValidationTarget::Destination) {
@@ -88,8 +94,9 @@ pub(crate) fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message
                 .iter()
                 .map(|item| item.destination_path.clone())
                 .collect();
+            let guidance = app_runtime().backend_error_guidance();
             Task::perform(
-                async move { delete_empty_directories(paths).await },
+                async move { delete_empty_directories(paths, &guidance).await },
                 move |result| Message::UndoCompleted {
                     op: op.clone(),
                     redo_op: Some(op),
@@ -140,7 +147,11 @@ pub(crate) fn perform_redo(state: &mut AppState, op: UndoableOp) -> Task<Message
             if op.items.is_empty() {
                 return redo_failure_task(op, "nothing to redo".to_string());
             }
-            Task::perform(replay_rename(op, RenameDirection::Redo), |message| message)
+            let guidance = app_runtime().backend_error_guidance();
+            Task::perform(
+                async move { replay_rename(op, RenameDirection::Redo, &guidance).await },
+                |message| message,
+            )
         }
         UndoOpKind::CreateFolder => {
             let Some(item) = op.items.first().cloned() else {
@@ -152,8 +163,9 @@ pub(crate) fn perform_redo(state: &mut AppState, op: UndoableOp) -> Task<Message
                     format!("{} already exists", item.destination_path.display()),
                 );
             }
+            let guidance = app_runtime().backend_error_guidance();
             Task::perform(
-                async move { create_folder_path(item.destination_path).await },
+                async move { create_folder_path(item.destination_path, &guidance).await },
                 move |result| Message::RedoCompleted {
                     op: op.clone(),
                     undo_op: Some(op),
@@ -317,12 +329,18 @@ fn redo_failure_task(op: UndoableOp, error: String) -> Task<Message> {
     })
 }
 
-async fn rename_path(from: PathBuf, to: PathBuf) -> Result<(), String> {
+async fn rename_path(
+    from: PathBuf,
+    to: PathBuf,
+    guidance: &BackendErrorGuidance,
+) -> Result<(), String> {
     let target = pending_object_ref(&from);
     let Some(new_name) = to.file_name().and_then(|name| name.to_str()) else {
         return Err(format!("{} has no file name", to.display()));
     };
-    app_runtime().rename_object(&target, new_name).await
+    app_runtime()
+        .rename_object(&target, new_name, guidance)
+        .await
 }
 
 #[derive(Clone, Copy)]
@@ -333,7 +351,11 @@ enum RenameDirection {
 
 // Rename batches are non-atomic: replay stops at the first failure and splits
 // the items into what moved and what still needs to be retried.
-async fn replay_rename(op: UndoableOp, direction: RenameDirection) -> Message {
+async fn replay_rename(
+    op: UndoableOp,
+    direction: RenameDirection,
+    guidance: &BackendErrorGuidance,
+) -> Message {
     let mut indices = (0..op.items.len()).collect::<Vec<_>>();
     if matches!(direction, RenameDirection::Undo) {
         indices.reverse();
@@ -346,7 +368,7 @@ async fn replay_rename(op: UndoableOp, direction: RenameDirection) -> Message {
             RenameDirection::Undo => (&item.destination_path, &item.source_path),
             RenameDirection::Redo => (&item.source_path, &item.destination_path),
         };
-        if let Err(failure) = rename_path(from.clone(), to.clone()).await {
+        if let Err(failure) = rename_path(from.clone(), to.clone(), guidance).await {
             error = Some(failure);
             break;
         }
@@ -414,7 +436,7 @@ fn rename_completion(
     }
 }
 
-async fn create_folder_path(path: PathBuf) -> Result<(), String> {
+async fn create_folder_path(path: PathBuf, guidance: &BackendErrorGuidance) -> Result<(), String> {
     let Some(parent) = path.parent() else {
         return Err(format!("{} has no parent", path.display()));
     };
@@ -422,30 +444,39 @@ async fn create_folder_path(path: PathBuf) -> Result<(), String> {
         return Err(format!("{} has no file name", path.display()));
     };
     app_runtime()
-        .create_folder(&parent.to_string_lossy(), name)
+        .create_folder(&parent.to_string_lossy(), name, guidance)
         .await
 }
 
-async fn delete_paths(paths: Vec<PathBuf>, prefer_trash: bool) -> Result<(), String> {
+async fn delete_paths(
+    paths: Vec<PathBuf>,
+    prefer_trash: bool,
+    guidance: &BackendErrorGuidance,
+) -> Result<(), String> {
     let mut refs = Vec::with_capacity(paths.len());
     for path in paths {
         refs.push(pending_object_ref(&path));
     }
-    app_runtime().delete_objects(&refs, prefer_trash).await
+    app_runtime()
+        .delete_objects(&refs, prefer_trash, guidance)
+        .await
 }
 
-async fn delete_empty_directories(paths: Vec<PathBuf>) -> Result<(), String> {
+async fn delete_empty_directories(
+    paths: Vec<PathBuf>,
+    guidance: &BackendErrorGuidance,
+) -> Result<(), String> {
     for path in paths {
         let path_str = path.to_string_lossy().to_string();
         if app_runtime().is_virtual_display_path(&path_str) {
             if !app_runtime()
-                .read_directory_entries(&path_str, true, Some(1))
+                .read_directory_entries(&path_str, true, Some(1), guidance)
                 .await?
                 .is_empty()
             {
                 return Err(format!("{} is not empty", path.display()));
             }
-            delete_paths(vec![path], false).await?;
+            delete_paths(vec![path], false, guidance).await?;
         } else {
             let mut entries = tokio::fs::read_dir(&path)
                 .await
@@ -689,18 +720,19 @@ mod tests {
 
     #[tokio::test]
     async fn rename_path_round_trips_local_file() {
+        let guidance = app_runtime().backend_error_guidance();
         let dir = TempDir::new().unwrap();
         let original = dir.path().join("old.txt");
         let renamed = dir.path().join("new.txt");
         fs::write(&original, "content").unwrap();
 
-        rename_path(original.clone(), renamed.clone())
+        rename_path(original.clone(), renamed.clone(), &guidance)
             .await
             .unwrap();
         assert!(!original.exists());
         assert_eq!(fs::read_to_string(&renamed).unwrap(), "content");
 
-        rename_path(renamed.clone(), original.clone())
+        rename_path(renamed.clone(), original.clone(), &guidance)
             .await
             .unwrap();
         assert!(original.exists());
@@ -709,6 +741,7 @@ mod tests {
 
     #[tokio::test]
     async fn batch_rename_undo_redo_replays_every_item() {
+        let guidance = app_runtime().backend_error_guidance();
         let dir = TempDir::new().unwrap();
         let first = dir.path().join("first.txt");
         let second = dir.path().join("second.txt");
@@ -716,10 +749,10 @@ mod tests {
         let second_renamed = dir.path().join("two.txt");
         fs::write(&first, "first bytes").unwrap();
         fs::write(&second, "second bytes").unwrap();
-        rename_path(first.clone(), first_renamed.clone())
+        rename_path(first.clone(), first_renamed.clone(), &guidance)
             .await
             .unwrap();
-        rename_path(second.clone(), second_renamed.clone())
+        rename_path(second.clone(), second_renamed.clone(), &guidance)
             .await
             .unwrap();
 
@@ -736,7 +769,7 @@ mod tests {
         state.undo_journal.record(op.clone());
 
         let undo = state.undo_journal.pop_undo().unwrap();
-        let message = replay_rename(undo, RenameDirection::Undo).await;
+        let message = replay_rename(undo, RenameDirection::Undo, &guidance).await;
         let _ = super::super::file_actions::handle(&mut state, message);
 
         assert_eq!(fs::read_to_string(&first).unwrap(), "first bytes");
@@ -750,7 +783,7 @@ mod tests {
         assert_eq!(state.notifications[0].severity, NotificationSeverity::Info);
 
         assert!(validate_undo_op(&redo, UndoValidationTarget::Source).is_ok());
-        let message = replay_rename(redo, RenameDirection::Redo).await;
+        let message = replay_rename(redo, RenameDirection::Redo, &guidance).await;
         let _ = super::super::file_actions::handle(&mut state, message);
 
         assert!(!first.exists());
@@ -768,6 +801,7 @@ mod tests {
 
     #[tokio::test]
     async fn batch_rename_undo_partial_keeps_failed_item_for_retry() {
+        let guidance = app_runtime().backend_error_guidance();
         let dir = TempDir::new().unwrap();
         let first = dir.path().join("first.txt");
         let second = dir.path().join("second.txt");
@@ -775,10 +809,10 @@ mod tests {
         let second_renamed = dir.path().join("two.txt");
         fs::write(&first, "first bytes").unwrap();
         fs::write(&second, "second bytes").unwrap();
-        rename_path(first.clone(), first_renamed.clone())
+        rename_path(first.clone(), first_renamed.clone(), &guidance)
             .await
             .unwrap();
-        rename_path(second.clone(), second_renamed.clone())
+        rename_path(second.clone(), second_renamed.clone(), &guidance)
             .await
             .unwrap();
         fs::write(&first, "sentinel bytes").unwrap();
@@ -796,7 +830,7 @@ mod tests {
         state.undo_journal.record(op.clone());
 
         let undo = state.undo_journal.pop_undo().unwrap();
-        let message = replay_rename(undo, RenameDirection::Undo).await;
+        let message = replay_rename(undo, RenameDirection::Undo, &guidance).await;
         let _ = super::super::file_actions::handle(&mut state, message);
 
         // The second replay step (the first item) hit the sentinel and stopped.
@@ -820,6 +854,7 @@ mod tests {
 
     #[tokio::test]
     async fn batch_rename_redo_partial_keeps_failed_item_for_retry() {
+        let guidance = app_runtime().backend_error_guidance();
         let dir = TempDir::new().unwrap();
         let first = dir.path().join("first.txt");
         let second = dir.path().join("second.txt");
@@ -840,7 +875,7 @@ mod tests {
             (first_renamed.clone(), first.clone()),
             (second_renamed.clone(), second.clone()),
         ] {
-            rename_path(renamed, original).await.unwrap();
+            rename_path(renamed, original, &guidance).await.unwrap();
         }
         fs::write(&second_renamed, "sentinel bytes").unwrap();
         assert!(validate_undo_op(&op, UndoValidationTarget::Source).is_ok());
@@ -848,7 +883,7 @@ mod tests {
         let mut state = AppState::default();
         state.undo_journal.push_redo(op.clone());
         let redo = state.undo_journal.pop_redo().unwrap();
-        let message = replay_rename(redo, RenameDirection::Redo).await;
+        let message = replay_rename(redo, RenameDirection::Redo, &guidance).await;
         let _ = super::super::file_actions::handle(&mut state, message);
 
         assert!(!first.exists());
@@ -875,6 +910,7 @@ mod tests {
 
     #[tokio::test]
     async fn batch_rename_all_failed_keeps_retry_on_original_stack() {
+        let guidance = app_runtime().backend_error_guidance();
         let dir = TempDir::new().unwrap();
         let first = dir.path().join("first.txt");
         let second = dir.path().join("second.txt");
@@ -902,10 +938,12 @@ mod tests {
             }
             let message = match direction {
                 RenameDirection::Undo => {
-                    replay_rename(state.undo_journal.pop_undo().unwrap(), direction).await
+                    replay_rename(state.undo_journal.pop_undo().unwrap(), direction, &guidance)
+                        .await
                 }
                 RenameDirection::Redo => {
-                    replay_rename(state.undo_journal.pop_redo().unwrap(), direction).await
+                    replay_rename(state.undo_journal.pop_redo().unwrap(), direction, &guidance)
+                        .await
                 }
             };
             let _ = super::super::file_actions::handle(&mut state, message);
@@ -933,6 +971,7 @@ mod tests {
 
     #[tokio::test]
     async fn batch_rename_three_item_middle_failure_splits_in_original_order() {
+        let guidance = app_runtime().backend_error_guidance();
         for direction in [RenameDirection::Undo, RenameDirection::Redo] {
             let dir = TempDir::new().unwrap();
             let originals: Vec<_> = ["first.txt", "second.txt", "third.txt"]
@@ -974,10 +1013,12 @@ mod tests {
             }
             let message = match direction {
                 RenameDirection::Undo => {
-                    replay_rename(state.undo_journal.pop_undo().unwrap(), direction).await
+                    replay_rename(state.undo_journal.pop_undo().unwrap(), direction, &guidance)
+                        .await
                 }
                 RenameDirection::Redo => {
-                    replay_rename(state.undo_journal.pop_redo().unwrap(), direction).await
+                    replay_rename(state.undo_journal.pop_redo().unwrap(), direction, &guidance)
+                        .await
                 }
             };
             let _ = super::super::file_actions::handle(&mut state, message);
@@ -1024,19 +1065,20 @@ mod tests {
 
     #[tokio::test]
     async fn create_folder_undo_removes_only_empty_local_folder() {
+        let guidance = app_runtime().backend_error_guidance();
         let dir = TempDir::new().unwrap();
         let folder = dir.path().join("created");
 
-        create_folder_path(folder.clone()).await.unwrap();
+        create_folder_path(folder.clone(), &guidance).await.unwrap();
         assert!(folder.is_dir());
-        delete_empty_directories(vec![folder.clone()])
+        delete_empty_directories(vec![folder.clone()], &guidance)
             .await
             .unwrap();
         assert!(!folder.exists());
 
-        create_folder_path(folder.clone()).await.unwrap();
+        create_folder_path(folder.clone(), &guidance).await.unwrap();
         fs::write(folder.join("child.txt"), "content").unwrap();
-        assert!(delete_empty_directories(vec![folder.clone()])
+        assert!(delete_empty_directories(vec![folder.clone()], &guidance)
             .await
             .is_err());
         assert!(folder.exists());

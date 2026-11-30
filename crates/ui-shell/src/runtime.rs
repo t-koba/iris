@@ -320,16 +320,12 @@ impl AppRuntime {
             .unwrap_or_else(|error| error.into_inner()) = guidance;
     }
 
+    /// Capture the current guidance on the UI thread before launching a task.
     pub(crate) fn backend_error_guidance(&self) -> Arc<BackendErrorGuidance> {
         self.backend_error_guidance
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
-    }
-
-    fn user_facing_backend_error(&self, error: BackendError) -> String {
-        tracing::debug!(error = %error, "backend operation failed");
-        self.backend_error_guidance().format_backend(error)
     }
 
     /// Returns the in-memory cancellation generation for a job.
@@ -411,6 +407,7 @@ impl BackendErrorGuidance {
     }
 
     fn format_backend(&self, error: BackendError) -> String {
+        tracing::debug!(error = %error, "backend operation failed");
         match error {
             BackendError::Auth(_) => &self.auth,
             BackendError::CredentialStoreInitializationFailed => &self.store_initialization,

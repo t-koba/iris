@@ -17,9 +17,20 @@ where
     save_token(backend_id, account_id, candidate)
 }
 
+enum CloudAccountRegistration<'a> {
+    Restore,
+    Verify(&'a BackendErrorGuidance),
+}
+
 impl AppRuntime {
     /// The GUI initializes the runtime on the UI thread before launching its startup tasks.
     pub(super) fn initialize() -> Arc<Self> {
+        let runtime = Self::initialize_in(&runtime_data_dir());
+        runtime.refresh_mounted_backends();
+        runtime
+    }
+
+    fn initialize_in(data_dir: &Path) -> Arc<Self> {
         let event_bus = Arc::new(EventBus::new(1024));
         let mut registry = BackendRegistry::new();
         let local_backend_id = BackendId("local".to_string());
@@ -29,7 +40,7 @@ impl AppRuntime {
         ));
         registry.register(local_backend_id, local_adapter);
 
-        let job_store_path = runtime_data_dir().join("jobs.sqlite3");
+        let job_store_path = data_dir.join("jobs.sqlite3");
         if let Some(parent) = job_store_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -43,17 +54,17 @@ impl AppRuntime {
             Arc::clone(&event_bus),
             ConcurrencyLimits::default(),
         ));
-        let catalog_db_path = runtime_data_dir().join("catalog.sqlite3");
+        let catalog_db_path = data_dir.join("catalog.sqlite3");
         if let Some(parent) = catalog_db_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let catalog_cache_dir = runtime_data_dir().join("thumbnail-cache");
+        let catalog_cache_dir = data_dir.join("thumbnail-cache");
         let _ = std::fs::create_dir_all(&catalog_cache_dir);
-        let open_cache_dir = runtime_data_dir().join("open-cache");
+        let open_cache_dir = data_dir.join("open-cache");
         let _ = std::fs::create_dir_all(&open_cache_dir);
-        let index_cache_dir = runtime_data_dir().join("index");
+        let index_cache_dir = data_dir.join("index");
         let _ = std::fs::create_dir_all(&index_cache_dir);
-        let tile_cache_dir = runtime_data_dir().join("map-tiles");
+        let tile_cache_dir = data_dir.join("map-tiles");
         let _ = std::fs::create_dir_all(&tile_cache_dir);
         #[cfg(not(test))]
         let catalog_repository = CatalogRepository::open(&catalog_db_path)
@@ -64,7 +75,7 @@ impl AppRuntime {
             .unwrap_or_else(|error| panic!("failed to open catalog repository: {}", error));
         let catalog = Arc::new(Mutex::new(catalog_repository));
 
-        let runtime = Arc::new(Self {
+        Arc::new(Self {
             event_bus,
             registry: Mutex::new(registry),
             backend_error_guidance: Mutex::new(Arc::new(BackendErrorGuidance::localized())),
@@ -89,9 +100,7 @@ impl AppRuntime {
             known_remote_paths: Mutex::new(HashMap::new()),
             negative_path_cache: Mutex::new(NegativePathCache::default()),
             remote_transport_mappings: Mutex::new(Vec::new()),
-        });
-        runtime.refresh_mounted_backends();
-        runtime
+        })
     }
 
     pub fn set_remote_transport_mappings(
@@ -194,7 +203,10 @@ impl AppRuntime {
             .collect::<HashSet<_>>();
         let mut locations = Vec::new();
         for config in configs {
-            if let Ok(location) = self.register_cloud_account(config, false).await {
+            if let Ok(location) = self
+                .register_cloud_account(config, CloudAccountRegistration::Restore)
+                .await
+            {
                 locations.push(location);
             }
         }
@@ -213,7 +225,11 @@ impl AppRuntime {
         locations
     }
 
-    pub async fn connect_s3_account(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "S3 connection settings and launch guidance"
+    )]
+    pub(crate) async fn connect_s3_account(
         &self,
         display_name: String,
         bucket: String,
@@ -221,6 +237,7 @@ impl AppRuntime {
         endpoint_url: Option<String>,
         custom_endpoint_conditional_writes_confirmed: bool,
         prefix: Option<String>,
+        guidance: &BackendErrorGuidance,
     ) -> Result<CloudSidebarLocation, String> {
         let backend_id = BackendId(format!(
             "s3:{}",
@@ -240,7 +257,9 @@ impl AppRuntime {
             custom_endpoint_conditional_writes_confirmed,
             prefix,
         };
-        let location = self.register_cloud_account(config.clone(), true).await?;
+        let location = self
+            .register_cloud_account(config.clone(), CloudAccountRegistration::Verify(guidance))
+            .await?;
         self.save_or_replace_cloud_account(config)?;
         Ok(location)
     }
@@ -310,7 +329,9 @@ impl AppRuntime {
             api_base,
             transfer_idle_timeout_secs: DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS,
         };
-        let location = self.register_cloud_account(config.clone(), false).await?;
+        let location = self
+            .register_cloud_account(config.clone(), CloudAccountRegistration::Restore)
+            .await?;
         self.save_or_replace_cloud_account(config)?;
         Ok(location)
     }
@@ -425,7 +446,7 @@ impl AppRuntime {
     async fn register_cloud_account(
         &self,
         config: CloudAccountConfig,
-        verify_connection: bool,
+        registration: CloudAccountRegistration<'_>,
     ) -> Result<CloudSidebarLocation, String> {
         match config {
             CloudAccountConfig::S3 {
@@ -448,7 +469,7 @@ impl AppRuntime {
                     },
                     backend_id.clone(),
                 ));
-                if verify_connection {
+                if matches!(registration, CloudAccountRegistration::Verify(_)) {
                     adapter.connect().await.map_err(|error| error.to_string())?;
                 }
                 Ok(self.register_remote_backend(
@@ -468,10 +489,10 @@ impl AppRuntime {
             } => {
                 let transfer_idle_timeout = StdDuration::from_secs(transfer_idle_timeout_secs);
                 let backend_id = BackendId(backend_id);
-                let adapter = if verify_connection {
+                let adapter = if let CloudAccountRegistration::Verify(guidance) = registration {
                     let token = CredentialManager::new()
                         .load_token(&backend_id.0, &account_id)
-                        .map_err(|error| self.backend_error_guidance().format_credential(error))?;
+                        .map_err(|error| guidance.format_credential(error))?;
                     Arc::new(
                         PCloudAdapter::new_with_base_and_transfer_idle_timeout(
                             token.access_token,
@@ -492,7 +513,7 @@ impl AppRuntime {
                         .map_err(str::to_owned)?,
                     )
                 };
-                if verify_connection {
+                if matches!(registration, CloudAccountRegistration::Verify(_)) {
                     adapter.connect().await.map_err(|error| error.to_string())?;
                 }
                 Ok(self.register_remote_backend(
@@ -590,30 +611,38 @@ mod tests {
     use super::*;
     use crate::i18n::{initialize, tr};
 
-    #[test]
-    fn async_backend_errors_follow_ui_locale_at_startup_and_after_change() {
-        initialize(Some("ja"));
-        let runtime = AppRuntime::initialize();
-        let temp = tempfile::tempdir().expect("tempdir");
+    fn missing_backend_root(runtime: &AppRuntime, test_dir: &Path) -> ObjectRef {
         // Exercise virtual backend dispatch with a missing local root: no network or keychain.
         let backend_id = BackendId("guidance-test".into());
-        let location = runtime.register_remote_backend(
-            backend_id.clone(),
-            "Guidance test".into(),
-            StableId("root".into()),
-            VolumeKind::OtherNetwork,
-            Arc::new(LocalFsAdapter::new(temp.path().join("missing"), backend_id)),
-        );
-        let path = location.path;
+        let path = runtime
+            .register_remote_backend(
+                backend_id.clone(),
+                "Guidance test".into(),
+                StableId("root".into()),
+                VolumeKind::OtherNetwork,
+                Arc::new(LocalFsAdapter::new(test_dir.join("missing"), backend_id)),
+            )
+            .path;
         let mut object = runtime
             .object_ref_for_display_path(Path::new(&path), true)
             .unwrap();
-        object.display_path.clone_from(&path);
+        object.display_path = path;
+        object
+    }
+
+    #[test]
+    fn async_backend_errors_follow_ui_locale_at_startup_and_after_change() {
+        initialize(Some("ja"));
+        let temp = tempfile::tempdir().expect("tempdir");
+        let runtime = AppRuntime::initialize_in(temp.path());
+        let object = missing_backend_root(&runtime, temp.path());
+        let path = object.display_path.clone();
 
         for (changed_locale, worker_locale) in [(None, "en"), (Some("en"), "ja")] {
             if changed_locale.is_some() {
                 runtime.set_ui_locale(changed_locale);
             }
+            let guidance = runtime.backend_error_guidance();
             let expected = tr("backend-error-internal");
             let (runtime, path, object) = (runtime.clone(), path.clone(), object.clone());
             std::thread::spawn(move || {
@@ -626,17 +655,23 @@ mod tests {
                     .block_on(async {
                         assert_eq!(
                             runtime
-                                .read_directory_entries(&path, true, None)
+                                .read_directory_entries(&path, true, None, &guidance)
                                 .await
                                 .unwrap_err(),
                             expected,
                         );
-                        assert_eq!(runtime.stat_object(&object).await.unwrap_err(), expected);
-                        let results = runtime.stat_objects(vec![object]).await;
+                        assert_eq!(
+                            runtime.stat_object(&object, &guidance).await.unwrap_err(),
+                            expected
+                        );
+                        let results = runtime.stat_objects(vec![object], &guidance).await;
                         assert_eq!(results.len(), 1);
                         assert_eq!(results[0].1.as_ref().unwrap_err(), &expected);
                         assert_eq!(
-                            runtime.create_folder(&path, "child").await.unwrap_err(),
+                            runtime
+                                .create_folder(&path, "child", &guidance)
+                                .await
+                                .unwrap_err(),
                             expected
                         );
                     });
@@ -644,6 +679,45 @@ mod tests {
             .join()
             .unwrap();
         }
+    }
+
+    #[test]
+    fn backend_error_keeps_launch_locale_while_stat_is_in_flight() {
+        initialize(Some("ja"));
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = AppRuntime::initialize_in(temp.path());
+        let object = missing_backend_root(&runtime, temp.path());
+        let expected = tr("backend-error-internal");
+        let guidance = runtime.backend_error_guidance();
+
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                // Hold the only blocking worker so the injected backend's filesystem stat
+                // cannot finish before the locale changes. No sleeps or external services.
+                let (release, blocked) = std::sync::mpsc::channel();
+                let blocker = tokio::task::spawn_blocking(move || blocked.recv());
+                let mut pending = std::pin::pin!(runtime.stat_object(&object, &guidance));
+                assert!(iced::futures::poll!(&mut pending).is_pending());
+
+                runtime.set_ui_locale(Some("en"));
+                let current = tr("backend-error-internal");
+                assert_ne!(current, expected);
+                release.send(()).unwrap();
+                blocker.await.unwrap().unwrap();
+
+                assert_eq!(pending.await.unwrap_err(), expected);
+                let new_guidance = runtime.backend_error_guidance();
+                assert_eq!(
+                    runtime
+                        .stat_object(&object, &new_guidance)
+                        .await
+                        .unwrap_err(),
+                    current,
+                );
+            });
     }
 
     struct CredentialStore {

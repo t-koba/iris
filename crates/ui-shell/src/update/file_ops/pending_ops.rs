@@ -151,10 +151,11 @@ pub fn process_pending_operation(state: &mut AppState) -> Task<Message> {
         if let Some(pending) = &mut state.pending_operation {
             pending.conflict_check_pending = true;
         }
+        let guidance = app_runtime().backend_error_guidance();
         return Task::perform(
             async move {
                 app_runtime()
-                    .conflict_metadata(&item.source, &item.destination_path)
+                    .conflict_metadata(&item.source, &item.destination_path, &guidance)
                     .await
             },
             move |result| Message::ConflictCheckCompleted(job_id.clone(), index, result),

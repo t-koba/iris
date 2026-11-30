@@ -4,7 +4,10 @@ use super::undo_ops::*;
 use super::update;
 use crate::i18n::{tr, tr_args};
 use crate::messages::{Message, PaneMessage, SidebarMessage};
-use crate::runtime::{app_runtime, TransferFailure, TransferWriteOutcome, STALE_TRANSFER_DISPATCH};
+use crate::runtime::{
+    app_runtime, BackendErrorGuidance, TransferFailure, TransferWriteOutcome,
+    STALE_TRANSFER_DISPATCH,
+};
 use crate::state::{
     AppState, BatchRenameDialogState, BatchRenameEntry, BatchRenameMode, BatchRenamePreviewItem,
     ClipboardContent, ContextMenuKind, ContextMenuState, DialogState, NotificationAction,
@@ -20,6 +23,7 @@ use iris_core_domain::types::transfer::JobState;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 #[derive(Clone, Debug)]
@@ -332,12 +336,15 @@ fn batch_rename_operations(dialog: &BatchRenameDialogState) -> Vec<BatchRenameOp
         .collect()
 }
 
-async fn run_batch_rename(operations: Vec<BatchRenameOperation>) -> BatchRenameRunResult {
+async fn run_batch_rename(
+    operations: Vec<BatchRenameOperation>,
+    guidance: Arc<BackendErrorGuidance>,
+) -> BatchRenameRunResult {
     let mut items = Vec::new();
     let mut failures = Vec::new();
     for operation in operations {
         match app_runtime()
-            .rename_object(&operation.target, &operation.new_name)
+            .rename_object(&operation.target, &operation.new_name, &guidance)
             .await
         {
             Ok(()) => items.push(UndoItem {
@@ -551,7 +558,8 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                 return Task::none();
             }
             state.active_dialog = None;
-            return Task::perform(run_batch_rename(operations), |result| {
+            let guidance = app_runtime().backend_error_guidance();
+            return Task::perform(run_batch_rename(operations, guidance), |result| {
                 Message::BatchRenameCompleted {
                     items: result.items,
                     failures: result.failures,
@@ -617,8 +625,13 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             let current_path = state.active_pane().current_path.clone();
             let created_path = PathBuf::from(&current_path).join(&name);
             state.active_dialog = None;
+            let guidance = app_runtime().backend_error_guidance();
             return Task::perform(
-                async move { app_runtime().create_folder(&current_path, &name).await },
+                async move {
+                    app_runtime()
+                        .create_folder(&current_path, &name, &guidance)
+                        .await
+                },
                 move |result| Message::CreateFolderCompleted {
                     path: created_path,
                     result,
@@ -690,8 +703,13 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                         }
                     });
                 }
+                let guidance = app_runtime().backend_error_guidance();
                 return Task::perform(
-                    async move { app_runtime().delete_objects(&targets, use_trash).await },
+                    async move {
+                        app_runtime()
+                            .delete_objects(&targets, use_trash, &guidance)
+                            .await
+                    },
                     move |result| Message::DeleteCompleted {
                         trashed_items: Vec::new(),
                         result,

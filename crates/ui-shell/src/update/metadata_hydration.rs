@@ -1,11 +1,12 @@
 use crate::messages::{EntryMetadataUpdate, Message, PaneMessage};
-use crate::runtime::app_runtime;
+use crate::runtime::{app_runtime, BackendErrorGuidance};
 use crate::state::{list_entry_kind, AppState, SortKey};
 use crate::update::thumbnail::visible_index_range;
 use iced::Task;
 use iris_core_domain::types::list::ListEntry;
 use iris_core_domain::types::metadata::{MetadataLevel, MetadataResult};
 use iris_core_domain::types::object::ObjectRef;
+use std::sync::Arc;
 
 const METADATA_HYDRATION_OVERSCAN: usize = 64;
 const METADATA_HYDRATION_BATCH_LIMIT: usize = 160;
@@ -36,7 +37,8 @@ pub(crate) fn schedule_visible_metadata_hydration(
         return Task::none();
     }
 
-    Task::perform(hydrate_metadata(targets), move |updates| {
+    let guidance = app_runtime().backend_error_guidance();
+    Task::perform(hydrate_metadata(targets, guidance), move |updates| {
         Message::Pane(pane_idx, PaneMessage::MetadataHydrated(updates))
     })
 }
@@ -159,9 +161,12 @@ fn visible_pending_metadata_targets(state: &AppState, pane_idx: usize) -> Vec<Ob
         .collect()
 }
 
-async fn hydrate_metadata(targets: Vec<ObjectRef>) -> Vec<EntryMetadataUpdate> {
+async fn hydrate_metadata(
+    targets: Vec<ObjectRef>,
+    guidance: Arc<BackendErrorGuidance>,
+) -> Vec<EntryMetadataUpdate> {
     app_runtime()
-        .stat_objects(targets)
+        .stat_objects(targets, &guidance)
         .await
         .into_iter()
         .map(|(object_ref, result)| EntryMetadataUpdate { object_ref, result })

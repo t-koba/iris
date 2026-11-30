@@ -1,6 +1,6 @@
 use crate::i18n::tr;
 use crate::messages::{DirectoryMessage, Message, PaneMessage};
-use crate::runtime::{app_runtime, StorageCategory};
+use crate::runtime::{app_runtime, BackendErrorGuidance, StorageCategory};
 use crate::state::{AppState, PaneLoadState, StorageUsage};
 use crate::update::preview::clear_preview_state;
 use crate::update::thumbnail::clear_thumbnail_cache;
@@ -126,17 +126,19 @@ pub(crate) fn read_directory_task(
     show_hidden: bool,
 ) -> impl std::future::Future<Output = Result<Vec<ListEntry>, String>> + Send + 'static {
     let guidance = FolderOpenGuidance::localized();
-    async move { read_directory_with_guidance(path, show_hidden, &guidance).await }
+    let backend_guidance = app_runtime().backend_error_guidance();
+    async move { read_directory_with_guidance(path, show_hidden, &guidance, &backend_guidance).await }
 }
 
 async fn read_directory_with_guidance(
     path: String,
     show_hidden: bool,
     guidance: &FolderOpenGuidance,
+    backend_guidance: &BackendErrorGuidance,
 ) -> Result<Vec<ListEntry>, String> {
     if app_runtime().is_virtual_display_path(&path) {
         return app_runtime()
-            .read_directory_entries(&path, show_hidden, None)
+            .read_directory_entries(&path, show_hidden, None, backend_guidance)
             .await;
     }
 
@@ -648,6 +650,7 @@ async fn build_local_l0_entry_safe(
 
 pub fn load_directory_progressively(path: String, show_hidden: bool) -> Task<Message> {
     use crate::messages::PaneMessage;
+    let backend_guidance = app_runtime().backend_error_guidance();
     Task::run(
         stream::channel::<Message>(
             2,
@@ -685,7 +688,7 @@ pub fn load_directory_progressively(path: String, show_hidden: bool) -> Task<Mes
                     }
 
                     match app_runtime()
-                        .read_directory_entries(&path, show_hidden, None)
+                        .read_directory_entries(&path, show_hidden, None, &backend_guidance)
                         .await
                     {
                         Ok(entries) => {
@@ -876,6 +879,7 @@ pub fn load_directory_progressively(path: String, show_hidden: bool) -> Task<Mes
 pub fn load_secondary_directory_task(path: String, show_hidden: bool) -> Task<Message> {
     use crate::messages::PaneMessage;
     let folder_open_guidance = FolderOpenGuidance::localized();
+    let backend_guidance = app_runtime().backend_error_guidance();
     Task::run(
         stream::channel::<Message>(
             2,
@@ -913,6 +917,7 @@ pub fn load_secondary_directory_task(path: String, show_hidden: bool) -> Task<Me
                     path.clone(),
                     show_hidden,
                     &folder_open_guidance,
+                    &backend_guidance,
                 )
                 .await
                 {

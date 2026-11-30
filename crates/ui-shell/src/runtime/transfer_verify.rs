@@ -7,8 +7,9 @@ impl AppRuntime {
         &self,
         resolved: &ResolvedBackend,
         path: &Path,
+        guidance: &BackendErrorGuidance,
     ) -> Result<bool, String> {
-        if self.path_exists(path).await? {
+        if self.path_exists(path, guidance).await? {
             return Ok(false);
         }
 

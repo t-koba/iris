@@ -9,7 +9,12 @@ impl AppRuntime {
         default_app::open_with_default_app(&local_path).map_err(|error| error.to_string())
     }
 
-    pub async fn create_folder(&self, directory_path: &str, name: &str) -> Result<(), String> {
+    pub(crate) async fn create_folder(
+        &self,
+        directory_path: &str,
+        name: &str,
+        guidance: &BackendErrorGuidance,
+    ) -> Result<(), String> {
         let parent_path = Path::new(directory_path);
         let resolved = self.resolve_backend(parent_path);
         let created_path = parent_path.join(name);
@@ -28,14 +33,19 @@ impl AppRuntime {
             .adapter
             .mkdir(&parent, name)
             .await
-            .map_err(|error| self.user_facing_backend_error(error))?;
+            .map_err(|error| guidance.format_backend(error))?;
         let created_display_path = created_path.to_string_lossy();
         self.clear_negative_path(&resolved.backend_id, &created_display_path);
         self.clear_negative_path(&resolved.backend_id, directory_path);
         Ok(())
     }
 
-    pub async fn rename_object(&self, target: &ObjectRef, new_name: &str) -> Result<(), String> {
+    pub(crate) async fn rename_object(
+        &self,
+        target: &ObjectRef,
+        new_name: &str,
+        guidance: &BackendErrorGuidance,
+    ) -> Result<(), String> {
         target
             .ensure_operable()
             .map_err(|error| error.to_string())?;
@@ -86,7 +96,7 @@ impl AppRuntime {
                 },
             )
             .await
-            .map_err(|error| self.user_facing_backend_error(error))?;
+            .map_err(|error| guidance.format_backend(error))?;
         self.rebind_cached_display_path_prefix(
             &resolved.backend_id,
             &target.display_path,
@@ -95,27 +105,29 @@ impl AppRuntime {
         Ok(())
     }
 
-    pub async fn delete_objects(
+    pub(crate) async fn delete_objects(
         &self,
         targets: &[ObjectRef],
         use_trash: bool,
+        guidance: &BackendErrorGuidance,
     ) -> Result<(), String> {
         for target in targets {
-            self.delete_object(target, use_trash).await?;
+            self.delete_object(target, use_trash, guidance).await?;
         }
         Ok(())
     }
 
-    pub async fn conflict_metadata(
+    pub(crate) async fn conflict_metadata(
         &self,
         source: &ObjectRef,
         destination_path: &str,
+        guidance: &BackendErrorGuidance,
     ) -> Result<Option<ConflictMetadata>, String> {
-        let destination = match self.stat_path(destination_path).await? {
+        let destination = match self.stat_path(destination_path, guidance).await? {
             Some(metadata) => metadata,
             None => return Ok(None),
         };
-        let source_meta = self.stat_object(source).await?;
+        let source_meta = self.stat_object(source, guidance).await?;
         Ok(Some(ConflictMetadata {
             source: source.clone(),
             destination_path: destination_path.to_string(),
@@ -126,7 +138,11 @@ impl AppRuntime {
         }))
     }
 
-    pub(super) async fn stat_path(&self, path: &str) -> Result<Option<MetadataResult>, String> {
+    pub(super) async fn stat_path(
+        &self,
+        path: &str,
+        guidance: &BackendErrorGuidance,
+    ) -> Result<Option<MetadataResult>, String> {
         let path = Path::new(path);
         let resolved = self.resolve_backend(path);
         let display_path = path.to_string_lossy();
@@ -179,7 +195,7 @@ impl AppRuntime {
                 );
                 Ok(None)
             }
-            Err(error) => Err(self.user_facing_backend_error(error)),
+            Err(error) => Err(guidance.format_backend(error)),
         }
     }
 
@@ -187,6 +203,7 @@ impl AppRuntime {
         &self,
         object: &ObjectRef,
         use_trash: bool,
+        guidance: &BackendErrorGuidance,
     ) -> Result<(), String> {
         object
             .ensure_operable()
@@ -201,7 +218,7 @@ impl AppRuntime {
                     .adapter
                     .list_names(&object_ref, cursor.clone())
                     .await
-                    .map_err(|error| self.user_facing_backend_error(error))?;
+                    .map_err(|error| guidance.format_backend(error))?;
                 for child in page.entries {
                     let child = child.name();
                     let child_object = ObjectRef {
@@ -211,7 +228,7 @@ impl AppRuntime {
                         ),
                         ..child.object_ref.clone()
                     };
-                    Box::pin(self.delete_object(&child_object, false)).await?;
+                    Box::pin(self.delete_object(&child_object, false, guidance)).await?;
                 }
                 cursor = page.next_cursor;
                 if cursor.is_none() {
@@ -230,7 +247,7 @@ impl AppRuntime {
                 },
             )
             .await
-            .map_err(|error| self.user_facing_backend_error(error))?;
+            .map_err(|error| guidance.format_backend(error))?;
         self.purge_cached_display_path_prefix(&resolved.backend_id, &object.display_path);
         self.remember_negative_path(
             &resolved.backend_id,
@@ -304,31 +321,43 @@ impl AppRuntime {
         Ok(local_path)
     }
 
-    pub(super) async fn path_exists(&self, path: &Path) -> Result<bool, String> {
+    pub(super) async fn path_exists(
+        &self,
+        path: &Path,
+        guidance: &BackendErrorGuidance,
+    ) -> Result<bool, String> {
         Ok(self
-            .stat_path(path.to_string_lossy().as_ref())
+            .stat_path(path.to_string_lossy().as_ref(), guidance)
             .await?
             .is_some())
     }
 
     /// Destination occupancy is about the entry, not its target. Local probes bypass
     /// metadata/negative caches so a dangling link (including one just created) is occupied.
-    pub(super) async fn destination_entry_exists(&self, path: &Path) -> Result<bool, String> {
+    pub(super) async fn destination_entry_exists(
+        &self,
+        path: &Path,
+        guidance: &BackendErrorGuidance,
+    ) -> Result<bool, String> {
         let resolved = self.resolve_backend(path);
         if resolved.kind == VolumeKind::Local
             && !self.is_virtual_display_path(path.to_string_lossy().as_ref())
         {
             return directory_entry_exists(tokio::fs::symlink_metadata(path).await);
         }
-        self.path_exists(path).await
+        self.path_exists(path, guidance).await
     }
 
     pub(super) async fn resolve_destination_path_async(
         &self,
         requested_dst: &Path,
         resolution: &ConflictResolution,
+        guidance: &BackendErrorGuidance,
     ) -> Result<PathBuf, String> {
-        if !self.destination_entry_exists(requested_dst).await? {
+        if !self
+            .destination_entry_exists(requested_dst, guidance)
+            .await?
+        {
             return Ok(requested_dst.to_path_buf());
         }
         if !self.is_virtual_display_path(requested_dst.to_string_lossy().as_ref()) {
@@ -347,7 +376,7 @@ impl AppRuntime {
                 let mut index = 1u64;
                 loop {
                     let candidate = numbered_sibling_path(requested_dst, index);
-                    if !self.destination_entry_exists(&candidate).await? {
+                    if !self.destination_entry_exists(&candidate, guidance).await? {
                         return Ok(candidate);
                     }
                     index += 1;
@@ -576,11 +605,13 @@ mod tests {
         ] {
             let expected = "local path cannot be represented losslessly as Unicode";
             assert!(runtime
-                .stat_object(&object)
+                .stat_object(&object, &runtime.backend_error_guidance())
                 .await
                 .unwrap_err()
                 .contains(expected));
-            let updates = runtime.stat_objects(vec![object.clone()]).await;
+            let updates = runtime
+                .stat_objects(vec![object.clone()], &runtime.backend_error_guidance())
+                .await;
             assert!(updates[0].1.as_ref().unwrap_err().contains(expected));
             assert!(runtime
                 .materialize_object_for_open(&object)
@@ -588,12 +619,16 @@ mod tests {
                 .unwrap_err()
                 .contains(expected));
             assert!(runtime
-                .rename_object(&object, "renamed.txt")
+                .rename_object(&object, "renamed.txt", &runtime.backend_error_guidance())
                 .await
                 .unwrap_err()
                 .contains(expected));
             assert!(runtime
-                .delete_objects(std::slice::from_ref(&object), false)
+                .delete_objects(
+                    std::slice::from_ref(&object),
+                    false,
+                    &runtime.backend_error_guidance()
+                )
                 .await
                 .unwrap_err()
                 .contains(expected));
@@ -667,7 +702,7 @@ mod tests {
         };
 
         let error = app_runtime()
-            .rename_object(&source, "dangling")
+            .rename_object(&source, "dangling", &app_runtime().backend_error_guidance())
             .await
             .expect_err("rename must not replace a dangling symlink");
         assert!(error.contains("destination already exists"));
@@ -678,7 +713,11 @@ mod tests {
         );
 
         app_runtime()
-            .rename_object(&source, "renamed.txt")
+            .rename_object(
+                &source,
+                "renamed.txt",
+                &app_runtime().backend_error_guidance(),
+            )
             .await
             .expect("rename to an unused sibling should succeed");
         assert_eq!(
@@ -706,7 +745,7 @@ mod tests {
         };
 
         let error = app_runtime()
-            .rename_object(&source, "dst.txt")
+            .rename_object(&source, "dst.txt", &app_runtime().backend_error_guidance())
             .await
             .expect_err("rename should fail on conflict");
 
