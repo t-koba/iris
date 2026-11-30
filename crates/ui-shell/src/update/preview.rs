@@ -170,8 +170,14 @@ pub fn start_preview_load(state: &mut AppState, version: u64) -> Task<Message> {
         .get(&crate::state::ThumbnailCacheKey::from_entry(&preview_entry))
         .map(|thumbnail| thumbnail.handle.clone());
 
+    let unknown_file_type = crate::i18n::tr("preview-unknown-file-type");
     Task::perform(
-        load_preview_data(preview_entry.object_ref, mode, cached_thumbnail),
+        load_preview_data(
+            preview_entry.object_ref,
+            mode,
+            cached_thumbnail,
+            unknown_file_type,
+        ),
         move |data| Message::PreviewLoaded(version, path, data),
     )
 }
@@ -219,6 +225,7 @@ async fn load_preview_data(
     object_ref: ObjectRef,
     mode: PreviewLoadMode,
     cached_thumbnail: Option<iced_image::Handle>,
+    unknown_file_type: String,
 ) -> Option<PreviewData> {
     object_ref.ensure_operable().ok()?;
     let path = object_ref.display_path.clone();
@@ -315,11 +322,7 @@ async fn load_preview_data(
         return None;
     }
 
-    let file_type = if ext.is_empty() {
-        crate::i18n::tr("preview-unknown-file-type")
-    } else {
-        ext.to_uppercase()
-    };
+    let file_type = preview_file_type(&ext, &unknown_file_type);
     let metadata = app_runtime().stat_object(&object_ref).await.ok()?;
     Some(PreviewData::Unknown {
         file_type,
@@ -377,4 +380,41 @@ async fn compute_shallow_folder_stats(path: String) -> FolderStats {
         dir_count: 0,
         total_size: 0,
     })
+}
+
+fn preview_file_type(extension: &str, unknown_file_type: &str) -> String {
+    if extension.is_empty() {
+        unknown_file_type.to_owned()
+    } else {
+        extension.to_uppercase()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extensionless_preview_uses_the_captured_fallback_locale() {
+        crate::i18n::initialize(Some("ja-JP"));
+        let captured_fallback = crate::i18n::tr("preview-unknown-file-type");
+        let expected_fallback = captured_fallback.clone();
+
+        let worker = std::thread::spawn(move || {
+            crate::i18n::initialize(Some("en-US"));
+            let worker_fallback = crate::i18n::tr("preview-unknown-file-type");
+            (
+                preview_file_type("", &captured_fallback),
+                worker_fallback,
+                preview_file_type("jpg", &captured_fallback),
+            )
+        });
+        let (preview_fallback, worker_fallback, extension_label) =
+            worker.join().expect("preview worker should finish");
+
+        assert_eq!(preview_fallback, expected_fallback);
+        assert_ne!(preview_fallback, worker_fallback);
+        assert_eq!(extension_label, "JPG");
+        crate::i18n::initialize(None);
+    }
 }
