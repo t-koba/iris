@@ -170,6 +170,14 @@ Inno Setup が生成する `unins000.exe` / `unins000.dat` / `unins000.msg` の�
 smoke はないため、同じインストールはアンインストールまでの一生命周期のままです
 （preview の smoke は検証用 reusable workflow の stage 上で実行します）。
 
+タグ push の `package-windows` は `windows-product-assets` 経由で `sign_windows_release` を有効にし、
+`scripts/windows-signing.py` でインストーラに Authenticode 署名と RFC 3161 タイムスタンプを付けます。
+operator secret は `IRIS_WINDOWS_SIGN_PFX_BASE64`（境界付き base64 の PFX）、
+`IRIS_WINDOWS_SIGN_PFX_PASSWORD`、`IRIS_WINDOWS_SIGN_TIMESTAMP_URL`（https の RFC 3161 URL）です。
+値は repo・ログ・証拠に書き込まず、不足または空の値があればタグの Windows パッケージングは失敗し、
+署名なしのインストーラは作られません。`workflow_dispatch` の監査 run は署名なしの rehearsal のままで、
+タグの署名済み `Iris-windows-setup.exe` とは異なります。
+
 ### 公開しないパッケージ監査
 
 `Release` の **Run workflow** で監査機能を含む workflow revision を選択します。
