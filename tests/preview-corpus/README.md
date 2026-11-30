@@ -137,9 +137,11 @@ is workspace commit `12fb51a0ba07c299ea4e9b08890a895797148e11` (2026-11-23,
 "Reload visual preview when Quick Look opens from Properties"), replayed on the
 `mizu` branch as `8e55c491f27b3cb9ca7c7245610812d3e7dcb5cc`; that published SHA is
 the pin CI fetches, because workspace commit IDs do not exist on GitHub. Its
-`Cargo.lock` resolves `jpeg2k 0.10.1` with `openjpeg-sys` (the pre-migration decoder),
-so the comparison isolates the decoder change while holding the corpus constant. It
-pins the same `tests/preview-corpus/fixtures.json` bytes (SHA-256
+`Cargo.lock` resolves `jpeg2k 0.10.1` with `openjpeg-sys` (the pre-migration decoder).
+The two source revisions differ in more than the decoder: the verifier builds two
+independent exact-revision worktrees, so this is a source-revision comparison that
+includes the decoder change, not a measurement that isolates it. It pins the same
+`tests/preview-corpus/fixtures.json` bytes (SHA-256
 `349e9b98e5a959bf0915493e631b58e8927dd574d31349a97031fc3cdf635dd1`) and the same
 fetch script bytes (SHA-256
 `8ad5eab2099d7bd7358d3b9e1448a330fe7c271a6efb4c3212270a9347d8d2b3`); its preview
@@ -149,7 +151,8 @@ corpus smoke, J2K smoke, fixture generator and preview `build.rs` into both deta
 worktrees and both sides emit v2 identities.
 
 The retained exact-SHA rehearsal at candidate head
-`4ad57fe5e6fcb7c9ee50c408541407d967fbe5da`, CI run `46270240888`, holds the three
+`4ad57fe5e6fcb7c9ee50c408541407d967fbe5da`, CI run
+[46270240888](https://github.com/t-koba/iris/actions/runs/46270240888), holds the three
 same-platform paired reports (`parity-linux/linux.json`, `parity-macos/macos.json`,
 `parity-windows/windows.json`) and the accepting verifier
 `parity-verifier/verifier.txt` (SHA-256
