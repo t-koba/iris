@@ -892,6 +892,7 @@ def pdfium_8193_compatibility_contract():
         and "actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6" in job
         and "python-version: '3.13'" in job
         and "--no-default-features --features pdf --example pdf_thumbnail_smoke --locked" in job
+        and "name: Compare opted-in PDFium 8193 with shipped 8138" in job
         and "python3 scripts/pdfium-8193-compatibility.py --request pdfium-8193-compatibility.request --smoke-dir target/release/examples" in job
         and "validate_pdfium_8193" not in ci
         and ci.count("scripts/pdfium-8193-compatibility.py") == 1

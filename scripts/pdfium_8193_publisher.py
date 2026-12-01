@@ -23,19 +23,19 @@ def run(command, timeout, **kwargs):
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
 
 
-def download_command(name, output, limit):
+def download_command(url, output, limit):
     # The hosted Ubuntu curl (>= 8.4) also enforces the cap on streaming bodies
     # without Content-Length. Disable curlrc before processing any other option.
     return [
         "curl", "--disable", "--fail", "--silent", "--location", "--max-redirs", "3",
         "--proto", "=https", "--proto-redir", "=https",
         "--connect-timeout", "10", "--max-time", "45",
-        "--max-filesize", str(limit), "--output", output, "--", RELEASE_URL + name,
+        "--max-filesize", str(limit), "--output", output, "--", url,
     ]
 
 
 def download(asset):
-    run(download_command(asset.name, asset, MAX_BYTES), timeout=50)
+    run(download_command(RELEASE_URL + asset.name, asset, MAX_BYTES), timeout=50)
 
 
 def attest(asset, *, environ=None):

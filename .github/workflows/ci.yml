@@ -696,7 +696,7 @@ jobs:
         if: hashFiles('pdfium-8193-compatibility.request') != ''
         run: cargo build --release -p iris-thumb-preview --no-default-features --features pdf --example pdf_thumbnail_smoke --locked
 
-      - name: Verify and smoke the opted-in PDFium 8193 candidate
+      - name: Compare opted-in PDFium 8193 with shipped 8138
         if: hashFiles('pdfium-8193-compatibility.request') != ''
         env:
           GH_TOKEN: ${{ github.token }}
