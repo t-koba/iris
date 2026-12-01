@@ -4,36 +4,18 @@ import argparse
 import json
 import os
 from pathlib import Path
-import re
 import runpy
-import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
+sys.dont_write_bytecode = True
+from ffmpeg_compatibility import MARKER, MAX_CLIP_BYTES, MAX_REPORT_BYTES, preview_identity, requested
+
 ROOT = Path(__file__).resolve().parents[1]
 FFMPEG = runpy.run_path(str(ROOT / "scripts/linux-ffmpeg.py"))
-MARKER = "ffmpeg-8.1.4-compatibility.request"
-MAX_CLIP_BYTES = 1024 * 1024
-MAX_REPORT_BYTES = 64 * 1024
 require = FFMPEG["require"]
 digest = FFMPEG["digest"]
-
-
-def requested(root, env):
-    if env.get("GITHUB_EVENT_NAME") != "workflow_dispatch" or env.get("GITHUB_REF") != "refs/heads/mizu":
-        return False
-    try:
-        fd = os.open(root / MARKER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return False
-    try:
-        token = FFMPEG["candidate_policy"]()["version"].encode("ascii")
-        require(stat.S_ISREG(os.fstat(fd).st_mode) and os.read(fd, len(token) + 1) == token,
-                f"{MARKER} must be a regular non-symlink file containing exactly {token.decode()}")
-    finally:
-        os.close(fd)
-    return True
 
 
 def native_report(libdir, manifest):
@@ -73,15 +55,6 @@ def executable_closure(binary, files):
             f"missing FFmpeg dependencies: {binary.name}")
     return dict(ffmpeg=sorted(ffmpeg), system={name: FFMPEG["system_dependency"](closure[name])
                                       for name in sorted(closure.keys() - set(ffmpeg))})
-
-
-def preview_identity(output):
-    match = re.fullmatch(
-        r"Video smoke passed: (\d+)x(\d+), (\d+) bytes, sha256=([0-9a-f]{64})\n?",
-        output,
-    )
-    require(match is not None, "malformed Iris video preview smoke output")
-    return dict(width=int(match[1]), height=int(match[2]), bytes=int(match[3]), sha256=match[4])
 
 
 def build_and_smoke(work, clip, env, candidate, report):
@@ -174,7 +147,7 @@ def main():
     parser.add_argument("--report", type=Path, help="run the comparison; otherwise only check the opt-in")
     args = parser.parse_args()
     try:
-        enabled = requested(ROOT, os.environ)
+        enabled = requested(ROOT, os.environ, FFMPEG["candidate_policy"]()["version"])
     except (OSError, ValueError) as error:
         parser.error(str(error))
     if args.report is None:

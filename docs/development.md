@@ -41,11 +41,11 @@ cargo test --workspace
 IRIS_SNAPSHOT_UPDATE=1 cargo test -p iris-ui-shell --test integration_smoke
 ```
 
-### Linux の FFmpeg 8.1.4 候補の検証
+### FFmpeg 8.1.4 候補の検証
 
 検証対象の `mizu` ヘッドのリポジトリ直下に、改行を含まない `8.1.4` だけを書いた通常ファイル `ffmpeg-8.1.4-compatibility.request` を置き、`CI` をそのブランチで手動実行します。マーカーがなければ比較をスキップし、不正な内容やシンボリックリンクなら比較前に失敗します。検証後はマーカーを取り除きます。
 
-`linux-ffmpeg-compatibility` は Linux x64 専用です。候補と出荷ピン `8.1.3` のソース署名・SHA-256 を検証し、同じ設定で別々の一時ディレクトリにビルドします。各ライブラリの LGPL ライセンス、ABI バージョン、実際の ELF 依存関係を確認し、同じ合成 MPEG-4 クリップで Iris の `video_thumbnail_smoke` を両方に対して実行し、寸法・出力サイズ・JPEG の SHA-256 を比較します。残す成果物は 64 KiB 以下の JSON だけです。この検証は出荷ピンや通常の包装処理を変更せず、macOS・Windows や他の動画形式の互換性を示しません。
+`linux-ffmpeg-compatibility`（Linux x64）と `macos-ffmpeg-compatibility` は、候補と出荷ピン `8.1.3` のソース署名・SHA-256 を検証し、同じ設定で別々の一時ディレクトリにビルドします。macOS ではチェックアウトが手動実行の SHA と一致することも確認し、Homebrew の FFmpeg は比較に使いません。各ジョブはライブラリの LGPL ライセンス、設定、ABI、ネイティブ依存関係（ELF または Mach-O）を確認し、同じ合成 MPEG-4 クリップで Iris の `video_thumbnail_smoke` を両ランタイムに対して実行します。寸法・出力サイズ・JPEG の SHA-256 のいずれかが異なれば比較は失敗します。実行ファイルなどの一時ファイルは削除し、成果物は 64 KiB 以下の JSON だけです。出荷ピンや通常の包装処理は変更せず、Windows や他の動画形式の互換性を示すものではありません。
 
 ### PDFium 8193 候補の検証
 

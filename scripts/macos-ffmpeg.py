@@ -48,14 +48,19 @@ def setting(name, default):
     return value
 
 
-def download_pinned(url, output):
+MAX_PINNED_DOWNLOAD_BYTES = 32 * 1024 * 1024
+
+
+def download_pinned(url, output, max_bytes=MAX_PINNED_DOWNLOAD_BYTES):
+    require(isinstance(max_bytes, int) and not isinstance(max_bytes, bool) and max_bytes > 0,
+            'pinned download byte budget must be positive')
     retries = int(os.environ.get('IRIS_FFMPEG_FETCH_RETRIES', '0'))
     delay = int(os.environ.get('IRIS_FFMPEG_FETCH_RETRY_DELAY_SECONDS', '2'))
     require(retries >= 0, 'IRIS_FFMPEG_FETCH_RETRIES must be non-negative')
     require(delay >= 0, 'IRIS_FFMPEG_FETCH_RETRY_DELAY_SECONDS must be non-negative')
     args = ['curl', '--fail', '--location', '--silent', '--show-error', '--proto', '=https',
             '--proto-redir', '=https', '--tlsv1.2', '--remove-on-error',
-            '--write-out', '\n%{http_code}']
+            '--max-filesize', str(max_bytes), '--write-out', '\n%{http_code}']
     deadline = time.monotonic() + setting('IRIS_FFMPEG_FETCH_SECONDS', 300)
     try:
         for attempt in range(retries + 1):
@@ -63,6 +68,8 @@ def download_pinned(url, output):
             require(remaining > 0, 'curl exceeded fetch deadline')
             try:
                 run(*args, url, '-o', output, seconds=remaining)
+                require(output.is_file() and output.stat().st_size <= max_bytes,
+                        'pinned download exceeds byte budget')
                 return
             except CommandFailure as error:
                 # curl exit codes for DNS/connect, partial transfer, timeout,
@@ -294,7 +301,8 @@ def libraries(prefix):
     return result
 
 
-def runtime(paths):
+def runtime(paths, *, candidate=False):
+    policy = common.candidate_policy() if candidate else POLICY
     records = []
     for name, path in paths.items():
         library = ctypes.CDLL(str(path))
@@ -309,7 +317,7 @@ def runtime(paths):
         value = values['version']
         values['version'] = [value >> 16, (value >> 8) & 255, value & 255]
         if name == 'avcodec':
-            require(values['version'] == POLICY['avcodec_version'], 'unexpected avcodec ABI')
+            require(values['version'] == policy['avcodec_version'], 'unexpected avcodec ABI')
         records.append(dict(library=path.name, sha256=digest(path), **values))
     return records
 
@@ -317,13 +325,13 @@ def runtime(paths):
 RUNTIME_RECORD_FIELDS = {'library', 'sha256', 'configuration', 'license', 'version'}
 
 
-def runtime_identity(prefix):
+def runtime_identity(prefix, *, candidate=False):
     """Query the pinned prefix in a fresh process; never load its dylibs here.
 
     Identical install names from fresh and staged dylibs cannot coexist in one
     Python process, so only the subprocess loads this prefix's runtime.
     """
-    command = [sys.executable, str(Path(__file__).resolve()), 'runtime-identity', str(prefix)]
+    command = [sys.executable, str(Path(__file__).resolve()), 'runtime-identity', str(prefix), *(['--candidate'] if candidate else [])]
     try:
         output = subprocess.run(command, check=True, capture_output=True, text=True).stdout
     except subprocess.CalledProcessError as error:
@@ -344,6 +352,9 @@ def runtime_identity(prefix):
                 and isinstance(record['version'], list) and len(record['version']) == 3
                 and all(isinstance(v, int) and not isinstance(v, bool) and v >= 0
                         for v in record['version']), 'malformed runtime identity')
+        if name == 'avcodec':
+            policy = common.candidate_policy() if candidate else POLICY
+            require(record['version'] == policy['avcodec_version'], 'unexpected avcodec ABI')
         names.append(name)
     require(sorted(names) == sorted(POLICY['libraries']), 'malformed runtime identity')
     return records
@@ -457,10 +468,19 @@ def candidate_env(sdk, compiler):
                 LDFLAGS=f'-isysroot {shlex.quote(str(sdk))}', PKG_CONFIG_PATH='', PKG_CONFIG_LIBDIR='')
 
 
-def build(prefix, sdk):
+def manifest_policy(policy, candidate):
+    if not candidate:
+        return MACOS_POLICY
+    return dict(MACOS_POLICY, source={k: policy[k] for k in MACOS_POLICY['source'] if k in policy})
+
+
+def build(prefix, sdk, *, candidate=False):
+    policy = common.candidate_policy() if candidate else POLICY
     require(not prefix.exists(), 'candidate prefix must be fresh (no native cache reuse)')
     work = prefix.parent
     env = candidate_env(sdk, run('xcrun', '-f', 'clang'))
+    (work / 'tmp').mkdir(exist_ok=True)
+    env['TMPDIR'] = str(work / 'tmp')
     env['GNUPGHOME'] = str(work / 'gnupg')
     Path(env['GNUPGHOME']).mkdir(mode=0o700)
     docs = prefix / 'share/iris-ffmpeg'
@@ -482,18 +502,18 @@ def build(prefix, sdk):
     run(work / 'probe')
     for field, filename in (('url', 'source.tar.xz'), ('signature_url', 'source.tar.xz.asc'),
                             ('key_url', 'signing-key.asc')):
-        download_pinned(POLICY[field], work / filename)
-    require(digest(work / 'source.tar.xz') == POLICY['sha256'], 'source hash mismatch')
+        download_pinned(policy[field], work / filename)
+    require(digest(work / 'source.tar.xz') == policy['sha256'], 'source hash mismatch')
     run('gpg', '--batch', '--import', work / 'signing-key.asc', env=env)
-    keys = run('gpg', '--batch', '--with-colons', '--fingerprint', '--list-keys', POLICY['fingerprint'], env=env)
-    require(f"fpr:::::::::{POLICY['fingerprint']}:" in keys.splitlines(), 'missing primary signing identity')
+    keys = run('gpg', '--batch', '--with-colons', '--fingerprint', '--list-keys', policy['fingerprint'], env=env)
+    require(f"fpr:::::::::{policy['fingerprint']}:" in keys.splitlines(), 'missing primary signing identity')
     status = run('gpg', '--batch', '--status-fd', '1', '--verify', work / 'source.tar.xz.asc',
                  work / 'source.tar.xz', env=env)
-    common.signature(status)
+    common.signature(status, policy)
     (work / 'signature.status').write_text(status + '\n')
     run('tar', '-xJf', work / 'source.tar.xz', '-C', work)
-    source = work / f"ffmpeg-{POLICY['version']}"
-    run('./configure', f'--prefix={prefix}', f'--libdir={prefix}/lib', *POLICY['configure_flags'],
+    source = work / f"ffmpeg-{policy['version']}"
+    run('./configure', f'--prefix={prefix}', f'--libdir={prefix}/lib', *policy['configure_flags'],
         cwd=source, env=env, seconds=setting('IRIS_FFMPEG_BUILD_SECONDS', 3600))
     codecs = generated_config((source / 'config.h').read_text(), (source / 'config_components.h').read_text())
     run('make', f"-j{setting('IRIS_FFMPEG_JOBS', 2)}", cwd=source, env=env,
@@ -509,27 +529,29 @@ def build(prefix, sdk):
     paths = libraries(prefix)
     for path in paths.values():
         closure(path, paths.values(), sdk)
-    manifest = dict(policy=MACOS_POLICY, signature_verified=True, enabled_codecs=codecs,
+    manifest = dict(policy=manifest_policy(policy, candidate), signature_verified=True, enabled_codecs=codecs,
                     liblzma=json.loads((docs / 'liblzma-build.json').read_text()),
                     libraries={p.name: digest(p) for p in paths.values()},
                     documents={p.name: digest(p) for p in docs.iterdir()},
                     tools=dict(clang=run(env['CC'], '--version').splitlines()[0],
                                sdk=run('xcrun', '--show-sdk-version'), os=run('sw_vers', '-productVersion'),
                                architecture=run('uname', '-m'), rustc=run('rustc', '--version')))
-    records = runtime_identity(prefix)
+    records = runtime_identity(prefix, candidate=candidate)
     require({r['library']: r['sha256'] for r in records} == manifest['libraries'],
             'runtime identity does not match candidate bytes')
     manifest['runtime'] = records
     (docs / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
 
 
-def stage(prefix, app, sdk):
+def verify_prefix(prefix, *, candidate=False):
+    policy = common.candidate_policy() if candidate else POLICY
     paths = libraries(prefix)
     docs = prefix / 'share/iris-ffmpeg'
     manifest = json.loads((docs / 'manifest.json').read_text())
-    require(manifest['policy'] == MACOS_POLICY and manifest['signature_verified'] is True, 'candidate policy mismatch')
-    require(digest(docs / 'source.tar.xz') == POLICY['sha256'], 'source hash mismatch')
-    common.signature((docs / 'signature.status').read_text())
+    require(manifest['policy'] == manifest_policy(policy, candidate) and manifest['signature_verified'] is True,
+            'candidate policy mismatch')
+    require(digest(docs / 'source.tar.xz') == policy['sha256'], 'source hash mismatch')
+    common.signature((docs / 'signature.status').read_text(), policy)
     evidence = lzma_evidence(docs)
     require(all(manifest['liblzma'].get(k) == v for k, v in evidence.items()), 'liblzma evidence mismatch')
     codecs = generated_config((docs / 'config.h').read_text(), (docs / 'config_components.h').read_text())
@@ -538,6 +560,11 @@ def stage(prefix, app, sdk):
             'candidate documents changed')
     common.check_rust_notices(docs)
     require(manifest['libraries'] == {p.name: digest(p) for p in paths.values()}, 'candidate bytes changed')
+    return paths, docs, manifest
+
+
+def stage(prefix, app, sdk):
+    paths, docs, manifest = verify_prefix(prefix)
     frameworks = app / 'Contents/Frameworks'
     require(not list(frameworks.iterdir()), 'stale app frameworks')
     executables = list((app / 'Contents/MacOS').iterdir())
@@ -716,13 +743,13 @@ def preview_env(prefix, target, source):
                 PKG_CONFIG_LIBDIR=str(prefix / 'lib/pkgconfig'), CARGO_TARGET_DIR=str(target), GITHUB_SHA=source)
 
 
-def build_preview(env):
+def build_preview(env, example='preview_corpus_smoke'):
     prefix = Path(env['FFMPEG_DIR']).resolve()
     require(Path(run('pkg-config', '--variable=prefix', 'libavcodec', env=env)).resolve() == prefix,
             'preview pkg-config selected another runtime')
-    run('cargo', 'build', '--release', '-p', 'iris-thumb-preview', '--example', 'preview_corpus_smoke',
+    run('cargo', 'build', '--release', '-p', 'iris-thumb-preview', '--example', example,
         '--locked', '--offline', cwd=ROOT, env=env, seconds=setting('IRIS_FFMPEG_BUILD_SECONDS', 3600))
-    return Path(env['CARGO_TARGET_DIR']) / 'release/examples/preview_corpus_smoke'
+    return Path(env['CARGO_TARGET_DIR']) / 'release/examples' / example
 
 
 def stage_preview(executable, prefix, app, sdk):
@@ -933,8 +960,8 @@ if __name__ == '__main__':
                   Path(run('xcrun', '--sdk', 'macosx', '--show-sdk-path')).resolve())
         elif sys.argv[1] == 'prepare' and len(sys.argv) == 3:
             prepare(Path(sys.argv[2]))
-        elif sys.argv[1] == 'runtime-identity' and len(sys.argv) == 3:
-            print(json.dumps(runtime(libraries(Path(sys.argv[2]).resolve()))))
+        elif sys.argv[1] == 'runtime-identity' and len(sys.argv) >= 3 and sys.argv[3:] in ([], ['--candidate']):
+            print(json.dumps(runtime(libraries(Path(sys.argv[2]).resolve()), candidate=len(sys.argv) == 4)))
         else:
             raise ValueError('expected prepare PREFIX, validate OUTPUT, stage PREFIX APP, '
                              'product APP, check APP or runtime-identity PREFIX')

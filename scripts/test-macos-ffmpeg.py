@@ -20,28 +20,47 @@ spec.loader.exec_module(m)
 
 class CandidateContracts(unittest.TestCase):
     def test_pinned_download_retries_are_configurable_and_bounded(self):
-        with patch.dict(m.os.environ, {
-            'IRIS_FFMPEG_FETCH_RETRIES': '1',
-            'IRIS_FFMPEG_FETCH_RETRY_DELAY_SECONDS': '3',
-        }), patch.object(m, 'run') as run:
-            m.download_pinned('https://example.invalid/pinned.tar.xz', Path('/tmp/pinned.tar.xz'))
-        args = run.call_args.args
-        self.assertIn('--remove-on-error', args)
-        self.assertNotIn('--retry-all-errors', args)
-        self.assertEqual(args[args.index('--proto') + 1], '=https')
-        self.assertEqual(args[args.index('--proto-redir') + 1], '=https')
-        self.assertIn('--tlsv1.2', args)
-        self.assertIn('https://example.invalid/pinned.tar.xz', args)
-        self.assertGreater(run.call_args.kwargs['seconds'], 0)
-        self.assertLessEqual(run.call_args.kwargs['seconds'], m.setting('IRIS_FFMPEG_FETCH_SECONDS', 300))
-        with patch.dict(m.os.environ, {'IRIS_FFMPEG_FETCH_RETRIES': '0'}), patch.object(m, 'run') as run:
-            m.download_pinned('https://example.invalid/pinned.tar.xz', Path('/tmp/pinned.tar.xz'))
-        self.assertNotIn('--retry', run.call_args.args)
-        self.assertNotIn('--retry-all-errors', run.call_args.args)
-        for name, value in (('IRIS_FFMPEG_FETCH_RETRIES', '-1'),
-                            ('IRIS_FFMPEG_FETCH_RETRY_DELAY_SECONDS', '-1')):
-            with patch.dict(m.os.environ, {name: value}), self.assertRaises(ValueError):
-                m.download_pinned('https://example.invalid/pinned.tar.xz', Path('/tmp/pinned.tar.xz'))
+        def successful_download(*args, **kwargs):
+            return Path(args[args.index('-o') + 1]).write_bytes(b'pinned')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'pinned.tar.xz'
+            with patch.dict(m.os.environ, {
+                'IRIS_FFMPEG_FETCH_RETRIES': '1',
+                'IRIS_FFMPEG_FETCH_RETRY_DELAY_SECONDS': '3',
+            }), patch.object(m, 'run', side_effect=successful_download) as run:
+                m.download_pinned('https://example.invalid/pinned.tar.xz', output)
+            args = run.call_args.args
+            self.assertIn('--remove-on-error', args)
+            self.assertEqual(args[args.index('--max-filesize') + 1], str(m.MAX_PINNED_DOWNLOAD_BYTES))
+            self.assertNotIn('--retry-all-errors', args)
+            self.assertEqual(args[args.index('--proto') + 1], '=https')
+            self.assertEqual(args[args.index('--proto-redir') + 1], '=https')
+            self.assertIn('--tlsv1.2', args)
+            self.assertIn('https://example.invalid/pinned.tar.xz', args)
+            self.assertGreater(run.call_args.kwargs['seconds'], 0)
+            self.assertLessEqual(run.call_args.kwargs['seconds'], m.setting('IRIS_FFMPEG_FETCH_SECONDS', 300))
+
+            with patch.dict(m.os.environ, {'IRIS_FFMPEG_FETCH_RETRIES': '0'}), \
+                    patch.object(m, 'run', side_effect=successful_download) as run:
+                m.download_pinned('https://example.invalid/pinned.tar.xz', output)
+            self.assertNotIn('--retry', run.call_args.args)
+            self.assertNotIn('--retry-all-errors', run.call_args.args)
+            for name, value in (('IRIS_FFMPEG_FETCH_RETRIES', '-1'),
+                                ('IRIS_FFMPEG_FETCH_RETRY_DELAY_SECONDS', '-1')):
+                with patch.dict(m.os.environ, {name: value}), self.assertRaises(ValueError):
+                    m.download_pinned('https://example.invalid/pinned.tar.xz', output)
+
+    def test_pinned_download_enforces_byte_budget_and_cleans_oversize(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'large'
+
+            def oversized(*args, **kwargs):
+                Path(args[args.index('-o') + 1]).write_bytes(b'too large')
+
+            with patch.object(m, 'run', side_effect=oversized), self.assertRaisesRegex(ValueError, 'byte budget'):
+                m.download_pinned('https://example.invalid/pinned', output, max_bytes=4)
+            self.assertFalse(output.exists())
 
     def test_pinned_download_retry_behavior(self):
         # Real curl, local synthetic bytes only. The runner substitutes HTTP
@@ -230,8 +249,10 @@ class CandidateContracts(unittest.TestCase):
                 def run(*args, **kwargs):
                     args = tuple(str(a) for a in args)
                     calls.append(args)
-                    if args[0] == 'curl' and failure == 'archive':
-                        archive.write_text('corrupt')
+                    if args[0] == 'curl':
+                        downloaded = Path(args[args.index('-o') + 1])
+                        downloaded.write_text('corrupt' if failure == 'archive' and downloaded == archive
+                                              else 'synthetic archive' if downloaded == archive else 'synthetic')
                     if '--list-keys' in args:
                         return f"{'sub' if failure == 'key' else 'pub'}:-:255:22:x::::::\nfpr:::::::::{primary}:"
                     if '--verify' in args:
@@ -418,6 +439,9 @@ class CandidateContracts(unittest.TestCase):
 
             def run(*args, **kwargs):
                 seen.append(args)
+                if args[0] == 'curl':
+                    Path(args[args.index('-o') + 1]).write_bytes(b'synthetic pinned input')
+                    return ''
                 if args[:2] == ('xcrun', '-f'):
                     return '/clang'
                 if args[:2] == ('pkg-config', '--modversion'):
@@ -639,7 +663,8 @@ Load command 2
         expected = {f'lib{name}.1.2.3.dylib': f'{i:02x}' * 32
                     for i, name in enumerate(m.POLICY['libraries'], 1)}
         records = [dict(library=name, sha256=sha, configuration=list(m.POLICY['configure_flags']),
-                        license='LGPL version 2.1 or later', version=[1, 2, 3])
+                        license='LGPL version 2.1 or later',
+                        version=m.POLICY['avcodec_version'] if name.startswith('libavcodec.') else [1, 2, 3])
                    for name, sha in expected.items()]
         prefix = Path('/tmp/pinned runtime prefix')
         answer = m.subprocess.CompletedProcess([], 0, json.dumps(records), '')
@@ -656,6 +681,16 @@ Load command 2
         self.assertEqual(run.call_args.args[0], [sys.executable,
                          str(ROOT / 'scripts/macos-ffmpeg.py'), 'runtime-identity', str(prefix)])
         self.assertTrue(run.call_args.kwargs['capture_output'])
+
+        candidate = [dict(r, version=m.common.candidate_policy()['avcodec_version'])
+                     if r['library'].startswith('libavcodec.') else r for r in records]
+        with query(m.subprocess.CompletedProcess([], 0, json.dumps(candidate), '')) as run:
+            self.assertEqual(m.runtime_identity(prefix, candidate=True), candidate)
+            self.assertEqual(run.call_args.args[0][-1], '--candidate')
+            with self.assertRaisesRegex(ValueError, 'unexpected avcodec ABI'):
+                m.runtime_identity(prefix)
+        with query(), self.assertRaisesRegex(ValueError, 'unexpected avcodec ABI'):
+            m.runtime_identity(prefix, candidate=True)
 
         bad_outputs = [json.dumps(value) for value in (
             {}, records[:-1], records + records[:1],
@@ -742,15 +777,16 @@ Load command 2
             prefix = work / 'candidate'
             answer = m.subprocess.CompletedProcess([], 0, json.dumps(records), '')
 
-            def build(target, payload):
+            def build(target, payload, *, candidate=False):
+                policy = m.common.candidate_policy() if candidate else m.POLICY
                 with patch.object(m, 'build_lzma', side_effect=fake_lzma), \
                         patch.object(m, 'download_pinned', side_effect=fake_fetch), \
                         patch.object(m, 'run', side_effect=fake_run), \
-                        patch.object(m, 'digest', return_value=m.POLICY['sha256']), \
+                        patch.object(m, 'digest', return_value=policy['sha256']), \
                         patch.object(m, 'closure'), \
                         patch.object(m.subprocess, 'run',
                                      return_value=m.subprocess.CompletedProcess([], 0, payload, '')) as query:
-                    m.build(target, sdk)
+                    m.build(target, sdk, candidate=candidate)
                 return query
 
             query = build(prefix, json.dumps(records))
@@ -774,6 +810,24 @@ Load command 2
                     with self.assertRaisesRegex(ValueError, 'malformed runtime identity|runtime identity does not match'):
                         build(target, payload)
                     self.assertFalse((target / 'share/iris-ffmpeg/manifest.json').exists())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # The same builder and native checks choose the candidate only when explicit.
+            work = Path(tmp).resolve()
+            sdk = work / 'sdk'
+            policy = m.common.candidate_policy()
+            rows = [dict(r, sha256=policy['sha256'], version=policy['avcodec_version']
+                         if r['library'].startswith('libavcodec.') else r['version']) for r in records]
+            prefix = work / 'runtime'
+            query = build(prefix, json.dumps(rows), candidate=True)
+            query.assert_called_once()
+            self.assertEqual(query.call_args.args[0][-3:], ['runtime-identity', str(prefix), '--candidate'])
+            manifest = json.loads((prefix / 'share/iris-ffmpeg/manifest.json').read_text())
+            self.assertEqual(manifest['runtime'], rows)
+            self.assertEqual(manifest['policy']['source']['version'], '8.1.4')
+            self.assertEqual(manifest['policy']['source']['sha256'], policy['sha256'])
+            self.assertEqual(manifest['policy']['source']['configure_flags'], m.POLICY['configure_flags'])
+            self.assertEqual(m.MACOS_POLICY['source']['version'], '8.1.3')
 
     def test_prepare_builds_and_validates_a_fresh_pinned_prefix(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -858,7 +912,7 @@ Load command 2
         self.assertIn('rm -rf dist/macos target/package-macos target/macos-runtime-validation', workflow)
         self.assertNotIn('dist/macos/Iris', workflow.split('upload-artifact')[-1])
         source = (ROOT / 'scripts/macos-ffmpeg.py').read_text()
-        self.assertLess(source.index('common.signature(status)'), source.index("run('tar'", source.index('def build(')))
+        self.assertLess(source.index('common.signature(status, policy)'), source.index("run('tar'", source.index('def build(')))
         self.assertIn("CARGO_TARGET_DIR=str(target)", source)
         self.assertIn("PKG_CONFIG_LIBDIR=str(prefix / 'lib/pkgconfig')", source)
         self.assertIn("FFMPEG_DIR=str(prefix)", source)

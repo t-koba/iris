@@ -35,6 +35,8 @@ class CandidateContracts(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         marker = root / gate.MARKER
         self.assertFalse(gate.requested(root, self.dispatch))
+        with self.assertRaisesRegex(ValueError, "candidate policy version"):
+            gate.requested(root, self.dispatch, "8.1.5")
         for contents in (b"", b"8.1.3", b"8.1.4\n", b"8.1.4\0", b" 8.1.4", b"8.1.4" + b"x" * 10000):
             marker.write_bytes(contents)
             with self.subTest(contents=contents[:15]), self.assertRaises(ValueError):
@@ -101,6 +103,9 @@ class CandidateContracts(unittest.TestCase):
     def test_preview_output_is_measured_and_parsed(self):
         output = "Video smoke passed: 32x24, 120 bytes, sha256=" + "a" * 64 + "\n"
         self.assertEqual(gate.preview_identity(output),
+                         dict(width=32, height=24, bytes=120, sha256="a" * 64))
+        logged = "FFmpeg: opened synthetic AVI\n" + output + "FFmpeg: completed decode\n"
+        self.assertEqual(gate.preview_identity(logged),
                          dict(width=32, height=24, bytes=120, sha256="a" * 64))
         with self.assertRaises(ValueError):
             gate.preview_identity("Video smoke passed: 32x24, 120 bytes\n")
