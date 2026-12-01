@@ -1,13 +1,14 @@
 # Iris
 
 Rust と [iced](https://iced.rs) で作ったクロスプラットフォームのファイルマネージャーです。
-ローカルディスク・NFS/SMB 共有・S3・pCloud を同じ画面で扱います。
+ローカルディスク・NFS/SMB 共有・S3・pCloud・HTTPS WebDAV を同じ画面で扱います。
 写真・RAW・動画・PDF の一覧表示とプレビューを特に速くすることを目標にしています。
 
 ## 主な機能
 
 - **閲覧**: 2 ペイン、タブ、リスト／グリッド表示、10 万件規模の仮想スクロール、パンくず・パス入力補完
-- **接続先**: ローカル、NFS マウント、SMB2/3（OS のマウントを使わない独自クライアント）、S3、pCloud。
+- **接続先**: ローカル、NFS マウント、SMB2/3（OS のマウントを使わない独自クライアント）、S3、pCloud、HTTPS WebDAV。
+  WebDAV の設定、対応操作、制限は [日本語ガイド](docs/webdav-ja.md) / [English guide](docs/webdav.md) を参照してください。
   Linux では GIO（`gio mount`・デスクトップのファイルマネージャー）でマウントした共有もボリュームに表示します
 - **高速転送**: マウント済みの SMB/NFS 共有を SSH ホストに対応付けると、SFTP / rsync で直接転送します
 - **プレビュー**: JPEG・PNG・GIF・BMP・TIFF・WebP・ICO・AVIF・JPEG 2000・JPEG XR・JPEG XL・HEIC/HEIF、
