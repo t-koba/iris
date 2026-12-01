@@ -272,5 +272,27 @@ class InstallerSmokeTests(unittest.TestCase):
         self.assertEqual(sudo_calls, 3)
 
 
+class PreTagWorkflowContracts(unittest.TestCase):
+    def test_ci_installs_the_exact_pre_tag_package_and_retains_bounded_evidence(self):
+        validation = (SCRIPT.parents[1] / ".github/workflows/macos-runtime-validation.yml").read_text(encoding="utf-8")
+        ci = (SCRIPT.parents[1] / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        release = (SCRIPT.parents[1] / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        package_step = validation.split("      - name: Audit pinned production package\n", 1)[1].split(
+            "      - name: Validate pinned candidate\n", 1
+        )[0]
+        checksum = "shasum -a 256 dist/macos/Iris-macos.pkg > dist/macos/Iris-macos.pkg.sha256"
+        smoke = "python3 scripts/macos-installer-smoke.py --pkg dist/macos/Iris-macos.pkg --output audit/macos-installer-smoke.json"
+        self.assertLess(package_step.index("./scripts/package-macos-app.sh"), package_step.index(checksum))
+        self.assertLess(package_step.index(checksum), package_step.index(smoke))
+        self.assertIn("trap 'rm -rf dist/macos target/package-macos' EXIT", package_step)
+        retention = validation.split("      - name: Retain JSON evidence only\n", 1)[1]
+        self.assertIn("audit/macos-installer-smoke.json", retention)
+        caller = ci.split("  macos-runtime-validation:\n", 1)[1].split("  parity-rehearsal:\n", 1)[0]
+        self.assertIn("if: github.event_name == 'workflow_dispatch'", caller)
+        self.assertIn("uses: ./.github/workflows/macos-runtime-validation.yml", caller)
+        release_rehearsal = release.split("  rehearse-macos-installer:\n", 1)[1].split("  package-linux:\n", 1)[0]
+        self.assertIn("python3 scripts/macos-installer-smoke.py --pkg dist/macos/Iris-macos.pkg", release_rehearsal)
+
+
 if __name__ == "__main__":
     unittest.main()

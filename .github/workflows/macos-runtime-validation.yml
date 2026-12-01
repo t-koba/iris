@@ -79,6 +79,8 @@ jobs:
           python3 scripts/macos-ffmpeg.py check dist/macos/Iris.app
           python3 scripts/posix-native-evidence.py generate --platform macos --stage dist/macos --mapping packaging/native-evidence/macos-mapping.json --output audit/native-evidence/macos-product.json --report audit/native-evidence/macos-product-review.json
           python3 scripts/release-audit.py macos --output audit/macos-product.json --native-evidence audit/native-evidence/macos-product.json --require-native-evidence
+          shasum -a 256 dist/macos/Iris-macos.pkg > dist/macos/Iris-macos.pkg.sha256
+          python3 scripts/macos-installer-smoke.py --pkg dist/macos/Iris-macos.pkg --output audit/macos-installer-smoke.json
       - name: Validate pinned candidate
         # Run after a baseline failure when candidate prerequisites passed;
         # never continue after cancellation or a failed candidate-contract step.
@@ -107,3 +109,4 @@ jobs:
             audit/macos-candidate.json
             audit/native-evidence/macos-product.json
             audit/native-evidence/macos-product-review.json
+            audit/macos-installer-smoke.json
