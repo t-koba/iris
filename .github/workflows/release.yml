@@ -32,7 +32,23 @@ jobs:
     outputs:
       source_sha: ${{ steps.source.outputs.sha }}
       version: ${{ steps.source.outputs.version }}
+      signing_mode: ${{ steps.signing.outputs.mode }}
     steps:
+      - name: Resolve release signing mode
+        id: signing
+        shell: bash
+        env:
+          IRIS_RELEASE_SIGNING_MODE: ${{ vars.IRIS_RELEASE_SIGNING_MODE }}
+        run: |
+          mode="${IRIS_RELEASE_SIGNING_MODE:-unsigned}"
+          case "$mode" in
+            unsigned|signed) ;;
+            *) echo "IRIS_RELEASE_SIGNING_MODE must be unsigned or signed" >&2; exit 1 ;;
+          esac
+          if [[ "$GITHUB_EVENT_NAME" != push || "$GITHUB_REF" != refs/tags/v* ]]; then
+            mode=unsigned
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.sha }}
@@ -59,9 +75,9 @@ jobs:
       - name: Validate macOS installer rehearsal offline
         timeout-minutes: 1
         run: python3 scripts/test-macos-installer-smoke.py
-      - name: Validate unsigned release workflow offline
+      - name: Validate release signing modes offline
         timeout-minutes: 1
-        run: python3 scripts/test-unsigned-release.py
+        run: python3 scripts/test-release-signing-modes.py
       - name: Validate macOS signing helper isolation offline
         timeout-minutes: 1
         run: python3 scripts/test-macos-signing-provision.py
@@ -152,9 +168,28 @@ jobs:
         run: cargo fetch --locked
       - name: Validate pinned macOS runtime contracts
         run: python3 scripts/test-macos-ffmpeg.py
+      - name: Provision macOS signing credentials
+        if: needs.release-preflight.outputs.signing_mode == 'signed'
+        env:
+          IRIS_MACOS_SIGN_IDENTITY: ${{ secrets.IRIS_MACOS_SIGN_IDENTITY }}
+          IRIS_MACOS_INSTALLER_IDENTITY: ${{ secrets.IRIS_MACOS_INSTALLER_IDENTITY }}
+          IRIS_MACOS_NOTARY_PROFILE: ${{ secrets.IRIS_MACOS_NOTARY_PROFILE }}
+          IRIS_MACOS_INSTALLER_NOTARY_PROFILE: ${{ secrets.IRIS_MACOS_INSTALLER_NOTARY_PROFILE }}
+          IRIS_MACOS_SIGNING_P12_BASE64: ${{ secrets.IRIS_MACOS_SIGNING_P12_BASE64 }}
+          IRIS_MACOS_SIGNING_P12_PASSWORD: ${{ secrets.IRIS_MACOS_SIGNING_P12_PASSWORD }}
+          IRIS_MACOS_KEYCHAIN_PASSWORD: ${{ secrets.IRIS_MACOS_KEYCHAIN_PASSWORD }}
+          IRIS_MACOS_APPLE_ID: ${{ secrets.IRIS_MACOS_APPLE_ID }}
+          IRIS_MACOS_TEAM_ID: ${{ secrets.IRIS_MACOS_TEAM_ID }}
+          IRIS_MACOS_APP_PASSWORD: ${{ secrets.IRIS_MACOS_APP_PASSWORD }}
+          IRIS_MACOS_KEYCHAIN_PATH: ${{ runner.temp }}/iris-signing.keychain-db
+        run: python3 scripts/macos-signing-provision.py
       - name: Package macOS app
         env:
-          IRIS_MACOS_SIGN_IDENTITY: "-"
+          IRIS_MACOS_KEYCHAIN_PATH: ${{ needs.release-preflight.outputs.signing_mode == 'signed' && format('{0}/iris-signing.keychain-db', runner.temp) || '' }}
+          IRIS_MACOS_SIGN_IDENTITY: ${{ needs.release-preflight.outputs.signing_mode == 'signed' && secrets.IRIS_MACOS_SIGN_IDENTITY || '-' }}
+          IRIS_MACOS_NOTARY_PROFILE: ${{ needs.release-preflight.outputs.signing_mode == 'signed' && secrets.IRIS_MACOS_NOTARY_PROFILE || '' }}
+          IRIS_MACOS_INSTALLER_IDENTITY: ${{ needs.release-preflight.outputs.signing_mode == 'signed' && secrets.IRIS_MACOS_INSTALLER_IDENTITY || '' }}
+          IRIS_MACOS_INSTALLER_NOTARY_PROFILE: ${{ needs.release-preflight.outputs.signing_mode == 'signed' && secrets.IRIS_MACOS_INSTALLER_NOTARY_PROFILE || '' }}
           IRIS_MACOS_DEPLOYMENT_TARGET: ${{ env.IRIS_MACOS_DEPLOYMENT_TARGET }}
         run: ./scripts/package-macos-app.sh
       - name: Verify macOS artifact
@@ -175,6 +210,9 @@ jobs:
             pkgutil --expand-full dist/macos/Iris-macos.pkg "$RUNNER_TEMP/iris-pkg-expanded"
             python3 scripts/verify-posix-notices.py --platform macos "$RUNNER_TEMP/iris-pkg-expanded"
           fi
+      - name: Verify final macOS installer trust
+        if: needs.release-preflight.outputs.signing_mode == 'signed'
+        run: python3 scripts/macos-installer-trust.py verify --pkg dist/macos/Iris-macos.pkg --output audit/macos-installer-trust.json
       - name: Generate macOS checksums
         run: |
           cd dist/macos
@@ -214,6 +252,7 @@ jobs:
           if-no-files-found: error
           path: |
             audit/macos.json
+            ${{ needs.release-preflight.outputs.signing_mode == 'signed' && 'audit/macos-installer-trust.json' || '' }}
             audit/native-evidence/macos.json
             audit/native-evidence/macos-review.json
 
@@ -391,6 +430,12 @@ jobs:
     uses: ./.github/workflows/windows-ffmpeg-validation.yml
     with:
       export_release_assets: true
+      sign_windows_release: ${{ needs.release-preflight.outputs.signing_mode == 'signed' }}
+    # Unsigned calls forward empty values, never repository signing credentials.
+    secrets:
+      IRIS_WINDOWS_SIGN_PFX_BASE64: ${{ needs.release-preflight.outputs.signing_mode == 'signed' && secrets.IRIS_WINDOWS_SIGN_PFX_BASE64 || '' }}
+      IRIS_WINDOWS_SIGN_PFX_PASSWORD: ${{ needs.release-preflight.outputs.signing_mode == 'signed' && secrets.IRIS_WINDOWS_SIGN_PFX_PASSWORD || '' }}
+      IRIS_WINDOWS_SIGN_TIMESTAMP_URL: ${{ needs.release-preflight.outputs.signing_mode == 'signed' && secrets.IRIS_WINDOWS_SIGN_TIMESTAMP_URL || '' }}
 
   package-windows:
     needs: [release-preflight, windows-product-assets]
@@ -482,6 +527,20 @@ jobs:
           } finally {
             $zip.Dispose()
           }
+      - name: Verify final Windows installer Authenticode trust
+        if: needs.release-preflight.outputs.signing_mode == 'signed'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python3 scripts/windows-signing.py verify `
+            --file dist/windows/Iris-windows-setup.exe `
+            --output audit/windows-installer-trust.json
+          if ($LASTEXITCODE -ne 0) { throw "Windows installer trust verification failed" }
+          $trust = Get-Content -LiteralPath audit/windows-installer-trust.json -Raw | ConvertFrom-Json
+          $exported = Get-Content -LiteralPath verified/windows/release-package-result.json -Raw | ConvertFrom-Json
+          if ($trust.verified -ne $true -or $trust.sha256 -ne $exported.installer_sha256) {
+            throw "staged installer does not match the signed installer sha256"
+          }
       - name: Smoke-test Windows installer
         shell: pwsh
         run: |
@@ -565,10 +624,11 @@ jobs:
           path: |
             audit/windows.json
             audit/windows-installer-smoke.json
+            ${{ needs.release-preflight.outputs.signing_mode == 'signed' && 'audit/windows-installer-trust.json' || '' }}
 
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [package-macos, rehearse-macos-installer, package-linux, package-windows, parity-evidence]
+    needs: [release-preflight, package-macos, rehearse-macos-installer, package-linux, package-windows, parity-evidence]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -639,20 +699,62 @@ jobs:
             test -s "$file"
             sha256sum -c "$file.sha256"
           done
-      - name: Publish complete unsigned release
+      - name: Gate publication on final macOS installer trust
+        if: needs.release-preflight.outputs.signing_mode == 'signed'
+        run: python3 scripts/macos-installer-trust.py check --pkg dist/release/Iris-macos.pkg --evidence audit/macos/macos-installer-trust.json
+      - name: Gate publication on final Windows installer trust
+        if: needs.release-preflight.outputs.signing_mode == 'signed'
+        run: |
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+
+          setup = Path("dist/release/Iris-windows-setup.exe")
+          receipt = json.loads(Path("audit/windows/windows-installer-trust.json").read_text(encoding="utf-8"))
+          with setup.open("rb") as f:
+              digest = hashlib.file_digest(f, "sha256").hexdigest()
+          if (type(receipt["schema"]) is not int or receipt["schema"] != 1
+              or receipt["verified"] is not True or receipt["artifact"] != setup.name
+              or receipt["bytes"] != setup.stat().st_size or receipt["sha256"] != digest):
+              raise SystemExit("Downloaded Windows installer does not match verified Authenticode evidence")
+          PY
+      - name: Write mode-specific release notes
+        shell: bash
+        env:
+          SIGNING_MODE: ${{ needs.release-preflight.outputs.signing_mode }}
+        run: |
+          {
+            if [[ "$SIGNING_MODE" == signed ]]; then
+              cat <<'EOF'
+          ## Signed macOS app and installer; signed Windows setup only
+
+          The macOS app and PKG installer are Developer ID signed and notarized. The Windows setup installer is Authenticode-signed and timestamped. **The Iris.exe in the Windows ZIP is still unsigned.** The Linux packages do not receive publisher signatures in either mode.
+          EOF
+            else
+              cat <<'EOF'
+          ## Unsigned release and OS warnings
+
+          This release has no Apple Developer ID or Windows Authenticode signature and is not notarized. The macOS app has an ad-hoc signature; it does not identify the publisher.
+
+          **macOS:** Gatekeeper may display **“Iris” cannot be opened because the developer cannot be verified** or **“Iris” cannot be opened because Apple cannot check it for malicious software**. For the app-specific **Open Anyway** flow, prefer the ZIP, verify its hash, try opening `Iris.app` once, then use **System Settings → Privacy & Security → Security → Open Anyway** if macOS offers it. Apple's app flow does not cover a blocked `.pkg`. Never override malware or damage warnings.
+          EOF
+            fi
+            cat <<'EOF'
+
+          SHA-256 files verify byte equality only, not publisher identity or safety.
+
+          **Unsigned Windows downloads** (the ZIP in both modes, and setup in unsigned mode): SmartScreen may show **Windows protected your PC**. Only if that SmartScreen dialog offers **More info → Run anyway**, consider it after verifying the official source and SHA-256. Smart App Control may block Iris without a per-app bypass; do not disable Smart App Control, SmartScreen, Defender, or organizational policy.
+
+          Normal-download prompts vary by device and remain unverified for Iris.
+          EOF
+            guides="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs"
+            printf '\nRead the [English installation guide](%s/release.md) and [Japanese installation guide](%s/release-ja.md) for details.\n' "$guides" "$guides"
+          } > "$RUNNER_TEMP/iris-release-notes.md"
+      - name: Publish complete release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
         with:
-          name: Iris ${{ github.ref_name }} (unsigned)
+          name: Iris ${{ github.ref_name }} (${{ needs.release-preflight.outputs.signing_mode == 'signed' && 'signed macOS and Windows setup' || 'unsigned' }})
           fail_on_unmatched_files: true
           files: dist/release/*
           generate_release_notes: true
-          body: |
-            ## Unsigned release and OS warnings
-
-            Iris releases have no Apple Developer ID or Windows Authenticode signature and are not notarized. The macOS app has an ad-hoc signature; it does not identify the publisher. SHA-256 files verify byte equality only, not publisher identity or safety.
-
-            **macOS:** Gatekeeper may display **“Iris” cannot be opened because the developer cannot be verified** or **“Iris” cannot be opened because Apple cannot check it for malicious software**. For the app-specific **Open Anyway** flow, prefer the ZIP, verify its hash, try opening `Iris.app` once, then use **System Settings → Privacy & Security → Security → Open Anyway** if macOS offers it. This prompt has not been observed on a normally downloaded Iris copy; Apple's app flow is not evidence that a blocked `.pkg` can be opened. Never override malware or damage warnings.
-
-            **Windows:** SmartScreen may show **Windows protected your PC**. Only if that SmartScreen dialog offers **More info → Run anyway**, consider it after verifying the official source and SHA-256. Smart App Control may block Iris without a per-app bypass; do not disable Smart App Control, SmartScreen, Defender, or organizational policy.
-
-            Read the [English installation guide](${{ github.server_url }}/${{ github.repository }}/blob/${{ github.ref_name }}/docs/release.md) and [Japanese installation guide](${{ github.server_url }}/${{ github.repository }}/blob/${{ github.ref_name }}/docs/release-ja.md) for details. Normal-download prompts vary by device and remain unverified for Iris.
+          body_path: ${{ runner.temp }}/iris-release-notes.md

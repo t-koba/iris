@@ -264,10 +264,6 @@ installer_verify = ("python3 scripts/macos-installer-trust.py verify --pkg dist/
                     "--output audit/macos-installer-trust.json")
 installer_check = ("python3 scripts/macos-installer-trust.py check --pkg dist/release/Iris-macos.pkg "
                    "--evidence audit/macos/macos-installer-trust.json")
-installer_secrets = (
-    "          IRIS_MACOS_INSTALLER_IDENTITY: ${{ github.event_name == 'push' && secrets.IRIS_MACOS_INSTALLER_IDENTITY || '' }}\n",
-    "          IRIS_MACOS_INSTALLER_NOTARY_PROFILE: ${{ github.event_name == 'push' && secrets.IRIS_MACOS_INSTALLER_NOTARY_PROFILE || '' }}\n",
-)
 
 
 macos_generate = (
@@ -906,23 +902,14 @@ def pdfium_8193_compatibility_contract():
 checks = {
     "Final macOS installer trust runs before publication and is offline-tested": (
         release.count(installer_verify) == 1 and release.count(installer_check) == 1
-        and all(line in release for line in installer_secrets)
-        and all(line in workflow_step(release_macos_job, "Package macOS app")
-                for line in installer_secrets)
-        and all(line in release_macos_job for line in installer_secrets)
-        and all(line not in release_publish for line in installer_secrets)
         and "        run: python3 scripts/test-macos-installer-trust.py\n" in release
-        and "        if: ${{ github.event_name == 'push' }}\n"
-        in workflow_step(release_macos_job, "Verify final macOS installer trust")
         and release_macos_job.index("      - name: Verify macOS artifact\n")
         < release_macos_job.index("      - name: Verify final macOS installer trust\n")
-        < release_macos_job.index("      - name: Retain macos audit evidence\n")
-        and "            audit/macos-installer-trust.json\n"
-        in workflow_step(release_macos_job, "Retain macos audit evidence")
+        < release_macos_job.index("      - name: Stage macOS release assets\n")
         and release_publish.index("      - name: Download staged release assets\n")
         < release_publish.index("      - name: Gate publication on release policy (not legal approval)\n")
-        < release_publish.index("      - name: Gate publication on final macOS installer trust\n")
         < release_publish.index("      - name: Verify complete release set\n")
+        < release_publish.index("      - name: Gate publication on final macOS installer trust\n")
         < release_publish.index("      - name: Publish complete release\n")
     ),
     "A clean macOS runner rehearses the exact uploaded installer": (

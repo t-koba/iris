@@ -167,13 +167,13 @@ the reference was never a shipped release, and the reports cover that exact sour
 pair and workflow run only.
 
 Release readiness is separate from this diagnostic: the paired-source report is not
-installer or publication evidence. The current release path publishes explicitly
-unsigned packages only after the `main` version tag, full three-platform product
-inventory, checksums, native audits, and required CI rehearsals all pass. This report
-does not establish those outputs or the Windows product runtime. The exact macOS
-package install/launch rehearsal is distinct from a normally downloaded copy's
-Gatekeeper behavior; that first-open experience remains unobserved and must not be
-inferred from this report.
+installer or publication evidence. Releases default to unsigned. Both modes require
+a `main` version tag, the complete three-platform inventory, checksums, native audits,
+parity evidence, and CI rehearsals. The optional signed tag mode also requires trust
+evidence for the final macOS PKG and Windows setup; the Windows ZIP remains unsigned.
+This report does not establish those outputs or the Windows product runtime. The
+macOS install/launch rehearsal tests the exact PKG, not Gatekeeper behavior on a
+normally downloaded copy. That first-open experience remains unobserved.
 
 The six pinned fixtures still contain no JPEG 2000 input (`jp2`, `j2k` or
 `jpx`), and `fixtures.json` is unchanged. The separate overlay is generated,

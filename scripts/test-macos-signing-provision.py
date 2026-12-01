@@ -71,17 +71,33 @@ class RecordingRunner:
 
 
 class WorkflowContextContracts(unittest.TestCase):
-    def test_release_workflow_never_provisions_or_passes_signing_credentials(self):
+    def test_release_only_provisions_credentials_for_signed_tags(self):
         release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
-        for token in ("run: python3 scripts/macos-signing-provision.py",
-                      "Provision macOS signing credentials", "secrets.IRIS_MACOS_",
-                      "IRIS_MACOS_KEYCHAIN_PATH", "IRIS_MACOS_NOTARY_PROFILE",
-                      "IRIS_MACOS_INSTALLER_IDENTITY", "IRIS_MACOS_INSTALLER_NOTARY_PROFILE"):
-            with self.subTest(token=token):
-                self.assertNotIn(token, release)
-        package = release.split("      - name: Package macOS app\n", 1)[1].split(
-            "      - name: Verify macOS artifact\n", 1)[0]
-        self.assertIn('IRIS_MACOS_SIGN_IDENTITY: "-"', package)
+        macos = release.split("  package-macos:\n", 1)[1].split(
+            "  rehearse-macos-installer:\n", 1)[0]
+        provision, package = macos.split("      - name: Provision macOS signing credentials\n", 1)[1].split(
+            "      - name: Package macOS app\n", 1)
+        package = package.split("      - name: Verify macOS artifact\n", 1)[0]
+        signed = "needs.release-preflight.outputs.signing_mode == 'signed'"
+        self.assertIn("needs: release-preflight", macos)
+        self.assertTrue(provision.startswith(f"        if: {signed}\n"))
+        self.assertIn("run: python3 scripts/macos-signing-provision.py", provision)
+        required = set(m.REQUIRED_NAMES) - {"IRIS_MACOS_KEYCHAIN_PATH"}
+        package_names = {
+            "IRIS_MACOS_SIGN_IDENTITY": "-",
+            "IRIS_MACOS_NOTARY_PROFILE": "",
+            "IRIS_MACOS_INSTALLER_IDENTITY": "",
+            "IRIS_MACOS_INSTALLER_NOTARY_PROFILE": "",
+        }
+        for name in required:
+            self.assertIn(f"{name}: ${{{{ secrets.{name} }}}}", provision)
+        for name, fallback in package_names.items():
+            self.assertIn(f"{name}: ${{{{ {signed} && secrets.{name} || '{fallback}' }}}}", package)
+        self.assertIn("IRIS_MACOS_KEYCHAIN_PATH: ${{ runner.temp }}/iris-signing.keychain-db", provision)
+        self.assertIn(f"IRIS_MACOS_KEYCHAIN_PATH: ${{{{ {signed} && "
+                      "format('{0}/iris-signing.keychain-db', runner.temp) || '' }}", package)
+        self.assertEqual(release.count("secrets.IRIS_MACOS_"), len(required) + len(package_names))
+        self.assertIn("run: ./scripts/package-macos-app.sh", package)
 
 
 class ProvisioningContracts(unittest.TestCase):

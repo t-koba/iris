@@ -164,7 +164,14 @@ fuzz 用のクレートは各 `fuzz/` ディレクトリで同じ操作をしま
 
 `release.yml` は macOS（ZIP と PKG）、Linux（AppDir archive と DEB）、Windows（ZIP と setup executable）の成果物を作り、それぞれの SHA-256 ファイルを検証します。macOS/Linux は stage の実 bytes から native-evidence sidecar を生成して audit・policy gate を実行し、Windows は同じ SHA の検証済み product stage を使います。paired-parity evidence、全成果物の完全な inventory、checksums が揃い、すべての jobs が成功したときだけ tag run が Release を公開します。`workflow_dispatch` は監査・rehearsal だけで、Release を公開しません。
 
-Iris の公開経路は明示的に未署名です。macOS アプリには ad-hoc 署名が付いていますが、Developer ID 署名ではありません。PKG インストーラは署名・公証されません。Windows の setup executable と ZIP 内の Iris は Iris の Authenticode 署名を持たず、Windows 署名用の証明書を渡しません。release job は Developer ID、Authenticode、notarization の秘密情報を取得・要求せず、署名や OS の信頼判定を claim しません。checksum は取得したファイルとのバイト一致を示すだけです。ユーザー向け警告と安全な手順は [リリースガイド](release-ja.md) にあり、通常のブラウザーダウンロードからの Gatekeeper / SmartScreen 初回警告は未確認です。
+リポジトリ変数 `IRIS_RELEASE_SIGNING_MODE` が未設定または `unsigned` の場合は、既定の未署名モードで動作します。署名用 secret は渡さず、macOS アプリは ad-hoc 署名、PKG は未署名・未公証、Windows セットアップは Authenticode 署名なしで配布します。`signed` はタグの push に対してだけ有効です。それ以外の値は preflight で拒否します。`workflow_dispatch` は `signed` が設定されていても未署名で、署名用 secret を使いません。
+
+署名モードには次のリポジトリ secret の設定が必要です。
+
+- macOS: `IRIS_MACOS_SIGNING_P12_BASE64`（Developer ID Application と Developer ID Installer の秘密鍵・証明書を含む PKCS#12）、`IRIS_MACOS_SIGNING_P12_PASSWORD`、`IRIS_MACOS_KEYCHAIN_PASSWORD`、`IRIS_MACOS_SIGN_IDENTITY`、`IRIS_MACOS_INSTALLER_IDENTITY`、`IRIS_MACOS_NOTARY_PROFILE`、`IRIS_MACOS_INSTALLER_NOTARY_PROFILE`、`IRIS_MACOS_APPLE_ID`、`IRIS_MACOS_TEAM_ID`、`IRIS_MACOS_APP_PASSWORD`。
+- Windows: `IRIS_WINDOWS_SIGN_PFX_BASE64`、`IRIS_WINDOWS_SIGN_PFX_PASSWORD`、`IRIS_WINDOWS_SIGN_TIMESTAMP_URL`（RFC 3161）。
+
+`signed` モードでは macOS アプリと PKG に Developer ID 署名・公証を行い、Windows セットアップに Authenticode 署名とタイムスタンプを付けます。最終 PKG と Windows セットアップの信頼検証結果を監査 artifact に保存し、公開直前にダウンロードしたインストーラの SHA-256 と照合します。資格情報がない場合や検証に失敗した場合に未署名へ切り替えて公開することはありません。Windows ZIP 内の `Iris.exe` と Linux の配布物はどちらのモードでも未署名です。ユーザー向けの警告と手順は [リリースガイド](release-ja.md) を参照してください。
 
 タグ run の macOS package とは別の使い捨て runner が、最終 `Iris-macos.pkg` と checksum を取得・照合してから install / launch rehearsal を行います。`/Applications/Iris.app` や `dev.tk.iris` receipt が既に存在すれば中止し、クリーンな system target にだけインストールします。空の `HOME`・`TMPDIR` と合成入力で runner ユーザーとして起動し、Iris の PID が所有するウィンドウだけを確認して、そのテストインストールだけを削除します。ディスクイメージ、mount、keychain、個人データ、実資格情報、外部サービスは使いません。PKG の digest と macOS version、起動結果を JSON に残します。この検証は正確な PKG の install / startup を確認しますが、通常のブラウザーダウンロードからの Gatekeeper 初回起動を証明しません。
 
@@ -174,16 +181,16 @@ Windows の installer smoke は hash 検証した setup executable を空のデ�
 
 | OS | コマンド | できるもの |
 |---|---|---|
-| macOS | `./scripts/package-macos-app.sh` | pinned FFmpeg/liblzma を含む `Iris.app` と ZIP/PKG（[runtime/source/notice](../packaging/macos/ffmpeg-README.md) 同梱）。公開 workflow は ad-hoc app と未署名・未公証 PKG を作ります |
+| macOS | `./scripts/package-macos-app.sh` | pinned FFmpeg/liblzma を含む `Iris.app` と ZIP/PKG（[runtime/source/notice](../packaging/macos/ffmpeg-README.md) 同梱） |
 | Linux | `./scripts/package-linux-appdir.sh` | `Iris.AppDir`（`appimagetool` があれば AppImage にできる） |
-| Windows | `./scripts/package-windows.ps1` | 検証済み product stage から `Iris.exe` を含む ZIP と setup installer を作成。`IRIS_PRODUCT_STAGE` / `IRIS_PRODUCT_INVENTORY` / `IRIS_PRODUCT_ZIP` / `IRIS_RELEASE_OUTPUT_DIR` が必須。公開 workflow は Authenticode 用資格情報を渡しません |
+| Windows | `./scripts/package-windows.ps1` | 検証済み product stage から `Iris.exe` を含む ZIP と setup installer を作成。`IRIS_PRODUCT_STAGE` / `IRIS_PRODUCT_INVENTORY` / `IRIS_PRODUCT_ZIP` / `IRIS_RELEASE_OUTPUT_DIR` が必須 |
 
 ### 公開しないパッケージ監査
 
 `Release` の **Run workflow** で監査機能を含む workflow revision を選択します。
 監査対象はその `workflow_dispatch` run の `github.sha` に固定され、全 OS の package job が同じ SHA を checkout します。
 独立した revision 指定欄はなく、実行後に監査対象を別の commit へ差し替えることはできません。
-手動実行はタグを選んでも `publish` を実行せず、macOS の署名・公証 secret も使いません（ad-hoc 署名）。
+手動実行はタグを選んでも `publish` を実行しません。
 read-only GitHub token も渡さないため、手動 run は PDFium の固定サイズ・digest のみ確認し、upstream attestation は未検証と JSON に記録します。
 タグ push は PDFium `chromium/8138` の `pdfium-attestation.json` を取得し、18,267 bytes と
 SHA-256 `7526f4b934ab498d6206ac7f3d78dd4ce8e0f7d3175227ab3f4ecc255d950ad7` の一致を必須とします。

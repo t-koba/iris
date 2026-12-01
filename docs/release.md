@@ -1,16 +1,18 @@
-# Installing unsigned Iris releases
+# Installing Iris releases
 
 Download installers and archives only from the [official GitHub Releases page](https://github.com/t-koba/iris/releases). Before opening a file, compare its SHA-256 with the matching `.sha256` file. A match confirms equality with the checksum published alongside that release; it does not authenticate the publisher or prove that the file is safe or approved by the operating system.
 
 ## Trust status
 
-Iris releases are not signed with an Apple Developer ID or Windows Authenticode identity, and are not notarized. The macOS app carries an ad-hoc signature, but that signature does not identify Iris's publisher. No Apple or Microsoft trust approval or OS verification is claimed. The prompts on a normally browser-downloaded copy of Iris have not been observed; OS version, download provenance, and device policy can change the result.
+Check the title and notes of the release you download. Releases are **unsigned by default**: the macOS app has an ad-hoc signature that does not identify the publisher, the PKG is unsigned, neither is notarized, and Windows setup has no Authenticode signature. In the optional signed tag mode, the macOS app and PKG are signed with Developer ID and notarized, and Windows setup is Authenticode-signed and timestamped. The Windows ZIP’s `Iris.exe` and Linux packages remain unsigned in both modes.
+
+First-open prompts on a normally browser-downloaded copy of Iris have not been observed. OS version, download provenance, and device policy can change the result.
 
 If an OS or antivirus product identifies Iris as malware, reports that it is damaged, or blocks it under a security policy, stop. Do not disable system-wide protections to install Iris.
 
 ## macOS
 
-Iris requires macOS 14 or later. For the app-specific approval steps below, prefer `Iris-macos.zip`: extract `Iris.app` and try to open the app. Depending on macOS version and policy, Gatekeeper may display **“Iris” cannot be opened because the developer cannot be verified** or **“Iris” cannot be opened because Apple cannot check it for malicious software**. These are examples of macOS warning wording, not prompts observed on a normally downloaded Iris copy.
+Iris requires macOS 14 or later. If you downloaded an unsigned release, prefer `Iris-macos.zip`: extract `Iris.app` and try to open the app. Depending on macOS version and policy, Gatekeeper may display **“Iris” cannot be opened because the developer cannot be verified** or **“Iris” cannot be opened because Apple cannot check it for malicious software**. These are examples of macOS warning wording, not prompts observed on a normally downloaded Iris copy.
 
 Only after confirming the official download and its SHA-256, and only for an unidentified-developer / unverified-app warning (not a malware or damage warning), you may choose Apple's documented per-app approval flow:
 
@@ -25,7 +27,7 @@ See Apple's [instructions for opening an app by overriding security settings](ht
 
 ## Windows
 
-Download `Iris-windows.zip` or `Iris-windows-setup.exe` from the official release and compare its hash with the matching `.sha256` file. Because Iris is not Authenticode-signed, SmartScreen may show **Windows protected your PC** or another unrecognized-app warning. If that specific SmartScreen dialog offers **More info** → **Run anyway**, consider it only after verifying the source and hash; the option may be unavailable on your device.
+Download `Iris-windows.zip` or `Iris-windows-setup.exe` from the official release and compare its hash with the matching `.sha256` file. For unsigned downloads (the ZIP in both modes and setup in unsigned mode), SmartScreen may show **Windows protected your PC** or another unrecognized-app warning. If that specific SmartScreen dialog offers **More info** → **Run anyway**, consider it only after verifying the source and hash; the option may be unavailable on your device.
 
 Windows 11 Smart App Control can block unsigned apps and does not provide a per-app bypass. If it blocks Iris, leave Smart App Control and other system protections enabled and do not run Iris on that device. Never turn off Smart App Control, SmartScreen, Defender, or an organizational security policy to install Iris.
 

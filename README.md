@@ -46,7 +46,7 @@ macOS 以外で PDF をプレビューするには、実行時に PDFium 共有�
 
 [GitHub Releases](https://github.com/t-koba/iris/releases) から利用する OS のファイルを選び、同じリリースにある `.sha256` と照合してください。`v<version>` タグはルート `Cargo.toml` の workspace version と一致し、`main` 上のコミットを指します。公開前に全 OS の成果物、チェックサム、製品ランタイムを検証し、一部 OS だけの不完全なリリースは公開しません。
 
-**信頼に関する重要な注意:** 配布物は Apple Developer ID または Windows Authenticode で署名されておらず、macOS 公証もありません。macOS アプリには ad-hoc 署名が付いていますが、開発者の身元を証明する署名ではありません。Apple / Microsoft による承認や OS の信頼判定を主張しません。SHA-256 の一致はこのリリースに記載されたファイルとの一致を示すだけで、安全性や発行元を保証しません。通常のブラウザーダウンロードからの初回起動は CI で確認していないため、警告の内容は環境によって異なります。
+**信頼に関する重要な注意:** 既定のリリースは未署名です。macOS アプリの ad-hoc 署名は発行元を証明せず、PKG と Windows セットアップにも発行元の署名はありません。タグのリリースで任意の署名モードを選んだ場合は、macOS アプリと PKG に Developer ID 署名・公証、Windows セットアップに Authenticode 署名が付きます。Windows ZIP 内の `Iris.exe` と Linux の配布物はどちらのモードでも未署名です。各リリースのタイトルと説明で確認してください。SHA-256 はファイルの一致を確認するもので、安全性や発行元を保証しません。
 
 インストール前の警告と安全な確認手順は [日本語リリースガイド](docs/release-ja.md) / [English release guide](docs/release.md) を参照してください。
 
@@ -55,7 +55,7 @@ macOS 以外で PDF をプレビューするには、実行時に PDFium 共有�
 - `Iris-macos.zip`: 展開して `Iris.app` を `/Applications` に移動します。
 - `Iris-macos.pkg`: インストーラを実行すると `Iris.app` が `/Applications` にインストールされます。
 
-macOS 14 以降が必要です。Iris.app に対する Gatekeeper の警告は、正規リリースと SHA-256 を確認したうえで、ガイドに記載した Apple のアプリ単体の手順を使える場合があります。この手順はアプリ向けで、ブロックされた `.pkg` インストーラに適用できるとは限りません。PKG がブロックされた場合は ZIP 版を使い、マルウェアや破損を示す警告が出た場合は続行しないでください。通常のダウンロードでの Iris の実際の初回警告は未確認です。
+macOS 14 以降が必要です。未署名の Iris.app に対する Gatekeeper の警告は、正規リリースと SHA-256 を確認したうえで、ガイドに記載した Apple のアプリ単体の手順を使える場合があります。この手順はアプリ向けで、ブロックされた `.pkg` インストーラに適用できるとは限りません。PKG がブロックされた場合は ZIP 版を使い、マルウェアや破損を示す警告が出た場合は続行しないでください。通常のダウンロードでの Iris の実際の初回警告は未確認です。
 
 ### Linux
 
@@ -77,7 +77,7 @@ Linux のリリースビルドは、PDF プレビュー用 PDFium 共有ライ�
 
 Iris は x64 ビルドのみを配布しており、実行には **Visual C++ Redistributable for Visual Studio 2015-2022 (x64)** が必要です。Microsoft は、Visual C++ ランタイムを使うアプリに対応する redistributable を対象 PC にインストールするよう案内しています（[再頒布の説明](https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files?view=msvc-170)、[最新サポート対象パッケージ](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170)）。x64 版を取得してください。セットアップはネイティブの 64-bit system ディレクトリにある `vcruntime140.dll` / `vcruntime140_1.dll` / `msvcp140.dll` を確認し、不足していれば中止します。redistributable は同梱・自動取得しません。ビルド用 runner に DLL があることは対象 PC での動作の証明にはなりません（[`windows-vc-redist-allowlist.txt`](packaging/windows/validation/windows-vc-redist-allowlist.txt) の allowlist を参照）。
 
-Windows では未認識アプリとして SmartScreen が警告することがあります。警告に `More info` / `Run anyway` が表示された場合でも、公式リリースから取得し SHA-256 を確認できたときだけ判断してください。Smart App Control がブロックした場合はアプリ単体の例外を設定できません。Smart App Control、SmartScreen、Defender などのシステム保護を無効にせず、その端末では実行しないでください。詳しくは [日本語ガイド](docs/release-ja.md#windows) / [English guide](docs/release.md#windows) を参照してください。
+Windows では未署名の配布物に対し SmartScreen が未認識アプリとして警告することがあります。警告に `More info` / `Run anyway` が表示された場合でも、公式リリースから取得し SHA-256 を確認できたときだけ判断してください。Smart App Control がブロックした場合はアプリ単体の例外を設定できません。Smart App Control、SmartScreen、Defender などのシステム保護を無効にせず、その端末では実行しないでください。詳しくは [日本語ガイド](docs/release-ja.md#windows) / [English guide](docs/release.md#windows) を参照してください。
 
 ### チェックサムの確認
 

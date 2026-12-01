@@ -1588,7 +1588,6 @@ class Workflow(unittest.TestCase):
             self.assertIn("name: audit-" + platform, job)
             self.assertIn("python scripts/release-audit.py " + platform, job)
         self.assertEqual(self.source.count("contents: write"), 1)
-        self.assertIn("github.event_name == 'push' && secrets.IRIS_MACOS_SIGN_IDENTITY", self.source)
         linux = self.jobs["package-linux"]
         manual = linux.split("      - name: Package Linux AppDir for manual audit\n", 1)[1].split("      - name:", 1)[0]
         tagged = linux.split("      - name: Package Linux AppDir for tagged release\n", 1)[1].split("      - name:", 1)[0]
