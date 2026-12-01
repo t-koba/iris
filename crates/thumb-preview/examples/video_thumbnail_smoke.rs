@@ -1,4 +1,4 @@
-//! Exercises Iris's decoder against the validation workflow's generated MPEG-4 clip.
+//! Exercises Iris's decoder against a generated validation clip.
 
 use sha2::{Digest, Sha256};
 
@@ -6,9 +6,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args_os()
         .nth(1)
         .ok_or("expected test clip path")?;
-    let still = std::env::args_os()
-        .nth(2)
-        .is_some_and(|arg| arg == "--still");
+    let mode = std::env::args_os().nth(2);
+    let still = mode.as_deref().is_some_and(|arg| arg == "--still");
     let thumbnail = if still {
         let bytes = std::fs::read(&path)?;
         let from_bytes =
@@ -39,5 +38,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         thumbnail.data.len(),
         sha256
     );
+    #[cfg(windows)]
+    if mode
+        .as_deref()
+        .is_some_and(|arg| arg == "--wait-for-attribution")
+    {
+        // Keep the successful smoke process alive for the parent's DLL snapshot.
+        std::io::Write::flush(&mut std::io::stdout())?;
+        let mut input = String::new();
+        std::io::stdin().read_line(&mut input)?;
+    }
     Ok(())
 }

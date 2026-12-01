@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
-"""Signature-verified source acquisition for the approved production Windows FFmpeg runtime.
+"""Signature-verified source helpers for Windows FFmpeg builds.
 
-This is the build input for the plan in packaging/windows/ffmpeg.json. It sources
-the same signature-verified FFmpeg 8.1.3 tarball approved for Linux and macOS
-(packaging/linux/ffmpeg.json) plus the pinned Windows PDFium asset. It never uses
-a test-only prototype's unsigned source or binding override.
+The production CLI plan remains pinned to FFmpeg 8.1.3 in
+packaging/windows/ffmpeg.json and packaging/linux/ffmpeg.json. Candidate callers
+may pass a separately verified explicit pin to ``stage``; this never changes the
+production default or accepts a test-only prototype's unsigned source or binding
+override. The GPG verifier and digest helper come from linux-ffmpeg.py so there is
+one approved implementation.
 
-This module performs acquisition and verification only. vcpkg overlay derivation,
-native build, DLL/PDFium closure staging, notices and clean-install preview smoke
-remain for a Windows runner via exact-SHA CI, whose verified product stage the
-release workflow consumes.
-The GPG signature verifier and digest helper are imported from linux-ffmpeg.py so
-there is a single approved verification implementation.
+Acquisition, source staging, overlay derivation, native builds, DLL closure and
+preview smoke are separate steps in exact-SHA Windows CI. The release workflow
+consumes only the verified production stage.
 """
 
 import argparse
@@ -102,7 +101,7 @@ def verify_archive(archive, status_text, pin=None):
     """Require both the pinned sha256 and a valid signature from the pinned key."""
     pin = pin if pin is not None else source_pin()
     require(digest(archive) == pin["sha256"], "source sha256 mismatch")
-    signature(status_text)
+    signature(status_text, policy=pin)
     return True
 
 

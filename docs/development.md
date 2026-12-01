@@ -45,7 +45,9 @@ IRIS_SNAPSHOT_UPDATE=1 cargo test -p iris-ui-shell --test integration_smoke
 
 検証対象の `mizu` ヘッドのリポジトリ直下に、改行を含まない `8.1.4` だけを書いた通常ファイル `ffmpeg-8.1.4-compatibility.request` を置き、`CI` をそのブランチで手動実行します。マーカーがなければ比較をスキップし、不正な内容やシンボリックリンクなら比較前に失敗します。検証後はマーカーを取り除きます。
 
-`linux-ffmpeg-compatibility`（Linux x64）と `macos-ffmpeg-compatibility` は、候補と出荷ピン `8.1.3` のソース署名・SHA-256 を検証し、同じ設定で別々の一時ディレクトリにビルドします。macOS ではチェックアウトが手動実行の SHA と一致することも確認し、Homebrew の FFmpeg は比較に使いません。各ジョブはライブラリの LGPL ライセンス、設定、ABI、ネイティブ依存関係（ELF または Mach-O）を確認し、同じ合成 MPEG-4 クリップで Iris の `video_thumbnail_smoke` を両ランタイムに対して実行します。寸法・出力サイズ・JPEG の SHA-256 のいずれかが異なれば比較は失敗します。実行ファイルなどの一時ファイルは削除し、成果物は 64 KiB 以下の JSON だけです。出荷ピンや通常の包装処理は変更せず、Windows や他の動画形式の互換性を示すものではありません。
+Linux x64、macOS、Windows x64 の `*-ffmpeg-compatibility` ジョブは、候補と出荷ピン `8.1.3` のソース署名・SHA-256 を検証し、別々の一時ディレクトリにビルドします。macOS と Windows はチェックアウトが手動実行の SHA と一致することも確認します。Windows は出荷用と同じ vcpkg ベースラインと LGPL の動的リンク用トリプレットを使い、出荷ワークフローとは別のジョブで比較します。Windows は PE インポートと実行中の DLL のパスを確認し、Linux と macOS は ELF または Mach-O の依存関係を確認します。
+
+各ジョブは LGPL ライセンス、設定、ABI を確認し、同一の合成クリップ（Windows は非圧縮 AVI、Linux と macOS は MPEG-4）から Iris の `video_thumbnail_smoke` が生成したサムネイルの寸法・サイズ・JPEG の SHA-256 を比較します。一時ファイルは削除し、成果物は 64 KiB 以下の JSON だけです。この比較は出荷ピンや通常の包装処理を変えず、他の動画形式の互換性を示すものでもありません。
 
 ### PDFium 8193 候補の検証
 

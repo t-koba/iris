@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Derive a production Windows vcpkg overlay that uses the verified local FFmpeg source.
+"""Derive a Windows vcpkg overlay that uses the verified local FFmpeg source.
 
 The pinned vcpkg baseline (b8dfe957) ffmpeg port fetches FFmpeg 9.0.2 from
 GitHub with a PATCHES list written for that release. The production build must
 instead use the signature-verified 8.1.3 source tree already staged by
-scripts/windows-ffmpeg-source.py. This module performs a pure, offline source
-rewrite: it validates the exact known baseline fetch shape and replaces only
+scripts/windows-ffmpeg-source.py. The compatibility gate can supply its own
+verified release tree without changing the production CLI. The offline rewrite
+validates the exact known baseline fetch shape and replaces only
 that fetch with a direct SOURCE_PATH assignment to the verified local tree.
 
 Fail-closed guarantees:
@@ -107,13 +108,14 @@ def validate_features(features):
     return list(features)
 
 
-def derive(portfile, source_dir):
+def derive(portfile, source_dir, *, source_version="8.1.3"):
     """Rewrite a pinned baseline portfile to use the verified local source tree.
 
     Returns (rewritten_portfile, evidence). The caller supplies the portfile
     text from the pinned vcpkg checkout; this function never reads it from an
     unpinned location.
     """
+    require(re.fullmatch(r"\d+\.\d+\.\d+", source_version), "invalid FFmpeg source version")
     require(baseline_patches(), "baseline fetch has no patches")
     matches = FETCH_RE.findall(portfile)
     require(len(matches) == 1, "expected exactly one baseline source fetch")
@@ -128,8 +130,10 @@ def derive(portfile, source_dir):
     # unescaped Windows path such as D:\a\iris fails at configure time.
     # Forward slashes are accepted for Windows paths by CMake and vcpkg.
     cmake_source = source.replace("\\", "/")
+    production = source_version == "8.1.3"
+    label = "Production" if production else "Compatibility"
     replacement = (
-        "# Production overlay: use the signature-verified FFmpeg 8.1.3 source\n"
+        f"# {label} overlay: use the signature-verified FFmpeg {source_version} source\n"
         "# staged by windows-ffmpeg-source.py. No network fetch or git source.\n"
         'set(SOURCE_PATH "%s")\n' % cmake_source
     )
@@ -146,14 +150,14 @@ def derive(portfile, source_dir):
         baseline_fetch_sha256=hashlib.sha256(fetch.encode()).hexdigest(),
         baseline_portfile_sha256=hashlib.sha256(portfile.encode()).hexdigest(),
         baseline_ffmpeg_version="9.0.2",
-        production_ffmpeg_version="8.1.3",
+        **{"production_ffmpeg_version" if production else "source_ffmpeg_version": source_version},
         source_path=str(source),
         # Identity of the path string, NOT the source tree content. Content
-        # attestation is the acquisition manifest source_sha256 (FFmpeg 8.1.3).
+        # attestation is the acquisition manifest source_sha256 (FFmpeg release).
         source_path_sha256=hashlib.sha256(str(source).encode()).hexdigest(),
         baseline_patches_not_applied=baseline_patches(),
         forbidden_features=list(FORBIDDEN_FEATURES),
-        patch_note="Baseline patches target FFmpeg 9.0.2 and are unvalidated for 8.1.3; "
+        patch_note=f"Baseline patches target FFmpeg 9.0.2 and are unvalidated for {source_version}; "
                    "none are applied. Any required patch needs exact pinned-source context "
                    "and native validation via exact-SHA Windows CI.",
     )

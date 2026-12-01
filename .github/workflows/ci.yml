@@ -105,6 +105,9 @@ jobs:
       - name: Windows FFmpeg validation config contract
         if: matrix.os == 'ubuntu-latest'
         run: python3 scripts/test-windows-ffmpeg-validation-config.py
+      - name: Windows FFmpeg candidate compatibility contract
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 scripts/test-windows-ffmpeg-compatibility.py
       - name: Windows FFmpeg validation workflow contract
         if: matrix.os == 'ubuntu-latest'
         run: python3 scripts/test-windows-ffmpeg-validation-workflow.py
@@ -968,6 +971,68 @@ jobs:
     uses: ./.github/workflows/windows-ffmpeg-validation.yml
     with:
       validate_pdfium_candidate: true
+
+  # Keep candidate builds out of the reusable production/release workflow.
+  windows-ffmpeg-compatibility:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu'
+    runs-on: windows-2022
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check exact FFmpeg candidate opt-in
+        id: request
+        shell: pwsh
+        run: |
+          $enabled = python3 scripts/windows-ffmpeg-compatibility.py
+          if ($LASTEXITCODE -ne 0) { throw 'Invalid FFmpeg compatibility request' }
+          "enabled=$enabled" >> $env:GITHUB_OUTPUT
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.request.outputs.enabled == 'true'
+        with:
+          repository: microsoft/vcpkg
+          ref: b8dfe957ec8b5c0ef5c4b31eea594b8486af744f
+          path: .vcpkg-ffmpeg-compatibility
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bootstrap pinned vcpkg
+        if: steps.request.outputs.enabled == 'true'
+        shell: pwsh
+        run: ./scripts/bootstrap-pinned-vcpkg.ps1 -Root .vcpkg-ffmpeg-compatibility
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        if: steps.request.outputs.enabled == 'true'
+        with:
+          arch: x64
+      - uses: ./.github/actions/restore-runner-ninja
+        if: steps.request.outputs.enabled == 'true'
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        if: steps.request.outputs.enabled == 'true'
+        with:
+          toolchain: 1.99.0
+      - name: Compare verified FFmpeg runtimes with Iris video smoke
+        id: compare
+        if: steps.request.outputs.enabled == 'true'
+        shell: pwsh
+        run: python3 scripts/windows-ffmpeg-compatibility.py --report "$env:RUNNER_TEMP/windows-ffmpeg-compatibility.json"
+      - name: Remove compatibility vcpkg checkout
+        if: ${{ always() && steps.request.outputs.enabled == 'true' }}
+        shell: pwsh
+        run: |
+          if (Test-Path -LiteralPath .vcpkg-ffmpeg-compatibility) {
+            Remove-Item -LiteralPath .vcpkg-ffmpeg-compatibility -Recurse -Force
+          }
+      - name: Retain only bounded FFmpeg compatibility evidence
+        if: ${{ !cancelled() && steps.request.outputs.enabled == 'true' && (steps.compare.outcome == 'success' || steps.compare.outcome == 'failure') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-ffmpeg-compatibility
+          path: ${{ runner.temp }}/windows-ffmpeg-compatibility.json
+          if-no-files-found: error
+          retention-days: 3
 
   windows-media-foundation-probe:
     if: github.event_name == 'workflow_dispatch'

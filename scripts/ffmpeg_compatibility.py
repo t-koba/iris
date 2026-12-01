@@ -14,14 +14,34 @@ def requested(root, env, version=CANDIDATE_VERSION):
         return False
     if version != CANDIDATE_VERSION:
         raise ValueError("candidate policy version does not match the one-shot marker")
+    path = root / MARKER
+    token = version.encode("ascii")
+    message = f"{MARKER} must be a regular non-symlink file containing exactly {version}"
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    # Windows has no O_NOFOLLOW. Reject reparse points before opening and
+    # bind the open file to the checked directory entry, reading binary bytes.
+    def regular(entry):
+        return stat.S_ISREG(entry.st_mode) and not (
+            getattr(entry, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
     try:
-        fd = os.open(root / MARKER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        before = None if nofollow else path.lstat()
+        if before is not None and not regular(before):
+            raise ValueError(message)
+        fd = os.open(path, os.O_RDONLY | nofollow |
+                     getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
     except FileNotFoundError:
         return False
     try:
-        token = version.encode("ascii")
-        if not stat.S_ISREG(os.fstat(fd).st_mode) or os.read(fd, len(token) + 1) != token:
-            raise ValueError(f"{MARKER} must be a regular non-symlink file containing exactly {token.decode()}")
+        opened = os.fstat(fd)
+        if not regular(opened):
+            raise ValueError(message)
+        if before is not None:
+            after = path.lstat()
+            if not (regular(after) and os.path.samestat(before, opened) and os.path.samestat(after, opened)):
+                raise ValueError(message)
+        if os.read(fd, len(token) + 1) != token:
+            raise ValueError(message)
     finally:
         os.close(fd)
     return True
