@@ -43,7 +43,7 @@ pdfium-render = { workspace = true, optional = true }
 # Only the fixture generator encodes JP2; product decodes through openjp2.
 jpeg2k = { workspace = true }
 jpegxr = { workspace = true, features = ["decoder-accounting"] }
-iris-thumb-preview = { path = ".", features = ["test-fixtures"] }
+iris-thumb-preview = { path = ".", default-features = false, features = ["test-fixtures"] }
 criterion = { workspace = true }
 image = { workspace = true, features = ["avif"] }
 serde_json = { workspace = true }
