@@ -52,6 +52,10 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: python3 scripts/test-ffmpeg-source-probe.py
 
+      - name: PDFium 8193 provenance probe offline regression
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 scripts/test-pdfium-8193-provenance-probe.py
+
       - name: Release parity gate offline
         if: matrix.os == 'ubuntu-latest'
         run: python3 scripts/test-release-parity.py
@@ -542,6 +546,28 @@ jobs:
       - name: Verify opted-in FFmpeg source candidate
         if: hashFiles('ffmpeg-source-probe.request') != ''
         run: python3 scripts/ffmpeg-source-probe.py --request ffmpeg-source-probe.request
+
+  pdfium-8193-provenance-probe:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/mizu'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      # The script requires a regular, non-symlink marker with exactly 8193 before downloading.
+      - name: Verify opted-in PDFium 8193 release asset provenance
+        if: hashFiles('pdfium-8193-provenance-probe.request') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/pdfium-8193-provenance-probe.py
 
   windows-minimal:
     runs-on: windows-latest

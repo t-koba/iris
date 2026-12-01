@@ -684,6 +684,42 @@ jobs:
     )
 
 
+def pdfium_8193_probe_contract():
+    # Match the whole job: only manual mizu dispatch, read-only, independent of
+    # the test matrix and no artifact upload. The script validates marker bytes.
+    return (
+        ci.count("scripts/pdfium-8193-provenance-probe.py") == 1
+        and ci_step_block("PDFium 8193 provenance probe offline regression", "test").strip() ==
+        """- name: PDFium 8193 provenance probe offline regression
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 scripts/test-pdfium-8193-provenance-probe.py"""
+        and re.fullmatch(
+            r"""  pdfium-8193-provenance-probe:
+    if: >-
+      github\.event_name == 'workflow_dispatch' &&
+      github\.ref == 'refs/heads/mizu'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@[0-9a-f]{40}(?: #[^\n]+)?
+        with:
+          ref: \$\{\{ github\.sha \}\}
+          persist-credentials: false
+
+(?:      #[^\n]+\n)*      - name: Verify opted-in PDFium 8193 release asset provenance
+        if: hashFiles\('pdfium-8193-provenance-probe\.request'\) != ''
+        env:
+          GH_TOKEN: \$\{\{ github\.token \}\}
+        run: python3 scripts/pdfium-8193-provenance-probe\.py
+\n*""",
+            ci_job_block("pdfium-8193-provenance-probe"),
+        )
+    )
+
+
 checks = {
     "Final macOS installer trust runs before publication and is offline-tested": (
         release.count(installer_verify) == 1 and release.count(installer_check) == 1
@@ -804,6 +840,7 @@ checks = {
     "FFmpeg source probe runs independently of the test matrix and retains its manual fallback": (
         ffmpeg_source_probe_contract()
     ),
+    "PDFium 8193 downloads stay in the opted-in, dispatch-only mizu job": pdfium_8193_probe_contract(),
     "Media Foundation probe resolves runner temp from a step, not job-level context": (
         "runner.temp" not in media_probe
         and "    steps:\n" in media_probe
