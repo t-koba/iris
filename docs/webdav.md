@@ -6,7 +6,9 @@ The current connection form uses HTTP Basic authentication. Iris accepts HTTPS U
 
 ## Credentials and disconnecting
 
-The URL and display name are saved as account metadata; the username and password are stored in the operating system's credential store, not in Iris settings. To remove a saved account and its credential, open the account's sidebar context menu and choose **Disconnect and Remove Account**. **Remove from Sidebar** only removes the visible sidebar entry; it does not disconnect the account.
+The URL and display name are saved as account metadata; the username and password are stored in the operating system's credential store, not in Iris settings. At startup, Iris restores the account without opening the credential store or contacting the server. The first file operation loads the credentials; if loading fails, trying the operation again retries the load.
+
+To remove a saved account and its credential, open the account's sidebar context menu and choose **Disconnect and Remove Account**. **Remove from Sidebar** only removes the visible sidebar entry; it does not disconnect the account.
 
 ## Supported operations
 

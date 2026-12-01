@@ -1,6 +1,7 @@
 use super::*;
 use iris_auth::credential_manager::WebDavSecret;
 use iris_backends::webdav::{WebDavAdapter, WebDavBaseUrl, WebDavCredentials};
+use iris_core_domain::types::error::AuthErrorDetail;
 use std::future::Future;
 
 impl AppRuntime {
@@ -598,8 +599,6 @@ impl AppRuntime {
                 base_url,
             } => {
                 let backend_id = BackendId(backend_id);
-                // Restoring only builds a client. Let the first normal file operation
-                // reach the server, and keep the saved entry removable if the keychain is unavailable.
                 Ok(
                     self.restore_webdav_account(backend_id, display_name, &base_url, |id| {
                         CredentialManager::new().load_webdav_secret(id)
@@ -646,7 +645,7 @@ impl AppRuntime {
         backend_id: BackendId,
         display_name: String,
         base_url: &str,
-        load_secret: impl FnOnce(&str) -> Result<WebDavSecret, CredentialError>,
+        load_secret: impl Fn(&str) -> Result<WebDavSecret, CredentialError> + Send + Sync + 'static,
     ) -> CloudSidebarLocation {
         // The watcher also sees our own save; don't discard the verified live session.
         let registered = self
@@ -657,9 +656,11 @@ impl AppRuntime {
             .is_some();
         let build_adapter = || {
             let base = WebDavBaseUrl::parse(base_url).ok()?;
-            let (username, password) = load_secret(&backend_id.0).ok()?.into_parts();
-            let credentials = WebDavCredentials::basic(&username, &password).ok()?;
-            WebDavAdapter::new(backend_id.clone(), base, credentials).ok()
+            let credential_id = backend_id.0.clone();
+            WebDavAdapter::with_credential_loader(backend_id.clone(), base, move || {
+                stored_webdav_credentials(load_secret(&credential_id))
+            })
+            .ok()
         };
         if let Some(adapter) = (!registered).then(build_adapter).flatten() {
             return self.register_webdav_backend(backend_id, display_name, adapter);
@@ -830,6 +831,35 @@ impl AppRuntime {
     }
 }
 
+fn stored_webdav_credentials(
+    secret: Result<WebDavSecret, CredentialError>,
+) -> Result<WebDavCredentials, BackendError> {
+    let repair_required = || BackendError::CredentialRepairRequired {
+        message: "invalid saved WebDAV credentials".into(),
+    };
+    // Backend errors are logged by the normal operation guidance. Do not forward
+    // credential-store details, which may contain keys or credential values.
+    let (username, password) = secret
+        .map_err(|error| match error {
+            CredentialError::NotFound { .. } => BackendError::Auth(AuthErrorDetail {
+                message: "saved WebDAV credentials not found".into(),
+                is_token_expired: false,
+            }),
+            CredentialError::StoreInitializationFailed => {
+                BackendError::CredentialStoreInitializationFailed
+            }
+            CredentialError::StoreUnavailable { .. } => BackendError::CredentialStoreUnavailable {
+                message: "could not access saved WebDAV credentials".into(),
+            },
+            CredentialError::InvalidSavedCredential { .. } => repair_required(),
+            _ => BackendError::Internal(Box::new(std::io::Error::other(
+                "could not load saved WebDAV credentials",
+            ))),
+        })?
+        .into_parts();
+    WebDavCredentials::basic(&username, &password).map_err(|_| repair_required())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -867,8 +897,9 @@ mod tests {
         assert!(!runtime.cloud_accounts_path.exists());
     }
 
-    #[test]
-    fn webdav_restores_saved_identity_and_display_name_without_network() {
+    #[tokio::test]
+    async fn webdav_restores_saved_account_and_retries_credentials_on_access() {
+        initialize(Some("en"));
         let temp = tempfile::tempdir().unwrap();
         let runtime = AppRuntime::initialize_in(temp.path());
         let saved = serde_json::json!({
@@ -894,16 +925,67 @@ mod tests {
             panic!("wrong provider");
         };
         let backend_id = BackendId(backend_id);
+        let calls = Arc::new(AtomicU64::new(0));
         let location =
-            runtime.restore_webdav_account(backend_id.clone(), display_name, &base_url, |id| {
-                assert_eq!(id, "webdav:stable-id");
-                Ok(WebDavSecret::new("user".into(), "password".into()))
+            runtime.restore_webdav_account(backend_id.clone(), display_name, &base_url, {
+                let calls = Arc::clone(&calls);
+                move |id| {
+                    assert_eq!(id, "webdav:stable-id");
+                    match calls.fetch_add(1, Ordering::Relaxed) {
+                        0 | 1 => Err(CredentialError::StoreUnavailable {
+                            message: format!("synthetic store locked: {id}"),
+                        }),
+                        2 => Err(CredentialError::StoreInitializationFailed),
+                        3 => Err(CredentialError::InvalidSavedCredential {
+                            message: "synthetic credential contents".into(),
+                        }),
+                        4 => Ok(WebDavSecret::new(
+                            "invalid:username".into(),
+                            "synthetic".into(),
+                        )),
+                        5 => Err(CredentialError::NotFound { key: id.into() }),
+                        _ => panic!("unexpected credential load"),
+                    }
+                }
             });
         assert_eq!(location.name, "Work files");
-        assert_eq!(Path::new(&location.path), virtual_root_path(&backend_id));
-        let resolved = runtime.resolve_backend(Path::new(&location.path));
+        let root = Path::new(&location.path);
+        assert_eq!(root, virtual_root_path(&backend_id));
+        let resolved = runtime.resolve_backend(root);
         assert_eq!(resolved.backend_id, backend_id);
         assert_eq!(resolved.root_stable_id, StableId(String::new()));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        let dir = runtime.object_ref_for_display_path(root, true).unwrap();
+        let error = resolved.adapter.list_names(&dir, None).await.unwrap_err();
+        assert!(matches!(
+            error,
+            BackendError::CredentialStoreUnavailable { .. }
+        ));
+        assert!(!error.to_string().contains(&backend_id.0));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        let guidance = runtime.backend_error_guidance();
+        for (i, message) in [
+            "backend-error-credential-store",
+            "backend-error-credential-store-initialization",
+            "backend-error-credential-repair",
+            "backend-error-credential-repair",
+            "backend-error-auth",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                runtime
+                    .read_directory_entries(&location.path, false, None, &guidance)
+                    .await
+                    .unwrap_err(),
+                tr(message),
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), i as u64 + 2);
+            assert_eq!(runtime.resolve_backend(root).backend_id, backend_id);
+        }
     }
 
     #[test]

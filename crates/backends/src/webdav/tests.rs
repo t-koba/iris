@@ -58,6 +58,45 @@ impl Request {
     }
 }
 
+#[tokio::test]
+async fn lazy_credentials_retry_then_cache_success_before_sending() {
+    let calls = Arc::new(AtomicU64::new(0));
+    let dav = WebDavAdapter::with_credential_loader(
+        BackendId("dav-test".into()),
+        WebDavBaseUrl::parse("https://dav.invalid/").unwrap(),
+        {
+            let calls = Arc::clone(&calls);
+            move || match calls.fetch_add(1, Relaxed) {
+                0 => Err(BackendError::CredentialStoreUnavailable {
+                    message: "synthetic store locked".into(),
+                }),
+                1 => WebDavCredentials::bearer("synthetic-test-token"),
+                _ => panic!("reloaded cached credentials"),
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(calls.load(Relaxed), 0);
+
+    let root = DavPath::default();
+    assert!(matches!(
+        dav.request("PROPFIND", &root).await,
+        Err(BackendError::CredentialStoreUnavailable { message }) if message == "synthetic store locked"
+    ));
+    for _ in 0..2 {
+        let request = dav
+            .request("PROPFIND", &root)
+            .await
+            .unwrap()
+            .build()
+            .unwrap();
+        let authorization = &request.headers()[header::AUTHORIZATION];
+        assert_eq!(authorization, "Bearer synthetic-test-token");
+        assert!(authorization.is_sensitive());
+    }
+    assert_eq!(calls.load(Relaxed), 2);
+}
+
 struct Fixture {
     dav: WebDavAdapter,
     listener: TcpListener,
@@ -95,7 +134,7 @@ impl Fixture {
         let dav = WebDavAdapter::build(
             BackendId("dav-test".into()),
             base,
-            credentials,
+            CredentialSource::Fixed(credentials),
             WebDavLimits {
                 propfind_timeout: DEADLINE,
                 idle_timeout: DEADLINE,

@@ -29,10 +29,13 @@ use reqwest::{header, Client, ClientBuilder, Method, RequestBuilder, Response, S
 use std::{
     io,
     pin::Pin,
-    sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed},
+    sync::{
+        atomic::{AtomicU64, AtomicU8, Ordering::Relaxed},
+        Arc,
+    },
     time::Duration,
 };
-use tokio::io::AsyncRead;
+use tokio::{io::AsyncRead, sync::OnceCell};
 
 /// HTTP Basic (including app passwords) or Bearer credentials, never serialized or logged.
 /// Authentication is attached only to requests within the adapter's validated HTTPS base.
@@ -75,6 +78,36 @@ impl WebDavCredentials {
     }
 }
 
+enum CredentialSource {
+    Fixed(WebDavCredentials),
+    Lazy {
+        load: Arc<dyn Fn() -> Result<WebDavCredentials, BackendError> + Send + Sync>,
+        cached: OnceCell<WebDavCredentials>,
+    },
+}
+
+impl CredentialSource {
+    async fn get(&self) -> Result<&WebDavCredentials, BackendError> {
+        match self {
+            Self::Fixed(credentials) => Ok(credentials),
+            Self::Lazy { load, cached } => {
+                cached
+                    .get_or_try_init(|| async {
+                        let load = Arc::clone(load);
+                        tokio::task::spawn_blocking(move || load())
+                            .await
+                            .map_err(|_| {
+                                BackendError::Internal(Box::new(io::Error::other(
+                                    "WebDAV credential loader did not complete",
+                                )))
+                            })?
+                    })
+                    .await
+            }
+        }
+    }
+}
+
 /// Per-connection resource limits. An oversized listing fails instead of returning partial data.
 #[derive(Clone, Copy)]
 pub struct WebDavLimits {
@@ -110,7 +143,7 @@ const ETAG: u8 = 8;
 pub struct WebDavAdapter {
     backend_id: BackendId,
     base: WebDavBaseUrl,
-    credentials: WebDavCredentials,
+    credentials: CredentialSource,
     client: Client,
     limits: WebDavLimits,
     observed: AtomicU8,
@@ -134,13 +167,39 @@ impl WebDavAdapter {
         credentials: WebDavCredentials,
         limits: WebDavLimits,
     ) -> Result<Self, BackendError> {
-        Self::build(backend_id, base, credentials, limits, Client::builder())
+        Self::build(
+            backend_id,
+            base,
+            CredentialSource::Fixed(credentials),
+            limits,
+            Client::builder(),
+        )
+    }
+
+    /// Load credentials on a blocking worker before the first HTTP request.
+    /// Success is kept in memory for this adapter; loader errors are returned as-is and
+    /// retried on the next request. The loader must not include sensitive data in its errors.
+    pub fn with_credential_loader(
+        backend_id: BackendId,
+        base: WebDavBaseUrl,
+        load: impl Fn() -> Result<WebDavCredentials, BackendError> + Send + Sync + 'static,
+    ) -> Result<Self, BackendError> {
+        Self::build(
+            backend_id,
+            base,
+            CredentialSource::Lazy {
+                load: Arc::new(load),
+                cached: OnceCell::new(),
+            },
+            WebDavLimits::default(),
+            Client::builder(),
+        )
     }
 
     fn build(
         backend_id: BackendId,
         base: WebDavBaseUrl,
-        credentials: WebDavCredentials,
+        credentials: CredentialSource,
         limits: WebDavLimits,
         builder: ClientBuilder,
     ) -> Result<Self, BackendError> {
@@ -250,14 +309,20 @@ impl WebDavAdapter {
         Ok(path)
     }
 
-    fn request(&self, method: &'static str, path: &DavPath) -> RequestBuilder {
-        self.client
+    async fn request(
+        &self,
+        method: &'static str,
+        path: &DavPath,
+    ) -> Result<RequestBuilder, BackendError> {
+        let credentials = self.credentials.get().await?;
+        Ok(self
+            .client
             .request(
                 Method::from_bytes(method.as_bytes()).expect("static HTTP method"),
                 self.base.url(path),
             )
-            .header(header::AUTHORIZATION, self.credentials.0.clone())
-            .header(header::ACCEPT_ENCODING, "identity")
+            .header(header::AUTHORIZATION, credentials.0.clone())
+            .header(header::ACCEPT_ENCODING, "identity"))
     }
 
     async fn propfind(&self, object: &ObjectRef, listing: bool) -> Result<Propfind, BackendError> {
@@ -265,6 +330,7 @@ impl WebDavAdapter {
         path.collection |= listing || path.segments.is_empty();
         let response = send(
             self.request("PROPFIND", &path)
+                .await?
                 .header("Depth", if listing { "1" } else { "0" })
                 .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
                 .timeout(self.limits.propfind_timeout)
@@ -290,7 +356,7 @@ impl WebDavAdapter {
         }
     }
 
-    fn put_request(
+    async fn put_request(
         &self,
         dst: &ObjectRef,
         conflict: ConflictResolution,
@@ -300,7 +366,7 @@ impl WebDavAdapter {
         if path.collection {
             return Err(invalid_input("cannot PUT to a WebDAV collection URL"));
         }
-        let request = self.request("PUT", &path);
+        let request = self.request("PUT", &path).await?;
         Ok(if overwrite {
             (
                 request,
@@ -342,6 +408,7 @@ impl WebDavAdapter {
         };
         let response = self
             .request(method, &source)
+            .await?
             .header("Destination", self.base.url(&target).as_str())
             .header("Overwrite", if overwrite { "T" } else { "F" })
             .send()
@@ -380,6 +447,7 @@ impl BackendAdapter for WebDavAdapter {
         }
         let response = self
             .request("OPTIONS", &DavPath::default())
+            .await?
             .send()
             .await
             .map_err(transport_error)?;
@@ -454,7 +522,7 @@ impl BackendAdapter for WebDavAdapter {
         range: Option<ByteRange>,
     ) -> Result<ReadHandle, BackendError> {
         let path = self.object_path(object)?;
-        let request = self.request("GET", &path);
+        let request = self.request("GET", &path).await?;
         stream::read(self, request, object, range).await
     }
 
@@ -464,7 +532,7 @@ impl BackendAdapter for WebDavAdapter {
         data: Vec<u8>,
         on_conflict: ConflictResolution,
     ) -> Result<OperationTicket, BackendError> {
-        let (request, expected) = self.put_request(dst, on_conflict)?;
+        let (request, expected) = self.put_request(dst, on_conflict).await?;
         send(request.body(data), dst, "PUT", expected).await?;
         Ok(self.ticket(OperationKind::Copy))
     }
@@ -476,7 +544,7 @@ impl BackendAdapter for WebDavAdapter {
         content_length: Option<u64>,
         on_conflict: ConflictResolution,
     ) -> Result<OperationTicket, BackendError> {
-        let (mut request, expected) = self.put_request(dst, on_conflict)?;
+        let (mut request, expected) = self.put_request(dst, on_conflict).await?;
         if let Some(length) = content_length {
             request = request.header(header::CONTENT_LENGTH, length);
         }
@@ -495,7 +563,7 @@ impl BackendAdapter for WebDavAdapter {
         path.collection = true;
         let child = self.make_child(&path, parent);
         send(
-            self.request("MKCOL", &path),
+            self.request("MKCOL", &path).await?,
             &child,
             "MKCOL",
             &[StatusCode::CREATED],
@@ -516,7 +584,7 @@ impl BackendAdapter for WebDavAdapter {
         }
         let path = self.mutable_path(object)?;
         send(
-            self.request("DELETE", &path),
+            self.request("DELETE", &path).await?,
             object,
             "DELETE",
             &[StatusCode::OK, StatusCode::NO_CONTENT],
