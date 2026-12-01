@@ -87,12 +87,21 @@ class InstallerSmokeTests(unittest.TestCase):
         self.assertFalse(any("/usr/sbin/installer" in str(part) for call in command.call_args_list for part in call.args[0]))
         self.assertEqual(self.report["phase"], "preflight")
 
+    def test_unexpected_receipt_query_results_still_fail_closed(self):
+        def native(argv, cwd, env, **kwargs):
+            self.assertEqual(argv, ["/usr/sbin/pkgutil", "--pkgs", r"^dev\.tk\.iris$"])
+            return 0, "devXtkYiris"
+
+        with patch.object(smoke, "command", side_effect=native):
+            with self.assertRaisesRegex(smoke.SmokeError, "unexpected package receipt query result"):
+                smoke.package_receipt_exists(self.work, {})
+
     def test_only_the_installed_executable_can_reach_gui_startup(self):
         seen = {}
 
         def native(argv, cwd, env, **kwargs):
             if argv[:2] == ["/usr/sbin/pkgutil", "--pkgs"]:
-                self.assertEqual(argv[2], f"^{smoke.PACKAGE_ID}$")
+                self.assertEqual(argv[2], r"^dev\.tk\.iris$")
                 return 0, smoke.PACKAGE_ID if self.receipt_present else ""
             if argv[:2] == ["/usr/bin/sudo", "-n"] and "/usr/sbin/installer" in argv:
                 self.receipt_present = True
