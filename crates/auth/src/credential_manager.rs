@@ -142,6 +142,12 @@ impl CredentialManager {
         parse_saved(&value)
     }
 
+    /// Removes a saved token. A missing entry is already deleted.
+    pub fn delete_token(&self, backend_id: &str, account_id: &str) -> Result<(), CredentialError> {
+        let service = format!("{TOKEN_SERVICE_PREFIX}-{backend_id}");
+        map_delete_result(self.store.delete(&service, account_id))
+    }
+
     pub fn save_webdav_secret(
         &self,
         backend_id: &str,

@@ -4,7 +4,7 @@ use crate::config::ThemeChoice;
 use crate::format::truncate_with_ellipsis;
 use crate::i18n::{tr, tr_with};
 use crate::input::dnd::{DndOperation, DndState};
-use crate::messages::{DialogMessage, Message, SidebarMessage, TabMessage};
+use crate::messages::{ConnectionMessage, DialogMessage, Message, SidebarMessage, TabMessage};
 use crate::runtime::app_runtime;
 use crate::state::{
     AppState, ContextMenuKind, ContextMenuState, DialogState, PreviewPosition, ResizeState,
@@ -356,14 +356,14 @@ fn view_with_context_menu<'a>(
     };
     ContextMenuOverlay::new(
         main,
-        view_context_menu(menu),
+        view_context_menu(state, menu),
         menu.position,
         Message::CloseContextMenu,
     )
     .into()
 }
 
-fn view_context_menu(menu: &ContextMenuState) -> Element<'_, Message> {
+fn view_context_menu<'a>(state: &AppState, menu: &'a ContextMenuState) -> Element<'a, Message> {
     let target = truncate_with_ellipsis(&menu.target_name, 30);
     let base = column![
         container(text(target).size(11))
@@ -410,7 +410,7 @@ fn view_context_menu(menu: &ContextMenuState) -> Element<'_, Message> {
             item,
             removable,
         } => {
-            let content = base
+            let mut content = base
                 .push(context_menu_action(
                     "\u{E89E}",
                     tr("common-open"),
@@ -423,20 +423,40 @@ fn view_context_menu(menu: &ContextMenuState) -> Element<'_, Message> {
                     Message::SidebarContextOpenInNewWindow,
                     false,
                 ));
+            let cloud_account = state
+                .sidebar_groups
+                .get(*group)
+                .and_then(|group| group.items.get(*item))
+                .filter(|item| {
+                    crate::runtime::cloud_backend_id_for_root(std::path::Path::new(&item.path))
+                        .is_some()
+                });
             if *removable {
-                content.push(rule::horizontal(1)).push(context_menu_action(
+                let label = if cloud_account.is_some() {
+                    "sidebar-remove-from-sidebar"
+                } else {
+                    "common-delete"
+                };
+                content = content.push(rule::horizontal(1)).push(context_menu_action(
                     "\u{E92E}",
-                    tr("common-delete"),
+                    tr(label),
                     SidebarMessage::RemoveItem {
                         group: *group,
                         item: *item,
                     }
                     .into(),
                     true,
-                ))
-            } else {
-                content
+                ));
             }
+            if let Some(account) = cloud_account {
+                content = content.push(context_menu_action(
+                    "\u{E8FB}",
+                    tr("connections-disconnect-account"),
+                    ConnectionMessage::DisconnectCloudAccount(account.path.clone()).into(),
+                    true,
+                ));
+            }
+            content
         }
         ContextMenuKind::Tab {
             pane,

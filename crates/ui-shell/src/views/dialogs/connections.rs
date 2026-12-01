@@ -12,19 +12,7 @@ pub(super) fn build_connections_settings_section<'a>(
     cloud_form: &'a CloudConnectFormState,
 ) -> Element<'a, Message> {
     let network_can_connect = network_form.can_connect();
-    let cloud_can_connect = match cloud_form.provider {
-        CloudProvider::S3 => {
-            !cloud_form.display_name.is_empty()
-                && !cloud_form.s3_bucket.is_empty()
-                && !cloud_form.s3_region.is_empty()
-        }
-        CloudProvider::PCloud => {
-            !cloud_form.display_name.is_empty()
-                && !cloud_form.pcloud_client_id.is_empty()
-                && !cloud_form.pcloud_redirect_url.is_empty()
-                && !cloud_form.pcloud_callback_url.is_empty()
-        }
-    };
+    let cloud_can_connect = cloud_form.can_connect();
 
     column![
         text(tr("connections-description"))
@@ -65,7 +53,7 @@ pub(super) fn build_connections_settings_section<'a>(
                     iced::widget::space::horizontal(),
                     button(
                         text(match cloud_form.provider {
-                            CloudProvider::S3 => tr("connections-connect"),
+                            CloudProvider::S3 | CloudProvider::WebDav => tr("connections-connect"),
                             CloudProvider::PCloud => tr("connections-connect-after-auth"),
                         })
                         .size(12)
@@ -168,7 +156,7 @@ fn build_network_connect_fields<'a>(
                 .size(12),
         ));
         content = content.push(labeled(
-            tr("connections-smb-password-label"),
+            tr("connections-password-label"),
             90.0,
             text_input(&tr("connections-optional-placeholder"), &form.smb_password)
                 .on_input(|value| ConnectionMessage::NetworkSmbPasswordChanged(value).into())
@@ -399,6 +387,43 @@ fn build_cloud_connect_fields<'a>(
                     .style(button::secondary),
             );
         }
+        CloudProvider::WebDav => {
+            content = content
+                .push(labeled(
+                    tr("connections-webdav-url-label"),
+                    110.0,
+                    text_input(
+                        &tr("connections-webdav-url-placeholder"),
+                        form.webdav_base_url.as_str(),
+                    )
+                    .on_input(|value| {
+                        ConnectionMessage::CloudWebDavBaseUrlChanged(value.into()).into()
+                    })
+                    .padding(6)
+                    .size(12),
+                ))
+                .push(labeled(
+                    tr("connections-username-label"),
+                    110.0,
+                    text_input("", form.webdav_username.as_str())
+                        .on_input(|value| {
+                            ConnectionMessage::CloudWebDavUsernameChanged(value.into()).into()
+                        })
+                        .padding(6)
+                        .size(12),
+                ))
+                .push(labeled(
+                    tr("connections-password-label"),
+                    110.0,
+                    text_input("", form.webdav_password.as_str())
+                        .secure(true)
+                        .on_input(|value| {
+                            ConnectionMessage::CloudWebDavPasswordChanged(value.into()).into()
+                        })
+                        .padding(6)
+                        .size(12),
+                ));
+        }
     }
 
     if let Some(error) = form.error_message.as_deref() {
@@ -409,21 +434,9 @@ fn build_cloud_connect_fields<'a>(
 }
 
 pub fn view_connect_cloud_dialog<'a>(form: &'a CloudConnectFormState) -> Element<'a, Message> {
-    let can_connect = match form.provider {
-        CloudProvider::S3 => {
-            !form.display_name.is_empty()
-                && !form.s3_bucket.is_empty()
-                && !form.s3_region.is_empty()
-        }
-        CloudProvider::PCloud => {
-            !form.display_name.is_empty()
-                && !form.pcloud_client_id.is_empty()
-                && !form.pcloud_redirect_url.is_empty()
-                && !form.pcloud_callback_url.is_empty()
-        }
-    };
+    let can_connect = form.can_connect();
     let connect_label = match form.provider {
-        CloudProvider::S3 => tr("connections-connect"),
+        CloudProvider::S3 | CloudProvider::WebDav => tr("connections-connect"),
         CloudProvider::PCloud => tr("connections-connect-after-auth"),
     };
 

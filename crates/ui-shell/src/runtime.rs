@@ -249,6 +249,12 @@ enum CloudAccountConfig {
         custom_endpoint_conditional_writes_confirmed: bool,
         prefix: Option<String>,
     },
+    #[serde(rename = "webdav")]
+    WebDav {
+        backend_id: String,
+        display_name: String,
+        base_url: String,
+    },
     PCloud {
         backend_id: String,
         display_name: String,
@@ -289,6 +295,8 @@ pub struct AppRuntime {
     registry: Mutex<BackendRegistry>,
     backend_error_guidance: Mutex<Arc<BackendErrorGuidance>>,
     registered_backends: Mutex<Vec<RegisteredBackend>>,
+    cloud_accounts_path: PathBuf,
+    cloud_accounts_lock: tokio::sync::Mutex<()>,
     job_store: Arc<JobStore>,
     job_manager: Arc<JobManager>,
     active_transfers: Mutex<HashMap<u64, Arc<TransferControl>>>,
@@ -813,25 +821,41 @@ fn backend_type_from_id(backend_id: &BackendId) -> String {
 
 const REMOTE_ROOT_MARKER: &str = "__iris_remote__";
 
-fn cloud_accounts_path() -> PathBuf {
-    runtime_data_dir().join("cloud-accounts.json")
-}
-
 fn virtual_root_path(backend_id: &BackendId) -> PathBuf {
     PathBuf::from("/")
         .join(REMOTE_ROOT_MARKER)
         .join(&backend_id.0)
 }
 
+pub(crate) fn cloud_backend_id_for_root(path: &Path) -> Option<BackendId> {
+    use std::path::Component;
+    let mut components = path.components();
+    if components.next()? != Component::RootDir
+        || components.next()?.as_os_str() != REMOTE_ROOT_MARKER
+    {
+        return None;
+    }
+    let Component::Normal(id) = components.next()? else {
+        return None;
+    };
+    let id = BackendId(id.to_str()?.to_owned());
+    (is_cloud_backend_id(&id) && path.as_os_str() == virtual_root_path(&id).as_os_str())
+        .then_some(id)
+}
+
 fn cloud_account_backend_id(config: &CloudAccountConfig) -> &str {
     match config {
         CloudAccountConfig::S3 { backend_id, .. }
-        | CloudAccountConfig::PCloud { backend_id, .. } => backend_id,
+        | CloudAccountConfig::PCloud { backend_id, .. }
+        | CloudAccountConfig::WebDav { backend_id, .. } => backend_id,
     }
 }
 
 fn is_cloud_backend_id(backend_id: &BackendId) -> bool {
-    backend_id.0.starts_with("s3:") || backend_id.0.starts_with("pcloud:")
+    matches!(
+        backend_id.0.split_once(':'),
+        Some(("s3" | "pcloud" | "webdav", _))
+    )
 }
 
 #[cfg(test)]

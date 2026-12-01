@@ -1,4 +1,6 @@
 use super::*;
+use iris_auth::credential_manager::WebDavSecret;
+use iris_backends::webdav::{WebDavAdapter, WebDavBaseUrl, WebDavCredentials};
 use std::future::Future;
 
 async fn commit_validated_pcloud_token<V, FutV, S>(
@@ -80,6 +82,8 @@ impl AppRuntime {
             registry: Mutex::new(registry),
             backend_error_guidance: Mutex::new(Arc::new(BackendErrorGuidance::localized())),
             registered_backends: Mutex::new(Vec::new()),
+            cloud_accounts_path: data_dir.join("cloud-accounts.json"),
+            cloud_accounts_lock: tokio::sync::Mutex::new(()),
             job_store,
             job_manager,
             active_transfers: Mutex::new(HashMap::new()),
@@ -195,6 +199,7 @@ impl AppRuntime {
     }
 
     pub async fn restore_cloud_backends(&self) -> Vec<CloudSidebarLocation> {
+        let _accounts = self.cloud_accounts_lock.lock().await;
         let configs = self.load_cloud_accounts().unwrap_or_default();
         let configured_backend_ids = configs
             .iter()
@@ -260,8 +265,127 @@ impl AppRuntime {
         let location = self
             .register_cloud_account(config.clone(), CloudAccountRegistration::Verify(guidance))
             .await?;
+        let _accounts = self.cloud_accounts_lock.lock().await;
         self.save_or_replace_cloud_account(config)?;
         Ok(location)
+    }
+
+    pub(crate) async fn connect_webdav_account(
+        &self,
+        display_name: String,
+        base_url: String,
+        secret: WebDavSecret,
+        guidance: &BackendErrorGuidance,
+    ) -> Result<CloudSidebarLocation, String> {
+        let base_url = base_url.trim().to_owned();
+        let base = WebDavBaseUrl::parse(&base_url).map_err(|error| error.to_string())?;
+        // Each saved account gets an opaque identity independent of its credentials,
+        // including when multiple accounts use the same collection URL.
+        let mut id = [0; 16];
+        getrandom::fill(&mut id).map_err(|error| error.to_string())?;
+        let backend_id = BackendId(format!("webdav:{:032x}", u128::from_be_bytes(id)));
+        let (username, password) = secret.into_parts();
+        let credentials =
+            WebDavCredentials::basic(&username, &password).map_err(|error| error.to_string())?;
+        let adapter = WebDavAdapter::new(backend_id.clone(), base, credentials)
+            .map_err(|error| error.to_string())?;
+        adapter
+            .connect()
+            .await
+            .map_err(|error| guidance.format_backend(error))?;
+
+        let _accounts = self.cloud_accounts_lock.lock().await;
+        let mut configs = self.load_cloud_accounts()?;
+        configs.push(CloudAccountConfig::WebDav {
+            backend_id: backend_id.0.clone(),
+            display_name: display_name.clone(),
+            base_url,
+        });
+        let pending = self.stage_cloud_accounts(&configs)?;
+        let manager = CredentialManager::new();
+        manager
+            .save_webdav_secret(&backend_id.0, &WebDavSecret::new(username, password))
+            .map_err(|error| guidance.format_credential(error))?;
+        if let Err(error) = self.publish_cloud_accounts(pending) {
+            manager
+                .delete_webdav_secret(&backend_id.0)
+                .map_err(|cleanup_error| {
+                    format!("{error}: {}", guidance.format_credential(cleanup_error))
+                })?;
+            return Err(error);
+        }
+        Ok(self.register_webdav_backend(backend_id, display_name, adapter))
+    }
+
+    pub(crate) fn disconnect_cloud_account(
+        &self,
+        path: &Path,
+        not_saved: String,
+        guidance: &BackendErrorGuidance,
+    ) -> Result<(), String> {
+        let _accounts = self.cloud_accounts_lock.blocking_lock();
+        self.remove_cloud_account(path, |config| {
+            let manager = CredentialManager::new();
+            match config {
+                CloudAccountConfig::S3 { .. } => Ok(()), // S3 uses external credentials.
+                CloudAccountConfig::PCloud {
+                    backend_id,
+                    account_id,
+                    ..
+                } => manager.delete_token(backend_id, account_id),
+                CloudAccountConfig::WebDav { backend_id, .. } => {
+                    manager.delete_webdav_secret(backend_id)
+                }
+            }
+            .map_err(|error| guidance.format_credential(error))
+        })?
+        .then_some(())
+        .ok_or(not_saved)
+    }
+
+    fn remove_cloud_account(
+        &self,
+        path: &Path,
+        delete_secret: impl FnOnce(&CloudAccountConfig) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        let Some(backend_id) = cloud_backend_id_for_root(path) else {
+            return Ok(false);
+        };
+        let mut configs = self.load_cloud_accounts()?;
+        let original = configs.clone();
+        let mut removed = None;
+        configs.retain(|config| {
+            if cloud_account_backend_id(config) == backend_id.0 {
+                if removed.is_none() {
+                    removed = Some(config.clone());
+                }
+                false
+            } else {
+                true
+            }
+        });
+        let Some(removed) = removed else {
+            return Ok(false);
+        };
+        // Stage both states before side effects. If credential deletion fails after the
+        // new config is published, restore the saved account so it remains usable.
+        let pending = self.stage_cloud_accounts(&configs)?;
+        let rollback = self.stage_cloud_accounts(&original)?;
+        self.publish_cloud_accounts(pending)?;
+        if let Err(error) = delete_secret(&removed) {
+            return match self.publish_cloud_accounts(rollback) {
+                Ok(()) => Err(error),
+                Err(rollback_error) => Err(format!(
+                    "{error}; unable to restore saved account configuration: {rollback_error}"
+                )),
+            };
+        }
+        self.unregister_mount(path);
+        self.known_remote_paths
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|(id, _), _| id != &backend_id.0);
+        Ok(true)
     }
 
     pub fn begin_pcloud_authorization(
@@ -332,6 +456,7 @@ impl AppRuntime {
         let location = self
             .register_cloud_account(config.clone(), CloudAccountRegistration::Restore)
             .await?;
+        let _accounts = self.cloud_accounts_lock.lock().await;
         self.save_or_replace_cloud_account(config)?;
         Ok(location)
     }
@@ -480,6 +605,20 @@ impl AppRuntime {
                     adapter,
                 ))
             }
+            CloudAccountConfig::WebDav {
+                backend_id,
+                display_name,
+                base_url,
+            } => {
+                let backend_id = BackendId(backend_id);
+                // Restoring only builds a client. Let the first normal file operation
+                // reach the server, and keep the saved entry removable if the keychain is unavailable.
+                Ok(
+                    self.restore_webdav_account(backend_id, display_name, &base_url, |id| {
+                        CredentialManager::new().load_webdav_secret(id)
+                    }),
+                )
+            }
             CloudAccountConfig::PCloud {
                 backend_id,
                 display_name,
@@ -527,6 +666,52 @@ impl AppRuntime {
         }
     }
 
+    fn restore_webdav_account(
+        &self,
+        backend_id: BackendId,
+        display_name: String,
+        base_url: &str,
+        load_secret: impl FnOnce(&str) -> Result<WebDavSecret, CredentialError>,
+    ) -> CloudSidebarLocation {
+        // The watcher also sees our own save; don't discard the verified live session.
+        let registered = self
+            .registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&backend_id)
+            .is_some();
+        let build_adapter = || {
+            let base = WebDavBaseUrl::parse(base_url).ok()?;
+            let (username, password) = load_secret(&backend_id.0).ok()?.into_parts();
+            let credentials = WebDavCredentials::basic(&username, &password).ok()?;
+            WebDavAdapter::new(backend_id.clone(), base, credentials).ok()
+        };
+        if let Some(adapter) = (!registered).then(build_adapter).flatten() {
+            return self.register_webdav_backend(backend_id, display_name, adapter);
+        }
+        CloudSidebarLocation {
+            name: display_name,
+            path: virtual_root_path(&backend_id)
+                .to_string_lossy()
+                .into_owned(),
+        }
+    }
+
+    fn register_webdav_backend(
+        &self,
+        backend_id: BackendId,
+        display_name: String,
+        adapter: WebDavAdapter,
+    ) -> CloudSidebarLocation {
+        self.register_remote_backend(
+            backend_id,
+            display_name,
+            StableId(String::new()),
+            VolumeKind::OtherNetwork,
+            Arc::new(adapter),
+        )
+    }
+
     fn register_remote_backend(
         &self,
         backend_id: BackendId,
@@ -569,20 +754,42 @@ impl AppRuntime {
     }
 
     fn save_or_replace_cloud_account(&self, config: CloudAccountConfig) -> Result<(), String> {
-        let mut configs = self.load_cloud_accounts().unwrap_or_default();
+        let mut configs = self.load_cloud_accounts()?;
         let backend_id = cloud_account_backend_id(&config).to_string();
         configs.retain(|existing| cloud_account_backend_id(existing) != backend_id);
         configs.push(config);
-        let path = cloud_accounts_path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        }
-        let json = serde_json::to_vec_pretty(&configs).map_err(|error| error.to_string())?;
-        std::fs::write(path, json).map_err(|error| error.to_string())
+        self.publish_cloud_accounts(self.stage_cloud_accounts(&configs)?)
+    }
+
+    fn stage_cloud_accounts(
+        &self,
+        configs: &[CloudAccountConfig],
+    ) -> Result<tempfile::NamedTempFile, String> {
+        let parent = self
+            .cloud_accounts_path
+            .parent()
+            .expect("cloud accounts file has a directory");
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        let mut pending =
+            tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+        serde_json::to_writer_pretty(pending.as_file_mut(), configs)
+            .map_err(|error| error.to_string())?;
+        pending
+            .as_file()
+            .sync_all()
+            .map_err(|error| error.to_string())?;
+        Ok(pending)
+    }
+
+    fn publish_cloud_accounts(&self, pending: tempfile::NamedTempFile) -> Result<(), String> {
+        pending
+            .persist(&self.cloud_accounts_path)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     }
 
     fn load_cloud_accounts(&self) -> Result<Vec<CloudAccountConfig>, String> {
-        let path = cloud_accounts_path();
+        let path = &self.cloud_accounts_path;
         if !path.exists() {
             return Ok(Vec::new());
         }
@@ -610,6 +817,131 @@ impl AppRuntime {
 mod tests {
     use super::*;
     use crate::i18n::{initialize, tr};
+
+    #[tokio::test]
+    async fn webdav_rejects_unsafe_input_before_network_or_persistence() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = AppRuntime::initialize_in(temp.path());
+        let guidance = runtime.backend_error_guidance();
+        for (url, username, expected) in [
+            ("http://dav.invalid/", "user", "HTTPS collection URL"),
+            (
+                "https://userinfo:secret@dav.invalid/",
+                "user",
+                "HTTPS collection URL",
+            ),
+            ("https://dav.invalid/", "invalid:name", "Basic credentials"),
+        ] {
+            let error = match runtime
+                .connect_webdav_account(
+                    "Work files".into(),
+                    url.into(),
+                    WebDavSecret::new(username.into(), "secret".into()),
+                    &guidance,
+                )
+                .await
+            {
+                Ok(_) => panic!("invalid WebDAV form connected"),
+                Err(error) => error,
+            };
+            assert!(error.contains(expected));
+            assert!(!error.contains("secret") && !error.contains("invalid:name"));
+        }
+        assert!(!runtime.cloud_accounts_path.exists());
+    }
+
+    #[test]
+    fn webdav_restores_saved_identity_and_display_name_without_network() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = AppRuntime::initialize_in(temp.path());
+        let saved = serde_json::json!({
+            "provider": "webdav",
+            "backend_id": "webdav:stable-id",
+            "display_name": "Work files",
+            "base_url": "https://dav.invalid/team/",
+        });
+        let config: CloudAccountConfig = serde_json::from_value(saved.clone()).unwrap();
+        runtime.save_or_replace_cloud_account(config).unwrap();
+        let bytes = std::fs::read(&runtime.cloud_accounts_path).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            serde_json::json!([saved])
+        );
+        let mut configs = runtime.load_cloud_accounts().unwrap();
+        let CloudAccountConfig::WebDav {
+            backend_id,
+            display_name,
+            base_url,
+        } = configs.pop().unwrap()
+        else {
+            panic!("wrong provider");
+        };
+        let backend_id = BackendId(backend_id);
+        let location =
+            runtime.restore_webdav_account(backend_id.clone(), display_name, &base_url, |id| {
+                assert_eq!(id, "webdav:stable-id");
+                Ok(WebDavSecret::new("user".into(), "password".into()))
+            });
+        assert_eq!(location.name, "Work files");
+        assert_eq!(Path::new(&location.path), virtual_root_path(&backend_id));
+        let resolved = runtime.resolve_backend(Path::new(&location.path));
+        assert_eq!(resolved.backend_id, backend_id);
+        assert_eq!(resolved.root_stable_id, StableId(String::new()));
+    }
+
+    #[test]
+    fn disconnect_only_removes_the_exact_saved_cloud_root_after_deleting_its_secret() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = AppRuntime::initialize_in(temp.path());
+        let backend_id = BackendId("webdav:one".into());
+        let other_id = BackendId("pcloud:two".into());
+        for config in [
+            CloudAccountConfig::WebDav {
+                backend_id: backend_id.0.clone(),
+                display_name: "One".into(),
+                base_url: "https://dav.invalid/".into(),
+            },
+            CloudAccountConfig::PCloud {
+                backend_id: other_id.0.clone(),
+                display_name: "Two".into(),
+                account_id: "two".into(),
+                api_base: "https://api.pcloud.com".into(),
+                transfer_idle_timeout_secs: DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS,
+            },
+        ] {
+            runtime.save_or_replace_cloud_account(config).unwrap();
+        }
+        let location = runtime.restore_webdav_account(
+            backend_id.clone(),
+            "One".into(),
+            "https://dav.invalid/",
+            |_| Ok(WebDavSecret::new("user".into(), "password".into())),
+        );
+        let root = Path::new(&location.path);
+        for invalid in [
+            temp.path().join("webdav:one"),
+            root.join("child"),
+            virtual_root_path(&BackendId("webdav:unknown".into())),
+            virtual_root_path(&BackendId("smb:one".into())),
+        ] {
+            assert!(!runtime
+                .remove_cloud_account(&invalid, |_| panic!("not a saved cloud root"))
+                .unwrap());
+        }
+        assert!(runtime
+            .remove_cloud_account(root, |_| Err("keychain unavailable".into()))
+            .is_err());
+        assert_eq!(runtime.load_cloud_accounts().unwrap().len(), 2);
+        assert_eq!(runtime.resolve_backend(root).backend_id, backend_id);
+        assert!(runtime.remove_cloud_account(root, |config| {
+            assert!(matches!(config, CloudAccountConfig::WebDav { backend_id, .. } if backend_id == "webdav:one"));
+            Ok(())
+        }).unwrap());
+        assert_ne!(runtime.resolve_backend(root).backend_id, backend_id);
+        let configs = runtime.load_cloud_accounts().unwrap();
+        assert_eq!(configs.len(), 1);
+        assert_eq!(cloud_account_backend_id(&configs[0]), other_id.0);
+    }
 
     fn missing_backend_root(runtime: &AppRuntime, test_dir: &Path) -> ObjectRef {
         // Exercise virtual backend dispatch with a missing local root: no network or keychain.

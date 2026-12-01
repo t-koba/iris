@@ -7,7 +7,7 @@ use crate::input::dnd::DndTarget;
 use crate::runtime::{ConflictMetadata, TransferFailure};
 use crate::state::{
     BatchRenameMode, CacheEncryptionPolicy, CloudProvider, NetworkProtocol, PreviewData,
-    PreviewPosition, ResizeTarget, SettingsSection, SidebarItem, ThumbnailCacheKey,
+    PreviewPosition, ResizeTarget, SettingsSection, SidebarItem, ThumbnailCacheKey, WebDavInput,
 };
 use crate::undo::{UndoItem, UndoOpKind};
 use iced::keyboard;
@@ -138,6 +138,9 @@ pub enum ConnectionMessage {
     CloudPCloudClientIdChanged(String),
     CloudPCloudRedirectUrlChanged(String),
     CloudPCloudCallbackChanged(String),
+    CloudWebDavBaseUrlChanged(WebDavInput),
+    CloudWebDavUsernameChanged(WebDavInput),
+    CloudWebDavPasswordChanged(WebDavInput),
     StartCloudAuthorization,
     BrowseNetworkShares,
     NetworkSharesLoaded(Result<Vec<String>, String>),
@@ -146,6 +149,12 @@ pub enum ConnectionMessage {
     PerformConnectCloud,
     ConnectNetworkCompleted(Result<SidebarItem, String>),
     ConnectCloudCompleted(Result<SidebarItem, String>),
+    DisconnectCloudAccount(String),
+    DisconnectCloudAccountCompleted {
+        path: String,
+        result: Result<(), String>,
+        failure_title: String,
+    },
     UnmountVolume(String),
     UnmountVolumeCompleted {
         result: Result<String, String>,

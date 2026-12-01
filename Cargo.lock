@@ -3581,6 +3581,7 @@ dependencies = [
  "dirs-next",
  "embed-resource",
  "fluent-bundle",
+ "getrandom 0.4.3",
  "iced",
  "iced_runtime",
  "iced_tiny_skia",

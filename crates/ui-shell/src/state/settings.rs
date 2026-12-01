@@ -123,15 +123,17 @@ pub struct SidebarItem {
 pub enum CloudProvider {
     S3,
     PCloud,
+    WebDav,
 }
 
 impl CloudProvider {
-    pub const ALL: [CloudProvider; 2] = [CloudProvider::S3, CloudProvider::PCloud];
+    pub const ALL: [CloudProvider; 3] = [Self::S3, Self::PCloud, Self::WebDav];
 
     pub fn label(self) -> &'static str {
         match self {
             CloudProvider::S3 => "S3",
             CloudProvider::PCloud => "pCloud",
+            CloudProvider::WebDav => "WebDAV",
         }
     }
 }
@@ -247,6 +249,28 @@ impl NetworkConnectFormState {
     }
 }
 
+/// WebDAV form/message input may contain credentials, even in a URL before validation.
+#[derive(Clone, Default)]
+pub struct WebDavInput(String);
+
+impl From<String> for WebDavInput {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl WebDavInput {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for WebDavInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CloudConnectFormState {
     pub provider: CloudProvider,
@@ -260,6 +284,9 @@ pub struct CloudConnectFormState {
     pub pcloud_redirect_url: String,
     pub pcloud_callback_url: String,
     pub pcloud_auth_url: Option<String>,
+    pub webdav_base_url: WebDavInput,
+    pub webdav_username: WebDavInput,
+    pub webdav_password: WebDavInput,
     pub error_message: Option<String>,
 }
 
@@ -277,8 +304,29 @@ impl Default for CloudConnectFormState {
             pcloud_redirect_url: "http://127.0.0.1/iris-pcloud".to_string(),
             pcloud_callback_url: String::new(),
             pcloud_auth_url: None,
+            webdav_base_url: WebDavInput::default(),
+            webdav_username: WebDavInput::default(),
+            webdav_password: WebDavInput::default(),
             error_message: None,
         }
+    }
+}
+
+impl CloudConnectFormState {
+    pub fn can_connect(&self) -> bool {
+        !self.display_name.is_empty()
+            && match self.provider {
+                CloudProvider::S3 => !self.s3_bucket.is_empty() && !self.s3_region.is_empty(),
+                CloudProvider::PCloud => {
+                    !self.pcloud_client_id.is_empty()
+                        && !self.pcloud_redirect_url.is_empty()
+                        && !self.pcloud_callback_url.is_empty()
+                }
+                CloudProvider::WebDav => {
+                    !self.webdav_base_url.as_str().trim().is_empty()
+                        && !self.webdav_username.as_str().is_empty()
+                }
+            }
     }
 }
 

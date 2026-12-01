@@ -9,6 +9,7 @@ use crate::state::{
     SidebarGroup, SidebarGroupKind, SidebarItem,
 };
 use iced::Task;
+use iris_auth::credential_manager::WebDavSecret;
 use iris_platform_integration::mount::MountedVolume;
 use std::future::Future;
 use std::path::Path;
@@ -114,6 +115,27 @@ pub fn handle(state: &mut AppState, message: ConnectionMessage) -> Task<Message>
             cloud_pcloud_callback_changed(state, value);
             Task::none()
         }
+        ConnectionMessage::CloudWebDavBaseUrlChanged(value) => {
+            if let Some(form) = active_cloud_form_mut(&mut state.active_dialog) {
+                form.webdav_base_url = value;
+                form.error_message = None;
+            }
+            Task::none()
+        }
+        ConnectionMessage::CloudWebDavUsernameChanged(value) => {
+            if let Some(form) = active_cloud_form_mut(&mut state.active_dialog) {
+                form.webdav_username = value;
+                form.error_message = None;
+            }
+            Task::none()
+        }
+        ConnectionMessage::CloudWebDavPasswordChanged(value) => {
+            if let Some(form) = active_cloud_form_mut(&mut state.active_dialog) {
+                form.webdav_password = value;
+                form.error_message = None;
+            }
+            Task::none()
+        }
         ConnectionMessage::StartCloudAuthorization => {
             start_cloud_authorization(state);
             Task::none()
@@ -130,6 +152,57 @@ pub fn handle(state: &mut AppState, message: ConnectionMessage) -> Task<Message>
             connect_network_completed(state, result)
         }
         ConnectionMessage::ConnectCloudCompleted(result) => connect_cloud_completed(state, result),
+        ConnectionMessage::DisconnectCloudAccount(path) => {
+            state.context_menu = None;
+            let failure_title = tr("connections-disconnect-failed");
+            let not_saved = tr("connections-disconnect-not-saved");
+            let guidance = app_runtime().backend_error_guidance();
+            Task::perform(
+                async move {
+                    let account_path = path.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        app_runtime().disconnect_cloud_account(
+                            Path::new(&account_path),
+                            not_saved,
+                            &guidance,
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|error| Err(error.to_string()));
+                    (path, result, failure_title)
+                },
+                |(path, result, failure_title)| {
+                    ConnectionMessage::DisconnectCloudAccountCompleted {
+                        path,
+                        result,
+                        failure_title,
+                    }
+                    .into()
+                },
+            )
+        }
+        ConnectionMessage::DisconnectCloudAccountCompleted {
+            path,
+            result,
+            failure_title,
+        } => {
+            if let Err(message) = result {
+                state.add_notification(
+                    NotificationSeverity::Error,
+                    failure_title,
+                    message,
+                    vec![NotificationAction::Dismiss],
+                );
+                return Task::none();
+            }
+            for group in &mut state.sidebar_groups {
+                group.items.retain(|item| item.path != path);
+            }
+            Task::batch([
+                leave_disconnected_root(state, Path::new(&path)),
+                Task::done(Message::SaveLayoutConfig),
+            ])
+        }
         ConnectionMessage::UnmountVolume(path) => {
             let unmount_path = path;
             unmount_completion_task(async move {
@@ -149,7 +222,7 @@ pub fn handle(state: &mut AppState, message: ConnectionMessage) -> Task<Message>
             for group in &mut state.sidebar_groups {
                 group.items.retain(|item| item.path != path);
             }
-            leave_unmounted_volume(state, Path::new(&path))
+            leave_disconnected_root(state, Path::new(&path))
         }
         ConnectionMessage::UnmountVolumeCompleted {
             result: Err(message),
@@ -167,9 +240,9 @@ pub fn handle(state: &mut AppState, message: ConnectionMessage) -> Task<Message>
     }
 }
 
-/// Moves every tab that shows the ejected volume to the home folder; active tabs reload now,
+/// Moves every tab that shows the disconnected root to the home folder; active tabs reload now,
 /// the others when they are next shown.
-fn leave_unmounted_volume(state: &mut AppState, mount_path: &Path) -> Task<Message> {
+fn leave_disconnected_root(state: &mut AppState, mount_path: &Path) -> Task<Message> {
     let fallback = dirs_next::home_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("/"))
         .to_string_lossy()
@@ -511,44 +584,66 @@ fn network_sidebar_item(location: CloudSidebarLocation) -> SidebarItem {
 }
 
 pub fn perform_connect_cloud(state: &mut AppState) -> Task<Message> {
-    if let Some(form) = active_cloud_form(&state.active_dialog) {
-        let provider = form.provider;
-        let display_name = form.display_name.clone();
-        let s3_bucket = form.s3_bucket.clone();
-        let s3_region = form.s3_region.clone();
-        let s3_endpoint_url = form.s3_endpoint_url.clone();
-        let s3_conditional_writes_confirmed = form.s3_conditional_writes_confirmed;
-        let s3_prefix = form.s3_prefix.clone();
-        let pcloud_callback_url = form.pcloud_callback_url.clone();
-        // Capture localized credential messages on the UI thread before entering Task::perform;
-        // async workers have their own thread-local locale and may migrate between threads.
-        let guidance = app_runtime().backend_error_guidance();
-        return Task::perform(
-            async move {
-                match provider {
-                    CloudProvider::S3 => app_runtime()
+    let Some(form) = active_cloud_form(&state.active_dialog) else {
+        return Task::none();
+    };
+    let display_name = form.display_name.clone();
+    // Capture guidance on the UI thread before entering Task::perform.
+    let guidance = app_runtime().backend_error_guidance();
+    let completed = |result: Result<CloudSidebarLocation, String>| {
+        ConnectionMessage::ConnectCloudCompleted(result.map(cloud_sidebar_item)).into()
+    };
+    match form.provider {
+        CloudProvider::S3 => {
+            let bucket = form.s3_bucket.clone();
+            let region = form.s3_region.clone();
+            let endpoint = (!form.s3_endpoint_url.is_empty()).then(|| form.s3_endpoint_url.clone());
+            let conditional_writes = form.s3_conditional_writes_confirmed;
+            let prefix = (!form.s3_prefix.is_empty()).then(|| form.s3_prefix.clone());
+            Task::perform(
+                async move {
+                    app_runtime()
                         .connect_s3_account(
                             display_name,
-                            s3_bucket,
-                            s3_region,
-                            (!s3_endpoint_url.is_empty()).then_some(s3_endpoint_url),
-                            s3_conditional_writes_confirmed,
-                            (!s3_prefix.is_empty()).then_some(s3_prefix),
+                            bucket,
+                            region,
+                            endpoint,
+                            conditional_writes,
+                            prefix,
                             &guidance,
                         )
                         .await
-                        .map(cloud_sidebar_item),
-                    CloudProvider::PCloud => app_runtime()
-                        .connect_pcloud_account(display_name, pcloud_callback_url, &guidance)
+                },
+                completed,
+            )
+        }
+        CloudProvider::PCloud => {
+            let callback_url = form.pcloud_callback_url.clone();
+            Task::perform(
+                async move {
+                    app_runtime()
+                        .connect_pcloud_account(display_name, callback_url, &guidance)
                         .await
-                        .map(cloud_sidebar_item),
-                }
-            },
-            |result| ConnectionMessage::ConnectCloudCompleted(result).into(),
-        );
+                },
+                completed,
+            )
+        }
+        CloudProvider::WebDav => {
+            let base_url = form.webdav_base_url.as_str().to_owned();
+            let secret = WebDavSecret::new(
+                form.webdav_username.as_str().to_owned(),
+                form.webdav_password.as_str().to_owned(),
+            );
+            Task::perform(
+                async move {
+                    app_runtime()
+                        .connect_webdav_account(display_name, base_url, secret, &guidance)
+                        .await
+                },
+                completed,
+            )
+        }
     }
-
-    Task::none()
 }
 
 pub fn connect_network_completed(
@@ -717,6 +812,104 @@ fn cloud_sidebar_item(location: CloudSidebarLocation) -> SidebarItem {
 mod tests {
     use super::*;
     use crate::state::PaneLoadState;
+
+    #[test]
+    fn webdav_form_uses_redacted_fields_and_enables_connect_when_ready() {
+        let mut state = AppState::default();
+        state.active_dialog = Some(DialogState::ConnectCloud {
+            form: CloudConnectFormState::default(),
+        });
+        let _ = handle(
+            &mut state,
+            ConnectionMessage::SetCloudProvider(CloudProvider::WebDav),
+        );
+        let _ = handle(
+            &mut state,
+            ConnectionMessage::CloudDisplayNameChanged("Archive".into()),
+        );
+        assert!(!active_cloud_form(&state.active_dialog)
+            .unwrap()
+            .can_connect());
+        for (message, private_value) in [
+            (
+                ConnectionMessage::CloudWebDavBaseUrlChanged(
+                    "https://dav.invalid/".to_owned().into(),
+                ),
+                "dav.invalid",
+            ),
+            (
+                ConnectionMessage::CloudWebDavUsernameChanged("sample-user".to_owned().into()),
+                "sample-user",
+            ),
+            (
+                ConnectionMessage::CloudWebDavPasswordChanged("sample-password".to_owned().into()),
+                "sample-password",
+            ),
+        ] {
+            assert!(!format!("{message:?}").contains(private_value));
+            let _ = handle(&mut state, message);
+            assert!(!format!("{:?}", state.active_dialog).contains(private_value));
+        }
+        let form = active_cloud_form(&state.active_dialog).unwrap();
+        assert!(form.can_connect());
+        assert_eq!(form.webdav_password.as_str(), "sample-password");
+    }
+
+    #[test]
+    fn disconnect_completion_removes_account_root_from_all_sidebar_groups() {
+        let mut state = AppState::default();
+        let path = "/__iris_remote__/webdav:example".to_owned();
+        let item = cloud_sidebar_item(CloudSidebarLocation {
+            name: "Archive".into(),
+            path: path.clone(),
+        });
+        for kind in [
+            SidebarGroupKind::Cloud,
+            SidebarGroupKind::Favorites,
+            SidebarGroupKind::Custom,
+        ] {
+            add_item_to_group(&mut state, kind, item.clone());
+        }
+        let favorite_group = state
+            .sidebar_groups
+            .iter()
+            .position(|group| group.kind == SidebarGroupKind::Favorites)
+            .unwrap();
+        let _ = super::super::sidebar::handle(
+            &mut state,
+            crate::messages::SidebarMessage::RemoveItem {
+                group: favorite_group,
+                item: 0,
+            },
+        );
+        assert!(group_of_kind(&mut state, SidebarGroupKind::Favorites)
+            .items
+            .is_empty());
+        add_item_to_group(&mut state, SidebarGroupKind::Favorites, item);
+        assert_eq!(
+            group_of_kind(&mut state, SidebarGroupKind::Cloud)
+                .items
+                .len(),
+            1
+        );
+        let _ = handle(
+            &mut state,
+            ConnectionMessage::DisconnectCloudAccountCompleted {
+                path,
+                result: Ok(()),
+                failure_title: String::new(),
+            },
+        );
+        assert!(group_of_kind(&mut state, SidebarGroupKind::Cloud)
+            .items
+            .is_empty());
+        assert!(group_of_kind(&mut state, SidebarGroupKind::Custom)
+            .items
+            .is_empty());
+        assert!(group_of_kind(&mut state, SidebarGroupKind::Favorites)
+            .items
+            .is_empty());
+    }
 
     #[test]
     fn s3_endpoint_edits_require_fresh_confirmation() {
