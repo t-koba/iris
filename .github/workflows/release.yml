@@ -56,6 +56,9 @@ jobs:
       - name: Validate macOS installer trust gate offline
         timeout-minutes: 1
         run: python3 scripts/test-macos-installer-trust.py
+      - name: Validate macOS installer rehearsal offline
+        timeout-minutes: 1
+        run: python3 scripts/test-macos-installer-smoke.py
       - name: Validate macOS signing credential provisioning offline
         timeout-minutes: 1
         run: python3 scripts/test-macos-signing-provision.py
@@ -233,6 +236,36 @@ jobs:
             audit/macos-installer-trust.json
             audit/native-evidence/macos.json
             audit/native-evidence/macos-review.json
+
+  rehearse-macos-installer:
+    # Separate from packaging so signing credentials are never provisioned here.
+    needs: [release-preflight, package-macos]
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.release-preflight.outputs.source_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Download final macOS release assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-macos
+          path: dist/macos
+      - name: Install and launch final macOS package
+        run: >-
+          python3 scripts/macos-installer-smoke.py --pkg dist/macos/Iris-macos.pkg
+          --output audit/macos-installer-smoke.json
+      - name: Retain macOS installer rehearsal evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: audit-macos-installer-smoke
+          if-no-files-found: error
+          path: audit/macos-installer-smoke.json
 
   package-linux:
     needs: release-preflight
@@ -577,7 +610,7 @@ jobs:
 
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [package-macos, package-linux, package-windows, parity-evidence]
+    needs: [package-macos, rehearse-macos-installer, package-linux, package-windows, parity-evidence]
     runs-on: ubuntu-latest
     permissions:
       contents: write

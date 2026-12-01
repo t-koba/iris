@@ -176,6 +176,19 @@ macOS の外側の `Iris-macos.pkg` は `IRIS_MACOS_INSTALLER_IDENTITY` に Deve
 
 タグ push の `package-macos` は `scripts/macos-signing-provision.py` で一時 keychain を作り、base64 の `.p12` を import してから `notarytool store-credentials` でアプリ用と installer 用の profile を保存します。operator secret は `IRIS_MACOS_SIGNING_P12_BASE64`、`IRIS_MACOS_SIGNING_P12_PASSWORD`、`IRIS_MACOS_KEYCHAIN_PASSWORD`、`IRIS_MACOS_APPLE_ID`、`IRIS_MACOS_TEAM_ID`、`IRIS_MACOS_APP_PASSWORD` です。値は repo・ログ・証拠に書き込まず、2 つの profile 名が同じでも構いません。不足していればタグのパッケージングは失敗し、trust gate は緩められません。`workflow_dispatch` は署名なしのままです。
 
+macOS の package job が完了した workflow run は、署名用 keychain を作らない別の使い捨て macOS runner で
+`release-macos` から最終 `dist/macos/Iris-macos.pkg` とチェックサムを取得して照合します。`/Applications/Iris.app`
+が既に存在すればインストール前に失敗し、存在しなければチェックサム済みの PKG だけを Apple の `installer` で
+システム target `/` にインストールします。runner ユーザーのまま、空の `HOME`・`TMPDIR` と合成データの
+ディレクトリでインストール済みの `/Applications/Iris.app/Contents/MacOS/Iris` を起動し、同じ PID が所有する
+ウィンドウが画面に現れて維持されることだけを WindowServer で確認します（既定 30 秒以内、スクリーンショットなし）。
+確認後はインストールした bundle（`/Applications/Iris.app`）と receipt（`dev.tk.iris`）だけを削除します。
+ディスクイメージやマウントは使わず、host-root や fallback 先への再試行もしません。installer と削除の
+`sudo -n` 以外は runner ユーザーで動き、keychain・認証情報・個人データ・外部ネットワークや外部アカウントは使いません。
+PKG の SHA-256、macOS バージョン・ビルド、インストール済み実行ファイルと結果は `audit/macos-installer-smoke.json` に残ります。
+GUI セッションがない場合や検証に失敗した場合はインストール分を除去して失敗します。
+この検証は公開前の install/launch 確認であり、ユーザーがダウンロードしたコピーの Gatekeeper 挙動は対象外です。
+
 Windows のリリースでは、ZIP とライセンス関連の検証に加えて、インストーラの smoke で
 `Iris-windows-setup.exe` を空のディレクトリにインストールし、インストール済みファイルを export 済み
 `product-inventory.json` と名前・サイズ・SHA-256 で照合します（`scripts/windows-installed-smoke.py`）。

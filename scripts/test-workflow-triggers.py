@@ -20,7 +20,8 @@ parity = (root / ".github/workflows/parity-evidence.yml").read_text(encoding="ut
 vcpkg_bootstrap = (root / "scripts/bootstrap-pinned-vcpkg.ps1").read_text(encoding="utf-8")
 vcpkg_tool_pins = json.loads((root / "scripts/vcpkg-tool-pins.json").read_text(encoding="utf-8"))
 release = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
-release_macos_job = release.split("  package-macos:\n", 1)[1].split("\n  package-linux:\n", 1)[0]
+release_macos_job = release.split("  package-macos:\n", 1)[1].split("\n  rehearse-macos-installer:\n", 1)[0]
+release_macos_smoke = release.split("  rehearse-macos-installer:\n", 1)[1].split("\n  package-linux:\n", 1)[0]
 release_publish = release.split("  publish:\n", 1)[1]
 fuzz_long = (root / ".github/workflows/fuzz-long.yml").read_text(encoding="utf-8")
 macos_call = "uses: ./.github/workflows/macos-runtime-validation.yml"
@@ -923,6 +924,28 @@ checks = {
         < release_publish.index("      - name: Gate publication on final macOS installer trust\n")
         < release_publish.index("      - name: Verify complete release set\n")
         < release_publish.index("      - name: Publish complete release\n")
+    ),
+    "A clean macOS runner rehearses the exact uploaded installer": (
+        "        run: python3 scripts/test-macos-installer-smoke.py\n" in release
+        and "    needs: [release-preflight, package-macos]\n" in release_macos_smoke
+        and "    runs-on: macos-latest\n    timeout-minutes: 10\n" in release_macos_smoke
+        and "          ref: ${{ needs.release-preflight.outputs.source_sha }}\n"
+            "          persist-credentials: false\n" in release_macos_smoke
+        and "          name: release-macos\n" in workflow_step(release_macos_job, "Stage macOS release assets")
+        and "            dist/macos/Iris-macos.pkg\n            dist/macos/Iris-macos.pkg.sha256\n"
+        in workflow_step(release_macos_job, "Stage macOS release assets")
+        and "          name: release-macos\n          path: dist/macos\n"
+        in workflow_step(release_macos_smoke, "Download final macOS release assets")
+        and "          python3 scripts/macos-installer-smoke.py --pkg dist/macos/Iris-macos.pkg\n"
+            "          --output audit/macos-installer-smoke.json\n"
+        in workflow_step(release_macos_smoke, "Install and launch final macOS package")
+        and "        if: ${{ !cancelled() }}\n" in workflow_step(
+            release_macos_smoke, "Retain macOS installer rehearsal evidence")
+        and "          path: audit/macos-installer-smoke.json\n" in workflow_step(
+            release_macos_smoke, "Retain macOS installer rehearsal evidence")
+        and release_macos_smoke.count(" if:") == 1
+        and not any(text in release_macos_smoke for text in (
+            "secrets.", "macos-signing-provision.py", "continue-on-error", "package-macos-app.sh", "xattr", "spctl --"))
     ),
     "Preview corpus CI retries and delay cap keep operator overrides": all(
         f"IRIS_PREVIEW_CORPUS_RETRIES: ${{{{ vars.IRIS_PREVIEW_CORPUS_RETRIES || {retries} }}}}" in workflow
