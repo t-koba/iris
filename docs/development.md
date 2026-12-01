@@ -160,52 +160,23 @@ fuzz 用のクレートは各 `fuzz/` ディレクトリで同じ操作をしま
 
 ## リリース
 
-1. ルートの `Cargo.toml` にある `[workspace.package].version` を上げます。各クレートのバージョンはここから継承され、Windows 実行ファイルの VERSIONINFO とインストーラーのバージョンもこの値から生成されます。`cargo check --workspace` で `Cargo.lock` を更新し、両方をコミットします。
-2. 更新したバージョンと一致する `v<version>` タグ（例: `v0.4.0`）を `main` 上のコミットに付けて push します。リリース前検証はタグとルートのワークスペースバージョンの一致を確認します。
-3. `release.yml` が 3 OS のパッケージを作り、GitHub の Release に添付します。macOS/Linux は各 stage の実 bytes から native-evidence sidecar を生成してから audit と policy を実行します。Windows は検証用 reusable workflow が同じ SHA で作った exact-SHA product stage を取得して packages に使います。
+リリースは `main` 上の `v<version>` タグから作ります。タグとルート `Cargo.toml` の workspace version が一致し、`main` の履歴に含まれることを workflow が検証します。タグを push する前に Windows の product runtime と各 OS のインストーラが利用可能で、対象の導入・起動確認が済んでいることを確認してください。workflow は作成済みタグから公開するため、事前確認の代わりにはなりません。
+
+`release.yml` は macOS（ZIP と PKG）、Linux（AppDir archive と DEB）、Windows（ZIP と setup executable）の成果物を作り、それぞれの SHA-256 ファイルを検証します。macOS/Linux は stage の実 bytes から native-evidence sidecar を生成して audit・policy gate を実行し、Windows は同じ SHA の検証済み product stage を使います。paired-parity evidence、全成果物の完全な inventory、checksums が揃い、すべての jobs が成功したときだけ tag run が Release を公開します。`workflow_dispatch` は監査・rehearsal だけで、Release を公開しません。
+
+Iris の公開経路は明示的に未署名です。macOS アプリには ad-hoc 署名が付いていますが、Developer ID 署名ではありません。PKG インストーラは署名・公証されません。Windows の setup executable と ZIP 内の Iris は Iris の Authenticode 署名を持たず、Windows 署名用の証明書を渡しません。release job は Developer ID、Authenticode、notarization の秘密情報を取得・要求せず、署名や OS の信頼判定を claim しません。checksum は取得したファイルとのバイト一致を示すだけです。ユーザー向け警告と安全な手順は [リリースガイド](release-ja.md) にあり、通常のブラウザーダウンロードからの Gatekeeper / SmartScreen 初回警告は未確認です。
+
+タグ run の macOS package とは別の使い捨て runner が、最終 `Iris-macos.pkg` と checksum を取得・照合してから install / launch rehearsal を行います。`/Applications/Iris.app` や `dev.tk.iris` receipt が既に存在すれば中止し、クリーンな system target にだけインストールします。空の `HOME`・`TMPDIR` と合成入力で runner ユーザーとして起動し、Iris の PID が所有するウィンドウだけを確認して、そのテストインストールだけを削除します。ディスクイメージ、mount、keychain、個人データ、実資格情報、外部サービスは使いません。PKG の digest と macOS version、起動結果を JSON に残します。この検証は正確な PKG の install / startup を確認しますが、通常のブラウザーダウンロードからの Gatekeeper 初回起動を証明しません。
+
+Windows の installer smoke は hash 検証した setup executable を空のディレクトリへ展開し、インストール済み payload を export 済み `product-inventory.json` の名前・サイズ・SHA-256 と照合します。Inno Setup の uninstaller files は別枠で記録し、その他の余分なファイルやディレクトリは失敗です。rehearsal は installer の成果物と payload を検証しますが、Windows 上の通常ダウンロード警告や、Smart App Control の挙動を確認するものではありません。
 
 手元でパッケージを作るスクリプトもあります。出力先は `dist/` です。
 
 | OS | コマンド | できるもの |
 |---|---|---|
-| macOS | `./scripts/package-macos-app.sh` | pinned FFmpeg/liblzma をビルドした `Iris.app` と ZIP/PKG（[runtime/source/notice](../packaging/macos/ffmpeg-README.md) 同梱）。`IRIS_MACOS_SIGN_IDENTITY` と `IRIS_MACOS_NOTARY_PROFILE` でアプリを、`IRIS_MACOS_INSTALLER_IDENTITY` と `IRIS_MACOS_INSTALLER_NOTARY_PROFILE` で PKG を署名・公証する |
+| macOS | `./scripts/package-macos-app.sh` | pinned FFmpeg/liblzma を含む `Iris.app` と ZIP/PKG（[runtime/source/notice](../packaging/macos/ffmpeg-README.md) 同梱）。公開 workflow は ad-hoc app と未署名・未公証 PKG を作ります |
 | Linux | `./scripts/package-linux-appdir.sh` | `Iris.AppDir`（`appimagetool` があれば AppImage にできる） |
-| Windows | `./scripts/package-windows.ps1` | ビルドせず、検証済みの product stage から `Iris.exe` を含む zip を作成。`IRIS_PRODUCT_STAGE` / `IRIS_PRODUCT_INVENTORY` / `IRIS_PRODUCT_ZIP` / `IRIS_RELEASE_OUTPUT_DIR` が必須。リリース workflow は検証済みの asset をダウンロードして同じスクリプトの成果物をそのまま stage する |
-
-macOS の外側の `Iris-macos.pkg` は `IRIS_MACOS_INSTALLER_IDENTITY` に Developer ID Installer を設定したときだけ `productsign` で署名し、`IRIS_MACOS_INSTALLER_NOTARY_PROFILE`（未設定なら `IRIS_MACOS_NOTARY_PROFILE`）で公証・staple します。未設定なら PKG は署名なし・未公証のままです。`scripts/macos-installer-trust.py verify` は macOS 上で `pkgutil --check-signature`、`xcrun stapler validate`、`spctl -a -vvv -t install` を実行し、証明書名・keychain profile・パスを除いた `audit/macos-installer-trust.json` を残します。公開ジョブは `release-policy.py` の直後に `check` でダウンロード済み PKG のサイズ・SHA-256 と証拠を照合し、検証済みインストーラの信頼がなければ Release を公開しません。
-
-タグ push の `package-macos` は `scripts/macos-signing-provision.py` で一時 keychain を作り、base64 の `.p12` を import してから `notarytool store-credentials` でアプリ用と installer 用の profile を保存します。operator secret は `IRIS_MACOS_SIGNING_P12_BASE64`、`IRIS_MACOS_SIGNING_P12_PASSWORD`、`IRIS_MACOS_KEYCHAIN_PASSWORD`、`IRIS_MACOS_APPLE_ID`、`IRIS_MACOS_TEAM_ID`、`IRIS_MACOS_APP_PASSWORD` です。値は repo・ログ・証拠に書き込まず、2 つの profile 名が同じでも構いません。不足していればタグのパッケージングは失敗し、trust gate は緩められません。`workflow_dispatch` は署名なしのままです。
-
-macOS の package job が完了した workflow run は、署名用 keychain を作らない別の使い捨て macOS runner で
-`release-macos` から最終 `dist/macos/Iris-macos.pkg` とチェックサムを取得して照合します。`/Applications/Iris.app`
-が既に存在すればインストール前に失敗し、存在しなければチェックサム済みの PKG だけを Apple の `installer` で
-システム target `/` にインストールします。runner ユーザーのまま、空の `HOME`・`TMPDIR` と合成データの
-ディレクトリでインストール済みの `/Applications/Iris.app/Contents/MacOS/Iris` を起動し、同じ PID が所有する
-ウィンドウが画面に現れて維持されることだけを WindowServer で確認します（既定 30 秒以内、スクリーンショットなし）。
-確認後はインストールした bundle（`/Applications/Iris.app`）と receipt（`dev.tk.iris`）だけを削除します。
-ディスクイメージやマウントは使わず、host-root や fallback 先への再試行もしません。installer と削除の
-`sudo -n` 以外は runner ユーザーで動き、keychain・認証情報・個人データ・外部ネットワークや外部アカウントは使いません。
-PKG の SHA-256、macOS バージョン・ビルド、インストール済み実行ファイルと結果は `audit/macos-installer-smoke.json` に残ります。
-GUI セッションがない場合や検証に失敗した場合はインストール分を除去して失敗します。
-この検証は公開前の install/launch 確認であり、ユーザーがダウンロードしたコピーの Gatekeeper 挙動は対象外です。
-
-Windows のリリースでは、ZIP とライセンス関連の検証に加えて、インストーラの smoke で
-`Iris-windows-setup.exe` を空のディレクトリにインストールし、インストール済みファイルを export 済み
-`product-inventory.json` と名前・サイズ・SHA-256 で照合します（`scripts/windows-installed-smoke.py`）。
-Inno Setup が生成する `unins000.exe` / `unins000.dat` / `unins000.msg` のみをインストーラ管理の
-エントリとして別枠で記録し、それ以外のファイルやディレクトリは失敗にします。照合の前に export 済み
-`release-package-result.json` の `installer_sha256` と実際の setup の SHA-256 を照合し、結果は
-`audit/windows-installer-smoke.json` に残します。この workflow にインストール済み preview の
-smoke はないため、同じインストールはアンインストールまでの一生命周期のままです
-（preview の smoke は検証用 reusable workflow の stage 上で実行します）。
-
-タグ push の `package-windows` は `windows-product-assets` 経由で `sign_windows_release` を有効にし、
-`scripts/windows-signing.py` でインストーラに Authenticode 署名と RFC 3161 タイムスタンプを付けます。
-operator secret は `IRIS_WINDOWS_SIGN_PFX_BASE64`（境界付き base64 の PFX）、
-`IRIS_WINDOWS_SIGN_PFX_PASSWORD`、`IRIS_WINDOWS_SIGN_TIMESTAMP_URL`（https の RFC 3161 URL）です。
-値は repo・ログ・証拠に書き込まず、不足または空の値があればタグの Windows パッケージングは失敗し、
-署名なしのインストーラは作られません。`workflow_dispatch` の監査 run は署名なしの rehearsal のままで、
-タグの署名済み `Iris-windows-setup.exe` とは異なります。
+| Windows | `./scripts/package-windows.ps1` | 検証済み product stage から `Iris.exe` を含む ZIP と setup installer を作成。`IRIS_PRODUCT_STAGE` / `IRIS_PRODUCT_INVENTORY` / `IRIS_PRODUCT_ZIP` / `IRIS_RELEASE_OUTPUT_DIR` が必須。公開 workflow は Authenticode 用資格情報を渡しません |
 
 ### 公開しないパッケージ監査
 

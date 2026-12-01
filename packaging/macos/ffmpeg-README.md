@@ -91,7 +91,7 @@ condition or a claim that user replacements passed the distribution audit.
 separate experiment: temporary Homebrew and pinned default-feature smokes use
 fresh targets and the same pinned corpus. The historical Homebrew app inventory
 is `audit/macos.json`, explicitly selected with `IRIS_MACOS_REPORT_ONLY=1` and
-`IRIS_MACOS_FFMPEG_BASELINE=1`; it cannot use release signing or notarization.
+`IRIS_MACOS_FFMPEG_BASELINE=1`; it is report-only and cannot be used as a release artifact; its ad-hoc signature does not identify a publisher, and it is not notarized.
 Only bounded JSON leaves that workflow. Apps, archives, sources, fixtures and
 native/Cargo scratch are deleted; it never dispatches Release. Optional baseline
 or corpus-fetch failure there records unavailable comparison evidence without

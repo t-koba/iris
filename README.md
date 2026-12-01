@@ -44,15 +44,18 @@ macOS 以外で PDF をプレビューするには、実行時に PDFium 共有�
 
 ## リリースのダウンロードとインストール
 
-[GitHub Releases](https://github.com/t-koba/iris/releases) から利用する OS のファイルをダウンロードしてください。`v<version>` タグはルート `Cargo.toml` の workspace version と一致し、`main` 上のコミットを指す必要があります。公開前に全 OS の成果物と SHA-256 チェックサムを検証するため、一部の OS だけの不完全なリリースは公開されません。各成果物には同名の `.sha256` ファイルが付属します。
+[GitHub Releases](https://github.com/t-koba/iris/releases) から利用する OS のファイルを選び、同じリリースにある `.sha256` と照合してください。`v<version>` タグはルート `Cargo.toml` の workspace version と一致し、`main` 上のコミットを指します。公開前に全 OS の成果物、チェックサム、製品ランタイムを検証し、一部 OS だけの不完全なリリースは公開しません。
+
+**信頼に関する重要な注意:** 配布物は Apple Developer ID または Windows Authenticode で署名されておらず、macOS 公証もありません。macOS アプリには ad-hoc 署名が付いていますが、開発者の身元を証明する署名ではありません。Apple / Microsoft による承認や OS の信頼判定を主張しません。SHA-256 の一致はこのリリースに記載されたファイルとの一致を示すだけで、安全性や発行元を保証しません。通常のブラウザーダウンロードからの初回起動は CI で確認していないため、警告の内容は環境によって異なります。
+
+インストール前の警告と安全な確認手順は [日本語リリースガイド](docs/release-ja.md) / [English release guide](docs/release.md) を参照してください。
 
 ### macOS
 
 - `Iris-macos.zip`: 展開して `Iris.app` を `/Applications` に移動します。
 - `Iris-macos.pkg`: インストーラを実行すると `Iris.app` が `/Applications` にインストールされます。
 
-macOS 14 以降が必要です。コード署名 ID が設定されていないビルドではアプリは ad-hoc 署名になり、公証は notary profile が設定された場合に限られます。`IRIS_MACOS_SIGN_IDENTITY` と `IRIS_MACOS_NOTARY_PROFILE` を設定したリリースビルドでは、Developer ID 署名と secure timestamp でアプリ ZIP を公証します。`.pkg` は既定では署名・公証されませんが、`IRIS_MACOS_INSTALLER_IDENTITY` と `IRIS_MACOS_INSTALLER_NOTARY_PROFILE` を設定すると Developer ID Installer で署名・公証します。リリース公開では、最終 `.pkg` の署名・公証・Gatekeeper 受け入れを macOS 上で検証した証拠をダウンロード済みバイトと照合する trust gate を通過する必要があり、検証できない場合は公開をブロックします。
-タグ push では署名証明書と notary profile を一時 keychain に設定してからビルドし、設定が不足すると失敗します。
+macOS 14 以降が必要です。Iris.app に対する Gatekeeper の警告は、正規リリースと SHA-256 を確認したうえで、ガイドに記載した Apple のアプリ単体の手順を使える場合があります。この手順はアプリ向けで、ブロックされた `.pkg` インストーラに適用できるとは限りません。PKG がブロックされた場合は ZIP 版を使い、マルウェアや破損を示す警告が出た場合は続行しないでください。通常のダウンロードでの Iris の実際の初回警告は未確認です。
 
 ### Linux
 
@@ -72,13 +75,13 @@ Linux のリリースビルドは、PDF プレビュー用 PDFium 共有ライ�
 - `Iris-windows.zip`: 展開して `Iris.exe` を実行します。
 - `Iris-windows-setup.exe`: 管理者権限なしのユーザー単位で `%LOCALAPPDATA%\Programs\Iris` にインストールします。スタートメニューに登録され、インストーラでデスクトップショートカットも選べます。アンインストールは Windows のアプリ一覧から行えます。
 
-Iris は x64 ビルドのみを配布しており、実行には **Visual C++ Redistributable for Visual Studio 2015-2022 (x64)** が必要です。Microsoft は、アプリが Visual C++ ランタイムを使う場合、対応する redistributable を対象コンピューターにインストールしなければならないと説明しています（https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files?view=msvc-170 、https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170 ）。インストーラーはネイティブの 64-bit system ディレクトリにある `vcruntime140.dll` / `vcruntime140_1.dll` / `msvcp140.dll` を確認し、不足していれば開始前に中止します。redistributable 本体は同梱もダウンロードもされません。ビルド用 runner に DLL があることは、クリーンな対象 PC での動作の証明にはなりません（`packaging/windows/validation/windows-vc-redist-allowlist.txt` の allowlist ルールを参照）。
+Iris は x64 ビルドのみを配布しており、実行には **Visual C++ Redistributable for Visual Studio 2015-2022 (x64)** が必要です。Microsoft は、Visual C++ ランタイムを使うアプリに対応する redistributable を対象 PC にインストールするよう案内しています（[再頒布の説明](https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files?view=msvc-170)、[最新サポート対象パッケージ](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170)）。x64 版を取得してください。セットアップはネイティブの 64-bit system ディレクトリにある `vcruntime140.dll` / `vcruntime140_1.dll` / `msvcp140.dll` を確認し、不足していれば中止します。redistributable は同梱・自動取得しません。ビルド用 runner に DLL があることは対象 PC での動作の証明にはなりません（[`windows-vc-redist-allowlist.txt`](packaging/windows/validation/windows-vc-redist-allowlist.txt) の allowlist を参照）。
 
-Windows のリリースは、同じ SHA で動く `windows-ffmpeg-validation` の reusable workflow が検証した exact-SHA product stage を `windows-release-assets` から受け取り、成果物の SHA-256 と収録ファイルを照合してから zip とインストーラーを作成します。開発者向けの `./scripts/package-windows.ps1` もビルドを行わず、`IRIS_PRODUCT_STAGE` / `IRIS_PRODUCT_INVENTORY` / `IRIS_PRODUCT_ZIP` / `IRIS_RELEASE_OUTPUT_DIR` で渡した検証済みステージから同じ成果物を作成します。リハーサルと `./scripts/package-windows.ps1` の既定の実行では実行ファイルやインストーラに署名しないため、Windows の警告や SmartScreen の表示は環境によって異なります。`v<version>` タグの push では release workflow が署名を有効化し、Inno Setup のコンパイラ署名でセットアップ、一時的な自己コピー、生成されるアンインストーラを署名したうえで、最終的なインストーラにも署名します。この経路は署名資格情報（PFX、パスワード、タイムスタンプ URL）を必要とし、未設定の場合は署名なしで公開せずに失敗します。署名済みリリースの実行は観測されていないため、ここに記載した経路が署名済み成果物やリリース準備完了を保証するものではありません。
+Windows では未認識アプリとして SmartScreen が警告することがあります。警告に `More info` / `Run anyway` が表示された場合でも、公式リリースから取得し SHA-256 を確認できたときだけ判断してください。Smart App Control がブロックした場合はアプリ単体の例外を設定できません。Smart App Control、SmartScreen、Defender などのシステム保護を無効にせず、その端末では実行しないでください。詳しくは [日本語ガイド](docs/release-ja.md#windows) / [English guide](docs/release.md#windows) を参照してください。
 
 ### チェックサムの確認
 
-インストール前に成果物と同名の `.sha256` ファイルを使って SHA-256 を確認してください。Linux では `sha256sum -c Iris-linux-appdir.tar.gz.sha256`、macOS では `shasum -a 256 -c Iris-macos.zip.sha256` を使えます。Windows PowerShell では `Get-FileHash -Algorithm SHA256 .\Iris-windows.zip` の値を `Iris-windows.zip.sha256` の先頭のハッシュと照合してください。
+インストール前に成果物と同名の `.sha256` ファイルを使って SHA-256 を照合してください。Linux では `sha256sum -c Iris-linux-appdir.tar.gz.sha256`、macOS では `shasum -a 256 -c Iris-macos.zip.sha256` を使えます。Windows PowerShell では `Get-FileHash -Algorithm SHA256 .\Iris-windows.zip` の値を `Iris-windows.zip.sha256` の先頭のハッシュと照合してください。
 
 ## ビルドと実行
 

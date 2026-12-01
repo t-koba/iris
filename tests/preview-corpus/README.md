@@ -166,11 +166,14 @@ same-runner source comparison of the decoder migration, not shipped-release pari
 the reference was never a shipped release, and the reports cover that exact source
 pair and workflow run only.
 
-What still requires the release tag's own evidence is separate and unresolved: a
-green `v<version>` tag build on `main`, real signed and notarized installers,
-downloaded-package Gatekeeper/notarization evidence, and the observed published
-archives and checksums. None of that is established by this rehearsal or by the
-paired-source report; the release hold remains until it is.
+Release readiness is separate from this diagnostic: the paired-source report is not
+installer or publication evidence. The current release path publishes explicitly
+unsigned packages only after the `main` version tag, full three-platform product
+inventory, checksums, native audits, and required CI rehearsals all pass. This report
+does not establish those outputs or the Windows product runtime. The exact macOS
+package install/launch rehearsal is distinct from a normally downloaded copy's
+Gatekeeper behavior; that first-open experience remains unobserved and must not be
+inferred from this report.
 
 The six pinned fixtures still contain no JPEG 2000 input (`jp2`, `j2k` or
 `jpx`), and `fixtures.json` is unchanged. The separate overlay is generated,
