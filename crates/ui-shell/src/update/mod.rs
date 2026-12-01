@@ -723,6 +723,57 @@ mod tests {
     }
 
     #[test]
+    fn first_transfer_failure_keeps_its_launch_locale() {
+        use crate::i18n::{initialize, tr};
+        use crate::state::NotificationAction;
+
+        let mut state = AppState::default();
+        let job_id = running_transfer(&mut state, 1, 1);
+        state
+            .pending_operation
+            .as_mut()
+            .unwrap()
+            .remember_resolution = None;
+
+        initialize(Some("ja-JP"));
+        let launch_title = tr("file-operation-failed-title");
+        let stat_error = tr("backend-error-permission");
+        // Construct (but never poll) the conflict check and the first transfer it dispatches.
+        drop(process_pending_operation(&mut state));
+        drop(update(
+            &mut state,
+            Message::ConflictCheckCompleted(job_id.clone(), 0, Ok(None)),
+        ));
+        assert_eq!(state.pending_operation.as_ref().unwrap().in_flight, 1);
+        let dispatch_generation = app_runtime().cancel_generation(&job_id);
+
+        initialize(Some("en-US"));
+        assert_ne!(tr("file-operation-failed-title"), launch_title);
+        drop(update(
+            &mut state,
+            Message::PendingItemCompleted(
+                job_id.clone(),
+                0,
+                dispatch_generation,
+                Err(TransferFailure::Error(stat_error.clone())),
+            ),
+        ));
+        initialize(None);
+
+        assert_eq!(state.jobs[0].state, JobState::Failed);
+        assert_eq!(state.notifications.len(), 1);
+        let notice = &state.notifications[0];
+        assert_eq!(notice.severity, NotificationSeverity::Error);
+        assert_eq!(notice.title, launch_title);
+        assert_eq!(notice.message, stat_error);
+        assert!(matches!(
+            notice.actions.as_slice(),
+            [NotificationAction::Retry(retry), NotificationAction::SkipAndContinue(skip), NotificationAction::AbortAll(abort)]
+                if retry == &job_id && skip == &job_id && abort == &job_id
+        ));
+    }
+
+    #[test]
     fn skip_after_a_failure_skips_the_failed_file_not_the_next_one() {
         let mut state = AppState::default();
         let job_id = running_transfer(&mut state, 4, 2);

@@ -1005,30 +1005,23 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                     return Task::none();
                 }
                 Err(failure) => {
-                    if !is_current_job {
+                    let Some(pending) = state
+                        .pending_operation
+                        .as_mut()
+                        .filter(|pending| pending.job_id == job_id)
+                    else {
                         return Task::none();
-                    }
-                    let (first_failure, failure_title) =
-                        state
-                            .pending_operation
-                            .as_mut()
-                            .map_or((false, None), |pending| {
-                                pending.in_flight = pending.in_flight.saturating_sub(1);
-                                pending.failed.push(index);
-                                (
-                                    pending.failed.len() == 1,
-                                    pending.failure_titles.remove(&index),
-                                )
-                            });
+                    };
+                    let failure_title = pending
+                        .failure_titles
+                        .remove(&index)
+                        .unwrap_or_else(|| tr("file-operation-failed-title"));
+                    pending.in_flight = pending.in_flight.saturating_sub(1);
+                    pending.failed.push(index);
                     // Transfers already running finish; nothing new starts until the user
                     // decides. One notification covers every failure of the job.
-                    if first_failure {
-                        fail_pending_job(
-                            state,
-                            &job_id,
-                            failure_title.unwrap_or_else(|| tr("file-operation-failed-title")),
-                            failure.message(),
-                        );
+                    if pending.failed.len() == 1 {
+                        fail_pending_job(state, &job_id, failure_title, failure.message());
                     }
                 }
             }

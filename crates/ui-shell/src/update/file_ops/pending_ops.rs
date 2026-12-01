@@ -252,18 +252,12 @@ pub fn process_pending_operation(state: &mut AppState) -> Task<Message> {
         let Some(index) = pending.take_next_index() else {
             break;
         };
-        pending
-            .failure_titles
-            .insert(index, tr("file-operation-failed-title"));
-        tasks.push(spawn_apply_one_item(
-            &pending.job_id,
+        tasks.push(dispatch_pending_item(
+            pending,
             index,
-            &pending.items[index],
-            pending.is_move,
             resolution.clone(),
             base_bytes,
         ));
-        pending.in_flight += 1;
     }
     Task::batch(tasks)
 }
@@ -421,15 +415,7 @@ pub fn apply_conflict_resolution(
         return Task::none();
     };
     pending.conflict_check_pending = false;
-    pending.in_flight += 1;
-    spawn_apply_one_item(
-        &pending.job_id,
-        index,
-        &pending.items[index],
-        pending.is_move,
-        resolution,
-        base_bytes,
-    )
+    dispatch_pending_item(pending, index, resolution, base_bytes)
 }
 
 /// Retry: the failed items start again (before new ones); Skip: they are recorded as skipped.
@@ -556,23 +542,25 @@ pub fn cancel_job_state(state: &mut AppState, job_id: &JobId) {
     }
 }
 
-fn spawn_apply_one_item(
-    job_id: &JobId,
+fn dispatch_pending_item(
+    pending: &mut PendingFileOperation,
     task_index: usize,
-    item: &PendingFileItem,
-    is_move: bool,
     resolution: ConflictResolution,
     base_bytes_completed: u64,
 ) -> Task<Message> {
-    let callback_job_id = job_id.clone();
-    // Capture the lifecycle before handing the future to the task scheduler.
+    pending.in_flight += 1;
+    // Capture the notice title on the UI thread alongside the runtime's error guidance.
+    pending
+        .failure_titles
+        .insert(task_index, tr("file-operation-failed-title"));
     let runtime = app_runtime();
-    let dispatch_generation = runtime.cancel_generation(job_id);
+    let callback_job_id = pending.job_id.clone();
+    let dispatch_generation = runtime.cancel_generation(&pending.job_id);
     let transfer = Arc::clone(runtime).apply_pending_item(
-        job_id.clone(),
+        pending.job_id.clone(),
         task_index,
-        item.clone(),
-        is_move,
+        pending.items[task_index].clone(),
+        pending.is_move,
         resolution,
         base_bytes_completed,
     );
