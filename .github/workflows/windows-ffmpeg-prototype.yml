@@ -11,6 +11,7 @@ on:
       - 'prototype/windows-ffmpeg/**'
       - 'scripts/bootstrap-pinned-vcpkg.ps1'
       - 'scripts/vcpkg-tool-pins.json'
+      - 'scripts/test-bootstrap-pinned-vcpkg.ps1'
       - '.github/workflows/windows-ffmpeg-prototype.yml'
       - '.github/workflows/ci.yml'
       - 'Cargo.toml'
@@ -77,6 +78,10 @@ jobs:
       - name: Check source bundle requirements (offline, no native build)
         shell: pwsh
         run: python ./prototype/windows-ffmpeg/test-source-bundle.py
+
+      - name: Test pinned vcpkg download fallback without network
+        shell: pwsh
+        run: ./scripts/test-bootstrap-pinned-vcpkg.ps1
 
       # Pinned vcpkg source checkout at the exact baseline from pins.json.
       # Fail-closed: the build gate verifies HEAD == baseline before any build.

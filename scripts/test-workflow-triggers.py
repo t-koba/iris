@@ -42,6 +42,7 @@ macos_uploads = re.findall(
 prototype_triggers = prototype.split("on:\n", 1)[1].split("\npermissions:", 1)[0]
 prototype_paths = {
     "prototype/windows-ffmpeg/**", "scripts/bootstrap-pinned-vcpkg.ps1", "scripts/vcpkg-tool-pins.json",
+    "scripts/test-bootstrap-pinned-vcpkg.ps1",
     ".github/workflows/windows-ffmpeg-prototype.yml",
     ".github/workflows/ci.yml", "Cargo.toml", "Cargo.lock", ".cargo/**",
     "rust-toolchain.toml", "assets/icons/iris-icon.ico", "crates/ui-shell/**",
@@ -49,7 +50,7 @@ prototype_paths = {
 }
 positive_paths = (
     "prototype/windows-ffmpeg/preview-smoke/src/main.rs", "scripts/bootstrap-pinned-vcpkg.ps1",
-    "scripts/vcpkg-tool-pins.json",
+    "scripts/vcpkg-tool-pins.json", "scripts/test-bootstrap-pinned-vcpkg.ps1",
     ".github/workflows/windows-ffmpeg-prototype.yml", ".github/workflows/ci.yml",
     "Cargo.toml", "Cargo.lock", ".cargo/config.toml", "rust-toolchain.toml",
     "assets/icons/iris-icon.ico", "crates/ui-shell/src/main.rs",
@@ -991,6 +992,11 @@ checks = {
         == ["workflow_call", "pull_request"]
     ),
     "prototype PRs target only dev with relevant build paths": prototype_event_contract("pull_request"),
+    "prototype tests the pinned vcpkg fallback before native bootstrap": (
+        prototype.count("./scripts/test-bootstrap-pinned-vcpkg.ps1") == 1
+        and prototype.index("./scripts/test-bootstrap-pinned-vcpkg.ps1")
+        < prototype.index("# Pinned vcpkg source checkout")
+    ),
     "prototype passes configurable vcpkg retry defaults to the helper": all(
         f"    {setting}: ${{{{ vars.{setting} || {default} }}}}" in prototype
         and f'if ([string]::IsNullOrWhiteSpace($env:{setting})) {{ "{default}" }} else {{ $env:{setting} }}' in prototype
