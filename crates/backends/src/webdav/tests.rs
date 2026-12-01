@@ -68,6 +68,15 @@ struct Fixture {
 
 impl Fixture {
     async fn new(limits: WebDavLimits, basic: bool) -> Self {
+        Self::new_with_builder(
+            limits,
+            basic,
+            Client::builder().tls_certs_only([reqwest::Certificate::from_pem(TEST_CA).unwrap()]),
+        )
+        .await
+    }
+
+    async fn new_with_builder(limits: WebDavLimits, basic: bool, builder: ClientBuilder) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let origin = format!("https://{}", listener.local_addr().unwrap());
         let base = WebDavBaseUrl::parse(&format!("{origin}/d%61v%20root")).unwrap();
@@ -92,7 +101,7 @@ impl Fixture {
                 idle_timeout: DEADLINE,
                 ..limits
             },
-            Client::builder().tls_certs_only([reqwest::Certificate::from_pem(TEST_CA).unwrap()]),
+            builder,
         )
         .unwrap();
         // Fixture-only Ed25519 key: PKCS#8 prefix followed by the public, fixed seed 0x2a × 32.
@@ -843,6 +852,57 @@ async fn bounds_declared_and_chunked_xml_and_element_count() {
     })
     .await;
     assert!(result.unwrap_err().to_string().contains("byte limit"));
+}
+
+#[tokio::test]
+async fn configured_https_proxy_tunnels_authenticated_requests_to_the_origin() {
+    let proxy_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let proxy_address = proxy_listener.local_addr().unwrap();
+    let proxy_url = format!("http://{proxy_address}");
+    let builder = Client::builder()
+        .tls_certs_only([reqwest::Certificate::from_pem(TEST_CA).unwrap()])
+        .proxy(reqwest::Proxy::https(&proxy_url).unwrap());
+    let f = Fixture::new_with_builder(WebDavLimits::default(), true, builder).await;
+    let origin_address = f.listener.local_addr().unwrap();
+    let (request_tx, request_rx) = tokio::sync::oneshot::channel();
+    let proxy = tokio::spawn(async move {
+        let (mut client, address) = proxy_listener.accept().await.unwrap();
+        assert!(address.ip().is_loopback());
+        let mut request = Vec::new();
+        let mut byte = [0];
+        while !request.ends_with(b"\r\n\r\n") {
+            client.read_exact(&mut byte).await.unwrap();
+            request.push(byte[0]);
+            assert!(request.len() <= 4096);
+        }
+        let request = String::from_utf8(request).unwrap();
+        request_tx.send(request.clone()).unwrap();
+        assert!(request.starts_with(&format!("CONNECT {origin_address} HTTP/1.1\r\n")));
+        client
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .unwrap();
+        let mut origin = TcpStream::connect(origin_address).await.unwrap();
+        tokio::io::copy_bidirectional(&mut client, &mut origin)
+            .await
+            .unwrap();
+    });
+
+    let root = f.dav.object("").unwrap();
+    let document = xml(&resource("/dav%20root/", COLLECTION));
+    let (result, ()) = bounded(f.dav.stat(&root), async {
+        let (mut socket, request) = f.accept("PROPFIND /dav%20root/").await;
+        request.body(&mut socket).await;
+        response(&mut socket, 207, "", document.as_bytes()).await;
+    })
+    .await;
+    assert!(result.is_ok());
+    let proxy_request = request_rx.await.unwrap();
+    assert!(!proxy_request.lines().any(|line| {
+        line.split_once(':')
+            .is_some_and(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+    }));
+    proxy.abort();
 }
 
 #[tokio::test]

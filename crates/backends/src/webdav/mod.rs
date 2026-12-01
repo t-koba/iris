@@ -119,6 +119,7 @@ pub struct WebDavAdapter {
 
 impl WebDavAdapter {
     /// `backend_id` must uniquely identify this connection among the application's backends.
+    /// Uses reqwest's configured environment proxies (such as `HTTPS_PROXY`) by default.
     pub fn new(
         backend_id: BackendId,
         base: WebDavBaseUrl,
@@ -154,7 +155,6 @@ impl WebDavAdapter {
         let client = builder
             .tls_backend_rustls()
             .https_only(true)
-            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .referer(false)
             .retry(reqwest::retry::never())
