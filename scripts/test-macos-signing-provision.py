@@ -71,21 +71,17 @@ class RecordingRunner:
 
 
 class WorkflowContextContracts(unittest.TestCase):
-    def test_release_workflow_uses_step_scoped_runner_temp(self):
+    def test_release_workflow_never_provisions_or_passes_signing_credentials(self):
         release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
-        step_line = (
-            "          IRIS_MACOS_KEYCHAIN_PATH: ${{ runner.temp }}/iris-signing.keychain-db"
-        )
-        # GitHub allows `runner` only in steps.env. Cover every expression in
-        # the file so a later hoist to top-level or job-level env cannot pass.
-        self.assertEqual([line for line in release.splitlines()
-                          if re.search(r"\brunner\b", line, re.IGNORECASE)],
-                         [step_line, step_line])
-        job = release.split("  package-macos:\n", 1)[1].split("\n  package-linux:\n", 1)[0]
-        for step_name in ("Provision macOS signing credentials", "Package macOS app"):
-            marker = f"      - name: {step_name}\n"
-            step = job.split(marker, 1)[1].split("\n      - name: ", 1)[0]
-            self.assertIn(step_line + "\n", step)
+        for token in ("run: python3 scripts/macos-signing-provision.py",
+                      "Provision macOS signing credentials", "secrets.IRIS_MACOS_",
+                      "IRIS_MACOS_KEYCHAIN_PATH", "IRIS_MACOS_NOTARY_PROFILE",
+                      "IRIS_MACOS_INSTALLER_IDENTITY", "IRIS_MACOS_INSTALLER_NOTARY_PROFILE"):
+            with self.subTest(token=token):
+                self.assertNotIn(token, release)
+        package = release.split("      - name: Package macOS app\n", 1)[1].split(
+            "      - name: Verify macOS artifact\n", 1)[0]
+        self.assertIn('IRIS_MACOS_SIGN_IDENTITY: "-"', package)
 
 
 class ProvisioningContracts(unittest.TestCase):
