@@ -58,10 +58,10 @@ function Get-PinnedToolVersion([string]$Executable) {
     if (!(Test-Path -LiteralPath $Executable -PathType Leaf)) { throw "vcpkg.exe missing: $Executable" }
     $output = & $Executable version --disable-metrics
     if ($LASTEXITCODE -ne 0) { throw "vcpkg version failed (exit $LASTEXITCODE): $Executable" }
-    # vcpkg prints a named version line, optionally with a Git revision suffix.
+    # vcpkg prints a named version line, optionally with its full Git revision.
     $banner = 'vcpkg package management program version '
     $versions = @($output | Where-Object { $_ -like "$banner*" })
-    if ($versions.Count -ne 1 -or $versions[0] -cnotmatch "\A$banner$([regex]::Escape($tag))(?:-[0-9a-f]{10})?[ \t]*\z") {
+    if ($versions.Count -ne 1 -or $versions[0] -cnotmatch "\A$banner$([regex]::Escape($tag))(?:-[0-9a-f]{40})?[ \t]*\z") {
         throw "expected vcpkg release $tag, got '$($versions -join '; ')': $Executable"
     }
     $versions[0]
