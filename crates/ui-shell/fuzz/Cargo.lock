@@ -2984,7 +2984,9 @@ dependencies = [
  "aws-config",
  "aws-sdk-s3",
  "aws-smithy-http-client",
+ "base64",
  "bytes",
+ "chrono",
  "futures-util",
  "iris-auth",
  "iris-core-domain",
@@ -3003,6 +3005,7 @@ dependencies = [
  "tracing",
  "winapi-util",
  "windows-sys 0.61.2",
+ "xml-rs",
 ]
 
 [[package]]
@@ -3164,6 +3167,7 @@ dependencies = [
  "dirs-next",
  "embed-resource",
  "fluent-bundle",
+ "getrandom 0.4.3",
  "iced",
  "image",
  "iris-auth",
@@ -3190,6 +3194,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "sys-locale",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",
