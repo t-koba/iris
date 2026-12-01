@@ -1,9 +1,32 @@
 use crate::token::TokenSet;
 use iris_platform_integration::credential_store::OsCredentialStore;
 use iris_platform_integration::error::PlatformError;
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use thiserror::Error;
 
-const SERVICE_PREFIX: &str = "iris-fm";
+const TOKEN_SERVICE_PREFIX: &str = "iris-fm";
+// Outside the `iris-fm-` token namespace, and contains no Windows keyring separator.
+const WEBDAV_SERVICE: &str = "iris-webdav";
+
+/// A WebDAV username and password, with no public serialization or formatting.
+pub struct WebDavSecret(WebDavSecretFields);
+
+#[derive(Serialize, Deserialize)]
+struct WebDavSecretFields {
+    username: String,
+    password: String,
+}
+
+impl WebDavSecret {
+    pub fn new(username: String, password: String) -> Self {
+        Self(WebDavSecretFields { username, password })
+    }
+
+    /// Consumes the secret to hand its username and password to an authentication caller.
+    pub fn into_parts(self) -> (String, String) {
+        (self.0.username, self.0.password)
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum CredentialError {
@@ -33,6 +56,9 @@ impl From<PlatformError> for CredentialError {
             PlatformError::CredentialStoreUnavailable { message } => {
                 Self::StoreUnavailable { message }
             }
+            PlatformError::CredentialDataUnreadable { .. } => Self::InvalidSavedCredential {
+                message: "unreadable credential data".into(),
+            },
             error => Self::Platform(error),
         }
     }
@@ -41,25 +67,39 @@ impl From<PlatformError> for CredentialError {
 fn map_load_error(error: PlatformError, key: String) -> CredentialError {
     match error {
         PlatformError::CredentialNotFound { .. } => CredentialError::NotFound { key },
-        PlatformError::CredentialDataUnreadable { message } => {
-            CredentialError::InvalidSavedCredential { message }
-        }
         error => error.into(),
     }
 }
 
-fn parse_token(value: &str) -> Result<TokenSet, CredentialError> {
+fn map_delete_result(result: Result<(), PlatformError>) -> Result<(), CredentialError> {
+    match result {
+        Ok(()) | Err(PlatformError::CredentialNotFound { .. }) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn webdav_account_key(backend_id: &str) -> String {
+    // Windows keyring joins account and service with `.`. Escape it to preserve the
+    // namespace boundary even when a token's backend id contains dots. Escape `%`
+    // to keep the mapping unambiguous and NUL to avoid truncation.
+    backend_id
+        .replace('%', "%25")
+        .replace('.', "%2E")
+        .replace('\0', "%00")
+}
+
+fn parse_saved<T: DeserializeOwned>(value: &str) -> Result<T, CredentialError> {
     serde_json::from_str(value).map_err(|error| CredentialError::InvalidSavedCredential {
         // Serde's error text can include values from the saved credential.
         message: format!(
-            "invalid token data at line {} column {}",
+            "invalid credential data at line {} column {}",
             error.line(),
             error.column()
         ),
     })
 }
 
-/// Stores and loads a `TokenSet` per backend id in the OS credential store.
+/// Persists backend tokens and WebDAV secrets in the OS credential store.
 pub struct CredentialManager {
     store: OsCredentialStore,
 }
@@ -83,7 +123,7 @@ impl CredentialManager {
         account_id: &str,
         token: &TokenSet,
     ) -> Result<(), CredentialError> {
-        let service = format!("{}-{}", SERVICE_PREFIX, backend_id);
+        let service = format!("{TOKEN_SERVICE_PREFIX}-{backend_id}");
         let value = serde_json::to_string(token)?;
         self.store.store(&service, account_id, &value)?;
         Ok(())
@@ -94,12 +134,39 @@ impl CredentialManager {
         backend_id: &str,
         account_id: &str,
     ) -> Result<TokenSet, CredentialError> {
-        let service = format!("{}-{}", SERVICE_PREFIX, backend_id);
+        let service = format!("{TOKEN_SERVICE_PREFIX}-{backend_id}");
         let value = self
             .store
             .load(&service, account_id)
             .map_err(|error| map_load_error(error, format!("{}:{}", backend_id, account_id)))?;
-        parse_token(&value)
+        parse_saved(&value)
+    }
+
+    pub fn save_webdav_secret(
+        &self,
+        backend_id: &str,
+        secret: &WebDavSecret,
+    ) -> Result<(), CredentialError> {
+        let value = serde_json::to_string(&secret.0)?;
+        self.store
+            .store(WEBDAV_SERVICE, &webdav_account_key(backend_id), &value)?;
+        Ok(())
+    }
+
+    pub fn load_webdav_secret(&self, backend_id: &str) -> Result<WebDavSecret, CredentialError> {
+        let value = self
+            .store
+            .load(WEBDAV_SERVICE, &webdav_account_key(backend_id))
+            .map_err(|error| map_load_error(error, backend_id.to_owned()))?;
+        parse_saved(&value).map(WebDavSecret)
+    }
+
+    /// Removes a WebDAV secret. A missing entry is already deleted.
+    pub fn delete_webdav_secret(&self, backend_id: &str) -> Result<(), CredentialError> {
+        map_delete_result(
+            self.store
+                .delete(WEBDAV_SERVICE, &webdav_account_key(backend_id)),
+        )
     }
 }
 
@@ -151,11 +218,11 @@ mod tests {
     #[test]
     fn unreadable_data_maps_to_invalid_saved_credential() {
         let error = PlatformError::CredentialDataUnreadable {
-            message: "invalid encoding".into(),
+            message: "untrusted platform diagnostic with a saved value".into(),
         };
         assert!(matches!(
             map_load_error(error, "pcloud:account".into()),
-            CredentialError::InvalidSavedCredential { message } if message == "invalid encoding"
+            CredentialError::InvalidSavedCredential { message } if message == "unreadable credential data"
         ));
     }
 
@@ -163,10 +230,60 @@ mod tests {
     fn malformed_token_maps_to_invalid_saved_credential() {
         for value in ["not json", "{}"] {
             assert!(matches!(
-                parse_token(value),
+                parse_saved::<TokenSet>(value),
                 Err(CredentialError::InvalidSavedCredential { .. })
             ));
         }
+    }
+
+    #[test]
+    fn webdav_backend_id_serializes_as_one_account_component() {
+        assert_eq!(webdav_account_key("webdav:1"), "webdav:1");
+        assert_eq!(
+            webdav_account_key("server.iris-fm-test%2E\0"),
+            "server%2Eiris-fm-test%252E%00"
+        );
+    }
+
+    #[test]
+    fn webdav_secret_round_trips_without_altering_fields() {
+        let username = "sample-user-é";
+        let password = r#"sample-"quoted"-\-password"#;
+        let secret = WebDavSecret::new(username.into(), password.into());
+        let json = serde_json::to_string(&secret.0).unwrap();
+        let loaded = parse_saved(&json).map(WebDavSecret).unwrap();
+        assert_eq!(loaded.into_parts(), (username.into(), password.into()));
+    }
+
+    #[test]
+    fn malformed_webdav_secret_does_not_echo_saved_data() {
+        for json in [
+            r#""sample-value""#,
+            r#"{"username":"sample-value"}"#,
+            r#"{"access_token":"sample-value"}"#,
+        ] {
+            let error = parse_saved::<WebDavSecretFields>(json)
+                .err()
+                .expect("malformed WebDAV data must fail to parse");
+            assert!(matches!(
+                error,
+                CredentialError::InvalidSavedCredential { .. }
+            ));
+            assert!(!error.to_string().contains("sample-value"));
+            assert!(!format!("{error:?}").contains("sample-value"));
+        }
+    }
+
+    #[test]
+    fn delete_ignores_only_missing_entry() {
+        assert!(map_delete_result(Err(PlatformError::CredentialNotFound {
+            message: "No matching credential found".into(),
+        }))
+        .is_ok());
+        assert!(matches!(
+            map_delete_result(Err(PlatformError::CredentialStoreInitializationFailed)),
+            Err(CredentialError::StoreInitializationFailed)
+        ));
     }
 
     #[test]
