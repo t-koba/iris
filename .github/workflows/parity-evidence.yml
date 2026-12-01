@@ -228,13 +228,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "baseline FFmpeg port/helper has local changes" }
       - name: Bootstrap pinned vcpkg
         shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $root = $env:VCPKG_ROOT
-          & (Join-Path $root "bootstrap-vcpkg.bat")
-          if ($LASTEXITCODE -ne 0) { throw "vcpkg bootstrap failed" }
-          & (Join-Path $root "vcpkg.exe") --version
-          if ($LASTEXITCODE -ne 0) { throw "vcpkg --version failed" }
+        run: ./scripts/bootstrap-pinned-vcpkg.ps1 -Root $env:IRIS_PARITY_VCPKG_ROOT
       - name: Set up MSVC developer environment (x64)
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         with:

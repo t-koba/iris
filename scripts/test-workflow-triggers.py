@@ -15,6 +15,8 @@ macos = (root / ".github/workflows/macos-runtime-validation.yml").read_text(enco
 media_probe = (root / ".github/workflows/windows-media-foundation-probe.yml").read_text(encoding="utf-8")
 source_probe = (root / ".github/workflows/ffmpeg-source-probe.yml").read_text(encoding="utf-8")
 win_validation = (root / ".github/workflows/windows-ffmpeg-validation.yml").read_text(encoding="utf-8")
+parity = (root / ".github/workflows/parity-evidence.yml").read_text(encoding="utf-8")
+vcpkg_bootstrap = (root / "scripts/bootstrap-pinned-vcpkg.ps1").read_text(encoding="utf-8")
 release = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
 release_macos_job = release.split("  package-macos:\n", 1)[1].split("\n  package-linux:\n", 1)[0]
 release_publish = release.split("  publish:\n", 1)[1]
@@ -37,13 +39,14 @@ macos_uploads = re.findall(
 # examples use only literal paths and /** directory suffixes (no GitHub-only globs).
 prototype_triggers = prototype.split("on:\n", 1)[1].split("\npermissions:", 1)[0]
 prototype_paths = {
-    "prototype/windows-ffmpeg/**", ".github/workflows/windows-ffmpeg-prototype.yml",
+    "prototype/windows-ffmpeg/**", "scripts/bootstrap-pinned-vcpkg.ps1",
+    ".github/workflows/windows-ffmpeg-prototype.yml",
     ".github/workflows/ci.yml", "Cargo.toml", "Cargo.lock", ".cargo/**",
     "rust-toolchain.toml", "assets/icons/iris-icon.ico", "crates/ui-shell/**",
     "crates/thumb-preview/**",
 }
 positive_paths = (
-    "prototype/windows-ffmpeg/preview-smoke/src/main.rs",
+    "prototype/windows-ffmpeg/preview-smoke/src/main.rs", "scripts/bootstrap-pinned-vcpkg.ps1",
     ".github/workflows/windows-ffmpeg-prototype.yml", ".github/workflows/ci.yml",
     "Cargo.toml", "Cargo.lock", ".cargo/config.toml", "rust-toolchain.toml",
     "assets/icons/iris-icon.ico", "crates/ui-shell/src/main.rs",
@@ -359,7 +362,6 @@ def linux_pristine_stage_order():
 def windows_vcpkg_ninja_contract():
     setup = "ilammy/msvc-dev-cmd"
     restore = "./.github/actions/restore-runner-ninja"
-    parity = (root / ".github/workflows/parity-evidence.yml").read_text(encoding="utf-8")
     for job, workflow in (("validate", win_validation), ("prototype", prototype), ("parity-windows", parity)):
         uses = re.findall(r"(?m)^ {6}(?:- |  )uses: ([^\s#]+)", ci_job_block(job, workflow))
         actions = [ref.split("@", 1)[0] for ref in uses]
@@ -384,6 +386,103 @@ def windows_vcpkg_ninja_contract():
     return all(marker in action for marker in markers) and action.index(
         "$parsed -lt $minimum"
     ) < action.index("Add-Content -LiteralPath $env:GITHUB_PATH")
+
+
+def windows_vcpkg_bootstrap_workflow_contract():
+    helper = "./scripts/bootstrap-pinned-vcpkg.ps1"
+    cases = (
+        ("parity-windows", parity, "PARITY"),
+        ("validate", win_validation, "VALIDATION"),
+        ("prototype", prototype, "PROTOTYPE"),
+    )
+    for job, workflow, route in cases:
+        command = f"{helper} -Root $env:IRIS_{route}_VCPKG_ROOT"
+        steps = ["Checkout pinned vcpkg source"]
+        if job == "prototype":
+            command += " -Retries $retryText -RetryDelaySeconds $delayText"
+            build = "Pinned FFmpeg source and toolchain gate"
+        else:
+            steps.append("Assert pinned vcpkg HEAD and baseline port")
+            build = "Install FFmpeg via pinned vcpkg with verified overlay"
+        steps.extend(("Bootstrap pinned vcpkg", "Set up MSVC developer environment (x64)", build))
+        block = ci_job_block(job, workflow)
+        step = ci_step_block("Bootstrap pinned vcpkg", job, workflow)
+        positions = [block.find(f"      - name: {name}\n") for name in steps]
+        if (min(positions) < 0 or positions != sorted(positions)
+                or block.count(helper) != 1 or "bootstrap-vcpkg.bat" in block
+                or "        shell: pwsh\n" not in step or "        if:" in step
+                or not has_run_line(step, command)):
+            return False
+    return True
+
+
+def windows_vcpkg_runner_reuse_contract():
+    # The only copy path requires an assignment that follows both checks.
+    # The same version assertion must run again on the destination.
+    return (
+        "$metadataPath = 'scripts/vcpkg-tool-metadata.txt'" in vcpkg_bootstrap
+        and "$pinnedMetadataHash = (Get-FileHash -LiteralPath $pinnedMetadata -Algorithm SHA256).Hash"
+        in vcpkg_bootstrap
+        and """    $runnerMetadata = Join-Path $runnerRoot $metadataPath
+    if ((Get-FileHash -LiteralPath $runnerMetadata -Algorithm SHA256).Hash -ne $pinnedMetadataHash) {
+        throw 'runner vcpkg tool metadata SHA-256 does not match the pinned checkout'
+    }
+    $candidate = Join-Path $runnerRoot 'vcpkg.exe'
+    Get-PinnedToolVersion $candidate | Out-Null
+    $runnerExe = $candidate
+} catch {""" in vcpkg_bootstrap
+        and "if ($runnerExe) {\n    Copy-Item -LiteralPath $runnerExe -Destination $exe -Force"
+        in vcpkg_bootstrap
+        and vcpkg_bootstrap.count("$runnerExe =") == 2
+        and vcpkg_bootstrap.count("Copy-Item") == 1
+        and "    $output = & $Executable version --disable-metrics\n    if ($LASTEXITCODE -ne 0) { throw "
+        in vcpkg_bootstrap
+        and vcpkg_bootstrap.endswith("\n}\n\nWrite-Host (Get-PinnedToolVersion $exe)\n")
+    )
+
+
+def windows_vcpkg_version_contract():
+    # Exercise the helper's actual banner pattern with the pinned date.
+    match = re.search(r'\$versions\[0\] -notmatch "([^"\n]+)"\) \{\n *throw ', vcpkg_bootstrap)
+    banner = "vcpkg package management program version "
+    if not match or f"$banner = '{banner}'" not in vcpkg_bootstrap:
+        return False
+    tag = "2026-10-29"
+    pattern = (match[1].replace("$banner", re.escape(banner))
+               .replace("$([regex]::Escape($tag))", re.escape(tag)).replace(r"\z", r"\Z"))
+    cases = {
+        banner + tag: True,
+        banner + tag + "-0bd8ac7456": True,
+        banner + tag + "-unknownhash": True,
+        banner + "2026-10-28-0bd8ac7456": False,
+        banner + tag + "0": False,
+        banner + "2026-10-28 (expected " + tag + ")": False,
+        "metadata release: " + tag: False,
+    }
+    return all(bool(re.search(pattern, line, re.IGNORECASE)) == expected for line, expected in cases.items())
+
+
+def windows_vcpkg_timeout_contract():
+    patterns = re.search(
+        r"\$downloadTimeout = \$diagnostic -match '([^']+)' -and\n"
+        r" +\$diagnostic -match '([^']+)' -and\n +\$diagnostic -match '([^']+)'",
+        vcpkg_bootstrap,
+    )
+    cases = {
+        bootstrap_timeout: True,
+        bootstrap_timeout.replace("vcpkg.exe", "vcpkg-arm64.exe").replace(": The operation timed out", ""): True,
+        "Downloading https://example.invalid/vcpkg.exe failed with HTTP 618": False,
+        bootstrap_timeout.replace("WinHttpReceiveResponse", "WinHttpSendRequest"): False,
+        bootstrap_timeout.replace("vcpkg.exe", "source.zip"): False,
+    }
+    return (
+        "[string]$Retries = '0'" in vcpkg_bootstrap
+        and "if (!$downloadTimeout -or $attempt -ge $retryCount) {\n            throw " in vcpkg_bootstrap
+        and "Start-Sleep -Seconds $retryDelay" in vcpkg_bootstrap
+        and patterns is not None
+        and all(all(re.search(pattern, line) for pattern in patterns.groups()) == expected
+                for line, expected in cases.items())
+    )
 
 
 def windows_path_regression_contract():
@@ -862,21 +961,12 @@ checks = {
         == ["workflow_call", "pull_request"]
     ),
     "prototype PRs target only dev with relevant build paths": prototype_event_contract("pull_request"),
-    "prototype vcpkg retries are configurable and timeout-specific": all(
-        text in prototype for text in (
-            "IRIS_PROTOTYPE_VCPKG_BOOTSTRAP_RETRIES: ${{ vars.IRIS_PROTOTYPE_VCPKG_BOOTSTRAP_RETRIES || 1 }}",
-            "IRIS_PROTOTYPE_VCPKG_BOOTSTRAP_RETRY_DELAY_SECONDS: ${{ vars.IRIS_PROTOTYPE_VCPKG_BOOTSTRAP_RETRY_DELAY_SECONDS || 2 }}",
-            "$diagnostic -match '(?i)Downloading .*vcpkg(?:-arm64)?\\.exe'",
-            "$diagnostic -match '(?i)WinHttpReceiveResponse'",
-            "$diagnostic -match '(?i)(?:timed out|0x00002EE2)'",
-            "if (!$downloadTimeout -or $attempt -ge $retryCount)",
-            '& $exe --version',
-        )
-    ) and all(
-        re.search(pattern, bootstrap_timeout) for pattern in (
-            r"(?i)Downloading .*vcpkg(?:-arm64)?\.exe",
-            r"(?i)WinHttpReceiveResponse",
-            r"(?i)(?:timed out|0x00002EE2)",
+    "prototype passes configurable vcpkg retry defaults to the helper": all(
+        f"    {setting}: ${{{{ vars.{setting} || {default} }}}}" in prototype
+        and f'if ([string]::IsNullOrWhiteSpace($env:{setting})) {{ "{default}" }} else {{ $env:{setting} }}' in prototype
+        for setting, default in (
+            ("IRIS_PROTOTYPE_VCPKG_BOOTSTRAP_RETRIES", 1),
+            ("IRIS_PROTOTYPE_VCPKG_BOOTSTRAP_RETRY_DELAY_SECONDS", 2),
         )
     ),
     "CI invokes the Linux runtime audit only on manual dispatch": """  linux-ffmpeg-validation:
@@ -1017,6 +1107,14 @@ permissions:
         "run: python3 scripts/test-workflow-triggers.py",
     ),
     "Windows vcpkg jobs restore runner Ninja after MSVC setup": windows_vcpkg_ninja_contract(),
+    "Windows vcpkg jobs use the shared bootstrap after checkout and before native builds":
+        windows_vcpkg_bootstrap_workflow_contract(),
+    "Windows vcpkg runner copy requires matching metadata and a successful version check":
+        windows_vcpkg_runner_reuse_contract(),
+    "Windows vcpkg version gate requires the exact tagged release in the version banner":
+        windows_vcpkg_version_contract(),
+    "Windows vcpkg bootstrap retries are opt-in and limited to WinHTTP download timeouts":
+        windows_vcpkg_timeout_contract(),
     "Windows path regressions execute exact Windows-only lib tests": windows_path_regression_contract(),
     "Pinned actionlint findings are baseline-compared without ignored rules": pinned_actionlint_contract(),
     "Product-CI macOS evidence comes from the exact production stage before its audit": (
