@@ -610,7 +610,6 @@ pub fn perform_connect_cloud(state: &mut AppState) -> Task<Message> {
                             endpoint,
                             conditional_writes,
                             prefix,
-                            &guidance,
                         )
                         .await
                 },
@@ -622,7 +621,7 @@ pub fn perform_connect_cloud(state: &mut AppState) -> Task<Message> {
             Task::perform(
                 async move {
                     app_runtime()
-                        .connect_pcloud_account(display_name, callback_url, &guidance)
+                        .connect_pcloud_account(display_name, callback_url, guidance)
                         .await
                 },
                 completed,
@@ -637,7 +636,7 @@ pub fn perform_connect_cloud(state: &mut AppState) -> Task<Message> {
             Task::perform(
                 async move {
                     app_runtime()
-                        .connect_webdav_account(display_name, base_url, secret, &guidance)
+                        .connect_webdav_account(display_name, base_url, secret, guidance)
                         .await
                 },
                 completed,

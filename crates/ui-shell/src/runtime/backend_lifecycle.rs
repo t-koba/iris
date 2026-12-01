@@ -3,27 +3,6 @@ use iris_auth::credential_manager::WebDavSecret;
 use iris_backends::webdav::{WebDavAdapter, WebDavBaseUrl, WebDavCredentials};
 use std::future::Future;
 
-async fn commit_validated_pcloud_token<V, FutV, S>(
-    candidate: &TokenSet,
-    backend_id: &str,
-    account_id: &str,
-    validate: V,
-    save_token: S,
-) -> Result<(), String>
-where
-    V: FnOnce(&TokenSet) -> FutV,
-    FutV: Future<Output = Result<(), String>>,
-    S: FnOnce(&str, &str, &TokenSet) -> Result<(), String>,
-{
-    validate(candidate).await?;
-    save_token(backend_id, account_id, candidate)
-}
-
-enum CloudAccountRegistration<'a> {
-    Restore,
-    Verify(&'a BackendErrorGuidance),
-}
-
 impl AppRuntime {
     /// The GUI initializes the runtime on the UI thread before launching its startup tasks.
     pub(super) fn initialize() -> Arc<Self> {
@@ -208,10 +187,7 @@ impl AppRuntime {
             .collect::<HashSet<_>>();
         let mut locations = Vec::new();
         for config in configs {
-            if let Ok(location) = self
-                .register_cloud_account(config, CloudAccountRegistration::Restore)
-                .await
-            {
+            if let Ok(location) = self.register_cloud_account(config, false).await {
                 locations.push(location);
             }
         }
@@ -230,19 +206,14 @@ impl AppRuntime {
         locations
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "S3 connection settings and launch guidance"
-    )]
     pub(crate) async fn connect_s3_account(
-        &self,
+        self: &Arc<Self>,
         display_name: String,
         bucket: String,
         region: String,
         endpoint_url: Option<String>,
         custom_endpoint_conditional_writes_confirmed: bool,
         prefix: Option<String>,
-        guidance: &BackendErrorGuidance,
     ) -> Result<CloudSidebarLocation, String> {
         let backend_id = BackendId(format!(
             "s3:{}",
@@ -262,20 +233,20 @@ impl AppRuntime {
             custom_endpoint_conditional_writes_confirmed,
             prefix,
         };
-        let location = self
-            .register_cloud_account(config.clone(), CloudAccountRegistration::Verify(guidance))
-            .await?;
-        let _accounts = self.cloud_accounts_lock.lock().await;
-        self.save_or_replace_cloud_account(config)?;
-        Ok(location)
+        let location = self.register_cloud_account(config.clone(), true).await?;
+        self.mutate_cloud_accounts(move |runtime| {
+            runtime.publish_cloud_accounts(runtime.stage_cloud_account_replacement(config)?)?;
+            Ok(location)
+        })
+        .await
     }
 
     pub(crate) async fn connect_webdav_account(
-        &self,
+        self: &Arc<Self>,
         display_name: String,
         base_url: String,
         secret: WebDavSecret,
-        guidance: &BackendErrorGuidance,
+        guidance: Arc<BackendErrorGuidance>,
     ) -> Result<CloudSidebarLocation, String> {
         let base_url = base_url.trim().to_owned();
         let base = WebDavBaseUrl::parse(&base_url).map_err(|error| error.to_string())?;
@@ -294,27 +265,29 @@ impl AppRuntime {
             .await
             .map_err(|error| guidance.format_backend(error))?;
 
-        let _accounts = self.cloud_accounts_lock.lock().await;
-        let mut configs = self.load_cloud_accounts()?;
-        configs.push(CloudAccountConfig::WebDav {
-            backend_id: backend_id.0.clone(),
-            display_name: display_name.clone(),
-            base_url,
-        });
-        let pending = self.stage_cloud_accounts(&configs)?;
-        let manager = CredentialManager::new();
-        manager
-            .save_webdav_secret(&backend_id.0, &WebDavSecret::new(username, password))
-            .map_err(|error| guidance.format_credential(error))?;
-        if let Err(error) = self.publish_cloud_accounts(pending) {
+        self.mutate_cloud_accounts(move |runtime| {
+            let mut configs = runtime.load_cloud_accounts()?;
+            configs.push(CloudAccountConfig::WebDav {
+                backend_id: backend_id.0.clone(),
+                display_name: display_name.clone(),
+                base_url,
+            });
+            let pending = runtime.stage_cloud_accounts(&configs)?;
+            let manager = CredentialManager::new();
             manager
-                .delete_webdav_secret(&backend_id.0)
-                .map_err(|cleanup_error| {
-                    format!("{error}: {}", guidance.format_credential(cleanup_error))
-                })?;
-            return Err(error);
-        }
-        Ok(self.register_webdav_backend(backend_id, display_name, adapter))
+                .save_webdav_secret(&backend_id.0, &WebDavSecret::new(username, password))
+                .map_err(|error| guidance.format_credential(error))?;
+            if let Err(error) = runtime.publish_cloud_accounts(pending) {
+                manager
+                    .delete_webdav_secret(&backend_id.0)
+                    .map_err(|cleanup_error| {
+                        format!("{error}: {}", guidance.format_credential(cleanup_error))
+                    })?;
+                return Err(error);
+            }
+            Ok(runtime.register_webdav_backend(backend_id, display_name, adapter))
+        })
+        .await
     }
 
     pub(crate) fn disconnect_cloud_account(
@@ -323,7 +296,6 @@ impl AppRuntime {
         not_saved: String,
         guidance: &BackendErrorGuidance,
     ) -> Result<(), String> {
-        let _accounts = self.cloud_accounts_lock.blocking_lock();
         self.remove_cloud_account(path, |config| {
             let manager = CredentialManager::new();
             match config {
@@ -351,6 +323,7 @@ impl AppRuntime {
         let Some(backend_id) = cloud_backend_id_for_root(path) else {
             return Ok(false);
         };
+        let _accounts = self.lock_cloud_accounts()?;
         let mut configs = self.load_cloud_accounts()?;
         let original = configs.clone();
         let mut removed = None;
@@ -407,10 +380,10 @@ impl AppRuntime {
     }
 
     pub(crate) async fn connect_pcloud_account(
-        &self,
+        self: &Arc<Self>,
         display_name: String,
         callback_url: String,
-        guidance: &BackendErrorGuidance,
+        guidance: Arc<BackendErrorGuidance>,
     ) -> Result<CloudSidebarLocation, String> {
         let token_response = parse_pcloud_callback(&callback_url)?;
         let api_base = PCloudApiClient::canonical_api_base(&token_response.api_base)
@@ -418,47 +391,61 @@ impl AppRuntime {
             .to_string();
         let backend_id = BackendId(format!("pcloud:{}", token_response.account_id));
         let token = TokenSet {
-            access_token: token_response.access_token.clone(),
+            access_token: token_response.access_token,
         };
-        commit_validated_pcloud_token(
-            &token,
-            &backend_id.0,
-            &token_response.account_id,
-            |candidate| {
-                let adapter = PCloudAdapter::new_with_base_and_transfer_idle_timeout(
-                    candidate.access_token.clone(),
-                    backend_id.clone(),
-                    api_base.clone(),
-                    StdDuration::from_secs(DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS),
-                )
-                .map_err(str::to_owned);
-                async move {
-                    let adapter = adapter?;
-                    adapter.connect().await.map_err(|error| error.to_string())?;
-                    Ok(())
-                }
+        let adapter = PCloudAdapter::new_with_base(
+            token.access_token.clone(),
+            backend_id.clone(),
+            api_base.clone(),
+        )
+        .map_err(str::to_owned)?;
+        self.commit_validated_pcloud_account(
+            backend_id,
+            display_name,
+            token_response.account_id,
+            api_base,
+            async {
+                adapter.connect().await.map_err(|error| error.to_string())?;
+                Ok(())
             },
-            |backend_id, account_id, candidate| {
+            move |backend_id, account_id| {
                 CredentialManager::new()
-                    .save_token(backend_id, account_id, candidate)
+                    .save_token(backend_id, account_id, &token)
                     .map_err(|error| guidance.format_credential(error))
             },
         )
-        .await?;
+        .await
+    }
 
-        let config = CloudAccountConfig::PCloud {
-            backend_id: backend_id.0,
-            display_name,
-            account_id: token_response.account_id,
-            api_base,
-            transfer_idle_timeout_secs: DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS,
-        };
-        let location = self
-            .register_cloud_account(config.clone(), CloudAccountRegistration::Restore)
-            .await?;
-        let _accounts = self.cloud_accounts_lock.lock().await;
-        self.save_or_replace_cloud_account(config)?;
-        Ok(location)
+    async fn commit_validated_pcloud_account(
+        self: &Arc<Self>,
+        backend_id: BackendId,
+        display_name: String,
+        account_id: String,
+        api_base: String,
+        validate: impl Future<Output = Result<(), String>>,
+        save_token: impl FnOnce(&str, &str) -> Result<(), String> + Send + 'static,
+    ) -> Result<CloudSidebarLocation, String> {
+        validate.await?;
+        let adapter = PCloudAdapter::new_with_stored_credentials(
+            backend_id.clone(),
+            account_id.clone(),
+            api_base.clone(),
+        )
+        .map_err(str::to_owned)?;
+        self.mutate_cloud_accounts(move |runtime| {
+            let pending = runtime.stage_cloud_account_replacement(CloudAccountConfig::PCloud {
+                backend_id: backend_id.0.clone(),
+                display_name: display_name.clone(),
+                account_id: account_id.clone(),
+                api_base,
+                transfer_idle_timeout_secs: DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS,
+            })?;
+            save_token(&backend_id.0, &account_id)?;
+            runtime.publish_cloud_accounts(pending)?;
+            Ok(runtime.register_pcloud_backend(backend_id, display_name, adapter))
+        })
+        .await
     }
 
     pub async fn connect_smb_native(
@@ -571,7 +558,7 @@ impl AppRuntime {
     async fn register_cloud_account(
         &self,
         config: CloudAccountConfig,
-        registration: CloudAccountRegistration<'_>,
+        verify_s3: bool,
     ) -> Result<CloudSidebarLocation, String> {
         match config {
             CloudAccountConfig::S3 {
@@ -594,7 +581,7 @@ impl AppRuntime {
                     },
                     backend_id.clone(),
                 ));
-                if matches!(registration, CloudAccountRegistration::Verify(_)) {
+                if verify_s3 {
                     adapter.connect().await.map_err(|error| error.to_string())?;
                 }
                 Ok(self.register_remote_backend(
@@ -626,44 +613,32 @@ impl AppRuntime {
                 api_base,
                 transfer_idle_timeout_secs,
             } => {
-                let transfer_idle_timeout = StdDuration::from_secs(transfer_idle_timeout_secs);
                 let backend_id = BackendId(backend_id);
-                let adapter = if let CloudAccountRegistration::Verify(guidance) = registration {
-                    let token = CredentialManager::new()
-                        .load_token(&backend_id.0, &account_id)
-                        .map_err(|error| guidance.format_credential(error))?;
-                    Arc::new(
-                        PCloudAdapter::new_with_base_and_transfer_idle_timeout(
-                            token.access_token,
-                            backend_id.clone(),
-                            api_base,
-                            transfer_idle_timeout,
-                        )
-                        .map_err(str::to_owned)?,
-                    )
-                } else {
-                    Arc::new(
-                        PCloudAdapter::new_with_stored_credentials_and_transfer_idle_timeout(
-                            backend_id.clone(),
-                            account_id,
-                            api_base,
-                            transfer_idle_timeout,
-                        )
-                        .map_err(str::to_owned)?,
-                    )
-                };
-                if matches!(registration, CloudAccountRegistration::Verify(_)) {
-                    adapter.connect().await.map_err(|error| error.to_string())?;
-                }
-                Ok(self.register_remote_backend(
-                    backend_id,
-                    display_name,
-                    StableId("folder:0".to_string()),
-                    VolumeKind::OtherNetwork,
-                    adapter,
-                ))
+                let adapter = PCloudAdapter::new_with_stored_credentials_and_transfer_idle_timeout(
+                    backend_id.clone(),
+                    account_id,
+                    api_base,
+                    StdDuration::from_secs(transfer_idle_timeout_secs),
+                )
+                .map_err(str::to_owned)?;
+                Ok(self.register_pcloud_backend(backend_id, display_name, adapter))
             }
         }
+    }
+
+    fn register_pcloud_backend(
+        &self,
+        backend_id: BackendId,
+        display_name: String,
+        adapter: PCloudAdapter,
+    ) -> CloudSidebarLocation {
+        self.register_remote_backend(
+            backend_id,
+            display_name,
+            StableId("folder:0".to_string()),
+            VolumeKind::OtherNetwork,
+            Arc::new(adapter),
+        )
     }
 
     fn restore_webdav_account(
@@ -753,12 +728,55 @@ impl AppRuntime {
         }
     }
 
-    fn save_or_replace_cloud_account(&self, config: CloudAccountConfig) -> Result<(), String> {
+    async fn mutate_cloud_accounts<T: Send + 'static>(
+        self: &Arc<Self>,
+        mutate: impl FnOnce(&Self) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let runtime = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _accounts = runtime.lock_cloud_accounts()?;
+            mutate(&runtime)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
+    fn lock_cloud_accounts(
+        &self,
+    ) -> Result<(std::fs::File, tokio::sync::MutexGuard<'_, ()>), String> {
+        // Always acquire the local lock first. Drop the OS handle first to release it;
+        // never unlink the lock file, since another process may already have it open.
+        let accounts = self.cloud_accounts_lock.blocking_lock();
+        let lock_file = self
+            .open_cloud_accounts_lock()
+            .map_err(|error| error.to_string())?;
+        lock_file.lock().map_err(|error| error.to_string())?;
+        Ok((lock_file, accounts))
+    }
+
+    fn open_cloud_accounts_lock(&self) -> std::io::Result<std::fs::File> {
+        // The config itself is replaced atomically, so lock a persistent sibling file.
+        let path = self.cloud_accounts_path.with_extension("lock");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+    }
+
+    fn stage_cloud_account_replacement(
+        &self,
+        config: CloudAccountConfig,
+    ) -> Result<tempfile::NamedTempFile, String> {
         let mut configs = self.load_cloud_accounts()?;
-        let backend_id = cloud_account_backend_id(&config).to_string();
+        let backend_id = cloud_account_backend_id(&config);
         configs.retain(|existing| cloud_account_backend_id(existing) != backend_id);
         configs.push(config);
-        self.publish_cloud_accounts(self.stage_cloud_accounts(&configs)?)
+        self.stage_cloud_accounts(&configs)
     }
 
     fn stage_cloud_accounts(
@@ -769,7 +787,6 @@ impl AppRuntime {
             .cloud_accounts_path
             .parent()
             .expect("cloud accounts file has a directory");
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         let mut pending =
             tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
         serde_json::to_writer_pretty(pending.as_file_mut(), configs)
@@ -837,7 +854,7 @@ mod tests {
                     "Work files".into(),
                     url.into(),
                     WebDavSecret::new(username.into(), "secret".into()),
-                    &guidance,
+                    Arc::clone(&guidance),
                 )
                 .await
             {
@@ -861,7 +878,7 @@ mod tests {
             "base_url": "https://dav.invalid/team/",
         });
         let config: CloudAccountConfig = serde_json::from_value(saved.clone()).unwrap();
-        runtime.save_or_replace_cloud_account(config).unwrap();
+        seed_accounts(&runtime, &[config]);
         let bytes = std::fs::read(&runtime.cloud_accounts_path).unwrap();
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
@@ -895,22 +912,23 @@ mod tests {
         let runtime = AppRuntime::initialize_in(temp.path());
         let backend_id = BackendId("webdav:one".into());
         let other_id = BackendId("pcloud:two".into());
-        for config in [
-            CloudAccountConfig::WebDav {
-                backend_id: backend_id.0.clone(),
-                display_name: "One".into(),
-                base_url: "https://dav.invalid/".into(),
-            },
-            CloudAccountConfig::PCloud {
-                backend_id: other_id.0.clone(),
-                display_name: "Two".into(),
-                account_id: "two".into(),
-                api_base: "https://api.pcloud.com".into(),
-                transfer_idle_timeout_secs: DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS,
-            },
-        ] {
-            runtime.save_or_replace_cloud_account(config).unwrap();
-        }
+        seed_accounts(
+            &runtime,
+            &[
+                CloudAccountConfig::WebDav {
+                    backend_id: backend_id.0.clone(),
+                    display_name: "One".into(),
+                    base_url: "https://dav.invalid/".into(),
+                },
+                CloudAccountConfig::PCloud {
+                    backend_id: other_id.0.clone(),
+                    display_name: "Two".into(),
+                    account_id: "two".into(),
+                    api_base: "https://api.pcloud.com".into(),
+                    transfer_idle_timeout_secs: DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS,
+                },
+            ],
+        );
         let location = runtime.restore_webdav_account(
             backend_id.clone(),
             "One".into(),
@@ -1052,96 +1070,173 @@ mod tests {
             });
     }
 
-    struct CredentialStore {
-        tokens: HashMap<(String, String), TokenSet>,
-        saves: usize,
+    fn seed_accounts(runtime: &AppRuntime, configs: &[CloudAccountConfig]) {
+        std::fs::write(
+            &runtime.cloud_accounts_path,
+            serde_json::to_vec(configs).unwrap(),
+        )
+        .unwrap();
     }
 
-    impl CredentialStore {
-        fn with_old_token() -> Self {
-            Self {
-                tokens: HashMap::from([(
-                    ("pcloud:1".to_string(), "1".to_string()),
-                    TokenSet {
-                        access_token: "OLD".to_string(),
+    #[test]
+    fn independent_runtimes_serialize_cloud_account_removals() {
+        use std::fs::TryLockError;
+        use std::sync::mpsc;
+
+        let temp = tempfile::tempdir().unwrap();
+        let first = AppRuntime::initialize_in(temp.path());
+        let second = AppRuntime::initialize_in(temp.path());
+        let first_id = BackendId("webdav:one".into());
+        let second_id = BackendId("pcloud:two".into());
+        let limit = StdDuration::from_secs(5);
+        for rollback in [false, true] {
+            seed_accounts(
+                &first,
+                &[
+                    CloudAccountConfig::WebDav {
+                        backend_id: first_id.0.clone(),
+                        display_name: "One".into(),
+                        base_url: "https://dav.invalid/".into(),
                     },
-                )]),
-                saves: 0,
+                    CloudAccountConfig::PCloud {
+                        backend_id: second_id.0.clone(),
+                        display_name: "Two".into(),
+                        account_id: "two".into(),
+                        api_base: "https://api.pcloud.com".into(),
+                        transfer_idle_timeout_secs: DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS,
+                    },
+                ],
+            );
+            let (deleting, first_is_deleting) = mpsc::channel();
+            let (contended, second_has_contended) = mpsc::channel();
+            let (first_done, first_result) = mpsc::channel();
+            let (second_done, second_result) = mpsc::channel();
+            let runtime = Arc::clone(&first);
+            let root = virtual_root_path(&first_id);
+            let first_worker = std::thread::spawn(move || {
+                first_done
+                    .send(runtime.remove_cloud_account(&root, |_| {
+                        deleting.send(()).unwrap();
+                        second_has_contended.recv_timeout(limit).unwrap();
+                        if rollback {
+                            Err("injected deletion failure".into())
+                        } else {
+                            Ok(())
+                        }
+                    }))
+                    .unwrap();
+            });
+            let runtime = Arc::clone(&second);
+            let root = virtual_root_path(&second_id);
+            let second_worker = std::thread::spawn(move || {
+                first_is_deleting.recv_timeout(limit).unwrap();
+                // This handle was opened independently, after the config was replaced.
+                // Contention is established by the OS rather than inferred from a sleep.
+                let probe = runtime.open_cloud_accounts_lock().unwrap();
+                assert!(matches!(probe.try_lock(), Err(TryLockError::WouldBlock)));
+                contended.send(()).unwrap();
+                second_done
+                    .send(runtime.remove_cloud_account(&root, |config| {
+                        assert_eq!(cloud_account_backend_id(config), "pcloud:two");
+                        assert!(matches!(probe.try_lock(), Err(TryLockError::WouldBlock)));
+                        Ok(())
+                    }))
+                    .unwrap();
+            });
+            let expected = if rollback {
+                Err("injected deletion failure".into())
+            } else {
+                Ok(true)
+            };
+            assert_eq!(first_result.recv_timeout(limit).unwrap(), expected);
+            assert_eq!(second_result.recv_timeout(limit).unwrap(), Ok(true));
+            first_worker.join().unwrap();
+            second_worker.join().unwrap();
+            let remaining = first.load_cloud_accounts().unwrap();
+            assert_eq!(remaining.len(), usize::from(rollback));
+            assert!(remaining
+                .iter()
+                .all(|account| cloud_account_backend_id(account) == first_id.0));
+            assert!(first.cloud_accounts_path.with_extension("lock").is_file());
+        }
+    }
+
+    #[tokio::test]
+    async fn pcloud_commits_only_after_validation_and_leaves_config_on_token_save_failure() {
+        use std::fs::TryLockError;
+
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = AppRuntime::initialize_in(temp.path());
+        let other = AppRuntime::initialize_in(temp.path());
+        let backend_id = BackendId("pcloud:one".into());
+        let api_base = "https://api.pcloud.com";
+        seed_accounts(
+            &runtime,
+            &[CloudAccountConfig::PCloud {
+                backend_id: backend_id.0.clone(),
+                display_name: "Original".into(),
+                account_id: "one".into(),
+                api_base: api_base.into(),
+                transfer_idle_timeout_secs: DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS,
+            }],
+        );
+        let original = std::fs::read(&runtime.cloud_accounts_path).unwrap();
+        let saved = Arc::new(Mutex::new("OLD"));
+        for (validation, write, expected) in [
+            (
+                Err("injected validation failure"),
+                Ok(()),
+                "injected validation failure",
+            ),
+            (
+                Ok(()),
+                Err("injected token save failure"),
+                "injected token save failure",
+            ),
+            (Ok(()), Ok(()), ""),
+        ] {
+            let other = Arc::clone(&other);
+            let saved = Arc::clone(&saved);
+            let validation_probe = other.open_cloud_accounts_lock().unwrap();
+            let result = runtime
+                .commit_validated_pcloud_account(
+                    backend_id.clone(),
+                    "Updated".into(),
+                    "one".into(),
+                    api_base.into(),
+                    async move {
+                        validation_probe.try_lock().unwrap();
+                        validation.map_err(str::to_owned)
+                    },
+                    {
+                        let saved = Arc::clone(&saved);
+                        move |backend_id, account_id| {
+                            assert!(validation.is_ok());
+                            assert_eq!((backend_id, account_id), ("pcloud:one", "one"));
+                            assert!(matches!(
+                                other.open_cloud_accounts_lock().unwrap().try_lock(),
+                                Err(TryLockError::WouldBlock)
+                            ));
+                            write.map_err(str::to_owned)?;
+                            *saved.lock().unwrap() = "NEW";
+                            Ok(())
+                        }
+                    },
+                )
+                .await;
+            let bytes = std::fs::read(&runtime.cloud_accounts_path).unwrap();
+            if expected.is_empty() {
+                assert_eq!(result.unwrap().name, "Updated");
+                assert_eq!(*saved.lock().unwrap(), "NEW");
+                let configs = runtime.load_cloud_accounts().unwrap();
+                assert!(
+                    matches!(configs.as_slice(), [CloudAccountConfig::PCloud { display_name, .. }] if display_name == "Updated")
+                );
+            } else {
+                assert_eq!(result.err().as_deref(), Some(expected));
+                assert_eq!(*saved.lock().unwrap(), "OLD");
+                assert_eq!(bytes, original);
             }
         }
-
-        fn save(
-            &mut self,
-            backend_id: &str,
-            account_id: &str,
-            candidate: &TokenSet,
-        ) -> Result<(), String> {
-            self.saves += 1;
-            self.tokens.insert(
-                (backend_id.to_string(), account_id.to_string()),
-                candidate.clone(),
-            );
-            Ok(())
-        }
-    }
-
-    #[tokio::test]
-    async fn failed_pcloud_validation_preserves_saved_token() {
-        let store = Mutex::new(CredentialStore::with_old_token());
-        let candidate = TokenSet {
-            access_token: "NEW".to_string(),
-        };
-        let result = commit_validated_pcloud_token(
-            &candidate,
-            "pcloud:1",
-            "1",
-            |_| async { Err("injected connection failure".to_string()) },
-            |backend_id, account_id, candidate| {
-                store
-                    .lock()
-                    .unwrap()
-                    .save(backend_id, account_id, candidate)
-            },
-        )
-        .await;
-
-        assert_eq!(result, Err("injected connection failure".to_string()));
-        let store = store.lock().unwrap();
-        assert_eq!(store.saves, 0);
-        assert_eq!(store.tokens.len(), 1);
-        assert_eq!(
-            store.tokens[&("pcloud:1".to_string(), "1".to_string())].access_token,
-            "OLD"
-        );
-    }
-
-    #[tokio::test]
-    async fn successful_pcloud_validation_replaces_saved_token() {
-        let store = Mutex::new(CredentialStore::with_old_token());
-        let candidate = TokenSet {
-            access_token: "NEW".to_string(),
-        };
-        let result = commit_validated_pcloud_token(
-            &candidate,
-            "pcloud:1",
-            "1",
-            |_| async { Ok(()) },
-            |backend_id, account_id, candidate| {
-                store
-                    .lock()
-                    .unwrap()
-                    .save(backend_id, account_id, candidate)
-            },
-        )
-        .await;
-
-        assert_eq!(result, Ok(()));
-        let store = store.lock().unwrap();
-        assert_eq!(store.saves, 1);
-        assert_eq!(store.tokens.len(), 1);
-        assert_eq!(
-            store.tokens[&("pcloud:1".to_string(), "1".to_string())].access_token,
-            "NEW"
-        );
     }
 }
