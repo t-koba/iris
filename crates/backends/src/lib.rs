@@ -1,5 +1,5 @@
-//! `BackendAdapter` implementations: the local file system (NFS mounts included), SMB, S3
-//! and pCloud.
+//! `BackendAdapter` implementations: the local file system (NFS mounts included), SMB, S3,
+//! pCloud and WebDAV.
 
 pub mod common;
 pub mod localfs;
@@ -7,6 +7,7 @@ pub mod pcloud;
 pub mod registry;
 pub mod s3;
 pub mod smb;
+pub mod webdav;
 
 /// Makes ring the process-wide rustls crypto provider; call before building a reqwest client.
 ///

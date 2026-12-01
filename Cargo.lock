@@ -3377,7 +3377,9 @@ dependencies = [
  "aws-sdk-s3",
  "aws-smithy-http-client",
  "aws-smithy-runtime-api",
+ "base64",
  "bytes",
+ "chrono",
  "criterion",
  "futures-util",
  "iris-auth",
@@ -3395,10 +3397,12 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "tracing",
  "winapi-util",
  "windows-sys 0.61.2",
+ "xml-rs",
 ]
 
 [[package]]
