@@ -238,6 +238,13 @@ class Workflow(unittest.TestCase):
         native_step = steps(job(ci, "test"))["Verify exact app ZIP with native macOS tools"]
         self.assertIn("if: matrix.os == 'macos-latest'", native_step)
         self.assertIn("run: python3 scripts/test-macos-app-zip-native.py", native_step)
+        runtime = (ROOT / ".github/workflows/macos-runtime-validation.yml").read_text(encoding="utf-8")
+        runtime_steps = steps(job(runtime, "validate"))
+        pretag = runtime_steps["Audit pinned production package"]
+        package_command = "./scripts/package-macos-app.sh"
+        zip_command = "python3 scripts/macos-app-zip-smoke.py verify --zip dist/macos/Iris-macos.zip --mode unsigned --output audit/macos-app-zip-smoke.json"
+        self.assertLess(pretag.index(package_command), pretag.index(zip_command))
+        self.assertIn("audit/macos-app-zip-smoke.json", runtime_steps["Retain JSON evidence only"])
 
 
 if __name__ == "__main__":
