@@ -243,8 +243,14 @@ class WindowsCompatibility(unittest.TestCase):
                                 libraries={}, smoke=dict(loaded_from_stage=["codec.dll"], preview=dict(
                                     sha256="z" * gate.MAX_REPORT_BYTES if drift == "oversized" else str(drift))))
 
+                def run(*args, **kwargs):
+                    if Path(args[0]).name == "vcpkg.exe":
+                        cache = Path(kwargs["env"]["X_VCPKG_REGISTRIES_CACHE"])
+                        self.assertTrue(cache.is_dir())
+                    return gate.BASELINE.encode()
+
                 with patch.dict(os.environ, {"RUNNER_TEMP": temp}), patch.object(sys, "platform", "win32"), \
-                        patch.object(gate, "run", return_value=gate.BASELINE.encode()), \
+                        patch.object(gate, "run", side_effect=run), \
                         patch.object(gate, "build_and_smoke", side_effect=build), redirect_stdout(io.StringIO()):
                     self.assertEqual(gate.compare(output, SHA), int(change is not None))
                 self.assertEqual(len(scratch), 2)

@@ -379,8 +379,10 @@ def compare(output, sha):
             work = Path(tmp).resolve()
             env = {k: v for k, v in os.environ.items() if not k.upper().startswith(
                 ("VCPKG", "X_VCPKG", "FFMPEG", "PKG_CONFIG", "CARGO_TARGET", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"))}
+            registries_cache = work / "registries"
+            registries_cache.mkdir()
             env.update(CARGO_HOME=str(work / "cargo"), VCPKG_DOWNLOADS=str(work / "downloads"),
-                       X_VCPKG_REGISTRIES_CACHE=str(work / "registries"), VCPKG_DISABLE_METRICS="1")
+                       X_VCPKG_REGISTRIES_CACHE=str(registries_cache), VCPKG_DISABLE_METRICS="1")
             clip = work / "synthetic.avi"
             data = synthetic_avi()
             require(0 < len(data) < MAX_CLIP_BYTES, "synthetic clip exceeds byte budget or is empty")
