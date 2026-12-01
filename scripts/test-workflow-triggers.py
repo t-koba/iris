@@ -319,6 +319,48 @@ audit_bounds = (
 )
 
 
+def macos_workspace_ffmpeg_contract():
+    """Workspace checks must bind to the production FFmpeg prefix, not Homebrew."""
+    install = ci_step_block("Install system dependencies (macOS)", "test")
+    prepare_name = "Prepare pinned FFmpeg 8.1.3 for macOS workspace checks"
+    prepare = ci_step_block(prepare_name, "test")
+    cleanup_name = "Remove pinned macOS FFmpeg workspace runtime"
+    cleanup = ci_step_block(cleanup_name, "test")
+    job = ci_job_block("test")
+    steps = (
+        prepare_name,
+        "Format",
+        "Clippy",
+        "Tests",
+        "UI shell integration smoke",
+        "Thumb preview RAW smoke",
+        "Default-feature preview corpus correctness and bounded latency smoke",
+        cleanup_name,
+    )
+    positions = [job.find(f"      - name: {name}\n") for name in steps]
+    prepare_commands = (
+        'work="$RUNNER_TEMP/iris-macos-ffmpeg-ci"',
+        'mkdir -p "$work"',
+        'prefix="$work/prefix"',
+        'python3 scripts/macos-ffmpeg.py prepare "$prefix"',
+        "printf 'FFMPEG_DIR=%s\\n' \"$prefix\"",
+        "printf 'PKG_CONFIG_PATH=%s/lib/pkgconfig\\n' \"$prefix\"",
+        "printf 'PKG_CONFIG_LIBDIR=%s/lib/pkgconfig\\n' \"$prefix\"",
+        "printf 'DYLD_LIBRARY_PATH=%s/lib\\n' \"$prefix\"",
+    )
+
+    return (
+        "brew install pkg-config gnupg nasm cmake" in install
+        and "brew install ffmpeg" not in install
+        and all(command in prepare for command in prepare_commands)
+        and '} >> "$GITHUB_ENV"' in prepare
+        and "if: always() && matrix.os == 'macos-latest'" in cleanup
+        and 'run: rm -rf "$RUNNER_TEMP/iris-macos-ffmpeg-ci"' in cleanup
+        and all(position >= 0 for position in positions)
+        and positions == sorted(positions)
+    )
+
+
 def release_actions_are_pinned():
     """External release actions must be commit SHAs annotated with their ref."""
     uses_lines = [line for line in release.splitlines() if "uses:" in line]
@@ -1043,6 +1085,7 @@ checks = {
       contents: read
     uses: ./.github/workflows/macos-runtime-validation.yml
 """ in ci and ci.count(macos_call) == 1,
+    "macOS workspace checks use the pinned production FFmpeg prefix": macos_workspace_ffmpeg_contract(),
     "macOS runtime audit is workflow_call only": """on:
   workflow_call:
 
