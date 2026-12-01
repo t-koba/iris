@@ -7,9 +7,28 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def read_utf8(relative):
+    return (ROOT / relative).read_text(encoding="utf-8")
+
+
+class EncodingContracts(unittest.TestCase):
+    def test_contract_text_reading_is_locale_independent(self):
+        read_text = Path.read_text
+
+        def cp1252_default(path, *args, **kwargs):
+            if "encoding" not in kwargs and not args:
+                kwargs["encoding"] = "cp1252"
+            return read_text(path, *args, **kwargs)
+
+        with patch.object(Path, "read_text", cp1252_default):
+            text = read_utf8(".github/workflows/release.yml")
+        self.assertIn("release", text)
 
 # The version suffix is documentation; GitHub resolves the immutable SHA.
 PINNED_CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7"
@@ -45,7 +64,7 @@ def load():
 class WorkflowContracts(unittest.TestCase):
     def setUp(self):
         self.mod = load()
-        self.text = (ROOT / ".github/workflows/windows-ffmpeg-validation.yml").read_text()
+        self.text = read_utf8(".github/workflows/windows-ffmpeg-validation.yml")
 
     def test_real_workflow_validates(self):
         checks = self.mod.validate(self.text)
@@ -183,7 +202,7 @@ class WorkflowContracts(unittest.TestCase):
 class FailClosedContracts(unittest.TestCase):
     def setUp(self):
         self.mod = load()
-        self.text = (ROOT / ".github/workflows/windows-ffmpeg-validation.yml").read_text()
+        self.text = read_utf8(".github/workflows/windows-ffmpeg-validation.yml")
 
     def test_rejects_weakened_attestation_verification(self):
         # Every marker must be executable: removing or weakening any one of
@@ -595,7 +614,7 @@ class StagedRuntimeContracts(unittest.TestCase):
 
     def setUp(self):
         self.mod = load()
-        self.text = (ROOT / ".github/workflows/windows-ffmpeg-validation.yml").read_text()
+        self.text = read_utf8(".github/workflows/windows-ffmpeg-validation.yml")
 
     def test_rejects_uninventoried_staged_pdfium_root(self):
         marker = '            (Join-Path $env:IRIS_VALIDATION_STAGE "pdfium.dll")\n'
@@ -832,7 +851,7 @@ class VcImportContracts(unittest.TestCase):
 
     def setUp(self):
         self.mod = load()
-        self.text = (ROOT / ".github/workflows/windows-ffmpeg-validation.yml").read_text()
+        self.text = read_utf8(".github/workflows/windows-ffmpeg-validation.yml")
 
     def test_vc_markers_are_required_and_removal_fails_closed(self):
         for marker in self.mod.VC_IMPORT_MARKERS:
@@ -934,8 +953,8 @@ class VcImportContracts(unittest.TestCase):
 
 class WiringContracts(unittest.TestCase):
     def test_contract_wired_into_ci_and_workflow(self):
-        ci = (ROOT / ".github/workflows/ci.yml").read_text()
-        wf = (ROOT / ".github/workflows/windows-ffmpeg-validation.yml").read_text()
+        ci = read_utf8(".github/workflows/ci.yml")
+        wf = read_utf8(".github/workflows/windows-ffmpeg-validation.yml")
         self.assertIn("python3 scripts/test-windows-ffmpeg-validation-workflow.py", ci)
         self.assertIn("python3 scripts/test-windows-ffmpeg-validation-workflow.py", wf)
 
@@ -943,10 +962,10 @@ class WiringContracts(unittest.TestCase):
         for path in (".github/workflows/ci.yml", ".github/workflows/release.yml",
                      ".github/workflows/windows-ffmpeg-validation.yml"):
             self.assertIn("python3 scripts/test-windows-signing.py",
-                          (ROOT / path).read_text())
+                          read_utf8(path))
 
     def test_workflow_registered_for_manual_dispatch(self):
-        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        ci = read_utf8(".github/workflows/ci.yml")
         self.assertIn("uses: ./.github/workflows/windows-ffmpeg-validation.yml", ci)
 
 
@@ -955,7 +974,7 @@ class ProductRehearsalContracts(unittest.TestCase):
 
     def setUp(self):
         self.mod = load()
-        self.text = (ROOT / ".github/workflows/windows-ffmpeg-validation.yml").read_text()
+        self.text = read_utf8(".github/workflows/windows-ffmpeg-validation.yml")
         self.groups = (
             self.mod.PRODUCT_INVENTORY_MARKERS,
             self.mod.PRODUCT_PACKAGE_MARKERS,
@@ -1161,7 +1180,7 @@ class TagOnlySigningContracts(unittest.TestCase):
 
     def setUp(self):
         self.mod = load()
-        self.text = (ROOT / ".github/workflows/windows-ffmpeg-validation.yml").read_text()
+        self.text = read_utf8(".github/workflows/windows-ffmpeg-validation.yml")
 
     def test_signing_markers_are_required_and_removal_fails_closed(self):
         for marker in self.mod.SIGNING_MARKERS:
@@ -1236,7 +1255,7 @@ class TagOnlySigningContracts(unittest.TestCase):
             self.mod.validate(self.text.replace(marker, "", 1))
 
     def test_dispatch_callers_never_pass_signing_inputs_or_secrets(self):
-        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        ci = read_utf8(".github/workflows/ci.yml")
         for token in ("sign_windows_release", "IRIS_WINDOWS_SIGN"):
             self.assertNotIn(token, ci)
 
@@ -1253,7 +1272,7 @@ class NativeEvidenceExportContracts(unittest.TestCase):
 
     def setUp(self):
         self.mod = load()
-        self.text = (ROOT / ".github/workflows/windows-ffmpeg-validation.yml").read_text()
+        self.text = read_utf8(".github/workflows/windows-ffmpeg-validation.yml")
 
     def test_expected_shape(self):
         shape = json.loads(subprocess.run(
