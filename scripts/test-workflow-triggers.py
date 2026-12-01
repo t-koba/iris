@@ -356,6 +356,18 @@ def linux_pristine_stage_order():
     )
 
 
+def windows_vcpkg_ninja_contract():
+    setup = "ilammy/msvc-dev-cmd"
+    restore = "./.github/actions/restore-runner-ninja"
+    parity = (root / ".github/workflows/parity-evidence.yml").read_text(encoding="utf-8")
+    for job, workflow in (("validate", win_validation), ("prototype", prototype), ("parity-windows", parity)):
+        uses = re.findall(r"(?m)^ {6}(?:- |  )uses: ([^\s#]+)", ci_job_block(job, workflow))
+        actions = [ref.split("@", 1)[0] for ref in uses]
+        if [action for action in actions if action in (setup, restore)] != [setup, restore]:
+            return False
+    return (root / restore / "action.yml").is_file()
+
+
 def windows_path_regression_contract():
     """Windows-only path tests must be named and executed exactly once in CI."""
     path_test = "normalize::normalize_tests::normalize_local_path_uses_the_native_separator -- --exact"
@@ -964,6 +976,7 @@ permissions:
         "workflow-contracts",
         "run: python3 scripts/test-workflow-triggers.py",
     ),
+    "Windows vcpkg jobs restore runner Ninja after MSVC setup": windows_vcpkg_ninja_contract(),
     "Windows path regressions execute exact Windows-only lib tests": windows_path_regression_contract(),
     "Pinned actionlint findings are baseline-compared without ignored rules": pinned_actionlint_contract(),
     "Product-CI macOS evidence comes from the exact production stage before its audit": (

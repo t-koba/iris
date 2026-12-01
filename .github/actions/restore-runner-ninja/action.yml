@@ -1,0 +1,21 @@
+name: Restore runner Ninja
+description: Restore the GitHub-hosted Windows runner's Ninja after MSVC setup.
+runs:
+  using: composite
+  steps:
+    - shell: pwsh
+      run: |
+        # MSVC setup can drop the runner's Chocolatey bin directory from PATH.
+        $bin = 'C:\ProgramData\chocolatey\bin'
+        $ninja = Join-Path $bin 'ninja.exe'
+        if (!(Test-Path -LiteralPath $ninja -PathType Leaf)) {
+          throw "Runner Ninja not found at $ninja"
+        }
+        $minimum = [version]'1.13.2'
+        $version = (& $ninja --version | Out-String).Trim()
+        $parsed = $null
+        if ($LASTEXITCODE -ne 0 -or -not [version]::TryParse($version, [ref]$parsed) -or $parsed -lt $minimum) {
+          throw "Expected Ninja >= $minimum at $ninja; --version returned '$version' (exit $LASTEXITCODE)"
+        }
+        Write-Host "Using runner Ninja $version at $ninja"
+        Add-Content -LiteralPath $env:GITHUB_PATH -Value $bin -Encoding utf8

@@ -128,6 +128,8 @@ jobs:
         with:
           arch: x64
 
+      - uses: ./.github/actions/restore-runner-ninja
+
       # The MSVC action exposes Visual Studio's bundled vcpkg by setting
       # VCPKG_ROOT. Restore the separately pinned checkout for all subsequent
       # assertion, vcpkg-rs, and native-build steps.

@@ -135,6 +135,8 @@ jobs:
         with:
           arch: x64
 
+      - uses: ./.github/actions/restore-runner-ninja
+
       - name: Restore isolated vcpkg root after MSVC setup
         shell: pwsh
         run: |
