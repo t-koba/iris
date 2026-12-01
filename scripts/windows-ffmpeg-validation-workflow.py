@@ -423,11 +423,11 @@ REQUIRED_MARKERS = (
     PRODUCT_EVIDENCE_MARKERS + PRODUCT_CLEANUP_MARKERS + SOURCE_BUNDLE_MARKERS
 ) + PRODUCT_ZIP_MARKERS + RELEASE_PACKAGE_MARKERS + SIGNING_MARKERS
 
-# Only these exact action refs may appear in the validation workflow. The
-# trailing `# version` text on a `uses:` line is documentation, not part of the
-# ref; GitHub executes the immutable SHA. Mutable tags and branch names are
-# forbidden on the release path, so the closed allowlist names SHAs only.
+# Only these exact third-party action refs and reviewed local composite actions
+# may appear in the validation workflow. Third-party refs are immutable SHAs;
+# the local action is bound by the exact checked-out source revision.
 ALLOWED_ACTIONS = frozenset((
+    "./.github/actions/restore-runner-ninja",
     "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
     "ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756",
     "dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc",

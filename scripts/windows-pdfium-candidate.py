@@ -30,6 +30,7 @@ import urllib.parse
 import urllib.request
 
 sys.dont_write_bytecode = True
+from pdfium_smoke import RUNTIME_ENV, require_runtime
 
 # Immutable opt-in pins. These are GitHub's reported digests for the immutable
 # release; the shipped chromium/8138 pin is deliberately not derived from them.
@@ -62,8 +63,6 @@ MAX_RUSTC_DLLS = 64
 MAX_SMOKE_OUTPUT_CHARS = 200_000
 SMOKE_ERROR_TAIL_CHARS = 2000
 LATENCY_RECORDS = 5
-RUNTIME_ENV = "IRIS_PDFIUM_REQUIRE_LIBRARY"
-MAX_RUNTIME_PATH_CHARS = 4096
 MAX_EVIDENCE_BYTES = 20_000
 SCOPE_NOTE = (
     "version-candidate validation only; no security-fix claim, no "
@@ -406,15 +405,10 @@ def parse_preview_records(output, required_library):
             f"expected {LATENCY_RECORDS} PREVIEW_LATENCY records, got {latency}")
     require(len(runtimes) == 1,
             f"expected exactly one PREVIEW_PDFIUM_RUNTIME record, got {len(runtimes)}")
-    runtime = runtimes[0]
-    require(runtime.get("required") is True,
-            "PREVIEW_PDFIUM_RUNTIME record did not require the staged library")
-    runtime_path = runtime.get("path")
-    require(isinstance(runtime_path, str) and 0 < len(runtime_path) <= MAX_RUNTIME_PATH_CHARS,
-            "PREVIEW_PDFIUM_RUNTIME record has no bounded library path")
-    require(Path(runtime_path).is_absolute(), "PDFium runtime path is not absolute")
-    require(Path(runtime_path).resolve() == Path(required_library).resolve(),
-            "PDFium runtime library is not the staged candidate")
+    try:
+        require_runtime(runtimes[0], Path(required_library))
+    except ValueError as exc:
+        raise CandidateError(str(exc)) from exc
     return {"status": "pass", "passed": True, "correctness_records": 1,
             "latency_records": latency, "runtime_records": 1}
 
@@ -433,7 +427,7 @@ def run_smoke(stage, corpus, system_dirs, *, runner=subprocess.run):
     # otherwise a duplicate entry could reintroduce build or vcpkg directories.
     # The attestation token is not needed by the smoke and must never reach it.
     env = {key: value for key, value in os.environ.items()
-           if key.upper() not in ("PATH", "GH_TOKEN", RUNTIME_ENV.upper())}
+           if key.upper() not in ("PATH", "GH_TOKEN", "GITHUB_TOKEN", RUNTIME_ENV.upper())}
     env["PATH"] = os.pathsep.join([str(stage)] + [str(path) for path in system_dirs])
     required_library = stage / "pdfium.dll"
     env[RUNTIME_ENV] = str(required_library)

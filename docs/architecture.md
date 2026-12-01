@@ -175,6 +175,8 @@ CVE-2026-130976 について、初期の外部要約は `cpdf_nametree.cpp` の 
 
 正確なリビジョンの CI は、`IRIS_PDFIUM_PROFILE=8179` のオプトイン staging 経路で 8179 候補を取得し、本番と同じサイズ・SHA-256・attestation（`gh attestation verify`）ゲートと、ステージしたライブラリを配置した環境でのネイティブ PDF プレビュー・スモークテストで検証します。スモークテストは PNG/JPEG 出力と寸法に加え、`IRIS_PDFIUM_REQUIRE_LIBRARY` で指定したステージ済みライブラリが実際に読み込まれたことを確認します。Linux と Windows の両候補スモークは、一致する `PREVIEW_PDFIUM_RUNTIME` 記録がなければ失敗します。通常のローダーのフォールバックは変更しません。この検証は旧ビルドとの同等性（parity）やリリース準備の完了を意味するものではありません。
 
+`chromium/8193` は別の未出荷候補です。出荷設定とは独立した[手動の PDF プレビュー互換性ゲート](development.md#pdfium-8193-候補の検証)で検証します。
+
 Windows x64 でも、CI の Windows ランナー呼び出しに限り `scripts/windows-pdfium-candidate.py` によるオプトイン検証を行います。このヘルパーは 4,046,589 bytes / sha256 `836a77c9053f624839c66010cddea7b675628a36b8831d2330178bb169d241b6` のアセットと 18,083 bytes / sha256 `f9d4bb0be84c30c98b98b2550ed2f81efc4024cd172511a5e786163c9ae8deb6` の attestation バンドルに対して本番と同じサイズ・SHA-256・`gh attestation verify` ゲートを通し、隔離した候補ディレクトリでビルド済み `preview_corpus_smoke.exe` を使うネイティブ PDF プレビューのスモークテストを実行し、`IRIS_PDFIUM_REQUIRE_LIBRARY` でステージ済み候補だけを読み込むよう制限して属性を確認します。出荷ピンは `chromium/8138` のままで、これは通常の依存更新候補の検証であり、旧ビルドとの同等性（parity）やリリース準備の完了を意味するものではありません。
 
 ### コピーと移動

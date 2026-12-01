@@ -22,6 +22,7 @@ spec = importlib.util.spec_from_file_location(
     "windows_pdfium_candidate", ROOT / "scripts/windows-pdfium-candidate.py")
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
+from pdfium_smoke import MAX_RUNTIME_PATH_CHARS
 
 DEFAULT_FILES = {
     "bin/pdfium.dll": b"candidate-pdfium-bytes",
@@ -247,7 +248,9 @@ class PreviewContracts(unittest.TestCase):
     def test_strict_correctness_record_parsing(self):
         good = json.dumps({"record": "iris.preview_correctness.v1", "passed": True})
         latency = json.dumps({"record": "iris.preview_latency.v1", "passed": True})
-        staged = Path(tempfile.gettempdir()) / "iris-pdfium-staged.dll"
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        staged = root / "iris-pdfium-staged.dll"
+        staged.touch()
         runtime = self.runtime_line(staged)
         valid = ("noise\nPREVIEW_CORRECTNESS " + good + "\n"
                  + ("PREVIEW_LATENCY " + latency + "\n") * 5 + runtime)
@@ -273,12 +276,15 @@ class PreviewContracts(unittest.TestCase):
         latency = json.dumps({"record": "iris.preview_latency.v1", "passed": True})
         base = (f"PREVIEW_CORRECTNESS {good}\n"
                 + (f"PREVIEW_LATENCY {latency}\n" * 5))
-        staged = Path(tempfile.gettempdir()) / "iris-pdfium-staged.dll"
-        other = Path(tempfile.gettempdir()) / "iris-pdfium-not-staged.dll"
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        staged = root / "iris-pdfium-staged.dll"
+        staged.touch()
+        other = root / "iris-pdfium-not-staged.dll"
+        other.touch()
         matching = self.runtime_line(staged)
         self.assertEqual(
             mod.parse_preview_records(base + matching, staged)["runtime_records"], 1)
-        oversized = Path(tempfile.gettempdir()) / ("x" * (mod.MAX_RUNTIME_PATH_CHARS + 1))
+        oversized = Path(tempfile.gettempdir()) / ("x" * (MAX_RUNTIME_PATH_CHARS + 1))
         for record, message in (
             (self.runtime_line(other), "not the staged candidate"),
             (self.runtime_line(staged, required=False), "did not require"),
@@ -389,6 +395,7 @@ class PreviewContracts(unittest.TestCase):
             corpus = root / "corpus"
             corpus.mkdir()
             (stage / "preview_corpus_smoke.exe").write_bytes(b"smoke")
+            (stage / "pdfium.dll").touch()
             seen = {}
 
             def runner(args, **kwargs):

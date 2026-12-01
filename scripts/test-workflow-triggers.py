@@ -365,7 +365,25 @@ def windows_vcpkg_ninja_contract():
         actions = [ref.split("@", 1)[0] for ref in uses]
         if [action for action in actions if action in (setup, restore)] != [setup, restore]:
             return False
-    return (root / restore / "action.yml").is_file()
+    action_path = root / restore / "action.yml"
+    if not action_path.is_file():
+        return False
+    action = action_path.read_text(encoding="utf-8")
+    markers = (
+        "using: composite",
+        "shell: pwsh",
+        r"$bin = 'C:\ProgramData\chocolatey\bin'",
+        "$ninja = Join-Path $bin 'ninja.exe'",
+        "$minimum = [version]'1.13.2'",
+        "--version",
+        "$LASTEXITCODE -ne 0",
+        "[version]::TryParse($version, [ref]$parsed)",
+        "$parsed -lt $minimum",
+        "Add-Content -LiteralPath $env:GITHUB_PATH -Value $bin -Encoding utf8",
+    )
+    return all(marker in action for marker in markers) and action.index(
+        "$parsed -lt $minimum"
+    ) < action.index("Add-Content -LiteralPath $env:GITHUB_PATH")
 
 
 def windows_path_regression_contract():
@@ -732,6 +750,28 @@ def pdfium_8193_probe_contract():
     )
 
 
+def pdfium_8193_compatibility_contract():
+    job = ci_job_block("pdfium-8193-compatibility")
+    return (
+        job.startswith("  pdfium-8193-compatibility:\n"
+                       "    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu'\n")
+        and job.count("if: hashFiles('pdfium-8193-compatibility.request') != ''") == 4
+        and "os: [ubuntu-latest, windows-2022]" in job
+        and "runs-on: ${{ matrix.os }}" in job
+        and "ref: ${{ github.sha }}" in job
+        and "persist-credentials: false" in job
+        and "attestations: read" in job
+        and "actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6" in job
+        and "python-version: '3.13'" in job
+        and "--no-default-features --features pdf --example pdf_thumbnail_smoke --locked" in job
+        and "python3 scripts/pdfium-8193-compatibility.py --request pdfium-8193-compatibility.request --smoke-dir target/release/examples" in job
+        and "validate_pdfium_8193" not in ci
+        and ci.count("scripts/pdfium-8193-compatibility.py") == 1
+        and "validate_pdfium_8193" not in release + win_validation
+        and not any(token in job for token in ("upload-artifact", "IRIS_PDFIUM_PROFILE", "publish", "sudo"))
+    )
+
+
 checks = {
     "Final macOS installer trust runs before publication and is offline-tested": (
         release.count(installer_verify) == 1 and release.count(installer_check) == 1
@@ -1036,7 +1076,9 @@ permissions:
     "CI manual, pull-request, and scheduled triggers": all(
         trigger in ci for trigger in ("  workflow_dispatch:\n", "  pull_request:\n", "  schedule:\n")
     ),
-    "CI dispatch input opts in to the unshipped PDFium candidate": ci_triggers == """  push:
+    "PDFium 8193 runtime compatibility requires explicit dispatch and retains no artifacts":
+        pdfium_8193_compatibility_contract(),
+    "CI dispatch inputs opt in to unshipped PDFium candidates": ci_triggers == """  push:
     branches-ignore:
       - mizu
     tags:

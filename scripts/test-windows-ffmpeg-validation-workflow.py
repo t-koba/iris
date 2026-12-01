@@ -20,6 +20,7 @@ PINNED_TOOLCHAIN = ("dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f158
 PINNED_UPLOAD = ("actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 "
                  "# v4")
 PINNED_ACTION_REFS = (PINNED_CHECKOUT, PINNED_MSVC, PINNED_TOOLCHAIN, PINNED_UPLOAD)
+REVIEWED_LOCAL_ACTION = "./.github/actions/restore-runner-ninja"
 MUTABLE_ACTION_REFS = (
     "actions/checkout@v4",
     "ilammy/msvc-dev-cmd@v1",
@@ -97,7 +98,8 @@ class WorkflowContracts(unittest.TestCase):
         shape = json.loads(r.stdout)
         self.assertEqual(shape["triggers"], ["workflow_call"])
         self.assertEqual(
-            set(shape["allowed_actions"]), {ref_of(ref) for ref in PINNED_ACTION_REFS})
+            set(shape["allowed_actions"]),
+            {ref_of(ref) for ref in PINNED_ACTION_REFS} | {REVIEWED_LOCAL_ACTION})
         self.assertTrue(set(MUTABLE_ACTION_REFS) <= set(shape["forbidden_markers"]))
         for marker in self.mod.ATTESTATION_MARKERS:
             self.assertIn(marker, shape["required_markers"])
@@ -136,7 +138,7 @@ class WorkflowContracts(unittest.TestCase):
         checks = self.mod.validate(self.text)
         self.assertEqual(checks["actions"], [
             ref_of(PINNED_CHECKOUT), ref_of(PINNED_CHECKOUT),
-            ref_of(PINNED_MSVC), ref_of(PINNED_TOOLCHAIN),
+            ref_of(PINNED_MSVC), REVIEWED_LOCAL_ACTION, ref_of(PINNED_TOOLCHAIN),
             ref_of(PINNED_UPLOAD), ref_of(PINNED_UPLOAD), ref_of(PINNED_UPLOAD),
         ])
         for ref in PINNED_ACTION_REFS:

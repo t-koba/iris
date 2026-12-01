@@ -56,6 +56,10 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: python3 scripts/test-pdfium-8193-provenance-probe.py
 
+      - name: PDFium 8193 compatibility gate offline regression
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 scripts/test-pdfium-8193-compatibility.py
+
       - name: Release parity gate offline
         if: matrix.os == 'ubuntu-latest'
         run: python3 scripts/test-release-parity.py
@@ -568,6 +572,43 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/pdfium-8193-provenance-probe.py
+
+  pdfium-8193-compatibility:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        if: hashFiles('pdfium-8193-compatibility.request') != ''
+        with:
+          toolchain: 1.99.0
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        if: hashFiles('pdfium-8193-compatibility.request') != ''
+        with:
+          python-version: '3.13'
+
+      - name: Build Iris PDF preview smoke
+        if: hashFiles('pdfium-8193-compatibility.request') != ''
+        run: cargo build --release -p iris-thumb-preview --no-default-features --features pdf --example pdf_thumbnail_smoke --locked
+
+      - name: Verify and smoke the opted-in PDFium 8193 candidate
+        if: hashFiles('pdfium-8193-compatibility.request') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/pdfium-8193-compatibility.py --request pdfium-8193-compatibility.request --smoke-dir target/release/examples
 
   windows-minimal:
     runs-on: windows-latest

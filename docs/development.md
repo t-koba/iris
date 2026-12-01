@@ -41,6 +41,14 @@ cargo test --workspace
 IRIS_SNAPSHOT_UPDATE=1 cargo test -p iris-ui-shell --test integration_smoke
 ```
 
+### PDFium 8193 候補の検証
+
+未出荷の `chromium/8193` を検証するときは、正確な `mizu` 公開ヘッドで一時ファイル `pdfium-8193-compatibility.request` に `8193` を書き、CI を手動実行します。対象ジョブはこのファイルがある場合に限って Linux x64 と Windows x64 で動きます。検証後に一時ファイルを削除し、別の通常スナップショットとして公開します。出荷ピンは `chromium/8138` のままで、既存の 8179 検証も引き続き使えます。
+
+各ジョブはアーカイブの固定サイズ・SHA-256 と発行者の GitHub attestation を確認してから、一時ディレクトリに候補ライブラリだけを取り出します。トークンを渡さずに Iris の実際の PDF プレビュー処理を実行し、ステージしたライブラリの読み込み、白黒のコントラスト、ソフトマスクによる合成を確認します。アーカイブやネイティブファイルは保存せず、ログに出力する JSON は 4 KiB 以下です。`preview.fixtures` の寸法とデコード後の RGB の SHA-256 は比較用で、ハッシュの一致は合格条件ではありません。手元で既存の検証済みランタイムと比べるには、対応するライブラリを `IRIS_PDFIUM_REQUIRE_LIBRARY` に指定し、そのディレクトリで `pdf_thumbnail_smoke --compatibility` を実行します。
+
+別の provenance probe は引き続きアーカイブを展開しません。GitHub API の attestation には手動指定した PDFium ブランチと V8 の入力が含まれません。候補の結果はこの 2 つの合成 PDF の互換性に限られ、リリース準備の完了や既存ビルドとの同等性を示しません。
+
 ### テスト用の共通部品
 
 テストの補助は一か所にまとめています。新しいテストでは同じものを書かずにこれを使ってください。
