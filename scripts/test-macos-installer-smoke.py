@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 import tempfile
@@ -39,6 +40,19 @@ class InstallerSmokeTests(unittest.TestCase):
 
     def run_rehearsal(self):
         smoke.rehearse(self.pkg, self.work, self.report, 30)
+
+    def test_shasum_output_from_package_directory_binds_by_basename(self):
+        if shutil.which("shasum") is None:
+            self.skipTest("shasum is only needed on the macOS package runner")
+        result = subprocess.run(
+            ["shasum", "-a", "256", self.pkg.name], cwd=self.pkg.parent,
+            check=True, capture_output=True, text=True, encoding="ascii",
+        )
+        checksum = self.pkg.with_suffix(".pkg.sha256")
+        checksum.write_text(result.stdout, encoding="ascii")
+        smoke.bind_package(self.pkg, self.report)
+        self.assertEqual(result.stdout, f"{self.digest}  {smoke.PKG_NAME}\n")
+        self.assertEqual(self.report["pkg_sha256"], self.digest)
 
     def test_changed_package_never_reaches_install(self):
         self.pkg.write_bytes(b"different installer fixture")
@@ -280,7 +294,7 @@ class PreTagWorkflowContracts(unittest.TestCase):
         package_step = validation.split("      - name: Audit pinned production package\n", 1)[1].split(
             "      - name: Validate pinned candidate\n", 1
         )[0]
-        checksum = "shasum -a 256 dist/macos/Iris-macos.pkg > dist/macos/Iris-macos.pkg.sha256"
+        checksum = "(cd dist/macos && shasum -a 256 Iris-macos.pkg > Iris-macos.pkg.sha256)"
         smoke = "python3 scripts/macos-installer-smoke.py --pkg dist/macos/Iris-macos.pkg --output audit/macos-installer-smoke.json"
         self.assertLess(package_step.index("./scripts/package-macos-app.sh"), package_step.index(checksum))
         self.assertLess(package_step.index(checksum), package_step.index(smoke))

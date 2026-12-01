@@ -80,7 +80,7 @@ jobs:
           python3 scripts/posix-native-evidence.py generate --platform macos --stage dist/macos --mapping packaging/native-evidence/macos-mapping.json --output audit/native-evidence/macos-product.json --report audit/native-evidence/macos-product-review.json
           python3 scripts/release-audit.py macos --output audit/macos-product.json --native-evidence audit/native-evidence/macos-product.json --require-native-evidence
           python3 scripts/macos-app-zip-smoke.py verify --zip dist/macos/Iris-macos.zip --mode unsigned --output audit/macos-app-zip-smoke.json
-          shasum -a 256 dist/macos/Iris-macos.pkg > dist/macos/Iris-macos.pkg.sha256
+          (cd dist/macos && shasum -a 256 Iris-macos.pkg > Iris-macos.pkg.sha256)
           python3 scripts/macos-installer-smoke.py --pkg dist/macos/Iris-macos.pkg --output audit/macos-installer-smoke.json
       - name: Validate pinned candidate
         # Run after a baseline failure when candidate prerequisites passed;
