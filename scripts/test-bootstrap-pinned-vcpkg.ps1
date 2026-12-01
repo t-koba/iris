@@ -151,5 +151,20 @@ internal static class VcpkgFixture
     }
     if ($requestStubInstalled) { Remove-Item Function:\global:Invoke-WebRequest -ErrorAction SilentlyContinue }
     Remove-Variable IrisVcpkgFallbackSource, IrisVcpkgFallbackUri, IrisVcpkgFallbackMode, IrisVcpkgFallbackRequests -Scope Global -ErrorAction SilentlyContinue
-    if (Test-Path -LiteralPath $testRoot) { Remove-Item -LiteralPath $testRoot -Recurse -Force }
+    for ($attempt = 1; $attempt -le 5 -and (Test-Path -LiteralPath $testRoot); $attempt++) {
+        try {
+            Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction Stop
+        } catch {
+            if (!(Test-Path -LiteralPath $testRoot)) { break }
+            if ($attempt -eq 5) { throw }
+            Start-Sleep -Milliseconds (100 * $attempt)
+            continue
+        }
+        if (Test-Path -LiteralPath $testRoot) {
+            if ($attempt -eq 5) {
+                throw 'could not remove synthetic vcpkg test root after 5 attempts'
+            }
+            Start-Sleep -Milliseconds (100 * $attempt)
+        }
+    }
 }
