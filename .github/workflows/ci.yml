@@ -48,6 +48,20 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: python3 scripts/test-workflow-triggers.py
 
+      - name: FFmpeg source probe offline regression
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 scripts/test-ffmpeg-source-probe.py
+
+      # Keep the marker only in the one-shot probe snapshot; remove it afterward.
+      - name: Verify opted-in FFmpeg source candidate
+        if: >-
+          matrix.os == 'ubuntu-latest' &&
+          github.event_name == 'workflow_dispatch' &&
+          github.ref == 'refs/heads/mizu' &&
+          hashFiles('ffmpeg-source-probe.request') != ''
+        timeout-minutes: 5
+        run: python3 scripts/ffmpeg-source-probe.py --request ffmpeg-source-probe.request
+
       - name: Release parity gate offline
         if: matrix.os == 'ubuntu-latest'
         run: python3 scripts/test-release-parity.py

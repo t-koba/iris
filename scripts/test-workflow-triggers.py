@@ -5,7 +5,6 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 import re
 import subprocess
-from textwrap import dedent
 
 root = Path(__file__).resolve().parents[1]
 ci = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
@@ -626,10 +625,35 @@ def windows_release_export_mutation_regression():
 
 
 def ffmpeg_source_probe_contract():
-    # Allow only the pinned checkout and inline probe: no extra triggers, jobs,
-    # permission overrides, or upload steps. As above, no YAML dependency.
-    probe = re.fullmatch(
-        r"""name: [^\n]+
+    # The only CI invocation is in the existing test matrix, after checkout.
+    # Match the entire step so a bypass, broader trigger, or extra retention can't slip in.
+    name = "Verify opted-in FFmpeg source candidate"
+    job = ci_job_block("test")
+    step = ci_step_block(name, "test")
+    command = "python3 scripts/ffmpeg-source-probe.py"
+    checkout = re.search(
+        r"(?m)^      - uses: actions/checkout@[0-9a-f]{40}[^\n]*\n"
+        r"        with:\n          persist-credentials: false\n\n(?=      - )", job,
+    )  # No ref override: checkout uses the dispatch event's SHA.
+    return (
+        ci_matrix_job_has("test", "os: [ubuntu-latest, macos-latest]")
+        and checkout is not None and step and checkout.end() <= job.index(step)
+        and ci.count(command) == 1
+        and step == f"""      - name: {name}
+        if: >-
+          matrix.os == 'ubuntu-latest' &&
+          github.event_name == 'workflow_dispatch' &&
+          github.ref == 'refs/heads/mizu' &&
+          hashFiles('ffmpeg-source-probe.request') != ''
+        timeout-minutes: 5
+        run: {command} --request ffmpeg-source-probe.request
+
+"""
+        and "        run: python3 scripts/test-ffmpeg-source-probe.py\n" in job
+        and "actions/upload-artifact@" not in job
+        # Standalone remains dispatch-only, read-only, exact-SHA and log-only.
+        and re.fullmatch(
+            r"""name: [^\n]+
 
 (?:#[^\n]+\n)*on:
   workflow_dispatch:
@@ -647,43 +671,11 @@ jobs:
           ref: \$\{\{ github\.sha \}\}
           persist-credentials: false
       - name: Verify upstream candidate
-        shell: bash
-        run: \|
-          exec python3 - <<'PY'
-((?: {10}[^\n]+\n|\n)+)          PY
+        run: python3 scripts/ffmpeg-source-probe\.py
 """,
-        source_probe,
+            source_probe,
+        )
     )
-    if not probe:
-        return False
-    script = dedent(probe[1])
-    compile(script, "ffmpeg-source-probe.yml", "exec")
-    lines = {line.strip() for line in script.splitlines()}
-    return all(line in lines for line in (
-        'version = "8.1.4"',
-        'url = f"https://ffmpeg.org/releases/ffmpeg-{version}.tar.xz"',
-        '"curl", "--disable", "--fail", "--silent", "--show-error",',
-        '"--proto", "=https", "--proto-redir", "=https",',
-        '"--connect-timeout", "10", "--max-time", "60",',
-        '"--max-filesize", str(max_bytes), "--output", path, "--", url,',
-        'fetch(url, archive, 32 * 1024 * 1024)',
-        'fetch(url + ".asc", signature, 64 * 1024)',
-        'fetch(policy["key_url"], key, 64 * 1024)',
-        'with TemporaryDirectory(',
-        'prefix="ffmpeg-source-probe-", dir=os.environ["RUNNER_TEMP"],',
-        'work = Path(directory)',
-        'verifier = runpy.run_path("scripts/linux-ffmpeg.py")',
-        'policy = verifier["POLICY"]',
-        '[*gpg, "--status-fd", "1", "--verify", signature, archive],',
-        'verifier["signature"](status)',
-        '"url": url,',
-        '"signature_url": url + ".asc",',
-        '"key_url": policy["key_url"],',
-        '"sha256": verifier["digest"](archive),',
-        '"bytes": archive.stat().st_size,',
-        '"signature_verified": verified,',
-        '"fingerprint": policy["fingerprint"],',
-    ))
 
 
 checks = {
@@ -803,7 +795,7 @@ checks = {
   workflow_call:
 """ in linux
     and all(trigger not in linux for trigger in ("  workflow_dispatch:", "  pull_request:", "  push:")),
-    "FFmpeg source probe is manual, bounded, read only, and reports verified candidate evidence": (
+    "FFmpeg source probe uses the same report-only script in opt-in CI and the manual fallback": (
         ffmpeg_source_probe_contract()
     ),
     "Media Foundation probe resolves runner temp from a step, not job-level context": (
