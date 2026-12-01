@@ -12,6 +12,7 @@ use crate::state::{
     CacheEncryptionPolicy, DialogState, NotificationSeverity, SettingsSection,
 };
 use iced::Task;
+use std::path::PathBuf;
 
 pub fn handle(state: &mut AppState, message: SettingsMessage) -> Task<Message> {
     match message {
@@ -71,8 +72,16 @@ pub fn handle(state: &mut AppState, message: SettingsMessage) -> Task<Message> {
         }
         SettingsMessage::ClearCache => clear_cache(state),
         SettingsMessage::CacheClearCompleted(result) => cache_clear_completed(state, result),
-        SettingsMessage::OpenLogFolder => open_log_folder(),
-        SettingsMessage::OpenLogFolderCompleted(result) => open_log_folder_completed(state, result),
+        SettingsMessage::OpenLogFolder => open_log_folder(crate::observability::log_dir),
+        SettingsMessage::OpenLogFolderCompleted {
+            result,
+            failure_title,
+        } => {
+            if let Err(error) = result {
+                state.add_notification(NotificationSeverity::Error, failure_title, error, vec![]);
+            }
+            Task::none()
+        }
     }
 }
 
@@ -358,73 +367,60 @@ pub fn cache_clear_completed(state: &mut AppState, result: Result<(), String>) -
     }
 }
 
-async fn ensure_log_directory(
-    dir: Option<std::path::PathBuf>,
-    unavailable_message: String,
-) -> Result<std::path::PathBuf, String> {
-    let dir = dir.ok_or(unavailable_message)?;
-    tokio::fs::create_dir_all(&dir)
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(dir)
-}
-
-fn open_log_folder_future(
-    log_dir: impl FnOnce() -> Option<std::path::PathBuf> + Send + 'static,
-) -> impl std::future::Future<Output = Result<(), String>> + Send + 'static {
+fn open_log_folder(log_dir: impl FnOnce() -> Option<PathBuf> + Send + 'static) -> Task<Message> {
+    let failure_title = tr("notification-open-log-folder-failed-title");
     let unavailable_message = tr("notification-open-log-folder-unavailable-body");
-    async move {
-        let dir = ensure_log_directory(log_dir(), unavailable_message).await?;
-        open::that(dir).map_err(|error| error.to_string())
-    }
-}
-
-fn open_log_folder() -> Task<Message> {
     Task::perform(
-        open_log_folder_future(crate::observability::log_dir),
-        |result| SettingsMessage::OpenLogFolderCompleted(result).into(),
+        async move {
+            let dir = log_dir().ok_or(unavailable_message)?;
+            tokio::fs::create_dir_all(&dir)
+                .await
+                .map_err(|error| error.to_string())?;
+            open::that(dir).map_err(|error| error.to_string())
+        },
+        move |result| {
+            SettingsMessage::OpenLogFolderCompleted {
+                result,
+                failure_title,
+            }
+            .into()
+        },
     )
-}
-
-fn open_log_folder_completed(state: &mut AppState, result: Result<(), String>) -> Task<Message> {
-    if let Err(error) = result {
-        state.add_notification(
-            NotificationSeverity::Error,
-            tr("notification-open-log-folder-failed-title"),
-            error,
-            vec![],
-        );
-    }
-
-    Task::none()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iced::futures::StreamExt;
 
-    #[test]
-    fn log_folder_future_captures_ui_locale_before_worker_handoff() {
-        for (ui_locale, worker_locale) in [("en", "ja"), ("ja", "en")] {
-            crate::i18n::initialize(Some(ui_locale));
-            let expected = tr("notification-open-log-folder-unavailable-body");
-            let future = open_log_folder_future(|| None);
-            let (error, worker_locale_message) = std::thread::spawn(move || {
-                crate::i18n::initialize(Some(worker_locale));
-                let worker_locale_message = tr("notification-open-log-folder-unavailable-body");
-                let error = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("worker runtime")
-                    .block_on(future)
-                    .expect_err("missing log directory");
-                (error, worker_locale_message)
-            })
-            .join()
-            .expect("worker");
-            assert_eq!(error, expected);
-            assert_ne!(error, worker_locale_message);
-        }
-        crate::i18n::initialize(None);
+    #[tokio::test]
+    async fn open_log_folder_failure_keeps_notification_in_launch_locale() {
+        crate::i18n::initialize(Some("ja"));
+        let expected_title = tr("notification-open-log-folder-failed-title");
+        let expected_body = tr("notification-open-log-folder-unavailable-body");
+        let task = open_log_folder(|| None);
+
+        crate::i18n::initialize(Some("en"));
+        assert_ne!(
+            expected_title,
+            tr("notification-open-log-folder-failed-title")
+        );
+        assert_ne!(
+            expected_body,
+            tr("notification-open-log-folder-unavailable-body")
+        );
+        let mut stream = iced_runtime::task::into_stream(task).expect("open log folder task");
+        let Some(iced_runtime::Action::Output(completion)) = stream.next().await else {
+            panic!("expected open log folder completion");
+        };
+        let mut state = AppState::default();
+        let _ = crate::update::update(&mut state, completion);
+
+        assert_eq!(state.notifications.len(), 1);
+        let notification = &state.notifications[0];
+        assert_eq!(notification.title, expected_title);
+        assert_eq!(notification.message, expected_body);
+        assert_eq!(notification.severity, NotificationSeverity::Error);
+        assert!(notification.actions.is_empty());
     }
 }

@@ -174,7 +174,10 @@ pub enum SettingsMessage {
     ClearCache,
     CacheClearCompleted(Result<(), String>),
     OpenLogFolder,
-    OpenLogFolderCompleted(Result<(), String>),
+    OpenLogFolderCompleted {
+        result: Result<(), String>,
+        failure_title: String,
+    },
 }
 
 #[derive(Debug, Clone)]
