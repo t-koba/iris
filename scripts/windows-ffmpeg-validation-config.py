@@ -47,7 +47,7 @@ FORBIDDEN_FEATURES = ("gpl", "version3", "nonfree")
 
 
 def read_json(relative):
-    return json.loads((ROOT / relative).read_text())
+    return json.loads((ROOT / relative).read_text(encoding="utf-8"))
 
 
 def sha256_file(relative):
@@ -101,7 +101,7 @@ def validate_triplet(text):
 
 def read_dll_allowlist(relative):
     entries = []
-    for line in (ROOT / relative).read_text().splitlines():
+    for line in (ROOT / relative).read_text(encoding="utf-8").splitlines():
         value = line.split("#", 1)[0].strip().lower()
         if not value:
             continue
@@ -223,7 +223,7 @@ def build():
     manifest = read_json("packaging/windows/validation/vcpkg.json")
     configuration = read_json("packaging/windows/validation/vcpkg-configuration.json")
     triplet_path = "packaging/windows/validation/triplets/%s.cmake" % TRIPLET
-    triplet = (ROOT / triplet_path).read_text()
+    triplet = (ROOT / triplet_path).read_text(encoding="utf-8")
 
     validate_manifest(manifest)
     validate_configuration(configuration)
@@ -241,12 +241,12 @@ def build():
         require(feature not in FORBIDDEN_FEATURES, "forbidden feature selected")
 
     validate_release_wiring(
-        (ROOT / ".github/workflows/release.yml").read_text(),
-        (ROOT / "scripts/package-windows.ps1").read_text(),
-        (ROOT / "scripts/release-audit.py").read_text(),
+        (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"),
+        (ROOT / "scripts/package-windows.ps1").read_text(encoding="utf-8"),
+        (ROOT / "scripts/release-audit.py").read_text(encoding="utf-8"),
         read_json("scripts/release-policy.json"),
-        (ROOT / ".github/workflows/ci.yml").read_text(),
-        (ROOT / ".github/workflows/windows-ffmpeg-validation.yml").read_text(),
+        (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"),
+        (ROOT / ".github/workflows/windows-ffmpeg-validation.yml").read_text(encoding="utf-8"),
     )
 
     return dict(

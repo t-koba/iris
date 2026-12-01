@@ -8,12 +8,27 @@ import json
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("vc", ROOT / "scripts/windows-ffmpeg-validation-config.py")
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
+
+
+class EncodingContracts(unittest.TestCase):
+    def test_build_uses_utf8_independent_of_windows_locale(self):
+        read_text = Path.read_text
+
+        def cp1252_default(path, *args, **kwargs):
+            if "encoding" not in kwargs and not args:
+                kwargs["encoding"] = "cp1252"
+            return read_text(path, *args, **kwargs)
+
+        with patch.object(Path, "read_text", cp1252_default):
+            evidence = mod.build()
+        self.assertEqual(evidence["release_variant"], "product")
 
 
 class ManifestContracts(unittest.TestCase):
@@ -90,7 +105,7 @@ class ConfigurationContracts(unittest.TestCase):
 
 class TripletContracts(unittest.TestCase):
     def test_triplet_is_dynamic_x64_fail_closed(self):
-        text = (ROOT / "packaging/windows/validation/triplets/x64-windows-iris-dynamic.cmake").read_text()
+        text = (ROOT / "packaging/windows/validation/triplets/x64-windows-iris-dynamic.cmake").read_text(encoding="utf-8")
         self.assertTrue(mod.validate_triplet(text))
 
     def test_triplet_rejects_static_crt(self):
@@ -200,8 +215,8 @@ class CompositionContracts(unittest.TestCase):
 
 class PackagingHoldContracts(unittest.TestCase):
     def test_release_hold_requires_inventory_packager(self):
-        cfg = (ROOT / "scripts/windows-ffmpeg-validation-config.py").read_text()
-        pkg = (ROOT / "scripts/package-windows.ps1").read_text()
+        cfg = (ROOT / "scripts/windows-ffmpeg-validation-config.py").read_text(encoding="utf-8")
+        pkg = (ROOT / "scripts/package-windows.ps1").read_text(encoding="utf-8")
         self.assertIn("package-windows.ps1 must consume the bounded exact-SHA product inventory", cfg)
         self.assertIn("package-windows.ps1 must not rebuild a reduced feature variant", cfg)
         for token in ("IRIS_PRODUCT_STAGE", "IRIS_PRODUCT_INVENTORY", "IRIS_PRODUCT_ZIP",
@@ -214,12 +229,12 @@ class PackagingHoldContracts(unittest.TestCase):
 class ReleaseWiringContracts(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.release = (ROOT / ".github/workflows/release.yml").read_text()
-        cls.package = (ROOT / "scripts/package-windows.ps1").read_text()
-        cls.audit = (ROOT / "scripts/release-audit.py").read_text()
+        cls.release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        cls.package = (ROOT / "scripts/package-windows.ps1").read_text(encoding="utf-8")
+        cls.audit = (ROOT / "scripts/release-audit.py").read_text(encoding="utf-8")
         cls.policy = mod.read_json("scripts/release-policy.json")
-        cls.ci = (ROOT / ".github/workflows/ci.yml").read_text()
-        cls.validation = (ROOT / ".github/workflows/windows-ffmpeg-validation.yml").read_text()
+        cls.ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        cls.validation = (ROOT / ".github/workflows/windows-ffmpeg-validation.yml").read_text(encoding="utf-8")
 
     def validate(self, **overrides):
         values = dict(release=self.release, package=self.package, audit=self.audit,
@@ -386,13 +401,13 @@ class ReleaseWiringContracts(unittest.TestCase):
 
 class WiringContracts(unittest.TestCase):
     def test_validator_and_contract_wired_into_ci(self):
-        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         self.assertIn("python3 scripts/windows-ffmpeg-validation-config.py", ci)
         self.assertIn("python3 scripts/test-windows-ffmpeg-validation-config.py", ci)
 
     def test_source_bundle_gate_wired_into_ci_and_validation(self):
-        ci = (ROOT / ".github/workflows/ci.yml").read_text()
-        workflow = (ROOT / ".github/workflows/windows-ffmpeg-validation.yml").read_text()
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        workflow = (ROOT / ".github/workflows/windows-ffmpeg-validation.yml").read_text(encoding="utf-8")
         gate = "python3 scripts/test-windows-release-source-bundle.py"
         self.assertEqual(ci.count(gate), 1)
         self.assertEqual(workflow.count(gate), 1)
@@ -404,7 +419,7 @@ class WiringContracts(unittest.TestCase):
             "packaging/windows/validation/vcpkg-configuration.json",
             "packaging/windows/validation/triplets/x64-windows-iris-dynamic.cmake",
         ):
-            text = (ROOT / relative).read_text()
+            text = (ROOT / relative).read_text(encoding="utf-8")
             for marker in ("db8537d8", "9.1.0", "ffmpeg-sys-next/git", "git+"):
                 self.assertNotIn(marker, text)
 
