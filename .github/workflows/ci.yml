@@ -52,16 +52,6 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: python3 scripts/test-ffmpeg-source-probe.py
 
-      # Keep the marker only in the one-shot probe snapshot; remove it afterward.
-      - name: Verify opted-in FFmpeg source candidate
-        if: >-
-          matrix.os == 'ubuntu-latest' &&
-          github.event_name == 'workflow_dispatch' &&
-          github.ref == 'refs/heads/mizu' &&
-          hashFiles('ffmpeg-source-probe.request') != ''
-        timeout-minutes: 5
-        run: python3 scripts/ffmpeg-source-probe.py --request ffmpeg-source-probe.request
-
       - name: Release parity gate offline
         if: matrix.os == 'ubuntu-latest'
         run: python3 scripts/test-release-parity.py
@@ -533,6 +523,25 @@ jobs:
           fi
           cargo run --release --manifest-path "$GITHUB_WORKSPACE/Cargo.toml" \
             -p iris-thumb-preview --example preview_corpus_smoke --locked -- "$corpus_parent/corpus"
+
+  ffmpeg-source-probe:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/mizu'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      # Keep the marker only in the one-shot probe snapshot; remove it afterward.
+      - name: Verify opted-in FFmpeg source candidate
+        if: hashFiles('ffmpeg-source-probe.request') != ''
+        run: python3 scripts/ffmpeg-source-probe.py --request ffmpeg-source-probe.request
 
   windows-minimal:
     runs-on: windows-latest

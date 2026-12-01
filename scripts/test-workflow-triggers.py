@@ -625,33 +625,39 @@ def windows_release_export_mutation_regression():
 
 
 def ffmpeg_source_probe_contract():
-    # The only CI invocation is in the existing test matrix, after checkout.
-    # Match the entire step so a bypass, broader trigger, or extra retention can't slip in.
-    name = "Verify opted-in FFmpeg source candidate"
-    job = ci_job_block("test")
-    step = ci_step_block(name, "test")
-    command = "python3 scripts/ffmpeg-source-probe.py"
-    checkout = re.search(
-        r"(?m)^      - uses: actions/checkout@[0-9a-f]{40}[^\n]*\n"
-        r"        with:\n          persist-credentials: false\n\n(?=      - )", job,
-    )  # No ref override: checkout uses the dispatch event's SHA.
+    # The live probe and the test matrix must not depend on each other. Match
+    # the entire probe job to keep the marker check after checkout and log-only.
     return (
         ci_matrix_job_has("test", "os: [ubuntu-latest, macos-latest]")
-        and checkout is not None and step and checkout.end() <= job.index(step)
-        and ci.count(command) == 1
-        and step == f"""      - name: {name}
-        if: >-
-          matrix.os == 'ubuntu-latest' &&
-          github.event_name == 'workflow_dispatch' &&
-          github.ref == 'refs/heads/mizu' &&
-          hashFiles('ffmpeg-source-probe.request') != ''
-        timeout-minutes: 5
-        run: {command} --request ffmpeg-source-probe.request
+        and "\n    needs:" not in ci_job_block("test")
+        and ci_step_block("FFmpeg source probe offline regression", "test").startswith(
+            "      - name: FFmpeg source probe offline regression\n"
+            "        if: matrix.os == 'ubuntu-latest'\n"
+            "        run: python3 scripts/test-ffmpeg-source-probe.py\n"
+        )
+        and ci.count("scripts/ffmpeg-source-probe.py") == 1
+        and re.fullmatch(
+            r"""  ffmpeg-source-probe:
+    if: >-
+      github\.event_name == 'workflow_dispatch' &&
+      github\.ref == 'refs/heads/mizu'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@[0-9a-f]{40}(?: #[^\n]+)?
+        with:
+          ref: \$\{\{ github\.sha \}\}
+          persist-credentials: false
 
-"""
-        and "        run: python3 scripts/test-ffmpeg-source-probe.py\n" in job
-        and "actions/upload-artifact@" not in job
-        # Standalone remains dispatch-only, read-only, exact-SHA and log-only.
+(?:      #[^\n]+\n)*      - name: Verify opted-in FFmpeg source candidate
+        if: hashFiles\('ffmpeg-source-probe\.request'\) != ''
+        run: python3 scripts/ffmpeg-source-probe\.py --request ffmpeg-source-probe\.request
+\n*""",
+            ci_job_block("ffmpeg-source-probe"),
+        )
+        # The manual fallback remains dispatch-only, read-only, exact-SHA and log-only.
         and re.fullmatch(
             r"""name: [^\n]+
 
@@ -795,7 +801,7 @@ checks = {
   workflow_call:
 """ in linux
     and all(trigger not in linux for trigger in ("  workflow_dispatch:", "  pull_request:", "  push:")),
-    "FFmpeg source probe uses the same report-only script in opt-in CI and the manual fallback": (
+    "FFmpeg source probe runs independently of the test matrix and retains its manual fallback": (
         ffmpeg_source_probe_contract()
     ),
     "Media Foundation probe resolves runner temp from a step, not job-level context": (
