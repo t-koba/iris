@@ -1062,6 +1062,8 @@ permissions:
             audit/macos-candidate.json
             audit/native-evidence/macos-product.json
             audit/native-evidence/macos-product-review.json
+            audit/macos-app-zip-smoke.json
+            audit/macos-installer-smoke.json
 """] and macos.count("actions/upload-artifact@") == 1 and "audit/macos-candidate.json" in macos,
     "macOS Homebrew baseline is explicitly report-only": """      - name: Audit report-only Homebrew baseline
         shell: bash
