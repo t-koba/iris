@@ -6,7 +6,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 # Inspect native exit codes ourselves so the runner probe can fall back and
-# bootstrap failures can be classified by their diagnostic output.
+# download failures can be classified by their diagnostic output.
 $PSNativeCommandUseErrorActionPreference = $false
 
 if ($Retries -notmatch '^[0-9]+$') { throw 'vcpkg bootstrap retries must be a non-negative integer' }
@@ -23,8 +23,36 @@ if ($releaseLines.Count -ne 1 -or $releaseLines[0] -cnotmatch '\AVCPKG_TOOL_RELE
 }
 $tag = $Matches[1]
 $null = [datetime]::ParseExact($tag, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+# The signed artifact attestation pins the executable bytes, not just its release tag.
 $pinnedMetadataHash = (Get-FileHash -LiteralPath $pinnedMetadata -Algorithm SHA256).Hash
+$toolPinPath = Join-Path $PSScriptRoot 'vcpkg-tool-pins.json'
+$toolPin = Get-Content -LiteralPath $toolPinPath -Raw | ConvertFrom-Json
+if ($toolPin.release_tag -cne $tag -or $toolPin.windows_x64.asset -cne 'vcpkg.exe') {
+    throw "vcpkg executable pin does not match release $tag"
+}
+$releaseAsset = [uri]$toolPin.release_asset
+if ($releaseAsset.Scheme -cne 'https' -or $releaseAsset.Host -cne 'github.com' -or
+    $releaseAsset.AbsolutePath -cne "/microsoft/vcpkg-tool/releases/download/$tag/vcpkg.exe") {
+    throw "invalid pinned vcpkg release asset URL: $releaseAsset"
+}
+$expectedExeHash = [string]$toolPin.windows_x64.sha256
+$expectedExeBytes = [long]$toolPin.windows_x64.bytes
+if ($expectedExeHash -cnotmatch '\A[0-9a-f]{64}\z' -or $expectedExeBytes -le 0) {
+    throw "invalid Windows x64 vcpkg executable pin in $toolPinPath"
+}
 $exe = Join-Path $Root 'vcpkg.exe'
+
+function Assert-PinnedToolBytes([string]$Executable) {
+    if (!(Test-Path -LiteralPath $Executable -PathType Leaf)) { throw "vcpkg.exe missing: $Executable" }
+    $file = Get-Item -LiteralPath $Executable
+    if ($file.Length -ne $expectedExeBytes) {
+        throw "vcpkg.exe size mismatch ($($file.Length) != $expectedExeBytes): $Executable"
+    }
+    $hash = (Get-FileHash -LiteralPath $Executable -Algorithm SHA256).Hash
+    if ($hash -ine $expectedExeHash) {
+        throw "vcpkg.exe SHA-256 mismatch: $Executable"
+    }
+}
 
 function Get-PinnedToolVersion([string]$Executable) {
     if (!(Test-Path -LiteralPath $Executable -PathType Leaf)) { throw "vcpkg.exe missing: $Executable" }
@@ -33,10 +61,23 @@ function Get-PinnedToolVersion([string]$Executable) {
     # vcpkg prints a named version line, optionally with a Git revision suffix.
     $banner = 'vcpkg package management program version '
     $versions = @($output | Where-Object { $_ -like "$banner*" })
-    if ($versions.Count -ne 1 -or $versions[0] -notmatch "\A$banner$([regex]::Escape($tag))(?:-[A-Za-z0-9]+)?[ \t]*\z") {
+    if ($versions.Count -ne 1 -or $versions[0] -cnotmatch "\A$banner$([regex]::Escape($tag))(?:-[0-9a-f]{10})?[ \t]*\z") {
         throw "expected vcpkg release $tag, got '$($versions -join '; ')': $Executable"
     }
     $versions[0]
+}
+
+function Test-DownloadTimeout([System.Exception]$Exception) {
+    while ($Exception) {
+        if ($Exception -is [System.Net.WebException] -and
+            $Exception.Status -eq [System.Net.WebExceptionStatus]::Timeout) { return $true }
+        if ($Exception -is [System.Threading.Tasks.TaskCanceledException] -and
+            $Exception.Message -match '(?i)(?:timeout|timed out)') { return $true }
+        if ($Exception.Message -match '(?i)WinHttpReceiveResponse' -and
+            $Exception.Message -match '(?i)(?:timed out|0x00002EE2)') { return $true }
+        $Exception = $Exception.InnerException
+    }
+    return $false
 }
 
 $runnerExe = $null
@@ -49,33 +90,42 @@ try {
         throw 'runner vcpkg tool metadata SHA-256 does not match the pinned checkout'
     }
     $candidate = Join-Path $runnerRoot 'vcpkg.exe'
+    Assert-PinnedToolBytes $candidate
     Get-PinnedToolVersion $candidate | Out-Null
     $runnerExe = $candidate
 } catch {
-    Write-Host "Skipping runner vcpkg: $($_.Exception.Message); using the pinned bootstrap instead"
+    Write-Host "Skipping runner vcpkg: $($_.Exception.Message); using the pinned release download instead"
 }
 
 if ($runnerExe) {
     Copy-Item -LiteralPath $runnerExe -Destination $exe -Force
-    Write-Host 'Copied matching runner vcpkg.exe into the pinned checkout'
+    Write-Host 'Copied byte-verified runner vcpkg.exe into the pinned checkout'
 } else {
-    $bootstrap = Join-Path $Root 'bootstrap-vcpkg.bat'
-    if (!(Test-Path -LiteralPath $bootstrap -PathType Leaf)) { throw "bootstrap-vcpkg.bat missing: $bootstrap" }
-    for ($attempt = 0; ; $attempt++) {
-        $bootstrapOutput = & $bootstrap 2>&1
-        $bootstrapExit = $LASTEXITCODE
-        $bootstrapOutput | ForEach-Object { Write-Host $_ }
-        if ($bootstrapExit -eq 0) { break }
-        $diagnostic = ($bootstrapOutput | ForEach-Object { "$_" }) -join ' '
-        $downloadTimeout = $diagnostic -match '(?i)Downloading .*vcpkg(?:-arm64)?\.exe' -and
-                           $diagnostic -match '(?i)WinHttpReceiveResponse' -and
-                           $diagnostic -match '(?i)(?:timed out|0x00002EE2)'
-        if (!$downloadTimeout -or $attempt -ge $retryCount) {
-            throw "pinned vcpkg bootstrap failed: $bootstrapExit"
+    if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
+        throw "pinned Windows vcpkg asset is x64; unsupported processor architecture '$env:PROCESSOR_ARCHITECTURE'"
+    }
+    $downloadPath = Join-Path $Root 'vcpkg.exe.download'
+    try {
+        for ($attempt = 0; ; $attempt++) {
+            if (Test-Path -LiteralPath $downloadPath) { Remove-Item -LiteralPath $downloadPath -Force }
+            try {
+                Invoke-WebRequest -Uri $releaseAsset.AbsoluteUri -OutFile $downloadPath -TimeoutSec 120
+                Assert-PinnedToolBytes $downloadPath
+                Move-Item -LiteralPath $downloadPath -Destination $exe -Force
+                break
+            } catch {
+                $downloadTimeout = Test-DownloadTimeout $_.Exception
+                if (!$downloadTimeout -or $attempt -ge $retryCount) {
+                    throw "pinned vcpkg download failed: $($_.Exception.Message)"
+                }
+                Write-Host "Retrying pinned vcpkg download after the observed timeout ($($attempt + 1)/$retryCount retries used)"
+                Start-Sleep -Seconds $retryDelay
+            }
         }
-        Write-Host "Retrying pinned vcpkg bootstrap after the observed WinHTTP download timeout ($($attempt + 1)/$retryCount retries used)"
-        Start-Sleep -Seconds $retryDelay
+    } finally {
+        if (Test-Path -LiteralPath $downloadPath) { Remove-Item -LiteralPath $downloadPath -Force }
     }
 }
 
+Assert-PinnedToolBytes $exe
 Write-Host (Get-PinnedToolVersion $exe)

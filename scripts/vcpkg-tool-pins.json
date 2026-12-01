@@ -1,0 +1,10 @@
+{
+  "release_tag": "2026-10-29",
+  "release_asset": "https://github.com/microsoft/vcpkg-tool/releases/download/2026-10-29/vcpkg.exe",
+  "attestation": "https://api.github.com/repos/microsoft/vcpkg-tool/attestations/sha256:191ee64b0887af80aad3eff6c5e888ab733d3ef2182885ed4747b4574c201834",
+  "windows_x64": {
+    "asset": "vcpkg.exe",
+    "bytes": 6836024,
+    "sha256": "191ee64b0887af80aad3eff6c5e888ab733d3ef2182885ed4747b4574c201834"
+  }
+}

@@ -10,6 +10,7 @@ on:
     paths:
       - 'prototype/windows-ffmpeg/**'
       - 'scripts/bootstrap-pinned-vcpkg.ps1'
+      - 'scripts/vcpkg-tool-pins.json'
       - '.github/workflows/windows-ffmpeg-prototype.yml'
       - '.github/workflows/ci.yml'
       - 'Cargo.toml'
