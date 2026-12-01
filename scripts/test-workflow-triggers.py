@@ -5,6 +5,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 import re
 import subprocess
+from textwrap import dedent
 
 root = Path(__file__).resolve().parents[1]
 ci = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
@@ -13,6 +14,7 @@ linux = (root / ".github/workflows/linux-ffmpeg-validation.yml").read_text(encod
 
 macos = (root / ".github/workflows/macos-runtime-validation.yml").read_text(encoding="utf-8")
 media_probe = (root / ".github/workflows/windows-media-foundation-probe.yml").read_text(encoding="utf-8")
+source_probe = (root / ".github/workflows/ffmpeg-source-probe.yml").read_text(encoding="utf-8")
 win_validation = (root / ".github/workflows/windows-ffmpeg-validation.yml").read_text(encoding="utf-8")
 release = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
 release_macos_job = release.split("  package-macos:\n", 1)[1].split("\n  package-linux:\n", 1)[0]
@@ -623,6 +625,67 @@ def windows_release_export_mutation_regression():
     )
 
 
+def ffmpeg_source_probe_contract():
+    # Allow only the pinned checkout and inline probe: no extra triggers, jobs,
+    # permission overrides, or upload steps. As above, no YAML dependency.
+    probe = re.fullmatch(
+        r"""name: [^\n]+
+
+(?:#[^\n]+\n)*on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24\.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@[0-9a-f]{40}(?: #[^\n]+)?
+        with:
+          ref: \$\{\{ github\.sha \}\}
+          persist-credentials: false
+      - name: Verify upstream candidate
+        shell: bash
+        run: \|
+          exec python3 - <<'PY'
+((?: {10}[^\n]+\n|\n)+)          PY
+""",
+        source_probe,
+    )
+    if not probe:
+        return False
+    script = dedent(probe[1])
+    compile(script, "ffmpeg-source-probe.yml", "exec")
+    lines = {line.strip() for line in script.splitlines()}
+    return all(line in lines for line in (
+        'version = "8.1.4"',
+        'url = f"https://ffmpeg.org/releases/ffmpeg-{version}.tar.xz"',
+        '"curl", "--disable", "--fail", "--silent", "--show-error",',
+        '"--proto", "=https", "--proto-redir", "=https",',
+        '"--connect-timeout", "10", "--max-time", "60",',
+        '"--max-filesize", str(max_bytes), "--output", path, "--", url,',
+        'fetch(url, archive, 32 * 1024 * 1024)',
+        'fetch(url + ".asc", signature, 64 * 1024)',
+        'fetch(policy["key_url"], key, 64 * 1024)',
+        'with TemporaryDirectory(',
+        'prefix="ffmpeg-source-probe-", dir=os.environ["RUNNER_TEMP"],',
+        'work = Path(directory)',
+        'verifier = runpy.run_path("scripts/linux-ffmpeg.py")',
+        'policy = verifier["POLICY"]',
+        '[*gpg, "--status-fd", "1", "--verify", signature, archive],',
+        'verifier["signature"](status)',
+        '"url": url,',
+        '"signature_url": url + ".asc",',
+        '"key_url": policy["key_url"],',
+        '"sha256": verifier["digest"](archive),',
+        '"bytes": archive.stat().st_size,',
+        '"signature_verified": verified,',
+        '"fingerprint": policy["fingerprint"],',
+    ))
+
+
 checks = {
     "Final macOS installer trust runs before publication and is offline-tested": (
         release.count(installer_verify) == 1 and release.count(installer_check) == 1
@@ -740,6 +803,9 @@ checks = {
   workflow_call:
 """ in linux
     and all(trigger not in linux for trigger in ("  workflow_dispatch:", "  pull_request:", "  push:")),
+    "FFmpeg source probe is manual, bounded, read only, and reports verified candidate evidence": (
+        ffmpeg_source_probe_contract()
+    ),
     "Media Foundation probe resolves runner temp from a step, not job-level context": (
         "runner.temp" not in media_probe
         and "    steps:\n" in media_probe
