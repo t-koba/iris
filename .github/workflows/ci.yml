@@ -151,6 +151,10 @@ jobs:
             libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev \
             libavdevice-dev libswscale-dev libswresample-dev
 
+      - name: Verify exact app ZIP with native macOS tools
+        if: matrix.os == 'macos-latest'
+        run: python3 scripts/test-macos-app-zip-native.py
+
       - name: Install system dependencies (macOS)
         if: matrix.os == 'macos-latest'
         run: brew install ffmpeg pkg-config
@@ -907,6 +911,10 @@ jobs:
         with:
           name: actionlint-findings
           path: ${{ runner.temp }}/actionlint-findings.jsonl
+
+      - name: Validate macOS ZIP verification offline
+        timeout-minutes: 1
+        run: python3 scripts/test-macos-app-zip-smoke.py
 
       - name: Workflow contract regressions
         run: python3 scripts/test-workflow-triggers.py

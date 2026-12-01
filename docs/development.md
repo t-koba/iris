@@ -173,6 +173,8 @@ fuzz 用のクレートは各 `fuzz/` ディレクトリで同じ操作をしま
 
 `signed` モードでは macOS アプリと PKG に Developer ID 署名・公証を行い、Windows セットアップに Authenticode 署名とタイムスタンプを付けます。最終 PKG と Windows セットアップの信頼検証結果を監査 artifact に保存し、公開直前にダウンロードしたインストーラの SHA-256 と照合します。資格情報がない場合や検証に失敗した場合に未署名へ切り替えて公開することはありません。Windows ZIP 内の `Iris.exe` と Linux の配布物はどちらのモードでも未署名です。ユーザー向けの警告と手順は [リリースガイド](release-ja.md) を参照してください。
 
+macOS の ZIP は両モードで、成果物のアップロード前にパスと Mach-O 実行ファイルを検査します。`ditto` で一時ディレクトリへ展開し、その `Iris.app` を `codesign` で検証します。`signed` では同じアプリの Developer ID Application 署名、`spctl` の許可、公証チケットも検証します。`audit-macos` に検証モード・ZIP のサイズ・SHA-256 を含む JSON を保存し、公開前にダウンロード済みの ZIP と照合します。アプリは起動せず、通常のブラウザーダウンロード後に Gatekeeper がどう動作するかは確認しません。 CI では合成アプリを使い、資格情報を使わずに実 macOS の `ditto` と `codesign` でも同じ verifier を試します。
+
 タグ run の macOS package とは別の使い捨て runner が、最終 `Iris-macos.pkg` と checksum を取得・照合してから install / launch rehearsal を行います。`/Applications/Iris.app` や `dev.tk.iris` receipt が既に存在すれば中止し、クリーンな system target にだけインストールします。空の `HOME`・`TMPDIR` と合成入力で runner ユーザーとして起動し、Iris の PID が所有するウィンドウだけを確認して、そのテストインストールだけを削除します。ディスクイメージ、mount、keychain、個人データ、実資格情報、外部サービスは使いません。PKG の digest と macOS version、起動結果を JSON に残します。この検証は正確な PKG の install / startup を確認しますが、通常のブラウザーダウンロードからの Gatekeeper 初回起動を証明しません。
 
 Windows の installer smoke は hash 検証した setup executable を空のディレクトリへ展開し、インストール済み payload を export 済み `product-inventory.json` の名前・サイズ・SHA-256 と照合します。Inno Setup の uninstaller files は別枠で記録し、その他の余分なファイルやディレクトリは失敗です。rehearsal は installer の成果物と payload を検証しますが、Windows 上の通常ダウンロード警告や、Smart App Control の挙動を確認するものではありません。

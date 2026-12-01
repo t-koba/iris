@@ -72,6 +72,9 @@ jobs:
       - name: Validate optional macOS trust evidence parser offline
         timeout-minutes: 1
         run: python3 scripts/test-macos-installer-trust.py
+      - name: Validate macOS ZIP verification offline
+        timeout-minutes: 1
+        run: python3 scripts/test-macos-app-zip-smoke.py
       - name: Validate macOS installer rehearsal offline
         timeout-minutes: 1
         run: python3 scripts/test-macos-installer-smoke.py
@@ -200,7 +203,6 @@ jobs:
           test -s dist/macos/Iris.app/Contents/Resources/ffmpeg/xz-source.tar.xz
           python3 scripts/macos-ffmpeg.py check dist/macos/Iris.app
           plutil -extract CFBundleShortVersionString raw -o - dist/macos/Iris.app/Contents/Info.plist | grep -Fx "$IRIS_RELEASE_VERSION"
-          zipinfo -1 dist/macos/Iris-macos.zip | grep -Fx "Iris.app/Contents/MacOS/Iris"
           codesign --verify --deep --strict --verbose=2 dist/macos/Iris.app
           pkgutil --payload-files dist/macos/Iris-macos.pkg > "$RUNNER_TEMP/iris-pkg-payload.txt"
           grep -E '(^|/)Iris\.app/Contents/MacOS/Iris$' "$RUNNER_TEMP/iris-pkg-payload.txt"
@@ -210,6 +212,12 @@ jobs:
             pkgutil --expand-full dist/macos/Iris-macos.pkg "$RUNNER_TEMP/iris-pkg-expanded"
             python3 scripts/verify-posix-notices.py --platform macos "$RUNNER_TEMP/iris-pkg-expanded"
           fi
+      - name: Verify final macOS ZIP
+        env:
+          SIGNING_MODE: ${{ needs.release-preflight.outputs.signing_mode }}
+        run: >-
+          python3 scripts/macos-app-zip-smoke.py verify --zip dist/macos/Iris-macos.zip
+          --mode "$SIGNING_MODE" --output audit/macos-app-zip-smoke.json
       - name: Verify final macOS installer trust
         if: needs.release-preflight.outputs.signing_mode == 'signed'
         run: python3 scripts/macos-installer-trust.py verify --pkg dist/macos/Iris-macos.pkg --output audit/macos-installer-trust.json
@@ -251,6 +259,7 @@ jobs:
           name: audit-macos
           if-no-files-found: error
           path: |
+            audit/macos-app-zip-smoke.json
             audit/macos.json
             ${{ needs.release-preflight.outputs.signing_mode == 'signed' && 'audit/macos-installer-trust.json' || '' }}
             audit/native-evidence/macos.json
@@ -699,6 +708,12 @@ jobs:
             test -s "$file"
             sha256sum -c "$file.sha256"
           done
+      - name: Gate publication on final macOS ZIP evidence
+        env:
+          SIGNING_MODE: ${{ needs.release-preflight.outputs.signing_mode }}
+        run: >-
+          python3 scripts/macos-app-zip-smoke.py check --zip dist/release/Iris-macos.zip
+          --mode "$SIGNING_MODE" --evidence audit/macos/macos-app-zip-smoke.json
       - name: Gate publication on final macOS installer trust
         if: needs.release-preflight.outputs.signing_mode == 'signed'
         run: python3 scripts/macos-installer-trust.py check --pkg dist/release/Iris-macos.pkg --evidence audit/macos/macos-installer-trust.json
