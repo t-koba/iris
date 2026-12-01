@@ -41,6 +41,11 @@ RUST_NOTICES = (
 )
 
 
+def candidate_policy():
+    pin = json.loads((ROOT / "packaging/linux/ffmpeg-candidate.json").read_text())
+    return dict({key: value for key, value in POLICY.items() if not key.startswith("security_")}, **pin)
+
+
 def stage_rust_notices(docs):
     """Copy the pinned notices into the existing runtime documentation set."""
     for name, relative, expected in RUST_NOTICES:
@@ -74,12 +79,12 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def signature(text):
+def signature(text, policy=POLICY):
     valid = [line.split()[2:] for line in text.splitlines()
              if line.startswith("[GNUPG:] VALIDSIG ")]
     # A signing subkey is accepted only when GnuPG binds it to the required primary.
-    require(len(valid) == 1 and len(valid[0]) in (9, 10) and (valid[0][0] == POLICY["fingerprint"] or
-                                valid[0][-1] == POLICY["fingerprint"]),
+    require(len(valid) == 1 and len(valid[0]) in (9, 10) and (valid[0][0] == policy["fingerprint"] or
+                                valid[0][-1] == policy["fingerprint"]),
             "signature is not from the pinned FFmpeg signing key")
     require(not re.search(r'\[GNUPG:\] (BADSIG|ERRSIG|REVKEYSIG|EXPKEYSIG|EXPSIG) ', text),
             "invalid, expired or revoked signature")
@@ -153,11 +158,11 @@ def system_dependency(path):
                 copyright_sha256=digest(copyright_file))
 
 
-def runtime(libdir):
+def runtime(libdir, policy=POLICY):
     """Inspect each actual DSO's ABI, compiled configuration, license and closure."""
     records = []
     system = {}
-    for name in POLICY["libraries"]:
+    for name in policy["libraries"]:
         link = libdir / f"lib{name}.so"
         require(link.is_file(), f"missing {link}")
         so = soname(link)
@@ -170,7 +175,7 @@ def runtime(libdir):
                         f"system FFmpeg dependency: {dependency}")
                 dependencies[dependency] = {"bundled": Path(path).name}
             else:
-                require(dependency in POLICY["system_sonames"],
+                require(dependency in policy["system_sonames"],
                         f"unreviewed FFmpeg dependency: {dependency}")
                 if path not in system:
                     system[path] = system_dependency(path)
@@ -180,7 +185,7 @@ def runtime(libdir):
         configuration.restype = ctypes.c_char_p
         flags = shlex.split(configuration().decode())
         selected = [flag for flag in flags if not flag.startswith(("--prefix=", "--libdir="))]
-        require(selected == POLICY["configure_flags"], f"unexpected {name} build flags")
+        require(selected == policy["configure_flags"], f"unexpected {name} build flags")
         license_fn = getattr(library, f"{name}_license")
         license_fn.restype = ctypes.c_char_p
         license_text = license_fn().decode()
@@ -190,7 +195,7 @@ def runtime(libdir):
         value = version_fn()
         version = [value >> 16, (value >> 8) & 255, value & 255]
         if name == "avcodec":
-            require(version == POLICY["avcodec_version"], f"unexpected avcodec ABI: {version}")
+            require(version == policy["avcodec_version"], f"unexpected avcodec ABI: {version}")
         records.append(dict(library=so, version=version, configuration=selected,
                             license=license_text, dependencies=dependencies))
     actual = {soname(p) for p in libdir.glob("*.so*") if not p.is_symlink() and p.name != "libpdfium.so"}
@@ -198,12 +203,12 @@ def runtime(libdir):
     return records
 
 
-def validate(libdir, docs):
+def validate(libdir, docs, policy=POLICY):
     manifest = json.loads((docs / "manifest.json").read_text())
-    require(manifest["policy"] == POLICY, "runtime policy differs from current pin")
+    require(manifest["policy"] == policy, "runtime policy differs from current pin")
     require(manifest["signature_verified"] is True, "missing verified signature")
-    require(digest(docs / "source.tar.xz") == POLICY["sha256"], "source hash mismatch")
-    signature((docs / "signature.status").read_text())
+    require(digest(docs / "source.tar.xz") == policy["sha256"], "source hash mismatch")
+    signature((docs / "signature.status").read_text(), policy)
     config((docs / "config.h").read_text())
     check_rust_notices(docs)
     require(manifest["enabled_codecs"] == codecs((docs / "config_components.h").read_text()),
@@ -211,25 +216,25 @@ def validate(libdir, docs):
     require(manifest["documents"] == {p.name: digest(p) for p in docs.iterdir()
                                      if p.name != "manifest.json"}, "documentation changed")
     require(manifest["libraries"] == inventory(libdir), "runtime bytes changed")
-    require(manifest["runtime"] == runtime(libdir), "runtime identity changed")
+    require(manifest["runtime"] == runtime(libdir, policy), "runtime identity changed")
     return manifest
 
 
-def record(prefix):
+def record(prefix, policy=POLICY):
     libdir, docs = prefix / "lib", prefix / "share/iris-ffmpeg"
     for path in libdir.glob("*.so*"):
         if not path.is_symlink():
             run("patchelf", "--set-rpath", "$ORIGIN", str(path))
     shutil.copy2(ROOT / "packaging/linux/ffmpeg-README.md", docs / "README.md")
     stage_rust_notices(docs)
-    data = dict(policy=POLICY, signature_verified=True,
-                libraries=inventory(libdir), runtime=runtime(libdir),
+    data = dict(policy=policy, signature_verified=True,
+                libraries=inventory(libdir), runtime=runtime(libdir, policy),
                 enabled_codecs=codecs((docs / "config_components.h").read_text()),
                 documents={p.name: digest(p) for p in docs.iterdir()},
                 tools={tool: run(tool, "--version").splitlines()[0]
                        for tool in ("cc", "ld", "make", "nasm", "patchelf", "pkg-config", "gpg", "rustc", "cargo")})
     (docs / "manifest.json").write_text(json.dumps(data, indent=2) + "\n")
-    validate(libdir, docs)
+    validate(libdir, docs, policy)
 
 
 def stage(prefix, appdir):
@@ -284,15 +289,19 @@ def main():
     parser.add_argument("path", type=Path)
     parser.add_argument("destination", type=Path, nargs="?")
     parser.add_argument("--max-report-bytes", type=int, default=int(os.environ.get("IRIS_FFMPEG_MAX_REPORT_BYTES", "266240")))
+    parser.add_argument("--candidate", action="store_true", help="use the fixed Linux candidate source pin")
     args = parser.parse_args()
+    if args.candidate and args.command not in {"signature", "record", "validate"}:
+        parser.error("the candidate cannot be used for packaging")
+    policy = candidate_policy() if args.candidate else POLICY
     if args.command == "signature":
-        signature(args.path.read_text())
+        signature(args.path.read_text(), policy)
     elif args.command == "config":
         config(args.path.read_text())
     elif args.command == "record":
-        record(args.path)
+        record(args.path, policy)
     elif args.command == "validate":
-        validate(args.path / "lib", args.path / "share/iris-ffmpeg")
+        validate(args.path / "lib", args.path / "share/iris-ffmpeg", policy)
     elif args.command == "stage":
         stage(args.path, args.destination)
     elif args.command == "check":

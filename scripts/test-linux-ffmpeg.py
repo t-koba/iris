@@ -1,20 +1,189 @@
 #!/usr/bin/env python3
 """Offline contracts: no source download, native compilation or package install."""
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location("ffmpeg", ROOT / "scripts/linux-ffmpeg.py")
-module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(module)
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+module = load("linux-ffmpeg")
+gate = load("linux-ffmpeg-compatibility")
+
+
+class CandidateContracts(unittest.TestCase):
+    dispatch = dict(GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/mizu")
+
+    def test_root_marker_is_exact_and_fail_closed(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        marker = root / gate.MARKER
+        self.assertFalse(gate.requested(root, self.dispatch))
+        for contents in (b"", b"8.1.3", b"8.1.4\n", b"8.1.4\0", b" 8.1.4", b"8.1.4" + b"x" * 10000):
+            marker.write_bytes(contents)
+            with self.subTest(contents=contents[:15]), self.assertRaises(ValueError):
+                gate.requested(root, self.dispatch)
+        marker.write_bytes(b"8.1.4")
+        self.assertTrue(gate.requested(root, self.dispatch))
+        other = root / "other"
+        marker.rename(other)
+        self.assertFalse(gate.requested(root, self.dispatch))
+        marker.symlink_to(other)
+        with self.assertRaises(OSError):
+            gate.requested(root, self.dispatch)
+        other.unlink()
+        with self.assertRaises(OSError):
+            gate.requested(root, self.dispatch)
+        marker.unlink()
+        marker.mkdir()
+        with self.assertRaises(ValueError):
+            gate.requested(root, self.dispatch)
+        marker.rmdir()
+        os.mkfifo(marker)
+        with self.assertRaises(ValueError):
+            gate.requested(root, self.dispatch)
+
+    def test_wrong_event_or_head_cannot_run_comparison(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / gate.MARKER).write_bytes(b"8.1.4")
+        report = root / "report.json"
+        for env in ({}, dict(self.dispatch, GITHUB_EVENT_NAME="push"),
+                    dict(self.dispatch, GITHUB_EVENT_NAME="pull_request"),
+                    dict(self.dispatch, GITHUB_EVENT_NAME="schedule"),
+                    dict(self.dispatch, GITHUB_REF="refs/heads/dev"),
+                    dict(self.dispatch, GITHUB_REF="refs/tags/mizu")):
+            with self.subTest(env=env):
+                self.assertFalse(gate.requested(root, env))
+                with patch.object(gate, "ROOT", root), patch.dict(os.environ, env, clear=True), \
+                     patch.object(gate, "compare") as compare, redirect_stderr(io.StringIO()), \
+                     patch.object(sys, "argv", ["gate", "--report", str(report)]), self.assertRaises(SystemExit):
+                    gate.main()
+                compare.assert_not_called()
+                self.assertFalse(report.exists())
+        with patch.object(gate, "ROOT", root), patch.dict(os.environ, self.dispatch, clear=True), \
+             patch.object(gate, "compare", return_value=0) as compare, \
+             patch.object(sys, "argv", ["gate", "--report", str(report)]):
+            self.assertEqual(gate.main(), 0)
+        compare.assert_called_once_with(report)
+
+    def test_workflow_checks_marker_before_install_build_and_upload(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        job = ci.split("\n  linux-ffmpeg-compatibility:\n", 1)[1].split("\n\n  ", 1)[0]
+        self.assertIn("    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu'\n", job)
+        self.assertIn("    runs-on: ubuntu-24.04\n", job)
+        self.assertIn("ref: ${{ github.sha }}", job)
+        self.assertIn("persist-credentials: false", job)
+        steps = job.split("\n      - ")[1:]
+        self.assertIn("enabled=$(python3 scripts/linux-ffmpeg-compatibility.py)", steps[1])
+        for step in steps[2:]:
+            self.assertIn("steps.request.outputs.enabled == 'true'", step)
+        self.assertEqual(len(steps), 6)
+        self.assertIn('run: python3 scripts/linux-ffmpeg-compatibility.py --report "$RUNNER_TEMP/linux-ffmpeg-compatibility.json"', steps[-2])
+        self.assertIn("path: ${{ runner.temp }}/linux-ffmpeg-compatibility.json", steps[-1])
+        self.assertNotIn("needs: linux-ffmpeg-compatibility", ci)
+
+    def test_preview_output_is_measured_and_parsed(self):
+        output = "Video smoke passed: 32x24, 120 bytes, sha256=" + "a" * 64 + "\n"
+        self.assertEqual(gate.preview_identity(output),
+                         dict(width=32, height=24, bytes=120, sha256="a" * 64))
+        with self.assertRaises(ValueError):
+            gate.preview_identity("Video smoke passed: 32x24, 120 bytes\n")
+        example = (ROOT / "crates/thumb-preview/examples/video_thumbnail_smoke.rs").read_text()
+        self.assertIn("Sha256::digest(&thumbnail.data)", example)
+        self.assertIn("sha256={}", example)
+
+    def test_fixed_candidate_policy_does_not_change_the_default(self):
+        candidate = module.candidate_policy()
+        self.assertEqual(candidate["version"], "8.1.4")
+        self.assertEqual(candidate["sha256"], "8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac")
+        self.assertEqual(candidate["avcodec_version"], [62, 28, 104])
+        self.assertEqual(candidate["url"], "https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz")
+        self.assertEqual(candidate["signature_url"], candidate["url"] + ".asc")
+        self.assertEqual(candidate["key_url"], "https://ffmpeg.org/ffmpeg-devel.asc")
+        self.assertEqual(candidate["configure_flags"], module.POLICY["configure_flags"])
+        fingerprint = "FCF986EA15E6E293A5644F10B4322F04D67658D8"
+        self.assertEqual(candidate["fingerprint"], fingerprint)
+        status = "[GNUPG:] VALIDSIG {} 2026-01-01 1 0 4 0 1 10 00"
+        module.signature(status.format(fingerprint), candidate)
+        with self.assertRaises(ValueError):
+            module.signature(status.format(fingerprint[:-1]), candidate)
+        self.assertEqual(module.POLICY["version"], "8.1.3")
+        self.assertEqual(module.POLICY["avcodec_version"], [62, 28, 103])
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with patch.object(gate, "ROOT", root), patch.dict(os.environ, self.dispatch, clear=True), \
+             patch.object(gate, "compare") as compare, patch.object(sys, "argv", ["gate"]), \
+             redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(gate.main(), 0)
+        self.assertEqual(output.getvalue(), "false\n")
+        compare.assert_not_called()
+
+
+    def test_paired_comparison_cleans_scratch_even_when_closure_drifts(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        output = root / "compatibility.json"
+
+        def smoke(work, clip, env, candidate, report):
+            self.assertEqual(work.parent, root)
+            self.assertEqual(env["CARGO_HOME"], str(work / "cargo"))
+            self.assertNotIn("LD_LIBRARY_PATH", env)
+            prefix = work / ("candidate" if candidate else "production")
+            prefix.mkdir()
+            (prefix / "staged.so").touch()
+            if not candidate:
+                clip.write_bytes(b"synthetic clip")
+            self.assertEqual(clip.read_bytes(), b"synthetic clip")
+            return dict(libraries={"libavcodec.so.62": dict(version=[62, 28, 103 + candidate], dependencies={})},
+                        smoke=dict(preview=dict(width=32, height=24, bytes=120, sha256="a" * 64),
+                                   closure={"system": {"libc.so.6": "drift" if candidate and drift else "same"}}))
+
+        for closure_drift, preview_drift in ((False, False), (True, False), (False, True)):
+            def smoke(work, clip, env, candidate, report):
+                self.assertEqual(work.parent, root)
+                self.assertEqual(env["CARGO_HOME"], str(work / "cargo"))
+                self.assertNotIn("LD_LIBRARY_PATH", env)
+                prefix = work / ("candidate" if candidate else "production")
+                prefix.mkdir()
+                (prefix / "staged.so").touch()
+                if not candidate:
+                    clip.write_bytes(b"synthetic clip")
+                self.assertEqual(clip.read_bytes(), b"synthetic clip")
+                return dict(libraries={"libavcodec.so.62": dict(version=[62, 28, 103 + candidate], dependencies={})},
+                            smoke=dict(preview=dict(width=32, height=24, bytes=120,
+                                                    sha256="b" * 64 if candidate and preview_drift else "a" * 64),
+                                       closure={"system": {"libc.so.6": "drift" if candidate and closure_drift else "same"}}))
+
+            failed = closure_drift or preview_drift
+            with self.subTest(closure_drift=closure_drift, preview_drift=preview_drift), \
+                 patch.dict(os.environ, RUNNER_TEMP=str(root), GITHUB_SHA="abc", LD_LIBRARY_PATH="/wrong"), \
+                 patch.dict(gate.FFMPEG, run=lambda *args: "abc"), patch.object(subprocess, "run") as fetch, \
+                 patch.object(gate, "build_and_smoke", side_effect=smoke) as build, redirect_stderr(io.StringIO()):
+                self.assertEqual(gate.compare(output), int(failed))
+            self.assertEqual(fetch.call_args.args[0], ["cargo", "fetch", "--locked"])
+            self.assertEqual([call.args[3] for call in build.call_args_list], [False, True])
+            report = json.loads(output.read_text())
+            self.assertEqual(report["status"], "failed" if failed else "passed")
+            if closure_drift:
+                self.assertEqual(report["stage"], "ABI and dependency closure comparison")
+            elif preview_drift:
+                self.assertEqual(report["stage"], "synthetic preview output comparison")
+            self.assertLessEqual(output.stat().st_size, gate.MAX_REPORT_BYTES)
+            self.assertEqual(list(root.iterdir()), [output])
 
 
 class RuntimeContracts(unittest.TestCase):
@@ -125,7 +294,11 @@ class RuntimeContracts(unittest.TestCase):
                 abi -= 1
                 with self.assertRaisesRegex(ValueError, "ABI"):
                     module.runtime(path)
-                abi += 1
+                abi = (62 << 16) | (28 << 8) | 104
+                module.runtime(path, module.candidate_policy())
+                with self.assertRaisesRegex(ValueError, "ABI"):
+                    module.runtime(path)
+                abi -= 1
                 deps.return_value = {"libx264.so.1": "/lib/libx264.so.1"}
                 with self.assertRaisesRegex(ValueError, "unreviewed"):
                     module.runtime(path)

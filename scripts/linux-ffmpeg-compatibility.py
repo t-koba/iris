@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Compare pinned Linux FFmpeg runtimes using Iris's video thumbnail smoke."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import stat
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+ROOT = Path(__file__).resolve().parents[1]
+FFMPEG = runpy.run_path(str(ROOT / "scripts/linux-ffmpeg.py"))
+MARKER = "ffmpeg-8.1.4-compatibility.request"
+MAX_CLIP_BYTES = 1024 * 1024
+MAX_REPORT_BYTES = 64 * 1024
+require = FFMPEG["require"]
+digest = FFMPEG["digest"]
+
+
+def requested(root, env):
+    if env.get("GITHUB_EVENT_NAME") != "workflow_dispatch" or env.get("GITHUB_REF") != "refs/heads/mizu":
+        return False
+    try:
+        fd = os.open(root / MARKER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return False
+    try:
+        token = FFMPEG["candidate_policy"]()["version"].encode("ascii")
+        require(stat.S_ISREG(os.fstat(fd).st_mode) and os.read(fd, len(token) + 1) == token,
+                f"{MARKER} must be a regular non-symlink file containing exactly {token.decode()}")
+    finally:
+        os.close(fd)
+    return True
+
+
+def native_report(libdir, manifest):
+    libraries = manifest["libraries"]
+    runtimes = {row["library"]: row for row in manifest["runtime"]}
+    files, aliases = {}, set()
+    for name, row in runtimes.items():
+        major, minor, micro = row["version"]
+        unversioned = name.rsplit(".", 1)[0]
+        require(name == f"{unversioned}.{major}", f"SONAME/version mismatch: {name}")
+        files[name] = libdir / f"{name}.{minor}.{micro}"
+        for alias in (unversioned, name):
+            aliases.add(alias)
+            require("target" in libraries[alias] and (libdir / alias).resolve() == files[name],
+                    f"incorrect ELF alias: {alias}")
+    expected = aliases | {path.name for path in files.values()}
+    require({path.name for path in libdir.glob("*.so*")} == expected, "unexpected shared library inventory")
+    for name, row in runtimes.items():
+        for dep, details in row["dependencies"].items():
+            if "bundled" in details:
+                require(dep in files and (libdir / details["bundled"]).resolve() == files[dep],
+                        f"{name} resolves an unexpected FFmpeg dependency: {dep}")
+    return files, {name: dict(row, sha256=libraries[files[name].name]["sha256"])
+                   for name, row in runtimes.items()}
+
+
+def executable_closure(binary, files):
+    closure = FFMPEG["resolution"](binary)
+    ffmpeg = []
+    for name, path in closure.items():
+        if name.startswith(("libav", "libswscale", "libswresample")):
+            require(name in files and Path(path).resolve() == files[name],
+                    f"{binary.name} resolves an unexpected FFmpeg library: {name}")
+            ffmpeg.append(name)
+    require({"libavcodec", "libavformat", "libavutil", "libswscale"}
+            <= {name.split(".so.", 1)[0] for name in ffmpeg},
+            f"missing FFmpeg dependencies: {binary.name}")
+    return dict(ffmpeg=sorted(ffmpeg), system={name: FFMPEG["system_dependency"](closure[name])
+                                      for name in sorted(closure.keys() - set(ffmpeg))})
+
+
+def preview_identity(output):
+    match = re.fullmatch(
+        r"Video smoke passed: (\d+)x(\d+), (\d+) bytes, sha256=([0-9a-f]{64})\n?",
+        output,
+    )
+    require(match is not None, "malformed Iris video preview smoke output")
+    return dict(width=int(match[1]), height=int(match[2]), bytes=int(match[3]), sha256=match[4])
+
+
+def build_and_smoke(work, clip, env, candidate, report):
+    kind = "candidate" if candidate else "production"
+    with TemporaryDirectory(prefix=kind[0] + "-", dir=work) as tmp:
+        path = Path(tmp)
+        prefix, target = path / "ffmpeg", path / "target"
+        libdir = prefix / "lib"
+        report["stage"] = kind + " FFmpeg build and verification"
+        subprocess.run([ROOT / "scripts/build-linux-ffmpeg.sh", *(["--candidate"] if candidate else [])],
+                       env=dict(env, IRIS_FFMPEG_PREFIX=str(prefix)), check=True)
+        # The builder records and revalidates each fresh install in its own process:
+        # loading two builds with the same SONAME in this process could mix them.
+        manifest = json.loads((prefix / "share/iris-ffmpeg/manifest.json").read_text())
+        policy = FFMPEG["candidate_policy"]() if candidate else FFMPEG["POLICY"]
+        require(manifest["policy"] == policy and manifest["signature_verified"] is True,
+                f"missing fresh verified {kind} runtime")
+        files, libraries = native_report(libdir, manifest)
+        if not candidate:
+            report["stage"] = "synthetic clip generation"
+            generator = prefix / "bin/ffmpeg"
+            FFMPEG["run"]("patchelf", "--set-rpath", str(libdir), str(generator))
+            executable_closure(generator, files)
+            subprocess.run([generator, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=4",
+                            "-frames:v", "4", "-fs", str(MAX_CLIP_BYTES), "-c:v", "mpeg4", "-an", clip],
+                           env=env, check=True, timeout=30)
+            size = clip.stat().st_size
+            require(0 < size < MAX_CLIP_BYTES, "synthetic clip exceeded its byte budget or is empty")
+            report["clip"] = dict(bytes=size, sha256=digest(clip))
+        report["stage"] = kind + " Iris video thumbnail smoke"
+        pkgconfig = str(libdir / "pkgconfig")
+        subprocess.run(["cargo", "build", "--release", "-p", "iris-thumb-preview", "--example",
+                        "video_thumbnail_smoke", "--locked", "--offline"], cwd=ROOT, check=True,
+                       env=dict(env, CARGO_TARGET_DIR=str(target), FFMPEG_DIR=str(prefix),
+                                PKG_CONFIG_LIBDIR=pkgconfig, PKG_CONFIG_PATH=pkgconfig))
+        binary = target / "release/examples/video_thumbnail_smoke"
+        FFMPEG["run"]("patchelf", "--set-rpath", str(libdir), str(binary))
+        closure = executable_closure(binary, files)
+        smoke = subprocess.run([binary, clip], env=env, check=True, timeout=30,
+                               capture_output=True, text=True)
+        source = {key: policy[key] for key in ("version", "url", "sha256", "signature_url", "key_url", "fingerprint")}
+        return dict(source=source, signature_verified=True, libraries=libraries,
+                    smoke=dict(status="passed", binary_sha256=digest(binary),
+                               preview=preview_identity(smoke.stdout), closure=closure))
+
+
+def abi_and_closure(result):
+    # A point release may change a micro version and DSO bytes, but neither
+    # its ABI family nor its resolved dependency identities may drift.
+    libraries = {name: (row["version"][:2], {dep: "bundled" if "bundled" in identity else identity
+                                             for dep, identity in row["dependencies"].items()})
+                 for name, row in result["libraries"].items()}
+    return libraries, result["smoke"]["closure"]
+
+
+def compare(output):
+    report = dict(schema=1, platform="linux", status="failed", stage="checkout identity")
+    try:
+        sha = FFMPEG["run"]("git", "-C", str(ROOT), "rev-parse", "HEAD")
+        require(sha == os.environ.get("GITHUB_SHA"), "checkout does not match dispatch SHA")
+        report["source_sha"] = sha
+        report["stage"] = "locked Rust inputs"
+        with TemporaryDirectory(prefix="iris-ff-", dir=os.environ["RUNNER_TEMP"]) as tmp:
+            work = Path(tmp)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("LD_")}
+            env.update(CARGO_HOME=str(work / "cargo"), TMPDIR=tmp)
+            subprocess.run(["cargo", "fetch", "--locked"], cwd=ROOT, env=env, check=True)
+            clip = work / "generated.avi"
+            for candidate, key in ((False, "production"), (True, "candidate")):
+                report[key] = build_and_smoke(work, clip, env, candidate, report)
+            report["stage"] = "ABI and dependency closure comparison"
+            require(abi_and_closure(report["production"]) == abi_and_closure(report["candidate"]),
+                    "candidate ABI or dependency closure differs from production")
+            report["stage"] = "synthetic preview output comparison"
+            require(report["production"]["smoke"]["preview"] == report["candidate"]["smoke"]["preview"],
+                    "candidate synthetic preview output differs from production")
+            report["stage"] = "temporary directory cleanup"
+        del report["stage"]
+        report["status"] = "passed"
+    except (OSError, KeyError, ValueError, subprocess.SubprocessError) as error:
+        print(f"FFmpeg compatibility failed during {report['stage']}: {error}", file=sys.stderr)
+    metadata = json.dumps(report, sort_keys=True) + "\n"
+    require(len(metadata.encode()) <= MAX_REPORT_BYTES, "compatibility report exceeds its byte budget")
+    output.write_text(metadata)
+    return int(report["status"] != "passed")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--report", type=Path, help="run the comparison; otherwise only check the opt-in")
+    args = parser.parse_args()
+    try:
+        enabled = requested(ROOT, os.environ)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    if args.report is None:
+        print("true" if enabled else "false")
+        return 0
+    if not enabled:
+        parser.error("compatibility gate is not enabled for this checkout and event")
+    return compare(args.report)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

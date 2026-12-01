@@ -551,6 +551,49 @@ jobs:
         if: hashFiles('ffmpeg-source-probe.request') != ''
         run: python3 scripts/ffmpeg-source-probe.py --request ffmpeg-source-probe.request
 
+  linux-ffmpeg-compatibility:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check exact FFmpeg candidate opt-in
+        id: request
+        shell: bash
+        run: |
+          enabled=$(python3 scripts/linux-ffmpeg-compatibility.py)
+          echo "enabled=$enabled" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        if: steps.request.outputs.enabled == 'true'
+        with:
+          toolchain: 1.99.0
+      - name: Install build tools (not system FFmpeg)
+        if: steps.request.outputs.enabled == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang nasm pkg-config patchelf curl gnupg zlib1g-dev libbz2-dev liblzma-dev
+      - name: Verify both runtimes and smoke Iris video previews
+        id: compare
+        if: steps.request.outputs.enabled == 'true'
+        env:
+          IRIS_FFMPEG_JOBS: ${{ vars.IRIS_FFMPEG_JOBS || 2 }}
+          IRIS_FFMPEG_FETCH_SECONDS: ${{ vars.IRIS_FFMPEG_FETCH_SECONDS || 300 }}
+          IRIS_FFMPEG_FETCH_RETRIES: ${{ vars.IRIS_FFMPEG_FETCH_RETRIES || 1 }}
+          IRIS_FFMPEG_FETCH_RETRY_DELAY_SECONDS: ${{ vars.IRIS_FFMPEG_FETCH_RETRY_DELAY_SECONDS || 2 }}
+        run: python3 scripts/linux-ffmpeg-compatibility.py --report "$RUNNER_TEMP/linux-ffmpeg-compatibility.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ !cancelled() && steps.request.outputs.enabled == 'true' && steps.compare.outcome != 'skipped' }}
+        with:
+          name: linux-ffmpeg-compatibility
+          path: ${{ runner.temp }}/linux-ffmpeg-compatibility.json
+          if-no-files-found: error
+          retention-days: 7
+
   pdfium-8193-provenance-probe:
     if: >-
       github.event_name == 'workflow_dispatch' &&

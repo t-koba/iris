@@ -1,5 +1,7 @@
 //! Exercises Iris's decoder against the validation workflow's generated MPEG-4 clip.
 
+use sha2::{Digest, Sha256};
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args_os()
         .nth(1)
@@ -26,11 +28,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("video thumbnail dimensions or JPEG encoding are incorrect".into());
     }
+    let sha256 = Sha256::digest(&thumbnail.data)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
     println!(
-        "Video smoke passed: {}x{}, {} bytes",
+        "Video smoke passed: {}x{}, {} bytes, sha256={}",
         thumbnail.width,
         thumbnail.height,
-        thumbnail.data.len()
+        thumbnail.data.len(),
+        sha256
     );
     Ok(())
 }
