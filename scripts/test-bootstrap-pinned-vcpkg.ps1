@@ -1,49 +1,83 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 
-$pin = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'vcpkg-tool-pins.json') -Raw | ConvertFrom-Json
-$bootstrap = Join-Path $PSScriptRoot 'bootstrap-pinned-vcpkg.ps1'
-$sourceRoot = $env:VCPKG_INSTALLATION_ROOT
-if ([string]::IsNullOrWhiteSpace($sourceRoot)) { throw 'VCPKG_INSTALLATION_ROOT is required for the offline fallback test' }
-$sourceExe = Join-Path $sourceRoot 'vcpkg.exe'
-if (!(Test-Path -LiteralPath $sourceExe -PathType Leaf)) { throw "pinned fallback test source is missing: $sourceExe" }
-if ((Get-Item -LiteralPath $sourceExe).Length -ne [long]$pin.windows_x64.bytes -or
-    (Get-FileHash -LiteralPath $sourceExe -Algorithm SHA256).Hash -ine [string]$pin.windows_x64.sha256) {
-    throw 'runner vcpkg.exe does not match the pinned fallback test source'
-}
-if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'offline fallback test requires the pinned x64 vcpkg asset' }
+if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'offline fallback test requires an x64 Windows runner' }
 if ([string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) { throw 'RUNNER_TEMP is required for the offline fallback test' }
-
-$versionLines = @(& $sourceExe version --disable-metrics)
-if ($LASTEXITCODE -ne 0) { throw 'pinned fallback test source version command failed' }
-$banner = 'vcpkg package management program version '
-$versions = @($versionLines | Where-Object { $_ -like "$banner*" })
-$expectedVersion = "\A$([regex]::Escape($banner))$([regex]::Escape([string]$pin.release_tag))(?:-[0-9a-f]{40})?[ \t]*\z"
-if ($versions.Count -ne 1 -or $versions[0] -cnotmatch $expectedVersion) {
-    throw 'runner vcpkg.exe version does not match the pinned fallback test source'
-}
-
 if (Get-Command Invoke-WebRequest -CommandType Function -ErrorAction SilentlyContinue) {
     throw 'refusing to replace a preexisting Invoke-WebRequest function'
 }
 if (Get-Alias Invoke-WebRequest -ErrorAction SilentlyContinue) {
     throw 'refusing to shadow an Invoke-WebRequest alias in the offline fallback test'
 }
+
 $originalInstallationRoot = $env:VCPKG_INSTALLATION_ROOT
 $testRoot = Join-Path $env:RUNNER_TEMP ("iris-vcpkg-fallback-test-" + [guid]::NewGuid().ToString('N'))
+$helperRoot = Join-Path $testRoot 'helper'
 $runnerRoot = Join-Path $testRoot 'runner-with-mismatched-metadata'
 $requestStubInstalled = $false
 
 try {
+    $null = New-Item -ItemType Directory -Force -Path $helperRoot
+    $fixtureSource = Join-Path $testRoot 'vcpkg-fixture.cs'
+    $fixtureExe = Join-Path $testRoot 'vcpkg.exe'
+    $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+    if (!(Test-Path -LiteralPath $compiler -PathType Leaf)) {
+        throw "offline vcpkg fallback fixture compiler is missing: $compiler"
+    }
+
+    $source = @'
+using System;
+internal static class VcpkgFixture
+{
+    private static int Main(string[] args)
+    {
+        if (args.Length != 2 || args[0] != "version" || args[1] != "--disable-metrics")
+        {
+            Console.Error.WriteLine("unexpected vcpkg fixture arguments");
+            return 2;
+        }
+        Console.WriteLine("vcpkg package management program version 2099-12-31");
+        return 0;
+    }
+}
+'@
+    [IO.File]::WriteAllText($fixtureSource, $source, [Text.UTF8Encoding]::new($false))
+    & $compiler /nologo /target:exe /platform:x64 "/out:$fixtureExe" $fixtureSource
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $fixtureExe -PathType Leaf)) {
+        throw 'could not compile the temporary vcpkg fallback fixture'
+    }
+
+    # Give a temporary copy of the production bootstrap code a synthetic pin
+    # matching this generated executable; never depend on the runner's vcpkg.
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'bootstrap-pinned-vcpkg.ps1') `
+        -Destination (Join-Path $helperRoot 'bootstrap-pinned-vcpkg.ps1')
+    $tag = '2099-12-31'
+    $fixtureUri = "https://github.com/microsoft/vcpkg-tool/releases/download/$tag/vcpkg.exe"
+    $fixtureFile = Get-Item -LiteralPath $fixtureExe
+    $fixturePin = @{
+        release_tag = $tag
+        release_asset = $fixtureUri
+        windows_x64 = @{
+            asset = 'vcpkg.exe'
+            bytes = [long]$fixtureFile.Length
+            sha256 = (Get-FileHash -LiteralPath $fixtureExe -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
+    }
+    [IO.File]::WriteAllText(
+        (Join-Path $helperRoot 'vcpkg-tool-pins.json'),
+        (ConvertTo-Json -InputObject $fixturePin -Depth 4),
+        [Text.UTF8Encoding]::new($false))
+    $bootstrap = Join-Path $helperRoot 'bootstrap-pinned-vcpkg.ps1'
+
+    # The mismatch forces the real helper through its download branch. The stub
+    # refuses all URLs except the synthetic, exact fixture asset above.
     $null = New-Item -ItemType Directory -Force -Path (Join-Path $runnerRoot 'scripts')
     [IO.File]::WriteAllText(
         (Join-Path $runnerRoot 'scripts/vcpkg-tool-metadata.txt'),
         "VCPKG_TOOL_RELEASE_TAG=2099-01-01`n",
         [Text.UTF8Encoding]::new($false))
-
-    # The helper sees a deliberately mismatched runner and a no-network download stub.
-    $global:IrisVcpkgFallbackSource = $sourceExe
-    $global:IrisVcpkgFallbackUri = [string]$pin.release_asset
+    $global:IrisVcpkgFallbackSource = $fixtureExe
+    $global:IrisVcpkgFallbackUri = $fixtureUri
     $global:IrisVcpkgFallbackMode = 'valid'
     $global:IrisVcpkgFallbackRequests = 0
     function global:Invoke-WebRequest {
@@ -69,7 +103,7 @@ try {
         $null = New-Item -ItemType Directory -Force -Path $scripts
         [IO.File]::WriteAllText(
             (Join-Path $scripts 'vcpkg-tool-metadata.txt'),
-            "VCPKG_TOOL_RELEASE_TAG=$($pin.release_tag)`n",
+            "VCPKG_TOOL_RELEASE_TAG=$tag`n",
             [Text.UTF8Encoding]::new($false))
         $root
     }
@@ -80,9 +114,9 @@ try {
     if ($global:IrisVcpkgFallbackRequests -ne 1) { throw 'valid fallback did not issue exactly one stubbed request' }
     $validExe = Join-Path $validRoot 'vcpkg.exe'
     if (!(Test-Path -LiteralPath $validExe -PathType Leaf) -or
-        (Get-Item -LiteralPath $validExe).Length -ne [long]$pin.windows_x64.bytes -or
-        (Get-FileHash -LiteralPath $validExe -Algorithm SHA256).Hash -ine [string]$pin.windows_x64.sha256) {
-        throw 'valid fallback did not install the pinned executable bytes'
+        (Get-Item -LiteralPath $validExe).Length -ne [long]$fixturePin.windows_x64.bytes -or
+        (Get-FileHash -LiteralPath $validExe -Algorithm SHA256).Hash -ine [string]$fixturePin.windows_x64.sha256) {
+        throw 'valid fallback did not install the exact fixture bytes'
     }
     if (Test-Path -LiteralPath (Join-Path $validRoot 'vcpkg.exe.download')) {
         throw 'valid fallback left a temporary download behind'
@@ -108,7 +142,7 @@ try {
         throw 'corrupt fallback payload was not removed'
     }
 
-    Write-Host 'Offline pinned vcpkg fallback accepted exact bytes and rejected corrupt bytes with cleanup'
+    Write-Host 'Offline pinned vcpkg fallback accepted exact fixture bytes and rejected corrupt bytes with cleanup'
 } finally {
     if ($null -eq $originalInstallationRoot) {
         Remove-Item Env:VCPKG_INSTALLATION_ROOT -ErrorAction SilentlyContinue
