@@ -947,9 +947,10 @@ Load command 2
         baseline = workflow.split('\n      - name: Audit report-only Homebrew baseline\n', 1)[1]
         run = baseline.split('        run: |\n', 1)[1].split('\n      - name:', 1)[0]
         script = textwrap.dedent(run)
-        cases = (('provisioning', 23, 0, 'Homebrew FFmpeg provisioning failed'),
-                 ('package', 0, 17, 'Homebrew baseline app packaging failed'))
-        for stage, brew_code, package_code, summary in cases:
+        cases = (('provisioning', 23, 0, 0, 'Homebrew FFmpeg provisioning failed'),
+                 ('package', 0, 17, 0, 'Homebrew baseline app packaging failed'),
+                 ('audit', 0, 0, 19, 'Homebrew baseline audit failed'))
+        for stage, brew_code, package_code, audit_code, summary in cases:
             with self.subTest(stage=stage), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 commands = root / 'bin'
@@ -960,6 +961,8 @@ Load command 2
                     path.chmod(0o755)
 
                 executable(commands / 'brew', f'exit {brew_code}')
+                if stage == 'audit':
+                    executable(commands / 'python3', f'exit {audit_code}')
                 (root / 'scripts').mkdir()
                 executable(root / 'scripts/package-macos-app.sh', f'exit {package_code}')
                 output = root / 'github-output'
@@ -972,8 +975,8 @@ Load command 2
                     self.skipTest('bash is required to exercise the GitHub workflow step')
                 self.assertEqual(result.returncode, 1)
                 fields = dict(line.split('=', 1) for line in output.read_text().splitlines())
-                self.assertEqual(fields, dict(status='failure', stage=stage,
-                                               exit_code=str(brew_code if stage == 'provisioning' else package_code)))
+                expected_exit = {'provisioning': brew_code, 'package': package_code, 'audit': audit_code}[stage]
+                self.assertEqual(fields, dict(status='failure', stage=stage, exit_code=str(expected_exit)))
                 report = json.loads((root / 'audit/macos.json').read_text())
                 self.assertEqual(report['status'], 'unavailable')
                 self.assertEqual(report['outcome'], dict(status='failure', stage=stage,

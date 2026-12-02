@@ -256,8 +256,17 @@ def in_order(block, *commands):
 
 
 def audit_commands(workflow):
-    return [line.strip().removeprefix("run: ") for line in workflow.splitlines()
-            if "scripts/release-audit.py" in line]
+    commands = []
+    for line in workflow.splitlines():
+        if "scripts/release-audit.py" not in line:
+            continue
+        command = line.strip().removeprefix("run: ")
+        if command.startswith("if "):
+            command = command[3:]
+        if command.endswith("; then"):
+            command = command.removesuffix("; then")
+        commands.append(command)
+    return commands
 
 
 installer_verify = ("python3 scripts/macos-installer-trust.py verify --pkg dist/macos/Iris-macos.pkg "
@@ -1109,17 +1118,27 @@ permissions:
             audit/macos-app-zip-startup.json
             audit/macos-installer-smoke.json
 """] and macos.count("actions/upload-artifact@") == 1 and "audit/macos-candidate.json" in macos,
-    "macOS Homebrew baseline is explicitly report-only": """      - name: Audit report-only Homebrew baseline
-        # Comparison only; the pinned product audit and candidate validation remain mandatory.
-        continue-on-error: true
-        shell: bash
-        run: |
-          # Historical Homebrew comparison only; never the production selector.
-          # Only JSON is retained, not the temporary app/ZIP/PKG.
-          trap 'rm -rf dist/macos target/package-macos' EXIT
-          IRIS_MACOS_REPORT_ONLY=1 IRIS_MACOS_FFMPEG_BASELINE=1 ./scripts/package-macos-app.sh
-          python3 scripts/release-audit.py macos --output audit/macos.json
-""" in macos,
+    "macOS Homebrew baseline is explicitly report-only": (
+        all(fragment in macos_baseline_step for fragment in (
+            "continue-on-error: true",
+            "if brew install ffmpeg; then",
+            "if IRIS_MACOS_REPORT_ONLY=1 IRIS_MACOS_FFMPEG_BASELINE=1 ./scripts/package-macos-app.sh; then",
+            "if python3 scripts/release-audit.py macos --output audit/macos.json; then",
+            "stage=provisioning",
+            "stage=package",
+            "stage=audit",
+            "GITHUB_OUTPUT",
+            "Report-only Homebrew baseline package and audit.",
+            '"status":"unavailable"',
+            "Homebrew FFmpeg provisioning failed",
+            "Homebrew baseline app packaging failed",
+            "Homebrew baseline audit failed",
+            "::notice::Report-only Homebrew baseline failed at $stage",
+            "exit 1",
+        ))
+        and macos.count("continue-on-error: true") == 1
+        and not any(token in macos_baseline_step for token in ("$RUNNER_TEMP", "$GITHUB_WORKSPACE"))
+    ),
     "macOS production audit is independent and requires successful prerequisites": """      - name: Audit pinned production package
         if: ${{ !cancelled() && steps.candidate_contracts.outcome == 'success' }}
         shell: bash
@@ -1219,7 +1238,7 @@ permissions:
         and macos.count(macos_product_audit) == 1
     ),
     "Product-CI Homebrew baseline stays report-only": (
-        has_run_line(macos_baseline_step, macos_baseline_audit)
+        macos_baseline_audit in audit_commands(macos)
         and "posix-native-evidence" not in macos_baseline_step
         and "--require-native-evidence" not in macos_baseline_step
     ),
