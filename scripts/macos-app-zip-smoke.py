@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
-"""Verify the final macOS app ZIP; bind its audit evidence to publication bytes."""
+"""Verify or rehearse startup of the exact final macOS app ZIP."""
 import argparse
+from contextlib import suppress
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import shutil
+import signal
 import stat
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 import zipfile
 import zlib
@@ -106,14 +111,16 @@ def inspect_zip(source):
         require(found_executable, "ZIP executable is missing")
 
 
-def run_tool(command, *args, capture=False):
-    result = subprocess.run([command, *map(str, args)], stdin=subprocess.DEVNULL,
+def run_tool(command, *args, capture=False, cwd=None, env=None, timeout=None, allowed=(0,)):
+    if timeout is None:
+        timeout = int(os.environ.get("IRIS_RELEASE_AUDIT_COMMAND_SECONDS", "30"))
+    result = subprocess.run([str(command), *map(str, args)], stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
                             stderr=subprocess.STDOUT, check=False,
-                            env={**os.environ, "LC_ALL": "C"},
-                            timeout=int(os.environ.get("IRIS_RELEASE_AUDIT_COMMAND_SECONDS", "30")))
-    require(result.returncode == 0, f"{Path(command).name} failed")
-    return result.stdout or b""
+                            cwd=cwd, env={**os.environ, "LC_ALL": "C"} if env is None else env,
+                            timeout=timeout)
+    require(result.returncode in allowed, f"{Path(command).name} failed")
+    return result
 
 
 def inspect_extracted(root, mode):
@@ -128,16 +135,75 @@ def inspect_extracted(root, mode):
     app = root / APP
     run_tool("/usr/bin/codesign", "--verify", "--deep", "--strict", app)
     if mode == "signed":
-        details = run_tool("/usr/bin/codesign", "--display", "--verbose=4", app, capture=True)
+        details = run_tool("/usr/bin/codesign", "--display", "--verbose=4", app, capture=True).stdout
         require(any(line.startswith(b"Authority=Developer ID Application: ") for line in details.splitlines()),
                 "extracted app lacks Developer ID Application authority")
-        assessment = run_tool("/usr/sbin/spctl", "--assess", "--type", "execute", "--verbose=2", app, capture=True)
+        assessment = run_tool("/usr/sbin/spctl", "--assess", "--type", "execute", "--verbose=2", app, capture=True).stdout
         require(any(line.endswith(b": accepted") for line in assessment.splitlines()),
                 "extracted app was not accepted by spctl")
         run_tool("/usr/bin/xcrun", "stapler", "validate", app)
 
 
-def evidence_bytes(source, mode):
+def sustain_window(binary, probe, sample, work, env, seconds):
+    # Launch the validated executable itself, not LaunchServices or the staged app.
+    try:
+        child = subprocess.Popen([binary, sample], cwd=work, env=env, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+    except OSError:
+        raise VerificationError("could not launch extracted Iris executable") from None
+    try:
+        deadline = time.monotonic() + seconds
+        visible = False
+        while (remaining := deadline - time.monotonic()) > 0:
+            require(child.poll() is None, "Iris exited before completing GUI startup")
+            try:
+                code = run_tool(probe, child.pid, cwd=work, env=env,
+                                timeout=min(3, remaining), allowed=(0, 1, 2)).returncode
+            except subprocess.TimeoutExpired:
+                raise VerificationError("WindowServer visibility probe timed out") from None
+            require(code != 2, "WindowServer window list unavailable in the runner session")
+            if code == 0 and visible and time.monotonic() < deadline and child.poll() is None:
+                return
+            visible = code == 0
+            time.sleep(min(1, max(0, deadline - time.monotonic())))
+        raise VerificationError(f"Iris did not sustain an on-screen window within {seconds}s")
+    finally:
+        with suppress(ProcessLookupError):
+            os.killpg(child.pid, signal.SIGTERM)
+        try:
+            child.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        finally:
+            # Stop any remaining members of the private group, even if Iris exited.
+            with suppress(ProcessLookupError):
+                os.killpg(child.pid, signal.SIGKILL)
+            child.wait(timeout=3)
+
+
+def startup(binary, work, seconds):
+    home, tmp, sample = (work / name for name in ("home", "tmp", "sample"))
+    for directory in (home, tmp, sample):
+        directory.mkdir()
+    (sample / "sample.txt").write_text("Iris ZIP startup rehearsal\n", encoding="utf-8")
+    env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8",
+           "HOME": str(home), "TMPDIR": str(tmp) + "/"}
+    runner = {}
+    for key, option, pattern in (("macos_version", "-productVersion", rb"[0-9]{1,3}(?:\.[0-9]{1,3}){1,2}"),
+                                 ("macos_build", "-buildVersion", rb"[0-9]{1,3}[A-Z][0-9]{1,8}[a-z]?")):
+        value = run_tool("/usr/bin/sw_vers", option, capture=True, cwd=work, env=env).stdout.strip()
+        require(re.fullmatch(pattern, value), "unexpected macOS version or build")
+        runner[key] = value.decode("ascii")
+    probe = work / "window-probe"
+    source = Path(__file__).with_name("macos-installer-window.swift").resolve()
+    run_tool("/usr/bin/xcrun", "swiftc", "-module-cache-path", work / "swift-cache",
+             source, "-o", probe, cwd=work, env=env)
+    sustain_window(binary, probe, sample, work, env, seconds)
+    return {**runner, "startup": "observed sustained on-screen Iris window"}
+
+
+def zip_record(source, mode):
     info = os.fstat(source.fileno())
     require(stat.S_ISREG(info.st_mode) and info.st_size > 0, "ZIP is empty or not a regular file")
     source.seek(0)
@@ -148,6 +214,10 @@ def evidence_bytes(source, mode):
               "sha256": digest.hexdigest(), "codesign": True}
     if mode == "signed":
         record.update(developer_id=True, spctl=True, stapler=True)
+    return record
+
+
+def evidence_bytes(record):
     return (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
 
 
@@ -155,28 +225,50 @@ def fingerprint(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def verify(zip_path, mode, output):
-    require(sys.platform == "darwin", "verification requires macOS")
+def check_checksum(zip_path, digest):
+    checksum = zip_path.with_name(ARTIFACT + ".sha256")
+    require(not checksum.is_symlink() and checksum.is_file(), "missing adjacent ZIP checksum")
+    expected = f"{digest}  {ARTIFACT}\n".encode("ascii")
+    with checksum.open("rb") as stream:
+        require(stream.read(len(expected) + 1) == expected,
+                "ZIP SHA-256 differs from the adjacent release checksum")
+
+
+def verify(zip_path, mode, output, *, startup_seconds=None):
     # Never leave a previous success report behind on failure.
     output.unlink(missing_ok=True)
+    require(sys.platform == "darwin", "verification requires macOS")
     zip_path = zip_path.absolute()
-    with zip_path.open("rb") as source:
-        before = fingerprint(os.fstat(source.fileno()))
-        inspect_zip(source)
-        with tempfile.TemporaryDirectory(prefix="iris-zip-") as directory:
-            root = Path(directory)
-            run_tool("/usr/bin/ditto", "-x", "-k", zip_path, root)
+    with tempfile.TemporaryDirectory(prefix="iris-zip-") as directory:
+        work = Path(directory)
+        candidate = zip_path
+        if startup_seconds is not None:
+            require(not zip_path.is_symlink() and zip_path.is_file(), "expected a regular macOS ZIP")
+            # The checksum, ZIP preflight and ditto must operate on the same bytes.
+            # Extract a private snapshot, not a pathname that can be replaced after preflight.
+            candidate = work / ARTIFACT
+            shutil.copyfile(zip_path, candidate)
+        with candidate.open("rb") as source:
+            before = fingerprint(os.fstat(source.fileno()))
+            record = zip_record(source, mode)
+            if startup_seconds is not None:
+                check_checksum(zip_path, record["sha256"])
+            inspect_zip(source)
+            root = work / "bundle"
+            root.mkdir()
+            run_tool("/usr/bin/ditto", "-x", "-k", candidate, root)
             inspect_extracted(root, mode)
-        evidence = evidence_bytes(source, mode)
-        require(before == fingerprint(zip_path.stat()) == fingerprint(os.fstat(source.fileno())),
-                "ZIP changed during verification")
+            require(before == fingerprint(candidate.stat()) == fingerprint(os.fstat(source.fileno())),
+                    "ZIP changed during verification")
+            if startup_seconds is not None:
+                record.update(checksum=True, **startup(root / EXECUTABLE, work, startup_seconds))
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_bytes(evidence)
+    output.write_bytes(evidence_bytes(record))
 
 
 def check(zip_path, mode, evidence):
     with zip_path.open("rb") as source:
-        expected = evidence_bytes(source, mode)
+        expected = evidence_bytes(zip_record(source, mode))
     # Only accept the canonical record this verifier writes. The read is bounded;
     # additional fields, duplicate keys, changed types and trailing bytes all fail.
     with evidence.open("rb") as stream:
@@ -187,18 +279,23 @@ def check(zip_path, mode, evidence):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name, argument in (("verify", "--output"), ("check", "--evidence")):
+    for name, argument in (("verify", "--output"), ("startup", "--output"), ("check", "--evidence")):
         command = commands.add_parser(name)
         command.add_argument("--zip", type=Path, required=True)
         command.add_argument("--mode", choices=("unsigned", "signed"), required=True)
         command.add_argument(argument, type=Path, required=True)
+        if name == "startup":
+            command.add_argument("--startup-seconds", type=int, default=30)
     args = parser.parse_args()
     try:
         require(args.zip.name == ARTIFACT, "unexpected macOS ZIP artifact name")
-        if args.command == "verify":
-            verify(args.zip, args.mode, args.output)
-        else:
+        if args.command == "check":
             check(args.zip, args.mode, args.evidence)
+        else:
+            seconds = getattr(args, "startup_seconds", None)
+            if seconds is not None and seconds <= 0:
+                parser.error("--startup-seconds must be positive")
+            verify(args.zip, args.mode, args.output, startup_seconds=seconds)
     except VerificationError as error:
         print(f"macOS ZIP verification failed: {error}", file=sys.stderr)
         return 1
@@ -206,7 +303,7 @@ def main():
             RuntimeError, subprocess.TimeoutExpired):
         print("macOS ZIP verification failed: could not read, extract, assess or write evidence", file=sys.stderr)
         return 1
-    print("macOS ZIP evidence " + ("written" if args.command == "verify" else "matched"))
+    print("macOS ZIP evidence " + ("matched" if args.command == "check" else "written"))
     return 0
 
 

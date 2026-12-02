@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 import zlib
 import warnings
 import zipfile
@@ -36,6 +36,9 @@ class Verification(unittest.TestCase):
         self.tool = self.enterContext(patch.object(VERIFY.subprocess, "run", side_effect=self.native))
         self.permissions = 0o755
         self.results = {}
+        self.probe_results = iter(())
+        self.now = 0
+        self.enterContext(patch.object(VERIFY.tempfile, "tempdir", str(self.root)))
 
     def write_zip(self, executable=MACHO, *others, compression=zipfile.ZIP_DEFLATED):
         with zipfile.ZipFile(self.archive, "w", compression) as bundle:
@@ -49,13 +52,30 @@ class Verification(unittest.TestCase):
     def native(self, args, **kwargs):
         command = args[0]
         if command == "/usr/bin/ditto":
-            self.assertEqual(args[1:-1], ["-x", "-k", str(self.archive)])
+            self.assertEqual(args[1:3], ["-x", "-k"])
             self.extraction = Path(args[-1])
+            candidate = Path(args[3])
+            self.assertIn(candidate, (self.archive, self.extraction.parent / self.archive.name))
+            self.assertEqual(candidate.read_bytes(), self.archive.read_bytes())
             executable = self.extraction / EXECUTABLE
-            with zipfile.ZipFile(self.archive) as bundle:
+            with zipfile.ZipFile(candidate) as bundle:
                 executable.parent.mkdir(parents=True)
                 executable.write_bytes(bundle.read(EXECUTABLE))
                 executable.chmod(self.permissions)
+        elif command == "/usr/bin/sw_vers":
+            text = {"-productVersion": b"15.6.1\n", "-buildVersion": b"24G90\n"}[args[1]]
+            return subprocess.CompletedProcess(args, 0, text)
+        elif args[:2] == ["/usr/bin/xcrun", "swiftc"]:
+            self.assertEqual(Path(args[-3]), SCRIPT.resolve().with_name("macos-installer-window.swift"))
+            self.assertEqual(Path(args[-1]), self.extraction.parent / "window-probe")
+        elif Path(command).name == "window-probe":
+            self.assertEqual(args, [str(self.extraction.parent / "window-probe"), "123"])
+            self.assertGreater(kwargs["timeout"], 0)
+            self.assertLessEqual(kwargs["timeout"], 3)
+            code = next(self.probe_results)
+            if code is None:
+                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+            return subprocess.CompletedProcess(args, code)
         else:
             self.assertEqual(Path(args[-1]), self.extraction / "Iris.app")
             self.assertTrue((self.extraction / EXECUTABLE).exists())
@@ -69,6 +89,104 @@ class Verification(unittest.TestCase):
 
     def verify(self, mode="unsigned"):
         VERIFY.verify(self.archive, mode, self.report)
+
+    def setup_startup(self, probe_results=()):
+        self.write_zip()
+        self.checksum = self.archive.with_suffix(".zip.sha256")
+        self.digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+        self.checksum.write_text(f"{self.digest}  {self.archive.name}\n", encoding="ascii")
+        self.probe_results = iter(probe_results)
+
+        def sleep(seconds):
+            self.now += seconds
+
+        self.enterContext(patch.object(VERIFY, "time", Mock(monotonic=lambda: self.now, sleep=sleep)))
+        self.child = Mock(pid=123)
+        self.child.poll.return_value = None
+        self.launch = self.enterContext(patch.object(VERIFY.subprocess, "Popen", side_effect=self.launch_app))
+        self.kill = self.enterContext(patch.object(VERIFY.os, "killpg"))
+        self.report.parent.mkdir()
+
+    def launch_app(self, args, **kwargs):
+        work = self.extraction.parent
+        self.assertEqual(args, [self.extraction / EXECUTABLE, work / "sample"])
+        self.assertEqual((work / "sample/sample.txt").read_text(), "Iris ZIP startup rehearsal\n")
+        self.assertEqual(kwargs["cwd"], work)
+        self.assertTrue(kwargs["start_new_session"])
+        env = kwargs["env"]
+        self.assertEqual(set(env), {"HOME", "TMPDIR", "PATH", "LANG"})
+        for directory, key in (("home", "HOME"), ("tmp", "TMPDIR")):
+            self.assertEqual(Path(env[key]), work / directory)
+            self.assertEqual(list(Path(env[key]).iterdir()), [])
+        self.assertIn(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(self.extraction / "Iris.app")],
+                      [entry.args[0] for entry in self.tool.call_args_list])
+        return self.child
+
+    def assert_cleaned(self):
+        self.assertEqual(list(self.root.glob("iris-zip-*")), [])
+
+    def assert_stopped(self):
+        self.assertEqual(self.kill.call_args_list, [call(123, VERIFY.signal.SIGTERM), call(123, VERIFY.signal.SIGKILL)])
+        self.assertEqual(self.child.wait.call_args_list, [call(timeout=2), call(timeout=3)])
+        self.assert_cleaned()
+
+    def test_startup_binds_exact_zip_after_sustaining_window_and_cleanup(self):
+        self.setup_startup([0, 1, 0, 0])
+        self.child.wait.side_effect = [subprocess.TimeoutExpired("Iris", 2), -9]
+        with patch.object(sys, "argv", [str(SCRIPT), "startup", "--zip", str(self.archive),
+                                       "--mode", "unsigned", "--output", str(self.report)]):
+            self.assertEqual(VERIFY.main(), 0)
+        candidate = Path(self.tool.call_args_list[0].args[0][3])
+        self.assertEqual(candidate, self.extraction.parent / self.archive.name)
+        self.assertEqual(self.now, 3)
+        self.assertEqual(json.loads(self.report.read_bytes()), {
+            "schema": 1, "artifact": self.archive.name, "mode": "unsigned", "codesign": True,
+            "bytes": self.archive.stat().st_size, "sha256": self.digest, "checksum": True,
+            "macos_version": "15.6.1", "macos_build": "24G90",
+            "startup": "observed sustained on-screen Iris window",
+        })
+        self.assert_stopped()
+
+    def test_startup_checks_adjacent_release_digest_before_extraction_or_launch(self):
+        self.setup_startup()
+        valid = self.checksum.read_bytes()
+        for content in (None, b"0" * 64 + valid[64:], valid + b"\n"):
+            with self.subTest(content=content):
+                self.report.write_text("stale success")
+                if content is None:
+                    self.checksum.unlink()
+                else:
+                    self.checksum.write_bytes(content)
+                with self.assertRaisesRegex(VERIFY.VerificationError, "adjacent .*checksum"):
+                    VERIFY.verify(self.archive, "unsigned", self.report, startup_seconds=3)
+                self.assertFalse(self.report.exists())
+                self.assert_cleaned()
+        self.tool.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_startup_launch_error_removes_extracted_bundle_and_stale_evidence(self):
+        self.setup_startup()
+        self.report.write_text("stale success")
+        self.launch.side_effect = OSError("synthetic launch error")
+        with self.assertRaisesRegex(VERIFY.VerificationError, "could not launch extracted Iris"):
+            VERIFY.verify(self.archive, "unsigned", self.report, startup_seconds=3)
+        self.launch.assert_called_once()
+        self.kill.assert_not_called()
+        self.assertFalse(self.report.exists())
+        self.assert_cleaned()
+
+    def test_startup_rejects_a_live_process_without_sustained_visibility(self):
+        self.setup_startup()
+        for results, error in (([1, 1, 0], "did not sustain"), ([None], "probe timed out"),
+                               ([2], "window list unavailable")):
+            with self.subTest(results=results):
+                self.probe_results = iter(results)
+                self.kill.reset_mock()
+                self.child.wait.reset_mock()
+                with self.assertRaisesRegex(VERIFY.VerificationError, error):
+                    VERIFY.verify(self.archive, "unsigned", self.report, startup_seconds=3)
+                self.assertFalse(self.report.exists())
+                self.assert_stopped()
 
     def test_rejects_missing_empty_and_malformed_executable_before_extracting(self):
         for data in (None, b"", b"not an executable", MACHO[:4], MACHO[:32],
@@ -238,13 +356,56 @@ class Workflow(unittest.TestCase):
         native_step = steps(job(ci, "test"))["Verify exact app ZIP with native macOS tools"]
         self.assertIn("if: matrix.os == 'macos-latest'", native_step)
         self.assertIn("run: python3 scripts/test-macos-app-zip-native.py", native_step)
+
+    def test_startup_gates_tag_release_and_runs_in_tagless_rehearsal(self):
+        release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         runtime = (ROOT / ".github/workflows/macos-runtime-validation.yml").read_text(encoding="utf-8")
         runtime_steps = steps(job(runtime, "validate"))
         pretag = runtime_steps["Audit pinned production package"]
-        package_command = "./scripts/package-macos-app.sh"
-        zip_command = "python3 scripts/macos-app-zip-smoke.py verify --zip dist/macos/Iris-macos.zip --mode unsigned --output audit/macos-app-zip-smoke.json"
-        self.assertLess(pretag.index(package_command), pretag.index(zip_command))
-        self.assertIn("audit/macos-app-zip-smoke.json", runtime_steps["Retain JSON evidence only"])
+        command = "python3 scripts/macos-app-zip-smoke.py startup --zip dist/macos/Iris-macos.zip"
+        report = "audit/macos-app-zip-startup.json"
+        checksum = "shasum -a 256 Iris-macos.zip > Iris-macos.zip.sha256"
+        self.assertLess(pretag.index("./scripts/package-macos-app.sh"), pretag.index(checksum))
+        self.assertLess(pretag.index(checksum), pretag.index(command))
+        self.assertIn(f"{command} --mode unsigned --output {report}", pretag)
+        self.assertIn(report, runtime_steps["Retain JSON evidence only"])
+
+        staged = steps(job(release, "package-macos"))["Stage macOS release assets"]
+        self.assertIn("name: release-macos", staged)
+        self.assertIn("dist/macos/Iris-macos.zip\n", staged)
+        self.assertIn("dist/macos/Iris-macos.zip.sha256\n", staged)
+        rehearsal = job(release, "rehearse-macos-installer")
+        self.assertIn("needs: [release-preflight, package-macos]", rehearsal)
+        self.assertIn("runs-on: macos-latest", rehearsal)
+        self.assertNotRegex(rehearsal, r"(?m)^    if:")
+        final = steps(rehearsal)
+        download, startup, retain = ("Download final macOS release assets", "Launch final macOS ZIP app",
+                                     "Retain macOS ZIP startup evidence")
+        self.assertLess(list(final).index(download), list(final).index(startup))
+        self.assertLess(list(final).index(startup), list(final).index(retain))
+        self.assertIn("name: release-macos\n          path: dist/macos", final[download])
+        self.assertIn("id: final_macos_assets", final[download])
+        self.assertNotRegex(final[download], r"(?m)^        if:")
+        self.assertEqual(re.findall(r"(?m)^        if: (.*)$", final[startup]), [
+            "${{ !cancelled() && steps.final_macos_assets.outcome == 'success' }}",
+        ])
+        self.assertIn("SIGNING_MODE: ${{ needs.release-preflight.outputs.signing_mode }}", final[startup])
+        self.assertEqual(final[startup].split("        run: >-\n", 1)[1].strip(),
+                         f'{command}\n          --mode "$SIGNING_MODE" --output {report}')
+        self.assertNotRegex(rehearsal, r"shasum|continue-on-error")
+        self.assertIn("id: zip_startup", final[startup])
+        self.assertIn("if: ${{ !cancelled() && steps.zip_startup.outcome == 'success' }}", final[retain])
+        self.assertIn(f"path: {report}\n", final[retain])
+        self.assertIn("name: audit-macos-app-zip-startup\n          if-no-files-found: error", final[retain])
+
+        publish = job(release, "publish")
+        # The tag filter must keep GitHub's implicit success() check on the required job.
+        self.assertEqual(re.findall(r"(?m)^    if: (.*)$", publish), [
+            "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
+        ])
+        requires = re.search(r"(?m)^    needs: \[(.*)\]$", publish)
+        self.assertIsNotNone(requires)
+        self.assertIn("rehearse-macos-installer", requires[1].split(", "))
 
 
 if __name__ == "__main__":

@@ -972,7 +972,8 @@ checks = {
             release_macos_smoke, "Retain macOS installer rehearsal evidence")
         and "          path: audit/macos-installer-smoke.json\n" in workflow_step(
             release_macos_smoke, "Retain macOS installer rehearsal evidence")
-        and release_macos_smoke.count(" if:") == 1
+        and "        if: ${{ !cancelled() && steps.final_macos_assets.outcome == 'success' }}\n"
+        in workflow_step(release_macos_smoke, "Install and launch final macOS package")
         and not any(text in release_macos_smoke for text in (
             "secrets.", "macos-signing-provision.py", "continue-on-error", "package-macos-app.sh", "xattr", "spctl --"))
     ),
@@ -1105,7 +1106,7 @@ permissions:
             audit/macos-candidate.json
             audit/native-evidence/macos-product.json
             audit/native-evidence/macos-product-review.json
-            audit/macos-app-zip-smoke.json
+            audit/macos-app-zip-startup.json
             audit/macos-installer-smoke.json
 """] and macos.count("actions/upload-artifact@") == 1 and "audit/macos-candidate.json" in macos,
     "macOS Homebrew baseline is explicitly report-only": """      - name: Audit report-only Homebrew baseline

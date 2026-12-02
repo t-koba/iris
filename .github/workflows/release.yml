@@ -279,11 +279,21 @@ jobs:
         with:
           python-version: '3.13'
       - name: Download final macOS release assets
+        id: final_macos_assets
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: release-macos
           path: dist/macos
+      - name: Launch final macOS ZIP app
+        id: zip_startup
+        if: ${{ !cancelled() && steps.final_macos_assets.outcome == 'success' }}
+        env:
+          SIGNING_MODE: ${{ needs.release-preflight.outputs.signing_mode }}
+        run: >-
+          python3 scripts/macos-app-zip-smoke.py startup --zip dist/macos/Iris-macos.zip
+          --mode "$SIGNING_MODE" --output audit/macos-app-zip-startup.json
       - name: Install and launch final macOS package
+        if: ${{ !cancelled() && steps.final_macos_assets.outcome == 'success' }}
         run: >-
           python3 scripts/macos-installer-smoke.py --pkg dist/macos/Iris-macos.pkg
           --output audit/macos-installer-smoke.json
@@ -294,6 +304,13 @@ jobs:
           name: audit-macos-installer-smoke
           if-no-files-found: error
           path: audit/macos-installer-smoke.json
+      - name: Retain macOS ZIP startup evidence
+        if: ${{ !cancelled() && steps.zip_startup.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: audit-macos-app-zip-startup
+          if-no-files-found: error
+          path: audit/macos-app-zip-startup.json
 
   package-linux:
     needs: release-preflight
