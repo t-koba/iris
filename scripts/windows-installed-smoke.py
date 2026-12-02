@@ -1,13 +1,9 @@
 #!/usr/bin/env python3
-"""Verify the installed Windows payload and rehearse its visible GUI startup.
+"""Rehearse visible Windows startup from verified setup or portable ZIP bytes.
 
-The release workflow installs the exported Iris-windows-setup.exe into a clean
-directory. The verifier compares every installed file with the
-exported product inventory (name, size, SHA-256), and treats the Inno Setup
-uninstaller files as a separate, bounded and recorded class. The setup binary
-is re-bound to the installer hash in the exported release result before any
-payload comparison happens. Startup is intended for a clean Windows runner
-profile, and opens only the verified Iris.exe on a synthetic directory.
+Both paths check the exported package result and product inventory before
+launching Iris.exe against a synthetic fixture. Only setup may contain
+Inno Setup's generated uninstaller files.
 """
 
 import argparse
@@ -15,10 +11,13 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+import zipfile
+import zlib
 from pathlib import Path
 
 MAX_INVENTORY_BYTES = 1 << 20
@@ -27,6 +26,7 @@ MAX_ENTRIES = 256
 MAX_NAME_LENGTH = 128
 MAX_FILE_BYTES = 1 << 30
 MAX_SETUP_BYTES = 1 << 29
+MAX_ZIP_BYTES = 1 << 30  # Bound both the archive and its total extracted payload.
 MAX_INSTALLER_OWNED_ENTRIES = 3
 MAX_INSTALLER_OWNED_BYTES = 1 << 25
 # Inno Setup writes these itself into {app}; they are never product files.
@@ -36,18 +36,37 @@ INSTALLER_OWNED = frozenset({"unins000.exe", "unins000.dat", "unins000.msg"})
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 CHUNK_BYTES = 1 << 20
 SETUP_NAME = "iris-windows-setup.exe"
+ZIP_NAME = "Iris-windows.zip"
+WINDOWS_DEVICES = re.compile(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9]|LPT[0-9])", re.I)
 IRIS_NAME = "Iris.exe"
+
+
+def _require_regular(path, label):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        raise ValueError(f"{label} missing or not a regular file") from None
+    if not stat.S_ISREG(info.st_mode) or (getattr(info, "st_file_attributes", 0)
+                                         & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError(f"{label} missing or not a regular file")
+
+
+def _unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return result
 
 
 def _read_json(path, label, limit):
     path = Path(path)
-    if path.is_symlink() or not path.is_file():
-        raise ValueError(f"{label} missing or not a regular file")
-    raw = path.read_bytes()
+    _require_regular(path, label)
+    with path.open("rb") as stream:
+        raw = stream.read(limit + 1)
     if not raw or len(raw) > limit:
         raise ValueError(f"{label} size out of bounds")
     try:
-        value = json.loads(raw.decode("utf-8"))
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"{label} is not valid UTF-8 JSON") from exc
     if not isinstance(value, dict):
@@ -59,7 +78,8 @@ def _valid_name(name):
     return (
         isinstance(name, str)
         and 0 < len(name) <= MAX_NAME_LENGTH
-        and name not in (".", "..")
+        and not name.endswith(".")  # Win32 strips trailing periods and spaces.
+        and not WINDOWS_DEVICES.fullmatch(name.split(".", 1)[0].rstrip())
         and name == name.strip()
         and "/" not in name
         and "\\" not in name
@@ -67,25 +87,34 @@ def _valid_name(name):
     )
 
 
-def _hash_file(path, label, limit):
-    path = Path(path)
-    if path.is_symlink() or not path.is_file():
-        raise ValueError(f"{label} missing or not a regular file")
-    size = path.stat().st_size
-    if size <= 0 or size > limit:
-        raise ValueError(f"{label} size out of bounds")
+def _hash_stream(stream, label, size, output=None):
     digest = hashlib.sha256()
     remaining = size
-    with path.open("rb") as handle:
-        while remaining:
-            chunk = handle.read(min(CHUNK_BYTES, remaining))
-            if not chunk:
-                raise ValueError(f"{label} truncated while hashing")
-            digest.update(chunk)
-            remaining -= len(chunk)
-        if handle.read(1):
-            raise ValueError(f"{label} grew while hashing")
-    return digest.hexdigest(), size
+    while remaining:
+        chunk = stream.read(min(CHUNK_BYTES, remaining))
+        if not chunk:
+            raise ValueError(f"{label} truncated while hashing")
+        digest.update(chunk)
+        if output is not None:
+            output.write(chunk)
+        remaining -= len(chunk)
+    if stream.read(1):
+        raise ValueError(f"{label} grew while hashing")
+    return digest.hexdigest()
+
+
+def _hash_open_file(stream, label, limit):
+    size = os.fstat(stream.fileno()).st_size
+    if not 0 < size <= limit:
+        raise ValueError(f"{label} size out of bounds")
+    return _hash_stream(stream, label, size), size
+
+
+def _hash_file(path, label, limit):
+    path = Path(path)
+    _require_regular(path, label)
+    with path.open("rb") as stream:
+        return _hash_open_file(stream, label, limit)
 
 
 def _load_inventory(path):
@@ -121,29 +150,23 @@ def _load_result(path, expected):
     data, _ = _read_json(path, "release result", MAX_RESULT_BYTES)
     if data.get("status") != "pass":
         raise ValueError("release result is not pass")
-    sha256 = data.get("installer_sha256")
-    if not isinstance(sha256, str) or not SHA256_RE.fullmatch(sha256):
-        raise ValueError("invalid exported installer sha256")
-    size = data.get("installer_bytes")
-    if isinstance(size, bool) or not isinstance(size, int) or not 0 < size <= MAX_SETUP_BYTES:
-        raise ValueError("invalid exported installer byte count")
     entries = data.get("entries")
     if not isinstance(entries, list) or len(entries) != len(expected):
         raise ValueError("release result entry count differs from inventory")
-    seen = set()
-    for name in entries:
-        if not _valid_name(name) or name.lower() in seen:
-            raise ValueError("invalid release result entry")
-        seen.add(name.lower())
-    if seen != set(expected):
+    if any(not _valid_name(name) for name in entries) or set(entries) != {row[0] for row in expected.values()}:
         raise ValueError("release result entries differ from inventory")
-    return sha256, size
+    return data
 
 
 def verify_install(install_dir, inventory_path, result_path, setup_path):
     """Return a bound pass record or raise ValueError on any failed gate."""
     expected, inventory_digest = _load_inventory(inventory_path)
-    expected_sha256, expected_bytes = _load_result(result_path, expected)
+    result = _load_result(result_path, expected)
+    expected_sha256, expected_bytes = result.get("installer_sha256"), result.get("installer_bytes")
+    if not isinstance(expected_sha256, str) or not SHA256_RE.fullmatch(expected_sha256):
+        raise ValueError("invalid exported installer sha256")
+    if type(expected_bytes) is not int or not 0 < expected_bytes <= MAX_SETUP_BYTES:
+        raise ValueError("invalid exported installer byte count")
     setup_path = Path(setup_path)
     if setup_path.name.lower() != SETUP_NAME:
         raise ValueError("setup file is not Iris-windows-setup.exe")
@@ -195,6 +218,60 @@ def verify_install(install_dir, inventory_path, result_path, setup_path):
         "matched_entries": matched,
         "installer_owned": sorted(installer_owned, key=lambda row: row["name"]),
     }
+
+
+def extract_portable(zip_path, inventory_path, result_path, destination):
+    """Verify and extract into a new child directory of a private temporary root."""
+    expected, inventory_digest = _load_inventory(inventory_path)
+    result = _load_result(result_path, expected)
+    expected_sha256 = result.get("zip_sha256")
+    if not isinstance(expected_sha256, str) or not SHA256_RE.fullmatch(expected_sha256):
+        raise ValueError("invalid exported ZIP sha256")
+    if zip_path.name != ZIP_NAME:
+        raise ValueError(f"portable package is not {ZIP_NAME}")
+    if sum(row[2] for row in expected.values()) > MAX_ZIP_BYTES:
+        raise ValueError("total product inventory bytes exceed portable extraction bound")
+    _require_regular(zip_path, "portable ZIP")
+    with zip_path.open("rb") as stream:
+        zip_sha256, zip_bytes = _hash_open_file(stream, "portable ZIP", MAX_ZIP_BYTES)
+        if zip_sha256 != expected_sha256:
+            raise ValueError(f"{ZIP_NAME} differs from exported ZIP")
+        # Read the central directory and members from the same open file we hashed.
+        try:
+            with zipfile.ZipFile(stream) as archive:
+                entries = archive.infolist()
+                if len(entries) != len(expected):
+                    raise ValueError("ZIP entry count differs from inventory")
+                seen = set()
+                for entry in entries:
+                    name = entry.orig_filename
+                    if name != entry.filename or not _valid_name(name):
+                        raise ValueError("unsafe ZIP entry name")
+                    key = name.lower()
+                    row = expected.get(key)
+                    if key in seen or row is None or name != row[0]:
+                        raise ValueError("unexpected, duplicate or incorrectly cased ZIP entry")
+                    seen.add(key)
+                    if (stat.S_IFMT(entry.external_attr >> 16) not in (0, stat.S_IFREG)
+                            or entry.external_attr & (stat.FILE_ATTRIBUTE_DIRECTORY
+                                                      | stat.FILE_ATTRIBUTE_REPARSE_POINT)):
+                        raise ValueError(f"ZIP entry is not a regular file: {name}")
+                    # Match the packager's format; reject encryption and patched data.
+                    if (entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                            or entry.flag_bits & (1 | 32 | 64)):
+                        raise ValueError(f"unsupported ZIP entry format: {name}")
+                    if entry.file_size != row[2]:
+                        raise ValueError(f"ZIP entry size differs from inventory: {name}")
+                destination.mkdir()  # Refuse to reuse an existing path.
+                for entry in entries:
+                    name, sha256, size = expected[entry.filename.lower()]
+                    # Never give archive paths or metadata to a filesystem extractor.
+                    with archive.open(entry) as member, (destination / name).open("xb") as target:
+                        if _hash_stream(member, f"ZIP entry {name}", size, target) != sha256:
+                            raise ValueError(f"ZIP entry SHA-256 differs from inventory: {name}")
+        except (zipfile.BadZipFile, EOFError, UnicodeError, zlib.error) as exc:
+            raise ValueError("invalid portable ZIP data") from exc
+    return {"zip_sha256": zip_sha256, "zip_bytes": zip_bytes, "inventory_sha256": inventory_digest}
 
 
 def windows_version():
@@ -265,7 +342,7 @@ def wait_for_window(child, timeout, sustain):
     raise ValueError(f"Iris did not sustain a visible, non-minimized window within {timeout}s")
 
 
-def launch_installed(install_dir, timeout, sustain):
+def launch_product(product_dir, timeout, sustain, *, kind):
     """Launch after verification, and reap the child before removing its fixture."""
     try:
         with tempfile.TemporaryDirectory(prefix="iris-startup-") as work:
@@ -280,14 +357,14 @@ def launch_installed(install_dir, timeout, sustain):
                 directory = work / name
                 directory.mkdir(exist_ok=True)
                 env[key] = str(directory)
-            executable = install_dir.absolute() / IRIS_NAME
+            executable = product_dir.absolute() / IRIS_NAME
             try:
                 child = subprocess.Popen([executable, sample], executable=executable, cwd=sample, env=env,
                                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                          stderr=subprocess.DEVNULL)
             except OSError as exc:
                 code = getattr(exc, "winerror", None)
-                raise ValueError("could not launch installed Iris.exe" +
+                raise ValueError(f"could not launch {kind} Iris.exe" +
                                  (f" (Win32 error {code})" if code is not None else "")) from None
             try:
                 wait_for_window(child, timeout, sustain)
@@ -299,7 +376,7 @@ def launch_installed(install_dir, timeout, sustain):
                     finally:
                         child.wait(timeout=5)
                 except (OSError, subprocess.TimeoutExpired):
-                    raise ValueError("could not terminate and reap installed Iris.exe") from None
+                    raise ValueError(f"could not terminate and reap {kind} Iris.exe") from None
     except OSError:
         raise ValueError("could not prepare or remove the GUI startup fixture") from None
 
@@ -331,7 +408,7 @@ def startup_record(args):
             raise ValueError("installed payload verification failed: " + payload["error"])
         for key in ("installer_sha256", "inventory_sha256"):
             record[key] = payload[key]
-        launch_installed(args.install_dir, args.timeout_seconds, args.visible_seconds)
+        launch_product(args.install_dir, args.timeout_seconds, args.visible_seconds, kind="installed")
         record["status"] = "pass"
     except OSError:
         record["error"] = "could not record installed payload verification evidence"
@@ -340,25 +417,79 @@ def startup_record(args):
     return record
 
 
+def portable_startup_record(args):
+    record = {"schema": 1, "status": "fail", "timeout_seconds": args.timeout_seconds,
+              "sustain_seconds": args.visible_seconds}
+    try:
+        record["windows"] = windows_version()
+        with tempfile.TemporaryDirectory(prefix="iris-portable-") as work:
+            product = Path(work) / "Iris"
+            record.update(extract_portable(args.zip, args.inventory, args.result, product))
+            launch_product(product, args.timeout_seconds, args.visible_seconds, kind="portable")
+        record["status"] = "pass"
+    except OSError:
+        record["error"] = "could not read portable ZIP inputs or prepare/clean up the extraction"
+    except ValueError as exc:
+        record["error"] = str(exc)[:512]
+    return record
+
+
+def check_portable(zip_path, report_path):
+    """Require successful startup evidence for the exact ZIP about to ship."""
+    if zip_path.name != ZIP_NAME:
+        raise ValueError(f"portable package is not {ZIP_NAME}")
+    report, _ = _read_json(report_path, "portable startup evidence", MAX_RESULT_BYTES)
+    windows = report.get("windows")
+    timeout, sustain = report.get("timeout_seconds"), report.get("sustain_seconds")
+    inventory = report.get("inventory_sha256")
+    if (type(report.get("schema")) is not int or report["schema"] != 1
+            or report.get("status") != "pass"
+            or not isinstance(windows, dict) or not isinstance(windows.get("version"), str)
+            or not re.fullmatch(r"[0-9]+\.[0-9]+", windows["version"])
+            or type(windows.get("build")) is not int or windows["build"] <= 0
+            or type(timeout) is not int or type(sustain) is not int or not 0 < sustain < timeout <= 120
+            or not isinstance(inventory, str) or not SHA256_RE.fullmatch(inventory)):
+        raise ValueError("invalid or unsuccessful portable startup evidence")
+    sha256, size = _hash_file(zip_path, "final portable ZIP", MAX_ZIP_BYTES)
+    if report.get("zip_sha256") != sha256 or type(report.get("zip_bytes")) is not int or report["zip_bytes"] != size:
+        raise ValueError(f"final {ZIP_NAME} does not match portable startup evidence")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     verify = commands.add_parser("verify", help="compare installed files with the exported inventory")
     startup = commands.add_parser("startup", help="verify the payload and observe its GUI on Windows")
-    for command in (verify, startup):
-        command.add_argument("--install-dir", required=True, type=Path)
+    portable = commands.add_parser("portable-startup", help="verify, extract and launch the portable ZIP on Windows")
+    check = commands.add_parser("portable-check", help="bind retained startup evidence to the final ZIP")
+    for command in (portable, check):
+        command.add_argument("--zip", required=True, type=Path)
+    check.add_argument("--evidence", required=True, type=Path)
+    for command in (verify, startup, portable):
         command.add_argument("--inventory", required=True, type=Path)
         command.add_argument("--result", required=True, type=Path)
+        command.add_argument("--output", required=command is portable, type=Path)
+    for command in (verify, startup):
+        command.add_argument("--install-dir", required=True, type=Path)
         command.add_argument("--setup", required=True, type=Path)
-        command.add_argument("--output", type=Path)
     startup.add_argument("--payload-output", type=Path, help="also record the installed payload verification")
-    startup.add_argument("--timeout-seconds", type=int, default=45)
-    startup.add_argument("--visible-seconds", type=int, default=2)
+    for command in (startup, portable):
+        command.add_argument("--timeout-seconds", type=int, default=45)
+        command.add_argument("--visible-seconds", type=int, default=2)
     args = parser.parse_args(argv)
-    is_startup = args.command == "startup"
+    if args.command == "portable-check":
+        try:
+            check_portable(args.zip, args.evidence)
+        except OSError:
+            parser.exit(1, "could not read final portable ZIP or startup evidence\n")
+        except ValueError as exc:
+            parser.exit(1, f"{exc}\n")
+        return 0
+    is_startup = args.command != "verify"
     if is_startup and not 0 < args.visible_seconds < args.timeout_seconds <= 120:
-        startup.error("require 0 < visible seconds < timeout seconds <= 120")
-    record = startup_record(args) if is_startup else payload_record(args)
+        parser.error("require 0 < visible seconds < timeout seconds <= 120")
+    produce = {"verify": payload_record, "startup": startup_record, "portable-startup": portable_startup_record}
+    record = produce[args.command](args)
     try:
         text = write_record(args.output, record, compact=is_startup)
     except OSError:

@@ -183,7 +183,11 @@ Windows の installer smoke は、配布する `Iris-windows-setup.exe` の SHA-
 
 照合済みの `Iris.exe` だけを合成フォルダに対して起動します。`HOME`・`USERPROFILE`・`APPDATA`・`LOCALAPPDATA`・`TEMP`・`TMP` は起動ごとに分離し、環境変数では変わらない Windows の既知のフォルダにも既存の Iris データがない runner を使います。Win32 API で起動した PID が所有する同じトップレベルウィンドウを観測し、45 秒以内に、画面上で最小化も非表示もされていない状態が 2 秒間続いた場合だけ成功です。失敗時も起動プロセスを終了し、合成フォルダと一時環境を削除して、一時インストールの `unins000.exe` を実行し、残留を検査・削除します。
 
-`audit-windows` には payload 照合結果と、setup・inventory の SHA-256、Windows のバージョンとビルド、起動結果を含む `windows-installer-startup.json` を保存します。この検証は署名ポリシーや Windows の保護設定を変更せず、通常のダウンロード時の SmartScreen や Smart App Control の挙動を確認するものではありません。
+`audit-windows` には payload 照合結果と、setup・inventory の SHA-256、Windows のバージョンとビルド、起動結果を含む `windows-installer-startup.json` を保存します。
+
+Windows のポータブル ZIP は、setup を起動しない別の `windows-latest` runner で検証します。既存の Iris プロファイルや setup の既定のインストール先がある場合は中止します。`windows-release-assets` から取得した `Iris-windows.zip` の SHA-256 を package result と、各ファイルの名前・サイズ・SHA-256 を product inventory と照合しながら、新しい一時ディレクトリに展開します。展開した `Iris.exe` を installer smoke と同じ合成入力・隔離環境・ウィンドウ観測条件で起動します。`audit-windows-portable-startup` に ZIP の SHA-256、Windows のバージョンとビルド、起動結果を含む `windows-portable-startup.json` を保存します。両署名モードとも、この job が成功し、公開直前の `Iris-windows.zip` の SHA-256 が記録と一致した場合にのみ公開します。
+
+Windows の起動確認では署名ポリシーや Windows の保護設定を変更しません。通常のダウンロード時の SmartScreen や Smart App Control の挙動は検証対象外です。
 
 手元でパッケージを作るスクリプトもあります。出力先は `dist/` です。
 

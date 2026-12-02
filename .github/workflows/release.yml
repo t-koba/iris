@@ -693,9 +693,59 @@ jobs:
             audit/windows-installer-startup.json
             ${{ needs.release-preflight.outputs.signing_mode == 'signed' && 'audit/windows-installer-trust.json' || '' }}
 
+  rehearse-windows-portable:
+    needs: [release-preflight, windows-product-assets]
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.release-preflight.outputs.source_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Download staged Windows portable ZIP and inventory
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-release-assets
+          path: verified/windows
+      - name: Launch verified Windows portable ZIP on a clean runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # Environment overrides do not redirect Known Folders. Check the real
+          # profile and the setup's default directory before starting Iris.
+          $roaming = [Environment]::GetFolderPath("ApplicationData")
+          $local = [Environment]::GetFolderPath("LocalApplicationData")
+          if (!$roaming -or !$local) { throw "Windows portable startup could not resolve the runner profile" }
+          foreach ($path in @((Join-Path $roaming "Iris"), (Join-Path $local "Iris"),
+                               (Join-Path $local "Programs\Iris"))) {
+            try {
+              Get-Item -LiteralPath $path -Force -ErrorAction Stop | Out-Null
+            } catch [System.Management.Automation.ItemNotFoundException] {
+              continue
+            }
+            throw "Windows portable startup requires no existing Iris profile or default installation"
+          }
+          python -X utf8 scripts/windows-installed-smoke.py portable-startup `
+            --zip verified/windows/Iris-windows.zip `
+            --inventory verified/windows/product-inventory.json `
+            --result verified/windows/release-package-result.json `
+            --timeout-seconds 45 --visible-seconds 2 `
+            --output audit/windows-portable-startup.json
+          if ($LASTEXITCODE -ne 0) { throw "Windows portable startup smoke failed" }
+      - name: Retain Windows portable startup evidence
+        if: ${{ !cancelled() && hashFiles('audit/windows-portable-startup.json') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: audit-windows-portable-startup
+          if-no-files-found: error
+          path: audit/windows-portable-startup.json
+
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [release-preflight, package-macos, rehearse-macos-installer, package-linux, package-windows, parity-evidence]
+    needs: [release-preflight, package-macos, rehearse-macos-installer, package-linux, package-windows, rehearse-windows-portable, parity-evidence]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -722,6 +772,11 @@ jobs:
         with:
           name: audit-windows
           path: audit/windows
+      - name: Download Windows portable startup evidence
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: audit-windows-portable-startup
+          path: audit/windows-portable
       - name: Download staged release assets
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -775,6 +830,10 @@ jobs:
       - name: Gate publication on final macOS installer trust
         if: needs.release-preflight.outputs.signing_mode == 'signed'
         run: python3 scripts/macos-installer-trust.py check --pkg dist/release/Iris-macos.pkg --evidence audit/macos/macos-installer-trust.json
+      - name: Gate publication on final Windows portable ZIP evidence
+        run: >-
+          python3 -X utf8 scripts/windows-installed-smoke.py portable-check
+          --zip dist/release/Iris-windows.zip --evidence audit/windows-portable/windows-portable-startup.json
       - name: Gate publication on final Windows installer trust
         if: needs.release-preflight.outputs.signing_mode == 'signed'
         run: |

@@ -936,6 +936,10 @@ jobs:
         timeout-minutes: 1
         run: python3 scripts/test-macos-app-zip-smoke.py
 
+      - name: Validate Windows portable ZIP startup offline
+        timeout-minutes: 1
+        run: python3 -X utf8 scripts/test-windows-portable-smoke.py
+
       - name: Workflow contract regressions
         run: python3 scripts/test-workflow-triggers.py
 
