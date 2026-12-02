@@ -39,6 +39,7 @@ SETUP_NAME = "iris-windows-setup.exe"
 ZIP_NAME = "Iris-windows.zip"
 WINDOWS_DEVICES = re.compile(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9]|LPT[0-9])", re.I)
 IRIS_NAME = "Iris.exe"
+STARTUP_PHASES = ("fixture_preparation", "startup", "child_reap", "fixture_cleanup")
 
 
 def _require_regular(path, label):
@@ -281,6 +282,14 @@ def windows_version():
     return {"version": f"{major}.{minor}", "build": build}
 
 
+class WindowError(ValueError):
+    """An observation failure with a diagnostic authored by this script."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
 def window_probe():
     """Build a Win32 probe for top-level HWNDs shown on a monitor by a PID."""
     import ctypes as ct
@@ -315,7 +324,8 @@ def window_probe():
             return True
 
         if not user32.EnumWindows(inspect, 0):
-            raise ValueError("could not enumerate top-level windows in the runner session")
+            raise WindowError("window_enumeration_failed",
+                              "could not enumerate top-level windows in the runner session")
         return windows
 
     return visible_windows
@@ -325,12 +335,13 @@ def wait_for_window(child, timeout, sustain):
     deadline = time.monotonic() + timeout
     try:
         visible_windows = window_probe()
-    except OSError:
-        raise ValueError("could not load Win32 window visibility APIs") from None
+    except OSError as exc:
+        raise WindowError("window_api_unavailable",
+                          "could not load Win32 window visibility APIs" + _os_error_detail(exc)) from None
     visible_since = {}
     while time.monotonic() < deadline:
         if child.poll() is not None:
-            raise ValueError(f"Iris exited ({child.returncode}) before completing GUI startup")
+            raise WindowError("early_exit", f"Iris exited ({child.returncode}) before completing GUI startup")
         windows = visible_windows(child.pid)
         now = time.monotonic()
         if now >= deadline:
@@ -339,25 +350,47 @@ def wait_for_window(child, timeout, sustain):
         if any(now - first >= sustain for first in visible_since.values()) and child.poll() is None:
             return
         time.sleep(min(0.25, deadline - now))
-    raise ValueError(f"Iris did not sustain a visible, non-minimized window within {timeout}s")
+    raise WindowError("window_timeout", f"Iris did not sustain a visible, non-minimized window within {timeout}s")
+
+
+def _os_error_info(error):
+    winerror = getattr(error, "winerror", None)
+    if isinstance(winerror, int) and not isinstance(winerror, bool):
+        return {"kind": "win32", "code": winerror}
+    code = getattr(error, "errno", None)
+    if isinstance(code, int) and not isinstance(code, bool):
+        return {"kind": "os", "code": code}
+    return None
 
 
 def _os_error_detail(error):
-    winerror = getattr(error, "winerror", None)
-    if isinstance(winerror, int) and not isinstance(winerror, bool):
-        return f" (Win32 error {winerror})"
-    code = getattr(error, "errno", None)
-    if isinstance(code, int) and not isinstance(code, bool):
-        return f" (OS error {code})"
-    return ""
+    info = _os_error_info(error)
+    if info is None:
+        return ""
+    kind = "Win32 error" if info["kind"] == "win32" else "OS error"
+    return f" ({kind} {info['code']})"
+
+
+def _startup_phases():
+    return {name: {"status": "not_run"} for name in STARTUP_PHASES}
+
+
+def _phase_failure(code, message, error=None):
+    failure = {"status": "fail", "code": code, "error": message + _os_error_detail(error)}
+    info = _os_error_info(error)
+    if info is not None:
+        failure["os_error"] = info
+    return failure
 
 
 def launch_product(product_dir, timeout, sustain, *, kind):
-    """Launch after verification, and reap the child before removing its fixture."""
-    phase = "prepare"
+    """Record each phase, reaping the child before removing its fixture."""
+    phases = _startup_phases()
+    fixture = None
     try:
-        with tempfile.TemporaryDirectory(prefix="iris-startup-") as work:
-            work = Path(work).absolute()
+        try:
+            fixture = tempfile.TemporaryDirectory(prefix="iris-startup-")
+            work = Path(fixture.name).absolute()
             sample = work / "fixture"
             sample.mkdir()
             (sample / "example.txt").write_text("Iris release startup fixture\n", encoding="utf-8")
@@ -369,34 +402,48 @@ def launch_product(product_dir, timeout, sustain, *, kind):
                 directory.mkdir(exist_ok=True)
                 env[key] = str(directory)
             executable = product_dir.absolute() / IRIS_NAME
+        except (OSError, ValueError) as exc:
+            phases["fixture_preparation"] = _phase_failure(
+                "fixture_prepare_failed", "could not prepare the GUI startup fixture", exc)
+            return phases
+        phases["fixture_preparation"]["status"] = "pass"
+        try:
+            child = subprocess.Popen([executable, sample], executable=executable, cwd=sample, env=env,
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+        except (OSError, ValueError) as exc:
+            phases["startup"] = _phase_failure("launch_failed", f"could not launch {kind} Iris.exe", exc)
+            return phases
+        try:
+            wait_for_window(child, timeout, sustain)
+        except WindowError as exc:
+            phases["startup"] = _phase_failure(exc.code, str(exc))
+        except (OSError, ValueError) as exc:
+            phases["startup"] = _phase_failure("window_observation_failed", "could not observe GUI startup", exc)
+        else:
+            phases["startup"]["status"] = "pass"
+        finally:
             try:
-                child = subprocess.Popen([executable, sample], executable=executable, cwd=sample, env=env,
-                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                         stderr=subprocess.DEVNULL)
-            except OSError as exc:
-                raise ValueError(f"could not launch {kind} Iris.exe{_os_error_detail(exc)}") from None
-            try:
-                phase = "observe"
-                wait_for_window(child, timeout, sustain)
-            finally:
                 try:
-                    try:
-                        if child.poll() is None:
-                            child.kill()
-                    finally:
-                        child.wait(timeout=5)
-                except (OSError, subprocess.TimeoutExpired):
-                    raise ValueError(f"could not terminate and reap {kind} Iris.exe") from None
-            # TemporaryDirectory cleanup runs after this block. If it fails
-            # after successful startup, report removal rather than preparation.
-            phase = "remove"
-    except OSError as exc:
-        messages = {
-            "prepare": "could not prepare the GUI startup fixture",
-            "observe": "could not observe GUI startup",
-            "remove": "could not remove the GUI startup fixture",
-        }
-        raise ValueError(messages.get(phase, "could not complete GUI startup") + _os_error_detail(exc)) from None
+                    if child.poll() is None:
+                        child.kill()
+                finally:
+                    child.wait(timeout=5)
+            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                phases["child_reap"] = _phase_failure(
+                    "reap_failed", f"could not terminate and reap {kind} Iris.exe", exc)
+            else:
+                phases["child_reap"]["status"] = "pass"
+    finally:
+        if fixture is not None:
+            try:
+                fixture.cleanup()
+            except (OSError, ValueError) as exc:
+                phases["fixture_cleanup"] = _phase_failure(
+                    "fixture_cleanup_failed", "could not remove the GUI startup fixture", exc)
+            else:
+                phases["fixture_cleanup"]["status"] = "pass"
+    return phases
 
 
 def write_record(path, record, *, compact=False):
@@ -416,8 +463,33 @@ def payload_record(args):
         return {"status": "fail", "error": str(exc)[:512]}
 
 
+def _new_startup_record(args, **fields):
+    return {"status": "fail", "timeout_seconds": args.timeout_seconds, "sustain_seconds": args.visible_seconds,
+            "phases": _startup_phases(), **fields}
+
+
+def _startup_passed(phases):
+    return (isinstance(phases, dict) and set(phases) == set(STARTUP_PHASES)
+            and all(phases[name] == {"status": "pass"} for name in STARTUP_PHASES))
+
+
+def _finish_startup_record(record):
+    record["status"] = "fail"
+    phases = record["phases"]
+    errors = [phase["error"] for phase in phases.values() if phase["status"] == "fail"]
+    if "error" in record:
+        errors.append(record["error"])
+    if errors:
+        record["error"] = "; ".join(errors)
+    elif _startup_passed(phases):
+        record["status"] = "pass"
+    else:
+        record["error"] = "GUI startup did not complete all phases"
+    return record
+
+
 def startup_record(args):
-    record = {"status": "fail", "timeout_seconds": args.timeout_seconds, "sustain_seconds": args.visible_seconds}
+    record = _new_startup_record(args)
     try:
         record["windows"] = windows_version()
         payload = payload_record(args)
@@ -426,30 +498,28 @@ def startup_record(args):
             raise ValueError("installed payload verification failed: " + payload["error"])
         for key in ("installer_sha256", "inventory_sha256"):
             record[key] = payload[key]
-        launch_product(args.install_dir, args.timeout_seconds, args.visible_seconds, kind="installed")
-        record["status"] = "pass"
+        record["phases"] = launch_product(args.install_dir, args.timeout_seconds, args.visible_seconds,
+                                          kind="installed")
     except OSError:
         record["error"] = "could not record installed payload verification evidence"
     except ValueError as exc:
         record["error"] = str(exc)
-    return record
+    return _finish_startup_record(record)
 
 
 def portable_startup_record(args):
-    record = {"schema": 1, "status": "fail", "timeout_seconds": args.timeout_seconds,
-              "sustain_seconds": args.visible_seconds}
+    record = _new_startup_record(args, schema=2)
     try:
         record["windows"] = windows_version()
         with tempfile.TemporaryDirectory(prefix="iris-portable-") as work:
             product = Path(work) / "Iris"
             record.update(extract_portable(args.zip, args.inventory, args.result, product))
-            launch_product(product, args.timeout_seconds, args.visible_seconds, kind="portable")
-        record["status"] = "pass"
+            record["phases"] = launch_product(product, args.timeout_seconds, args.visible_seconds, kind="portable")
     except OSError:
         record["error"] = "could not read portable ZIP inputs or prepare/clean up the extraction"
     except ValueError as exc:
         record["error"] = str(exc)[:512]
-    return record
+    return _finish_startup_record(record)
 
 
 def check_portable(zip_path, report_path):
@@ -460,8 +530,9 @@ def check_portable(zip_path, report_path):
     windows = report.get("windows")
     timeout, sustain = report.get("timeout_seconds"), report.get("sustain_seconds")
     inventory = report.get("inventory_sha256")
-    if (type(report.get("schema")) is not int or report["schema"] != 1
-            or report.get("status") != "pass"
+    if (type(report.get("schema")) is not int or report["schema"] != 2
+            or report.get("status") != "pass" or "error" in report
+            or not _startup_passed(report.get("phases"))
             or not isinstance(windows, dict) or not isinstance(windows.get("version"), str)
             or not re.fullmatch(r"[0-9]+\.[0-9]+", windows["version"])
             or type(windows.get("build")) is not int or windows["build"] <= 0

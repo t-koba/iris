@@ -121,6 +121,7 @@ class Portable(unittest.TestCase):
             self.assertEqual((timeout, sustain, kind), (45, 2, "portable"))
             self.assertEqual({p.name: p.read_bytes() for p in product.iterdir()}, PRODUCT)
             launched.append(product)
+            return {name: {"status": "pass"} for name in SMOKE.STARTUP_PHASES}
 
         with (patch.object(SMOKE, "windows_version", return_value=windows),
               patch.object(SMOKE, "launch_product", side_effect=launch) as start):
@@ -128,6 +129,7 @@ class Portable(unittest.TestCase):
             start.assert_called_once()
             self.assertFalse(launched[0].parent.exists())
             record = json.loads(self.report.read_text(encoding="utf-8"))
+            self.assertEqual(record["schema"], 2)
             self.assertEqual(record["windows"], windows)
             self.assertEqual(record["zip_sha256"], digest(self.zip.read_bytes()))
             SMOKE.check_portable(self.zip, self.report)
@@ -138,11 +140,22 @@ class Portable(unittest.TestCase):
             self.assertEqual(self.invoke_startup(), 1)
             start.assert_called_once()  # Mismatched ZIP bytes never launch.
             self.zip.write_bytes(original)
-            start.side_effect = ValueError("no sustained window")
+            failure = {"status": "fail", "code": "window_timeout", "error": "no sustained window"}
+            start.side_effect = None
+            start.return_value = record["phases"] | {"startup": failure}
             self.assertEqual(self.invoke_startup(), 1)
             self.assertFalse(start.call_args.args[0].parent.exists())
+            failed = json.loads(self.report.read_text(encoding="utf-8"))
+            self.assertEqual(failed["status"], "fail")
+            self.assertEqual(failed["phases"]["startup"], failure)
+            self.assertEqual(failed["zip_sha256"], record["zip_sha256"])
             with self.assertRaisesRegex(ValueError, "unsuccessful portable startup evidence"):
                 SMOKE.check_portable(self.zip, self.report)
+            # A top-level pass cannot override failed or missing phases or an extraction error.
+            for changes in ({"phases": failed["phases"]}, {"phases": {}}, {"error": "extraction failed"}):
+                self.report.write_text(json.dumps(record | changes), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "unsuccessful portable startup evidence"):
+                    SMOKE.check_portable(self.zip, self.report)
             self.report.unlink()
             with self.assertRaisesRegex(ValueError, "portable startup evidence missing"):
                 SMOKE.check_portable(self.zip, self.report)

@@ -1539,6 +1539,7 @@ class InstalledWindowsPayload(unittest.TestCase):
             ("changing-window", "did not sustain a visible, non-minimized window within 3s"),
             ("probe-error", "could not enumerate top-level windows"),
             ("early-exit", "Iris exited (7)"),
+            ("reap-error", "could not terminate and reap installed Iris.exe"),
             ("wrong-setup", "differs from exported installer"),
             ("wrong-payload", "installed product file differs"),
         ):
@@ -1584,8 +1585,9 @@ class InstalledWindowsPayload(unittest.TestCase):
                 def probe(pid):
                     self.assertEqual(pid, child.pid)
                     if mode == "probe-error":
-                        raise ValueError("could not enumerate top-level windows in the runner session")
-                    if mode == "success":
+                        raise self.smoke.WindowError("window_enumeration_failed",
+                                                     "could not enumerate top-level windows in the runner session")
+                    if mode in ("success", "reap-error"):
                         # Ignore initial absence, then sustain the same HWND.
                         return {111} if clock >= 0.25 else set()
                     if mode == "changing-window":
@@ -1593,7 +1595,12 @@ class InstalledWindowsPayload(unittest.TestCase):
                             {111} if clock != 2 else set())
                     return set()
 
-                child.wait.side_effect = lambda timeout: self.assertTrue(work.is_dir())
+                def wait(timeout):
+                    self.assertTrue(work.is_dir())
+                    if mode == "reap-error":
+                        raise subprocess.TimeoutExpired(str(paths[0] / "Iris.exe"), timeout)
+
+                child.wait.side_effect = wait
                 stderr = io.StringIO()
                 with (patch.object(self.smoke.sys, "platform", "win32"),
                       patch.object(self.smoke.sys, "getwindowsversion",
@@ -1616,13 +1623,30 @@ class InstalledWindowsPayload(unittest.TestCase):
                 if error:
                     self.assertIn(error, report["error"])
                     self.assertIn(error, stderr.getvalue())
+                phases = report["phases"]
                 if mode.startswith("wrong-"):
+                    self.assertEqual({row["status"] for row in phases.values()}, {"not_run"})
                     self.assertEqual(payload["status"], "fail")
                     popen.assert_not_called()
                     continue
                 self.assertEqual(payload["status"], "pass")
                 self.assertEqual(report["installer_sha256"], hashlib.sha256(paths[3].read_bytes()).hexdigest())
                 self.assertEqual(report["inventory_sha256"], hashlib.sha256(paths[1].read_bytes()).hexdigest())
+                self.assertEqual(phases["fixture_preparation"], {"status": "pass"})
+                self.assertEqual(phases["fixture_cleanup"], {"status": "pass"})
+                startup_code = {"launch-error": "launch_failed", "early-exit": "early_exit",
+                                "probe-error": "window_enumeration_failed", "no-window": "window_timeout",
+                                "changing-window": "window_timeout"}.get(mode)
+                if startup_code:
+                    self.assertEqual(phases["startup"]["status"], "fail")
+                    self.assertEqual(phases["startup"]["code"], startup_code)
+                else:
+                    self.assertEqual(phases["startup"], {"status": "pass"})
+                if mode == "reap-error":
+                    self.assertEqual(phases["child_reap"]["status"], "fail")
+                    self.assertEqual(phases["child_reap"]["code"], "reap_failed")
+                else:
+                    self.assertEqual(phases["child_reap"], {"status": "not_run" if mode == "launch-error" else "pass"})
                 popen.assert_called_once()
                 self.assertFalse(work.exists())
                 if mode == "launch-error":
@@ -1638,55 +1662,84 @@ class InstalledWindowsPayload(unittest.TestCase):
                 if mode == "success":
                     self.assertEqual(clock, 2.25)
 
-    def test_startup_fixture_preparation_error_is_classified_without_path(self):
-        with tempfile.TemporaryDirectory() as root:
-            class PreparationFailure:
-                def __init__(self, **kwargs):
-                    pass
+    def test_startup_fixture_failures_preserve_each_phase_without_paths(self):
+        temporary_directory = tempfile.TemporaryDirectory
+        for mode in ("prepare", "partial-prepare", "cleanup", "startup-and-cleanup"):
+            with temporary_directory() as root, self.subTest(mode=mode):
+                install, inventory, result, setup = self.stage(root)
+                args = argparse.Namespace(install_dir=install, inventory=inventory, result=result, setup=setup,
+                                          payload_output=None, timeout_seconds=3, visible_seconds=2)
+                prepare_error = OSError(f"private preparation path {root}")
+                prepare_error.winerror = 5
+                cleanup_error = OSError(f"private cleanup path {root}")
+                cleanup_error.winerror = 32
+                child = Mock(pid=313)
+                child.poll.return_value = None
+                work = None
+                creating = mode in ("prepare", "partial-prepare")
 
-                def __enter__(self):
-                    error = OSError(f"private runner path {root}")
-                    error.winerror = 5
-                    raise error
+                def fixture(**kwargs):
+                    nonlocal work
+                    if mode == "prepare":
+                        raise prepare_error
+                    directory = temporary_directory(dir=root, **kwargs)
+                    work = Path(directory.name)
 
-                def __exit__(self, *args):
-                    return False
+                    def cleanup():
+                        if not creating:
+                            child.wait.assert_called_once_with(timeout=5)
+                        directory.cleanup()
+                        if not creating:
+                            raise cleanup_error
 
-            with patch.object(self.smoke.tempfile, "TemporaryDirectory", PreparationFailure):
-                with self.assertRaisesRegex(ValueError,
-                                            r"could not prepare the GUI startup fixture \(Win32 error 5\)") as caught:
-                    self.smoke.launch_product(Path(root) / "installed", 3, 2, kind="installed")
-            self.assertNotIn(root, str(caught.exception))
+                    return argparse.Namespace(name=directory.name, cleanup=cleanup)
 
-    def test_startup_fixture_cleanup_error_is_classified_without_path(self):
-        with tempfile.TemporaryDirectory() as root:
-            real_temporary_directory = self.smoke.tempfile.TemporaryDirectory
+                write_text = Path.write_text
 
-            class CleanupFailure:
-                def __init__(self, **kwargs):
-                    self.directory = real_temporary_directory(dir=root)
+                def write(path, *args, **kwargs):
+                    if mode == "partial-prepare" and path.name == "example.txt":
+                        raise prepare_error
+                    return write_text(path, *args, **kwargs)
 
-                def __enter__(self):
-                    return self.directory.__enter__()
+                startup_error = (ValueError(f"private observation path {root}")
+                                 if mode == "startup-and-cleanup" else None)
+                with (patch.object(self.smoke, "windows_version", return_value={"version": "10.0", "build": 26100}),
+                      patch.object(self.smoke.tempfile, "TemporaryDirectory", side_effect=fixture),
+                      patch.object(Path, "write_text", write),
+                      patch.object(self.smoke.subprocess, "Popen", return_value=child) as popen,
+                      patch.object(self.smoke, "wait_for_window", side_effect=startup_error) as observe):
+                    report = self.smoke.startup_record(args)
 
-                def __exit__(self, *args):
-                    self.directory.cleanup()
-                    error = OSError(f"private runner path {root}")
-                    error.winerror = 32
-                    raise error
-
-            child = Mock(pid=313)
-            child.poll.return_value = None
-            with (patch.object(self.smoke.tempfile, "TemporaryDirectory", CleanupFailure),
-                  patch.object(self.smoke.subprocess, "Popen", return_value=child),
-                  patch.object(self.smoke, "wait_for_window")):
-                with self.assertRaisesRegex(ValueError,
-                                            r"could not remove the GUI startup fixture \(Win32 error 32\)") as caught:
-                    self.smoke.launch_product(Path(root) / "installed", 3, 2, kind="installed")
-            self.assertNotIn(root, str(caught.exception))
-            child.kill.assert_called_once_with()
-            child.wait.assert_called_once_with(timeout=5)
-            self.assertEqual(list(Path(root).iterdir()), [])
+                self.assertEqual(report["status"], "fail")
+                self.assertNotIn(root, report["error"])
+                self.assertNotIn("private ", json.dumps(report))
+                phases = report["phases"]
+                prepare = {"status": "fail", "code": "fixture_prepare_failed",
+                           "error": "could not prepare the GUI startup fixture (Win32 error 5)",
+                           "os_error": {"kind": "win32", "code": 5}}
+                cleanup = {"status": "fail", "code": "fixture_cleanup_failed",
+                           "error": "could not remove the GUI startup fixture (Win32 error 32)",
+                           "os_error": {"kind": "win32", "code": 32}}
+                observation = {"status": "fail", "code": "window_observation_failed",
+                               "error": "could not observe GUI startup"}
+                passed, not_run = {"status": "pass"}, {"status": "not_run"}
+                self.assertEqual(phases, {
+                    "fixture_preparation": prepare if creating else passed,
+                    "startup": not_run if creating else observation if startup_error else passed,
+                    "child_reap": not_run if creating else passed,
+                    "fixture_cleanup": not_run if mode == "prepare" else passed if creating else cleanup,
+                })
+                errors = [prepare] if creating else [observation, cleanup] if startup_error else [cleanup]
+                self.assertEqual(report["error"], "; ".join(row["error"] for row in errors))
+                if creating:
+                    popen.assert_not_called()
+                    observe.assert_not_called()
+                    child.wait.assert_not_called()
+                else:
+                    observe.assert_called_once_with(child, 3, 2)
+                    child.kill.assert_called_once_with()
+                if work is not None:
+                    self.assertFalse(work.exists())
 
     def test_win32_probe_filters_other_pids_and_non_visible_windows(self):
         # Numeric synthetic HWNDs exercise the real callback and ctypes signatures.
