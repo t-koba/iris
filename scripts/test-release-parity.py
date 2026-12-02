@@ -1133,7 +1133,7 @@ class WorkflowContractTests(unittest.TestCase):
         publish = self.job_block(self.release, "publish")
         self.assertIn(
             "    needs: [release-preflight, package-macos, rehearse-macos-installer, "
-            "package-linux, package-windows, parity-evidence]\n",
+            "package-linux, package-windows, rehearse-windows-portable, parity-evidence]\n",
             publish)
         self.assertIn("        run: python scripts/test-release-parity.py\n", self.release)
         self.assertIn("          pattern: parity-*\n          merge-multiple: true\n"
