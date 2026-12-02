@@ -179,7 +179,11 @@ macOS の ZIP は両モードで、成果物のアップロード前にパスと
 
 macOS package を作る job とは別の使い捨て runner が、最終 `Iris-macos.pkg` と checksum を取得・照合してから install / launch rehearsal を行います。`/Applications/Iris.app` や `dev.tk.iris` receipt が既に存在すれば中止し、クリーンな system target にだけインストールします。空の `HOME`・`TMPDIR` と合成入力で runner ユーザーとして起動し、Iris の PID が所有するウィンドウだけを確認して、そのテストインストールだけを削除します。ディスクイメージ、mount、keychain、個人データ、実資格情報、外部サービスは使いません。PKG の digest と macOS version、起動結果を JSON に残します。この検証は正確な PKG の install / startup を確認しますが、通常のブラウザーダウンロードからの Gatekeeper 初回起動を証明しません。
 
-Windows の installer smoke は hash 検証した setup executable を空のディレクトリへ展開し、インストール済み payload を export 済み `product-inventory.json` の名前・サイズ・SHA-256 と照合します。Inno Setup の uninstaller files は別枠で記録し、その他の余分なファイルやディレクトリは失敗です。rehearsal は installer の成果物と payload を検証しますが、Windows 上の通常ダウンロード警告や、Smart App Control の挙動を確認するものではありません。
+Windows の installer smoke は、配布する `Iris-windows-setup.exe` の SHA-256 を照合してから、使い捨て runner の一時ディレクトリにインストールします。インストール済みファイルの名前・サイズ・SHA-256 を `product-inventory.json` と照合し、Inno Setup の uninstaller files は別枠で記録します。それ以外の余分なファイルやディレクトリは失敗です。
+
+照合済みの `Iris.exe` だけを合成フォルダに対して起動します。`HOME`・`USERPROFILE`・`APPDATA`・`LOCALAPPDATA`・`TEMP`・`TMP` は起動ごとに分離し、環境変数では変わらない Windows の既知のフォルダにも既存の Iris データがない runner を使います。Win32 API で起動した PID が所有する同じトップレベルウィンドウを観測し、45 秒以内に、画面上で最小化も非表示もされていない状態が 2 秒間続いた場合だけ成功です。失敗時も起動プロセスを終了し、合成フォルダと一時環境を削除して、一時インストールの `unins000.exe` を実行し、残留を検査・削除します。
+
+`audit-windows` には payload 照合結果と、setup・inventory の SHA-256、Windows のバージョンとビルド、起動結果を含む `windows-installer-startup.json` を保存します。この検証は署名ポリシーや Windows の保護設定を変更せず、通常のダウンロード時の SmartScreen や Smart App Control の挙動を確認するものではありません。
 
 手元でパッケージを作るスクリプトもあります。出力先は `dist/` です。
 

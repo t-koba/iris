@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Verify the installed Windows payload against the exact release inventory.
+"""Verify the installed Windows payload and rehearse its visible GUI startup.
 
 The release workflow installs the exported Iris-windows-setup.exe into a clean
-directory. This read-only checker compares every installed file with the
+directory. The verifier compares every installed file with the
 exported product inventory (name, size, SHA-256), and treats the Inno Setup
 uninstaller files as a separate, bounded and recorded class. The setup binary
 is re-bound to the installer hash in the exported release result before any
-payload comparison happens. No build, download or publication is performed.
+payload comparison happens. Startup is intended for a clean Windows runner
+profile, and opens only the verified Iris.exe on a synthetic directory.
 """
 
 import argparse
@@ -14,7 +15,10 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 MAX_INVENTORY_BYTES = 1 << 20
@@ -32,6 +36,7 @@ INSTALLER_OWNED = frozenset({"unins000.exe", "unins000.dat", "unins000.msg"})
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 CHUNK_BYTES = 1 << 20
 SETUP_NAME = "iris-windows-setup.exe"
+IRIS_NAME = "Iris.exe"
 
 
 def _read_json(path, label, limit):
@@ -58,7 +63,7 @@ def _valid_name(name):
         and name == name.strip()
         and "/" not in name
         and "\\" not in name
-        and all(0x20 <= ord(char) <= 0x7E and char not in "\"';" for char in name)
+        and all(0x20 <= ord(char) <= 0x7E and char not in "\"';:<>|?*" for char in name)
     )
 
 
@@ -107,7 +112,7 @@ def _load_inventory(path):
         if key in expected:
             raise ValueError(f"duplicate product inventory name: {name}")
         expected[key] = (name, sha256, size)
-    if "iris.exe" not in expected:
+    if expected.get(IRIS_NAME.lower(), (None,))[0] != IRIS_NAME:
         raise ValueError("Iris.exe missing from product inventory")
     return expected, digest
 
@@ -147,7 +152,7 @@ def verify_install(install_dir, inventory_path, result_path, setup_path):
         raise ValueError("Iris-windows-setup.exe differs from exported installer")
 
     install_dir = Path(install_dir)
-    if install_dir.is_symlink() or not install_dir.is_dir():
+    if install_dir.is_symlink() or install_dir.is_junction() or not install_dir.is_dir():
         raise ValueError("clean install directory missing or not a directory")
     seen = set()
     installer_owned = []
@@ -156,7 +161,7 @@ def verify_install(install_dir, inventory_path, result_path, setup_path):
         for entry in entries:
             name = entry.name
             if not _valid_name(name):
-                raise ValueError(f"unsafe installed entry: {name[:MAX_NAME_LENGTH]}")
+                raise ValueError("unsafe installed entry name")
             key = name.lower()
             if key in seen:
                 raise ValueError(f"duplicate installed entry: {name}")
@@ -192,30 +197,177 @@ def verify_install(install_dir, inventory_path, result_path, setup_path):
     }
 
 
+def windows_version():
+    if sys.platform != "win32":
+        raise ValueError("GUI startup requires Windows")
+    major, minor, build = sys.getwindowsversion().platform_version
+    return {"version": f"{major}.{minor}", "build": build}
+
+
+def window_probe():
+    """Build a Win32 probe for top-level HWNDs shown on a monitor by a PID."""
+    import ctypes as ct
+    from ctypes import wintypes as wt
+
+    user32, dwmapi = ct.windll.user32, ct.windll.dwmapi
+    callback = ct.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    user32.EnumWindows.argtypes = (callback, wt.LPARAM)
+    user32.EnumWindows.restype = wt.BOOL
+    user32.GetWindowThreadProcessId.argtypes = (wt.HWND, ct.POINTER(wt.DWORD))
+    user32.GetWindowThreadProcessId.restype = wt.DWORD
+    user32.IsWindowVisible.argtypes = user32.IsIconic.argtypes = (wt.HWND,)
+    user32.IsWindowVisible.restype = user32.IsIconic.restype = wt.BOOL
+    user32.MonitorFromWindow.argtypes = (wt.HWND, wt.DWORD)
+    user32.MonitorFromWindow.restype = wt.HMONITOR
+    dwmapi.DwmGetWindowAttribute.argtypes = (wt.HWND, wt.DWORD, ct.c_void_p, wt.DWORD)
+    dwmapi.DwmGetWindowAttribute.restype = ct.c_long
+
+    def visible_windows(pid):
+        windows = set()
+
+        @callback
+        def inspect(hwnd, _):
+            owner = wt.DWORD()
+            if (user32.GetWindowThreadProcessId(hwnd, ct.byref(owner)) and owner.value == pid
+                    and user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd)
+                    and user32.MonitorFromWindow(hwnd, 0)):  # MONITOR_DEFAULTTONULL
+                cloaked = wt.DWORD()
+                if dwmapi.DwmGetWindowAttribute(hwnd, 14, ct.byref(cloaked),  # DWMWA_CLOAKED
+                                                ct.sizeof(cloaked)) == 0 and not cloaked.value:
+                    windows.add(hwnd)
+            return True
+
+        if not user32.EnumWindows(inspect, 0):
+            raise ValueError("could not enumerate top-level windows in the runner session")
+        return windows
+
+    return visible_windows
+
+
+def wait_for_window(child, timeout, sustain):
+    deadline = time.monotonic() + timeout
+    try:
+        visible_windows = window_probe()
+    except OSError:
+        raise ValueError("could not load Win32 window visibility APIs") from None
+    visible_since = {}
+    while time.monotonic() < deadline:
+        if child.poll() is not None:
+            raise ValueError(f"Iris exited ({child.returncode}) before completing GUI startup")
+        windows = visible_windows(child.pid)
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        visible_since = {hwnd: visible_since.get(hwnd, now) for hwnd in windows}
+        if any(now - first >= sustain for first in visible_since.values()) and child.poll() is None:
+            return
+        time.sleep(min(0.25, deadline - now))
+    raise ValueError(f"Iris did not sustain a visible, non-minimized window within {timeout}s")
+
+
+def launch_installed(install_dir, timeout, sustain):
+    """Launch after verification, and reap the child before removing its fixture."""
+    try:
+        with tempfile.TemporaryDirectory(prefix="iris-startup-") as work:
+            work = Path(work).absolute()
+            sample = work / "fixture"
+            sample.mkdir()
+            (sample / "example.txt").write_text("Iris release startup fixture\n", encoding="utf-8")
+            # Do not inherit runner credentials or application configuration.
+            env = {key: os.environ[key] for key in ("SystemRoot", "WINDIR") if key in os.environ}
+            for key, name in (("HOME", "home"), ("USERPROFILE", "home"), ("APPDATA", "roaming"),
+                              ("LOCALAPPDATA", "local"), ("TEMP", "temp"), ("TMP", "temp")):
+                directory = work / name
+                directory.mkdir(exist_ok=True)
+                env[key] = str(directory)
+            executable = install_dir.absolute() / IRIS_NAME
+            try:
+                child = subprocess.Popen([executable, sample], executable=executable, cwd=sample, env=env,
+                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL)
+            except OSError as exc:
+                code = getattr(exc, "winerror", None)
+                raise ValueError("could not launch installed Iris.exe" +
+                                 (f" (Win32 error {code})" if code is not None else "")) from None
+            try:
+                wait_for_window(child, timeout, sustain)
+            finally:
+                try:
+                    try:
+                        if child.poll() is None:
+                            child.kill()
+                    finally:
+                        child.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    raise ValueError("could not terminate and reap installed Iris.exe") from None
+    except OSError:
+        raise ValueError("could not prepare or remove the GUI startup fixture") from None
+
+
+def write_record(path, record, *, compact=False):
+    text = json.dumps(record, indent=None if compact else 2, sort_keys=True) + "\n"
+    if path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    return text
+
+
+def payload_record(args):
+    try:
+        return verify_install(args.install_dir, args.inventory, args.result, args.setup)
+    except OSError:
+        return {"status": "fail", "error": "could not read installer or payload verification inputs"}
+    except ValueError as exc:
+        return {"status": "fail", "error": str(exc)[:512]}
+
+
+def startup_record(args):
+    record = {"status": "fail", "timeout_seconds": args.timeout_seconds, "sustain_seconds": args.visible_seconds}
+    try:
+        record["windows"] = windows_version()
+        payload = payload_record(args)
+        write_record(args.payload_output, payload)
+        if payload["status"] != "pass":
+            raise ValueError("installed payload verification failed: " + payload["error"])
+        for key in ("installer_sha256", "inventory_sha256"):
+            record[key] = payload[key]
+        launch_installed(args.install_dir, args.timeout_seconds, args.visible_seconds)
+        record["status"] = "pass"
+    except OSError:
+        record["error"] = "could not record installed payload verification evidence"
+    except ValueError as exc:
+        record["error"] = str(exc)
+    return record
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    check = commands.add_parser("verify", help="compare installed files with the exported inventory")
-    check.add_argument("--install-dir", required=True, type=Path)
-    check.add_argument("--inventory", required=True, type=Path)
-    check.add_argument("--result", required=True, type=Path)
-    check.add_argument("--setup", required=True, type=Path)
-    check.add_argument("--output", type=Path)
+    verify = commands.add_parser("verify", help="compare installed files with the exported inventory")
+    startup = commands.add_parser("startup", help="verify the payload and observe its GUI on Windows")
+    for command in (verify, startup):
+        command.add_argument("--install-dir", required=True, type=Path)
+        command.add_argument("--inventory", required=True, type=Path)
+        command.add_argument("--result", required=True, type=Path)
+        command.add_argument("--setup", required=True, type=Path)
+        command.add_argument("--output", type=Path)
+    startup.add_argument("--payload-output", type=Path, help="also record the installed payload verification")
+    startup.add_argument("--timeout-seconds", type=int, default=45)
+    startup.add_argument("--visible-seconds", type=int, default=2)
     args = parser.parse_args(argv)
+    is_startup = args.command == "startup"
+    if is_startup and not 0 < args.visible_seconds < args.timeout_seconds <= 120:
+        startup.error("require 0 < visible seconds < timeout seconds <= 120")
+    record = startup_record(args) if is_startup else payload_record(args)
     try:
-        record = verify_install(args.install_dir, args.inventory, args.result, args.setup)
-    except (OSError, ValueError) as exc:
-        message = str(exc)[:512]
-        if args.output:
-            args.output.parent.mkdir(parents=True, exist_ok=True)
-            args.output.write_text(json.dumps({"status": "fail", "error": message}, indent=2) + "\n",
-                                   encoding="utf-8")
-        print("installed payload verification failed: " + message, file=sys.stderr)
+        text = write_record(args.output, record, compact=is_startup)
+    except OSError:
+        print("could not write Windows smoke evidence", file=sys.stderr)
         return 1
-    text = json.dumps(record, indent=2, sort_keys=True) + "\n"
-    if args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(text, encoding="utf-8")
+    if record["status"] != "pass":
+        phase = "GUI startup" if is_startup else "installed payload verification"
+        print(f"{phase} failed: {record['error']}", file=sys.stderr)
+        return 1
     print(text, end="")
     return 0
 

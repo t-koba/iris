@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("release_audit", ROOT / "scripts/release-audit.py")
@@ -1531,6 +1531,140 @@ class InstalledWindowsPayload(unittest.TestCase):
             self.assertEqual(invoke(), 1)
             self.assertEqual(json.loads(output.read_text())["status"], "fail")
 
+    def test_startup_cli_binds_evidence_and_cleans_up_on_every_outcome(self):
+        for mode, error in (
+            ("success", None),
+            ("launch-error", "could not launch installed Iris.exe"),
+            ("no-window", "did not sustain a visible, non-minimized window within 3s"),
+            ("changing-window", "did not sustain a visible, non-minimized window within 3s"),
+            ("probe-error", "could not enumerate top-level windows"),
+            ("early-exit", "Iris exited (7)"),
+            ("wrong-setup", "differs from exported installer"),
+            ("wrong-payload", "installed product file differs"),
+        ):
+            with tempfile.TemporaryDirectory(prefix="test Iris ") as root, self.subTest(mode=mode):
+                paths = self.stage(root, owned=("unins000.exe",))
+                if mode == "wrong-setup":
+                    paths[3].write_bytes(b"another setup")
+                if mode == "wrong-payload":
+                    (paths[0] / "Iris.exe").write_bytes(b"another executable")
+                output = Path(root, "audit/windows-installer-startup.json")
+                payload = output.with_name("windows-installer-smoke.json")
+                args = ["startup", "--install-dir", str(paths[0]), "--inventory", str(paths[1]),
+                        "--result", str(paths[2]), "--setup", str(paths[3]), "--output", str(output),
+                        "--payload-output", str(payload), "--timeout-seconds", "3", "--visible-seconds", "2"]
+                clock = 0.0
+                work = None
+                returncode = 7 if mode == "early-exit" else None
+                child = Mock(pid=313, returncode=returncode)
+                child.poll.return_value = returncode
+
+                def sleep(seconds):
+                    nonlocal clock
+                    clock += seconds
+
+                def spawn(argv, *, executable, cwd, env, stdin, stdout, stderr):
+                    nonlocal work
+                    work = argv[1].parent
+                    self.assertEqual(executable, paths[0] / "Iris.exe")
+                    self.assertEqual(argv, [executable, work / "fixture"])
+                    self.assertEqual(cwd, argv[1])
+                    self.assertEqual(list(cwd.iterdir()), [cwd / "example.txt"])
+                    self.assertTrue((cwd / "example.txt").stat().st_size > 0)
+                    for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"):
+                        directory = Path(env[key])
+                        self.assertTrue(directory.is_dir())
+                        self.assertEqual(directory.parent, work)
+                    self.assertNotIn("IRIS_TEST_UNRELATED", env)
+                    self.assertEqual((stdin, stdout, stderr), (subprocess.DEVNULL,) * 3)
+                    if mode == "launch-error":
+                        raise OSError(f"runner-specific path {root}")
+                    return child
+
+                def probe(pid):
+                    self.assertEqual(pid, child.pid)
+                    if mode == "probe-error":
+                        raise ValueError("could not enumerate top-level windows in the runner session")
+                    if mode == "success":
+                        # Ignore initial absence, then sustain the same HWND.
+                        return {111} if clock >= 0.25 else set()
+                    if mode == "changing-window":
+                        return {111 + int(clock * 4) % 2} if clock < 1.5 else (
+                            {111} if clock != 2 else set())
+                    return set()
+
+                child.wait.side_effect = lambda timeout: self.assertTrue(work.is_dir())
+                stderr = io.StringIO()
+                with (patch.object(self.smoke.sys, "platform", "win32"),
+                      patch.object(self.smoke.sys, "getwindowsversion",
+                                   return_value=Mock(platform_version=(10, 0, 26100)), create=True),
+                      patch.object(self.smoke.tempfile, "tempdir", root),
+                      patch.dict(self.smoke.os.environ, {"IRIS_TEST_UNRELATED": "synthetic"}),
+                      patch.object(self.smoke.subprocess, "Popen", side_effect=spawn) as popen,
+                      patch.object(self.smoke, "window_probe", return_value=probe),
+                      patch.object(self.smoke.time, "monotonic", side_effect=lambda: clock),
+                      patch.object(self.smoke.time, "sleep", side_effect=sleep),
+                      contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr)):
+                    self.assertEqual(self.smoke.main(args), 1 if error else 0)
+                raw = output.read_text()
+                self.assertEqual(len(raw.splitlines()), 1)
+                self.assertNotIn(root, raw + stderr.getvalue())
+                report = json.loads(raw)
+                payload = json.loads(payload.read_text())
+                self.assertEqual(report["windows"], {"version": "10.0", "build": 26100})
+                self.assertEqual(report["status"], "fail" if error else "pass")
+                if error:
+                    self.assertIn(error, report["error"])
+                    self.assertIn(error, stderr.getvalue())
+                if mode.startswith("wrong-"):
+                    self.assertEqual(payload["status"], "fail")
+                    popen.assert_not_called()
+                    continue
+                self.assertEqual(payload["status"], "pass")
+                self.assertEqual(report["installer_sha256"], hashlib.sha256(paths[3].read_bytes()).hexdigest())
+                self.assertEqual(report["inventory_sha256"], hashlib.sha256(paths[1].read_bytes()).hexdigest())
+                popen.assert_called_once()
+                self.assertFalse(work.exists())
+                if mode == "launch-error":
+                    child.wait.assert_not_called()
+                else:
+                    child.wait.assert_called_once_with(timeout=5)
+                if mode in ("early-exit", "launch-error"):
+                    child.kill.assert_not_called()
+                else:
+                    child.kill.assert_called_once_with()
+                if mode in ("no-window", "changing-window"):
+                    self.assertEqual(clock, 3)
+                if mode == "success":
+                    self.assertEqual(clock, 2.25)
+
+    def test_win32_probe_filters_other_pids_and_non_visible_windows(self):
+        # Numeric synthetic HWNDs exercise the real callback and ctypes signatures.
+        import ctypes as ct
+        user32, dwmapi = Mock(), Mock()
+
+        def enumerate_windows(callback, data):
+            return all(callback(hwnd, data) for hwnd in range(1, 8))
+
+        def owner(hwnd, pid):
+            pid._obj.value = 14 if hwnd == 2 else 13
+            return 123
+
+        def cloak(hwnd, attribute, output, size):
+            self.assertEqual(attribute, 14)  # DWMWA_CLOAKED
+            output._obj.value = int(hwnd == 6)
+            return -1 if hwnd == 7 else 0
+
+        user32.EnumWindows.side_effect = enumerate_windows
+        user32.GetWindowThreadProcessId.side_effect = owner
+        user32.IsWindowVisible.side_effect = lambda hwnd: hwnd != 3
+        user32.IsIconic.side_effect = lambda hwnd: hwnd == 4
+        user32.MonitorFromWindow.side_effect = lambda hwnd, flags: hwnd != 5
+        dwmapi.DwmGetWindowAttribute.side_effect = cloak
+        with (patch.object(ct, "windll", Mock(user32=user32, dwmapi=dwmapi), create=True),
+              patch.object(ct, "WINFUNCTYPE", ct.CFUNCTYPE, create=True)):
+            self.assertEqual(self.smoke.window_probe()(13), {1})
+
     def test_installer_hash_binding_fails_closed(self):
         for mode in ("setup", "result_hash", "invalid_hash", "result_bytes", "status", "entries", "renamed_setup"):
             with tempfile.TemporaryDirectory() as root, self.subTest(mode=mode):
@@ -1610,14 +1744,34 @@ class Workflow(unittest.TestCase):
         smoke = job.split("      - name: Smoke-test Windows installer\n", 1)[1].split("      - name:", 1)[0]
         self.assertIn("$exported.installer_sha256 -notmatch", smoke)
         self.assertIn("Get-FileHash -Algorithm SHA256 -LiteralPath $setup", smoke)
-        self.assertIn("python scripts/windows-installed-smoke.py verify", smoke)
-        for flag in ("--install-dir", "--inventory", "--result", "--setup", "--output"):
-            self.assertIn(flag, smoke)
-        self.assertIn("verified/windows/product-inventory.json", smoke)
-        self.assertIn("audit/windows-installer-smoke.json", smoke)
-        self.assertIn("if ($LASTEXITCODE -ne 0) { throw", smoke)
-        self.assertIn("finally", smoke)
-        self.assertIn("unins000.exe", smoke)
+        self.assertIn('Join-Path $env:RUNNER_TEMP ("Iris-install-smoke-" + [guid]::NewGuid()', smoke)
+        self.assertIn('Resolve-Path "dist/windows/Iris-windows-setup.exe"', smoke)
+        self.assertIn('GetFolderPath($folder)', smoke)
+        self.assertIn('throw "Windows startup smoke requires a clean runner profile"', smoke)
+        self.assertIn("timeout-minutes: 5", smoke)
+        self.assertNotIn("        if:", smoke)
+        self.assertRegex(smoke, r"(?s)          try \{\n +\$install = Start-Process -FilePath \$setup .*?"
+                               r"python scripts/windows-installed-smoke.py startup .*?"
+                               r"if \(\$LASTEXITCODE -ne 0\) \{ throw .*?\n          \} finally \{")
+        for token in ('--install-dir "$installDir"', '--inventory "verified/windows/product-inventory.json"',
+                      '--result $resultPath', '--setup "$setup"', '--timeout-seconds 45 --visible-seconds 2',
+                      '--payload-output audit/windows-installer-smoke.json',
+                      '--output audit/windows-installer-startup.json'):
+            self.assertIn(token, smoke)
+        cleanup = smoke.split("          } finally {\n", 1)[1]
+        self.assertIn('Get-Item -LiteralPath (Join-Path $installDir "unins000.exe")', cleanup)
+        self.assertIn('Start-Process -FilePath $uninstaller.FullName -Wait', cleanup)
+        self.assertIn('$uninstall.ExitCode -ne 0', cleanup)
+        self.assertIn('Get-ChildItem -LiteralPath $installDir', cleanup)
+        self.assertEqual(smoke.count('Remove-Item '), 1)
+        self.assertIn('Remove-Item -LiteralPath $installDir', cleanup.split('} finally {', 1)[1])
+        final_cleanup = cleanup.split("} finally {", 1)[1]
+        self.assertLess(final_cleanup.index("Remove-Item -LiteralPath $installDir"),
+                        final_cleanup.index("Temporary install target remains after cleanup"))
+        retained = job.split("      - name: Retain windows audit evidence\n", 1)[1]
+        self.assertIn("if: ${{ !cancelled() }}", retained)
+        self.assertIn("name: audit-windows", retained)
+        self.assertIn("            audit/windows-installer-startup.json\n", retained)
         # The ZIP, required notice and checksum gates stay in the same job.
         self.assertIn("ZIP entries differ from the verified product inventory", job)
         self.assertIn('@("Iris.exe", "pdfium.dll", "FFMPEG-NOTICE.md")', job)

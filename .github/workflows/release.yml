@@ -568,11 +568,20 @@ jobs:
             throw "staged installer does not match the signed installer sha256"
           }
       - name: Smoke-test Windows installer
+        timeout-minutes: 5
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $installDir = Join-Path $env:RUNNER_TEMP "Iris-install-smoke"
-          if (Test-Path -LiteralPath $installDir) { Remove-Item -LiteralPath $installDir -Recurse -Force }
+          # Iris also asks Windows for Known Folders, which environment overrides do not redirect.
+          # Refuse to launch against any existing Iris settings or account data.
+          foreach ($folder in @("ApplicationData", "LocalApplicationData")) {
+            $profileDir = [Environment]::GetFolderPath($folder)
+            if (!$profileDir -or (Test-Path -LiteralPath (Join-Path $profileDir "iris"))) {
+              throw "Windows startup smoke requires a clean runner profile"
+            }
+          }
+          $installDir = Join-Path $env:RUNNER_TEMP ("Iris-install-smoke-" + [guid]::NewGuid().ToString("N"))
+          if (Test-Path -LiteralPath $installDir) { throw "Temporary install target is not clean" }
           $setup = (Resolve-Path "dist/windows/Iris-windows-setup.exe").Path
           $resultPath = "verified/windows/release-package-result.json"
           $exported = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json
@@ -581,25 +590,49 @@ jobs:
           }
           $setupHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup).Hash.ToLowerInvariant()
           if ($setupHash -ne $exported.installer_sha256) { throw "setup does not match exported installer sha256" }
-          $install = Start-Process -FilePath $setup -Wait -PassThru -ArgumentList @(
-            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/DIR=`"$installDir`"")
-          if ($install.ExitCode -ne 0) { throw "Installer failed: $($install.ExitCode)" }
           try {
-            # Compare the installed bytes, not the generated installer [Files] list.
-            # The verifier re-binds the setup hash and records the bound result.
-            python scripts/windows-installed-smoke.py verify `
+            $install = Start-Process -FilePath $setup -Wait -PassThru -ArgumentList @(
+              '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/NOICONS', "/DIR=`"$installDir`"")
+            if ($install.ExitCode -ne 0) { throw "Installer failed: $($install.ExitCode)" }
+            # Verify the actual installed bytes before starting the GUI; keep both records.
+            python scripts/windows-installed-smoke.py startup `
               --install-dir "$installDir" `
               --inventory "verified/windows/product-inventory.json" `
               --result $resultPath `
               --setup "$setup" `
-              --output audit/windows-installer-smoke.json
-            if ($LASTEXITCODE -ne 0) { throw "installed payload does not match the verified product inventory" }
+              --timeout-seconds 45 --visible-seconds 2 `
+              --payload-output audit/windows-installer-smoke.json `
+              --output audit/windows-installer-startup.json
+            if ($LASTEXITCODE -ne 0) { throw "Windows installer startup smoke failed" }
           } finally {
-            $uninstall = Start-Process -FilePath (Join-Path $installDir "unins000.exe") -Wait -PassThru -ArgumentList @(
-              '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
-            if ($uninstall.ExitCode -ne 0) { throw "Uninstaller failed: $($uninstall.ExitCode)" }
+            try {
+              if (Test-Path -LiteralPath $installDir) {
+                $target = Get-Item -LiteralPath $installDir -Force
+                if (!$target.PSIsContainer -or ($target.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                  throw "Temporary install target is not a regular directory"
+                }
+                $uninstaller = Get-Item -LiteralPath (Join-Path $installDir "unins000.exe") -Force -ErrorAction SilentlyContinue
+                if (!$uninstaller -or $uninstaller.PSIsContainer -or ($uninstaller.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                  throw "Temporary install uninstaller missing or not a regular file"
+                }
+                $uninstall = Start-Process -FilePath $uninstaller.FullName -Wait -PassThru -ArgumentList @(
+                  '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
+                if ($uninstall.ExitCode -ne 0) { throw "Uninstaller failed: $($uninstall.ExitCode)" }
+                if ((Test-Path -LiteralPath $installDir) -and (Get-ChildItem -LiteralPath $installDir -Force | Select-Object -First 1)) {
+                  throw "Uninstaller left files in the temporary install"
+                }
+              } elseif ($null -ne $install -and $install.ExitCode -eq 0) {
+                throw "Temporary install missing before uninstall"
+              }
+            } finally {
+              if (Test-Path -LiteralPath $installDir) {
+                $target = Get-Item -LiteralPath $installDir -Force
+                $recurse = !($target.Attributes -band [IO.FileAttributes]::ReparsePoint)
+                Remove-Item -LiteralPath $installDir -Recurse:$recurse -Force
+                if (Test-Path -LiteralPath $installDir) { throw "Temporary install target remains after cleanup" }
+              }
+            }
           }
-          if (Test-Path (Join-Path $installDir "Iris.exe")) { throw "Uninstaller left Iris.exe behind" }
       - name: Generate Windows checksums
         shell: pwsh
         run: |
@@ -650,6 +683,7 @@ jobs:
           path: |
             audit/windows.json
             audit/windows-installer-smoke.json
+            audit/windows-installer-startup.json
             ${{ needs.release-preflight.outputs.signing_mode == 'signed' && 'audit/windows-installer-trust.json' || '' }}
 
   publish:
