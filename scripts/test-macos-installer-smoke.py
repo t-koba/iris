@@ -75,10 +75,20 @@ class InstallerSmokeTests(unittest.TestCase):
         self.assertFalse(any("/usr/sbin/installer" in str(part) for call in command.call_args_list for part in call.args[0]))
         self.assertEqual(self.report["phase"], "preflight")
 
-    def test_no_matching_receipt_returns_false(self):
-        with patch.object(smoke, "command", return_value=(0, "")) as command:
-            self.assertFalse(smoke.package_receipt_exists(self.work, {}))
+    def test_no_matching_receipt_returns_false_for_both_pkgutil_statuses(self):
+        for code in (0, 1):
+            with self.subTest(code=code):
+                with patch.object(smoke, "command", return_value=(code, "")) as command:
+                    self.assertFalse(smoke.package_receipt_exists(self.work, {}))
+                self.assertEqual(command.call_args.args[0], RECEIPT_QUERY)
+                self.assertEqual(command.call_args.kwargs["allowed"], (0, 1))
+
+    def test_nonzero_receipt_query_with_output_fails_closed(self):
+        with patch.object(smoke, "command", return_value=(1, "pkgutil query failed")) as command:
+            with self.assertRaisesRegex(smoke.SmokeError, "package receipt query failed"):
+                smoke.package_receipt_exists(self.work, {})
         self.assertEqual(command.call_args.args[0], RECEIPT_QUERY)
+        self.assertEqual(command.call_args.kwargs["allowed"], (0, 1))
 
     def test_preexisting_package_receipt_blocks_install(self):
         self.receipt_present = True
