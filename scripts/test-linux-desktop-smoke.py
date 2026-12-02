@@ -30,6 +30,7 @@ for path in "$HOME" "$TMPDIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HO
 done
 test "$XDG_CONFIG_DIRS" = /etc/xdg
 test "$XDG_DATA_DIRS" = /usr/local/share:/usr/share
+printf 'synthetic startup warning\n' >&2
 printf '%s' "$$" > "$HOME/pid"
 mv "$HOME/pid" "$HOME/ready"
 exec sleep 30
@@ -70,7 +71,8 @@ class StartupTest(unittest.TestCase):
         self.children = []
         self.window_ids = lambda: "42\n"
         self.enterContext(patch.object(tempfile, "tempdir", str(self.scratch)))
-        self.enterContext(patch.dict(os.environ, {"DISPLAY": ":99", "XAUTHORITY": "/test-authority",
+        self.enterContext(patch.dict(os.environ, {"DISPLAY": ":99",
+                                                  "XAUTHORITY": str(self.work / "xvfb-run.test" / "Xauthority"),
                                                   "WAYLAND_DISPLAY": "ambient", "SSH_AUTH_SOCK": "ambient",
                                                   "HTTPS_PROXY": "ambient"}))
         self.enterContext(patch.object(smoke.subprocess, "check_output", return_value=XDPYINFO))
@@ -147,6 +149,7 @@ class StartupTest(unittest.TestCase):
                                                          "sha256": hashlib.sha256(data).hexdigest()})
             launch = report["launches"][phase]
             self.assertEqual(launch["status"], "passed")
+            self.assertNotIn("stderr", launch)
             self.assertGreaterEqual(launch["visible_seconds"], 0.25)
             self.assertEqual(launch["display"], {"server": "Xvfb", "display": ":99", "screen": 0,
                                                 "width": 1280, "height": 800, "depth": 24})
@@ -187,13 +190,25 @@ class StartupTest(unittest.TestCase):
         self.assertFalse(self.children)
 
     def test_launch_errors_fail_and_clean(self):
-        for binary, detail in ((b"#!/no-such-interpreter\n", "could not launch Iris"),
-                               (b"#!/bin/sh\nexit 7\n", "Iris exited")):
+        self.make_archive(b"#!/no-such-interpreter\n")
+        ok, report = self.run_phase()
+        self.assertFalse(ok)
+        self.assertIn("could not launch Iris", report["launches"]["appdir"]["detail"])
+
+    def test_exit_and_signal_keep_only_bounded_redacted_stderr(self):
+        log = b'#!/bin/sh\nprintf "startup failed in %s; authority %s\\n" "$PWD" "$XAUTHORITY" >&2\n'
+        expected = "startup failed in <redacted>/sample; authority <redacted>\n"
+        for tail, detail, truncated in (
+                (b"head -c 1048576 /dev/zero >&2\nexit 6\n", "exited with code 6", True),
+                (b'ulimit -c 0\nkill -ABRT "$$"\n', "terminated by signal 6 (SIGABRT)", False)):
             with self.subTest(detail=detail):
-                self.make_archive(binary)
+                self.make_archive(log + tail)
                 ok, report = self.run_phase()
                 self.assertFalse(ok)
-                self.assertIn(detail, report["launches"]["appdir"]["detail"])
+                launch = report["launches"]["appdir"]
+                self.assertIn(detail, launch["detail"])
+                self.assertEqual(launch["stderr"], expected)
+                self.assertEqual(launch["stderr_truncated"], truncated)
 
     def test_surviving_process_and_transient_windows_do_not_pass(self):
         self.make_archive()

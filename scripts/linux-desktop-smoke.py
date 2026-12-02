@@ -8,11 +8,13 @@ import os
 from pathlib import Path
 import platform
 import re
+import select
 import signal
 import stat
 import subprocess
 import tarfile
 import tempfile
+from threading import Event, Thread
 import time
 
 APPDIR = "Iris.AppDir"
@@ -20,6 +22,7 @@ APPDIR = "Iris.AppDir"
 MAX_ARTIFACT_BYTES = 512 << 20
 MAX_ARCHIVE_MEMBERS = 4096
 MAX_ARCHIVE_CONTENT_BYTES = 1 << 30
+MAX_STDERR_BYTES = 4096
 ENTRYPOINTS = {"appdir": f"{APPDIR}/AppRun", "deb": "/usr/bin/Iris"}
 cancelled = None
 
@@ -149,7 +152,46 @@ def visible_windows(pid, env, timeout):
     return set(windows)
 
 
-def sustain_window(executable, work, env, timeout, visible):
+def drain_stderr(fd, stopped, prefix):
+    # Keep draining after the prefix fills so a noisy child can still start.
+    # Nonblocking reads let us stop even if a helper still holds the pipe open.
+    with suppress(OSError):
+        os.set_blocking(fd, False)
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        while not stopped.is_set() or len(prefix) <= MAX_STDERR_BYTES:
+            try:
+                chunk = os.read(fd, 64 * 1024)
+            except BlockingIOError:
+                if stopped.is_set():
+                    break
+                poller.poll(50)
+                continue
+            if not chunk:
+                break
+            prefix.extend(chunk[:MAX_STDERR_BYTES + 1 - len(prefix)])
+
+
+def stderr_diagnostic(prefix, work, authority):
+    truncated = len(prefix) > MAX_STDERR_BYTES
+    text = bytes(prefix[:MAX_STDERR_BYTES])
+    if truncated:
+        # A partial last line could contain only the beginning of a private path.
+        text = text[:text.rfind(b"\n") + 1]
+    authority = Path(authority)
+    paths = {work, work.resolve(), Path.cwd(), authority}
+    if authority.parent.name.startswith("xvfb-run."):
+        paths.add(authority.parent)
+    if home := os.environ.get("HOME"):
+        paths.add(Path(home))
+    for path in sorted((os.fsencode(path) for path in paths if path.is_absolute() and path.parent != path),
+                       key=len, reverse=True):
+        text = text.replace(path, b"<redacted>")
+    return {"stderr": text[:MAX_STDERR_BYTES].decode("utf-8", errors="replace"),
+            "stderr_truncated": truncated or len(text) > MAX_STDERR_BYTES}
+
+
+def sustain_window(executable, work, env, timeout, visible, stderr):
     sample = work / "sample"
     sample.mkdir()
     (sample / "example.txt").write_text("Iris release startup fixture\n", encoding="utf-8")
@@ -157,7 +199,7 @@ def sustain_window(executable, work, env, timeout, visible):
     try:
         child = subprocess.Popen([executable, sample], cwd=sample, env=env, start_new_session=True,
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL)
+                                 stderr=subprocess.PIPE)
     except OSError:
         raise SmokeError("could not launch Iris entrypoint") from None
 
@@ -166,9 +208,19 @@ def sustain_window(executable, work, env, timeout, visible):
         # until we've terminated the group, including any helpers it spawned.
         status = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
         if status is not None:
-            raise SmokeError(f"Iris exited before sustaining a visible window (status {status.si_status})")
+            number = status.si_status
+            if status.si_code == os.CLD_EXITED:
+                reason = f"exited with code {number}"
+            else:  # WEXITED also reports CLD_KILLED and CLD_DUMPED.
+                reason = f"terminated by signal {number}"
+                with suppress(ValueError):
+                    reason += f" ({signal.Signals(number).name})"
+            raise SmokeError(f"Iris {reason} before sustaining a visible window")
 
+    stopped = Event()
+    reader = Thread(target=drain_stderr, args=(child.stderr.fileno(), stopped, stderr))
     try:
+        reader.start()
         first_seen = {}
         deadline = start + timeout
         while (remaining := deadline - time.monotonic()) > 0:
@@ -186,9 +238,15 @@ def sustain_window(executable, work, env, timeout, visible):
     finally:
         # There is no user data to save. Kill the group before reaping its
         # leader so even a launcher that exited early can't strand helpers.
-        with suppress(ProcessLookupError):
-            os.killpg(child.pid, signal.SIGKILL)
-        child.wait(timeout=3)
+        try:
+            with suppress(ProcessLookupError):
+                os.killpg(child.pid, signal.SIGKILL)
+            child.wait(timeout=3)
+        finally:
+            stopped.set()
+            if reader.ident is not None:
+                reader.join()
+            child.stderr.close()
 
 
 def host_details():
@@ -208,6 +266,7 @@ def rehearse(phase, archive, deb, output, timeout, visible):
     else:
         report = json.loads(output.read_text(encoding="utf-8"))
     launch = report["launches"][phase]
+    stderr = bytearray()
     try:
         measured = artifacts(archive, deb)
         host = host_details()
@@ -226,7 +285,7 @@ def rehearse(phase, archive, deb, output, timeout, visible):
             env = launch_env(work)
             launch["display"] = display_details(env)
             check_cancelled()
-            launch.update(sustain_window(executable, work, env, timeout, visible))
+            launch.update(sustain_window(executable, work, env, timeout, visible, stderr))
         # Reject changed source bytes even if the app itself started successfully.
         require(artifacts(archive, deb) == measured, "Linux release artifact bytes changed during startup")
         check_cancelled()
@@ -236,6 +295,8 @@ def rehearse(phase, archive, deb, output, timeout, visible):
     except (SmokeError, OSError, tarfile.TarError, subprocess.SubprocessError, EOFError) as error:
         launch.update(status="failed", detail=str(error) if isinstance(error, SmokeError)
                       else f"desktop smoke failed ({type(error).__name__})")
+        if stderr:
+            launch.update(stderr_diagnostic(stderr, work, env["XAUTHORITY"]))
         report["status"] = "failed"
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(report, separators=(",", ":")) + "\n", encoding="utf-8")
