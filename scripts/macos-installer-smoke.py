@@ -87,7 +87,7 @@ def bind_package(pkg, report):
 
 def package_receipt_exists(work, env):
     pattern = f"^{re.escape(PACKAGE_ID)}$"
-    _, output = command(["/usr/sbin/pkgutil", "--pkgs", pattern], work, env)
+    _, output = command(["/usr/sbin/pkgutil", f"--pkgs={pattern}"], work, env)
     receipts = output.splitlines()
     if not receipts:
         return False

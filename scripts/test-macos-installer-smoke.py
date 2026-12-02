@@ -18,6 +18,8 @@ spec = importlib.util.spec_from_file_location("macos_installer_smoke", SCRIPT)
 smoke = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(smoke)
 
+RECEIPT_QUERY = ["/usr/sbin/pkgutil", r"--pkgs=^dev\.tk\.iris$"]
+
 
 class InstallerSmokeTests(unittest.TestCase):
     def setUp(self):
@@ -73,11 +75,16 @@ class InstallerSmokeTests(unittest.TestCase):
         self.assertFalse(any("/usr/sbin/installer" in str(part) for call in command.call_args_list for part in call.args[0]))
         self.assertEqual(self.report["phase"], "preflight")
 
+    def test_no_matching_receipt_returns_false(self):
+        with patch.object(smoke, "command", return_value=(0, "")) as command:
+            self.assertFalse(smoke.package_receipt_exists(self.work, {}))
+        self.assertEqual(command.call_args.args[0], RECEIPT_QUERY)
+
     def test_preexisting_package_receipt_blocks_install(self):
         self.receipt_present = True
 
         def native(argv, cwd, env, **kwargs):
-            if argv[:2] == ["/usr/sbin/pkgutil", "--pkgs"]:
+            if argv == RECEIPT_QUERY:
                 return 0, smoke.PACKAGE_ID
             return 0, "test version"
 
@@ -88,20 +95,21 @@ class InstallerSmokeTests(unittest.TestCase):
         self.assertEqual(self.report["phase"], "preflight")
 
     def test_unexpected_receipt_query_results_still_fail_closed(self):
-        def native(argv, cwd, env, **kwargs):
-            self.assertEqual(argv, ["/usr/sbin/pkgutil", "--pkgs", r"^dev\.tk\.iris$"])
-            return 0, "devXtkYiris"
+        for output in ("devXtkYiris", f"{smoke.PACKAGE_ID}\ncom.example.other"):
+            with self.subTest(output=output):
+                def native(argv, cwd, env, **kwargs):
+                    self.assertEqual(argv, RECEIPT_QUERY)
+                    return 0, output
 
-        with patch.object(smoke, "command", side_effect=native):
-            with self.assertRaisesRegex(smoke.SmokeError, "unexpected package receipt query result"):
-                smoke.package_receipt_exists(self.work, {})
+                with patch.object(smoke, "command", side_effect=native):
+                    with self.assertRaisesRegex(smoke.SmokeError, "unexpected package receipt query result"):
+                        smoke.package_receipt_exists(self.work, {})
 
     def test_only_the_installed_executable_can_reach_gui_startup(self):
         seen = {}
 
         def native(argv, cwd, env, **kwargs):
-            if argv[:2] == ["/usr/sbin/pkgutil", "--pkgs"]:
-                self.assertEqual(argv[2], r"^dev\.tk\.iris$")
+            if argv == RECEIPT_QUERY:
                 return 0, smoke.PACKAGE_ID if self.receipt_present else ""
             if argv[:2] == ["/usr/bin/sudo", "-n"] and "/usr/sbin/installer" in argv:
                 self.receipt_present = True
@@ -145,7 +153,7 @@ class InstallerSmokeTests(unittest.TestCase):
 
     def test_verification_failure_still_removes_exact_install(self):
         def native(argv, cwd, env, **kwargs):
-            if argv[:2] == ["/usr/sbin/pkgutil", "--pkgs"]:
+            if argv == RECEIPT_QUERY:
                 return 0, smoke.PACKAGE_ID if self.receipt_present else ""
             if "/usr/sbin/installer" in argv:
                 self.receipt_present = True
@@ -168,7 +176,7 @@ class InstallerSmokeTests(unittest.TestCase):
 
     def test_installer_failure_cleans_partial_bundle_and_receipt(self):
         def native(argv, cwd, env, **kwargs):
-            if argv[:2] == ["/usr/sbin/pkgutil", "--pkgs"]:
+            if argv == RECEIPT_QUERY:
                 return 0, smoke.PACKAGE_ID if self.receipt_present else ""
             if "/usr/sbin/installer" in argv:
                 self.receipt_present = True
@@ -191,7 +199,7 @@ class InstallerSmokeTests(unittest.TestCase):
 
     def test_gui_failure_still_removes_exact_install(self):
         def native(argv, cwd, env, **kwargs):
-            if argv[:2] == ["/usr/sbin/pkgutil", "--pkgs"]:
+            if argv == RECEIPT_QUERY:
                 return 0, smoke.PACKAGE_ID if self.receipt_present else ""
             if "/usr/sbin/installer" in argv:
                 self.receipt_present = True
@@ -222,7 +230,7 @@ class InstallerSmokeTests(unittest.TestCase):
         self.receipt_present = True
 
         def native(argv, cwd, env, **kwargs):
-            if argv[:2] == ["/usr/sbin/pkgutil", "--pkgs"]:
+            if argv == RECEIPT_QUERY:
                 return 0, smoke.PACKAGE_ID if self.receipt_present else ""
             if argv[:3] == ["/usr/bin/sudo", "-n", "/bin/rm"]:
                 self.assertEqual(argv, ["/usr/bin/sudo", "-n", "/bin/rm", "-rf", self.system_app])
