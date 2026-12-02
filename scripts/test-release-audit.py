@@ -1638,6 +1638,56 @@ class InstalledWindowsPayload(unittest.TestCase):
                 if mode == "success":
                     self.assertEqual(clock, 2.25)
 
+    def test_startup_fixture_preparation_error_is_classified_without_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            class PreparationFailure:
+                def __init__(self, **kwargs):
+                    pass
+
+                def __enter__(self):
+                    error = OSError(f"private runner path {root}")
+                    error.winerror = 5
+                    raise error
+
+                def __exit__(self, *args):
+                    return False
+
+            with patch.object(self.smoke.tempfile, "TemporaryDirectory", PreparationFailure):
+                with self.assertRaisesRegex(ValueError,
+                                            r"could not prepare the GUI startup fixture \(Win32 error 5\)") as caught:
+                    self.smoke.launch_product(Path(root) / "installed", 3, 2, kind="installed")
+            self.assertNotIn(root, str(caught.exception))
+
+    def test_startup_fixture_cleanup_error_is_classified_without_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            real_temporary_directory = self.smoke.tempfile.TemporaryDirectory
+
+            class CleanupFailure:
+                def __init__(self, **kwargs):
+                    self.directory = real_temporary_directory(dir=root)
+
+                def __enter__(self):
+                    return self.directory.__enter__()
+
+                def __exit__(self, *args):
+                    self.directory.cleanup()
+                    error = OSError(f"private runner path {root}")
+                    error.winerror = 32
+                    raise error
+
+            child = Mock(pid=313)
+            child.poll.return_value = None
+            with (patch.object(self.smoke.tempfile, "TemporaryDirectory", CleanupFailure),
+                  patch.object(self.smoke.subprocess, "Popen", return_value=child),
+                  patch.object(self.smoke, "wait_for_window")):
+                with self.assertRaisesRegex(ValueError,
+                                            r"could not remove the GUI startup fixture \(Win32 error 32\)") as caught:
+                    self.smoke.launch_product(Path(root) / "installed", 3, 2, kind="installed")
+            self.assertNotIn(root, str(caught.exception))
+            child.kill.assert_called_once_with()
+            child.wait.assert_called_once_with(timeout=5)
+            self.assertEqual(list(Path(root).iterdir()), [])
+
     def test_win32_probe_filters_other_pids_and_non_visible_windows(self):
         # Numeric synthetic HWNDs exercise the real callback and ctypes signatures.
         import ctypes as ct

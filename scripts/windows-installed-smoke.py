@@ -342,8 +342,19 @@ def wait_for_window(child, timeout, sustain):
     raise ValueError(f"Iris did not sustain a visible, non-minimized window within {timeout}s")
 
 
+def _os_error_detail(error):
+    winerror = getattr(error, "winerror", None)
+    if isinstance(winerror, int) and not isinstance(winerror, bool):
+        return f" (Win32 error {winerror})"
+    code = getattr(error, "errno", None)
+    if isinstance(code, int) and not isinstance(code, bool):
+        return f" (OS error {code})"
+    return ""
+
+
 def launch_product(product_dir, timeout, sustain, *, kind):
     """Launch after verification, and reap the child before removing its fixture."""
+    phase = "prepare"
     try:
         with tempfile.TemporaryDirectory(prefix="iris-startup-") as work:
             work = Path(work).absolute()
@@ -363,10 +374,9 @@ def launch_product(product_dir, timeout, sustain, *, kind):
                                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                          stderr=subprocess.DEVNULL)
             except OSError as exc:
-                code = getattr(exc, "winerror", None)
-                raise ValueError(f"could not launch {kind} Iris.exe" +
-                                 (f" (Win32 error {code})" if code is not None else "")) from None
+                raise ValueError(f"could not launch {kind} Iris.exe{_os_error_detail(exc)}") from None
             try:
+                phase = "observe"
                 wait_for_window(child, timeout, sustain)
             finally:
                 try:
@@ -377,8 +387,16 @@ def launch_product(product_dir, timeout, sustain, *, kind):
                         child.wait(timeout=5)
                 except (OSError, subprocess.TimeoutExpired):
                     raise ValueError(f"could not terminate and reap {kind} Iris.exe") from None
-    except OSError:
-        raise ValueError("could not prepare or remove the GUI startup fixture") from None
+            # TemporaryDirectory cleanup runs after this block. If it fails
+            # after successful startup, report removal rather than preparation.
+            phase = "remove"
+    except OSError as exc:
+        messages = {
+            "prepare": "could not prepare the GUI startup fixture",
+            "observe": "could not observe GUI startup",
+            "remove": "could not remove the GUI startup fixture",
+        }
+        raise ValueError(messages.get(phase, "could not complete GUI startup") + _os_error_detail(exc)) from None
 
 
 def write_record(path, record, *, compact=False):
