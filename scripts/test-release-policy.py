@@ -716,7 +716,8 @@ class Policy(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertIn("duplicate JSON key", result.stdout)
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
-        preflight, publish = workflow.split("  publish:\n")
+        preflight, verification = workflow.split("  verify-release:\n")
+        verifier, publish = verification.split("  publish:\n")
         self.assertIn("python scripts/test-release-policy.py", preflight)
         self.assertIn("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", publish)
         # A tag push is releasable only when its exact commit is reachable from main.
@@ -733,11 +734,12 @@ class Policy(unittest.TestCase):
         self.assertIn("  windows-product-assets:\n    needs: release-preflight", preflight)
         self.assertIn("  package-windows:\n    needs: [release-preflight, windows-product-assets]", preflight)
         for platform in POLICY["required_variants"]:
-            self.assertIn("name: audit-" + platform, publish)
-            self.assertIn(f"audit/{platform}/{platform}.json", publish)
-        self.assertLess(publish.index("python scripts/release-policy.py"), publish.index("softprops/action-gh-release"))
-        self.assertNotIn("continue-on-error", publish)
-        self.assertNotIn("always()", publish)
+            self.assertIn("name: audit-" + platform, verifier)
+            self.assertIn(f"audit/{platform}/{platform}.json", verifier)
+        self.assertIn("        run: >-\n          python scripts/release-policy.py\n", verifier)
+        self.assertIn("needs: [release-preflight, verify-release]", publish)
+        self.assertNotIn("continue-on-error", verifier + publish)
+        self.assertNotIn("always()", verifier + publish)
 
 
     def test_windows_dll_probe_end_to_end(self):

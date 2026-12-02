@@ -125,7 +125,6 @@ jobs:
           fi
 
   parity-evidence:
-    if: github.event_name == 'push'
     needs: release-preflight
     permissions:
       contents: read
@@ -348,15 +347,7 @@ jobs:
           sudo apt-get install -y zsh pkg-config clang dpkg-dev build-essential nasm patchelf curl gnupg zlib1g-dev libbz2-dev liblzma-dev xvfb xauth xdotool x11-utils libgl1-mesa-dri mesa-vulkan-drivers libxkbcommon-x11-0
       - name: Fetch locked Rust inputs before offline packaging
         run: cargo fetch --locked
-      - name: Package Linux AppDir for manual audit
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          IRIS_VERIFY_PDFIUM_PROVENANCE: "0"
-          IRIS_PDFIUM_FETCH_RETRIES: ${{ vars.IRIS_PDFIUM_FETCH_RETRIES || 3 }}
-          IRIS_PDFIUM_FETCH_RETRY_DELAY_SECONDS: ${{ vars.IRIS_PDFIUM_FETCH_RETRY_DELAY_SECONDS || 2 }}
-        run: ./scripts/package-linux-appdir.sh
-      - name: Package Linux AppDir for tagged release
-        if: github.event_name == 'push'
+      - name: Package Linux AppDir with verified PDFium provenance
         env:
           IRIS_VERIFY_PDFIUM_PROVENANCE: "1"
           GH_TOKEN: ${{ github.token }}
@@ -743,16 +734,15 @@ jobs:
           if-no-files-found: error
           path: audit/windows-portable-startup.json
 
-  publish:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+  verify-release:
     needs: [release-preflight, package-macos, rehearse-macos-installer, package-linux, package-windows, rehearse-windows-portable, parity-evidence]
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.release-preflight.outputs.source_sha }}
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
@@ -789,18 +779,19 @@ jobs:
           pattern: parity-*
           merge-multiple: true
           path: audit/parity
-      - name: Gate publication on paired parity evidence
+      - name: Verify paired parity evidence
         run: >-
           python3 scripts/release-parity.py
           --repo . --expected-sha "$GITHUB_SHA"
           audit/parity/linux.json audit/parity/macos.json audit/parity/windows.json
-      - name: Gate publication on release policy (not legal approval)
+      - name: Verify release policy (not legal approval)
         run: >-
           python scripts/release-policy.py
           audit/macos/macos.json audit/linux/linux.json audit/windows/windows.json
       - name: Verify complete release set
         shell: bash
         env:
+          IRIS_RELEASE_VERSION: ${{ needs.release-preflight.outputs.version }}
           DEB_ARCH: ${{ needs.package-linux.outputs.deb-arch }}
         run: |
           cd dist/release
@@ -808,7 +799,7 @@ jobs:
             Iris-macos.zip
             Iris-macos.pkg
             Iris-linux-appdir.tar.gz
-            "iris_${GITHUB_REF_NAME#v}_${DEB_ARCH}.deb"
+            "iris_${IRIS_RELEASE_VERSION}_${DEB_ARCH}.deb"
             Iris-windows.zip
             Iris-windows-setup.exe
           )
@@ -821,20 +812,20 @@ jobs:
             test -s "$file"
             sha256sum -c "$file.sha256"
           done
-      - name: Gate publication on final macOS ZIP evidence
+      - name: Verify final macOS ZIP evidence
         env:
           SIGNING_MODE: ${{ needs.release-preflight.outputs.signing_mode }}
         run: >-
           python3 scripts/macos-app-zip-smoke.py check --zip dist/release/Iris-macos.zip
           --mode "$SIGNING_MODE" --evidence audit/macos/macos-app-zip-smoke.json
-      - name: Gate publication on final macOS installer trust
+      - name: Verify final macOS installer trust evidence
         if: needs.release-preflight.outputs.signing_mode == 'signed'
         run: python3 scripts/macos-installer-trust.py check --pkg dist/release/Iris-macos.pkg --evidence audit/macos/macos-installer-trust.json
-      - name: Gate publication on final Windows portable ZIP evidence
+      - name: Verify final Windows portable ZIP evidence
         run: >-
           python3 -X utf8 scripts/windows-installed-smoke.py portable-check
           --zip dist/release/Iris-windows.zip --evidence audit/windows-portable/windows-portable-startup.json
-      - name: Gate publication on final Windows installer trust
+      - name: Verify final Windows installer trust evidence
         if: needs.release-preflight.outputs.signing_mode == 'signed'
         run: |
           python3 - <<'PY'
@@ -850,6 +841,20 @@ jobs:
               or receipt["bytes"] != setup.stat().st_size or receipt["sha256"] != digest):
               raise SystemExit("Downloaded Windows installer does not match verified Authenticode evidence")
           PY
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [release-preflight, verify-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download staged release assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist/release
       - name: Write mode-specific release notes
         shell: bash
         env:

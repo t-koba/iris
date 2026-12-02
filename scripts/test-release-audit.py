@@ -1826,16 +1826,13 @@ class Workflow(unittest.TestCase):
             self.assertIn("python scripts/release-audit.py " + platform, job)
         self.assertEqual(self.source.count("contents: write"), 1)
         linux = self.jobs["package-linux"]
-        manual = linux.split("      - name: Package Linux AppDir for manual audit\n", 1)[1].split("      - name:", 1)[0]
-        tagged = linux.split("      - name: Package Linux AppDir for tagged release\n", 1)[1].split("      - name:", 1)[0]
-        self.assertIn("if: github.event_name == 'workflow_dispatch'", manual)
-        self.assertIn('IRIS_VERIFY_PDFIUM_PROVENANCE: "0"', manual)
-        self.assertNotIn("GH_TOKEN", manual)
-        self.assertIn("run: ./scripts/package-linux-appdir.sh", manual)
-        self.assertIn("if: github.event_name == 'push'", tagged)
-        self.assertIn('IRIS_VERIFY_PDFIUM_PROVENANCE: "1"', tagged)
-        self.assertIn("GH_TOKEN: ${{ github.token }}", tagged)
-        self.assertIn("run: ./scripts/package-linux-appdir.sh", tagged)
+        package = linux.split("      - name: Package Linux AppDir with verified PDFium provenance\n", 1)[1].split(
+            "      - name:", 1)[0]
+        self.assertNotRegex(linux, r"(?m)^    if:")
+        self.assertNotRegex(package, r"(?m)^        if:")
+        self.assertIn('IRIS_VERIFY_PDFIUM_PROVENANCE: "1"', package)
+        self.assertIn("GH_TOKEN: ${{ github.token }}", package)
+        self.assertIn("run: ./scripts/package-linux-appdir.sh", package)
         self.assertEqual(self.source.count("GH_TOKEN:"), 1)
         self.assertNotIn("IRIS_PDFIUM_ATTESTATION_VERIFIED", self.source)
         self.assertNotIn("pdfium_attestation_verified", self.source)

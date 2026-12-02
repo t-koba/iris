@@ -325,20 +325,18 @@ class Workflow(unittest.TestCase):
         release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         package = steps(job(release, "package-macos"))
-        publish = steps(job(release, "publish"))
-        self.assertIn("package-macos", job(release, "publish").split("needs: ", 1)[1].splitlines()[0])
+        verifier = steps(job(release, "verify-release"))
         verify = "Verify final macOS ZIP"
-        check = "Gate publication on final macOS ZIP evidence"
+        check = "Verify final macOS ZIP evidence"
         for workflow_steps, names in (
             (package, ("Package macOS app", verify, "Stage macOS release assets", "Retain macos audit evidence")),
-            (publish, ("Download macOS audit evidence", "Download staged release assets", check,
-                       "Publish complete release")),
+            (verifier, ("Download macOS audit evidence", "Download staged release assets", check)),
         ):
             indices = [list(workflow_steps).index(name) for name in names]
             self.assertEqual(indices, sorted(indices))
         for step, command, artifact_dir, flag, evidence_dir in (
             (package[verify], "verify", "macos", "output", "audit"),
-            (publish[check], "check", "release", "evidence", "audit/macos"),
+            (verifier[check], "check", "release", "evidence", "audit/macos"),
         ):
             self.assertNotRegex(step, r"(?m)^        (?:if|continue-on-error):")
             self.assertIn("SIGNING_MODE: ${{ needs.release-preflight.outputs.signing_mode }}", step)
@@ -346,9 +344,9 @@ class Workflow(unittest.TestCase):
             self.assertIn(f'--mode "$SIGNING_MODE" --{flag} {evidence_dir}/macos-app-zip-smoke.json', step)
         self.assertIn("name: audit-macos", package["Retain macos audit evidence"])
         self.assertIn("audit/macos-app-zip-smoke.json", package["Retain macos audit evidence"])
-        self.assertIn("name: audit-macos", publish["Download macOS audit evidence"])
-        self.assertIn("path: audit/macos", publish["Download macOS audit evidence"])
-        self.assertIn("path: dist/release", publish["Download staged release assets"])
+        self.assertIn("name: audit-macos", verifier["Download macOS audit evidence"])
+        self.assertIn("path: audit/macos", verifier["Download macOS audit evidence"])
+        self.assertIn("path: dist/release", verifier["Download staged release assets"])
         for workflow, job_name in ((release, "release-preflight"), (ci, "workflow-contracts")):
             test_step = steps(job(workflow, job_name))["Validate macOS ZIP verification offline"]
             self.assertIn("run: python3 scripts/test-macos-app-zip-smoke.py", test_step)
@@ -403,7 +401,9 @@ class Workflow(unittest.TestCase):
         self.assertEqual(re.findall(r"(?m)^    if: (.*)$", publish), [
             "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
         ])
-        requires = re.search(r"(?m)^    needs: \[(.*)\]$", publish)
+        self.assertIn("needs: [release-preflight, verify-release]", publish)
+        verifier = job(release, "verify-release")
+        requires = re.search(r"(?m)^    needs: \[(.*)\]$", verifier)
         self.assertIsNotNone(requires)
         self.assertIn("rehearse-macos-installer", requires[1].split(", "))
 

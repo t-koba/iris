@@ -170,7 +170,7 @@ fuzz 用のクレートは各 `fuzz/` ディレクトリで同じ操作をしま
 
 リリースは `main` 上の `v<version>` タグから作ります。タグとルート `Cargo.toml` の workspace version が一致し、`main` の履歴に含まれることを workflow が検証します。タグを push する前に Windows の product runtime と各 OS のインストーラが利用可能で、対象の導入・起動確認が済んでいることを確認してください。workflow は作成済みタグから公開するため、事前確認の代わりにはなりません。
 
-`release.yml` は macOS（ZIP と PKG）、Linux（AppDir archive と DEB）、Windows（ZIP と setup executable）の成果物を作り、それぞれの SHA-256 ファイルを検証します。macOS/Linux は stage の実 bytes から native-evidence sidecar を生成して audit・policy gate を実行し、Windows は同じ SHA の検証済み product stage を使います。paired-parity evidence、全成果物の完全な inventory、checksums が揃い、すべての jobs が成功したときだけ tag run が Release を公開します。`workflow_dispatch` は監査・rehearsal だけで、Release を公開しません。
+`release.yml` は macOS（ZIP と PKG）、Linux（AppDir archive と DEB）、Windows（ZIP と setup executable）の成果物を作り、それぞれの SHA-256 ファイルを検証します。macOS/Linux は stage の実 bytes から native-evidence sidecar を生成して audit・policy gate を実行し、Windows は同じ SHA の検証済み product stage を使います。タグ push と `workflow_dispatch` は同じ `verify-release` ジョブで paired-parity evidence、release policy、全成果物の inventory と checksums、および最終成果物の evidence を検証します。この読み取り専用ジョブが成功したタグ push だけが Release を公開します。
 
 リポジトリ変数 `IRIS_RELEASE_SIGNING_MODE` が未設定または `unsigned` の場合は、既定の未署名モードで動作します。署名用 secret は渡さず、macOS アプリは ad-hoc 署名、PKG は未署名・未公証、Windows セットアップは Authenticode 署名なしで配布します。`signed` はタグの push に対してだけ有効です。それ以外の値は preflight で拒否します。`workflow_dispatch` は `signed` が設定されていても未署名で、署名用 secret を使いません。
 
@@ -211,19 +211,17 @@ Windows の起動確認では署名ポリシーや Windows の保護設定を変
 監査対象はその `workflow_dispatch` run の `github.sha` に固定され、全 OS の package job が同じ SHA を checkout します。
 独立した revision 指定欄はなく、実行後に監査対象を別の commit へ差し替えることはできません。
 手動実行はタグを選んでも `publish` を実行しません。
-read-only GitHub token も渡さないため、手動 run は PDFium の固定サイズ・digest のみ確認し、upstream attestation は未検証と JSON に記録します。
-タグ push は PDFium `chromium/8138` の `pdfium-attestation.json` を取得し、18,267 bytes と
+手動実行とタグ push のどちらでも、Linux パッケージは読み取り専用の GitHub token を使って PDFium の upstream attestation を検証します。PDFium `chromium/8138` の `pdfium-attestation.json` を取得し、18,267 bytes と
 SHA-256 `7526f4b934ab498d6206ac7f3d78dd4ce8e0f7d3175227ab3f4ecc255d950ad7` の一致を必須とします。
 `gh attestation verify --bundle` は固定 archive の subject、upstream repository、signer workflow
 `github.com/bblanchon/pdfium-binaries/.github/workflows/build-all.yml`、signer/source digest
 `0eb94b28c2252d2baae3dfe15dc6b237131d8cd8`、source ref `refs/heads/master` を検証します。
 失敗時は stage せず終了し、取得した bundle は一時 directory とともに削除します。
-手動 run は attestation の取得も `gh` の呼び出しも行わず、bundle digest/size は JSON の `null`、
-status は `not_attempted` です。タグ push の `main` 到達性・バージョン一致チェックと公開ファイル名・チェックサム形式は変わりません。
+`main` 到達性とタグ・workspace version の一致はタグ push でのみ検証します。
 
 実行の Actions artifacts に `release-macos` / `release-linux` / `release-windows` と、
 別名の `audit-macos` / `audit-linux` / `audit-windows`（JSON）が残ります。
-公開ジョブは `release-*` と各 OS の audit artifact を取得して照合します。監査は検証失敗時にも可能な範囲で実行します。
+`verify-release` は `release-*` と各 OS の audit artifact、paired-parity evidence を取得して照合します。公開ジョブが取得するのは検証済みの `release-*` だけです。監査は検証失敗時にも可能な範囲で実行します。
 監査追加はリリース公開やライセンス・脆弱性対応の承認ではありません。
 
 - macOS: staged `Iris.app` の実行ファイル・dylib の SHA-256 と `otool` load commands、

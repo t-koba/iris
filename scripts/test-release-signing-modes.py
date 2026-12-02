@@ -95,7 +95,7 @@ class ReleaseModes(unittest.TestCase):
         gate = step(self.text, "Verify complete release set")
         for marker in (
             "Iris-macos.zip", "Iris-macos.pkg", "Iris-linux-appdir.tar.gz",
-            '"iris_${GITHUB_REF_NAME#v}_${DEB_ARCH}.deb"',
+            '"iris_${IRIS_RELEASE_VERSION}_${DEB_ARCH}.deb"',
             "Iris-windows.zip", "Iris-windows-setup.exe", "$file.sha256",
             "diff -u", "sha256sum -c",
         ):
@@ -148,7 +148,7 @@ class ReleaseModes(unittest.TestCase):
         ):
             os_name = platform.lower()
             with self.subTest(platform=platform):
-                check = "Gate publication on final " + platform + " installer trust"
+                check = f"Verify final {platform} installer trust evidence"
                 for name in (verify, check):
                     self.assertIn(f"        if: {SIGNED}", step(self.text, name))
                     self.assertIn(receipt, step(self.text, name))
@@ -159,7 +159,7 @@ class ReleaseModes(unittest.TestCase):
                 self.assertLess(self.text.index(check), self.text.index("Publish complete release"))
 
     def test_windows_publication_binds_a_verified_receipt_to_exact_setup_bytes(self):
-        gate = step(self.text, "Gate publication on final Windows installer trust")
+        gate = step(self.text, "Verify final Windows installer trust evidence")
         with tempfile.TemporaryDirectory() as tmp:
             setup = Path(tmp) / "dist/release/Iris-windows-setup.exe"
             receipt = Path(tmp) / "audit/windows/windows-installer-trust.json"

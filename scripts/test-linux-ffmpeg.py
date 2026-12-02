@@ -680,24 +680,9 @@ exit "${PDFIUM_TEST_GH_EXIT:-0}"
             self.assertFalse(gh_args.exists())
             self.assertFalse(appdir.exists())
 
-            workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
-            manual_step = workflow.split(
-                "      - name: Package Linux AppDir for manual audit", 1
-            )[1].split("      - name: Package Linux AppDir for tagged release", 1)[0]
-            tagged_step = workflow.split(
-                "      - name: Package Linux AppDir for tagged release", 1
-            )[1].split("      - name: Build Linux thumbnail smokes", 1)[0]
-            self.assertIn("if: github.event_name == 'workflow_dispatch'", manual_step)
-            self.assertIn('IRIS_VERIFY_PDFIUM_PROVENANCE: "0"', manual_step)
-            self.assertNotIn("GH_TOKEN:", manual_step)
-            self.assertIn("if: github.event_name == 'push'", tagged_step)
-            self.assertIn('IRIS_VERIFY_PDFIUM_PROVENANCE: "1"', tagged_step)
-            self.assertIn("GH_TOKEN:", tagged_step)
-            self.assertIn('      - "v*"', workflow)
-
     def test_pdfium_retry_policy_is_local_to_every_package_invocation(self):
         for workflow, calls in (("ci.yml", 1), ("linux-ffmpeg-validation.yml", 1),
-                                ("release.yml", 2)):
+                                ("release.yml", 1)):
             with self.subTest(workflow=workflow):
                 contents = (ROOT / ".github/workflows" / workflow).read_text()
                 steps = contents.split("      - ")

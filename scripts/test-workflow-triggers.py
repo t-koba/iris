@@ -22,7 +22,6 @@ vcpkg_tool_pins = json.loads((root / "scripts/vcpkg-tool-pins.json").read_text(e
 release = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
 release_macos_job = release.split("  package-macos:\n", 1)[1].split("\n  rehearse-macos-installer:\n", 1)[0]
 release_macos_smoke = release.split("  rehearse-macos-installer:\n", 1)[1].split("\n  package-linux:\n", 1)[0]
-release_publish = release.split("  publish:\n", 1)[1]
 fuzz_long = (root / ".github/workflows/fuzz-long.yml").read_text(encoding="utf-8")
 macos_call = "uses: ./.github/workflows/macos-runtime-validation.yml"
 bootstrap_timeout = (
@@ -699,6 +698,38 @@ def parity_rehearsal_contract():
     )
 
 
+def release_verification_contract():
+    """Dispatch and v-tag pushes share one read-only assembled release gate."""
+    parity_call = ci_job_block("parity-evidence", release)
+    verify = ci_job_block("verify-release", release)
+    publish = ci_job_block("publish", release)
+    assets = ci_step_block("Download staged release assets", "verify-release", release)
+    inventory = ci_step_block("Verify complete release set", "verify-release", release)
+    return (
+        'on:\n  workflow_dispatch:\n  push:\n    tags:\n      - "v*"\n\n'
+        'permissions:\n  contents: read\n' in release
+        and "    needs: release-preflight\n    permissions:\n      contents: read\n"
+            "    uses: ./.github/workflows/parity-evidence.yml\n    with:\n"
+            "      source_sha: ${{ needs.release-preflight.outputs.source_sha }}\n" in parity_call
+        and "    needs: [release-preflight, package-macos, rehearse-macos-installer, "
+            "package-linux, package-windows, rehearse-windows-portable, parity-evidence]\n" in verify
+        and "    permissions:\n      contents: read\n    steps:\n" in verify
+        and not re.search(r"(?m)^    (?:if|continue-on-error):|^        continue-on-error:", parity_call + verify)
+        and not any(token in verify for token in ("upload-artifact", "action-gh-release", "GITHUB_REF"))
+        and "          IRIS_RELEASE_VERSION: ${{ needs.release-preflight.outputs.version }}\n" in inventory
+        and '"iris_${IRIS_RELEASE_VERSION}_${DEB_ARCH}.deb"' in inventory
+        and "    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')\n"
+            "    needs: [release-preflight, verify-release]\n" in publish
+        and "    permissions:\n      contents: write\n    steps:\n" in publish
+        and re.findall(r"(?m)^ {2,6}[\w-]+: write[^\S\n]*$", release) == ["      contents: write"]
+        and assets and assets == ci_step_block("Download staged release assets", "publish", release)
+        and re.findall(r"(?m)^      - (.*)$", publish) == [
+            "name: Download staged release assets", "name: Write mode-specific release notes",
+            "name: Publish complete release",
+        ]
+    )
+
+
 windows_export_caller = """  windows-release-export-rehearsal:
     if: github.event_name == 'workflow_dispatch'
     permissions:
@@ -950,6 +981,10 @@ def pdfium_8193_compatibility_contract():
     )
 
 
+release_preflight = ci_job_block("release-preflight", release)
+release_verify = ci_job_block("verify-release", release)
+tag_version_guard = ci_step_block("Check tag matches crate version", "release-preflight", release)
+
 checks = {
     "Final macOS installer trust runs before publication and is offline-tested": (
         release.count(installer_verify) == 1 and release.count(installer_check) == 1
@@ -957,11 +992,10 @@ checks = {
         and release_macos_job.index("      - name: Verify macOS artifact\n")
         < release_macos_job.index("      - name: Verify final macOS installer trust\n")
         < release_macos_job.index("      - name: Stage macOS release assets\n")
-        and release_publish.index("      - name: Download staged release assets\n")
-        < release_publish.index("      - name: Gate publication on release policy (not legal approval)\n")
-        < release_publish.index("      - name: Verify complete release set\n")
-        < release_publish.index("      - name: Gate publication on final macOS installer trust\n")
-        < release_publish.index("      - name: Publish complete release\n")
+        and release_verify.index("      - name: Download staged release assets\n")
+        < release_verify.index("      - name: Verify release policy (not legal approval)\n")
+        < release_verify.index("      - name: Verify complete release set\n")
+        < release_verify.index("      - name: Verify final macOS installer trust evidence\n")
     ),
     "A clean macOS runner rehearses the exact uploaded installer": (
         "        run: python3 scripts/test-macos-installer-smoke.py\n" in release
@@ -1182,9 +1216,17 @@ permissions:
         )
     ),
     "Release workflow pins external actions to commit SHAs": release_actions_are_pinned(),
-    "Release tags are checked against main before package jobs": (
-        "          fetch-depth: 0\n" in release
-        and main_tag_guard in release
+    "Dispatch and v-tag pushes share read-only release verification before tag-only publication":
+        release_verification_contract(),
+    "Release tags are checked against main and the workspace version before package jobs": (
+        "          fetch-depth: 0\n" in release_preflight
+        and main_tag_guard in release_preflight
+        and re.findall(r"(?m)^        if: (.*)$", tag_version_guard) == ["github.event_name == 'push'"]
+        and 'version="${GITHUB_REF_NAME#v}"' in tag_version_guard
+        and 'if [[ "$workspace_version" != "$version" ]]; then' in tag_version_guard
+        and "version: ${{ steps.source.outputs.version }}" in release_preflight
+        and 'echo "version=$version" >> "$GITHUB_OUTPUT"' in ci_step_block(
+            "Resolve package source and workspace version", "release-preflight", release)
         and all(
             f"  {job}:\n    needs: release-preflight\n" in release
             for job in ("package-macos", "package-linux")

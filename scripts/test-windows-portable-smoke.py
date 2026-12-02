@@ -232,7 +232,7 @@ def steps(job_text):
 
 
 class Workflow(unittest.TestCase):
-    def test_portable_startup_is_independent_and_required_before_publication(self):
+    def test_portable_startup_is_independent_and_required_by_release_verification(self):
         release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         rehearsal = job(release, "rehearse-windows-portable")
         self.assertIn("    needs: [release-preflight, windows-product-assets]\n", rehearsal)
@@ -260,29 +260,26 @@ class Workflow(unittest.TestCase):
         self.assertIn("name: audit-windows-portable-startup\n          if-no-files-found: error\n"
                       "          path: audit/windows-portable-startup.json", retain)
 
-        publish = job(release, "publish")
-        self.assertEqual(re.findall(r"(?m)^    if: (.*)$", publish), [
-            "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
-        ])  # Keep GitHub's implicit success() on every required job.
-        needs = re.search(r"(?m)^    needs: \[(.*)\]$", publish)
+        verifier = job(release, "verify-release")
+        self.assertNotRegex(verifier, r"(?m)^    if:")  # Both events require successful rehearsal.
+        needs = re.search(r"(?m)^    needs: \[(.*)\]$", verifier)
         self.assertIsNotNone(needs)
         for required in ("rehearse-windows-portable", "package-windows"):
             self.assertIn(required, needs[1].split(", "))
-        published = steps(publish)
-        order = [list(published).index(name) for name in (
+        verified = steps(verifier)
+        order = [list(verified).index(name) for name in (
             "Download Windows portable startup evidence", "Download staged release assets",
-            "Verify complete release set", "Gate publication on final Windows portable ZIP evidence",
-            "Publish complete release",
+            "Verify complete release set", "Verify final Windows portable ZIP evidence",
         )]
         self.assertEqual(order, sorted(order))
-        evidence = published["Download Windows portable startup evidence"]
+        evidence = verified["Download Windows portable startup evidence"]
         self.assertIn("uses: actions/download-artifact@", evidence)
         self.assertIn("name: audit-windows-portable-startup\n          path: audit/windows-portable", evidence)
-        self.assertIn("path: dist/release", published["Download staged release assets"])
-        gate = published["Gate publication on final Windows portable ZIP evidence"]
+        self.assertIn("path: dist/release", verified["Download staged release assets"])
+        gate = verified["Verify final Windows portable ZIP evidence"]
         self.assertEqual(gate.strip(), "run: >-\n          python3 -X utf8 scripts/windows-installed-smoke.py portable-check\n"
                          "          --zip dist/release/Iris-windows.zip --evidence audit/windows-portable/windows-portable-startup.json")
-        for step in (evidence, published["Download staged release assets"], published["Publish complete release"]):
+        for step in (evidence, verified["Download staged release assets"], gate):
             self.assertNotRegex(step, r"(?m)^        (?:if|continue-on-error):")
 
 

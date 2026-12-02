@@ -1124,27 +1124,23 @@ class WorkflowContractTests(unittest.TestCase):
 
     def test_release_wires_parity_evidence_before_policy_gate(self):
         job = self.job_block(self.release, "parity-evidence")
-        for needle in ("    if: github.event_name == 'push'\n",
-                       "    needs: release-preflight\n",
+        for needle in ("    needs: release-preflight\n",
                        "    permissions:\n      contents: read\n",
                        "    uses: ./.github/workflows/parity-evidence.yml\n",
                        "      source_sha: ${{ needs.release-preflight.outputs.source_sha }}\n"):
             self.assertIn(needle, job)
-        publish = self.job_block(self.release, "publish")
-        self.assertIn(
-            "    needs: [release-preflight, package-macos, rehearse-macos-installer, "
-            "package-linux, package-windows, rehearse-windows-portable, parity-evidence]\n",
-            publish)
+        verifier = self.job_block(self.release, "verify-release")
+        self.assertIn("rehearse-windows-portable, parity-evidence]", verifier)
         self.assertIn("        run: python scripts/test-release-parity.py\n", self.release)
         self.assertIn("          pattern: parity-*\n          merge-multiple: true\n"
-                      "          path: audit/parity\n", publish)
-        gate = publish.split("      - name: Gate publication on paired parity evidence\n",
-                             1)[1].split("      - name: ", 1)[0]
+                      "          path: audit/parity\n", verifier)
+        parity_step = "      - name: Verify paired parity evidence\n"
+        gate = verifier.split(parity_step, 1)[1].split("      - name: ", 1)[0]
+        self.assertNotIn("        if:", gate)
         self.assertIn("--repo . --expected-sha \"$GITHUB_SHA\"", gate)
         self.assertIn("          audit/parity/linux.json audit/parity/macos.json "
                       "audit/parity/windows.json\n", gate)
-        self.assertLess(publish.index("      - name: Gate publication on paired parity evidence\n"),
-                        publish.index("      - name: Gate publication on release policy "))
+        self.assertLess(verifier.index(parity_step), verifier.index("      - name: Verify release policy "))
 
     def test_reusable_workflow_has_three_pinned_evidence_jobs(self):
         self.assertIn("on:\n  workflow_call:\n    inputs:\n      source_sha:\n", self.evidence)
