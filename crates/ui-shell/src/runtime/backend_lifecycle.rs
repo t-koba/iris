@@ -1103,6 +1103,142 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn webdav_uncached_upload_and_conditional_rename_use_decoded_names() {
+        use super::webdav_loopback::*;
+
+        const MOVE_ALLOWED: &str = "Allow: PROPFIND, MOVE\r\n";
+        let server = Loopback::new().await;
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = AppRuntime::initialize_in(temp.path());
+        let location = runtime.restore_webdav_account(
+            BackendId("webdav:loopback".into()),
+            "Test files".into(),
+            &format!("{}/team/", server.origin),
+            |id, base| {
+                let load = webdav_credential_loader(&id, |_| {
+                    Ok(WebDavSecret::new("synthetic".into(), "app-pass".into()))
+                });
+                let builder = reqwest::Client::builder()
+                    .no_proxy()
+                    .tls_certs_only([reqwest::Certificate::from_pem(TEST_CA).unwrap()]);
+                WebDavAdapter::with_credential_loader_for_test(id, base, load, builder)
+            },
+        );
+        let adapter = runtime.resolve_backend(Path::new(&location.path)).adapter;
+        let upload_path = Path::new(&location.path)
+            .join("nested %")
+            .join("child dir")
+            .join("100% report.txt");
+        let upload = runtime
+            .object_ref_for_display_path(&upload_path, false)
+            .unwrap();
+        assert_eq!(
+            upload.key.stable_id.0,
+            "nested%20%25/child%20dir/100%25%20report.txt"
+        );
+        assert_eq!(upload.display_path, "nested %/child dir/100% report.txt");
+        let upload_target = "/team/nested%20%25/child%20dir/100%25%20report.txt";
+        let mut stored = std::collections::HashMap::new();
+        let (_, ()) = bounded(
+            async {
+                adapter
+                    .write_object(
+                        &upload,
+                        b"synthetic upload".to_vec(),
+                        ConflictResolution::Fail,
+                    )
+                    .await
+                    .unwrap()
+            },
+            async {
+                let (mut socket, request) = server.accept(&format!("PUT {upload_target}")).await;
+                assert_eq!(request.target, upload_target);
+                assert_eq!(request.header("if-none-match"), Some("*"));
+                let payload = request.body(&mut socket).await;
+                stored.insert(request.target, payload);
+                response(&mut socket, 201, "", b"").await;
+            },
+        )
+        .await;
+        assert_eq!(
+            stored.get(upload_target).map(Vec::as_slice),
+            Some(&b"synthetic upload"[..])
+        );
+        let nested_path = Path::new(&location.path).join("nested %").join("child dir");
+        let nested_display = nested_path.to_string_lossy().to_string();
+        let guidance = runtime.backend_error_guidance();
+        let document = xml(&format!(
+            "{}{}",
+            resource("/team/nested%20%25/child%20dir/", COLLECTION),
+            resource(
+                "/team/nested%20%25/child%20dir/old%20%25%20source.txt",
+                "<resourcetype/>"
+            )
+        ));
+        let (entries, ()) = bounded(
+            async {
+                runtime
+                    .read_directory_entries(&nested_display, false, None, &guidance)
+                    .await
+                    .unwrap()
+            },
+            async {
+                let (mut socket, request) = server
+                    .accept("PROPFIND /team/nested%20%25/child%20dir/")
+                    .await;
+                assert_eq!(request.header("depth"), Some("1"));
+                request.body(&mut socket).await;
+                response(&mut socket, 207, "", document.as_bytes()).await;
+                let (mut socket, _) = server.accept("OPTIONS /team/").await;
+                response(&mut socket, 200, MOVE_ALLOWED, b"").await;
+            },
+        )
+        .await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "old % source.txt");
+        assert_eq!(
+            entries[0].object_ref.key.stable_id.0,
+            "nested%20%25/child%20dir/old%20%25%20source.txt"
+        );
+
+        let source_target = "/team/nested%20%25/child%20dir/old%20%25%20source.txt";
+        let destination_target = "/team/nested%20%25/child%20dir/new%20%25%20destination.txt";
+        let source_contents = b"synthetic rename source";
+        stored.insert(source_target.to_owned(), source_contents.to_vec());
+        let rename =
+            runtime.rename_object(&entries[0].object_ref, "new % destination.txt", &guidance);
+        bounded(
+            async {
+                rename.await.unwrap();
+            },
+            async {
+                let (mut socket, request) = server.accept(&format!("MOVE {source_target}")).await;
+                assert_eq!(request.target, source_target);
+                let destination = format!("{}{}", server.origin, destination_target);
+                assert_eq!(request.header("destination"), Some(destination.as_str()));
+                assert_eq!(request.header("overwrite"), Some("F"));
+                let stored_source = stored.remove(&request.target).expect("source exists");
+                assert!(stored
+                    .insert(destination_target.to_owned(), stored_source)
+                    .is_none());
+                response(&mut socket, 201, "", b"").await;
+            },
+        )
+        .await;
+        let renamed_path = nested_path.join("new % destination.txt");
+        assert_eq!(
+            runtime.stable_id_for_path(&renamed_path).0,
+            "nested%20%25/child%20dir/new%20%25%20destination.txt"
+        );
+        assert!(!stored.contains_key(source_target));
+        assert_eq!(
+            stored.get(destination_target).map(Vec::as_slice),
+            Some(source_contents.as_slice())
+        );
+        server.assert_idle().await;
+    }
+
     #[test]
     fn disconnect_only_removes_the_exact_saved_cloud_root_after_deleting_its_secret() {
         let temp = tempfile::tempdir().unwrap();

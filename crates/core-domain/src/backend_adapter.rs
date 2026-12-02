@@ -253,6 +253,15 @@ pub trait BackendAdapter: Send + Sync {
         options: CopyOptions,
     ) -> Result<OperationTicket, BackendError>;
 
+    /// Resolve an uncached slash-separated path of decoded names relative to backend root.
+    /// This is a display path, not a URL or encoded key; `None` leaves resolution to caller.
+    fn object_ref_for_relative_path(
+        &self,
+        _relative_path: &str,
+    ) -> Result<Option<ObjectRef>, BackendError> {
+        Ok(None)
+    }
+
     /// For path-addressed objects, construct the exact sibling key before a rename.
     /// `None` leaves destination resolution to the caller.
     fn rename_destination(

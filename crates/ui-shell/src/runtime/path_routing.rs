@@ -94,21 +94,44 @@ impl AppRuntime {
     ) -> Result<ObjectRef, String> {
         if self.parse_virtual_path(path).is_some() {
             let relative_path = self.relative_display_path(path, resolved)?;
-            let stable_id = if relative_path.is_empty() {
-                resolved.root_stable_id.clone()
-            } else {
-                self.known_remote_paths
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .get(&(resolved.backend_id.0.clone(), relative_path.clone()))
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        StableId(format!(
-                            "pending:{}:{}",
-                            resolved.backend_id.0, relative_path
-                        ))
-                    })
-            };
+            if relative_path.is_empty() {
+                return Ok(ObjectRef {
+                    local_path_is_lossy: false,
+                    key: ObjectKey {
+                        backend_id: resolved.backend_id.clone(),
+                        stable_id: resolved.root_stable_id.clone(),
+                    },
+                    parent_stable_id: None,
+                    display_path: relative_path,
+                });
+            }
+
+            let known_stable_id = self
+                .known_remote_paths
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&(resolved.backend_id.0.clone(), relative_path.clone()))
+                .cloned();
+            if known_stable_id.is_none() {
+                if let Some(mut object) = resolved
+                    .adapter
+                    .object_ref_for_relative_path(&relative_path)
+                    .map_err(|error| error.to_string())?
+                {
+                    if object.key.backend_id != resolved.backend_id {
+                        return Err("backend resolved a path for another backend".to_string());
+                    }
+                    object.display_path = relative_path;
+                    return Ok(object);
+                }
+            }
+
+            let stable_id = known_stable_id.unwrap_or_else(|| {
+                StableId(format!(
+                    "pending:{}:{}",
+                    resolved.backend_id.0, relative_path
+                ))
+            });
             let parent_stable_id =
                 parent_relative_display_path(&relative_path).and_then(|parent| {
                     if parent.is_empty() {

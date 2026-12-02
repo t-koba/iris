@@ -658,6 +658,13 @@ impl BackendAdapter for WebDavAdapter {
             .await
     }
 
+    fn object_ref_for_relative_path(
+        &self,
+        relative_path: &str,
+    ) -> Result<Option<ObjectRef>, BackendError> {
+        self.object(relative_path).map(Some)
+    }
+
     fn rename_destination(
         &self,
         source: &ObjectRef,

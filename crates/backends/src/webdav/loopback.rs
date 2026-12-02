@@ -16,6 +16,7 @@ pub(crate) const COLLECTION: &str = "<resourcetype><collection/></resourcetype>"
 pub(crate) type Socket = BufReader<TlsStream<TcpStream>>;
 
 pub(crate) struct Request {
+    pub(crate) target: String,
     headers: HashMap<String, String>,
 }
 
@@ -103,7 +104,13 @@ impl Loopback {
         let mut socket = BufReader::new(self.tls.accept(socket).await.unwrap());
         let mut line = String::new();
         socket.read_line(&mut line).await.unwrap();
+        let target = line
+            .split_whitespace()
+            .nth(1)
+            .expect("HTTP request target")
+            .to_owned();
         let mut request = Request {
+            target,
             headers: HashMap::new(),
         };
         loop {
@@ -119,6 +126,13 @@ impl Loopback {
                 .is_none());
         }
         assert_eq!(line.trim_end(), format!("{expected} HTTP/1.1"));
+        assert_eq!(
+            request.target,
+            expected
+                .split_whitespace()
+                .nth(1)
+                .expect("expected request target")
+        );
         (socket, request)
     }
 }
