@@ -355,16 +355,27 @@ class RuntimeContracts(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "system FFmpeg"):
                     module.check(root, output, 4096)
 
-    def test_ffmpeg_cve_scope_matches_the_pinned_8_1_3_changelog(self):
+    def test_ffmpeg_security_scope_records_813_backports_and_814_deferral(self):
         scope = module.POLICY["security_scope"]
-        readme = (ROOT / "packaging/linux/ffmpeg-README.md").read_text()
+        readme = (ROOT / "packaging/linux/ffmpeg-README.md").read_text(encoding="utf-8")
+        windows = (ROOT / "packaging/windows/ffmpeg-README.md").read_text(encoding="utf-8")
+        for text in (scope, readme, windows):
+            normalized = text.replace("\n", " ")
+            self.assertIn("n8.1.3 Changelog", normalized)
+            for cve in ("8461", "30999", "70628", "70629", "70630", "70631", "70632"):
+                self.assertIn("CVE-2026-" + cve, normalized)
+            self.assertNotIn("pinned 8.1.3 is in range", normalized)
         for text in (scope, readme):
-            self.assertIn("n8.1.3 Changelog", text)
-            for cve in ("70628", "70629", "70630", "70631", "70632"):
-                self.assertIn("CVE-2026-" + cve, text)
-            self.assertNotIn("pinned 8.1.3 is in range", text)
             self.assertIn("NVD/CVE CPE ranges describe upstream releases", text.replace("\n", " "))
             self.assertIn("Debian's tracker lists distribution versions", text.replace("\n", " "))
+        for text in (scope, readme, windows):
+            normalized = text.replace("\n", " ")
+            self.assertIn("n8.1.4 Changelog", normalized)
+            self.assertIn("Iris's video-thumbnail path", normalized)
+            self.assertIn("current release decision retains n8.1.3", normalized)
+            self.assertIn("accepts the unresolved residual risk", normalized)
+            self.assertIn("promotion is deferred", normalized)
+            self.assertIn("not establish that every entry is security-related", normalized)
         self.assertEqual(module.POLICY["version"], "8.1.3")
 
     def test_pinned_fetch_retries_are_bounded_and_configurable(self):

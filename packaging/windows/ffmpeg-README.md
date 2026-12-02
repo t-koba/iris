@@ -37,6 +37,29 @@ build inputs:
   The validation workflow verifies asset hash and release attestation before
   extracting the DLL.
 
+## FFmpeg security scope
+
+The upstream security page (https://ffmpeg.org/security.html) lists fixes for CVE-2026-8461 and CVE-2026-30999 in 8.1.2; the selected build pin is the later n8.1.3 release.
+
+The shared production source pin is n8.1.3 (libavcodec 62.28.103). Its upstream n8.1.3
+Changelog (https://github.com/FFmpeg/FFmpeg/blob/n8.1.3/Changelog) records the 8.1-branch
+backports for CVE-2026-70628 (DVB subtitle parser signed overflow), CVE-2026-70629 (RSCC
+uninitialized data), CVE-2026-70630 (Screenpresso short deflate output), CVE-2026-70631
+(TIFF short inflate output) and CVE-2026-70632 (CFHD transform-2 output width). The upstream
+n8.1.4 Changelog (https://github.com/FFmpeg/FFmpeg/blob/n8.1.4/Changelog) adds changes in
+components reached by Iris video previews, including odd-width/last-line and bounds handling
+in libswscale, H.264/H.265 parser or decoder checks, and MOV/container demux bounds or
+overflow handling. Iris's video-thumbnail path uses libavformat input, a video decoder, and
+swscale conversion to RGB24 in crates/thumb-preview/src/video.rs.
+
+This is a source-level applicability mapping; the changelog does not establish that every
+entry is security-related, a CVE, a severity, an affected input, or exploitability in a
+shipped binary. These additional 8.1.4 changes are not part of the selected 8.1.3 source.
+The current release decision retains n8.1.3 and accepts the unresolved residual risk for
+this release; promotion is deferred to a separate review. Untrusted media remains untrusted;
+malformed media must not be assumed safe. This is not proof of shipped-artifact equivalence
+or a broader security review.
+
 ## Notices and corresponding source
 
 The portable ZIP and the clean installer now carry the following flat files

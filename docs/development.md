@@ -43,6 +43,14 @@ IRIS_SNAPSHOT_UPDATE=1 cargo test -p iris-ui-shell --test integration_smoke
 
 ### FFmpeg 8.1.4 候補の検証
 
+現行リリースの製品ピンは FFmpeg 8.1.3 です。n8.1.3 の Changelog
+(https://github.com/FFmpeg/FFmpeg/blob/n8.1.3/Changelog) には、8.1 ブランチへの CVE 修正が記録されています。
+
+n8.1.4 の Changelog (https://github.com/FFmpeg/FFmpeg/blob/n8.1.4/Changelog) には、奇数幅・最終行の境界処理を含む libswscale、H.264/H.265 の parser/decoder、MOV などの demux 処理に追加変更があります。Iris の動画サムネイルは libavformat で入力し、動画 decoder を通して RGB24 へ swscale 変換します（`crates/thumb-preview/src/video.rs`）。このため変更の一部はソース上の到達経路に関係しますが、各変更が脆弱性であること、CVE や severity、特定入力での再現性、配布バイナリでの exploitability を示すものではありません。
+
+このリリースでは 8.1.3 のピンを維持し、n8.1.4 の該当変更は未取り込みの残余リスクとして受容します。
+8.1.4 への昇格は別の判断と検証で扱い、この比較だけでピンや通常の包装処理は変えません。壊れたメディアを安全とみなすものではなく、広範なセキュリティレビューの完了を示すものでもありません。
+
 検証対象の `mizu` ヘッドのリポジトリ直下に、改行を含まない `8.1.4` だけを書いた通常ファイル `ffmpeg-8.1.4-compatibility.request` を置き、`CI` をそのブランチで手動実行します。マーカーがなければ比較をスキップし、不正な内容やシンボリックリンクなら比較前に失敗します。検証後はマーカーを取り除きます。
 
 Linux x64、macOS、Windows x64 の `*-ffmpeg-compatibility` ジョブは、候補と出荷ピン `8.1.3` のソース署名・SHA-256 を検証し、別々の一時ディレクトリにビルドします。macOS と Windows はチェックアウトが手動実行の SHA と一致することも確認します。Windows は出荷用と同じ vcpkg ベースラインと LGPL の動的リンク用トリプレットを使い、出荷ワークフローとは別のジョブで比較します。Windows は PE インポートと実行中の DLL のパスを確認し、Linux と macOS は ELF または Mach-O の依存関係を確認します。
