@@ -1103,6 +1103,119 @@ mod tests {
         }
     }
 
+    fn restore_webdav_loopback(runtime: &AppRuntime, base_url: &str) -> CloudSidebarLocation {
+        runtime.restore_webdav_account(
+            BackendId("webdav:loopback".into()),
+            "Test files".into(),
+            base_url,
+            |id, base| {
+                let load = webdav_credential_loader(&id, |_| {
+                    Ok(WebDavSecret::new("synthetic".into(), "app-pass".into()))
+                });
+                let builder = reqwest::Client::builder().no_proxy().tls_certs_only([
+                    reqwest::Certificate::from_pem(webdav_loopback::TEST_CA).unwrap(),
+                ]);
+                WebDavAdapter::with_credential_loader_for_test(id, base, load, builder)
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn webdav_uncached_upload_preserves_listed_parent_wire_path() {
+        use super::webdav_loopback::*;
+
+        let server = Loopback::new().await;
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = AppRuntime::initialize_in(temp.path());
+        let location = restore_webdav_loopback(&runtime, &format!("{}/", server.origin));
+        let root = Path::new(&location.path);
+        let adapter = runtime.resolve_backend(root).adapter;
+        let guidance = runtime.backend_error_guidance();
+        let mut stored = Vec::new();
+
+        let cases = [
+            (
+                "",
+                "/",
+                "team:files",
+                "/team:files/",
+                "report.txt",
+                "/team:files/report.txt",
+            ),
+            (
+                "team:files",
+                "/team:files/",
+                "drafts %2F ready",
+                "/team:files/drafts%20%252F%20ready/",
+                "100% report.txt",
+                "/team:files/drafts%20%252F%20ready/100%25%20report.txt",
+            ),
+        ];
+        for (dir, dir_wire, parent_name, parent_wire, child_name, target) in cases {
+            let dir_path = root.join(dir);
+            let dir_display = dir_path.to_str().unwrap();
+            let parent_path = dir_path.join(parent_name);
+            let document = xml(&format!(
+                "{}{}",
+                resource(dir_wire, COLLECTION),
+                resource(parent_wire, COLLECTION),
+            ));
+            let (entries, ()) = bounded(
+                runtime.read_directory_entries(dir_display, false, None, &guidance),
+                async {
+                    let (mut socket, request) =
+                        server.accept(&format!("PROPFIND {dir_wire}")).await;
+                    assert_eq!(request.header("depth"), Some("1"));
+                    request.body(&mut socket).await;
+                    response(&mut socket, 207, "", document.as_bytes()).await;
+                    if dir.is_empty() {
+                        let (mut socket, _) = server.accept("OPTIONS /").await;
+                        response(&mut socket, 200, "Allow: PROPFIND, PUT\r\n", b"").await;
+                    }
+                },
+            )
+            .await;
+            let entries = entries.unwrap();
+            assert_eq!(entries.len(), 1);
+            assert!(entries[0].is_dir);
+            assert_eq!(Path::new(&entries[0].object_ref.display_path), parent_path);
+            let parent_id = runtime.stable_id_for_path(&parent_path);
+            assert_eq!(parent_id.0, parent_wire.trim_start_matches('/'));
+
+            let upload = runtime
+                .object_ref_for_display_path(&parent_path.join(child_name), false)
+                .unwrap();
+            assert_eq!(
+                upload.display_path,
+                [dir, parent_name, child_name]
+                    .join("/")
+                    .trim_start_matches('/')
+            );
+            let (result, ()) = bounded(
+                adapter.write_object(
+                    &upload,
+                    child_name.as_bytes().to_vec(),
+                    ConflictResolution::Fail,
+                ),
+                async {
+                    let (mut socket, request) = server.accept(&format!("PUT {target}")).await;
+                    assert_eq!(request.header("if-none-match"), Some("*"));
+                    let body = request.body(&mut socket).await;
+                    stored.push((request.target, body));
+                    response(&mut socket, 201, "", b"").await;
+                },
+            )
+            .await;
+            result.unwrap();
+            assert_eq!(upload.parent_stable_id, Some(parent_id));
+        }
+        assert_eq!(
+            stored,
+            cases.map(|(_, _, _, _, name, target)| (target.to_owned(), name.as_bytes().to_vec()))
+        );
+        server.assert_idle().await;
+    }
+
     #[tokio::test]
     async fn webdav_uncached_upload_and_conditional_rename_use_decoded_names() {
         use super::webdav_loopback::*;
@@ -1111,20 +1224,7 @@ mod tests {
         let server = Loopback::new().await;
         let temp = tempfile::tempdir().unwrap();
         let runtime = AppRuntime::initialize_in(temp.path());
-        let location = runtime.restore_webdav_account(
-            BackendId("webdav:loopback".into()),
-            "Test files".into(),
-            &format!("{}/team/", server.origin),
-            |id, base| {
-                let load = webdav_credential_loader(&id, |_| {
-                    Ok(WebDavSecret::new("synthetic".into(), "app-pass".into()))
-                });
-                let builder = reqwest::Client::builder()
-                    .no_proxy()
-                    .tls_certs_only([reqwest::Certificate::from_pem(TEST_CA).unwrap()]);
-                WebDavAdapter::with_credential_loader_for_test(id, base, load, builder)
-            },
-        );
+        let location = restore_webdav_loopback(&runtime, &format!("{}/team/", server.origin));
         let adapter = runtime.resolve_backend(Path::new(&location.path)).adapter;
         let upload_path = Path::new(&location.path)
             .join("nested %")

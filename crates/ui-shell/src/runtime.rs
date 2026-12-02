@@ -56,8 +56,8 @@ use iris_jobstore::repository::{PersistedJob, PersistedTask};
 use iris_jobstore::writer_task::JobStore;
 use iris_path_service::{
     expand_home_path, is_boot_volume_path, join_display_path, normalize_local_path,
-    normalize_relative_display_path, parent_relative_display_path, parse_pcloud_callback,
-    same_filesystem, sanitize_file_name, short_config_hash, url_encode_component,
+    normalize_relative_display_path, parse_pcloud_callback, same_filesystem, sanitize_file_name,
+    short_config_hash, url_encode_component,
 };
 use iris_platform_integration::default_app;
 use iris_platform_integration::mount::{

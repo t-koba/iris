@@ -253,6 +253,16 @@ pub trait BackendAdapter: Send + Sync {
         options: CopyOptions,
     ) -> Result<OperationTicket, BackendError>;
 
+    /// Construct a child reference from the known parent's exact identity and one decoded name.
+    /// `None` leaves resolution to the caller; this does not look up or create the child.
+    fn object_ref_for_child(
+        &self,
+        _parent: &ObjectRef,
+        _name: &str,
+    ) -> Result<Option<ObjectRef>, BackendError> {
+        Ok(None)
+    }
+
     /// Resolve an uncached slash-separated path of decoded names relative to backend root.
     /// This is a display path, not a URL or encoded key; `None` leaves resolution to caller.
     fn object_ref_for_relative_path(

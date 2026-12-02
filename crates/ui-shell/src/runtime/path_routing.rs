@@ -106,18 +106,61 @@ impl AppRuntime {
                 });
             }
 
-            let known_stable_id = self
-                .known_remote_paths
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .get(&(resolved.backend_id.0.clone(), relative_path.clone()))
-                .cloned();
+            let (parent_path, name) = relative_path
+                .rsplit_once('/')
+                .unwrap_or(("", &relative_path));
+            let (known_stable_id, parent_stable_id, parent_parent_stable_id) = {
+                let known = self
+                    .known_remote_paths
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let lookup = |path: &str| {
+                    known
+                        .get(&(resolved.backend_id.0.clone(), path.to_owned()))
+                        .cloned()
+                };
+                let parent_id = if parent_path.is_empty() {
+                    Some(resolved.root_stable_id.clone())
+                } else {
+                    lookup(parent_path)
+                };
+                let parent_parent_id = if parent_path.is_empty() {
+                    None
+                } else {
+                    let grandparent_path = parent_path
+                        .rsplit_once('/')
+                        .map_or("", |(grandparent, _)| grandparent);
+                    if grandparent_path.is_empty() {
+                        Some(resolved.root_stable_id.clone())
+                    } else {
+                        lookup(grandparent_path)
+                    }
+                };
+                (lookup(&relative_path), parent_id, parent_parent_id)
+            };
             if known_stable_id.is_none() {
-                if let Some(mut object) = resolved
-                    .adapter
-                    .object_ref_for_relative_path(&relative_path)
-                    .map_err(|error| error.to_string())?
-                {
+                let mut object = if let Some(stable_id) = &parent_stable_id {
+                    let parent = ObjectRef {
+                        local_path_is_lossy: false,
+                        key: ObjectKey {
+                            backend_id: resolved.backend_id.clone(),
+                            stable_id: stable_id.clone(),
+                        },
+                        parent_stable_id: parent_parent_stable_id.clone(),
+                        display_path: parent_path.to_owned(),
+                    };
+                    resolved.adapter.object_ref_for_child(&parent, name)
+                } else {
+                    Ok(None)
+                }
+                .map_err(|error| error.to_string())?;
+                if object.is_none() {
+                    object = resolved
+                        .adapter
+                        .object_ref_for_relative_path(&relative_path)
+                        .map_err(|error| error.to_string())?;
+                }
+                if let Some(mut object) = object {
                     if object.key.backend_id != resolved.backend_id {
                         return Err("backend resolved a path for another backend".to_string());
                     }
@@ -132,18 +175,6 @@ impl AppRuntime {
                     resolved.backend_id.0, relative_path
                 ))
             });
-            let parent_stable_id =
-                parent_relative_display_path(&relative_path).and_then(|parent| {
-                    if parent.is_empty() {
-                        Some(resolved.root_stable_id.clone())
-                    } else {
-                        self.known_remote_paths
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .get(&(resolved.backend_id.0.clone(), parent))
-                            .cloned()
-                    }
-                });
             return Ok(ObjectRef {
                 local_path_is_lossy: false,
                 key: ObjectKey {
