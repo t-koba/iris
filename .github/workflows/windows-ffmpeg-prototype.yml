@@ -128,6 +128,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          # Earlier target caches included the transient FFmpeg source checkout.
+          prefix-key: windows-ffmpeg-prototype-source-isolated-v1
           shared-key: windows-ffmpeg-prototype-cargo
 
       - name: Assert pinned Windows Server 2022 toolchain

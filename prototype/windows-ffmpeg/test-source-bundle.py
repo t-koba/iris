@@ -166,7 +166,7 @@ class BundleTests(unittest.TestCase):
             # A patched checkout must not leak into the pristine archive.
             (repo / "upstream.c").write_bytes(b"patched source\n")
             overlay_port = overlay / "portfile.cmake"
-            overlay_text = overlay_port.read_text().replace("vcpkg_from_github(", "vcpkg_from_git(")
+            overlay_text = overlay_port.read_text(encoding="utf-8").replace("vcpkg_from_github(", "vcpkg_from_git(")
             overlay_text = overlay_text.replace('"0004-dependencies.patch"', '"0004-dependencies-pinned.patch"')
             overlay_text = overlay_text.replace('0007-fix-lib-naming.patch', '0007-fix-lib-naming-pinned.patch')
             overlay_text = overlay_text.replace("0045-use-prebuilt-bin2c.patch", "0045-use-prebuilt-bin2c-pinned.patch")
@@ -205,7 +205,7 @@ class BundleTests(unittest.TestCase):
                 staged = root / "app-doc/ffmpeg-source-bundle"
                 bundle.stage(first, staged, expected)
                 self.assertEqual(expected, bundle.record(staged / "MANIFEST.json"))
-                manifest = json.loads((first / "MANIFEST.json").read_text())
+                manifest = json.loads((first / "MANIFEST.json").read_text(encoding="utf-8"))
                 self.assertIn("# retained inline comment", manifest["patches"]["baseline"]["block"])
                 self.assertEqual([Path(p).name for p in manifest["patches"]["baseline"]["ordered_files"]],
                                  ["z-first.patch", "0004-dependencies.patch", "0005-fix-nasm.patch",
@@ -336,11 +336,11 @@ class BundleTests(unittest.TestCase):
                 bundle.validate_adapted_patch(path, bundle.LIB_NAMING_PATCH)
 
     def test_mirror_pin_and_fetch_guards(self):
-        pins = json.loads((ROOT / "pins.json").read_text())["ffmpeg"]
+        pins = json.loads((ROOT / "pins.json").read_text(encoding="utf-8"))["ffmpeg"]
         self.assertEqual(pins["repository"], "https://github.com/FFmpeg/FFmpeg.git")
         self.assertEqual(pins["commit"], "db8537d8cc7962bd3d07254d6ceff21d888817d4")
-        build = (ROOT / "build-windows-ffmpeg-prototype.ps1").read_text()
-        overlay = (ROOT / "derive-ffmpeg-overlay.ps1").read_text()
+        build = (ROOT / "build-windows-ffmpeg-prototype.ps1").read_text(encoding="utf-8")
+        overlay = (ROOT / "derive-ffmpeg-overlay.ps1").read_text(encoding="utf-8")
         self.assertIn(f'if ($ffmpegRepo -ne "{pins["repository"]}") {{ throw', build)
         self.assertIn(f'if ($ffmpegCommit -ne "{pins["commit"]}") {{ throw', build)
         self.assertIn(f"$Repository -ne '{pins['repository']}'", overlay)
@@ -358,9 +358,9 @@ class BundleTests(unittest.TestCase):
         self.assertIn('if ($actual -ne $ffmpegCommit) { throw', build)
 
     def test_package_and_evidence_wiring(self):
-        build = (ROOT / "build-windows-ffmpeg-prototype.ps1").read_text()
-        stage = (ROOT / "stage-windows-prototype-app.ps1").read_text()
-        workflow = (ROOT.parent.parent / ".github/workflows/windows-ffmpeg-prototype.yml").read_text()
+        build = (ROOT / "build-windows-ffmpeg-prototype.ps1").read_text(encoding="utf-8")
+        stage = (ROOT / "stage-windows-prototype-app.ps1").read_text(encoding="utf-8")
+        workflow = (ROOT.parent.parent / ".github/workflows/windows-ffmpeg-prototype.yml").read_text(encoding="utf-8")
         self.assertLess(build.index('source-bundle.py") create'), build.index('& $vcpkgExe install'))
         self.assertIn('source_bundle_manifest = $sourceBundleRecord', build)
         self.assertIn('ffmpeg-dependency-patch.py") $adaptation.command', build)
@@ -385,7 +385,11 @@ class BundleTests(unittest.TestCase):
             self.assertNotIn(forbidden, workflow)
         self.assertIn('test-source-bundle.py', workflow)
         self.assertIn('test-ffmpeg-dependency-patch.py', workflow)
-        self.assertIn('Flags: recursesubdirs', (ROOT / "windows-prototype-installer.iss").read_text())
+        self.assertIn('$workDir = Join-Path ([System.IO.Path]::GetTempPath())', build)
+        self.assertIn('[Guid]::NewGuid().ToString("N")', build)
+        self.assertNotIn('Join-Path $evidenceDir "ffmpeg-source"', build)
+        self.assertIn('prefix-key: windows-ffmpeg-prototype-source-isolated-v1', workflow)
+        self.assertIn('Flags: recursesubdirs', (ROOT / "windows-prototype-installer.iss").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

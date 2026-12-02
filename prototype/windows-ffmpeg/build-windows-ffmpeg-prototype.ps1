@@ -159,9 +159,10 @@ if ($null -eq $baselineVersion) { $baselineVersion = $baselinePortManifest.'vers
 Write-Host "baseline ffmpeg port version: $baselineVersion (recorded only; build uses pinned commit $ffmpegCommit)"
 
 # Pin the exact FFmpeg source commit without trusting mutable refs.
-$workDir = Join-Path $evidenceDir "ffmpeg-source"
-if (Test-Path -LiteralPath $workDir) { Remove-Item -Recurse -Force -LiteralPath $workDir }
-New-Item -ItemType Directory -Force -Path $workDir | Out-Null
+# Keep the pinned source checkout outside Cargo's cached target tree. A
+# previous cache could restore this large repository and make cleanup flaky.
+$workDir = Join-Path ([System.IO.Path]::GetTempPath()) ("iris-ffmpeg-source-" + [Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $workDir | Out-Null
 git clone --no-checkout $ffmpegRepo $workDir
 if ($LASTEXITCODE -ne 0) { throw "FFmpeg clone failed" }
 Push-Location $workDir
