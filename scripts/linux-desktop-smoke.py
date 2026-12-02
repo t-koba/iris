@@ -147,18 +147,33 @@ def display_details(env):
             "width": int(size[1]), "height": int(size[2]), "depth": int(depth[1])}
 
 
+def matches_iris_title(title):
+    return title is not None and bool(re.match(IRIS_TITLE.encode(), title.removesuffix(b"\n")))
+
+
 def visible_windows(pid, env, timeout):
-    # On the dedicated display without a window manager, the app window is a
-    # root child. xdotool matches IsViewable, _NET_WM_PID and the Iris title.
-    result = subprocess.run(["xdotool", "search", "--onlyvisible", "--all", "--maxdepth", "1",
-                             "--pid", str(pid), "--name", IRIS_TITLE], env=env,
-                            timeout=timeout, text=True, stdin=subprocess.DEVNULL, capture_output=True)
+    # Search by visibility and process only. xdotool's combined name/PID
+    # search missed a window whose independent title and PID probes both match.
+    deadline = time.monotonic() + timeout
+    try:
+        result = subprocess.run(["xdotool", "search", "--onlyvisible", "--all", "--maxdepth", "1",
+                                 "--pid", str(pid)], env=env, timeout=timeout, text=True,
+                                stdin=subprocess.DEVNULL, capture_output=True)
+    except subprocess.TimeoutExpired:
+        return set()
     if result.returncode == 1 and not result.stderr and not result.stdout:
         return set()
     windows = result.stdout.split()
     require(result.returncode == 0 and windows and all(w.isascii() and w.isdecimal() for w in windows),
             "could not query visible Iris X11 windows")
-    return set(windows)
+    matches = set()
+    for window in windows:
+        if cancelled is not None or time.monotonic() >= deadline:
+            break
+        title = x11_probe(("xdotool", "getwindowname", window), env, deadline)
+        if matches_iris_title(title):
+            matches.add(window)
+    return matches
 
 
 def x11_probe(command, env, deadline):
@@ -233,7 +248,7 @@ def x11_timeout_diagnostic(pid, env):
             # is still unreaped. The property is advisory, not proof of ownership.
             with suppress(OSError):
                 same_group = os.getpgid(advertised_pid) == pid
-        title_matches = None if title is None else bool(re.match(IRIS_TITLE.encode(), title.removesuffix(b"\n")))
+        title_matches = None if title is None else matches_iris_title(title)
         snapshot["windows"].append({
             "id": wid,
             "title_matches": title_matches,

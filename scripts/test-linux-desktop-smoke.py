@@ -77,6 +77,7 @@ class StartupTest(unittest.TestCase):
         self.profiles = []
         self.children = []
         self.window_ids = lambda: "42\n"
+        self.window_title = "Iris — sample\n"
         self.x11_outputs = {("xwininfo", "-root", "-children"): X11_TREE + "     0 children.\n"}
         self.enterContext(patch.object(tempfile, "tempdir", str(self.scratch)))
         self.enterContext(patch.dict(os.environ, {"DISPLAY": ":99",
@@ -90,8 +91,12 @@ class StartupTest(unittest.TestCase):
         def launch(args, **kwargs):
             if args[0] in ("xwininfo", "xdotool", "xprop"):
                 self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
+                output = self.x11_outputs.get(tuple(args))
+                if output is None and args[:2] == ("xdotool", "getwindowname"):
+                    output = self.window_title
+                self.assertIsNotNone(output, args)
                 return real_popen(["/bin/sh", "-c", 'printf "%s" "$1"; printf "%s" "$2" >&2',
-                                   "probe", self.x11_outputs[tuple(args)], PRIVATE_PATH], **kwargs)
+                                   "probe", output, PRIVATE_PATH], **kwargs)
             binary = Path(args[0])
             if binary == Path("/usr/bin/Iris"):
                 args = [self.installed_fixture, *args[1:]]
@@ -115,13 +120,13 @@ class StartupTest(unittest.TestCase):
 
     def xdotool(self, command, *, env, timeout, **_):
         self.assertEqual(command, ["xdotool", "search", "--onlyvisible", "--all", "--maxdepth", "1",
-                                   "--pid", str(self.children[-1]), "--name", r"^Iris($| — )"])
+                                   "--pid", str(self.children[-1])])
         self.assertGreater(timeout, 0)
         self.assertLessEqual(timeout, 2)
         marker = Path(env["HOME"]) / "ready"
         ids = self.window_ids() if marker.is_file() else ""
         if marker.is_file():
-            self.assertEqual(marker.read_text(), command[-3])
+            self.assertEqual(marker.read_text(), command[-1])
         return subprocess.CompletedProcess(command, 0 if ids else 1, ids, "")
 
     def make_archive(self, binary=FIXTURE, extra=()):
@@ -167,6 +172,15 @@ class StartupTest(unittest.TestCase):
             self.assertEqual(launch["display"], {"server": "Xvfb", "display": ":99", "screen": 0,
                                                 "width": 1280, "height": 800, "depth": 24})
         self.assertEqual(len(set(self.profiles)), 2)
+
+    def test_pid_matched_visible_window_still_requires_the_iris_title(self):
+        self.make_archive()
+        self.window_ids = lambda: "42\n"
+        self.window_title = "Another window\n"
+        ok, report = self.run_phase(timeout=0.65)
+        self.assertFalse(ok, report)
+        self.assertEqual(report["launches"]["appdir"]["detail"],
+                         "timed out waiting for a sustained visible Iris window")
 
     def test_same_size_artifact_change_rejected_before_installed_launch(self):
         self.make_archive()
