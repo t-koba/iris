@@ -253,6 +253,16 @@ pub trait BackendAdapter: Send + Sync {
         options: CopyOptions,
     ) -> Result<OperationTicket, BackendError>;
 
+    /// For path-addressed objects, construct the exact sibling key before a rename.
+    /// `None` leaves destination resolution to the caller.
+    fn rename_destination(
+        &self,
+        _source: &ObjectRef,
+        _name: &str,
+    ) -> Result<Option<ObjectRef>, BackendError> {
+        Ok(None)
+    }
+
     async fn move_object(
         &self,
         src: &ObjectRef,

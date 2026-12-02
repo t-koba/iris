@@ -5,6 +5,9 @@ edition = "2021"
 description = "Storage backends for Iris: local file system, SMB, S3, pCloud and WebDAV."
 publish = false
 
+[features]
+webdav-test-support = []
+
 [dependencies]
 iris-core-domain = { workspace = true }
 iris-path-service = { workspace = true }

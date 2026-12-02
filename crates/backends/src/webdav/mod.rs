@@ -1,5 +1,7 @@
 //! In-memory, HTTPS-only WebDAV connection scoped to one collection.
 
+#[cfg(test)]
+mod loopback;
 mod multistatus;
 mod path;
 mod stream;
@@ -117,7 +119,7 @@ pub struct WebDavLimits {
     pub max_multistatus_elements: usize,
     /// Total PROPFIND request budget, including the body (default 60 s).
     pub propfind_timeout: Duration,
-    /// Connection and response read idle timeout (default 30 s); not a total transfer deadline.
+    /// Connect/read idle timeout and total OPTIONS budget (default 30 s), not a transfer deadline.
     pub idle_timeout: Duration,
 }
 
@@ -147,6 +149,7 @@ pub struct WebDavAdapter {
     client: Client,
     limits: WebDavLimits,
     observed: AtomicU8,
+    options_probed: OnceCell<()>,
     next_ticket: AtomicU64,
 }
 
@@ -184,6 +187,26 @@ impl WebDavAdapter {
         base: WebDavBaseUrl,
         load: impl Fn() -> Result<WebDavCredentials, BackendError> + Send + Sync + 'static,
     ) -> Result<Self, BackendError> {
+        Self::build_with_credential_loader(backend_id, base, load, Client::builder())
+    }
+
+    #[cfg(feature = "webdav-test-support")]
+    #[doc(hidden)]
+    pub fn with_credential_loader_for_test(
+        backend_id: BackendId,
+        base: WebDavBaseUrl,
+        load: impl Fn() -> Result<WebDavCredentials, BackendError> + Send + Sync + 'static,
+        builder: ClientBuilder,
+    ) -> Result<Self, BackendError> {
+        Self::build_with_credential_loader(backend_id, base, load, builder)
+    }
+
+    fn build_with_credential_loader(
+        backend_id: BackendId,
+        base: WebDavBaseUrl,
+        load: impl Fn() -> Result<WebDavCredentials, BackendError> + Send + Sync + 'static,
+        builder: ClientBuilder,
+    ) -> Result<Self, BackendError> {
         Self::build(
             backend_id,
             base,
@@ -192,7 +215,7 @@ impl WebDavAdapter {
                 cached: OnceCell::new(),
             },
             WebDavLimits::default(),
-            Client::builder(),
+            builder,
         )
     }
 
@@ -232,6 +255,7 @@ impl WebDavAdapter {
             client,
             limits,
             observed: AtomicU8::new(0),
+            options_probed: OnceCell::new(),
             next_ticket: AtomicU64::new(1),
         })
     }
@@ -349,6 +373,61 @@ impl WebDavAdapter {
         Ok((own, children))
     }
 
+    async fn discover_options(&self) -> Result<(), BackendError> {
+        // Keep a conclusive result for the session; retry failed probes on a later access.
+        self.options_probed
+            .get_or_try_init(|| self.probe_options())
+            .await?;
+        Ok(())
+    }
+
+    async fn probe_options(&self) -> Result<(), BackendError> {
+        let response = self
+            .request("OPTIONS", &DavPath::default())
+            .await?
+            .timeout(self.limits.idle_timeout)
+            .send()
+            .await
+            .map_err(transport_error)?;
+        match response.status() {
+            StatusCode::OK | StatusCode::NO_CONTENT => {
+                let mut flags = 0;
+                if tokens(&response, header::ALLOW).any(|v| v == "MOVE") {
+                    flags |= MOVE;
+                }
+                if tokens(&response, header::ALLOW).any(|v| v == "COPY") {
+                    flags |= COPY;
+                }
+                if stream::advertises_ranges(&response) {
+                    flags |= RANGE;
+                }
+                self.observed.fetch_or(flags, Relaxed);
+            }
+            StatusCode::FORBIDDEN
+            | StatusCode::METHOD_NOT_ALLOWED
+            | StatusCode::NOT_IMPLEMENTED => {}
+            status => {
+                let root = self.make_object(&DavPath::default());
+                return Err(status_error(status, &root, "OPTIONS"));
+            }
+        }
+        Ok(())
+    }
+
+    async fn propfind_for_access(
+        &self,
+        object: &ObjectRef,
+        listing: bool,
+    ) -> Result<Propfind, BackendError> {
+        let result = self.propfind(object, listing).await?;
+        if matches!(self.credentials, CredentialSource::Lazy { .. }) {
+            // Restored connections don't run connect at startup. Probe only after a
+            // successful access, and don't discard it if optional discovery fails.
+            let _ = self.discover_options().await;
+        }
+        Ok(result)
+    }
+
     fn ticket(&self, kind: OperationKind) -> OperationTicket {
         OperationTicket {
             id: TicketId(self.next_ticket.fetch_add(1, Relaxed)),
@@ -442,34 +521,10 @@ impl WebDavAdapter {
 impl BackendAdapter for WebDavAdapter {
     async fn connect(&self) -> Result<BackendSession, BackendError> {
         let root = self.object("")?;
-        if !self.stat(&root).await?.is_dir {
+        if !self.propfind(&root, false).await?.0.is_dir {
             return Err(invalid_data("WebDAV base URL is not a collection"));
         }
-        let response = self
-            .request("OPTIONS", &DavPath::default())
-            .await?
-            .send()
-            .await
-            .map_err(transport_error)?;
-        match response.status() {
-            StatusCode::OK | StatusCode::NO_CONTENT => {
-                let mut flags = 0;
-                if tokens(&response, header::ALLOW).any(|v| v == "MOVE") {
-                    flags |= MOVE;
-                }
-                if tokens(&response, header::ALLOW).any(|v| v == "COPY") {
-                    flags |= COPY;
-                }
-                if stream::advertises_ranges(&response) {
-                    flags |= RANGE;
-                }
-                self.observed.fetch_or(flags, Relaxed);
-            }
-            StatusCode::FORBIDDEN
-            | StatusCode::METHOD_NOT_ALLOWED
-            | StatusCode::NOT_IMPLEMENTED => {}
-            status => return Err(status_error(status, &root, "OPTIONS")),
-        }
+        self.discover_options().await?;
         Ok(BackendSession {
             backend_id: self.backend_id.clone(),
             display_name: "WebDAV".to_owned(),
@@ -486,7 +541,7 @@ impl BackendAdapter for WebDavAdapter {
                 operation: "WebDAV listing cursors",
             });
         }
-        let (_, children) = self.propfind(dir, true).await?;
+        let (_, children) = self.propfind_for_access(dir, true).await?;
         let entries = children
             .into_iter()
             .map(|(path, meta)| {
@@ -513,7 +568,7 @@ impl BackendAdapter for WebDavAdapter {
     }
 
     async fn stat(&self, object: &ObjectRef) -> Result<MetadataResult, BackendError> {
-        Ok(self.propfind(object, false).await?.0)
+        Ok(self.propfind_for_access(object, false).await?.0)
     }
 
     async fn read(
@@ -601,6 +656,19 @@ impl BackendAdapter for WebDavAdapter {
     ) -> Result<OperationTicket, BackendError> {
         self.relocate(src, dst, options.on_conflict, OperationKind::Copy)
             .await
+    }
+
+    fn rename_destination(
+        &self,
+        source: &ObjectRef,
+        name: &str,
+    ) -> Result<Option<ObjectRef>, BackendError> {
+        let mut path = self.mutable_path(source)?;
+        path.segments.pop();
+        path.segments.push(
+            Segment::from_name(name).ok_or_else(|| invalid_input("invalid WebDAV child name"))?,
+        );
+        Ok(Some(self.make_object(&path)))
     }
 
     async fn move_object(

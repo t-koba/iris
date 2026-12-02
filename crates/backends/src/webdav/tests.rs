@@ -1,62 +1,15 @@
+use super::loopback::*;
 use super::*;
 use futures_util::FutureExt;
-use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use std::{collections::HashMap, future::Future, net::Ipv4Addr, sync::Arc, time::SystemTime};
+use std::{future::Future, net::Ipv4Addr, sync::Arc, time::SystemTime};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    time::timeout,
 };
-use tokio_rustls::{server::TlsStream, TlsAcceptor};
 
-const DEADLINE: Duration = Duration::from_secs(10);
-const TEST_CA: &[u8] = include_bytes!("fixtures/test-ca.pem");
 const FILE_PROPS: &str = r#"<resourcetype/><getcontentlength>5</getcontentlength>
     <getlastmodified>Tue, 15 Nov 1994 08:12:31 GMT</getlastmodified><getcontenttype>text/plain</getcontenttype>
     <getetag>&quot;synthetic&quot;</getetag>"#;
-const COLLECTION: &str = "<resourcetype><collection/></resourcetype>";
-
-type Socket = BufReader<TlsStream<TcpStream>>;
-
-struct Request {
-    line: String,
-    headers: HashMap<String, String>,
-}
-
-impl Request {
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers.get(name).map(String::as_str)
-    }
-
-    async fn body(&self, socket: &mut Socket) -> Vec<u8> {
-        if self.header("transfer-encoding") == Some("chunked") {
-            let mut body = Vec::new();
-            loop {
-                let mut line = String::new();
-                socket.read_line(&mut line).await.unwrap();
-                let count = usize::from_str_radix(line.trim(), 16).unwrap();
-                let start = body.len();
-                body.resize(start + count, 0);
-                socket.read_exact(&mut body[start..]).await.unwrap();
-                let mut end = [0; 2];
-                socket.read_exact(&mut end).await.unwrap();
-                assert_eq!(&end, b"\r\n");
-                if count == 0 {
-                    return body;
-                }
-            }
-        }
-        let mut body = vec![
-            0;
-            self.header("content-length")
-                .unwrap_or("0")
-                .parse()
-                .unwrap()
-        ];
-        socket.read_exact(&mut body).await.unwrap();
-        body
-    }
-}
 
 #[tokio::test]
 async fn lazy_credentials_retry_then_cache_success_before_sending() {
@@ -99,9 +52,7 @@ async fn lazy_credentials_retry_then_cache_success_before_sending() {
 
 struct Fixture {
     dav: WebDavAdapter,
-    listener: TcpListener,
-    tls: TlsAcceptor,
-    origin: String,
+    server: Loopback,
     auth: &'static str,
 }
 
@@ -110,15 +61,16 @@ impl Fixture {
         Self::new_with_builder(
             limits,
             basic,
-            Client::builder().tls_certs_only([reqwest::Certificate::from_pem(TEST_CA).unwrap()]),
+            Client::builder()
+                .no_proxy()
+                .tls_certs_only([reqwest::Certificate::from_pem(TEST_CA).unwrap()]),
         )
         .await
     }
 
     async fn new_with_builder(limits: WebDavLimits, basic: bool, builder: ClientBuilder) -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let origin = format!("https://{}", listener.local_addr().unwrap());
-        let base = WebDavBaseUrl::parse(&format!("{origin}/d%61v%20root")).unwrap();
+        let server = Loopback::new().await;
+        let base = WebDavBaseUrl::parse(&format!("{}/d%61v%20root", server.origin)).unwrap();
         let (credentials, auth) = if basic {
             (
                 WebDavCredentials::basic("synthetic", "app-pass").unwrap(),
@@ -143,56 +95,11 @@ impl Fixture {
             builder,
         )
         .unwrap();
-        // Fixture-only Ed25519 key: PKCS#8 prefix followed by the public, fixed seed 0x2a × 32.
-        let mut key = vec![
-            0x30, 0x2e, 0x02, 0x01, 0, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
-            0x20,
-        ];
-        key.extend([42; 32]);
-        let leaf = CertificateDer::from_pem_slice(include_bytes!("fixtures/loopback.pem")).unwrap();
-        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![leaf],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
-        )
-        .unwrap();
-        Self {
-            dav,
-            listener,
-            tls: TlsAcceptor::from(Arc::new(tls)),
-            origin,
-            auth,
-        }
+        Self { dav, server, auth }
     }
 
     async fn accept(&self, expected: &str) -> (Socket, Request) {
-        let (socket, addr) = self.listener.accept().await.unwrap();
-        assert!(addr.ip().is_loopback());
-        let mut socket = BufReader::new(self.tls.accept(socket).await.unwrap());
-        let mut line = String::new();
-        socket.read_line(&mut line).await.unwrap();
-        let mut request = Request {
-            line,
-            headers: HashMap::new(),
-        };
-        loop {
-            let mut line = String::new();
-            assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
-            if line == "\r\n" {
-                break;
-            }
-            let (name, value) = line.split_once(':').unwrap();
-            assert!(request
-                .headers
-                .insert(name.to_ascii_lowercase(), value.trim().into())
-                .is_none());
-        }
-        assert_eq!(request.line.trim_end(), format!("{expected} HTTP/1.1"));
+        let (socket, request) = self.server.accept(expected).await;
         assert_eq!(request.header("authorization"), Some(self.auth));
         assert_eq!(request.header("accept-encoding"), Some("identity"));
         (socket, request)
@@ -215,26 +122,6 @@ impl Fixture {
         .await;
         (result, request, payload)
     }
-
-    fn no_pending_request(&self) {
-        assert!(self.listener.accept().now_or_never().is_none());
-    }
-}
-
-async fn bounded<A, B>(a: impl Future<Output = A>, b: impl Future<Output = B>) -> (A, B) {
-    timeout(DEADLINE, async { tokio::join!(a, b) })
-        .await
-        .expect("loopback exchange timed out")
-}
-
-async fn response(socket: &mut Socket, status: u16, headers: &str, body: &[u8]) {
-    let response = format!(
-        "HTTP/1.1 {status} Test\r\nConnection: close\r\n{headers}Content-Length: {}\r\n\r\n",
-        body.len()
-    );
-    socket.write_all(response.as_bytes()).await.unwrap();
-    socket.write_all(body).await.unwrap();
-    socket.shutdown().await.unwrap();
 }
 
 async fn chunked(socket: &mut Socket, status: u16, headers: &str, body: &[u8]) {
@@ -243,16 +130,6 @@ async fn chunked(socket: &mut Socket, status: u16, headers: &str, body: &[u8]) {
     wire.extend_from_slice(b"\r\n0\r\n\r\n");
     socket.write_all(&wire).await.unwrap();
     socket.shutdown().await.unwrap();
-}
-
-fn resource(href: &str, props: &str) -> String {
-    format!("<response><href>{href}</href><propstat><prop>{props}</prop><status>HTTP/1.1 200 OK</status></propstat></response>")
-}
-
-fn xml(responses: &str) -> String {
-    format!(
-        r#"<?xml version="1.0" encoding="utf-8"?><multistatus xmlns="DAV:">{responses}</multistatus>"#
-    )
 }
 
 #[tokio::test]
@@ -286,7 +163,7 @@ async fn connects_lists_and_stats_with_depth_checked_metadata_and_exact_paths() 
     );
 
     let wire_name = "caf%C3%A9%20%25%3F%23&amp;name";
-    let href = format!("{}/dav%20root/{wire_name}", f.origin);
+    let href = format!("{}/dav%20root/{wire_name}", f.server.origin);
     let optional_missing =
         "<propstat><prop><getetag/></prop><status>HTTP/1.1 404 Not Found</status></propstat>";
     let doc = xml(&format!(
@@ -347,7 +224,7 @@ async fn connects_lists_and_stats_with_depth_checked_metadata_and_exact_paths() 
             .await,
         Err(BackendError::Unsupported { .. })
     ));
-    f.no_pending_request();
+    f.server.assert_idle().await;
 }
 
 #[tokio::test]
@@ -467,7 +344,7 @@ async fn reads_full_and_partial_content_without_falling_back_or_accepting_wrong_
     ] {
         assert!(f.dav.read(&object, Some(range)).await.is_err());
     }
-    f.no_pending_request();
+    f.server.assert_idle().await;
 }
 
 #[tokio::test]
@@ -541,7 +418,7 @@ async fn put_streams_before_eof_and_handles_unknown_and_incorrect_lengths() {
         .write_from_reader(&dst, Box::pin(&b"x"[..]), Some(0), ConflictResolution::Fail)
         .await
         .is_err());
-    f.no_pending_request();
+    f.server.assert_idle().await;
     // A success response is not proof that the streaming source reached EOF.
     let (_writer, reader) = tokio::io::duplex(16);
     let (put, ()) = bounded(
@@ -565,8 +442,8 @@ async fn put_streams_before_eof_and_handles_unknown_and_incorrect_lengths() {
                 ConflictResolution::Fail,
             ),
             async {
-                let (socket, _) = f.listener.accept().await.unwrap();
-                let mut socket = f.tls.accept(socket).await.unwrap();
+                let (socket, _) = f.server.listener.accept().await.unwrap();
+                let mut socket = f.server.tls.accept(socket).await.unwrap();
                 let _ = socket.read_to_end(&mut Vec::new()).await;
             },
         )
@@ -674,7 +551,7 @@ async fn mutations_bind_conflict_policy_to_the_request_and_report_method_errors(
     assert!(matches!(copied.unwrap().kind, OperationKind::Copy));
     assert_eq!(
         req.header("destination"),
-        Some(format!("{}/dav%20root/new%20%23", f.origin).as_str())
+        Some(format!("{}/dav%20root/new%20%23", f.server.origin).as_str())
     );
     assert_eq!(req.header("overwrite"), Some("F"));
     assert!(f.dav.capabilities().can_server_side_copy);
@@ -782,7 +659,7 @@ async fn mutations_bind_conflict_policy_to_the_request_and_report_method_errors(
         .await
         .is_err());
     assert!(f.dav.mkdir(&root, "../other").await.is_err());
-    f.no_pending_request();
+    f.server.assert_idle().await;
 }
 
 #[tokio::test]
@@ -902,7 +779,7 @@ async fn configured_https_proxy_tunnels_authenticated_requests_to_the_origin() {
         .tls_certs_only([reqwest::Certificate::from_pem(TEST_CA).unwrap()])
         .proxy(reqwest::Proxy::https(&proxy_url).unwrap());
     let f = Fixture::new_with_builder(WebDavLimits::default(), true, builder).await;
-    let origin_address = f.listener.local_addr().unwrap();
+    let origin_address = f.server.listener.local_addr().unwrap();
     let (request_tx, request_rx) = tokio::sync::oneshot::channel();
     let proxy = tokio::spawn(async move {
         let (mut client, address) = proxy_listener.accept().await.unwrap();
@@ -992,7 +869,7 @@ async fn redirects_do_not_replay_requests_or_leak_credentials() {
         assert!(!message.contains("synthetic-test-token"));
         assert!(!message.contains("redirected"));
     }
-    f.no_pending_request();
+    f.server.assert_idle().await;
     assert!(target.accept().now_or_never().is_none());
 }
 
@@ -1035,7 +912,7 @@ async fn rejects_invalid_input_and_maps_auth_permission_and_quota_errors() {
     forged.key.stable_id = StableId("file".into());
     forged.key.backend_id = BackendId("a-different-connection".into());
     assert!(f.dav.read(&forged, None).await.is_err());
-    f.no_pending_request();
+    f.server.assert_idle().await;
 
     let object = f.dav.object("file").unwrap();
     let denied = f

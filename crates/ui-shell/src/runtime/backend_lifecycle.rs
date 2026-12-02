@@ -600,8 +600,11 @@ impl AppRuntime {
             } => {
                 let backend_id = BackendId(backend_id);
                 Ok(
-                    self.restore_webdav_account(backend_id, display_name, &base_url, |id| {
-                        CredentialManager::new().load_webdav_secret(id)
+                    self.restore_webdav_account(backend_id, display_name, &base_url, |id, base| {
+                        let load = webdav_credential_loader(&id, |id| {
+                            CredentialManager::new().load_webdav_secret(id)
+                        });
+                        WebDavAdapter::with_credential_loader(id, base, load)
                     }),
                 )
             }
@@ -645,7 +648,7 @@ impl AppRuntime {
         backend_id: BackendId,
         display_name: String,
         base_url: &str,
-        load_secret: impl Fn(&str) -> Result<WebDavSecret, CredentialError> + Send + Sync + 'static,
+        build: impl FnOnce(BackendId, WebDavBaseUrl) -> Result<WebDavAdapter, BackendError>,
     ) -> CloudSidebarLocation {
         // The watcher also sees our own save; don't discard the verified live session.
         let registered = self
@@ -654,14 +657,7 @@ impl AppRuntime {
             .unwrap_or_else(|error| error.into_inner())
             .get(&backend_id)
             .is_some();
-        let build_adapter = || {
-            let base = WebDavBaseUrl::parse(base_url).ok()?;
-            let credential_id = backend_id.0.clone();
-            WebDavAdapter::with_credential_loader(backend_id.clone(), base, move || {
-                stored_webdav_credentials(load_secret(&credential_id))
-            })
-            .ok()
-        };
+        let build_adapter = || build(backend_id.clone(), WebDavBaseUrl::parse(base_url).ok()?).ok();
         if let Some(adapter) = (!registered).then(build_adapter).flatten() {
             return self.register_webdav_backend(backend_id, display_name, adapter);
         }
@@ -831,6 +827,14 @@ impl AppRuntime {
     }
 }
 
+fn webdav_credential_loader(
+    id: &BackendId,
+    load_secret: impl Fn(&str) -> Result<WebDavSecret, CredentialError> + Send + Sync + 'static,
+) -> impl Fn() -> Result<WebDavCredentials, BackendError> + Send + Sync + 'static {
+    let credential_id = id.0.clone();
+    move || stored_webdav_credentials(load_secret(&credential_id))
+}
+
 fn stored_webdav_credentials(
     secret: Result<WebDavSecret, CredentialError>,
 ) -> Result<WebDavCredentials, BackendError> {
@@ -859,6 +863,10 @@ fn stored_webdav_credentials(
         .into_parts();
     WebDavCredentials::basic(&username, &password).map_err(|_| repair_required())
 }
+
+#[cfg(test)]
+#[path = "../../../backends/src/webdav/loopback.rs"]
+mod webdav_loopback;
 
 #[cfg(test)]
 mod tests {
@@ -926,10 +934,13 @@ mod tests {
         };
         let backend_id = BackendId(backend_id);
         let calls = Arc::new(AtomicU64::new(0));
-        let location =
-            runtime.restore_webdav_account(backend_id.clone(), display_name, &base_url, {
+        let location = runtime.restore_webdav_account(
+            backend_id.clone(),
+            display_name,
+            &base_url,
+            |id, base| {
                 let calls = Arc::clone(&calls);
-                move |id| {
+                let load = webdav_credential_loader(&id, move |id| {
                     assert_eq!(id, "webdav:stable-id");
                     match calls.fetch_add(1, Ordering::Relaxed) {
                         0 | 1 => Err(CredentialError::StoreUnavailable {
@@ -946,8 +957,10 @@ mod tests {
                         5 => Err(CredentialError::NotFound { key: id.into() }),
                         _ => panic!("unexpected credential load"),
                     }
-                }
-            });
+                });
+                WebDavAdapter::with_credential_loader(id, base, load)
+            },
+        );
         assert_eq!(location.name, "Work files");
         let root = Path::new(&location.path);
         assert_eq!(root, virtual_root_path(&backend_id));
@@ -988,6 +1001,108 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn webdav_restored_listing_discovers_conditional_rename() {
+        use super::webdav_loopback::*;
+
+        const MOVE_ALLOWED: &str = "Allow: PROPFIND, MOVE, COPY\r\nAccept-Ranges: bytes\r\n";
+        for (options_status, allow, move_status) in [
+            (200, MOVE_ALLOWED, Some(201)),
+            (200, MOVE_ALLOWED, Some(405)),
+            (200, "Allow: PROPFIND\r\n", None),
+            (503, MOVE_ALLOWED, None),
+        ] {
+            let server = Loopback::new().await;
+            let temp = tempfile::tempdir().unwrap();
+            let runtime = AppRuntime::initialize_in(temp.path());
+            let loads = Arc::new(AtomicU64::new(0));
+            let location = runtime.restore_webdav_account(
+                BackendId("webdav:loopback".into()),
+                "Test files".into(),
+                &format!("{}/team/", server.origin),
+                |id, base| {
+                    let loads = Arc::clone(&loads);
+                    let load = webdav_credential_loader(&id, move |id| {
+                        assert_eq!(id, "webdav:loopback");
+                        loads.fetch_add(1, Ordering::Relaxed);
+                        Ok(WebDavSecret::new("synthetic".into(), "app-pass".into()))
+                    });
+                    let builder = reqwest::Client::builder()
+                        .no_proxy()
+                        .tls_certs_only([reqwest::Certificate::from_pem(TEST_CA).unwrap()]);
+                    WebDavAdapter::with_credential_loader_for_test(id, base, load, builder)
+                },
+            );
+            let adapter = runtime.resolve_backend(Path::new(&location.path)).adapter;
+            assert!(!adapter.capabilities().can_rename);
+            assert_eq!(loads.load(Ordering::Relaxed), 0);
+            server.assert_idle().await;
+
+            let guidance = runtime.backend_error_guidance();
+            let document = xml(&format!(
+                "{}{}",
+                resource("/team/", COLLECTION),
+                resource("/team/old.txt", "<resourcetype/>")
+            ));
+            let (entries, ()) = bounded(
+                async {
+                    runtime
+                        .read_directory_entries(&location.path, false, None, &guidance)
+                        .await
+                        .unwrap()
+                },
+                async {
+                    let (mut socket, request) = server.accept("PROPFIND /team/").await;
+                    assert_eq!(request.header("depth"), Some("1"));
+                    request.body(&mut socket).await;
+                    response(&mut socket, 207, "", document.as_bytes()).await;
+                    let (mut socket, _) = server.accept("OPTIONS /team/").await;
+                    response(&mut socket, options_status, allow, b"").await;
+                },
+            )
+            .await;
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].name, "old.txt");
+            let caps = adapter.capabilities();
+            assert_eq!(caps.can_rename, move_status.is_some());
+            assert_eq!(caps.can_server_side_copy, caps.can_rename);
+            assert_eq!(caps.can_range_read, caps.can_rename);
+
+            let rename = runtime.rename_object(&entries[0].object_ref, "new name.txt", &guidance);
+            if let Some(status) = move_status {
+                bounded(
+                    async {
+                        let result = rename.await;
+                        if status == 201 {
+                            result.unwrap();
+                            let path = Path::new(&location.path).join("new name.txt");
+                            assert_eq!(runtime.stable_id_for_path(&path).0, "new%20name.txt");
+                        } else {
+                            assert_eq!(result.unwrap_err(), guidance.unsupported);
+                            assert!(!adapter.capabilities().can_rename);
+                        }
+                    },
+                    async {
+                        let (mut socket, request) = server.accept("MOVE /team/old.txt").await;
+                        let destination = format!("{}/team/new%20name.txt", server.origin);
+                        assert_eq!(request.header("destination"), Some(destination.as_str()));
+                        assert_eq!(request.header("overwrite"), Some("F"));
+                        response(&mut socket, status, "", b"").await;
+                    },
+                )
+                .await;
+            } else {
+                let error = tokio::time::timeout(DEADLINE, rename)
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+                assert!(error.contains("does not allow rename"));
+            }
+            server.assert_idle().await;
+            assert_eq!(loads.load(Ordering::Relaxed), 1);
+        }
+    }
+
     #[test]
     fn disconnect_only_removes_the_exact_saved_cloud_root_after_deleting_its_secret() {
         let temp = tempfile::tempdir().unwrap();
@@ -1015,7 +1130,11 @@ mod tests {
             backend_id.clone(),
             "One".into(),
             "https://dav.invalid/",
-            |_| Ok(WebDavSecret::new("user".into(), "password".into())),
+            |id, base| {
+                WebDavAdapter::with_credential_loader(id, base, || {
+                    panic!("disconnect should not load WebDAV credentials")
+                })
+            },
         );
         let root = Path::new(&location.path);
         for invalid in [

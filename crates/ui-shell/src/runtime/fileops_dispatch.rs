@@ -85,7 +85,14 @@ impl AppRuntime {
         }
 
         let src = self.source_object_ref(target, &resolved)?;
-        let dst = self.object_ref_for_display_path(&new_path, false)?;
+        let (dst, path_addressed) = match resolved
+            .adapter
+            .rename_destination(&src, new_name)
+            .map_err(|error| guidance.format_backend(error))?
+        {
+            Some(dst) => (dst, true),
+            None => (self.object_ref_for_display_path(&new_path, false)?, false),
+        };
         resolved
             .adapter
             .move_object(
@@ -97,11 +104,19 @@ impl AppRuntime {
             )
             .await
             .map_err(|error| guidance.format_backend(error))?;
-        self.rebind_cached_display_path_prefix(
-            &resolved.backend_id,
-            &target.display_path,
-            &new_path.to_string_lossy(),
-        );
+        let new_display_path = new_path.to_string_lossy();
+        if path_addressed && src.key != dst.key {
+            // A path key changes on rename. Don't rebind the old key or its descendants.
+            self.purge_cached_display_path_prefix(&resolved.backend_id, &target.display_path);
+            self.purge_cached_display_path_prefix(&resolved.backend_id, &new_display_path);
+            self.remember_remote_path(&resolved.backend_id, &dst.display_path, &dst.key.stable_id);
+        } else {
+            self.rebind_cached_display_path_prefix(
+                &resolved.backend_id,
+                &target.display_path,
+                &new_display_path,
+            );
+        }
         Ok(())
     }
 
