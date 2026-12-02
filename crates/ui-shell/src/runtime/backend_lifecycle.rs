@@ -1044,7 +1044,7 @@ mod tests {
                 resource("/team/", COLLECTION),
                 resource("/team/old.txt", "<resourcetype/>")
             ));
-            let (entries, ()) = bounded(
+            let (entries, (mut options, _)) = bounded(
                 async {
                     runtime
                         .read_directory_entries(&location.path, false, None, &guidance)
@@ -1056,23 +1056,36 @@ mod tests {
                     assert_eq!(request.header("depth"), Some("1"));
                     request.body(&mut socket).await;
                     response(&mut socket, 207, "", document.as_bytes()).await;
-                    let (mut socket, _) = server.accept("OPTIONS /team/").await;
-                    response(&mut socket, options_status, allow, b"").await;
+                    server.accept("OPTIONS /team/").await
                 },
             )
             .await;
             assert_eq!(entries.len(), 1);
             assert_eq!(entries[0].name, "old.txt");
+            let rename =
+                || runtime.rename_object(&entries[0].object_ref, "new name.txt", &guidance);
+            // The listing is usable while OPTIONS is held, but rename must fail closed.
+            assert!(!adapter.capabilities().can_rename);
+            let error = tokio::time::timeout(DEADLINE, rename())
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(error.contains("does not allow rename"));
+            server.assert_idle().await;
+
+            response(&mut options, options_status, allow, b"").await;
+            if move_status.is_some() {
+                wait_for_webdav_rename(adapter.as_ref()).await;
+            }
             let caps = adapter.capabilities();
             assert_eq!(caps.can_rename, move_status.is_some());
             assert_eq!(caps.can_server_side_copy, caps.can_rename);
             assert_eq!(caps.can_range_read, caps.can_rename);
 
-            let rename = runtime.rename_object(&entries[0].object_ref, "new name.txt", &guidance);
             if let Some(status) = move_status {
                 bounded(
                     async {
-                        let result = rename.await;
+                        let result = rename().await;
                         if status == 201 {
                             result.unwrap();
                             let path = Path::new(&location.path).join("new name.txt");
@@ -1092,7 +1105,7 @@ mod tests {
                 )
                 .await;
             } else {
-                let error = tokio::time::timeout(DEADLINE, rename)
+                let error = tokio::time::timeout(DEADLINE, rename())
                     .await
                     .unwrap()
                     .unwrap_err();
@@ -1101,6 +1114,16 @@ mod tests {
             server.assert_idle().await;
             assert_eq!(loads.load(Ordering::Relaxed), 1);
         }
+    }
+
+    async fn wait_for_webdav_rename(adapter: &dyn BackendAdapter) {
+        tokio::time::timeout(webdav_loopback::DEADLINE, async {
+            while !adapter.capabilities().can_rename {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("OPTIONS did not establish WebDAV rename");
     }
 
     fn restore_webdav_loopback(runtime: &AppRuntime, base_url: &str) -> CloudSidebarLocation {
@@ -1302,6 +1325,7 @@ mod tests {
             "nested%20%25/child%20dir/old%20%25%20source.txt"
         );
 
+        wait_for_webdav_rename(adapter.as_ref()).await;
         let source_target = "/team/nested%20%25/child%20dir/old%20%25%20source.txt";
         let destination_target = "/team/nested%20%25/child%20dir/new%20%25%20destination.txt";
         let source_contents = b"synthetic rename source";

@@ -29,6 +29,7 @@ use multistatus::Propfind;
 use path::{DavPath, Segment};
 use reqwest::{header, Client, ClientBuilder, Method, RequestBuilder, Response, StatusCode};
 use std::{
+    future::Future,
     io,
     pin::Pin,
     sync::{
@@ -37,7 +38,10 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{io::AsyncRead, sync::OnceCell};
+use tokio::{
+    io::AsyncRead,
+    sync::{Mutex, OnceCell, OwnedMutexGuard},
+};
 
 /// HTTP Basic (including app passwords) or Bearer credentials, never serialized or logged.
 /// Authentication is attached only to requests within the adapter's validated HTTPS base.
@@ -148,8 +152,8 @@ pub struct WebDavAdapter {
     credentials: CredentialSource,
     client: Client,
     limits: WebDavLimits,
-    observed: AtomicU8,
-    options_probed: OnceCell<()>,
+    observed: Arc<AtomicU8>,
+    options_probed: Arc<Mutex<bool>>,
     next_ticket: AtomicU64,
 }
 
@@ -254,8 +258,8 @@ impl WebDavAdapter {
             credentials,
             client,
             limits,
-            observed: AtomicU8::new(0),
-            options_probed: OnceCell::new(),
+            observed: Arc::new(AtomicU8::new(0)),
+            options_probed: Arc::new(Mutex::new(false)),
             next_ticket: AtomicU64::new(1),
         })
     }
@@ -338,15 +342,22 @@ impl WebDavAdapter {
         method: &'static str,
         path: &DavPath,
     ) -> Result<RequestBuilder, BackendError> {
-        let credentials = self.credentials.get().await?;
-        Ok(self
-            .client
+        Ok(self.authenticated_request(method, path, self.credentials.get().await?))
+    }
+
+    fn authenticated_request(
+        &self,
+        method: &'static str,
+        path: &DavPath,
+        credentials: &WebDavCredentials,
+    ) -> RequestBuilder {
+        self.client
             .request(
                 Method::from_bytes(method.as_bytes()).expect("static HTTP method"),
                 self.base.url(path),
             )
             .header(header::AUTHORIZATION, credentials.0.clone())
-            .header(header::ACCEPT_ENCODING, "identity"))
+            .header(header::ACCEPT_ENCODING, "identity")
     }
 
     async fn propfind(&self, object: &ObjectRef, listing: bool) -> Result<Propfind, BackendError> {
@@ -373,45 +384,41 @@ impl WebDavAdapter {
         Ok((own, children))
     }
 
-    async fn discover_options(&self) -> Result<(), BackendError> {
-        // Keep a conclusive result for the session; retry failed probes on a later access.
-        self.options_probed
-            .get_or_try_init(|| self.probe_options())
-            .await?;
-        Ok(())
-    }
-
-    async fn probe_options(&self) -> Result<(), BackendError> {
-        let response = self
-            .request("OPTIONS", &DavPath::default())
-            .await?
-            .timeout(self.limits.idle_timeout)
-            .send()
-            .await
-            .map_err(transport_error)?;
-        match response.status() {
-            StatusCode::OK | StatusCode::NO_CONTENT => {
-                let mut flags = 0;
-                if tokens(&response, header::ALLOW).any(|v| v == "MOVE") {
-                    flags |= MOVE;
+    fn options_probe(
+        &self,
+        mut probed: OwnedMutexGuard<bool>,
+        credentials: &WebDavCredentials,
+    ) -> impl Future<Output = Result<(), BackendError>> + 'static {
+        let path = DavPath::default();
+        let root = self.make_object(&path);
+        let request = self
+            .authenticated_request("OPTIONS", &path, credentials)
+            .timeout(self.limits.idle_timeout);
+        let observed = Arc::clone(&self.observed);
+        async move {
+            let response = request.send().await.map_err(transport_error)?;
+            match response.status() {
+                StatusCode::OK | StatusCode::NO_CONTENT => {
+                    let mut flags = 0;
+                    if tokens(&response, header::ALLOW).any(|v| v == "MOVE") {
+                        flags |= MOVE;
+                    }
+                    if tokens(&response, header::ALLOW).any(|v| v == "COPY") {
+                        flags |= COPY;
+                    }
+                    if stream::advertises_ranges(&response) {
+                        flags |= RANGE;
+                    }
+                    observed.fetch_or(flags, Relaxed);
                 }
-                if tokens(&response, header::ALLOW).any(|v| v == "COPY") {
-                    flags |= COPY;
-                }
-                if stream::advertises_ranges(&response) {
-                    flags |= RANGE;
-                }
-                self.observed.fetch_or(flags, Relaxed);
+                StatusCode::FORBIDDEN
+                | StatusCode::METHOD_NOT_ALLOWED
+                | StatusCode::NOT_IMPLEMENTED => {}
+                status => return Err(status_error(status, &root, "OPTIONS")),
             }
-            StatusCode::FORBIDDEN
-            | StatusCode::METHOD_NOT_ALLOWED
-            | StatusCode::NOT_IMPLEMENTED => {}
-            status => {
-                let root = self.make_object(&DavPath::default());
-                return Err(status_error(status, &root, "OPTIONS"));
-            }
+            *probed = true;
+            Ok(())
         }
-        Ok(())
     }
 
     async fn propfind_for_access(
@@ -420,10 +427,17 @@ impl WebDavAdapter {
         listing: bool,
     ) -> Result<Propfind, BackendError> {
         let result = self.propfind(object, listing).await?;
-        if matches!(self.credentials, CredentialSource::Lazy { .. }) {
-            // Restored connections don't run connect at startup. Probe only after a
-            // successful access, and don't discard it if optional discovery fails.
-            let _ = self.discover_options().await;
+        if let CredentialSource::Lazy { cached, .. } = &self.credentials {
+            // Successful PROPFIND already loaded credentials. Never queue behind a probe:
+            // if it fails, only a later access should retry it.
+            if let (Some(credentials), Ok(probed)) = (
+                cached.get(),
+                Arc::clone(&self.options_probed).try_lock_owned(),
+            ) {
+                if !*probed {
+                    tokio::spawn(self.options_probe(probed, credentials));
+                }
+            }
         }
         Ok(result)
     }
@@ -524,7 +538,11 @@ impl BackendAdapter for WebDavAdapter {
         if !self.propfind(&root, false).await?.0.is_dir {
             return Err(invalid_data("WebDAV base URL is not a collection"));
         }
-        self.discover_options().await?;
+        let probed = Arc::clone(&self.options_probed).lock_owned().await;
+        if !*probed {
+            self.options_probe(probed, self.credentials.get().await?)
+                .await?;
+        }
         Ok(BackendSession {
             backend_id: self.backend_id.clone(),
             display_name: "WebDAV".to_owned(),

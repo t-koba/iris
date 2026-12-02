@@ -58,19 +58,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new(limits: WebDavLimits, basic: bool) -> Self {
-        Self::new_with_builder(
-            limits,
-            basic,
-            Client::builder()
-                .no_proxy()
-                .tls_certs_only([reqwest::Certificate::from_pem(TEST_CA).unwrap()]),
-        )
-        .await
+        Self::new_with_builder(limits, basic, Self::client_builder()).await
     }
 
     async fn new_with_builder(limits: WebDavLimits, basic: bool, builder: ClientBuilder) -> Self {
-        let server = Loopback::new().await;
-        let base = WebDavBaseUrl::parse(&format!("{}/d%61v%20root", server.origin)).unwrap();
         let (credentials, auth) = if basic {
             (
                 WebDavCredentials::basic("synthetic", "app-pass").unwrap(),
@@ -83,10 +74,27 @@ impl Fixture {
             )
         };
         assert!(credentials.0.is_sensitive());
+        Self::new_with_source(limits, CredentialSource::Fixed(credentials), auth, builder).await
+    }
+
+    fn client_builder() -> ClientBuilder {
+        Client::builder()
+            .no_proxy()
+            .tls_certs_only([reqwest::Certificate::from_pem(TEST_CA).unwrap()])
+    }
+
+    async fn new_with_source(
+        limits: WebDavLimits,
+        credentials: CredentialSource,
+        auth: &'static str,
+        builder: ClientBuilder,
+    ) -> Self {
+        let server = Loopback::new().await;
+        let base = WebDavBaseUrl::parse(&format!("{}/d%61v%20root", server.origin)).unwrap();
         let dav = WebDavAdapter::build(
             BackendId("dav-test".into()),
             base,
-            CredentialSource::Fixed(credentials),
+            credentials,
             WebDavLimits {
                 propfind_timeout: DEADLINE,
                 idle_timeout: DEADLINE,
@@ -121,6 +129,85 @@ impl Fixture {
         })
         .await;
         (result, request, payload)
+    }
+}
+
+#[tokio::test]
+async fn lazy_access_coalesces_delayed_options_and_retries_transient_failure() {
+    const ADVERTISEMENT: &str = "Allow: PROPFIND, MOVE, COPY\r\nAccept-Ranges: bytes\r\n";
+    for status in [503, 405] {
+        let f = Fixture::new_with_source(
+            WebDavLimits::default(),
+            CredentialSource::Lazy {
+                load: Arc::new(|| WebDavCredentials::bearer("synthetic-test-token")),
+                cached: OnceCell::new(),
+            },
+            "Bearer synthetic-test-token",
+            Fixture::client_builder(),
+        )
+        .await;
+        let root = f.dav.object("").unwrap();
+        let document = xml(&resource("/dav%20root/", COLLECTION));
+        let serve_propfind = || async {
+            let (mut socket, request) = f.accept("PROPFIND /dav%20root/").await;
+            request.body(&mut socket).await;
+            response(&mut socket, 207, "", document.as_bytes()).await;
+            request.header("depth").unwrap().parse::<u8>().unwrap()
+        };
+        let accept_options = || f.accept("OPTIONS /dav%20root/");
+
+        let (page, (mut options, _)) = bounded(f.dav.list_names(&root, None), async {
+            assert_eq!(serve_propfind().await, 1);
+            accept_options().await
+        })
+        .await;
+        assert!(page.unwrap().entries.is_empty());
+        assert!(!f.dav.capabilities().can_rename);
+
+        // Complete two concurrent primary requests without releasing the OPTIONS response.
+        // Any extra connections before the expected PROPFINDs fail the method assertions.
+        let ((meta, page), mut depths) = bounded(
+            async { tokio::join!(f.dav.stat(&root), f.dav.list_names(&root, None)) },
+            async { [serve_propfind().await, serve_propfind().await] },
+        )
+        .await;
+        depths.sort_unstable();
+        assert_eq!(depths, [0, 1]);
+        assert!(meta.unwrap().is_dir);
+        assert!(page.unwrap().entries.is_empty());
+        f.server.assert_idle().await;
+
+        response(&mut options, status, ADVERTISEMENT, b"").await;
+        let probe_finished = || async {
+            *tokio::time::timeout(DEADLINE, f.dav.options_probed.lock())
+                .await
+                .expect("OPTIONS probe did not finish")
+        };
+        assert_eq!(probe_finished().await, status == 405);
+        let caps = f.dav.capabilities();
+        assert!(!caps.can_rename && !caps.can_range_read && !caps.can_server_side_copy);
+        f.server.assert_idle().await;
+
+        if status == 503 {
+            let (meta, (mut options, _)) = bounded(f.dav.stat(&root), async {
+                assert_eq!(serve_propfind().await, 0);
+                accept_options().await
+            })
+            .await;
+            assert!(meta.unwrap().is_dir);
+            assert!(!f.dav.capabilities().can_rename);
+            response(&mut options, 204, ADVERTISEMENT, b"").await;
+            assert!(probe_finished().await);
+            let caps = f.dav.capabilities();
+            assert!(caps.can_rename && caps.can_range_read && caps.can_server_side_copy);
+        }
+
+        // A positive result or conclusive refusal is cached for subsequent accesses.
+        let (meta, depth) = bounded(f.dav.stat(&root), serve_propfind()).await;
+        assert_eq!(depth, 0);
+        assert!(meta.unwrap().is_dir);
+        assert!(*f.dav.options_probed.try_lock().unwrap());
+        f.server.assert_idle().await;
     }
 }
 
