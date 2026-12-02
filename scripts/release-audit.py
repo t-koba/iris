@@ -49,9 +49,7 @@ class Audit:
         # Never dump the environment, credentials, signing settings or personal paths.
         # Outside GitHub Actions the workspace/home env vars are absent, so also
         # normalize the local workspace root and home directory unconditionally.
-        # Windows reports may embed the same path as `C:\\work\\repo` and as
-        # `file:///C:/work/repo`; both slash styles and file-URL forms are
-        # normalized so no workspace/home path leaks outside Actions.
+        # Match both slash styles, file URLs and roots escaped in JSON output.
         bases = []
         for key, replacement in (("GITHUB_WORKSPACE", "$WORKSPACE"),
                                  ("RUNNER_TEMP", "$TEMP"), ("HOME", "$HOME"),
@@ -77,23 +75,20 @@ class Audit:
                 bases.append((home, "$HOME"))
         except Exception:
             pass
-        expanded = set()
+        expanded = {}
         for value, replacement in bases:
-            if not value:
-                continue
-            expanded.add((value, replacement))
             forward = value.replace("\\", "/")
             backward = value.replace("/", "\\")
-            if forward != value:
-                expanded.add((forward, replacement))
-            if backward != value:
-                expanded.add((backward, replacement))
-            if forward:
-                expanded.add(("file://" + forward, replacement))
-                expanded.add(("file:///" + forward.lstrip("/"), replacement))
-        for value, replacement in sorted(expanded, key=lambda item: -len(item[0])):
-            if value:
-                text = text.replace(value, replacement)
+            for spelling in (value, forward, backward, "file://" + forward,
+                             "file:///" + forward.lstrip("/")):
+                expanded.setdefault(spelling, replacement)
+        # Replace whole roots without disturbing the escaped suffix in nested JSON.
+        for value, replacement in tuple(expanded.items()):
+            expanded.setdefault(json.dumps(value, ensure_ascii=False)[1:-1], replacement)
+            if not value.isascii():
+                expanded.setdefault(json.dumps(value)[1:-1], replacement)
+        for value in sorted(expanded, key=len, reverse=True):
+            text = text.replace(value, expanded[value])
         return text
 
     def scrub(self, value):
@@ -493,9 +488,11 @@ class Audit:
         if native:
             self.add("native-file", **data)
         if text:
+            limit = self.args.max_text_file_bytes
             with path.open("rb") as stream:
-                data["text"] = stream.read(self.args.max_command_bytes).decode("utf-8", "replace")
-            data["truncated"] = data["bytes"] > self.args.max_command_bytes
+                raw = stream.read(limit + 1)
+            data["text"] = raw[:limit].decode("utf-8", "replace")
+            data["truncated"] = len(raw) > limit or len(raw) != data["bytes"]
         self.add("file", **data)
 
     def bind_native_references(self, value, directory):
@@ -803,6 +800,8 @@ def main():
                         default=os.environ.get("IRIS_RELEASE_AUDIT_MAX_REPORT_BYTES", "2097152"))
     parser.add_argument("--max-command-bytes", type=int,
                         default=os.environ.get("IRIS_RELEASE_AUDIT_MAX_COMMAND_BYTES", "32768"))
+    parser.add_argument("--max-text-file-bytes", type=int,
+                        default=os.environ.get("IRIS_RELEASE_AUDIT_MAX_TEXT_FILE_BYTES", "131072"))
     parser.add_argument("--max-metadata-bytes", type=int,
                         default=os.environ.get("IRIS_RELEASE_AUDIT_MAX_METADATA_BYTES", "8388608"))
     parser.add_argument("--max-cargo-packages", type=int,
@@ -812,8 +811,9 @@ def main():
     parser.add_argument("--command-seconds", type=int,
                         default=os.environ.get("IRIS_RELEASE_AUDIT_COMMAND_SECONDS", "30"))
     args = parser.parse_args()
-    if min(args.max_report_bytes, args.max_command_bytes, args.max_native_files, args.command_seconds,
-           args.max_metadata_bytes, args.max_cargo_packages, args.max_native_components) < 1:
+    if min(args.max_report_bytes, args.max_command_bytes, args.max_text_file_bytes,
+           args.max_native_files, args.command_seconds, args.max_metadata_bytes,
+           args.max_cargo_packages, args.max_native_components) < 1:
         parser.error("all bounds must be positive")
     limits = vars(args).copy()
     del limits["output"]

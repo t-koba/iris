@@ -41,6 +41,13 @@ def load_policy(path, max_bytes):
     require(isinstance(policy.get("allowed_with"), list) and all(
         strings(pair) and len(pair) == 2 and pair[0] in groups[0]
         for pair in policy["allowed_with"]), "invalid WITH policy")
+    aliases = policy.get("legacy_cargo_license_aliases")
+    require(isinstance(aliases, dict), "invalid legacy Cargo license alias table")
+    identifier = r"[A-Za-z0-9][A-Za-z0-9.+-]*"
+    for source, target in aliases.items():
+        operands = re.fullmatch(rf"({identifier}) */ *({identifier})", source)
+        require(operands is not None and target == " OR ".join(operands.groups()),
+                "invalid legacy Cargo license alias")
     require(isinstance(policy.get("lgpl_legal_approvals"), list), "invalid legal reviews")
     for review in policy["lgpl_legal_approvals"]:
         require(isinstance(review, dict) and set(review) == {"domain", "subject", "license", "review"}
@@ -91,6 +98,7 @@ def reviewed(policy, domain, subject, license_id):
 def spdx(expression, policy, subject):
     """Recursive descent: WITH binds atoms, then AND, then OR. Parse every branch."""
     require(text(expression), "missing third-party license metadata")
+    expression = policy["legacy_cargo_license_aliases"].get(expression, expression)
     tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9.+-]*|[()]|\S", expression)
     position = 0
     known = set().union(*(policy[k] for k in ("allowed_licenses", "blocked_licenses", "review_licenses")))
@@ -134,7 +142,7 @@ def spdx(expression, policy, subject):
         return value
 
     result = either()
-    require(position == len(tokens), "invalid/unsupported SPDX syntax (including legacy slash forms)")
+    require(position == len(tokens), "invalid/unsupported SPDX syntax or unconfigured legacy Cargo slash form")
     return result
 
 
@@ -293,12 +301,13 @@ def validate(report, policy, workspace):
     limits = report.get("limits")
     require(isinstance(limits, dict) and limits.get("platform") == platform and all(
         type(limits.get(key)) is int and limits[key] > 0 for key in (
-            "max_report_bytes", "max_command_bytes", "max_metadata_bytes", "max_cargo_packages",
-            "max_native_files", "command_seconds")), "invalid/missing audit limits")
+            "max_report_bytes", "max_command_bytes", "max_text_file_bytes", "max_metadata_bytes",
+            "max_cargo_packages", "max_native_files", "command_seconds")), "invalid/missing audit limits")
     records = report.get("records")
     require(isinstance(records, list) and records and all(
         isinstance(row, dict) and text(row.get("kind")) and row["kind"] in AUDIT_RECORD_KINDS
         for row in records), "invalid/unknown audit record kind")
+    inventory(records, "file")
     for row in records:
         for key in ("truncated", "stderr_truncated"):
             require(key not in row or row[key] is False, "truncated/invalid audit evidence")
@@ -307,7 +316,9 @@ def validate(report, policy, workspace):
             require(strings(row.get("argv")) and row["argv"] and "status" in row
                     and isinstance(row.get("text"), str) and row.get("truncated") is False,
                     "invalid command evidence")
-    inventory(records, "file")
+        elif row["kind"] == "file" and "text" in row:
+            require(isinstance(row["text"], str) and row.get("truncated") is False
+                    and row["bytes"] <= limits["max_text_file_bytes"], "invalid text-file evidence")
     def one(kind):
         rows = [row for row in records if row["kind"] == kind]
         require(len(rows) == 1, "missing/duplicate " + kind)

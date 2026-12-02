@@ -24,7 +24,7 @@ spec.loader.exec_module(module)
 
 def audit(**overrides):
     settings = dict(max_report_bytes=2097152, max_command_bytes=32768,
-                    max_native_files=256, command_seconds=5, platform="linux",
+                    max_text_file_bytes=131072, max_native_files=256, command_seconds=5, platform="linux",
                     max_metadata_bytes=8388608, max_cargo_packages=1024)
     settings.update(overrides)
     return module.Audit(argparse.Namespace(**settings))
@@ -35,7 +35,7 @@ class Reports(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "Iris"
             path.write_bytes(b"actual staged binary")
-            report = audit(max_command_bytes=8, max_report_bytes=8192)
+            report = audit(max_command_bytes=16, max_text_file_bytes=8, max_report_bytes=8192)
             with patch.dict(os.environ, {"GITHUB_WORKSPACE": directory}):
                 report.file(path, text=True)
                 report.file(path.parent / "absent")
@@ -46,16 +46,52 @@ class Reports(unittest.TestCase):
             self.assertEqual(report.records[1]["kind"], "missing")
             report.command(sys.executable, "-c", "print('x'*100)")
             self.assertTrue(report.records[-1]["truncated"])
+            self.assertEqual(report.records[-1]["text"], "x" * 16)
             report.command("iris-nonexistent-inspector")
             self.assertEqual(report.records[-1]["status"], "FileNotFoundError")
             for _ in range(100):
                 report.add("evidence", text="x" * 512)
             self.assertGreater(report.omitted, 0)
             self.assertLess(len(json.dumps(report.records).encode()), 8192)
-            with patch.dict(os.environ, {"USERPROFILE": r"C:\Users\private"}):
-                report = audit()
-                report.add("path", text=r"C:\Users\private\binary")
-                self.assertNotIn("private", json.dumps(report.records))
+
+    def test_json_escaped_windows_paths_keep_exact_probe_binding(self):
+        workspace = r"D:\a\iris\iris"
+        home = "C:\\Users\\privat\u00e9"
+        suffix = r"\dist\windows\Iris\avcodec-62.dll"
+        path = workspace + suffix
+        expected = "$WORKSPACE" + suffix
+        with patch.dict(os.environ, GITHUB_WORKSPACE=workspace, USERPROFILE=home):
+            report = audit()
+            self.assertEqual(report.clean(path), expected)
+            self.assertEqual(report.clean(home + r"\binary"), r"$HOME\binary")
+            report.add("file", path=path, bytes=12, sha256="a" * 64)
+            for ascii_only in (True, False):
+                with self.subTest(ensure_ascii=ascii_only):
+                    raw = json.dumps(dict(library=path, home=home + r"\binary"), ensure_ascii=ascii_only)
+                    report.add("command", argv=["python", "release-audit.py", "probe-library", path],
+                               status=0, text=raw, truncated=False)
+                    probe = report.records[-1]
+                    self.assertEqual(probe["argv"][3], expected)
+                    self.assertEqual(probe["argv"][3], report.records[0]["path"])
+                    self.assertEqual(json.loads(probe["text"]), dict(library=expected, home=r"$HOME\binary"))
+                    for root in (workspace, home):
+                        self.assertNotIn(root, probe["text"])
+                        self.assertNotIn(json.dumps(root, ensure_ascii=ascii_only)[1:-1], probe["text"])
+
+    def test_text_file_capture_uses_its_own_byte_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "copyright"
+            report = audit()
+            for size, truncated in ((69004, False), (131072, False), (131073, True)):
+                with self.subTest(bytes=size):
+                    raw = b"x" * size
+                    path.write_bytes(raw)
+                    report.file(path, text=True)
+                    record = report.records[-1]
+                    self.assertEqual(record["bytes"], size)
+                    self.assertEqual(record["sha256"], hashlib.sha256(raw).hexdigest())
+                    self.assertEqual(record["text"], raw[:131072].decode())
+                    self.assertIs(record["truncated"], truncated)
 
     def test_cargo_root_target_features_and_dependency_contexts(self):
         def metadata(minimal):
@@ -819,12 +855,21 @@ class Reports(unittest.TestCase):
     def test_cli_missing_outputs_is_bounded_evidence_not_approval(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "audit.json"
-            with patch.dict(os.environ, {"IRIS_RELEASE_AUDIT_MAX_REPORT_BYTES": "8192",
-                                         "IRIS_PDFIUM_ATTESTATION_VERIFIED": "true"}):
-                subprocess.run([sys.executable, str(ROOT / "scripts/release-audit.py"), "linux",
-                                "--output", str(output)], cwd=directory, check=True)
+            command = [sys.executable, str(ROOT / "scripts/release-audit.py"), "linux", "--output", str(output)]
+            name = "IRIS_RELEASE_AUDIT_MAX_TEXT_FILE_BYTES"
+            env = dict(os.environ, IRIS_RELEASE_AUDIT_MAX_REPORT_BYTES="8192",
+                       IRIS_RELEASE_AUDIT_MAX_COMMAND_BYTES="32768", IRIS_PDFIUM_ATTESTATION_VERIFIED="true")
+            env.pop(name, None)
+            subprocess.run(command, cwd=directory, env=env, check=True)
             self.assertLessEqual(output.stat().st_size, 8192)
             report = json.loads(output.read_text())
+            self.assertEqual(report["limits"]["max_command_bytes"], 32768)
+            self.assertEqual(report["limits"]["max_text_file_bytes"], 131072)
+            env[name] = "4096"
+            for flags, limit in (([], 4096), (["--max-text-file-bytes", "8192"], 8192)):
+                with self.subTest(flags=flags):
+                    subprocess.run(command + flags, cwd=directory, env=env, check=True)
+                    self.assertEqual(json.loads(output.read_text())["limits"]["max_text_file_bytes"], limit)
             self.assertTrue(any(r["kind"] == "missing" for r in report["records"]))
             self.assertIn("NOT approval", report["records"][0]["note"])
             pdfium = next(r for r in report["records"] if r["kind"] == "provenance-check")
@@ -1104,18 +1149,12 @@ class BundledLinuxClosure(unittest.TestCase):
                 native_paths = {row["path"] for row in report["records"] if row["kind"] == "native-file"}
                 self.assertTrue(native_paths, "closure must inventory native files")
                 self.assertTrue(native_paths <= covered, "every staged native ELF must have a reviewed component")
-                probe_helper = module.Audit(argparse.Namespace(max_report_bytes=2097152, max_command_bytes=32768,
-                                                               max_native_files=256, command_seconds=5,
-                                                               platform="linux", max_metadata_bytes=8388608,
-                                                               max_cargo_packages=1024))
+                probe_helper = audit()
                 for name in natives:
                     spelling = probe_helper.clean(str((cwd / "dist/linux" / name).resolve()))
                     self.assertIn(spelling, covered, name)
-                settings = dict(max_report_bytes=2097152, max_command_bytes=32768, max_native_files=256,
-                                command_seconds=5, platform="linux", max_metadata_bytes=8388608,
-                                max_cargo_packages=1024, max_native_components=4096)
                 bundled = [(cwd / "dist/linux" / name).resolve() for name in natives]
-                tampered = module.Audit(argparse.Namespace(**settings))
+                tampered = audit(max_native_components=4096)
                 tampered.records = copy.deepcopy(report["records"])
                 tampered.bundled = list(bundled)
                 closure_index = next(index for index, row in enumerate(tampered.records) if row["kind"] == "native-closure")

@@ -52,8 +52,8 @@ def report(platform="linux", license_id="MIT OR Apache-2.0"):
                                               component + "_configuration": "--enable-shared"})))]
     return dict(schema=1, platform=platform, omitted_records=0,
                 limits=dict(platform=platform, max_report_bytes=2097152, max_command_bytes=32768,
-                            max_metadata_bytes=8388608, max_cargo_packages=1024,
-                            max_native_files=256, command_seconds=30), records=records)
+                            max_text_file_bytes=131072, max_metadata_bytes=8388608,
+                            max_cargo_packages=1024, max_native_files=256, command_seconds=30), records=records)
 
 
 def graph(value):
@@ -155,12 +155,45 @@ class Policy(unittest.TestCase):
             ("LGPL-2.1-or-later", False), ("MIT AND LGPL-2.1-or-later", False)):
             with self.subTest(expression=expression):
                 self.assertEqual(module.spdx(expression, POLICY, "third"), expected)
-        for expression in (None, "", "MIT/Apache-2.0", "MIT OR Unknown", "Unknown OR MIT",
+        for expression in (None, "", "MIT OR Unknown", "Unknown OR MIT",
                            "MIT OR", "MIT AND ()", "(MIT", "MIT)", "MIT Apache-2.0",
                            "MIT WITH Unknown-exception", "(MIT OR Apache-2.0) WITH LLVM-exception",
                            "MIT or Apache-2.0", "MIT OR LicenseRef-private"):
             with self.subTest(expression=expression), self.assertRaises(ValueError):
                 module.spdx(expression, POLICY, "third")
+
+    def test_legacy_cargo_license_aliases_use_normal_spdx_evaluation(self):
+        aliases = POLICY["legacy_cargo_license_aliases"]
+        self.assertEqual(aliases.keys(), {"MIT/Apache-2.0", "Apache-2.0/MIT", "Apache-2.0 / MIT",
+                                         "BSD-3-Clause/MIT", "Unlicense/MIT"})
+        deny = dict(POLICY, allowed_licenses=[], allowed_with=[],
+                    blocked_licenses=POLICY["blocked_licenses"] + POLICY["allowed_licenses"])
+        for alias, canonical in aliases.items():
+            for policy, allowed in ((POLICY, True), (deny, False)):
+                with self.subTest(alias=alias, allowed=allowed):
+                    result = module.spdx(alias, policy, "third")
+                    self.assertEqual(result, module.spdx(canonical, policy, "third"))
+                    self.assertEqual(result, allowed)
+
+    def test_unlisted_legacy_cargo_license_spellings_are_rejected(self):
+        for expression in ("MIT/BSD-3-Clause", "MIT / Apache-2.0", " MIT/Apache-2.0",
+                           "Apache-2.0  / MIT", "(MIT/Apache-2.0) OR MIT"):
+            with self.subTest(expression=expression), self.assertRaises(ValueError):
+                module.spdx(expression, POLICY, "third")
+
+    def test_legacy_cargo_license_alias_policy_validation(self):
+        invalid_tables = [None, [], {"MIT/Apache-2.0/BSD-3-Clause": "MIT OR Apache-2.0 OR BSD-3-Clause"},
+                          {"(MIT)/Apache-2.0": "(MIT) OR Apache-2.0"}]
+        invalid_tables.extend({"MIT/Apache-2.0": target} for target in (
+            None, "MIT OR BSD-3-Clause", "Apache-2.0 OR MIT", "MIT AND Apache-2.0",
+            "MIT OR Apache-2.0 OR BSD-3-Clause", "MIT  OR Apache-2.0"))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "policy.json"
+            for aliases in invalid_tables:
+                with self.subTest(aliases=aliases):
+                    path.write_text(json.dumps(dict(POLICY, legacy_cargo_license_aliases=aliases)))
+                    with self.assertRaisesRegex(ValueError, "legacy Cargo license alias"):
+                        module.load_policy(path, 65536)
 
     def test_scoped_lgpl_review(self):
         policy = copy.deepcopy(POLICY)
@@ -232,6 +265,28 @@ class Policy(unittest.TestCase):
             mutate(value)
             with self.subTest(mutation=mutate), self.assertRaises(ValueError):
                 module.validate(value, POLICY, WORKSPACE)
+
+    def test_text_file_limit_and_truncation_fail_closed(self):
+        value = complete_report()
+        captured = "x" * 69004
+        file = dict(kind="file", path="/usr/share/doc/synthetic/copyright", bytes=len(captured),
+                    sha256=hashlib.sha256(captured.encode()).hexdigest(), text=captured, truncated=False)
+        value["records"].append(file)
+        self.assertEqual(module.validate(value, POLICY, WORKSPACE), [])
+        limits = value["limits"]
+        del limits["max_text_file_bytes"]
+        with self.assertRaisesRegex(ValueError, "invalid/missing audit limits"):
+            module.validate(value, POLICY, WORKSPACE)
+        for invalid in (0, -1, True, "131072"):
+            limits["max_text_file_bytes"] = invalid
+            with self.subTest(limit=invalid), self.assertRaisesRegex(ValueError, "invalid/missing audit limits"):
+                module.validate(value, POLICY, WORKSPACE)
+        limits["max_text_file_bytes"] = 32768
+        with self.assertRaisesRegex(ValueError, "invalid text-file evidence"):
+            module.validate(value, POLICY, WORKSPACE)
+        file.update(text=captured[:32768], truncated=True)
+        with self.assertRaisesRegex(ValueError, "truncated/invalid audit evidence"):
+            module.validate(value, POLICY, WORKSPACE)
 
     def test_native_flags_unknown_and_exact_probe_binding(self):
         value, policy = report(), copy.deepcopy(POLICY)

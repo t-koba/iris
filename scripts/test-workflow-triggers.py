@@ -318,12 +318,13 @@ linux_upload = """        with:
             audit/native-evidence/linux-review.json
 """
 audit_bounds = (
-    "      IRIS_RELEASE_AUDIT_MAX_REPORT_BYTES: ${{ vars.IRIS_RELEASE_AUDIT_MAX_REPORT_BYTES || 2097152 }}",
-    "      IRIS_RELEASE_AUDIT_MAX_COMMAND_BYTES: ${{ vars.IRIS_RELEASE_AUDIT_MAX_COMMAND_BYTES || 32768 }}",
-    "      IRIS_RELEASE_AUDIT_MAX_METADATA_BYTES: ${{ vars.IRIS_RELEASE_AUDIT_MAX_METADATA_BYTES || 8388608 }}",
-    "      IRIS_RELEASE_AUDIT_MAX_CARGO_PACKAGES: ${{ vars.IRIS_RELEASE_AUDIT_MAX_CARGO_PACKAGES || 1024 }}",
-    "      IRIS_RELEASE_AUDIT_MAX_NATIVE_FILES: ${{ vars.IRIS_RELEASE_AUDIT_MAX_NATIVE_FILES || 256 }}",
-    "      IRIS_RELEASE_AUDIT_COMMAND_SECONDS: ${{ vars.IRIS_RELEASE_AUDIT_COMMAND_SECONDS || 30 }}",
+    "IRIS_RELEASE_AUDIT_MAX_REPORT_BYTES: ${{ vars.IRIS_RELEASE_AUDIT_MAX_REPORT_BYTES || 2097152 }}",
+    "IRIS_RELEASE_AUDIT_MAX_COMMAND_BYTES: ${{ vars.IRIS_RELEASE_AUDIT_MAX_COMMAND_BYTES || 32768 }}",
+    "IRIS_RELEASE_AUDIT_MAX_TEXT_FILE_BYTES: ${{ vars.IRIS_RELEASE_AUDIT_MAX_TEXT_FILE_BYTES || 131072 }}",
+    "IRIS_RELEASE_AUDIT_MAX_METADATA_BYTES: ${{ vars.IRIS_RELEASE_AUDIT_MAX_METADATA_BYTES || 8388608 }}",
+    "IRIS_RELEASE_AUDIT_MAX_CARGO_PACKAGES: ${{ vars.IRIS_RELEASE_AUDIT_MAX_CARGO_PACKAGES || 1024 }}",
+    "IRIS_RELEASE_AUDIT_MAX_NATIVE_FILES: ${{ vars.IRIS_RELEASE_AUDIT_MAX_NATIVE_FILES || 256 }}",
+    "IRIS_RELEASE_AUDIT_COMMAND_SECONDS: ${{ vars.IRIS_RELEASE_AUDIT_COMMAND_SECONDS || 30 }}",
 )
 
 
@@ -1310,9 +1311,13 @@ permissions:
             "gh release", "git tag", "refs/tags/", "actions/create-release",
         ))
     ),
-    "Product-CI keeps audit bounds, PDFium scope and release hold": (
-        all(line in macos and line in linux for line in audit_bounds)
-        and 'IRIS_VERIFY_PDFIUM_PROVENANCE: "0"' in linux
+    "Release and product-CI keep release audit bounds": all(
+        f"\n{indent}{line}\n" in workflow
+        for workflow, indent in ((release, "  "), (macos, "      "), (linux, "      "))
+        for line in audit_bounds
+    ),
+    "Product-CI keeps PDFium scope and release hold": (
+        'IRIS_VERIFY_PDFIUM_PROVENANCE: "0"' in linux
         and "pdfium['attestation']['status'] == 'not_attempted'" in linux
         and "Untested by this product-CI gate: verified PDFium attestation, Windows closure, tag-only publish." in linux
     ),

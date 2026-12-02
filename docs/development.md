@@ -262,21 +262,23 @@ native code の網羅性の保証ではありません。path source は null（
 `python scripts/test-release-audit.py` と `python scripts/test-release-policy.py` は軽量・offline の回帰検証です。
 レポートは `python scripts/release-audit.py <macos|linux|windows> --output <file>` でも生成できます。
 既定値は `IRIS_RELEASE_AUDIT_MAX_REPORT_BYTES=2097152`、
-`IRIS_RELEASE_AUDIT_MAX_COMMAND_BYTES=32768`、`IRIS_RELEASE_AUDIT_MAX_METADATA_BYTES=8388608`、
+`IRIS_RELEASE_AUDIT_MAX_COMMAND_BYTES=32768`、`IRIS_RELEASE_AUDIT_MAX_TEXT_FILE_BYTES=131072`、
+`IRIS_RELEASE_AUDIT_MAX_METADATA_BYTES=8388608`、
 `IRIS_RELEASE_AUDIT_MAX_CARGO_PACKAGES=1024`、`IRIS_RELEASE_AUDIT_MAX_NATIVE_FILES=256`、
 `IRIS_RELEASE_AUDIT_MAX_NATIVE_COMPONENTS=4096`、
 `IRIS_RELEASE_AUDIT_COMMAND_SECONDS=30` と policy JSON の byte limit
 `IRIS_RELEASE_POLICY_MAX_BYTES=65536` です。すべて同名の GitHub repository variables
 で調整でき、release の全 audit job に適用されます。個別実行では `--max-report-bytes`、`--max-command-bytes`、
-`--max-metadata-bytes`、`--max-cargo-packages`、`--max-native-files`、`--max-native-components`、`--command-seconds`、
+`--max-text-file-bytes`、`--max-metadata-bytes`、`--max-cargo-packages`、`--max-native-files`、`--max-native-components`、`--command-seconds`、
 `--max-policy-bytes` で上書きできます。すべて正の整数で、report budget は
-JSON metadata を保持できる大きさが必要です。抜粋には元ファイル全体の hash と
-`truncated`、容量不足には `omitted_records` が付き、欠落は承認と解釈できません。
+JSON metadata を保持できる大きさが必要です。ライセンス文書などのテキストファイルは 1 ファイルごとに
+128 KiB（既定値）まで取得し、通常のコマンド出力の上限 32 KiB（既定値）とは別に制限します。
+抜粋には元ファイル全体の hash と `truncated`、容量不足には `omitted_records` が付き、どちらも release policy は拒否します。
 cargo metadata/tree の stdout/stderr はそれぞれ metadata byte limit で制限し、超過時は producer を停止します。
 cargo command 失敗・timeout・byte 超過・不正 JSON/tree 形式は graph `status=absent`、package 上限は `status=partial` と
 `truncated=true` です。graph 全体が残り report budget に入らなければ、代わりに欠落理由を記録します
 （その記録も入らない場合は `omitted_records`）。report 全体の 2 MiB 既定上限は変わりません。
-環境変数一覧や credential は取得せず、runner の workspace/home/temp paths は置換します。
+環境変数一覧や credential は取得せず、runner の workspace/home/temp paths は JSON 出力内でも置換します。
 GitHub Actions 外でも workspace root と home は `$WORKSPACE`/`$HOME` に置換し、絶対 path を残しません。
 Iris 自体のライセンス、静的リンクされた全 native code、未解決・dlopen-only 依存、vendor の
 patch 適用状況やライセンス互換性をこのレポートだけで保証するものではありません。
@@ -316,10 +318,12 @@ python3 scripts/release-policy.py audit/macos/macos.json audit/linux/linux.json 
 3 platform の schema、欠落・切り詰め、selected Cargo graph の完全性・edge/context の整合性を検査します。
 Iris workspace の manifest と正規化 package ID が一致する path package は第三者の判定から除外し、
 Iris の license を仮定しません。registry/git の runtime package（runtime+build を含む）は
-宣言 SPDX 式を評価します。`WITH`、括弧、`AND`、`OR` の順で結合し、`AND` は全項、`OR` は
-有効な選択肢の少なくとも一つがポリシーを満たす必要があります。例えば `MIT OR GPL-3.0-only` は
-MIT を選べますが、GPL 単独や `MIT AND GPL-3.0-only` は不可です。全 branch を構文検査するため、
-未知 ID・未対応 exception・旧 slash 表記・欠落 metadata は OR で隠せません。
+宣言 SPDX 式を評価します。Cargo の旧 slash 表記は `legacy_cargo_license_aliases` に完全一致する
+ものだけを、同じ二つの ID を同じ順序で結ぶ `OR` 式に正規化します。正規化後もすべての分岐と ID を
+通常どおり評価します。`WITH`、括弧、`AND`、`OR` の順で結合し、`AND` は全項、`OR` は有効な選択肢の
+少なくとも一つがポリシーを満たす必要があります。例えば `MIT OR GPL-3.0-only` は MIT を選べますが、
+GPL 単独や `MIT AND GPL-3.0-only` は不可です。全分岐を構文検査するため、未知 ID・未対応 exception・
+未登録の slash 表記・欠落 metadata は `OR` で隠せません。
 build/proc-macro 専用 package の license は runtime 互換性の判定対象外です。
 
 LGPL は、動的リンク/dlopen の native shared library に限り、external attestation なしで受理します。
