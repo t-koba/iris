@@ -280,16 +280,22 @@ class ReleaseWiringContracts(unittest.TestCase):
             self.validate(release=self.release.replace(marker, "export_release_assets: false", 1))
 
     def test_missing_asset_dependency_fails_closed(self):
+        package_job = mod._workflow_job_block(self.release, "package-windows")
         marker = "    needs: [release-preflight, windows-product-assets]\n"
-        self.assertEqual(self.release.count(marker), 1)
+        self.assertEqual(package_job.count(marker), 1)
+        mutated_job = package_job.replace(marker, "", 1)
+        mutated = self.release.replace(package_job, mutated_job, 1)
         with self.assertRaisesRegex(ValueError, "depend on the verified product assets"):
-            self.validate(release=self.release.replace(marker, "", 1))
+            self.validate(release=mutated)
 
     def test_missing_asset_download_fails_closed(self):
+        package_job = mod._workflow_job_block(self.release, "package-windows")
         marker = "          name: windows-release-assets\n"
-        self.assertEqual(self.release.count(marker), 1)
+        self.assertEqual(package_job.count(marker), 1)
+        mutated_job = package_job.replace(marker, "", 1)
+        mutated = self.release.replace(package_job, mutated_job, 1)
         with self.assertRaisesRegex(ValueError, "download the windows-release-assets"):
-            self.validate(release=self.release.replace(marker, "", 1))
+            self.validate(release=mutated)
 
     def test_missing_hash_checks_fail_closed(self):
         for marker, expected in (("zip_sha256", "product asset digests"),

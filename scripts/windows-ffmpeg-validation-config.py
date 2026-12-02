@@ -33,6 +33,20 @@ def require(ok, message):
         raise ValueError(message)
 
 
+def _workflow_job_block(workflow, name):
+    jobs = re.search(r"(?m)^jobs:\n", workflow)
+    if jobs is None:
+        return ""
+    body = workflow[jobs.end():]
+    headers = list(re.finditer(r"(?m)^  ([A-Za-z0-9_-]+):\n", body))
+    selected = [header for header in headers if header.group(1) == name]
+    if len(selected) != 1:
+        return ""
+    header = selected[0]
+    end = next((other.start() for other in headers if other.start() > header.start()), len(body))
+    return body[header.start():end]
+
+
 BASELINE = "b8dfe957ec8b5c0ef5c4b31eea594b8486af744f"
 TRIPLET = "x64-windows-iris-dynamic"
 OS_IMPORT_ALLOWLIST = "packaging/windows/validation/windows-system-dll-allowlist.txt"
@@ -147,12 +161,13 @@ def validate_release_wiring(release_yml, package_ps1, release_audit, release_pol
     require("uses: ./.github/workflows/windows-ffmpeg-validation.yml" in release_yml
             and "export_release_assets: true" in release_yml,
             "release.yml must call the validation workflow with export_release_assets: true")
-    require("    needs: [release-preflight, windows-product-assets]\n" in release_yml,
+    package_windows = _workflow_job_block(release_yml, "package-windows")
+    require("    needs: [release-preflight, windows-product-assets]\n" in package_windows,
             "package-windows must depend on the verified product assets")
     require("uses: actions/download-artifact@"
-            "d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4" in release_yml
-            and "name: windows-release-assets" in release_yml,
-            "release.yml must download the windows-release-assets artifact")
+            "d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4" in package_windows
+            and "name: windows-release-assets" in package_windows,
+            "package-windows must download the windows-release-assets artifact")
     require(all(token in release_yml for token in ("zip_sha256", "installer_sha256")),
             "release.yml must verify the exported product asset digests")
     require(all(token in package_ps1 for token in (
