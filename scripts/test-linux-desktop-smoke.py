@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+"""Offline synthetic tests; no display server, package install or real user profile."""
+import contextlib
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SCRIPTS = Path(__file__).resolve().parent
+SPEC = importlib.util.spec_from_file_location("linux_desktop_smoke", SCRIPTS / "linux-desktop-smoke.py")
+smoke = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(smoke)
+
+FIXTURE = b"""#!/bin/sh
+set -eu
+test -f "$1/example.txt"
+test -f ./example.txt
+test -z "${SSH_AUTH_SOCK:-}${WAYLAND_DISPLAY:-}${HTTPS_PROXY:-}"
+for path in "$HOME" "$TMPDIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" \
+    "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"; do
+    test -d "$path"
+done
+test "$XDG_CONFIG_DIRS" = /etc/xdg
+test "$XDG_DATA_DIRS" = /usr/local/share:/usr/share
+printf '%s' "$$" > "$HOME/pid"
+mv "$HOME/pid" "$HOME/ready"
+exec sleep 30
+"""
+XDPYINFO = """
+name of display:    :99
+ default screen number:    0
+  dimensions:    1280x800 pixels (325x203 millimeters)
+  depth of root window:    24 planes
+"""
+
+
+def entry(name, body=b"", kind=tarfile.REGTYPE, target=""):
+    member = tarfile.TarInfo(name)
+    member.type, member.linkname = kind, target
+    member.size, member.mode = len(body), 0o755
+    return member, io.BytesIO(body)
+
+
+class StartupTest(unittest.TestCase):
+    def setUp(self):
+        self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.scratch = self.work / "scratch"
+        self.scratch.mkdir()
+        self.archive = self.work / "Iris-linux-appdir.tar.gz"
+        self.deb = self.work / "iris_test_amd64.deb"
+        self.deb.write_bytes(b"synthetic DEB bytes")
+        snapshots = self.work / "desktop-inputs"
+        snapshots.mkdir()
+        self.archive_snapshot = snapshots / self.archive.name
+        self.deb_snapshot = snapshots / self.deb.name
+        self.deb_snapshot.write_bytes(self.deb.read_bytes())
+        self.installed_fixture = self.work / "installed-fixture"
+        self.installed_fixture.write_bytes(FIXTURE)
+        self.installed_fixture.chmod(0o755)
+        self.report = self.work / "audit" / "linux-desktop-startup.json"
+        self.profiles = []
+        self.children = []
+        self.window_ids = lambda: "42\n"
+        self.enterContext(patch.object(tempfile, "tempdir", str(self.scratch)))
+        self.enterContext(patch.dict(os.environ, {"DISPLAY": ":99", "XAUTHORITY": "/test-authority",
+                                                  "WAYLAND_DISPLAY": "ambient", "SSH_AUTH_SOCK": "ambient",
+                                                  "HTTPS_PROXY": "ambient"}))
+        self.enterContext(patch.object(smoke.subprocess, "check_output", return_value=XDPYINFO))
+        self.enterContext(patch.object(smoke.subprocess, "run", side_effect=self.xdotool))
+        real_popen = subprocess.Popen
+
+        def launch(args, **kwargs):
+            binary = Path(args[0])
+            if binary == Path("/usr/bin/Iris"):
+                args = [self.installed_fixture, *args[1:]]
+            else:
+                self.assertTrue(binary.is_relative_to(self.scratch))
+                self.assertEqual(binary.name, "AppRun")
+            env = kwargs["env"]
+            self.profiles.append(Path(env["HOME"]))
+            child = real_popen(args, **kwargs)
+            self.children.append(child.pid)
+            return child
+
+        self.enterContext(patch.object(smoke.subprocess, "Popen", side_effect=launch))
+        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+
+    def tearDown(self):
+        self.assertEqual(list(self.scratch.iterdir()), [], "temporary extraction/profile leaked")
+        for pid in self.children:
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(pid, os.WNOHANG)
+
+    def xdotool(self, command, *, env, timeout, **_):
+        self.assertEqual(command, ["xdotool", "search", "--onlyvisible", "--all", "--maxdepth", "1",
+                                   "--pid", str(self.children[-1]), "--name", r"^Iris($| — )"])
+        self.assertGreater(timeout, 0)
+        self.assertLessEqual(timeout, 2)
+        marker = Path(env["HOME"]) / "ready"
+        ids = self.window_ids() if marker.is_file() else ""
+        if marker.is_file():
+            self.assertEqual(marker.read_text(), command[-3])
+        return subprocess.CompletedProcess(command, 0 if ids else 1, ids, "")
+
+    def make_archive(self, binary=FIXTURE, extra=()):
+        with tarfile.open(self.archive, "w:gz") as tar:
+            for member in (entry("Iris.AppDir", kind=tarfile.DIRTYPE),
+                           entry("Iris.AppDir/AppRun", binary), *extra):
+                tar.addfile(*member)
+
+    def run_phase(self, phase="appdir", timeout=3, visible=0.25):
+        if phase == "appdir":
+            self.archive_snapshot.write_bytes(self.archive.read_bytes())
+            archive, deb = self.archive_snapshot, self.deb_snapshot
+        else:
+            archive, deb = self.archive, self.deb
+        status = smoke.rehearse(phase, archive, deb, self.report, timeout, visible)
+        report = json.loads(self.report.read_text())
+        self.assertNotIn(str(self.work), self.report.read_text())
+        return status, report
+
+    def test_same_window_sustained_for_each_exact_artifact(self):
+        self.make_archive(extra=(entry("Iris.AppDir/libav.so", kind=tarfile.SYMTYPE, target="libav.so.1"),
+                                 entry("Iris.AppDir/libav.so.1", kind=tarfile.SYMTYPE, target="libav.so.1.2"),
+                                 entry("Iris.AppDir/libav.so.1.2", b"synthetic library")))
+        ok, pending = self.run_phase()
+        self.assertTrue(ok, pending)
+        self.assertEqual(pending["status"], "pending")
+        self.assertEqual(pending["launches"]["deb"]["status"], "not_run")
+        ok, report = self.run_phase("deb")
+        self.assertTrue(ok, report)
+        self.assertEqual(report["status"], "passed")
+        self.assertEqual(report["launches"]["deb"]["entrypoint"], "/usr/bin/Iris")
+        self.assertEqual(report["host"], smoke.host_details())
+        self.assertTrue(all(report["host"][k] for k in ("distro", "kernel", "arch")))
+        for phase, artifact in (("appdir", self.archive), ("deb", self.deb)):
+            data = artifact.read_bytes()
+            self.assertEqual(report["artifacts"][phase], {"name": artifact.name, "bytes": len(data),
+                                                         "sha256": hashlib.sha256(data).hexdigest()})
+            launch = report["launches"][phase]
+            self.assertEqual(launch["status"], "passed")
+            self.assertGreaterEqual(launch["visible_seconds"], 0.25)
+            self.assertEqual(launch["display"], {"server": "Xvfb", "display": ":99", "screen": 0,
+                                                "width": 1280, "height": 800, "depth": 24})
+        self.assertEqual(len(set(self.profiles)), 2)
+
+    def test_same_size_artifact_change_rejected_before_installed_launch(self):
+        self.make_archive()
+        for artifact in (self.archive, self.deb):
+            with self.subTest(artifact=artifact.name):
+                ok, report = self.run_phase()
+                self.assertTrue(ok, report)
+                original = artifact.read_bytes()
+                artifact.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+                launches_before = len(self.children)
+                ok, report = self.run_phase("deb")
+                self.assertFalse(ok)
+                self.assertEqual(report["status"], "failed")
+                self.assertIn("artifact bytes changed", report["launches"]["deb"]["detail"])
+                self.assertEqual(launches_before, len(self.children))
+                artifact.write_bytes(original)
+
+
+    def test_fingerprint_rejects_symlinks_and_oversized_artifacts(self):
+        link = self.work / "linked.deb"
+        link.symlink_to(self.deb)
+        with self.assertRaises(smoke.SmokeError):
+            smoke.fingerprint(link)
+        with patch.object(smoke, "MAX_ARTIFACT_BYTES", 4):
+            with self.assertRaises(smoke.SmokeError):
+                smoke.fingerprint(self.deb)
+
+    def test_archive_uncompressed_budget_is_enforced(self):
+        self.make_archive(extra=(entry("Iris.AppDir/large", b"1234"),))
+        with patch.object(smoke, "MAX_ARCHIVE_CONTENT_BYTES", len(FIXTURE) + 3):
+            ok, report = self.run_phase()
+        self.assertFalse(ok, report)
+        self.assertIn("extraction budget", report["launches"]["appdir"]["detail"])
+        self.assertFalse(self.children)
+
+    def test_launch_errors_fail_and_clean(self):
+        for binary, detail in ((b"#!/no-such-interpreter\n", "could not launch Iris"),
+                               (b"#!/bin/sh\nexit 7\n", "Iris exited")):
+            with self.subTest(detail=detail):
+                self.make_archive(binary)
+                ok, report = self.run_phase()
+                self.assertFalse(ok)
+                self.assertIn(detail, report["launches"]["appdir"]["detail"])
+
+    def test_surviving_process_and_transient_windows_do_not_pass(self):
+        self.make_archive()
+        ids = iter(range(42, 1000))
+        for windows in (lambda: "", lambda: f"{next(ids)}\n"):
+            self.window_ids = windows
+            ok, report = self.run_phase(timeout=0.65)
+            self.assertFalse(ok)
+            self.assertIn("timed out", report["launches"]["appdir"]["detail"])
+            self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_cancellation_during_probe_cleans_launch(self):
+        self.make_archive()
+
+        def cancel():
+            smoke.interrupted(signal.SIGTERM, None)
+            return "42\n"
+
+        self.window_ids = cancel
+        with patch.object(smoke, "cancelled", None):
+            ok, report = self.run_phase()
+        self.assertFalse(ok, report)
+        self.assertIn("interrupted by signal", report["launches"]["appdir"]["detail"])
+        self.assertTrue(self.children)
+
+    def test_unsafe_tar_members_rejected_before_launch(self):
+        bad_members = (
+            (entry("/absolute"),),
+            (entry("Iris.AppDir/../escape"),),
+            (entry("Iris.AppDir/AppRun"),),
+            (entry("Iris.AppDir/device", kind=tarfile.FIFOTYPE),),
+            (entry("Iris.AppDir/link", kind=tarfile.LNKTYPE, target="Iris.AppDir/AppRun"),),
+            (entry("Iris.AppDir/link", kind=tarfile.SYMTYPE, target="/outside"),),
+            (entry("Iris.AppDir/link", kind=tarfile.SYMTYPE, target="missing"),),
+            (entry("Iris.AppDir/link", kind=tarfile.SYMTYPE, target="link"),),
+            (entry("Iris.AppDir/link", kind=tarfile.SYMTYPE, target="AppRun"), entry("Iris.AppDir/link/child")),
+        )
+        for members in bad_members:
+            with self.subTest(member=(members[0][0].name, members[0][0].type, members[0][0].linkname)):
+                self.make_archive(extra=members)
+                ok, report = self.run_phase()
+                self.assertFalse(ok, report)
+                self.assertIn("AppDir", report["launches"]["appdir"]["detail"])
+                self.assertFalse(self.children)
+
+
+class WorkflowContractTest(unittest.TestCase):
+    def test_release_gates_staging_and_retains_bound_report(self):
+        release = (SCRIPTS.parent / ".github/workflows/release.yml").read_text()
+        self.assertIn("run: python3 scripts/test-linux-desktop-smoke.py", release)
+        job = release.split("  package-linux:\n", 1)[1].split("\n  windows-product-assets:", 1)[0]
+        deps = job.split("- name: Install system dependencies\n", 1)[1].split("- name:", 1)[0]
+        for package in ("xvfb", "xauth", "xdotool", "x11-utils"):
+            self.assertIn(package, deps)
+        before, after = job.split("- name: Verify Debian installer\n", 1)
+        gate = after.split("- name:", 1)[0]
+        self.assertIn("- name: Archive Linux AppDir", before)
+        self.assertIn('deb="dist/linux/iris_${version}_${arch}.deb"', gate)
+        self.assertIn('"${packages[0]}" == "$deb"', gate)
+        self.assertIn('./scripts/smoke-linux-deb.sh "$deb" dist/linux/Iris.AppDir', gate)
+        self.assertIn("--desktop dist/linux/Iris-linux-appdir.tar.gz audit/linux-desktop-startup.json", gate)
+        self.assertIn("timeout-minutes: 5", gate)
+        self.assertNotIn("if:", gate)
+        self.assertNotIn("continue-on-error:", gate)
+        self.assertIn("- name: Stage Linux release assets", after)
+        retained = after.split("- name: Retain linux audit evidence\n", 1)[1]
+        self.assertIn("name: audit-linux", retained)
+        self.assertIn("audit/linux-desktop-startup.json", retained)
+
+    def test_shared_installer_measures_copy_then_installs_it_once(self):
+        install = (SCRIPTS / "smoke-linux-deb.sh").read_text()
+        self.assertIn("-nolisten tcp", install)
+        self.assertEqual(install.count("sudo apt-get install"), 1)
+        order = ('trap cleanup EXIT', 'cp --reflink=auto -- "$deb" "$desktop_archive" "$snapshot_dir"',
+                 'desktop_smoke appdir "$snapshot_dir/${desktop_archive##*/}" "$install_deb"',
+                 'sudo apt-get install -y "$install_deb"', 'desktop_smoke deb "$desktop_archive" "$deb"')
+        self.assertEqual([install.index(s) for s in order], sorted(install.index(s) for s in order))
+        self.assertIn('sudo apt-get remove -y iris', install)
+        self.assertIn('rm -rf -- "$snapshot_dir"', install)
+
+
+if __name__ == "__main__":
+    unittest.main()

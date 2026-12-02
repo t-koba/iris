@@ -75,6 +75,9 @@ jobs:
       - name: Validate macOS ZIP verification offline
         timeout-minutes: 1
         run: python3 scripts/test-macos-app-zip-smoke.py
+      - name: Validate Linux desktop startup gate offline
+        timeout-minutes: 1
+        run: python3 scripts/test-linux-desktop-smoke.py
       - name: Validate macOS installer rehearsal offline
         timeout-minutes: 1
         run: python3 scripts/test-macos-installer-smoke.py
@@ -342,7 +345,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y zsh pkg-config clang dpkg-dev build-essential nasm patchelf curl gnupg zlib1g-dev libbz2-dev liblzma-dev
+          sudo apt-get install -y zsh pkg-config clang dpkg-dev build-essential nasm patchelf curl gnupg zlib1g-dev libbz2-dev liblzma-dev xvfb xauth xdotool x11-utils libgl1-mesa-dri mesa-vulkan-drivers
       - name: Fetch locked Rust inputs before offline packaging
         run: cargo fetch --locked
       - name: Package Linux AppDir for manual audit
@@ -382,6 +385,7 @@ jobs:
           python3 scripts/verify-posix-notices.py --platform linux dist/linux/Iris-linux-appdir.tar.gz
       - name: Verify Debian installer
         id: deb
+        timeout-minutes: 5
         shell: bash
         env:
           IRIS_FFMPEG_PREFIX: ${{ github.workspace }}/build/linux-ffmpeg
@@ -403,6 +407,7 @@ jobs:
             "$IRIS_FFMPEG_PREFIX/bin/ffmpeg" \
             -nostdin -v error -f lavfi -i testsrc2=size=64x48:rate=4 -t 1 -c:v mpeg4 -an "$RUNNER_TEMP/iris-video.avi"
           ./scripts/smoke-linux-deb.sh "$deb" dist/linux/Iris.AppDir \
+            --desktop dist/linux/Iris-linux-appdir.tar.gz audit/linux-desktop-startup.json \
             target/package-linux/release/examples/pdf_thumbnail_smoke \
             target/package-linux/release/examples/video_thumbnail_smoke "$RUNNER_TEMP/iris-video.avi"
           echo "arch=$arch" >> "$GITHUB_OUTPUT"
@@ -445,6 +450,7 @@ jobs:
           if-no-files-found: error
           path: |
             audit/linux.json
+            audit/linux-desktop-startup.json
             dist/linux/installed-ffmpeg-audit.json
             audit/native-evidence/linux.json
             audit/native-evidence/linux-review.json
