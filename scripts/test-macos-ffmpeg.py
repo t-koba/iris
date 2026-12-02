@@ -888,29 +888,36 @@ Load command 2
 
     def test_report_only_workflow_keeps_current_and_candidate_json_only(self):
         workflow = (ROOT / '.github/workflows/macos-runtime-validation.yml').read_text()
-        # Historical Homebrew comparison remains explicitly report-only.
-        self.assertIn('IRIS_MACOS_REPORT_ONLY=1 IRIS_MACOS_FFMPEG_BASELINE=1', workflow)
+
+        def step(name):
+            return workflow.split(f'\n      - name: {name}\n', 1)[1].split('\n      - ', 1)[0]
+
+        baseline = step('Audit report-only Homebrew baseline')
+        product = step('Audit pinned production package')
+        candidate = step('Validate pinned candidate')
+        # No other step or job can tolerate failure, including the pinned checks.
+        self.assertEqual(workflow.count('continue-on-error'), 1)
+        self.assertIn('        continue-on-error: true', baseline.splitlines())
+        gate = "        if: ${{ !cancelled() && steps.candidate_contracts.outcome == 'success' }}"
+        for pinned in (product, candidate):
+            self.assertIn(gate, pinned.splitlines())
+        self.assertIn('IRIS_MACOS_REPORT_ONLY=1 IRIS_MACOS_FFMPEG_BASELINE=1', baseline)
         self.assertIn('brew install ffmpeg pkg-config gnupg nasm cmake', workflow)
-        self.assertIn('./scripts/package-macos-app.sh', workflow)
-        self.assertIn('Audit pinned production package', workflow)
-        production_step = workflow.split('      - name: Audit pinned production package', 1)[1].split(
-            '      - name: Validate pinned candidate', 1)[0]
-        self.assertIn("if: ${{ !cancelled() && steps.candidate_contracts.outcome == 'success' }}", production_step)
-        self.assertNotIn('success()', production_step)
-        self.assertIn('python3 scripts/macos-ffmpeg.py check dist/macos/Iris.app', workflow)
-        self.assertIn('python3 scripts/release-audit.py macos --output audit/macos-product.json', workflow)
-        self.assertIn('python3 scripts/release-audit.py macos --output audit/macos.json', workflow)
-        self.assertIn('macos-ffmpeg.py validate audit/macos-candidate.json', workflow)
+        self.assertIn('./scripts/package-macos-app.sh', product)
+        self.assertIn('python3 scripts/macos-ffmpeg.py check dist/macos/Iris.app', product)
+        self.assertIn('python3 scripts/release-audit.py macos --output audit/macos-product.json', product)
+        self.assertIn('python3 scripts/release-audit.py macos --output audit/macos.json', baseline)
+        self.assertIn('macos-ffmpeg.py validate audit/macos-candidate.json', candidate)
         self.assertNotIn('actions/cache', workflow)
         self.assertNotIn('GH_TOKEN', workflow)
         self.assertEqual(workflow.count('actions/upload-artifact@'), 1)
-        self.assertIn('audit/macos.json', workflow)
-        self.assertIn('audit/macos-product.json', workflow)
-        self.assertIn('audit/macos-candidate.json', workflow)
+        upload = step('Retain JSON evidence only')
+        for report in ('macos', 'macos-product', 'macos-candidate'):
+            self.assertIn(f'            audit/{report}.json', upload.splitlines())
         self.assertIn("trap 'rm -rf dist/macos target/package-macos' EXIT", workflow)
         self.assertIn("trap 'rm -rf dist/macos target/macos-runtime-validation' EXIT", workflow)
         self.assertIn('rm -rf dist/macos target/package-macos target/macos-runtime-validation', workflow)
-        self.assertNotIn('dist/macos/Iris', workflow.split('upload-artifact')[-1])
+        self.assertNotIn('dist/macos/Iris', upload)
         source = (ROOT / 'scripts/macos-ffmpeg.py').read_text()
         self.assertLess(source.index('common.signature(status, policy)'), source.index("run('tar'", source.index('def build(')))
         self.assertIn("CARGO_TARGET_DIR=str(target)", source)

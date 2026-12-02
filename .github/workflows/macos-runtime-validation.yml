@@ -61,6 +61,8 @@ jobs:
         id: candidate_contracts
         run: python3 scripts/test-macos-ffmpeg.py
       - name: Audit report-only Homebrew baseline
+        # Comparison only; the pinned product audit and candidate validation remain mandatory.
+        continue-on-error: true
         shell: bash
         run: |
           # Historical Homebrew comparison only; never the production selector.
@@ -84,8 +86,8 @@ jobs:
           (cd dist/macos && shasum -a 256 Iris-macos.pkg > Iris-macos.pkg.sha256)
           python3 scripts/macos-installer-smoke.py --pkg dist/macos/Iris-macos.pkg --output audit/macos-installer-smoke.json
       - name: Validate pinned candidate
-        # Run after a baseline failure when candidate prerequisites passed;
-        # never continue after cancellation or a failed candidate-contract step.
+        # Collect the candidate JSON even if either audit failed, provided the
+        # candidate contracts passed and the job was not cancelled.
         if: ${{ !cancelled() && steps.candidate_contracts.outcome == 'success' }}
         shell: bash
         run: |

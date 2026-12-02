@@ -1110,6 +1110,8 @@ permissions:
             audit/macos-installer-smoke.json
 """] and macos.count("actions/upload-artifact@") == 1 and "audit/macos-candidate.json" in macos,
     "macOS Homebrew baseline is explicitly report-only": """      - name: Audit report-only Homebrew baseline
+        # Comparison only; the pinned product audit and candidate validation remain mandatory.
+        continue-on-error: true
         shell: bash
         run: |
           # Historical Homebrew comparison only; never the production selector.
@@ -1134,8 +1136,8 @@ permissions:
         id: candidate_contracts
 """ in macos
     and """      - name: Validate pinned candidate
-        # Run after a baseline failure when candidate prerequisites passed;
-        # never continue after cancellation or a failed candidate-contract step.
+        # Collect the candidate JSON even if either audit failed, provided the
+        # candidate contracts passed and the job was not cancelled.
         if: ${{ !cancelled() && steps.candidate_contracts.outcome == 'success' }}
 """ in macos
     and """          trap 'rm -rf dist/macos target/macos-runtime-validation' EXIT
