@@ -196,6 +196,21 @@ class Policy(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not established"):
             module.cargo_graph(selected, POLICY, WORKSPACE)
 
+    def test_runtime_path_package_accepts_cargo_name_omission(self):
+        value = report()
+        selected = graph(value)
+        package = selected["packages"][1]
+        package.update(id="path+$WORKSPACE/crates/jpegxr#0.3.1", name="jpegxr", version="0.3.1",
+                       source=None, source_kind="path", license=None, license_file=None,
+                       missing_metadata=["license", "license_file"])
+        selected["edges"][0].update(destination=package["id"], name="jpegxr")
+        self.assertEqual(module.cargo_graph(selected, POLICY, WORKSPACE), [])
+
+        package["id"] = "path+$WORKSPACE/crates/not-jpegxr#0.3.1"
+        selected["edges"][0]["destination"] = package["id"]
+        with self.assertRaisesRegex(ValueError, "not established as an Iris workspace member"):
+            module.cargo_graph(selected, POLICY, WORKSPACE)
+
     def test_missing_partial_and_malformed_reports(self):
         mutations = [lambda r: r.update(schema=3), lambda r: r.update(omitted_records=1),
                      lambda r: r.update(omitted_records=False), lambda r: r.update(limits={}),

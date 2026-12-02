@@ -206,8 +206,15 @@ def cargo_graph(graph, policy, workspace):
             continue
         if package["source_kind"] == "path":
             member = workspace.get(package["name"])
-            require(member is not None and pid == f'path+$WORKSPACE/{member}#{package["name"]}@{package["version"]}',
-                    "path package not established as an Iris workspace member")
+            member_prefix = f"path+$WORKSPACE/{member}#" if member is not None else None
+            package_spec = pid[len(member_prefix):] if member_prefix and pid.startswith(member_prefix) else None
+            accepted_specs = {f'{package["name"]}@{package["version"]}'}
+            if member is not None and member.rsplit("/", 1)[-1] == package["name"]:
+                # Cargo omits the redundant package name when the path leaf already names it.
+                accepted_specs.add(package["version"])
+            require(package_spec in accepted_specs,
+                    "path package not established as an Iris workspace member: "
+                    + package["name"] + " (" + pid + ")")
             continue
         try:
             require(spdx(package["license"], policy, pid), "runtime license blocked or LGPL legal review pending")
