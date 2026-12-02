@@ -42,6 +42,13 @@ name of display:    :99
   depth of root window:    24 planes
 """
 
+X11_TREE = """xwininfo: Window id: 0x50d (the root window) (has no name)
+
+  Root window id: 0x50d (the root window) (has no name)
+  Parent window id: 0x0 (none)
+"""
+PRIVATE_PATH = "/home/synthetic-private-user/private/customer.txt"
+
 
 def entry(name, body=b"", kind=tarfile.REGTYPE, target=""):
     member = tarfile.TarInfo(name)
@@ -70,6 +77,7 @@ class StartupTest(unittest.TestCase):
         self.profiles = []
         self.children = []
         self.window_ids = lambda: "42\n"
+        self.x11_outputs = {("xwininfo", "-root", "-children"): X11_TREE + "     0 children.\n"}
         self.enterContext(patch.object(tempfile, "tempdir", str(self.scratch)))
         self.enterContext(patch.dict(os.environ, {"DISPLAY": ":99",
                                                   "XAUTHORITY": str(self.work / "xvfb-run.test" / "Xauthority"),
@@ -80,6 +88,10 @@ class StartupTest(unittest.TestCase):
         real_popen = subprocess.Popen
 
         def launch(args, **kwargs):
+            if args[0] in ("xwininfo", "xdotool", "xprop"):
+                self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
+                return real_popen(["/bin/sh", "-c", 'printf "%s" "$1"; printf "%s" "$2" >&2',
+                                   "probe", self.x11_outputs[tuple(args)], PRIVATE_PATH], **kwargs)
             binary = Path(args[0])
             if binary == Path("/usr/bin/Iris"):
                 args = [self.installed_fixture, *args[1:]]
@@ -150,6 +162,7 @@ class StartupTest(unittest.TestCase):
             launch = report["launches"][phase]
             self.assertEqual(launch["status"], "passed")
             self.assertNotIn("stderr", launch)
+            self.assertNotIn("x11_timeout", launch)
             self.assertGreaterEqual(launch["visible_seconds"], 0.25)
             self.assertEqual(launch["display"], {"server": "Xvfb", "display": ":99", "screen": 0,
                                                 "width": 1280, "height": 800, "depth": 24})
@@ -217,8 +230,32 @@ class StartupTest(unittest.TestCase):
             self.window_ids = windows
             ok, report = self.run_phase(timeout=0.65)
             self.assertFalse(ok)
-            self.assertIn("timed out", report["launches"]["appdir"]["detail"])
+            launch = report["launches"]["appdir"]
+            self.assertIn("timed out", launch["detail"])
+            self.assertEqual(launch["x11_timeout"], {"count": 0, "truncated": False, "windows": []})
+            self.assertNotIn(PRIVATE_PATH, self.report.read_text())
             self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_timeout_reports_only_match_flags_for_a_visible_window(self):
+        self.make_archive()
+        self.window_ids = lambda: ""
+        window = "0x40002a"
+        self.x11_outputs.update({
+            ("xwininfo", "-root", "-children"): X11_TREE + f'     1 child:\n     {window} "{PRIVATE_PATH}": ()\n',
+            ("xwininfo", "-id", window, "-stats"): f'xwininfo: Window id: {window} "{PRIVATE_PATH}"\n'
+                                                   "  Map State: IsViewable\n",
+            ("xdotool", "getwindowname", str(int(window, 16))): PRIVATE_PATH + "\n",
+            ("xprop", "-id", window, "-notype", "-len", "4", "_NET_WM_PID"): f"_NET_WM_PID = {os.getpid()}\n",
+        })
+        ok, report = self.run_phase(timeout=0.65)
+        self.assertFalse(ok)
+        launch = report["launches"]["appdir"]
+        self.assertEqual(launch["detail"], "timed out waiting for a sustained visible Iris window")
+        self.assertEqual(launch["x11_timeout"], {
+            "count": 1, "truncated": False,
+            "windows": [{"id": window, "title_matches": False, "pid_matches": False, "in_process_group": False}],
+        })
+        self.assertNotIn(PRIVATE_PATH, self.report.read_text())
 
     def test_cancellation_during_probe_cleans_launch(self):
         self.make_archive()
@@ -233,6 +270,22 @@ class StartupTest(unittest.TestCase):
         self.assertFalse(ok, report)
         self.assertIn("interrupted by signal", report["launches"]["appdir"]["detail"])
         self.assertTrue(self.children)
+
+    def test_cancellation_during_timeout_diagnostics_is_not_reported_as_timeout(self):
+        self.make_archive()
+        self.window_ids = lambda: ""
+
+        def cancel(_pid, _env):
+            smoke.interrupted(signal.SIGTERM, None)
+            return {"count": None, "truncated": True, "windows": []}
+
+        with patch.object(smoke, "cancelled", None), \
+                patch.object(smoke, "x11_timeout_diagnostic", side_effect=cancel):
+            ok, report = self.run_phase(timeout=0.4)
+        self.assertFalse(ok, report)
+        launch = report["launches"]["appdir"]
+        self.assertIn("interrupted by signal", launch["detail"])
+        self.assertNotIn("x11_timeout", launch)
 
     def test_unsafe_tar_members_rejected_before_launch(self):
         bad_members = (

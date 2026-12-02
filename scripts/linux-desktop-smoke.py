@@ -23,12 +23,21 @@ MAX_ARTIFACT_BYTES = 512 << 20
 MAX_ARCHIVE_MEMBERS = 4096
 MAX_ARCHIVE_CONTENT_BYTES = 1 << 30
 MAX_STDERR_BYTES = 4096
+MAX_DIAGNOSTIC_WINDOWS = 8
+MAX_X11_OUTPUT_BYTES = 32 << 10
+IRIS_TITLE = r"^Iris($| — )"
 ENTRYPOINTS = {"appdir": f"{APPDIR}/AppRun", "deb": "/usr/bin/Iris"}
 cancelled = None
 
 
 class SmokeError(ValueError):
     """A startup failure safe to include in the retained report."""
+
+
+class StartupTimeout(SmokeError):
+    def __init__(self, windows):
+        super().__init__("timed out waiting for a sustained visible Iris window")
+        self.windows = windows
 
 
 def require(condition, detail):
@@ -142,7 +151,7 @@ def visible_windows(pid, env, timeout):
     # On the dedicated display without a window manager, the app window is a
     # root child. xdotool matches IsViewable, _NET_WM_PID and the Iris title.
     result = subprocess.run(["xdotool", "search", "--onlyvisible", "--all", "--maxdepth", "1",
-                             "--pid", str(pid), "--name", r"^Iris($| — )"], env=env,
+                             "--pid", str(pid), "--name", IRIS_TITLE], env=env,
                             timeout=timeout, text=True, stdin=subprocess.DEVNULL, capture_output=True)
     if result.returncode == 1 and not result.stderr and not result.stdout:
         return set()
@@ -150,6 +159,88 @@ def visible_windows(pid, env, timeout):
     require(result.returncode == 0 and windows and all(w.isascii() and w.isdecimal() for w in windows),
             "could not query visible Iris X11 windows")
     return set(windows)
+
+
+def x11_probe(command, env, deadline):
+    # A single tool cannot monopolize the shared budget. Bound stdout in memory
+    # and never collect stderr: even a failed probe may print a private title.
+    deadline = min(deadline, time.monotonic() + 0.25)
+    if cancelled is not None or time.monotonic() >= deadline:
+        return None
+    try:
+        with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0) as probe:
+            try:
+                output = bytearray()
+                while (remaining := deadline - time.monotonic()) > 0:
+                    if not select.select([probe.stdout], [], [], remaining)[0]:
+                        break
+                    chunk = probe.stdout.read(MAX_X11_OUTPUT_BYTES + 1 - len(output))
+                    if not chunk:
+                        if probe.wait(timeout=max(0, deadline - time.monotonic())) == 0:
+                            return bytes(output)
+                        break
+                    output.extend(chunk)
+                    if len(output) > MAX_X11_OUTPUT_BYTES:
+                        break
+            finally:
+                if probe.returncode is None:
+                    probe.kill()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def x11_timeout_diagnostic(pid, env):
+    deadline = time.monotonic() + 2
+
+    def probe(*command):
+        return x11_probe(command, env, deadline)
+
+    snapshot = {"count": 0, "truncated": False, "windows": []}
+    # xwininfo can list even untitled root children (there is no WM under
+    # Xvfb). Only use its structural fields; names never enter the report.
+    tree = probe("xwininfo", "-root", "-children")
+    if tree is None:
+        return dict(snapshot, count=None, truncated=True)
+    ids = dict.fromkeys(int(match, 16) for match in
+                        re.findall(rb"(?m)^[ 	]+(0x[0-9a-fA-F]{1,8})(?=[ 	])", tree))
+    # Count reports a lower bound when a probe fails, the deadline is reached,
+    # or one extra visible window confirms that the sample is truncated.
+    for window in ids:
+        if cancelled is not None or time.monotonic() >= deadline:
+            snapshot["truncated"] = True
+            break
+        wid = hex(window)
+        attributes = probe("xwininfo", "-id", wid, "-stats") or b""
+        states = re.findall(rb"(?m)^  Map State: (Is\w+)$", attributes)
+        if not states or states[-1] not in (b"IsViewable", b"IsUnviewable", b"IsUnMapped"):
+            snapshot["truncated"] = True
+            continue
+        if states[-1] != b"IsViewable":
+            continue
+        snapshot["count"] += 1
+        if len(snapshot["windows"]) == MAX_DIAGNOSTIC_WINDOWS:
+            snapshot["truncated"] = True
+            break
+        title = probe("xdotool", "getwindowname", str(window))
+        prop = probe("xprop", "-id", wid, "-notype", "-len", "4", "_NET_WM_PID")
+        match = re.fullmatch(rb"_NET_WM_PID = ([1-9][0-9]{0,9})\n?", prop or b"")
+        advertised_pid = int(match[1]) if match else None
+        same_group = None
+        if advertised_pid is not None and advertised_pid <= 2**31 - 1:
+            # The application was started in its own session and its leader
+            # is still unreaped. The property is advisory, not proof of ownership.
+            with suppress(OSError):
+                same_group = os.getpgid(advertised_pid) == pid
+        title_matches = None if title is None else bool(re.match(IRIS_TITLE.encode(), title.removesuffix(b"\n")))
+        snapshot["windows"].append({
+            "id": wid,
+            "title_matches": title_matches,
+            "pid_matches": None if prop is None else advertised_pid == pid,
+            "in_process_group": same_group,
+        })
+    return snapshot
 
 
 def drain_stderr(fd, stopped, prefix):
@@ -234,7 +325,10 @@ def sustain_window(executable, work, env, timeout, visible, stderr):
                 if now <= deadline and now - since >= visible:
                     return {"elapsed_seconds": round(now - start, 3), "visible_seconds": round(now - since, 3)}
             time.sleep(max(0, min(0.2, deadline - now)))
-        raise SmokeError("timed out waiting for a sustained visible Iris window")
+        diagnostic = x11_timeout_diagnostic(child.pid, env)
+        check_cancelled()
+        check_alive()
+        raise StartupTimeout(diagnostic)
     finally:
         # There is no user data to save. Kill the group before reaping its
         # leader so even a launcher that exited early can't strand helpers.
@@ -295,6 +389,8 @@ def rehearse(phase, archive, deb, output, timeout, visible):
     except (SmokeError, OSError, tarfile.TarError, subprocess.SubprocessError, EOFError) as error:
         launch.update(status="failed", detail=str(error) if isinstance(error, SmokeError)
                       else f"desktop smoke failed ({type(error).__name__})")
+        if isinstance(error, StartupTimeout):
+            launch["x11_timeout"] = error.windows
         if stderr:
             launch.update(stderr_diagnostic(stderr, work, env["XAUTHORITY"]))
         report["status"] = "failed"
