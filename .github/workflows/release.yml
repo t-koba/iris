@@ -433,6 +433,9 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: python scripts/release-audit.py linux --output audit/linux.json --native-evidence audit/native-evidence/linux.json --require-native-evidence
+      - name: Stage Linux audit evidence for retention
+        if: ${{ !cancelled() }}
+        run: cp dist/linux/installed-ffmpeg-audit.json audit/linux-installed-ffmpeg.json
       - name: Retain linux audit evidence
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -442,7 +445,7 @@ jobs:
           path: |
             audit/linux.json
             audit/linux-desktop-startup.json
-            dist/linux/installed-ffmpeg-audit.json
+            audit/linux-installed-ffmpeg.json
             audit/native-evidence/linux.json
             audit/native-evidence/linux-review.json
 

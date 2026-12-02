@@ -1844,10 +1844,14 @@ class Workflow(unittest.TestCase):
             encoding="utf-8"))
         self.assertIn({"path": "installed-ffmpeg-audit.json", "role": "evidence"},
                       mapping["staged_rules"])
-        retained = self.jobs["package-linux"].split(
-            "      - name: Retain linux audit evidence\n", 1)[1].split(
-                "\n  windows-product-assets:", 1)[0]
-        self.assertIn("dist/linux/installed-ffmpeg-audit.json", retained)
+        job = self.jobs["package-linux"]
+        staged = job.split("      - name: Stage Linux audit evidence for retention\n", 1)[1].split(
+            "      - name:", 1)[0]
+        retained = job.split("      - name: Retain linux audit evidence\n", 1)[1].split(
+            "\n  windows-product-assets:", 1)[0]
+        self.assertIn("cp dist/linux/installed-ffmpeg-audit.json audit/linux-installed-ffmpeg.json", staged)
+        self.assertIn("audit/linux-installed-ffmpeg.json", retained)
+        self.assertNotIn("dist/linux/installed-ffmpeg-audit.json", retained)
 
     def test_windows_installer_smoke_binds_inventory_and_exact_setup(self):
         job = self.jobs["package-windows"]
