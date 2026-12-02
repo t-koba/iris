@@ -27,6 +27,8 @@ See Apple's [instructions for opening an app by overriding security settings](ht
 
 ## Windows
 
+Both `Iris-windows.zip` and `Iris-windows-setup.exe` require the Microsoft-supported **Visual C++ Redistributable for Visual Studio 2015–2022 (x64)**. Iris does not bundle or download it. Setup refuses to install if any required runtime DLL is missing. See Microsoft's [redistribution guidance](https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files?view=msvc-170) and [latest supported package](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170).
+
 Download `Iris-windows.zip` or `Iris-windows-setup.exe` from the official release and compare its hash with the matching `.sha256` file. For unsigned downloads (the ZIP in both modes and setup in unsigned mode), SmartScreen may show **Windows protected your PC** or another unrecognized-app warning. If that specific SmartScreen dialog offers **More info** → **Run anyway**, consider it only after verifying the source and hash; the option may be unavailable on your device.
 
 Windows 11 Smart App Control can block unsigned apps and does not provide a per-app bypass. If it blocks Iris, leave Smart App Control and other system protections enabled and do not run Iris on that device. Never turn off Smart App Control, SmartScreen, Defender, or an organizational security policy to install Iris.

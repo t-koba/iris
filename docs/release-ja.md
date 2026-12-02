@@ -27,6 +27,8 @@ Apple の[セキュリティ設定を上書きしてアプリを開く手順](ht
 
 ## Windows
 
+`Iris-windows.zip` と `Iris-windows-setup.exe` のどちらにも、Microsoft がサポートする **Visual C++ Redistributable for Visual Studio 2015–2022 (x64)** が必要です。Iris はこれを同梱・ダウンロードしません。必要なランタイム DLL が一つでもない場合、セットアップはインストールを中止します。Microsoft の[再頒布の案内](https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files?view=msvc-170)と[最新のサポート対象パッケージ](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170)を参照してください。
+
 公式リリースから `Iris-windows.zip` または `Iris-windows-setup.exe` を取得し、対応する `.sha256` と照合してください。未署名の配布物（両モードの ZIP と、未署名モードのセットアップ）に対し、SmartScreen が **Windows によって PC が保護されました（Windows protected your PC）** などの未認識アプリ警告を表示する場合があります。その SmartScreen 画面に **詳細情報（More info）** → **実行（Run anyway）** が表示された場合でも、公式配布元とハッシュを確認したときだけ検討してください。端末によっては選択肢が表示されません。
 
 Windows 11 の Smart App Control は未署名アプリをブロックすることがあり、アプリ単体で許可する方法はありません。ブロックされた場合は Smart App Control やその他の保護を有効のままにし、その端末では Iris を実行しないでください。インストールのために Smart App Control、SmartScreen、Defender、組織のセキュリティポリシーを無効にしないでください。

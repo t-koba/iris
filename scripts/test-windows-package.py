@@ -274,10 +274,25 @@ class InstallerScriptContracts(unittest.TestCase):
                 self.assertNotIn(token, self.text)
 
     def test_windows_docs_cite_the_external_prerequisite(self):
-        for relative in ("README.md", "packaging/windows/ffmpeg-README.md"):
+        notice = (ROOT / "packaging/windows/ffmpeg-README.md").read_text(encoding="utf-8")
+        for marker in DOC_VC_REQUIRED:
+            self.assertIn(marker, notice)
+        self.assertNotIn("vc_redist.x64.exe", notice)
+
+        user_guides = {
+            "README.md": ("Iris はこれを同梱・ダウンロードしません", "セットアップはインストールを中止します"),
+            "docs/release.md": ("Iris does not bundle or download it", "Setup refuses to install"),
+            "docs/release-ja.md": ("Iris はこれを同梱・ダウンロードしません", "セットアップはインストールを中止します"),
+        }
+        for relative, language_markers in user_guides.items():
             with self.subTest(doc=relative):
                 text = (ROOT / relative).read_text(encoding="utf-8")
-                for marker in DOC_VC_REQUIRED:
+                for marker in (
+                    "Iris-windows.zip", "Iris-windows-setup.exe",
+                    "Visual C++ Redistributable for Visual Studio 2015–2022 (x64)",
+                    "https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist",
+                    *language_markers,
+                ):
                     self.assertIn(marker, text)
                 self.assertNotIn("vc_redist.x64.exe", text)
 
