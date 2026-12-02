@@ -117,6 +117,11 @@ EOF
         echo "dpkg-shlibdeps returned no runtime dependencies" >&2
         exit 1
     fi
+    # xkbcommon-dl loads X11 keyboard support via dlopen, so there is no
+    # DT_NEEDED entry for dpkg-shlibdeps to discover.
+    if [[ "$depends" != *libxkbcommon-x11-0* ]]; then
+        depends+=", libxkbcommon-x11-0"
+    fi
     printf '%s\n' "$depends" > "$appdir/usr/share/doc/iris/system-dependencies.txt"
     cp "$appdir/usr/share/doc/iris/system-dependencies.txt" "$deb_root/usr/share/doc/iris/"
     cat > "$deb_root/DEBIAN/control" <<EOF

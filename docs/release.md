@@ -25,6 +25,12 @@ Apple says **Open Anyway** is available for about one hour after you first try t
 
 See Apple's [instructions for opening an app by overriding security settings](https://support.apple.com/guide/mac-help/open-an-app-by-overriding-security-settings-mh40617/mac) and [Safely open apps on your Mac](https://support.apple.com/en-us/102445).
 
+## Linux
+
+On Debian or Ubuntu, install the downloaded `.deb` with `sudo apt install ./iris_<version>_<arch>.deb`; APT installs its declared runtime dependencies, including `libxkbcommon-x11-0`, which Iris loads for X11 keyboard input. Remove it with `sudo apt remove iris`.
+
+`Iris-linux-appdir.tar.gz` is a host-dependent AppDir archive, not an AppImage. Its host shared-library requirements are listed in `Iris.AppDir/usr/share/doc/iris/system-dependencies.txt`; Debian/Ubuntu X11 hosts need `libxkbcommon-x11-0` before running `Iris.AppDir/AppRun`; install it with `sudo apt install libxkbcommon-x11-0`. PDFium is included with both Linux artifacts.
+
 ## Windows
 
 Both `Iris-windows.zip` and `Iris-windows-setup.exe` require the Microsoft-supported **Visual C++ Redistributable for Visual Studio 2015–2022 (x64)**. Iris does not bundle or download it. Setup refuses to install if any required runtime DLL is missing. See Microsoft's [redistribution guidance](https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files?view=msvc-170) and [latest supported package](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170).

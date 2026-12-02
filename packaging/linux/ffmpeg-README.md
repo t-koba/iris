@@ -109,11 +109,13 @@ residual risk, not an assumption that malformed media is safe. This is not a cla
 broader security review.
 
 To ship FFmpeg fixes, distributors must update the source/hash/signature pin and rebuild;
-Ubuntu does not update these private bundled libraries. Debian's generated
-`Depends` declares the system dependency closure, including PDFium and Iris;
-unknown/missing package mappings block packaging. The AppDir uses that same
-closure on the build's Ubuntu baseline and is not a universal Linux binary.
-Its `system-dependencies.txt` records the corresponding Debian requirements.
+Ubuntu does not update these private bundled libraries. Debian `Depends`
+declares the system runtime requirements for Iris and the bundled native
+libraries. `dpkg-shlibdeps` discovers ELF-linked dependencies; `xkbcommon-dl`
+loads `libxkbcommon-x11-0` through `dlopen`, so packaging declares that runtime
+requirement explicitly. Unknown/missing package mappings block packaging. The
+AppDir uses the same Debian package list on the build's Ubuntu baseline and is
+not a universal Linux binary; `system-dependencies.txt` records the final set.
 The runtime's allowed system SONAMEs are explicit in the manifest policy.
 
 ## Validation without publication

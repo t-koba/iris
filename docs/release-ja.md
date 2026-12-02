@@ -25,6 +25,12 @@ Apple の説明では、**Open Anyway** はアプリを初めて開こうとし�
 
 Apple の[セキュリティ設定を上書きしてアプリを開く手順](https://support.apple.com/guide/mac-help/open-an-app-by-overriding-security-settings-mh40617/mac)および[Mac でアプリを安全に開く方法](https://support.apple.com/en-us/102445)を参照してください。
 
+## Linux
+
+Debian / Ubuntu では、ダウンロードした `.deb` を `sudo apt install ./iris_<version>_<arch>.deb` でインストールします。APT が宣言済みの実行時依存を導入します。Iris は X11 キーボード入力用に `libxkbcommon-x11-0` を実行時に読み込みます。削除する場合は `sudo apt remove iris` を実行します。
+
+`Iris-linux-appdir.tar.gz` は AppImage ではなく、ホスト依存の AppDir アーカイブです。ホスト側の共有ライブラリ要件は `Iris.AppDir/usr/share/doc/iris/system-dependencies.txt` に記録されています。Debian / Ubuntu の X11 環境では `Iris.AppDir/AppRun` の起動前に `sudo apt install libxkbcommon-x11-0` でインストールしてください。PDFium は Linux の両配布物に含まれます。
+
 ## Windows
 
 `Iris-windows.zip` と `Iris-windows-setup.exe` のどちらにも、Microsoft がサポートする **Visual C++ Redistributable for Visual Studio 2015–2022 (x64)** が必要です。Iris はこれを同梱・ダウンロードしません。必要なランタイム DLL が一つでもない場合、セットアップはインストールを中止します。Microsoft の[再頒布の案内](https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files?view=msvc-170)と[最新のサポート対象パッケージ](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170)を参照してください。

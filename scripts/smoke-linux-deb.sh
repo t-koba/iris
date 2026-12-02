@@ -73,6 +73,16 @@ if [[ -n $desktop_archive ]]; then
     cp --reflink=auto -- "$deb" "$desktop_archive" "$snapshot_dir"
 fi
 [[ $(dpkg-deb -f "$install_deb" Package) == iris ]]
+depends=$(dpkg-deb -f "$install_deb" Depends)
+system_dependencies=$(<"$appdir/usr/share/doc/iris/system-dependencies.txt")
+if [[ "$depends" != "$system_dependencies" ]]; then
+    echo "DEB Depends differs from the staged system-dependencies.txt" >&2
+    exit 1
+fi
+if [[ ", $depends, " != *", libxkbcommon-x11-0,"* ]]; then
+    echo "DEB does not declare the xkbcommon-dl X11 runtime dependency" >&2
+    exit 1
+fi
 if [[ -n $desktop_archive ]]; then
     # Launch the extracted AppRun before installation can mask a missing DSO.
     desktop_smoke appdir "$snapshot_dir/${desktop_archive##*/}" "$install_deb"

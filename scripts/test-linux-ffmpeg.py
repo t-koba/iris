@@ -895,5 +895,25 @@ exit "${PDFIUM_TEST_GH_EXIT:-0}"
         self.assertNotIn("dist/linux/iris-video.avi", release_linux)
 
 
+    def test_xkbcommon_x11_dlopen_dependency_is_declared(self):
+        package = (ROOT / "scripts/package-linux-appdir.sh").read_text(encoding="utf-8")
+        self.assertIn("xkbcommon-dl loads X11 keyboard support via dlopen", package)
+        self.assertIn('depends+=", libxkbcommon-x11-0"', package)
+        smoke = (ROOT / "scripts/smoke-linux-deb.sh").read_text(encoding="utf-8")
+        self.assertIn('dpkg-deb -f "$install_deb" Depends', smoke)
+        self.assertIn('DEB Depends differs from the staged system-dependencies.txt', smoke)
+        self.assertIn('libxkbcommon-x11-0', smoke)
+        release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        release_linux = release.split("  package-linux:", 1)[1].split("  package-windows:", 1)[0]
+        install = release_linux.split("- name: Install system dependencies", 1)[1].split(
+            "- name: Fetch locked Rust inputs", 1)[0]
+        self.assertIn("libxkbcommon-x11-0", install)
+        for path, required in (("README.md", "system-dependencies.txt"),
+                               ("docs/release.md", "host-dependent AppDir archive"),
+                               ("docs/release-ja.md", "ホスト依存の AppDir アーカイブ"),
+                               ("packaging/linux/ffmpeg-README.md", "through `dlopen`")):
+            self.assertIn(required, (ROOT / path).read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()
