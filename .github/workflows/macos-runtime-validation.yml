@@ -55,12 +55,13 @@ jobs:
           toolchain: 1.99.0
       - name: Fetch locked Rust inputs
         run: cargo fetch --locked
-      - name: Install comparison runtime and candidate build tools
-        run: brew install ffmpeg pkg-config gnupg nasm cmake
+      - name: Install required candidate build tools
+        run: brew install pkg-config gnupg nasm cmake
       - name: Check candidate contracts
         id: candidate_contracts
         run: python3 scripts/test-macos-ffmpeg.py
       - name: Audit report-only Homebrew baseline
+        id: homebrew_baseline
         # Comparison only; the pinned product audit and candidate validation remain mandatory.
         continue-on-error: true
         shell: bash
@@ -68,8 +69,42 @@ jobs:
           # Historical Homebrew comparison only; never the production selector.
           # Only JSON is retained, not the temporary app/ZIP/PKG.
           trap 'rm -rf dist/macos target/package-macos' EXIT
-          IRIS_MACOS_REPORT_ONLY=1 IRIS_MACOS_FFMPEG_BASELINE=1 ./scripts/package-macos-app.sh
-          python3 scripts/release-audit.py macos --output audit/macos.json
+          mkdir -p audit
+          rm -f audit/macos.json
+          status=success
+          stage=complete
+          exit_code=0
+          if brew install ffmpeg; then
+            if IRIS_MACOS_REPORT_ONLY=1 IRIS_MACOS_FFMPEG_BASELINE=1 ./scripts/package-macos-app.sh; then
+              if python3 scripts/release-audit.py macos --output audit/macos.json; then
+                :
+              else
+                exit_code=$?
+                status=failure
+                stage=audit
+              fi
+            else
+              exit_code=$?
+              status=failure
+              stage=package
+            fi
+          else
+            exit_code=$?
+            status=failure
+            stage=provisioning
+          fi
+          printf 'status=%s\nstage=%s\nexit_code=%s\n' "$status" "$stage" "$exit_code" >> "$GITHUB_OUTPUT"
+          if [[ "$status" == failure ]]; then
+            summary='Report-only Homebrew baseline failed'
+            case "$stage" in
+              provisioning) summary='Homebrew FFmpeg provisioning failed' ;;
+              package) summary='Homebrew baseline app packaging failed' ;;
+              audit) summary='Homebrew baseline audit failed' ;;
+            esac
+            printf '{"scope":"Report-only Homebrew baseline package and audit.","status":"unavailable","outcome":{"status":"failure","stage":"%s","exit_code":%s,"summary":"%s"}}\n' "$stage" "$exit_code" "$summary" > audit/macos.json
+            echo "::notice::Report-only Homebrew baseline failed at $stage (exit $exit_code); pinned validation continues."
+            exit 1
+          fi
       - name: Audit pinned production package
         if: ${{ !cancelled() && steps.candidate_contracts.outcome == 'success' }}
         shell: bash
@@ -89,6 +124,10 @@ jobs:
         # Collect the candidate JSON even if either audit failed, provided the
         # candidate contracts passed and the job was not cancelled.
         if: ${{ !cancelled() && steps.candidate_contracts.outcome == 'success' }}
+        env:
+          IRIS_MACOS_HOME_BREW_PACKAGE_STATUS: ${{ steps.homebrew_baseline.outputs.status }}
+          IRIS_MACOS_HOME_BREW_PACKAGE_STAGE: ${{ steps.homebrew_baseline.outputs.stage }}
+          IRIS_MACOS_HOME_BREW_PACKAGE_EXIT_CODE: ${{ steps.homebrew_baseline.outputs.exit_code }}
         shell: bash
         run: |
           # Pinned shared-library candidate bound to its fresh prefix. Cargo is

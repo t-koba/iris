@@ -856,12 +856,39 @@ def prepare(prefix):
                 configuration_records=len(records), signature_verified=True)
 
 
+def report_only_homebrew_package():
+    status = os.environ.get('IRIS_MACOS_HOME_BREW_PACKAGE_STATUS') or 'not_reported'
+    stage = os.environ.get('IRIS_MACOS_HOME_BREW_PACKAGE_STAGE') or 'not_reported'
+    exit_text = os.environ.get('IRIS_MACOS_HOME_BREW_PACKAGE_EXIT_CODE', '')
+    summaries = {
+        ('success', 'complete'): 'Homebrew baseline package and audit succeeded',
+        ('failure', 'provisioning'): 'Homebrew FFmpeg provisioning failed',
+        ('failure', 'package'): 'Homebrew baseline app packaging failed',
+        ('failure', 'audit'): 'Homebrew baseline audit failed',
+        ('not_reported', 'not_reported'): 'Report-only Homebrew package outcome was not supplied',
+    }
+    require((status, stage) in summaries, 'invalid report-only Homebrew package outcome')
+    result = dict(status=status, stage=stage, summary=summaries[(status, stage)])
+    if status == 'failure':
+        require(exit_text.isascii() and exit_text.isdecimal(), 'invalid report-only Homebrew exit code')
+        exit_code = int(exit_text)
+        require(1 <= exit_code <= 255, 'report-only Homebrew exit code out of range')
+        result['exit_code'] = exit_code
+    elif status == 'success':
+        require(exit_text == '0', 'invalid successful Homebrew exit code')
+        result['exit_code'] = 0
+    else:
+        require(exit_text == '', 'unexpected unreported Homebrew exit code')
+    return result
+
+
 def validate(output):
     require(sys.platform == 'darwin', 'native macOS required')
     require(not any(k.startswith('DYLD_') for k in os.environ), 'ambient DYLD overrides forbidden')
     app = ROOT / 'dist/macos/Iris.app'
     require(not app.parent.exists(), 'temporary macOS output must be fresh')
-    report = dict(scope='Report-only pinned candidate (not the current release runtime); not legal approval or release approval.', status='failed')
+    report = dict(scope='Report-only pinned candidate (not the current release runtime); not legal approval or release approval.',
+                  status='failed', report_only_homebrew_package=report_only_homebrew_package())
     scratch = ROOT / 'target/macos-runtime-validation'
     require(not scratch.exists(), 'candidate scratch must be fresh')
     scratch.mkdir(parents=True)
