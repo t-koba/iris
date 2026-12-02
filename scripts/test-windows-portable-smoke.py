@@ -27,6 +27,68 @@ def digest(contents):
     return hashlib.sha256(contents).hexdigest()
 
 
+class SharingViolation(OSError):
+    @property
+    def winerror(self):
+        return 32
+
+
+class FixtureCleanup(unittest.TestCase):
+    def test_retries_only_bounded_windows_sharing_violations(self):
+        class Fixture:
+            def __init__(self):
+                self.attempts = 0
+
+            def cleanup(self):
+                self.attempts += 1
+                if self.attempts < 3:
+                    raise SharingViolation("C:\\private\\runner\\fixture\\profile.lock")
+
+        fixture = Fixture()
+        with patch.object(SMOKE.time, "sleep") as sleep:
+            SMOKE._cleanup_startup_fixture(fixture)
+        self.assertEqual(fixture.attempts, 3)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [0.25, 0.5])
+
+    def test_other_cleanup_errors_are_not_retried(self):
+        class Fixture:
+            attempts = 0
+
+            def cleanup(self):
+                self.attempts += 1
+                raise OSError("cleanup failed")
+
+        fixture = Fixture()
+        with patch.object(SMOKE.time, "sleep") as sleep:
+            with self.assertRaisesRegex(OSError, "cleanup failed"):
+                SMOKE._cleanup_startup_fixture(fixture)
+        self.assertEqual(fixture.attempts, 1)
+        sleep.assert_not_called()
+
+    def test_persistent_sharing_violation_fails_after_bounded_retries(self):
+        class Fixture:
+            attempts = 0
+
+            def cleanup(self):
+                self.attempts += 1
+                raise SharingViolation("C:\\private\\runner\\fixture\\profile.lock")
+
+        fixture = Fixture()
+        with patch.object(SMOKE.time, "sleep") as sleep:
+            with self.assertRaises(SharingViolation):
+                SMOKE._cleanup_startup_fixture(fixture)
+        self.assertEqual(fixture.attempts, len(SMOKE.FIXTURE_CLEANUP_RETRY_DELAYS) + 1)
+        self.assertEqual(sleep.call_count, len(SMOKE.FIXTURE_CLEANUP_RETRY_DELAYS))
+
+    def test_cleanup_failure_reports_only_safe_os_error(self):
+        private_path = "C:\\private\\runner\\fixture\\profile.lock"
+        failure = SMOKE._phase_failure("fixture_cleanup_failed", "could not remove the GUI startup fixture",
+                                       SharingViolation(private_path))
+        self.assertEqual(failure["os_error"], {"kind": "win32", "code": 32})
+        self.assertNotIn(private_path, json.dumps(failure))
+        self.assertNotIn("private", json.dumps(failure))
+
+
 class Portable(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

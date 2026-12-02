@@ -375,6 +375,22 @@ def _startup_phases():
     return {name: {"status": "not_run"} for name in STARTUP_PHASES}
 
 
+FIXTURE_CLEANUP_RETRY_DELAYS = (0.25, 0.5, 1.0, 2.0)
+
+
+def _cleanup_startup_fixture(fixture):
+    """Retry transient Windows sharing violations, but never accept incomplete cleanup."""
+    for attempt in range(len(FIXTURE_CLEANUP_RETRY_DELAYS) + 1):
+        try:
+            fixture.cleanup()
+            return
+        except OSError as exc:
+            if (getattr(exc, "winerror", None) != 32
+                    or attempt == len(FIXTURE_CLEANUP_RETRY_DELAYS)):
+                raise
+            time.sleep(FIXTURE_CLEANUP_RETRY_DELAYS[attempt])
+
+
 def _phase_failure(code, message, error=None):
     failure = {"status": "fail", "code": code, "error": message + _os_error_detail(error)}
     info = _os_error_info(error)
@@ -437,7 +453,7 @@ def launch_product(product_dir, timeout, sustain, *, kind):
     finally:
         if fixture is not None:
             try:
-                fixture.cleanup()
+                _cleanup_startup_fixture(fixture)
             except (OSError, ValueError) as exc:
                 phases["fixture_cleanup"] = _phase_failure(
                     "fixture_cleanup_failed", "could not remove the GUI startup fixture", exc)
