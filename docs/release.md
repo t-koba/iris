@@ -27,6 +27,9 @@ See Apple's [instructions for opening an app by overriding security settings](ht
 
 ## Linux
 
+The official Linux artifacts are built and smoke-tested on Ubuntu 24.04 LTS (amd64).
+This is the minimum tested environment; other distributions and releases are unverified.
+
 On Debian or Ubuntu, install the downloaded `.deb` with `sudo apt install ./iris_<version>_<arch>.deb`; APT installs its declared runtime dependencies, including `libxkbcommon-x11-0`, which Iris loads for X11 keyboard input. Remove it with `sudo apt remove iris`.
 
 `Iris-linux-appdir.tar.gz` is a host-dependent AppDir archive, not an AppImage. Its host shared-library requirements are listed in `Iris.AppDir/usr/share/doc/iris/system-dependencies.txt`; Debian/Ubuntu X11 hosts need `libxkbcommon-x11-0` before running `Iris.AppDir/AppRun`; install it with `sudo apt install libxkbcommon-x11-0`. PDFium is included with both Linux artifacts.

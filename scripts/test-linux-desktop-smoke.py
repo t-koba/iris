@@ -323,6 +323,27 @@ class StartupTest(unittest.TestCase):
 
 
 class WorkflowContractTest(unittest.TestCase):
+    def test_linux_release_baseline_is_built_smoked_and_documented(self):
+        root = SCRIPTS.parent
+        release = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        job = release.split("  package-linux:\n", 1)[1].split("\n  windows-product-assets:", 1)[0]
+        self.assertIn("    runs-on: ubuntu-24.04\n", job)
+        documents = (
+            ("README.md", "### Linux\n", "Ubuntu 24.04 LTS（amd64）",
+             "iris_<version>_<arch>.deb", "最低検証環境"),
+            ("docs/release.md", "## Linux\n", "Ubuntu 24.04 LTS (amd64)",
+             "downloaded `.deb`", "minimum tested environment"),
+            ("docs/release-ja.md", "## Linux\n", "Ubuntu 24.04 LTS（amd64）",
+             "ダウンロードした `.deb`", "最低検証環境"),
+        )
+        for path, heading, baseline, asset, floor in documents:
+            with self.subTest(path=path):
+                text = (root / path).read_text(encoding="utf-8")
+                section = text.split(heading, 1)[1]
+                self.assertIn(baseline, section)
+                self.assertIn(floor, section)
+                self.assertLess(section.index(baseline), section.index(asset))
+
     def test_release_gates_staging_and_retains_bound_report(self):
         release = (SCRIPTS.parent / ".github/workflows/release.yml").read_text()
         self.assertIn("run: python3 scripts/test-linux-desktop-smoke.py", release)

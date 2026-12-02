@@ -59,6 +59,9 @@ macOS 14 以降が必要です。未署名の Iris.app に対する Gatekeeper �
 
 ### Linux
 
+公式 Linux 配布物は Ubuntu 24.04 LTS（amd64）でビルド・起動テストしています。
+これは最低検証環境です。他のディストリビューション／リリースでは検証していません。
+
 - `iris_<version>_<arch>.deb`: Debian/Ubuntu 系では、ダウンロードしたファイルを指定してインストールします。
 
   ```bash

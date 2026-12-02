@@ -27,6 +27,9 @@ Apple の[セキュリティ設定を上書きしてアプリを開く手順](ht
 
 ## Linux
 
+公式 Linux 配布物は Ubuntu 24.04 LTS（amd64）でビルド・起動テストしています。
+これは最低検証環境です。他のディストリビューション／リリースでは検証していません。
+
 Debian / Ubuntu では、ダウンロードした `.deb` を `sudo apt install ./iris_<version>_<arch>.deb` でインストールします。APT が宣言済みの実行時依存を導入します。Iris は X11 キーボード入力用に `libxkbcommon-x11-0` を実行時に読み込みます。削除する場合は `sudo apt remove iris` を実行します。
 
 `Iris-linux-appdir.tar.gz` は AppImage ではなく、ホスト依存の AppDir アーカイブです。ホスト側の共有ライブラリ要件は `Iris.AppDir/usr/share/doc/iris/system-dependencies.txt` に記録されています。Debian / Ubuntu の X11 環境では `Iris.AppDir/AppRun` の起動前に `sudo apt install libxkbcommon-x11-0` でインストールしてください。PDFium は Linux の両配布物に含まれます。
