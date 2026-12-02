@@ -1694,7 +1694,7 @@ class InstalledWindowsPayload(unittest.TestCase):
 class Workflow(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.source = (ROOT / ".github/workflows/release.yml").read_text()
+        cls.source = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         cls.jobs = dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)",
                                   cls.source.split("jobs:\n", 1)[1], re.M | re.S))
 
@@ -1738,6 +1738,16 @@ class Workflow(unittest.TestCase):
         self.assertNotIn("pdfium_attestation_verified", self.source)
         for limit in ("MAX_REPORT_BYTES", "MAX_METADATA_BYTES", "MAX_CARGO_PACKAGES"):
             self.assertIn("vars.IRIS_RELEASE_AUDIT_" + limit, self.source)
+
+    def test_linux_installed_ffmpeg_audit_is_mapped_and_retained(self):
+        mapping = json.loads((ROOT / "packaging/native-evidence/linux-mapping.json").read_text(
+            encoding="utf-8"))
+        self.assertIn({"path": "installed-ffmpeg-audit.json", "role": "evidence"},
+                      mapping["staged_rules"])
+        retained = self.jobs["package-linux"].split(
+            "      - name: Retain linux audit evidence\n", 1)[1].split(
+                "\n  windows-product-assets:", 1)[0]
+        self.assertIn("dist/linux/installed-ffmpeg-audit.json", retained)
 
     def test_windows_installer_smoke_binds_inventory_and_exact_setup(self):
         job = self.jobs["package-windows"]

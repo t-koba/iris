@@ -142,6 +142,10 @@
       "role": "data"
     },
     {
+      "path": "installed-ffmpeg-audit.json",
+      "role": "evidence"
+    },
+    {
       "path": "Iris-linux-*.tar.gz",
       "role": "data"
     },

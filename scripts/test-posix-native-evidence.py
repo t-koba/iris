@@ -54,7 +54,8 @@ LINUX_EXTRA = ("Iris.AppDir/AppRun", "Iris.AppDir/iris.desktop", "Iris.AppDir/ir
                "Iris.AppDir/usr/share/doc/iris/pdfium/args.gn",
                "Iris.AppDir/usr/share/doc/iris/pdfium/licenses/pdfium.txt",
                "Iris.AppDir/usr/share/doc/iris/ffmpeg/config.h",
-               "ffmpeg-audit.json", "Iris-linux-appdir.tar.gz",
+               "ffmpeg-audit.json", "installed-ffmpeg-audit.json",
+               "Iris-linux-appdir.tar.gz",
                "Iris-linux-appdir.tar.gz.sha256", "iris_1.0_amd64.deb",
                "iris_1.0_amd64.deb.sha256")
 
