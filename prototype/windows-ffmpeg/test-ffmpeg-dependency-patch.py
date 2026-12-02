@@ -448,8 +448,8 @@ class Bin2cPatchTests(unittest.TestCase):
             self.assertFalse(output.exists())
 
     def test_build_routes_third_adaptation_to_common_mak_in_patch_order(self):
-        build = (ROOT / "build-windows-ffmpeg-prototype.ps1").read_text()
-        self.assertIn('source = "ffbuild/common.mak"\n        command = "adapt-bin2c"', build)
+        build = (ROOT / "build-windows-ffmpeg-prototype.ps1").read_text(encoding="utf-8")
+        self.assertRegex(build, r'source = "ffbuild/common\.mak"\n\s+command = "adapt-bin2c"')
         self.assertIn('$adaptation.command (Join-Path $workDir $adaptation.source)', build)
         self.assertIn('Set-PrototypeFfmpegPatch $overlayRaw $adaptation.baseline $adaptation.overlay', build)
         self.assertLess(build.index('foreach ($name in $derived.Patches)'),

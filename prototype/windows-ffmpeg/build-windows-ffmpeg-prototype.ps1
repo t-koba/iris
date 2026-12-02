@@ -159,228 +159,232 @@ if ($null -eq $baselineVersion) { $baselineVersion = $baselinePortManifest.'vers
 Write-Host "baseline ffmpeg port version: $baselineVersion (recorded only; build uses pinned commit $ffmpegCommit)"
 
 # Pin the exact FFmpeg source commit without trusting mutable refs.
-# Keep the pinned source checkout outside Cargo's cached target tree. A
-# previous cache could restore this large repository and make cleanup flaky.
+# Keep the pinned source checkout outside Cargo's cached target tree and
+# remove it once the deterministic source bundle has been created.
 $workDir = Join-Path ([System.IO.Path]::GetTempPath()) ("iris-ffmpeg-source-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $workDir | Out-Null
-git clone --no-checkout $ffmpegRepo $workDir
-if ($LASTEXITCODE -ne 0) { throw "FFmpeg clone failed" }
-Push-Location $workDir
 try {
-    git fetch --depth 1 origin $ffmpegCommit
-    if ($LASTEXITCODE -ne 0) { throw "FFmpeg fetch of pinned commit $ffmpegCommit failed" }
-    # vcpkg stores its patch files as -text/LF, but FFmpeg Makefiles may be
-    # converted by Windows core.autocrlf. Keep patch contexts byte-compatible.
-    git -C $workDir config core.autocrlf false
-    if ($LASTEXITCODE -ne 0) { throw "FFmpeg checkout line-ending configuration failed" }
-    $autoCrlf = ((git -C $workDir config --get core.autocrlf) | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0 -or $autoCrlf -ne "false") { throw "FFmpeg checkout must keep core.autocrlf=false" }
-    git cat-file -e "$ffmpegCommit^{commit}"
-    if ($LASTEXITCODE -ne 0) { throw "pinned FFmpeg commit object is missing after fetch" }
-    git checkout --detach $ffmpegCommit --quiet
-    if ($LASTEXITCODE -ne 0) { throw "FFmpeg checkout of $ffmpegCommit failed" }
-    $actual = ((git rev-parse HEAD) | Out-String).Trim()
-    if ($actual -ne $ffmpegCommit) { throw "FFmpeg HEAD $actual != pinned $ffmpegCommit" }
-    git log -1 --format="ffmpeg HEAD: %H %ad %s" --date=short
-} finally {
-    Pop-Location
-}
-
-# Derive the source fetch and omit the proof-bound unsupported OpenGL disable.
-# Keep every baseline patch in declared order except the hash-pinned 0004, 0007 and 0045
-# patches, which receive exact-context replacements for this pinned source.
-# Hash-pinned 0047 and 0052 require upstream-supersession proof at their sequential stages.
-$baselinePortfile = Join-Path $baselinePortDir "portfile.cmake"
-$baselinePortfileHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $baselinePortfile).Hash.ToLowerInvariant()
-$gitHelper = Get-Content -Raw -LiteralPath (Join-Path $vcpkgRoot "scripts/cmake/vcpkg_from_git.cmake")
-. (Join-Path $scriptDir "derive-ffmpeg-overlay.ps1")
-# Validate pristine configure before any sequential patch changes its hash.
-# This writes evidence only, never the baseline port or vcpkg checkout.
-$openglPortPath = Join-Path $evidenceDir "opengl-portfile.cmake"
-$openglJson = & python (Join-Path $scriptDir "ffmpeg-dependency-patch.py") omit-opengl-disable (Join-Path $workDir "configure") $baselinePortfile $openglPortPath
-if ($LASTEXITCODE -ne 0) { throw "pinned unsupported OpenGL disable validation failed" }
-$portfileTransformation = $openglJson | ConvertFrom-Json
-$derived = ConvertTo-PrototypeFfmpegPort (Get-Content -Raw -LiteralPath $openglPortPath) $gitHelper $ffmpegRepo $ffmpegCommit
-Remove-Item -LiteralPath $openglPortPath
-$adaptations = @(
-    [pscustomobject]@{
-        baseline = $pins.vcpkg.ffmpeg_dependency_patch.name
-        overlay = $pins.vcpkg.ffmpeg_dependency_patch.overlay_name
-        pin = $pins.vcpkg.ffmpeg_dependency_patch
-        source = "configure"
-        command = "adapt"
-        label = "dependency"
-    },
-    [pscustomobject]@{
-        baseline = $pins.vcpkg.ffmpeg_lib_naming_patch.name
-        overlay = $pins.vcpkg.ffmpeg_lib_naming_patch.overlay_name
-        pin = $pins.vcpkg.ffmpeg_lib_naming_patch
-        source = "configure"
-        command = "adapt-lib-naming"
-        label = "library-name"
-    },
-    [pscustomobject]@{
-        baseline = $pins.vcpkg.ffmpeg_bin2c_patch.name
-        overlay = $pins.vcpkg.ffmpeg_bin2c_patch.overlay_name
-        pin = $pins.vcpkg.ffmpeg_bin2c_patch
-        source = "ffbuild/common.mak"
-        command = "adapt-bin2c"
-        label = "prebuilt-bin2c"
+    git clone --no-checkout $ffmpegRepo $workDir
+    if ($LASTEXITCODE -ne 0) { throw "FFmpeg clone failed" }
+    Push-Location $workDir
+    try {
+        git fetch --depth 1 origin $ffmpegCommit
+        if ($LASTEXITCODE -ne 0) { throw "FFmpeg fetch of pinned commit $ffmpegCommit failed" }
+        # vcpkg stores its patch files as -text/LF, but FFmpeg Makefiles may be
+        # converted by Windows core.autocrlf. Keep patch contexts byte-compatible.
+        git -C $workDir config core.autocrlf false
+        if ($LASTEXITCODE -ne 0) { throw "FFmpeg checkout line-ending configuration failed" }
+        $autoCrlf = ((git -C $workDir config --get core.autocrlf) | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0 -or $autoCrlf -ne "false") { throw "FFmpeg checkout must keep core.autocrlf=false" }
+        git cat-file -e "$ffmpegCommit^{commit}"
+        if ($LASTEXITCODE -ne 0) { throw "pinned FFmpeg commit object is missing after fetch" }
+        git checkout --detach $ffmpegCommit --quiet
+        if ($LASTEXITCODE -ne 0) { throw "FFmpeg checkout of $ffmpegCommit failed" }
+        $actual = ((git rev-parse HEAD) | Out-String).Trim()
+        if ($actual -ne $ffmpegCommit) { throw "FFmpeg HEAD $actual != pinned $ffmpegCommit" }
+        git log -1 --format="ffmpeg HEAD: %H %ad %s" --date=short
+    } finally {
+        Pop-Location
     }
-)
-if ($adaptations[0].baseline -cne "0004-dependencies.patch" -or $adaptations[0].overlay -cne "0004-dependencies-pinned.patch") { throw "unsupported pinned dependency patch name" }
-if ($adaptations[1].baseline -cne "0007-fix-lib-naming.patch" -or $adaptations[1].overlay -cne "0007-fix-lib-naming-pinned.patch") { throw "unsupported pinned library-name patch name" }
-if ($adaptations[2].baseline -cne "0045-use-prebuilt-bin2c.patch" -or $adaptations[2].overlay -cne "0045-use-prebuilt-bin2c-pinned.patch") { throw "unsupported pinned prebuilt-bin2c patch name" }
-$supersededPatch = $pins.vcpkg.ffmpeg_msvc_utf8_patch
-if ($supersededPatch.name -cne "0047-fix-msvc-utf8.patch" -or @($derived.Patches | Where-Object { $_ -ceq $supersededPatch.name }).Count -ne 1) { throw "expected exactly one pinned MSVC UTF-8 patch" }
-$swscalePatch = $pins.vcpkg.ffmpeg_unstable_swscale_patch
-if ($swscalePatch.name -cne "0052-fix-disable-unstable-swscale-link.patch" -or @($derived.Patches | Where-Object { $_ -ceq $swscalePatch.name }).Count -ne 1) { throw "expected exactly one pinned unstable swscale patch" }
-$overlayRaw = $derived.Portfile
-foreach ($adaptation in $adaptations) {
-    if (@($derived.Patches | Where-Object { $_ -ceq $adaptation.baseline }).Count -ne 1) { throw "baseline FFmpeg patch series must contain exactly one pinned patch: $($adaptation.baseline)" }
-    if (@($derived.Patches | Where-Object { $_ -ceq $adaptation.overlay }).Count -ne 0) { throw "baseline FFmpeg patch series already contains adapted patch name: $($adaptation.overlay)" }
-    $patchRewrite = Set-PrototypeFfmpegPatch $overlayRaw $adaptation.baseline $adaptation.overlay
-    $overlayRaw = $patchRewrite.Portfile
-}
 
-# Apply the retained PATCHES sequentially to this clean exact-commit checkout,
-# in portfile order (not filename order, nor independently against pristine HEAD).
-$patchResults = @()
-$patchFailures = @()
-$adaptedPatchFiles = @{}
-Push-Location $workDir
-try {
-    foreach ($name in $derived.Patches) {
-        $patchPath = Join-Path $baselinePortDir $name
-        if ($name -ceq $supersededPatch.name) {
-            $supersessionPath = Join-Path $evidenceDir "msvc-utf8-supersession.json"
-            & python (Join-Path $scriptDir "ffmpeg-dependency-patch.py") omit-msvc-utf8 (Join-Path $workDir "configure") $patchPath $supersessionPath
-            if ($LASTEXITCODE -ne 0) { throw "pinned MSVC UTF-8 upstream-supersession validation failed" }
-            $supersession = Get-Content -Raw -LiteralPath $supersessionPath | ConvertFrom-Json
-            $overlayRaw = (Set-PrototypeFfmpegPatch $overlayRaw $name '').Portfile
-            $patchResults += [ordered]@{ patch = $name; omitted = $true; applied = $false; evidence = $supersession }
-            continue
+    # Derive the source fetch and omit the proof-bound unsupported OpenGL disable.
+    # Keep every baseline patch in declared order except the hash-pinned 0004, 0007 and 0045
+    # patches, which receive exact-context replacements for this pinned source.
+    # Hash-pinned 0047 and 0052 require upstream-supersession proof at their sequential stages.
+    $baselinePortfile = Join-Path $baselinePortDir "portfile.cmake"
+    $baselinePortfileHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $baselinePortfile).Hash.ToLowerInvariant()
+    $gitHelper = Get-Content -Raw -LiteralPath (Join-Path $vcpkgRoot "scripts/cmake/vcpkg_from_git.cmake")
+    . (Join-Path $scriptDir "derive-ffmpeg-overlay.ps1")
+    # Validate pristine configure before any sequential patch changes its hash.
+    # This writes evidence only, never the baseline port or vcpkg checkout.
+    $openglPortPath = Join-Path $evidenceDir "opengl-portfile.cmake"
+    $openglJson = & python (Join-Path $scriptDir "ffmpeg-dependency-patch.py") omit-opengl-disable (Join-Path $workDir "configure") $baselinePortfile $openglPortPath
+    if ($LASTEXITCODE -ne 0) { throw "pinned unsupported OpenGL disable validation failed" }
+    $portfileTransformation = $openglJson | ConvertFrom-Json
+    $derived = ConvertTo-PrototypeFfmpegPort (Get-Content -Raw -LiteralPath $openglPortPath) $gitHelper $ffmpegRepo $ffmpegCommit
+    Remove-Item -LiteralPath $openglPortPath
+    $adaptations = @(
+        [pscustomobject]@{
+            baseline = $pins.vcpkg.ffmpeg_dependency_patch.name
+            overlay = $pins.vcpkg.ffmpeg_dependency_patch.overlay_name
+            pin = $pins.vcpkg.ffmpeg_dependency_patch
+            source = "configure"
+            command = "adapt"
+            label = "dependency"
+        },
+        [pscustomobject]@{
+            baseline = $pins.vcpkg.ffmpeg_lib_naming_patch.name
+            overlay = $pins.vcpkg.ffmpeg_lib_naming_patch.overlay_name
+            pin = $pins.vcpkg.ffmpeg_lib_naming_patch
+            source = "configure"
+            command = "adapt-lib-naming"
+            label = "library-name"
+        },
+        [pscustomobject]@{
+            baseline = $pins.vcpkg.ffmpeg_bin2c_patch.name
+            overlay = $pins.vcpkg.ffmpeg_bin2c_patch.overlay_name
+            pin = $pins.vcpkg.ffmpeg_bin2c_patch
+            source = "ffbuild/common.mak"
+            command = "adapt-bin2c"
+            label = "prebuilt-bin2c"
         }
-        if ($name -ceq $swscalePatch.name) {
-            $supersessionPath = Join-Path $evidenceDir "unstable-swscale-supersession.json"
-            & python (Join-Path $scriptDir "ffmpeg-dependency-patch.py") omit-unstable-swscale $workDir $patchPath $supersessionPath
-            if ($LASTEXITCODE -ne 0) { throw "pinned unstable swscale upstream-supersession validation failed" }
-            $supersession = Get-Content -Raw -LiteralPath $supersessionPath | ConvertFrom-Json
-            $overlayRaw = (Set-PrototypeFfmpegPatch $overlayRaw $name '').Portfile
-            $patchResults += [ordered]@{ patch = $name; omitted = $true; applied = $false; evidence = $supersession }
-            continue
-        }
-        $adaptation = $adaptations | Where-Object { $_.baseline -ceq $name } | Select-Object -First 1
-        if ($null -ne $adaptation) {
-            $adaptedPatchPath = Join-Path $evidenceDir $adaptation.overlay
-            & python (Join-Path $scriptDir "ffmpeg-dependency-patch.py") $adaptation.command (Join-Path $workDir $adaptation.source) $patchPath $adaptedPatchPath
-            if ($LASTEXITCODE -ne 0) { throw "pinned FFmpeg $($adaptation.label)-patch adaptation failed: $name" }
-            if (!(Test-Path -LiteralPath $adaptedPatchPath -PathType Leaf)) { throw "adapted patch missing: $adaptedPatchPath" }
-            git apply --check --whitespace=nowarn $adaptedPatchPath
-            if ($LASTEXITCODE -ne 0) { throw "adapted patch does not apply to pinned FFmpeg after prior patches: $name" }
-            git apply --whitespace=nowarn $adaptedPatchPath
-            if ($LASTEXITCODE -ne 0) { throw "adapted patch application failed after check: $name" }
-            $patchResults += [ordered]@{
-                patch = $name
-                overlay_patch = $adaptation.overlay
-                applies = $true
-                adapted = $true
-                baseline_sha256 = $adaptation.pin.sha256
-                overlay_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $adaptedPatchPath).Hash.ToLowerInvariant()
+    )
+    if ($adaptations[0].baseline -cne "0004-dependencies.patch" -or $adaptations[0].overlay -cne "0004-dependencies-pinned.patch") { throw "unsupported pinned dependency patch name" }
+    if ($adaptations[1].baseline -cne "0007-fix-lib-naming.patch" -or $adaptations[1].overlay -cne "0007-fix-lib-naming-pinned.patch") { throw "unsupported pinned library-name patch name" }
+    if ($adaptations[2].baseline -cne "0045-use-prebuilt-bin2c.patch" -or $adaptations[2].overlay -cne "0045-use-prebuilt-bin2c-pinned.patch") { throw "unsupported pinned prebuilt-bin2c patch name" }
+    $supersededPatch = $pins.vcpkg.ffmpeg_msvc_utf8_patch
+    if ($supersededPatch.name -cne "0047-fix-msvc-utf8.patch" -or @($derived.Patches | Where-Object { $_ -ceq $supersededPatch.name }).Count -ne 1) { throw "expected exactly one pinned MSVC UTF-8 patch" }
+    $swscalePatch = $pins.vcpkg.ffmpeg_unstable_swscale_patch
+    if ($swscalePatch.name -cne "0052-fix-disable-unstable-swscale-link.patch" -or @($derived.Patches | Where-Object { $_ -ceq $swscalePatch.name }).Count -ne 1) { throw "expected exactly one pinned unstable swscale patch" }
+    $overlayRaw = $derived.Portfile
+    foreach ($adaptation in $adaptations) {
+        if (@($derived.Patches | Where-Object { $_ -ceq $adaptation.baseline }).Count -ne 1) { throw "baseline FFmpeg patch series must contain exactly one pinned patch: $($adaptation.baseline)" }
+        if (@($derived.Patches | Where-Object { $_ -ceq $adaptation.overlay }).Count -ne 0) { throw "baseline FFmpeg patch series already contains adapted patch name: $($adaptation.overlay)" }
+        $patchRewrite = Set-PrototypeFfmpegPatch $overlayRaw $adaptation.baseline $adaptation.overlay
+        $overlayRaw = $patchRewrite.Portfile
+    }
+
+    # Apply the retained PATCHES sequentially to this clean exact-commit checkout,
+    # in portfile order (not filename order, nor independently against pristine HEAD).
+    $patchResults = @()
+    $patchFailures = @()
+    $adaptedPatchFiles = @{}
+    Push-Location $workDir
+    try {
+        foreach ($name in $derived.Patches) {
+            $patchPath = Join-Path $baselinePortDir $name
+            if ($name -ceq $supersededPatch.name) {
+                $supersessionPath = Join-Path $evidenceDir "msvc-utf8-supersession.json"
+                & python (Join-Path $scriptDir "ffmpeg-dependency-patch.py") omit-msvc-utf8 (Join-Path $workDir "configure") $patchPath $supersessionPath
+                if ($LASTEXITCODE -ne 0) { throw "pinned MSVC UTF-8 upstream-supersession validation failed" }
+                $supersession = Get-Content -Raw -LiteralPath $supersessionPath | ConvertFrom-Json
+                $overlayRaw = (Set-PrototypeFfmpegPatch $overlayRaw $name '').Portfile
+                $patchResults += [ordered]@{ patch = $name; omitted = $true; applied = $false; evidence = $supersession }
+                continue
             }
-            $adaptedPatchFiles[$name] = [ordered]@{ path = $adaptedPatchPath; overlay = $adaptation.overlay }
-            Write-Host "pinned source-context patch applied: $name -> $($adaptation.overlay)"
-            continue
+            if ($name -ceq $swscalePatch.name) {
+                $supersessionPath = Join-Path $evidenceDir "unstable-swscale-supersession.json"
+                & python (Join-Path $scriptDir "ffmpeg-dependency-patch.py") omit-unstable-swscale $workDir $patchPath $supersessionPath
+                if ($LASTEXITCODE -ne 0) { throw "pinned unstable swscale upstream-supersession validation failed" }
+                $supersession = Get-Content -Raw -LiteralPath $supersessionPath | ConvertFrom-Json
+                $overlayRaw = (Set-PrototypeFfmpegPatch $overlayRaw $name '').Portfile
+                $patchResults += [ordered]@{ patch = $name; omitted = $true; applied = $false; evidence = $supersession }
+                continue
+            }
+            $adaptation = $adaptations | Where-Object { $_.baseline -ceq $name } | Select-Object -First 1
+            if ($null -ne $adaptation) {
+                $adaptedPatchPath = Join-Path $evidenceDir $adaptation.overlay
+                & python (Join-Path $scriptDir "ffmpeg-dependency-patch.py") $adaptation.command (Join-Path $workDir $adaptation.source) $patchPath $adaptedPatchPath
+                if ($LASTEXITCODE -ne 0) { throw "pinned FFmpeg $($adaptation.label)-patch adaptation failed: $name" }
+                if (!(Test-Path -LiteralPath $adaptedPatchPath -PathType Leaf)) { throw "adapted patch missing: $adaptedPatchPath" }
+                git apply --check --whitespace=nowarn $adaptedPatchPath
+                if ($LASTEXITCODE -ne 0) { throw "adapted patch does not apply to pinned FFmpeg after prior patches: $name" }
+                git apply --whitespace=nowarn $adaptedPatchPath
+                if ($LASTEXITCODE -ne 0) { throw "adapted patch application failed after check: $name" }
+                $patchResults += [ordered]@{
+                    patch = $name
+                    overlay_patch = $adaptation.overlay
+                    applies = $true
+                    adapted = $true
+                    baseline_sha256 = $adaptation.pin.sha256
+                    overlay_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $adaptedPatchPath).Hash.ToLowerInvariant()
+                }
+                $adaptedPatchFiles[$name] = [ordered]@{ path = $adaptedPatchPath; overlay = $adaptation.overlay }
+                Write-Host "pinned source-context patch applied: $name -> $($adaptation.overlay)"
+                continue
+            }
+            git apply --check --whitespace=nowarn $patchPath
+            if ($LASTEXITCODE -eq 0) {
+                git apply --whitespace=nowarn $patchPath
+                if ($LASTEXITCODE -ne 0) { throw "patch application failed after check: $name" }
+                $patchResults += @{ patch = $name; overlay_patch = $name; applies = $true; adapted = $false }
+                Write-Host "patch applied: $name"
+            } else {
+                $patchResults += @{ patch = $name; overlay_patch = $name; applies = $false; adapted = $false }
+                $patchFailures += $name
+                Write-Host "patch DOES NOT apply: $name"
+                break
+            }
         }
-        git apply --check --whitespace=nowarn $patchPath
-        if ($LASTEXITCODE -eq 0) {
-            git apply --whitespace=nowarn $patchPath
-            if ($LASTEXITCODE -ne 0) { throw "patch application failed after check: $name" }
-            $patchResults += @{ patch = $name; overlay_patch = $name; applies = $true; adapted = $false }
-            Write-Host "patch applied: $name"
-        } else {
-            $patchResults += @{ patch = $name; overlay_patch = $name; applies = $false; adapted = $false }
-            $patchFailures += $name
-            Write-Host "patch DOES NOT apply: $name"
-            break
-        }
+    } finally {
+        Pop-Location
+    }
+
+    $sourceRecord = [ordered]@{
+        schema = 1
+        ffmpeg = [ordered]@{ repository = $ffmpegRepo; commit = $ffmpegCommit }
+        vcpkg = [ordered]@{ root = $vcpkgRoot; baseline = $vcpkgBaseline; head = $vcpkgHead; baseline_port_version = "$baselineVersion" }
+        triplet = $effectiveTriplet
+        linkage = "dynamic"
+        features = "default-only plus test-only ffmpeg executable (no gpl, nonfree, all)"
+        portfile_transformation = $portfileTransformation
+        patches = $patchResults
+    }
+    $sourceRecord | ConvertTo-Json -Depth 6 | Out-File -Encoding utf8 (Join-Path $evidenceDir "ffmpeg-source.json")
+    if ($patchFailures.Count -gt 0) {
+        throw ("vcpkg FFmpeg baseline patch series does not apply cleanly to {0} ({1} failing: {2}); refusing fallback to 9.0.2. Adapt the port patch series for the pinned commit and re-test the build." -f $ffmpegCommit, $patchFailures.Count, ($patchFailures -join ", "))
+    }
+    if ($patchResults.Count -eq 0) { throw "baseline ffmpeg port has no patches to validate; refusing to proceed without MSVC patch/config evidence" }
+
+    # --- Test-only overlay derived from the pinned baseline port ---
+    # Overlay invokes vcpkg_from_git(REF db8537d8cc7962bd3d07254d6ceff21d888817d4) against https://github.com/FFmpeg/FFmpeg.git.
+    # Copy the exact baseline port, then use the guarded source/patch/OpenGL
+    # derivation while retaining unrelated baseline configuration. The overlay is
+    # written under target/ (never into the vcpkg checkout or release paths).
+    $overlayRoot = Join-Path $evidenceDir "overlay-ports"
+    $overlayPortDir = Join-Path $overlayRoot "ffmpeg"
+    if (Test-Path -LiteralPath $overlayRoot) { Remove-Item -Recurse -Force -LiteralPath $overlayRoot }
+    New-Item -ItemType Directory -Force -Path $overlayPortDir | Out-Null
+    Copy-Item -Recurse -Force -Path (Join-Path $baselinePortDir "*") -Destination $overlayPortDir
+    # Retain omitted 0047 and 0052 only in the exact baseline source-bundle section.
+    Remove-Item -LiteralPath (Join-Path $overlayPortDir $supersededPatch.name)
+    Remove-Item -LiteralPath (Join-Path $overlayPortDir $swscalePatch.name)
+    foreach ($name in $adaptedPatchFiles.Keys) {
+        $adaptedPatch = $adaptedPatchFiles[$name]
+        if (!(Test-Path -LiteralPath $adaptedPatch.path -PathType Leaf)) { throw "adapted patch missing before overlay copy: $name" }
+        Copy-Item -Force -LiteralPath $adaptedPatch.path -Destination (Join-Path $overlayPortDir $adaptedPatch.overlay)
+    }
+    $overlayPortfile = Join-Path $overlayPortDir "portfile.cmake"
+    if (!(Test-Path -LiteralPath $overlayPortfile -PathType Leaf)) { throw "overlay portfile missing after copy: $overlayPortfile" }
+    # Do not append a newline: source-bundle proof preserves unrelated port text.
+    [System.IO.File]::WriteAllText($overlayPortfile, $overlayRaw, [System.Text.UTF8Encoding]::new($false))
+    $overlayPortfileHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $overlayPortfile).Hash.ToLowerInvariant()
+    # Overlay port version must not claim 9.0.2: mark it as the pinned commit.
+    $overlayManifestPath = Join-Path $overlayPortDir "vcpkg.json"
+    if (Test-Path -LiteralPath $overlayManifestPath -PathType Leaf) {
+        $overlayManifestRaw = Get-Content -Raw -LiteralPath $overlayManifestPath
+        # Replace the baseline version with a pinned version-string; keep features/dependencies.
+        $overlayManifest = $overlayManifestRaw | ConvertFrom-Json
+        # Remove `version` if present and set `version-string` to the pinned commit marker.
+        if ($null -ne $overlayManifest.version) { $overlayManifest.PSObject.Properties.Remove("version") }
+        $overlayManifest | Add-Member -NotePropertyName "version-string" -NotePropertyValue "pinned-$ffmpegCommit" -Force
+        $overlayManifest | ConvertTo-Json -Depth 8 | Out-File -Encoding utf8 $overlayManifestPath
+        $overlayManifestCheck = Get-Content -Raw -LiteralPath $overlayManifestPath
+        if ($overlayManifestCheck -match "9\.0\.2") { throw "overlay vcpkg.json still references 9.0.2 after pinning; refusing fallback" }
+    }
+    Write-Host "overlay derived from baseline $vcpkgBaseline with REF $ffmpegCommit"
+    git -C $vcpkgRoot diff --no-index --stat $baselinePortDir $overlayPortDir 2>&1 | Select-Object -First 20
+    $overlayRaw | Out-File -Encoding utf8 (Join-Path $evidenceDir "overlay-portfile.cmake")
+    (Get-FileHash -Algorithm SHA256 -LiteralPath $overlayPortfile).Hash | Out-File -Encoding utf8 (Join-Path $evidenceDir "overlay-portfile.sha256")
+    [ordered]@{
+        schema = 1
+        baseline = [ordered]@{ root = $baselinePortDir; baseline = $vcpkgBaseline; portfile_sha256 = $baselinePortfileHash }
+        overlay = [ordered]@{ dir = $overlayPortDir; portfile_sha256 = $overlayPortfileHash; ref = $ffmpegCommit; repo = $ffmpegRepo }
+        portfile_transformation = $portfileTransformation
+        patches = $patchResults
+    } | ConvertTo-Json -Depth 6 | Out-File -Encoding utf8 (Join-Path $evidenceDir "overlay.json")
+
+    # Retain deterministic pristine source + exact baseline port/patches + recipe.
+    $sourceBundle = Join-Path $evidenceDir "source-bundle"
+    & python (Join-Path $scriptDir "source-bundle.py") create $workDir $vcpkgRoot $overlayPortDir $sourceBundle
+    if ($LASTEXITCODE -ne 0) { throw "prototype FFmpeg source bundle generation/verification failed" }
+    $sourceBundleManifest = Join-Path $sourceBundle "MANIFEST.json"
+    $sourceBundleRecord = [ordered]@{
+        sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $sourceBundleManifest).Hash.ToLowerInvariant()
+        bytes = (Get-Item -LiteralPath $sourceBundleManifest).Length
     }
 } finally {
-    Pop-Location
-}
-
-$sourceRecord = [ordered]@{
-    schema = 1
-    ffmpeg = [ordered]@{ repository = $ffmpegRepo; commit = $ffmpegCommit }
-    vcpkg = [ordered]@{ root = $vcpkgRoot; baseline = $vcpkgBaseline; head = $vcpkgHead; baseline_port_version = "$baselineVersion" }
-    triplet = $effectiveTriplet
-    linkage = "dynamic"
-    features = "default-only plus test-only ffmpeg executable (no gpl, nonfree, all)"
-    portfile_transformation = $portfileTransformation
-    patches = $patchResults
-}
-$sourceRecord | ConvertTo-Json -Depth 6 | Out-File -Encoding utf8 (Join-Path $evidenceDir "ffmpeg-source.json")
-if ($patchFailures.Count -gt 0) {
-    throw ("vcpkg FFmpeg baseline patch series does not apply cleanly to {0} ({1} failing: {2}); refusing fallback to 9.0.2. Adapt the port patch series for the pinned commit and re-test the build." -f $ffmpegCommit, $patchFailures.Count, ($patchFailures -join ", "))
-}
-if ($patchResults.Count -eq 0) { throw "baseline ffmpeg port has no patches to validate; refusing to proceed without MSVC patch/config evidence" }
-
-# --- Test-only overlay derived from the pinned baseline port ---
-# Overlay invokes vcpkg_from_git(REF db8537d8cc7962bd3d07254d6ceff21d888817d4) against https://github.com/FFmpeg/FFmpeg.git.
-# Copy the exact baseline port, then use the guarded source/patch/OpenGL
-# derivation while retaining unrelated baseline configuration. The overlay is
-# written under target/ (never into the vcpkg checkout or release paths).
-$overlayRoot = Join-Path $evidenceDir "overlay-ports"
-$overlayPortDir = Join-Path $overlayRoot "ffmpeg"
-if (Test-Path -LiteralPath $overlayRoot) { Remove-Item -Recurse -Force -LiteralPath $overlayRoot }
-New-Item -ItemType Directory -Force -Path $overlayPortDir | Out-Null
-Copy-Item -Recurse -Force -Path (Join-Path $baselinePortDir "*") -Destination $overlayPortDir
-# Retain omitted 0047 and 0052 only in the exact baseline source-bundle section.
-Remove-Item -LiteralPath (Join-Path $overlayPortDir $supersededPatch.name)
-Remove-Item -LiteralPath (Join-Path $overlayPortDir $swscalePatch.name)
-foreach ($name in $adaptedPatchFiles.Keys) {
-    $adaptedPatch = $adaptedPatchFiles[$name]
-    if (!(Test-Path -LiteralPath $adaptedPatch.path -PathType Leaf)) { throw "adapted patch missing before overlay copy: $name" }
-    Copy-Item -Force -LiteralPath $adaptedPatch.path -Destination (Join-Path $overlayPortDir $adaptedPatch.overlay)
-}
-$overlayPortfile = Join-Path $overlayPortDir "portfile.cmake"
-if (!(Test-Path -LiteralPath $overlayPortfile -PathType Leaf)) { throw "overlay portfile missing after copy: $overlayPortfile" }
-# Do not append a newline: source-bundle proof preserves unrelated port text.
-[System.IO.File]::WriteAllText($overlayPortfile, $overlayRaw, [System.Text.UTF8Encoding]::new($false))
-$overlayPortfileHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $overlayPortfile).Hash.ToLowerInvariant()
-# Overlay port version must not claim 9.0.2: mark it as the pinned commit.
-$overlayManifestPath = Join-Path $overlayPortDir "vcpkg.json"
-if (Test-Path -LiteralPath $overlayManifestPath -PathType Leaf) {
-    $overlayManifestRaw = Get-Content -Raw -LiteralPath $overlayManifestPath
-    # Replace the baseline version with a pinned version-string; keep features/dependencies.
-    $overlayManifest = $overlayManifestRaw | ConvertFrom-Json
-    # Remove `version` if present and set `version-string` to the pinned commit marker.
-    if ($null -ne $overlayManifest.version) { $overlayManifest.PSObject.Properties.Remove("version") }
-    $overlayManifest | Add-Member -NotePropertyName "version-string" -NotePropertyValue "pinned-$ffmpegCommit" -Force
-    $overlayManifest | ConvertTo-Json -Depth 8 | Out-File -Encoding utf8 $overlayManifestPath
-    $overlayManifestCheck = Get-Content -Raw -LiteralPath $overlayManifestPath
-    if ($overlayManifestCheck -match "9\.0\.2") { throw "overlay vcpkg.json still references 9.0.2 after pinning; refusing fallback" }
-}
-Write-Host "overlay derived from baseline $vcpkgBaseline with REF $ffmpegCommit"
-git -C $vcpkgRoot diff --no-index --stat $baselinePortDir $overlayPortDir 2>&1 | Select-Object -First 20
-$overlayRaw | Out-File -Encoding utf8 (Join-Path $evidenceDir "overlay-portfile.cmake")
-(Get-FileHash -Algorithm SHA256 -LiteralPath $overlayPortfile).Hash | Out-File -Encoding utf8 (Join-Path $evidenceDir "overlay-portfile.sha256")
-[ordered]@{
-    schema = 1
-    baseline = [ordered]@{ root = $baselinePortDir; baseline = $vcpkgBaseline; portfile_sha256 = $baselinePortfileHash }
-    overlay = [ordered]@{ dir = $overlayPortDir; portfile_sha256 = $overlayPortfileHash; ref = $ffmpegCommit; repo = $ffmpegRepo }
-    portfile_transformation = $portfileTransformation
-    patches = $patchResults
-} | ConvertTo-Json -Depth 6 | Out-File -Encoding utf8 (Join-Path $evidenceDir "overlay.json")
-
-# Retain deterministic pristine source + exact baseline port/patches + recipe.
-$sourceBundle = Join-Path $evidenceDir "source-bundle"
-& python (Join-Path $scriptDir "source-bundle.py") create $workDir $vcpkgRoot $overlayPortDir $sourceBundle
-if ($LASTEXITCODE -ne 0) { throw "prototype FFmpeg source bundle generation/verification failed" }
-$sourceBundleManifest = Join-Path $sourceBundle "MANIFEST.json"
-$sourceBundleRecord = [ordered]@{
-    sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $sourceBundleManifest).Hash.ToLowerInvariant()
-    bytes = (Get-Item -LiteralPath $sourceBundleManifest).Length
+    Remove-Item -Recurse -Force -LiteralPath $workDir
 }
 
 # --- Install/build FFmpeg from the exact pinned commit via the overlay ---

@@ -357,6 +357,22 @@ class BundleTests(unittest.TestCase):
         self.assertIn('$actual = ((git rev-parse HEAD) | Out-String).Trim()', build)
         self.assertIn('if ($actual -ne $ffmpegCommit) { throw', build)
 
+    def test_source_checkout_cleanup_covers_success_and_failure(self):
+        build = (ROOT / "build-windows-ffmpeg-prototype.ps1").read_text(encoding="utf-8")
+        start = build.index('$workDir = Join-Path ([System.IO.Path]::GetTempPath())')
+        end = build.index('# --- Install/build FFmpeg', start)
+        checkout = build[start:end]
+        clone = checkout.index('git clone --no-checkout')
+        enclosing_try = checkout.rfind('try {', 0, clone)
+        source_bundle = checkout.index('source-bundle.py") create', clone)
+        cleanup = checkout.index(
+            '} finally {\n    Remove-Item -Recurse -Force -LiteralPath $workDir\n}',
+            source_bundle,
+        )
+        self.assertLess(enclosing_try, clone)
+        self.assertLess(clone, source_bundle)
+        self.assertLess(source_bundle, cleanup)
+
     def test_package_and_evidence_wiring(self):
         build = (ROOT / "build-windows-ffmpeg-prototype.ps1").read_text(encoding="utf-8")
         stage = (ROOT / "stage-windows-prototype-app.ps1").read_text(encoding="utf-8")
