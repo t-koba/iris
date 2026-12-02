@@ -74,24 +74,12 @@ pub(super) fn candidate_from_range(
     }
 
     let probe_len = len.min(JPEG_PROBE_BYTES);
-    let mut probe = source.read_range(start, probe_len)?;
+    let probe = source.read_range(start, probe_len)?;
     let (width, height) = match crate::jpeg::jpeg_dimensions(&probe) {
         Some(dimensions) => dimensions,
         None if probe_len < len => {
-            let middle_len = len.min(JPEG_MIDDLE_PROBE_BYTES);
-            let missing_len = middle_len.checked_sub(probe_len)?;
-            if missing_len != 0 {
-                let missing_start = start.checked_add(u64::try_from(probe_len).ok()?)?;
-                probe.extend_from_slice(&source.read_range(missing_start, missing_len)?);
-            }
-            match crate::jpeg::jpeg_dimensions(&probe) {
-                Some(dimensions) => dimensions,
-                None if middle_len < len => {
-                    let full = source.read_range(start, len)?;
-                    crate::jpeg::jpeg_dimensions(&full)?
-                }
-                None => return None,
-            }
+            let full = source.read_range(start, len)?;
+            crate::jpeg::jpeg_dimensions(&full)?
         }
         None => return None,
     };
@@ -209,9 +197,9 @@ mod tests {
     }
 
     #[test]
-    fn middle_sof_needs_only_the_missing_probe_bytes() {
+    fn middle_sof_needs_only_the_bounded_probe() {
         let start = 37;
-        let len = JPEG_MIDDLE_PROBE_BYTES - 1;
+        let len = JPEG_PROBE_BYTES - 1;
         let mut data = vec![0; start];
         data.extend_from_slice(&[0xFF, 0xD8]);
         data.extend_from_slice(&max_length_app_segment(0xE0));
@@ -226,13 +214,7 @@ mod tests {
         let start = start as u64;
         let candidate = candidate_from_range(&source, start, len).unwrap();
         assert_eq!((candidate.width, candidate.height), (640, 480));
-        assert_eq!(
-            source.reads.into_inner(),
-            vec![
-                (start, JPEG_PROBE_BYTES),
-                (start + JPEG_PROBE_BYTES as u64, len - JPEG_PROBE_BYTES),
-            ]
-        );
+        assert_eq!(source.reads.into_inner(), vec![(start, len)]);
     }
 
     #[test]
@@ -254,14 +236,7 @@ mod tests {
         assert_eq!(candidate.byte_len, total);
         assert_eq!(
             source.reads.into_inner(),
-            vec![
-                (0, JPEG_PROBE_BYTES),
-                (
-                    JPEG_PROBE_BYTES as u64,
-                    JPEG_MIDDLE_PROBE_BYTES - JPEG_PROBE_BYTES,
-                ),
-                (0, total),
-            ]
+            vec![(0, JPEG_PROBE_BYTES), (0, total)]
         );
     }
 }
