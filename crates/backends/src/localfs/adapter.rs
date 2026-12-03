@@ -12,7 +12,7 @@ use iris_core_domain::types::error::BackendError;
 use iris_core_domain::types::list::{EntryNameOnly, ListCursor, ListPage, ListedEntry};
 use iris_core_domain::types::metadata::{MetadataLevel, MetadataResult};
 use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef, StableId};
-use iris_core_domain::types::operation::{OperationKind, OperationTicket, TicketId};
+use iris_core_domain::types::operation::{OperationKind, OperationTicket, TicketId, WriteOutcome};
 use iris_core_domain::types::options::{ConflictResolution, CopyOptions, DeleteMode, MoveOptions};
 use iris_core_domain::types::progress::ByteRange;
 use iris_core_domain::types::read_handle::ReadHandle;
@@ -510,6 +510,7 @@ impl BackendAdapter for LocalFsAdapter {
             on_conflict,
         )
         .await
+        .map(|outcome| outcome.ticket)
     }
 
     async fn write_from_reader(
@@ -518,7 +519,7 @@ impl BackendAdapter for LocalFsAdapter {
         reader: Pin<Box<dyn AsyncRead + Send>>,
         content_length: Option<u64>,
         on_conflict: ConflictResolution,
-    ) -> Result<OperationTicket, BackendError> {
+    ) -> Result<WriteOutcome, BackendError> {
         let dst_path = self.resolve(dst)?;
         self.check_conflict_support(&on_conflict)?;
         Self::early_conflict(&dst_path, &dst.display_path, &on_conflict)?;
@@ -549,7 +550,7 @@ impl BackendAdapter for LocalFsAdapter {
         tokio::task::spawn_blocking(move || target.install(&dst_path, &on_conflict))
             .await
             .map_err(|e| BackendError::Internal(Box::new(e)))??;
-        Ok(self.next_ticket(OperationKind::Copy))
+        Ok(self.next_ticket(OperationKind::Copy).into())
     }
 
     fn range_staging_path(
@@ -1661,16 +1662,15 @@ mod tests {
                                 .write_object(&dst, b"ours".to_vec(), mode.clone())
                                 .await
                         }
-                        "stream" => {
-                            adapter
-                                .write_from_reader(
-                                    &dst,
-                                    Box::pin(std::io::Cursor::new(b"ours")),
-                                    Some(4),
-                                    mode.clone(),
-                                )
-                                .await
-                        }
+                        "stream" => adapter
+                            .write_from_reader(
+                                &dst,
+                                Box::pin(std::io::Cursor::new(b"ours")),
+                                Some(4),
+                                mode.clone(),
+                            )
+                            .await
+                            .map(|outcome| outcome.ticket),
                         "move" => {
                             adapter
                                 .move_object(
@@ -1761,16 +1761,15 @@ mod tests {
                             .write_object(&dst, b"ours".to_vec(), mode.clone())
                             .await
                     }
-                    "stream" => {
-                        adapter
-                            .write_from_reader(
-                                &dst,
-                                Box::pin(std::io::Cursor::new(b"ours")),
-                                Some(4),
-                                mode.clone(),
-                            )
-                            .await
-                    }
+                    "stream" => adapter
+                        .write_from_reader(
+                            &dst,
+                            Box::pin(std::io::Cursor::new(b"ours")),
+                            Some(4),
+                            mode.clone(),
+                        )
+                        .await
+                        .map(|outcome| outcome.ticket),
                     "move" => {
                         adapter
                             .move_object(

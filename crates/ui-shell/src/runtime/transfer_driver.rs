@@ -885,96 +885,103 @@ impl AppRuntime {
                         total_bytes,
                     ));
                 }
-                MoveMethod::ClientRelayThenDelete => {
-                    let result = move_via_relay_with_verify_and_control(
-                        src_resolved.adapter.as_ref(),
-                        &src_ref,
-                        dst_resolved.adapter.as_ref(),
-                        &dst_ref,
-                        progress_tx,
-                        MoveRelayOptions {
-                            on_conflict: relay_conflict,
-                            control: Some(control),
-                            resumable: resumable.as_ref(),
-                            user_requested_strong_verify: false,
-                            high_risk_path,
-                            retry_policy: None,
-                        },
-                    )
-                    .await
-                    .map_err(relay_move_error)?;
-
-                    self.reconcile_copy_delete_move(
-                        src_path,
-                        &src_resolved,
-                        &src_ref,
-                        dst,
-                        &dst_resolved,
-                        &dst_ref,
-                    );
-                    record_transfer_sample(
-                        &src_resolved,
-                        &dst_resolved,
-                        result.bytes_transferred,
-                        started_at,
-                    );
-                    return Ok(result);
+                MoveMethod::ClientRelayThenDelete => {}
+            }
+        } else {
+            match select_copy_method(
+                &src_resolved.adapter.capabilities(),
+                &dst_resolved.adapter.capabilities(),
+                same_backend,
+            ) {
+                CopyMethod::CloneCopy | CopyMethod::ServerSideCopy => {
+                    src_resolved
+                        .adapter
+                        .copy(
+                            &src_ref,
+                            &dst_ref,
+                            CopyOptions {
+                                on_conflict: resolution,
+                            },
+                        )
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    return self
+                        .finish_server_side_transfer(
+                            dst,
+                            context,
+                            &src_resolved,
+                            &dst_resolved,
+                            started_at,
+                        )
+                        .await;
                 }
+                CopyMethod::ClientRelayCopy => {}
             }
         }
 
-        match select_copy_method(
-            &src_resolved.adapter.capabilities(),
-            &dst_resolved.adapter.capabilities(),
-            same_backend,
-        ) {
-            CopyMethod::CloneCopy | CopyMethod::ServerSideCopy => {
-                src_resolved
-                    .adapter
-                    .copy(
-                        &src_ref,
-                        &dst_ref,
-                        CopyOptions {
-                            on_conflict: resolution,
-                        },
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?;
-                self.finish_server_side_transfer(
-                    dst,
-                    context,
-                    &src_resolved,
-                    &dst_resolved,
-                    started_at,
-                )
-                .await
-            }
-            CopyMethod::ClientRelayCopy => {
-                let result = client_relay_copy(
-                    src_resolved.adapter.as_ref(),
-                    &src_ref,
-                    dst_resolved.adapter.as_ref(),
-                    &dst_ref,
-                    progress_tx,
-                    CopyRelayOptions {
-                        on_conflict: relay_conflict,
-                        control: Some(control),
-                        resumable: resumable.as_ref(),
-                        retry_policy: None,
-                    },
-                )
-                .await
-                .map_err(|error| error.to_string())?;
+        let result = if is_move {
+            move_via_relay_with_verify_and_control(
+                src_resolved.adapter.as_ref(),
+                &src_ref,
+                dst_resolved.adapter.as_ref(),
+                &dst_ref,
+                progress_tx,
+                MoveRelayOptions {
+                    on_conflict: relay_conflict,
+                    control: Some(control),
+                    resumable: resumable.as_ref(),
+                    user_requested_strong_verify: false,
+                    high_risk_path,
+                    retry_policy: None,
+                },
+            )
+            .await
+            .map_err(relay_move_error)
+        } else {
+            client_relay_copy(
+                src_resolved.adapter.as_ref(),
+                &src_ref,
+                dst_resolved.adapter.as_ref(),
+                &dst_ref,
+                progress_tx,
+                CopyRelayOptions {
+                    on_conflict: relay_conflict,
+                    control: Some(control),
+                    resumable: resumable.as_ref(),
+                    retry_policy: None,
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())
+        };
+        let result = result.inspect_err(|_| {
+            // An error is not proof that the upload left nothing behind. Drop the
+            // cached destination and its parent listing before another attempt.
+            self.invalidate_transfer_path(dst, &dst_resolved, &dst_ref);
+        })?;
 
-                record_transfer_sample(
-                    &src_resolved,
-                    &dst_resolved,
-                    result.bytes_transferred,
-                    started_at,
-                );
-                Ok(result)
-            }
+        if is_move {
+            self.reconcile_copy_delete_move(
+                src_path,
+                &src_resolved,
+                &src_ref,
+                dst,
+                &dst_resolved,
+                &dst_ref,
+            );
+        } else if result.destination.is_some() {
+            self.invalidate_transfer_path(dst, &dst_resolved, &dst_ref);
         }
+        if let Some(destination) = &result.destination {
+            self.remember_remote_destination_if_known(&dst_resolved, destination);
+        }
+        record_transfer_sample(
+            &src_resolved,
+            &dst_resolved,
+            result.bytes_transferred,
+            started_at,
+        );
+        Ok(result)
     }
 
     /// Moves within one backend by renaming; remote exact IDs are rebound only when

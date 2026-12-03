@@ -286,7 +286,7 @@ use iris_core_domain::types::error::BackendError;
 use iris_core_domain::types::list::{ListCursor, ListPage};
 use iris_core_domain::types::metadata::{MetadataLevel, MetadataResult};
 use iris_core_domain::types::object::{ObjectRef, StableId};
-use iris_core_domain::types::operation::OperationTicket;
+use iris_core_domain::types::operation::{OperationTicket, WriteOutcome};
 use iris_core_domain::types::options::{ConflictResolution, CopyOptions, DeleteMode, MoveOptions};
 use iris_core_domain::types::progress::ByteRange;
 use iris_core_domain::types::read_handle::ReadHandle;
@@ -367,7 +367,7 @@ impl BackendAdapter for MemoryBackend {
         _reader: Pin<Box<dyn AsyncRead + Send>>,
         _content_length: Option<u64>,
         _on_conflict: ConflictResolution,
-    ) -> Result<OperationTicket, BackendError> {
+    ) -> Result<WriteOutcome, BackendError> {
         unsupported("write_from_reader")
     }
 

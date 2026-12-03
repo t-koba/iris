@@ -198,16 +198,16 @@ impl Action {
                     .write_object(dst, b"new".to_vec(), on_conflict)
                     .await
             }
-            Self::Streamed(length) => {
-                api.adapter
-                    .write_from_reader(
-                        dst,
-                        Box::pin(std::io::Cursor::new(b"new")),
-                        length,
-                        on_conflict,
-                    )
-                    .await
-            }
+            Self::Streamed(length) => api
+                .adapter
+                .write_from_reader(
+                    dst,
+                    Box::pin(std::io::Cursor::new(b"new")),
+                    length,
+                    on_conflict,
+                )
+                .await
+                .map(|outcome| outcome.ticket),
             Self::Copy => {
                 api.adapter
                     .copy(src, dst, CopyOptions { on_conflict })

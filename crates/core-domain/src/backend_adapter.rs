@@ -10,7 +10,7 @@ use crate::types::list::{ListCursor, ListPage};
 use crate::types::metadata::{MetadataLevel, MetadataResult};
 use crate::types::multipart::{MultipartPart, MultipartUploadSession};
 use crate::types::object::{ObjectRef, StableId};
-use crate::types::operation::OperationTicket;
+use crate::types::operation::{OperationTicket, WriteOutcome};
 use crate::types::options::{ConflictResolution, CopyOptions, DeleteMode, MoveOptions};
 use crate::types::progress::ByteRange;
 use crate::types::read_handle::ReadHandle;
@@ -95,7 +95,7 @@ pub trait BackendAdapter: Send + Sync {
         mut reader: Pin<Box<dyn AsyncRead + Send>>,
         content_length: Option<u64>,
         on_conflict: ConflictResolution,
-    ) -> Result<OperationTicket, BackendError> {
+    ) -> Result<WriteOutcome, BackendError> {
         let expected_len = content_length
             .and_then(|len| usize::try_from(len).ok())
             .ok_or(BackendError::Unsupported {
@@ -130,7 +130,9 @@ pub trait BackendAdapter: Send + Sync {
             }
             data.extend_from_slice(&buffer[..bytes_read]);
         }
-        self.write_object(dst, data, on_conflict).await
+        self.write_object(dst, data, on_conflict)
+            .await
+            .map(WriteOutcome::from)
     }
 
     /// Return an opaque, lossless local staging locator before bytes are created.
@@ -445,7 +447,7 @@ mod tests {
     async fn default_write_from_reader_buffers_with_declared_length() {
         let backend = DefaultBufferingBackend::default();
         let payload = b"hello memory budget".to_vec();
-        let ticket = backend
+        let outcome = backend
             .write_from_reader(
                 &test_object("/dst"),
                 Box::pin(Cursor::new(payload.clone())),
@@ -455,7 +457,7 @@ mod tests {
             .await
             .expect("write_from_reader should succeed");
 
-        assert!(matches!(ticket.kind, OperationKind::Copy));
+        assert!(matches!(outcome.ticket.kind, OperationKind::Copy) && outcome.stable_id.is_none());
         assert_eq!(*backend.written.lock().expect("written lock"), payload);
     }
 

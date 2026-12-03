@@ -17,7 +17,7 @@ use iris_core_domain::types::list::{
 use iris_core_domain::types::metadata::{MetadataLevel, MetadataResult};
 use iris_core_domain::types::multipart::{MultipartPart, MultipartUploadSession};
 use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef, StableId};
-use iris_core_domain::types::operation::{OperationKind, OperationTicket, TicketId};
+use iris_core_domain::types::operation::{OperationKind, OperationTicket, TicketId, WriteOutcome};
 use iris_core_domain::types::options::{ConflictResolution, CopyOptions, DeleteMode, MoveOptions};
 use iris_core_domain::types::progress::ByteRange;
 use iris_core_domain::types::read_handle::ReadHandle;
@@ -506,7 +506,7 @@ impl BackendAdapter for S3Adapter {
         reader: Pin<Box<dyn AsyncRead + Send>>,
         content_length: Option<u64>,
         on_conflict: ConflictResolution,
-    ) -> Result<OperationTicket, BackendError> {
+    ) -> Result<WriteOutcome, BackendError> {
         let requested_key = self.object_key(dst);
         let final_key = self
             .resolve_write_key(requested_key.clone(), &on_conflict)
@@ -519,7 +519,7 @@ impl BackendAdapter for S3Adapter {
             &on_conflict,
         )
         .await?;
-        Ok(self.next_ticket(OperationKind::Copy))
+        Ok(self.next_ticket(OperationKind::Copy).into())
     }
 
     fn multipart_part_size(&self) -> Option<u64> {

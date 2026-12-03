@@ -13,7 +13,7 @@ use iris_core_domain::types::list::{
 };
 use iris_core_domain::types::metadata::{MetadataLevel, MetadataResult};
 use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef, StableId};
-use iris_core_domain::types::operation::{OperationKind, OperationTicket, TicketId};
+use iris_core_domain::types::operation::{OperationKind, OperationTicket, TicketId, WriteOutcome};
 use iris_core_domain::types::options::{ConflictResolution, CopyOptions, DeleteMode, MoveOptions};
 use iris_core_domain::types::progress::ByteRange;
 use iris_core_domain::types::read_handle::ReadHandle;
@@ -482,13 +482,13 @@ impl BackendAdapter for PCloudAdapter {
         reader: Pin<Box<dyn AsyncRead + Send>>,
         content_length: Option<u64>,
         on_conflict: ConflictResolution,
-    ) -> Result<OperationTicket, BackendError> {
+    ) -> Result<WriteOutcome, BackendError> {
         let (folder_id, file_name) = self.resolve_write_target(dst, &on_conflict).await?;
         self.api()
             .await?
             .upload_stream_to_folder(folder_id, &file_name, reader, content_length)
             .await?;
-        Ok(self.next_ticket(OperationKind::Copy))
+        Ok(self.next_ticket(OperationKind::Copy).into())
     }
 
     async fn mkdir(&self, parent: &ObjectRef, name: &str) -> Result<ObjectRef, BackendError> {

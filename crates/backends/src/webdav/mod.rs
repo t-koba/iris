@@ -19,7 +19,7 @@ use iris_core_domain::types::{
     list::{EntryNameOnly, EntryWithMeta, ListCursor, ListPage, ListedEntry},
     metadata::{MetadataLevel, MetadataResult},
     object::{BackendId, ObjectKey, ObjectRef, StableId},
-    operation::{OperationKind, OperationTicket, TicketId},
+    operation::{OperationKind, OperationTicket, TicketId, WriteOutcome},
     options::{ConflictResolution, CopyOptions, DeleteMode, MoveOptions},
     progress::ByteRange,
     read_handle::ReadHandle,
@@ -616,7 +616,7 @@ impl BackendAdapter for WebDavAdapter {
         reader: Pin<Box<dyn AsyncRead + Send>>,
         content_length: Option<u64>,
         on_conflict: ConflictResolution,
-    ) -> Result<OperationTicket, BackendError> {
+    ) -> Result<WriteOutcome, BackendError> {
         let (mut request, expected) = self.put_request(dst, on_conflict).await?;
         if let Some(length) = content_length {
             request = request.header(header::CONTENT_LENGTH, length);
@@ -628,7 +628,7 @@ impl BackendAdapter for WebDavAdapter {
                 "WebDAV server completed PUT before the upload ended",
             ));
         }
-        Ok(self.ticket(OperationKind::Copy))
+        Ok(self.ticket(OperationKind::Copy).into())
     }
 
     async fn mkdir(&self, parent: &ObjectRef, name: &str) -> Result<ObjectRef, BackendError> {

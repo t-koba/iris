@@ -12,7 +12,7 @@ use iris_core_domain::types::list::{
 };
 use iris_core_domain::types::metadata::{MetadataLevel, MetadataResult};
 use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef, StableId};
-use iris_core_domain::types::operation::{OperationKind, OperationTicket, TicketId};
+use iris_core_domain::types::operation::{OperationKind, OperationTicket, TicketId, WriteOutcome};
 use iris_core_domain::types::options::{ConflictResolution, CopyOptions, DeleteMode, MoveOptions};
 use iris_core_domain::types::progress::ByteRange;
 use iris_core_domain::types::read_handle::ReadHandle;
@@ -369,6 +369,7 @@ impl BackendAdapter for GoogleDriveAdapter {
             on_conflict,
         )
         .await
+        .map(|outcome| outcome.ticket)
     }
 
     async fn write_from_reader(
@@ -377,7 +378,7 @@ impl BackendAdapter for GoogleDriveAdapter {
         reader: Pin<Box<dyn AsyncRead + Send>>,
         content_length: Option<u64>,
         on_conflict: ConflictResolution,
-    ) -> Result<OperationTicket, BackendError> {
+    ) -> Result<WriteOutcome, BackendError> {
         self.check_backend(dst)?;
         let length = content_length.ok_or(BackendError::Unsupported {
             operation: "upload to Google Drive without a known length",
@@ -417,9 +418,12 @@ impl BackendAdapter for GoogleDriveAdapter {
                 "Google Drive returned invalid uploaded file metadata",
             ));
         }
-        Ok(OperationTicket {
-            id: TicketId(self.ticket_counter.fetch_add(1, Ordering::Relaxed)),
-            kind: OperationKind::Copy,
+        Ok(WriteOutcome {
+            ticket: OperationTicket {
+                id: TicketId(self.ticket_counter.fetch_add(1, Ordering::Relaxed)),
+                kind: OperationKind::Copy,
+            },
+            stable_id: Some(StableId(file.id)),
         })
     }
 

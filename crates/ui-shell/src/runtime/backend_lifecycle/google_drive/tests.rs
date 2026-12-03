@@ -635,22 +635,42 @@ async fn a_late_rotation_cannot_resurrect_a_disconnected_secret() {
     assert_eq!(store.writes.load(Ordering::Relaxed), 0);
 }
 
-#[tokio::test]
-async fn local_relay_overwrites_the_exact_listed_drive_file_for_copy_and_move() {
-    use tokio::net::TcpListener;
+const DRIVE_FILES: &str = "/drive/v3/files";
+const DRIVE_FILE: &str = "/drive/v3/files/uploaded-id";
+const DRIVE_UPLOAD: &str = "/upload/drive/v3/files";
+const DRIVE_PATCH: &str = "/upload/drive/v3/files/uploaded-id";
+const DRIVE_PAYLOAD: &[u8] = b"replacement bytes";
 
-    const FILE: &str = "/drive/v3/files/listed-id";
-    const UPLOAD: &str = "/upload/drive/v3/files/listed-id";
-    const PAYLOAD: &[u8] = b"replacement bytes";
+#[derive(Clone, Copy)]
+enum RelayResponse {
+    Success,
+    UploadRejected,
+    VerificationMismatch,
+    UncertainCreate,
+}
 
-    for is_move in [false, true] {
+struct DriveRelayFixture {
+    _temp: tempfile::TempDir,
+    runtime: Arc<AppRuntime>,
+    listener: tokio::net::TcpListener,
+    root: String,
+    source: PathBuf,
+    destination: String,
+}
+
+impl DriveRelayFixture {
+    async fn new() -> Self {
         let (temp, runtime, _store) = test_runtime();
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
-        let addr = listener.local_addr().unwrap();
         let backend_id = BackendId(ID.into());
-        let client = DriveClient::with_loopback(ACCESS, DriveLimits::default(), addr).unwrap();
+        let client = DriveClient::with_loopback(
+            ACCESS,
+            DriveLimits::default(),
+            listener.local_addr().unwrap(),
+        )
+        .unwrap();
         let location = runtime.register_remote_backend(
             backend_id.clone(),
             "Loopback Drive".into(),
@@ -658,100 +678,292 @@ async fn local_relay_overwrites_the_exact_listed_drive_file_for_copy_and_move() 
             VolumeKind::OtherNetwork,
             Arc::new(GoogleDriveAdapter::new(client, backend_id)),
         );
-        let root = Path::new(&location.path);
         let source = temp.path().join("source.bin");
-        std::fs::write(&source, PAYLOAD).unwrap();
-        let source_ref = crate::test_support::local_object_ref(&source.to_string_lossy());
-        let destination = root.join("existing.bin").to_string_lossy().into_owned();
-        let before = serde_json::json!({
-            "id": "listed-id", "name": "existing.bin", "mimeType": "application/octet-stream",
-            "parents": ["canonical-root"], "trashed": false, "size": "1",
-        });
-        let mut after = before.clone();
-        after["size"] = serde_json::json!(PAYLOAD.len().to_string());
+        std::fs::write(&source, DRIVE_PAYLOAD).unwrap();
+        let destination = Path::new(&location.path)
+            .join("target.bin")
+            .to_string_lossy()
+            .into_owned();
+        Self {
+            _temp: temp,
+            runtime,
+            listener,
+            root: location.path,
+            source,
+            destination,
+        }
+    }
 
-        tokio::time::timeout(StdDuration::from_secs(10), async {
-            let guidance = runtime.backend_error_guidance();
-            let listing = serde_json::json!({"files": [before.clone()]}).to_string();
-            let (entries, _) = tokio::join!(
-                runtime.read_directory_entries(&location.path, true, None, &guidance),
-                drive_exchange(&listener, "GET", "/drive/v3/files", "", listing.as_bytes()),
-            );
-            assert_eq!(entries.unwrap()[0].object_ref.key.stable_id.0, "listed-id");
+    fn file_metadata(size: usize) -> serde_json::Value {
+        serde_json::json!({
+            "id": "uploaded-id", "name": "target.bin", "mimeType": "application/octet-stream",
+            "parents": ["canonical-root"], "trashed": false, "size": size.to_string(),
+        })
+    }
 
-            let transfer = Arc::clone(&runtime).apply_pending_item(
-                JobId(9_001_001),
+    async fn reply_listing(&self, existing_size: Option<usize>) {
+        let files = existing_size
+            .into_iter()
+            .map(Self::file_metadata)
+            .collect::<Vec<_>>();
+        let listing = serde_json::json!({"files": files});
+        self.get(DRIVE_FILES, &listing.to_string()).await;
+    }
+
+    async fn seed_listing(&self, existing_size: Option<usize>) {
+        let guidance = self.runtime.backend_error_guidance();
+        let (entries, ()) = tokio::join!(
+            self.runtime
+                .read_directory_entries(&self.root, true, None, &guidance),
+            self.reply_listing(existing_size),
+        );
+        assert_eq!(entries.unwrap().len(), usize::from(existing_size.is_some()));
+        assert!(self
+            .runtime
+            .has_recent_complete_directory_snapshot(&ObjectKey {
+                backend_id: BackendId(ID.into()),
+                stable_id: StableId("root".into()),
+            }));
+    }
+
+    async fn get(&self, route: &str, body: &str) {
+        assert!(
+            drive_exchange(&self.listener, "GET", route, "", body.as_bytes())
+                .await
+                .is_empty()
+        );
+    }
+
+    async fn transfer(
+        &self,
+        job: u64,
+        is_move: bool,
+    ) -> Result<TransferItemOutcome, TransferFailure> {
+        Arc::clone(&self.runtime)
+            .apply_pending_item(
+                JobId(job),
                 0,
                 PendingFileItem {
-                    source: source_ref,
-                    destination_path: destination.clone(),
+                    source: crate::test_support::local_object_ref(&self.source.to_string_lossy()),
+                    destination_path: self.destination.clone(),
                     installed_path: None,
                     undoable: true,
                 },
                 is_move,
                 ConflictResolution::Overwrite,
                 0,
-            );
-            let server = async {
-                let before = before.to_string();
-                drive_exchange(&listener, "GET", FILE, "", before.as_bytes()).await;
-                let root_metadata = serde_json::json!({
-                    "id": "canonical-root", "name": "My Drive",
-                    "mimeType": "application/vnd.google-apps.folder",
-                })
-                .to_string();
-                drive_exchange(
-                    &listener,
-                    "GET",
-                    "/drive/v3/files/root",
-                    "",
-                    root_metadata.as_bytes(),
-                )
-                .await;
-                drive_exchange(&listener, "GET", FILE, "", before.as_bytes()).await;
+            )
+            .await
+    }
 
-                let session = format!("{UPLOAD}?upload_id=synthetic");
-                let location = format!("Location: http://{addr}{session}\r\n");
-                assert_eq!(
-                    drive_exchange(&listener, "PATCH", UPLOAD, &location, b"").await,
-                    b"{}"
-                );
-                let metadata = after.to_string();
-                let stored =
-                    drive_exchange(&listener, "PUT", &session, "", metadata.as_bytes()).await;
-                assert_eq!(stored, PAYLOAD);
-                if is_move {
-                    // Verify by reading the newly written object back by the same Drive ID.
-                    for _ in 0..2 {
-                        drive_exchange(&listener, "GET", FILE, "", metadata.as_bytes()).await;
-                    }
-                    drive_exchange(
-                        &listener,
-                        "GET",
-                        &format!("{FILE}?alt=media"),
-                        "Content-Type: application/octet-stream\r\n",
-                        &stored,
-                    )
-                    .await;
-                }
-                Ok(())
-            };
-            let (result, ()) = tokio::try_join!(transfer, server).unwrap();
-            assert_eq!(result.bytes_completed, PAYLOAD.len() as u64);
-            assert_eq!(result.installed_path.as_deref(), Some(destination.as_str()));
-        })
-        .await
-        .expect("loopback Drive transfer completed");
-
-        if is_move {
-            assert!(!source.exists());
-        } else {
-            assert_eq!(std::fs::read(source).unwrap(), PAYLOAD);
+    async fn serve_transfer(
+        &self,
+        existing_size: Option<usize>,
+        is_move: bool,
+        response: RelayResponse,
+    ) {
+        let before = existing_size.map(|size| Self::file_metadata(size).to_string());
+        if let Some(metadata) = &before {
+            self.get(DRIVE_FILE, metadata).await;
         }
+        self.get(
+            "/drive/v3/files/root",
+            r#"{"id":"canonical-root","name":"My Drive","mimeType":"application/vnd.google-apps.folder"}"#,
+        ).await;
+        let (method, upload) = if let Some(metadata) = &before {
+            self.get(DRIVE_FILE, metadata).await;
+            ("PATCH", DRIVE_PATCH)
+        } else {
+            self.get(DRIVE_FILES, r#"{"files":[]}"#).await; // name check before create
+            ("POST", DRIVE_UPLOAD)
+        };
+        let session = format!("{upload}?upload_id=synthetic");
+        let location = format!(
+            "Location: http://{}{session}\r\n",
+            self.listener.local_addr().unwrap()
+        );
+        let body = drive_exchange(&self.listener, method, upload, &location, b"").await;
+        if method == "PATCH" {
+            assert_eq!(body, b"{}");
+        } else {
+            let metadata: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(metadata["name"], "target.bin");
+            assert_eq!(metadata["parents"], serde_json::json!(["canonical-root"]));
+        }
+        let (socket, stored) = drive_request(&self.listener, "PUT", &session).await;
+        assert_eq!(stored, DRIVE_PAYLOAD);
+        let metadata = Self::file_metadata(stored.len()).to_string();
+        match response {
+            RelayResponse::UploadRejected => {
+                drive_reply(socket, "403 Forbidden", "", b"{}").await;
+                return;
+            }
+            RelayResponse::UncertainCreate => {
+                // The server accepted the bytes but delivered no usable completion metadata.
+                drive_reply(socket, "200 OK", "", b"{}").await;
+                return;
+            }
+            _ => drive_reply(socket, "200 OK", "", metadata.as_bytes()).await,
+        }
+        if is_move {
+            for _ in 0..2 {
+                self.get(DRIVE_FILE, &metadata).await;
+            }
+            let (socket, _) = drive_request(
+                &self.listener,
+                "GET",
+                "/drive/v3/files/uploaded-id?alt=media",
+            )
+            .await;
+            // The verifier requested the exact ID and still has no media bytes to compare.
+            assert_eq!(std::fs::read(&self.source).unwrap(), DRIVE_PAYLOAD);
+            let bytes = if matches!(response, RelayResponse::VerificationMismatch) {
+                vec![0; stored.len()]
+            } else {
+                stored
+            };
+            drive_reply(
+                socket,
+                "200 OK",
+                "Content-Type: application/octet-stream\r\n",
+                &bytes,
+            )
+            .await;
+        }
+    }
+
+    fn assert_success(&self, result: TransferItemOutcome, is_move: bool) {
+        assert_eq!(result.bytes_completed, DRIVE_PAYLOAD.len() as u64);
+        assert_eq!(
+            result.installed_path.as_deref(),
+            Some(self.destination.as_str())
+        );
+        if is_move {
+            assert!(!self.source.exists());
+        } else {
+            assert_eq!(std::fs::read(&self.source).unwrap(), DRIVE_PAYLOAD);
+        }
+        let known = self.runtime.known_remote_paths.lock().unwrap();
+        let paths = &known[&BackendId(ID.into())];
+        assert_eq!(
+            paths.parent("target.bin", &StableId("uploaded-id".into())),
+            Some(&StableId("root".into()))
+        );
+    }
+
+    fn assert_failure(&self) {
+        assert_eq!(std::fs::read(&self.source).unwrap(), DRIVE_PAYLOAD);
+        let backend = BackendId(ID.into());
+        let root = StableId("root".into());
+        assert!(!self
+            .runtime
+            .has_recent_complete_directory_snapshot(&ObjectKey {
+                backend_id: backend.clone(),
+                stable_id: root.clone(),
+            }));
+        let known = self.runtime.known_remote_paths.lock().unwrap();
+        assert!(!known[&backend].is_complete(&root));
+        assert!(!self.runtime.negative_cache_contains(
+            &backend,
+            &self.destination,
+            NegativeCacheKind::MissingPath,
+        ));
     }
 }
 
-/// Serve one request and return its body. A path with no query only pins the endpoint.
+#[tokio::test]
+async fn local_relay_overwrites_the_exact_listed_drive_file_for_copy_and_move() {
+    for is_move in [false, true] {
+        tokio::time::timeout(StdDuration::from_secs(10), async {
+            let drive = DriveRelayFixture::new().await;
+            drive.seed_listing(Some(1)).await;
+            let (result, ()) = tokio::join!(
+                drive.transfer(9_001_001, is_move),
+                drive.serve_transfer(Some(1), is_move, RelayResponse::Success),
+            );
+            drive.assert_success(result.unwrap(), is_move);
+        })
+        .await
+        .expect("loopback Drive overwrite completed");
+    }
+}
+
+async fn run_drive_create_move(response: RelayResponse) {
+    tokio::time::timeout(StdDuration::from_secs(10), async {
+        let drive = DriveRelayFixture::new().await;
+        drive.seed_listing(None).await;
+        let (result, ()) = tokio::join!(
+            drive.transfer(9_001_002, true),
+            drive.serve_transfer(None, true, response)
+        );
+        match response {
+            RelayResponse::Success => drive.assert_success(result.unwrap(), true),
+            RelayResponse::UploadRejected
+            | RelayResponse::VerificationMismatch
+            | RelayResponse::UncertainCreate => {
+                let error = result.unwrap_err();
+                if matches!(response, RelayResponse::VerificationMismatch) {
+                    assert!(error.message().contains("hash mismatch"), "{error:?}");
+                }
+                drive.assert_failure();
+            }
+        }
+        if matches!(response, RelayResponse::UncertainCreate) {
+            let stored_size = DRIVE_PAYLOAD.len();
+            let source = crate::test_support::local_object_ref(&drive.source.to_string_lossy());
+            let guidance = drive.runtime.backend_error_guidance();
+            // Retry checks conflicts again. Without opening the destination manually, the
+            // probe must re-list and discover the object left by the first attempt.
+            let (conflict, ()) = tokio::join!(
+                drive
+                    .runtime
+                    .conflict_metadata(&source, &drive.destination, &guidance),
+                async {
+                    drive.reply_listing(Some(stored_size)).await;
+                    drive
+                        .get(
+                            DRIVE_FILE,
+                            &DriveRelayFixture::file_metadata(stored_size).to_string(),
+                        )
+                        .await;
+                },
+            );
+            assert_eq!(
+                conflict.unwrap().unwrap().destination_size,
+                stored_size as u64
+            );
+            // Overwrite must PATCH that exact ID rather than POST another file.
+            let (retry, ()) = tokio::join!(
+                drive.transfer(9_001_002, true),
+                drive.serve_transfer(Some(stored_size), true, RelayResponse::Success),
+            );
+            drive.assert_success(retry.unwrap(), true);
+        }
+    })
+    .await
+    .expect("loopback Drive move completed");
+}
+
+#[tokio::test]
+async fn local_relay_move_deletes_the_source_only_after_verifying_the_created_drive_id() {
+    run_drive_create_move(RelayResponse::Success).await;
+}
+
+#[tokio::test]
+async fn local_relay_move_keeps_the_source_when_drive_rejects_the_upload() {
+    run_drive_create_move(RelayResponse::UploadRejected).await;
+}
+
+#[tokio::test]
+async fn local_relay_move_keeps_the_source_when_drive_verification_fails() {
+    run_drive_create_move(RelayResponse::VerificationMismatch).await;
+}
+
+#[tokio::test]
+async fn local_relay_move_retry_relists_and_overwrites_an_uncertain_drive_create() {
+    run_drive_create_move(RelayResponse::UncertainCreate).await;
+}
+
 async fn drive_exchange(
     listener: &tokio::net::TcpListener,
     method: &str,
@@ -759,8 +971,18 @@ async fn drive_exchange(
     extra_headers: &str,
     response: &[u8],
 ) -> Vec<u8> {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let (socket, body) = drive_request(listener, method, route).await;
+    drive_reply(socket, "200 OK", extra_headers, response).await;
+    body
+}
 
+/// Read one request. A path with no query only pins the endpoint.
+async fn drive_request(
+    listener: &tokio::net::TcpListener,
+    method: &str,
+    route: &str,
+) -> (tokio::net::TcpStream, Vec<u8>) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
     let mut socket = BufReader::new(listener.accept().await.unwrap().0);
     let mut line = String::new();
     socket.read_line(&mut line).await.unwrap();
@@ -786,15 +1008,20 @@ async fn drive_exchange(
     }
     let mut body = vec![0; length];
     socket.read_exact(&mut body).await.unwrap();
+    (socket.into_inner(), body)
+}
+
+async fn drive_reply(
+    mut socket: tokio::net::TcpStream,
+    status: &str,
+    extra_headers: &str,
+    response: &[u8],
+) {
+    use tokio::io::AsyncWriteExt;
     let headers = format!(
-        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n{extra_headers}\r\n",
+        "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n{extra_headers}\r\n",
         response.len()
     );
-    socket
-        .get_mut()
-        .write_all(headers.as_bytes())
-        .await
-        .unwrap();
-    socket.get_mut().write_all(response).await.unwrap();
-    body
+    socket.write_all(headers.as_bytes()).await.unwrap();
+    socket.write_all(response).await.unwrap();
 }

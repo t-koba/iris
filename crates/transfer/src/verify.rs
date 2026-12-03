@@ -185,7 +185,9 @@ mod tests {
     use iris_core_domain::types::list::{ListCursor, ListPage};
     use iris_core_domain::types::metadata::{MetadataLevel, MetadataResult};
     use iris_core_domain::types::object::{BackendId, ObjectKey, StableId};
-    use iris_core_domain::types::operation::{OperationKind, OperationTicket, TicketId};
+    use iris_core_domain::types::operation::{
+        OperationKind, OperationTicket, TicketId, WriteOutcome,
+    };
     use iris_core_domain::types::options::{
         ConflictResolution, CopyOptions, DeleteMode, MoveOptions,
     };
@@ -253,11 +255,12 @@ mod tests {
             _reader: Pin<Box<dyn AsyncRead + Send>>,
             _content_length: Option<u64>,
             _on_conflict: ConflictResolution,
-        ) -> Result<OperationTicket, BackendError> {
+        ) -> Result<WriteOutcome, BackendError> {
             Ok(OperationTicket {
                 id: TicketId(1),
                 kind: OperationKind::Copy,
-            })
+            }
+            .into())
         }
 
         async fn mkdir(&self, _parent: &ObjectRef, _name: &str) -> Result<ObjectRef, BackendError> {

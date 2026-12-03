@@ -6,7 +6,7 @@ use iris_core_domain::types::error::BackendError;
 use iris_core_domain::types::list::{ListCursor, ListPage};
 use iris_core_domain::types::metadata::{MetadataLevel, MetadataResult};
 use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef, StableId};
-use iris_core_domain::types::operation::{OperationKind, OperationTicket, TicketId};
+use iris_core_domain::types::operation::{OperationKind, OperationTicket, TicketId, WriteOutcome};
 use iris_core_domain::types::options::{ConflictResolution, CopyOptions, DeleteMode, MoveOptions};
 use iris_core_domain::types::progress::{ByteRange, ProgressInfo};
 use iris_core_domain::types::read_handle::ReadHandle;
@@ -186,7 +186,7 @@ impl BackendAdapter for SlowReadBackend {
         _reader: Pin<Box<dyn AsyncRead + Send>>,
         _content_length: Option<u64>,
         _on_conflict: ConflictResolution,
-    ) -> Result<OperationTicket, BackendError> {
+    ) -> Result<WriteOutcome, BackendError> {
         Err(BackendError::Unsupported {
             operation: "write_from_reader",
         })

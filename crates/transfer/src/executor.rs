@@ -33,6 +33,8 @@ type PauseFuture = Pin<Box<dyn Future<Output = Result<(), watch::error::RecvErro
 #[derive(Debug)]
 pub struct TransferResult {
     pub bytes_transferred: u64,
+    /// Exact destination returned by the write, when the adapter confirms its identity.
+    pub destination: Option<ObjectRef>,
 }
 
 struct ProgressReader {
@@ -308,7 +310,12 @@ pub async fn client_relay_copy(
     )
     .await?;
     if let Some(mtime) = src_metadata.and_then(|metadata| metadata.mtime) {
-        preserve_destination_mtime(dst_backend, dst, mtime).await;
+        preserve_destination_mtime(
+            dst_backend,
+            result.destination.as_ref().unwrap_or(dst),
+            mtime,
+        )
+        .await;
     }
     Ok(result)
 }
@@ -462,7 +469,11 @@ async fn relay_copy_data(
             },
         )?;
     }
-    write_result?;
+    let destination = write_result?.stable_id.map(|id| {
+        let mut destination = dst.clone();
+        destination.key.stable_id = id;
+        destination
+    });
 
     let bytes_read = progress_tx.borrow().bytes_completed;
 
@@ -475,6 +486,7 @@ async fn relay_copy_data(
 
     Ok(TransferResult {
         bytes_transferred: total_bytes.unwrap_or(bytes_read),
+        destination,
     })
 }
 
@@ -483,6 +495,7 @@ pub fn finish_file(progress_tx: &watch::Sender<ProgressInfo>, bytes: u64) -> Tra
     let _ = progress_tx.send(ProgressInfo::single_file(bytes, Some(bytes), true));
     TransferResult {
         bytes_transferred: bytes,
+        destination: None,
     }
 }
 
@@ -552,7 +565,7 @@ pub async fn move_via_relay_with_verify_and_control(
             src_backend,
             src,
             dst_backend,
-            dst,
+            copy_result.destination.as_ref().unwrap_or(dst),
             user_requested_strong_verify,
             high_risk_path,
         )
@@ -594,7 +607,9 @@ mod tests {
     use iris_core_domain::types::metadata::{MetadataLevel, MetadataResult};
     use iris_core_domain::types::multipart::{MultipartPart, MultipartUploadSession};
     use iris_core_domain::types::object::{BackendId, ObjectKey, StableId};
-    use iris_core_domain::types::operation::{OperationKind, OperationTicket, TicketId};
+    use iris_core_domain::types::operation::{
+        OperationKind, OperationTicket, TicketId, WriteOutcome,
+    };
     use iris_core_domain::types::options::{CopyOptions, DeleteMode, MoveOptions};
     use iris_core_domain::types::progress::ByteRange;
     use iris_core_domain::types::read_handle::ReadHandle;
@@ -1322,7 +1337,7 @@ mod tests {
             mut reader: Pin<Box<dyn AsyncRead + Send>>,
             _content_length: Option<u64>,
             _on_conflict: ConflictResolution,
-        ) -> Result<OperationTicket, BackendError> {
+        ) -> Result<WriteOutcome, BackendError> {
             let mut data = Vec::new();
             reader
                 .read_to_end(&mut data)
@@ -1341,7 +1356,8 @@ mod tests {
             Ok(OperationTicket {
                 id: TicketId(1),
                 kind: OperationKind::Copy,
-            })
+            }
+            .into())
         }
 
         async fn begin_range_write(

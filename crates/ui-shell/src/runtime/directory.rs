@@ -411,6 +411,36 @@ impl AppRuntime {
             .await
     }
 
+    /// Refresh only an incomplete destination parent before resolving a transfer by path.
+    pub(super) async fn ensure_transfer_destination_listing(
+        &self,
+        parent: &str,
+        guidance: &BackendErrorGuidance,
+    ) -> Result<(), String> {
+        let dir = self
+            .resolve_remote_directory_path(parent, guidance, false)
+            .await?;
+        self.ensure_remote_listing(&dir, guidance).await
+    }
+
+    async fn ensure_remote_listing(
+        &self,
+        dir: &ObjectRef,
+        guidance: &BackendErrorGuidance,
+    ) -> Result<(), String> {
+        let complete = self
+            .known_remote_paths
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&dir.key.backend_id)
+            .is_some_and(|paths| paths.is_complete(&dir.key.stable_id));
+        if !complete {
+            self.read_directory_object(dir, true, None, guidance)
+                .await?;
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn remote_directory_target(&self, path: &str) -> Result<ObjectRef, String> {
         let (backend_id, _) = self
@@ -481,16 +511,7 @@ impl AppRuntime {
                 self.list_directory_object(&dir, true, None, guidance, EmptyListingCache::Bypass)
                     .await?;
             } else {
-                let complete = self
-                    .known_remote_paths
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .get(&backend_id)
-                    .is_some_and(|paths| paths.is_complete(parent));
-                if !complete {
-                    self.read_directory_object(&dir, true, None, guidance)
-                        .await?;
-                }
+                self.ensure_remote_listing(&dir, guidance).await?;
             }
             let known = self
                 .known_remote_paths
@@ -1137,8 +1158,8 @@ impl AppRuntime {
         self.remember_remote_destination_if_known(resolved, dst_ref);
     }
 
-    /// Remember a path-addressed destination only when its parent chain reaches the
-    /// backend root. Pending identities are never exact and stay undiscovered.
+    /// Remember an exact destination only when its parent chain reaches the backend
+    /// root. Pending identities are never exact and stay undiscovered.
     pub(super) fn remember_remote_destination_if_known(
         &self,
         resolved: &ResolvedBackend,
@@ -1177,14 +1198,20 @@ impl AppRuntime {
         }
 
         // The pre-copy destination ref identifies only what may have been replaced.
-        // Invalidate both endpoints and let a listing establish the new remote identity.
-        for (path, resolved, object) in [(src, src_resolved, src_ref), (dst, dst_resolved, dst_ref)]
-        {
-            if self.parse_virtual_path(path).is_some() {
-                self.reconcile_remote_deletion(resolved, object);
-            } else {
-                self.purge_local_display_path_prefix(&resolved.backend_id, &path.to_string_lossy());
-            }
+        self.invalidate_transfer_path(src, src_resolved, src_ref);
+        self.invalidate_transfer_path(dst, dst_resolved, dst_ref);
+    }
+
+    pub(super) fn invalidate_transfer_path(
+        &self,
+        path: &Path,
+        resolved: &ResolvedBackend,
+        object: &ObjectRef,
+    ) {
+        if self.parse_virtual_path(path).is_some() {
+            self.reconcile_remote_deletion(resolved, object);
+        } else {
+            self.purge_local_display_path_prefix(&resolved.backend_id, &path.to_string_lossy());
         }
     }
 }

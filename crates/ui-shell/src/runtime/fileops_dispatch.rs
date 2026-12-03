@@ -151,7 +151,10 @@ impl AppRuntime {
         destination_path: &str,
         guidance: &BackendErrorGuidance,
     ) -> Result<Option<ConflictMetadata>, String> {
-        let destination = match self.stat_path(destination_path, guidance).await? {
+        let destination = match self
+            .stat_path_with_listing(destination_path, guidance, true)
+            .await?
+        {
             Some(metadata) => metadata,
             None => return Ok(None),
         };
@@ -170,6 +173,15 @@ impl AppRuntime {
         &self,
         path: &str,
         guidance: &BackendErrorGuidance,
+    ) -> Result<Option<MetadataResult>, String> {
+        self.stat_path_with_listing(path, guidance, false).await
+    }
+
+    async fn stat_path_with_listing(
+        &self,
+        path: &str,
+        guidance: &BackendErrorGuidance,
+        refresh_transfer_parent: bool,
     ) -> Result<Option<MetadataResult>, String> {
         let path = Path::new(path);
         let resolved = self.resolve_backend(path);
@@ -201,7 +213,18 @@ impl AppRuntime {
             };
         }
 
-        let object = self.object_ref_for_path(path, &resolved)?;
+        let object = match self.object_ref_for_path(path, &resolved) {
+            Err(error) if refresh_transfer_parent => {
+                let parent = path
+                    .parent()
+                    .filter(|p| self.parse_virtual_path(p).is_some())
+                    .ok_or(error)?;
+                self.ensure_transfer_destination_listing(&parent.to_string_lossy(), guidance)
+                    .await?;
+                self.object_ref_for_path(path, &resolved)?
+            }
+            result => result?,
+        };
         if object.key.stable_id.0.starts_with("pending:") {
             self.remember_negative_path(
                 &resolved.backend_id,
@@ -377,7 +400,10 @@ impl AppRuntime {
         {
             return directory_entry_exists(tokio::fs::symlink_metadata(path).await);
         }
-        self.path_exists(path, guidance).await
+        Ok(self
+            .stat_path_with_listing(path.to_string_lossy().as_ref(), guidance, true)
+            .await?
+            .is_some())
     }
 
     pub(super) async fn resolve_destination_path_async(
