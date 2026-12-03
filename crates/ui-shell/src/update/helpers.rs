@@ -30,6 +30,7 @@ const DIRECTORY_BATCH_LIMIT: usize = 500;
 type DirectorySignatureRow = (
     String,
     String,
+    String,
     MetadataLevel,
     Option<u64>,
     Option<SystemTime>,
@@ -64,6 +65,7 @@ pub fn directory_signature(entries: &[ListEntry]) -> Vec<DirectorySignatureRow> 
         .map(|entry| {
             (
                 entry.object_ref.display_path.clone(),
+                entry.object_ref.key.backend_id.0.clone(),
                 entry.object_ref.key.stable_id.0.clone(),
                 entry.metadata_level,
                 entry.size,
@@ -71,7 +73,7 @@ pub fn directory_signature(entries: &[ListEntry]) -> Vec<DirectorySignatureRow> 
             )
         })
         .collect();
-    signature.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    signature.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
     signature
 }
 
@@ -1087,6 +1089,34 @@ pub fn pane_under_cursor(state: &AppState, position: iced::Point) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_signature_distinguishes_backend_identity_for_duplicate_paths() {
+        let entry = |backend_id: &str| {
+            ListEntry::new(
+                ObjectRef {
+                    key: ObjectKey {
+                        backend_id: BackendId(backend_id.to_string()),
+                        stable_id: StableId("same-id".to_string()),
+                    },
+                    parent_stable_id: None,
+                    display_path: "remote:/same-name".to_string(),
+                    local_path_is_lossy: false,
+                },
+                "same-name".to_string(),
+                true,
+            )
+        };
+
+        let left = vec![entry("remote:first"), entry("remote:second")];
+        let reversed = vec![entry("remote:second"), entry("remote:first")];
+
+        assert_eq!(directory_signature(&left), directory_signature(&reversed));
+        assert_ne!(
+            directory_signature(&left[..1]),
+            directory_signature(&reversed[..1])
+        );
+    }
 
     #[tokio::test]
     async fn missing_folder_reports_a_plain_message() {

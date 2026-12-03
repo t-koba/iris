@@ -198,21 +198,21 @@ async fn duplicate_folder_navigation_preserves_object_identity() {
             .read_directory_entries(&path, true, None, &runtime.backend_error_guidance())
             .await
             .unwrap_err()
-            .contains("Ambiguous folder path"));
+            .contains("Ambiguous remote path"));
         let _ = update(&mut state, msg(PaneMessage::NavigateToPath(path.clone())));
         assert!(state
             .pane(pane)
             .load_state
             .error_message()
             .unwrap()
-            .contains("Ambiguous folder path"));
+            .contains("Ambiguous remote path"));
         let _ = update(&mut state, Message::Refresh);
         assert!(state
             .pane(pane)
             .load_state
             .error_message()
             .unwrap()
-            .contains("Ambiguous folder path"));
+            .contains("Ambiguous remote path"));
         dispatch(&mut state, NavigationMessage::Back.into()).await;
 
         let a = folder_index(&state, "a");

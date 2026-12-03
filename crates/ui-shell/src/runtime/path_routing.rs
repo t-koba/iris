@@ -123,7 +123,9 @@ impl AppRuntime {
                         return Ok(None);
                     };
                     if ids.len() > 1 {
-                        return Err(format!("Ambiguous folder path: {path}. Open the intended folder from its listing."));
+                        return Err(format!(
+                            "Ambiguous remote path: {path}. Select the intended item from its listing."
+                        ));
                     }
                     Ok(ids
                         .iter()
@@ -291,6 +293,9 @@ impl AppRuntime {
         source
             .ensure_operable()
             .map_err(|error| error.to_string())?;
+        if source.key.backend_id != resolved.backend_id {
+            return Err("Object belongs to a different backend than its display path".to_string());
+        }
         let path = Path::new(&source.display_path);
         Ok(ObjectRef {
             key: ObjectKey {
@@ -436,6 +441,24 @@ mod tests {
         fs::create_dir(&dst_dir).expect("create dest");
         let source = crate::test_support::local_object_ref(&src_path.to_string_lossy());
         (temp, source, dst_dir)
+    }
+
+    #[test]
+    fn source_object_ref_rejects_backend_mismatch() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("source.txt");
+        fs::write(&path, b"source").expect("write source");
+        let runtime = app_runtime();
+        let source = crate::test_support::local_object_ref(&path.to_string_lossy());
+        let resolved = runtime.resolve_backend(&path);
+        let mut mismatched = source;
+        mismatched.key.backend_id = BackendId("other-backend".to_string());
+
+        let error = runtime
+            .source_object_ref(&mismatched, &resolved)
+            .expect_err("identity mismatch must fail closed");
+
+        assert!(error.contains("different backend"));
     }
 
     #[test]
