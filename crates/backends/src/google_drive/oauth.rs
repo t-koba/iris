@@ -25,7 +25,7 @@ const AUTHORIZATION_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 
 /// Use [`DriveScope::File`] unless access to files not selected for Iris is needed.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DriveScope {
     #[default]
     File,
@@ -33,11 +33,19 @@ pub enum DriveScope {
 }
 
 impl DriveScope {
-    fn as_str(self) -> &'static str {
+    /// Returns the canonical URI for this scope.
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::File => "https://www.googleapis.com/auth/drive.file",
             Self::FullDrive => "https://www.googleapis.com/auth/drive",
         }
+    }
+
+    /// Accepts exactly one supported scope URI, without normalization.
+    pub fn from_uri(uri: &str) -> Option<Self> {
+        [Self::File, Self::FullDrive]
+            .into_iter()
+            .find(|scope| scope.as_str() == uri)
     }
 }
 
@@ -86,6 +94,7 @@ pub enum OAuthError {
     TokenStatus(StatusCode),
     TokenBodyTooLarge,
     InvalidTokenResponse,
+    ScopeMismatch,
 }
 
 impl OAuthError {
@@ -120,6 +129,7 @@ impl fmt::Display for OAuthError {
             }
             Self::TokenBodyTooLarge => "Google OAuth token response exceeded the size limit",
             Self::InvalidTokenResponse => "invalid Google OAuth token response",
+            Self::ScopeMismatch => "Google OAuth token scope did not match the expected scope",
         })
     }
 }
@@ -132,6 +142,8 @@ pub struct OAuthTokens {
     /// Google can omit this on authorization. Refresh keeps the supplied token unless rotated.
     pub refresh_token: Option<String>,
     pub expires_at: SystemTime,
+    /// Effective scope; persist it alongside the refresh token.
+    pub scope: DriveScope,
 }
 
 #[derive(Clone)]
@@ -228,19 +240,28 @@ impl DriveOAuth {
             redirect_uri,
             state,
             verifier,
+            scope,
         })
     }
 
     /// Exchanges a refresh token without sending a client secret or opening a browser.
-    pub async fn refresh(&self, refresh_token: &str) -> Result<OAuthTokens, OAuthError> {
+    /// `original_scope` must be the scope stored with the refresh token.
+    pub async fn refresh(
+        &self,
+        refresh_token: &str,
+        original_scope: DriveScope,
+    ) -> Result<OAuthTokens, OAuthError> {
         if !visible_ascii(refresh_token) {
             return Err(OAuthError::InvalidRefreshToken);
         }
         let mut tokens = self
-            .exchange(&[
-                ("grant_type", "refresh_token"),
-                ("refresh_token", refresh_token),
-            ])
+            .exchange(
+                &[
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", refresh_token),
+                ],
+                original_scope,
+            )
             .await?;
         tokens
             .refresh_token
@@ -248,7 +269,11 @@ impl DriveOAuth {
         Ok(tokens)
     }
 
-    async fn exchange(&self, fields: &[(&str, &str)]) -> Result<OAuthTokens, OAuthError> {
+    async fn exchange(
+        &self,
+        fields: &[(&str, &str)],
+        expected_scope: DriveScope,
+    ) -> Result<OAuthTokens, OAuthError> {
         let form: Vec<_> = std::iter::once(("client_id", self.client_id.as_str()))
             .chain(fields.iter().copied())
             .collect();
@@ -273,7 +298,7 @@ impl DriveOAuth {
             }
             body.extend_from_slice(&chunk);
         }
-        decode_tokens(&body)
+        decode_tokens(&body, expected_scope)
     }
 }
 
@@ -285,6 +310,7 @@ pub struct PendingAuthorization {
     redirect_uri: String,
     state: String,
     verifier: String,
+    scope: DriveScope,
 }
 
 impl PendingAuthorization {
@@ -302,6 +328,7 @@ impl PendingAuthorization {
             redirect_uri,
             state,
             verifier,
+            scope,
             ..
         } = self;
         let code = timeout(
@@ -311,12 +338,15 @@ impl PendingAuthorization {
         .await
         .map_err(|_| OAuthError::CallbackTimeout)??;
         oauth
-            .exchange(&[
-                ("grant_type", "authorization_code"),
-                ("code", &code),
-                ("redirect_uri", &redirect_uri),
-                ("code_verifier", &verifier),
-            ])
+            .exchange(
+                &[
+                    ("grant_type", "authorization_code"),
+                    ("code", &code),
+                    ("redirect_uri", &redirect_uri),
+                    ("code_verifier", &verifier),
+                ],
+                scope,
+            )
             .await
     }
 }
@@ -435,24 +465,31 @@ fn visible_ascii(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|b| b.is_ascii_graphic())
 }
 
-fn decode_tokens(body: &[u8]) -> Result<OAuthTokens, OAuthError> {
+fn decode_tokens(body: &[u8], expected_scope: DriveScope) -> Result<OAuthTokens, OAuthError> {
     #[derive(Deserialize)]
     struct WireTokens {
         access_token: String,
-        #[serde(default, deserialize_with = "present_refresh_token")]
+        #[serde(default, deserialize_with = "present_string")]
         refresh_token: Option<String>,
         expires_in: u64,
         token_type: String,
+        #[serde(default, deserialize_with = "present_string")]
+        scope: Option<String>,
     }
 
-    fn present_refresh_token<'de, D: serde::Deserializer<'de>>(
-        d: D,
-    ) -> Result<Option<String>, D::Error> {
+    fn present_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
         String::deserialize(d).map(Some)
     }
 
     let wire: WireTokens =
         serde_json::from_slice(body).map_err(|_| OAuthError::InvalidTokenResponse)?;
+    if wire
+        .scope
+        .as_deref()
+        .is_some_and(|scope| DriveScope::from_uri(scope) != Some(expected_scope))
+    {
+        return Err(OAuthError::ScopeMismatch);
+    }
     // RFC 6750 b64token: a nonempty token with optional trailing '=' padding.
     let bearer = wire.access_token.trim_end_matches('=');
     if bearer.is_empty()
@@ -475,6 +512,7 @@ fn decode_tokens(body: &[u8]) -> Result<OAuthTokens, OAuthError> {
         access_token: wire.access_token,
         refresh_token: wire.refresh_token,
         expires_at,
+        scope: expected_scope,
     })
 }
 

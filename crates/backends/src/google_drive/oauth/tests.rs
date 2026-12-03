@@ -91,7 +91,10 @@ async fn authorization_url_uses_bound_loopback_port_and_s256_with_two_scopes() {
     );
     let default = oauth.begin(DriveScope::default()).await.unwrap();
     let full = oauth.begin(DriveScope::FullDrive).await.unwrap();
-    for (pending, scope) in [(&default, "drive.file"), (&full, "drive")] {
+    for (pending, scope, suffix) in [
+        (&default, DriveScope::File, "drive.file"),
+        (&full, DriveScope::FullDrive, "drive"),
+    ] {
         let url = pending.authorization_url();
         assert_eq!(url.scheme(), "https");
         assert_eq!(url.host_str(), Some("accounts.google.com"));
@@ -101,8 +104,9 @@ async fn authorization_url_uses_bound_loopback_port_and_s256_with_two_scopes() {
         assert_eq!(pairs["client_id"], CLIENT_ID);
         assert_eq!(
             pairs["scope"],
-            format!("https://www.googleapis.com/auth/{scope}")
+            format!("https://www.googleapis.com/auth/{suffix}")
         );
+        assert_eq!(DriveScope::from_uri(&pairs["scope"]), Some(scope));
         assert_eq!(pairs["access_type"], "offline");
         assert_eq!(pairs["response_type"], "code");
         assert_eq!(pairs["code_challenge_method"], "S256");
@@ -135,9 +139,9 @@ async fn authorization_url_uses_bound_loopback_port_and_s256_with_two_scopes() {
 }
 
 #[tokio::test]
-async fn exchanges_one_callback_code_and_sends_no_client_secret() {
+async fn code_exchange_retains_omitted_scope_and_sends_no_client_secret() {
     let (oauth, endpoint) = fixture(OAuthLimits::default()).await;
-    let pending = oauth.begin(DriveScope::default()).await.unwrap();
+    let pending = oauth.begin(DriveScope::FullDrive).await.unwrap();
     let addr = pending.listener.local_addr().unwrap();
     let redirect_uri = pending.redirect_uri.clone();
     let verifier = pending.verifier.clone();
@@ -160,6 +164,7 @@ async fn exchanges_one_callback_code_and_sends_no_client_secret() {
         token_reply(socket, r#"{"access_token":"synthetic-access=","refresh_token":"synthetic-refresh","expires_in":3600,"token_type":"Bearer"}"#).await;
     }).await;
     let tokens = tokens.unwrap();
+    assert_eq!(tokens.scope, DriveScope::FullDrive);
     assert!(tokens.access_token == "synthetic-access=");
     assert!(tokens.refresh_token.as_deref() == Some("synthetic-refresh"));
     let ttl = tokens
@@ -173,7 +178,8 @@ async fn exchanges_one_callback_code_and_sends_no_client_secret() {
 #[tokio::test]
 async fn ignores_an_invalid_local_request_before_accepting_the_authorized_callback() {
     let (oauth, endpoint) = fixture(OAuthLimits::default()).await;
-    let pending = oauth.begin(DriveScope::default()).await.unwrap();
+    let scope = DriveScope::File;
+    let pending = oauth.begin(scope).await.unwrap();
     let addr = pending.listener.local_addr().unwrap();
     let redirect_uri = pending.redirect_uri.clone();
     let verifier = pending.verifier.clone();
@@ -206,14 +212,16 @@ async fn ignores_an_invalid_local_request_before_accepting_the_authorized_callba
             ],
         )
         .await;
-        token_reply(
-            socket,
-            r#"{"access_token":"accepted","expires_in":60,"token_type":"Bearer"}"#,
-        )
-        .await;
+        let body = serde_json::json!({
+            "access_token": "accepted", "expires_in": 60, "token_type": "Bearer",
+            "scope": scope.as_str(),
+        });
+        token_reply(socket, &body.to_string()).await;
     })
     .await;
-    assert!(tokens.unwrap().access_token == "accepted");
+    let tokens = tokens.unwrap();
+    assert_eq!(tokens.scope, scope);
+    assert!(tokens.access_token == "accepted");
 }
 
 #[tokio::test]
@@ -333,29 +341,34 @@ async fn stalled_callback_times_out() {
 async fn refresh_preserves_or_rotates_token_without_sending_client_secret() {
     let (oauth, endpoint) = fixture(OAuthLimits::default()).await;
     assert_eq!(
-        oauth.refresh("bad\nrefresh").await.err(),
+        oauth.refresh("bad\nrefresh", DriveScope::File).await.err(),
         Some(OAuthError::InvalidRefreshToken)
     );
+    let scope = DriveScope::FullDrive;
     for (body, expected) in [
         (
-            r#"{"access_token":"a","expires_in":10,"token_type":"bearer"}"#,
+            serde_json::json!({ "access_token": "a", "expires_in": 10, "token_type": "bearer" }),
             REFRESH,
         ),
         (
-            r#"{"access_token":"a","expires_in":10,"token_type":"Bearer","refresh_token":"rotated"}"#,
+            serde_json::json!({
+                "access_token": "a", "expires_in": 10, "token_type": "Bearer",
+                "refresh_token": "rotated", "scope": scope.as_str(),
+            }),
             "rotated",
         ),
     ] {
-        let (tokens, ()) = bounded(oauth.refresh(REFRESH), async {
+        let (tokens, ()) = bounded(oauth.refresh(REFRESH, scope), async {
             let socket = token_request(
                 &endpoint,
                 &[("grant_type", "refresh_token"), ("refresh_token", REFRESH)],
             )
             .await;
-            token_reply(socket, body).await;
+            token_reply(socket, &body.to_string()).await;
         })
         .await;
         let tokens = tokens.unwrap();
+        assert_eq!(tokens.scope, scope);
         assert!(tokens.access_token == "a" && tokens.refresh_token.as_deref() == Some(expected));
     }
 }
@@ -374,11 +387,33 @@ async fn token_errors_redact_bodies_reject_redirects_and_bound_chunked_responses
         ("HTTP/1.1 200 OK\r\nContent-Length: 129\r\n\r\n".to_owned(), OAuthError::TokenBodyTooLarge),
         (format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n80\r\n{}\r\n1\r\nx\r\n0\r\n\r\n", "x".repeat(128)), OAuthError::TokenBodyTooLarge),
     ] {
-        let (result, ()) = bounded(oauth.refresh(REFRESH), async {
+        let (result, ()) = bounded(oauth.refresh(REFRESH, DriveScope::File), async {
             let mut socket = token_request(&endpoint, &[("grant_type", "refresh_token"), ("refresh_token", REFRESH)]).await;
             socket.write_all(response.as_bytes()).await.unwrap();
         }).await;
         safe_error(result.err().unwrap(), expected);
+    }
+}
+
+#[test]
+fn rejects_broader_narrower_and_additional_token_scopes_without_disclosing_them() {
+    let file = DriveScope::File.as_str();
+    let full = DriveScope::FullDrive.as_str();
+    let extra = format!("{file} {MARKER}");
+    let padded = format!(" {file}");
+    for (expected, returned) in [
+        (DriveScope::File, full),
+        (DriveScope::FullDrive, file),
+        (DriveScope::File, extra.as_str()),
+        (DriveScope::File, padded.as_str()),
+        (DriveScope::File, ""),
+    ] {
+        let body = serde_json::json!({
+            "access_token": "token", "expires_in": 3600, "token_type": "Bearer",
+            "scope": returned,
+        });
+        let result = decode_tokens(&serde_json::to_vec(&body).unwrap(), expected);
+        safe_error(result.err().unwrap(), OAuthError::ScopeMismatch);
     }
 }
 
@@ -400,6 +435,7 @@ fn rejects_invalid_client_id_and_token_fields() {
         ("access_token", serde_json::json!("bad\nheader")),
         ("refresh_token", serde_json::json!("")),
         ("refresh_token", serde_json::Value::Null),
+        ("scope", serde_json::Value::Null),
         ("token_type", serde_json::json!("NotBearer")),
         ("expires_in", serde_json::json!(0)),
         ("expires_in", serde_json::json!("3600")),
@@ -408,7 +444,7 @@ fn rejects_invalid_client_id_and_token_fields() {
         let mut body = serde_json::json!({ "access_token": "token", "expires_in": 3600, "token_type": "Bearer" });
         body[key] = value;
         assert_eq!(
-            decode_tokens(&serde_json::to_vec(&body).unwrap()).err(),
+            decode_tokens(&serde_json::to_vec(&body).unwrap(), DriveScope::File).err(),
             Some(OAuthError::InvalidTokenResponse)
         );
     }
