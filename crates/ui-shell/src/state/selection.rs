@@ -1,5 +1,5 @@
 use super::navigation::{entry_offset, EntryIndex, PaneState};
-use iris_core_domain::types::object::ObjectRef;
+use iris_core_domain::types::object::{ObjectKey, ObjectRef};
 
 impl PaneState {
     pub fn toggle_selection(&mut self, index: EntryIndex) {
@@ -15,14 +15,14 @@ impl PaneState {
     pub fn select_all(&mut self) {
         self.selected_indices = self.visible_indices().iter().copied().collect();
         self.focused_index = self.first_visible_index();
-        self.selection_anchor_path = self
+        self.selection_anchor_key = self
             .focused_index
-            .and_then(|index| self.entry_display_path(index));
+            .and_then(|index| self.entry_object_key(index).cloned());
     }
 
     pub fn clear_selection(&mut self) {
         self.selected_indices.clear();
-        self.selection_anchor_path = None;
+        self.selection_anchor_key = None;
     }
 
     pub fn select_single(&mut self, index: EntryIndex) {
@@ -79,19 +79,15 @@ impl PaneState {
 
         self.selected_indices.extend(selected_range);
         self.focused_index = Some(index);
-        self.selection_anchor_path = self.entry_display_path(anchor_index);
+        self.set_selection_anchor(anchor_index);
     }
 
-    pub(crate) fn entry_display_path(&self, index: EntryIndex) -> Option<String> {
-        self.entries
-            .get(entry_offset(index))
-            .map(|entry| entry.object_ref.display_path.clone())
+    pub(crate) fn entry_object_key(&self, index: EntryIndex) -> Option<&ObjectKey> {
+        self.entry(index).map(|entry| &entry.object_ref.key)
     }
 
     pub(crate) fn selection_anchor_index(&self) -> Option<EntryIndex> {
-        self.selection_anchor_path
-            .as_deref()
-            .and_then(|path| self.entry_index_by_display_path(path))
+        self.entry_index_by_object_key(self.selection_anchor_key.as_ref()?)
     }
 
     /// The stored anchor is deliberately retained while hidden so it can reappear when a
@@ -102,7 +98,7 @@ impl PaneState {
     }
 
     fn set_selection_anchor(&mut self, index: EntryIndex) {
-        self.selection_anchor_path = self.entry_display_path(index);
+        self.selection_anchor_key = self.entry_object_key(index).cloned();
     }
 
     /// Moves focus `delta` visible entries (one row is `items_per_row`), stopping at the ends.

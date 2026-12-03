@@ -251,9 +251,9 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
         Message::PreviewDebounced(version) => {
             return preview::start_preview_load(state, version);
         }
-        Message::PreviewLoaded(version, path, data) => {
+        Message::PreviewLoaded(version, key, data) => {
             if state.preview_request_version == version
-                && state.preview_target_path.as_ref() == Some(&path)
+                && state.preview_target_key.as_ref() == Some(&key)
             {
                 state.preview_loading = false;
                 state.preview_failed = data.is_none();

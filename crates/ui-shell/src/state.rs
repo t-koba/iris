@@ -10,6 +10,7 @@ use crate::input::dnd::{DndState, DndTarget};
 use crate::remote_transport::RemoteTransportMapping;
 use crate::undo::UndoJournal;
 use iced::keyboard::Modifiers;
+use iris_core_domain::types::object::ObjectKey;
 use iris_thumb_preview::scheduler::ThumbnailScheduler;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -176,7 +177,7 @@ pub struct AppState {
     pub pdf_text_search: crate::config::PdfTextSearchSettings,
 
     pub preview_data: Option<PreviewData>,
-    pub preview_target_path: Option<String>,
+    pub preview_target_key: Option<ObjectKey>,
     pub preview_target_stamp: Option<EntryCacheStamp>,
     pub preview_request_version: u64,
     pub preview_loading: bool,
@@ -268,7 +269,7 @@ impl Default for AppState {
             notification_timeout_secs: DEFAULT_NOTIFICATION_TIMEOUT_SECS,
             pdf_text_search: crate::config::PdfTextSearchSettings::default(),
             preview_data: None,
-            preview_target_path: None,
+            preview_target_key: None,
             preview_target_stamp: None,
             preview_request_version: 0,
             preview_loading: false,
@@ -1062,42 +1063,6 @@ mod tests {
     }
 
     #[test]
-    fn entry_path_index_tracks_replace_append_and_clear() {
-        let mut pane = PaneState::default();
-        pane.replace_entries(vec![tmp_entry("alpha.txt"), tmp_entry("bravo.txt")]);
-
-        assert_eq!(pane.entry_index_by_display_path("/tmp/alpha.txt"), Some(0));
-        assert_eq!(pane.entry_index_by_display_path("/tmp/bravo.txt"), Some(1));
-
-        pane.append_entries(vec![tmp_entry("charlie.txt")]);
-        pane.selection_anchor_path = Some("/tmp/charlie.txt".to_string());
-
-        assert_eq!(
-            pane.entry_index_by_display_path("/tmp/charlie.txt"),
-            Some(2)
-        );
-        assert_eq!(pane.selection_anchor_index(), Some(2));
-
-        pane.clear_entries();
-
-        assert_eq!(pane.entry_index_by_display_path("/tmp/alpha.txt"), None);
-        assert_eq!(pane.selection_anchor_index(), None);
-        assert!(pane.visible_indices().is_empty());
-    }
-
-    #[test]
-    fn entry_path_index_supports_mutable_lookup() {
-        let mut pane = PaneState::default();
-        pane.replace_entries(vec![tmp_entry("alpha.txt"), tmp_entry("bravo.txt")]);
-
-        let entry = pane.entry_mut_by_display_path("/tmp/bravo.txt").unwrap();
-        entry.size = Some(42);
-
-        assert_eq!(pane.entries[1].size, Some(42));
-        assert_eq!(pane.entry_index_by_display_path("/tmp/bravo.txt"), Some(1));
-    }
-
-    #[test]
     fn entry_object_key_index_tracks_replace_append_and_clear() {
         let mut pane = PaneState::default();
         let alpha = tmp_entry("alpha.txt");
@@ -1114,8 +1079,11 @@ mod tests {
         pane.append_entries(vec![charlie]);
 
         assert_eq!(pane.entry_index_by_object_key(&charlie_key), Some(2));
+        pane.select_single(2);
+        assert_eq!(pane.selection_anchor_index(), Some(2));
 
         pane.clear_entries();
+        assert_eq!(pane.selection_anchor_index(), None);
 
         assert_eq!(pane.entry_index_by_object_key(&alpha_key), None);
         assert_eq!(pane.entry_index_by_object_key(&charlie_key), None);

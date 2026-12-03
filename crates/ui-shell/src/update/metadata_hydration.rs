@@ -26,7 +26,7 @@ pub(crate) fn schedule_visible_metadata_hydration(
         for object_ref in target_refs {
             if pane
                 .metadata_hydration_inflight
-                .insert(object_ref.display_path.clone())
+                .insert(object_ref.key.clone())
             {
                 targets.push(object_ref);
             }
@@ -55,14 +55,10 @@ pub(crate) fn apply_metadata_hydration(
         let pane = state.pane_mut(pane_idx);
         for update in updates {
             pane.metadata_hydration_inflight
-                .remove(&update.object_ref.display_path);
-            let Some(entry) = pane.entry_mut_by_display_path(&update.object_ref.display_path)
-            else {
+                .remove(&update.object_ref.key);
+            let Some(entry) = pane.entry_mut_by_object_key(&update.object_ref.key) else {
                 continue;
             };
-            if entry.object_ref.key.stable_id != update.object_ref.key.stable_id {
-                continue;
-            }
 
             match update.result {
                 Ok(metadata) => {
@@ -132,7 +128,7 @@ fn visible_pending_metadata_targets(state: &AppState, pane_idx: usize) -> Vec<Ob
                 entry.metadata_pending()
                     && !pane
                         .metadata_hydration_inflight
-                        .contains(&entry.object_ref.display_path)
+                        .contains(&entry.object_ref.key)
             })
             .take(METADATA_HYDRATION_BATCH_LIMIT)
             .map(|entry| entry.object_ref.clone())
@@ -154,7 +150,7 @@ fn visible_pending_metadata_targets(state: &AppState, pane_idx: usize) -> Vec<Ob
             entry.metadata_pending()
                 && !pane
                     .metadata_hydration_inflight
-                    .contains(&entry.object_ref.display_path)
+                    .contains(&entry.object_ref.key)
         })
         .take(METADATA_HYDRATION_BATCH_LIMIT)
         .map(|entry| entry.object_ref.clone())
@@ -184,6 +180,7 @@ fn apply_metadata_to_entry(entry: &mut ListEntry, metadata: MetadataResult) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::synthetic_remote_entry;
     use iris_core_domain::types::object::{BackendId, ObjectKey, StableId};
 
     fn entry(path: &str, index: usize, level: MetadataLevel) -> ListEntry {
@@ -216,10 +213,11 @@ mod tests {
             entry("/tmp/c.txt", 2, MetadataLevel::L0),
         ];
         state.pane_mut(0).rebuild_visible_indices();
+        let inflight_key = state.pane(0).entries[2].object_ref.key.clone();
         state
             .pane_mut(0)
             .metadata_hydration_inflight
-            .insert("/tmp/c.txt".to_string());
+            .insert(inflight_key);
 
         let targets = visible_pending_metadata_targets(&state, 0);
 
@@ -228,67 +226,50 @@ mod tests {
     }
 
     #[test]
-    fn apply_metadata_hydration_uses_path_index_and_ignores_stale_ids() {
+    fn metadata_hydration_tracks_and_updates_same_name_objects_independently() {
         let mut state = AppState::default();
-        state.pane_mut(0).replace_entries(vec![
-            entry("/tmp/a.txt", 0, MetadataLevel::L1),
-            entry("/tmp/b.txt", 1, MetadataLevel::L0),
-        ]);
-        state
-            .pane_mut(0)
-            .metadata_hydration_inflight
-            .insert("/tmp/a.txt".to_string());
-        state
-            .pane_mut(0)
-            .metadata_hydration_inflight
-            .insert("/tmp/b.txt".to_string());
-
-        let stale_a = ObjectRef {
-            local_path_is_lossy: false,
-            key: ObjectKey {
-                backend_id: BackendId("local".to_string()),
-                stable_id: StableId("stale-a".to_string()),
-            },
-            parent_stable_id: None,
-            display_path: "/tmp/a.txt".to_string(),
-        };
-        let current_b = state.pane(0).entries[1].object_ref.clone();
-        let _ = apply_metadata_hydration(
-            &mut state,
-            0,
-            vec![
-                EntryMetadataUpdate {
-                    object_ref: stale_a,
-                    result: Ok(MetadataResult {
-                        level: MetadataLevel::L1,
-                        is_dir: false,
-                        size: Some(10),
-                        mtime: None,
-                        ctime: None,
-                        content_type: None,
-                        etag: None,
-                    }),
-                },
-                EntryMetadataUpdate {
-                    object_ref: current_b,
-                    result: Ok(MetadataResult {
-                        level: MetadataLevel::L1,
-                        is_dir: false,
-                        size: Some(20),
-                        mtime: None,
-                        ctime: None,
-                        content_type: None,
-                        etag: None,
-                    }),
-                },
-            ],
+        let path = "remote:/current/same.txt";
+        let mut first = synthetic_remote_entry(path, "first");
+        first.metadata_level = MetadataLevel::L0;
+        let mut second = synthetic_remote_entry(path, "second");
+        second.metadata_level = MetadataLevel::L0;
+        let first_key = first.object_ref.key.clone();
+        let second_ref = second.object_ref.clone();
+        state.pane_mut(0).replace_entries(vec![first, second]);
+        let _ = schedule_visible_metadata_hydration(&mut state, 0);
+        assert_eq!(
+            state.pane(0).metadata_hydration_inflight,
+            [first_key.clone(), second_ref.key.clone()]
+                .into_iter()
+                .collect()
         );
 
-        assert_eq!(state.pane(0).entries[0].metadata_level, MetadataLevel::L1);
-        assert_eq!(state.pane(0).entries[0].size, None);
-        assert_eq!(state.pane(0).entries[1].metadata_level, MetadataLevel::L1);
-        assert_eq!(state.pane(0).entries[1].size, Some(20));
-        assert!(state.pane(0).metadata_hydration_inflight.is_empty());
+        let mut stale_ref = second_ref.clone();
+        stale_ref.key.backend_id = BackendId("synthetic:other".into());
+        let updates =
+            [(second_ref, 20), (stale_ref, 10)].map(|(object_ref, size)| EntryMetadataUpdate {
+                object_ref,
+                result: Ok(MetadataResult {
+                    level: MetadataLevel::L1,
+                    is_dir: false,
+                    size: Some(size),
+                    mtime: None,
+                    ctime: None,
+                    content_type: None,
+                    etag: None,
+                }),
+            });
+        let _ = apply_metadata_hydration(&mut state, 0, Vec::from(updates));
+
+        let pane = state.pane(0);
+        assert_eq!(pane.entries[0].metadata_level, MetadataLevel::L0);
+        assert_eq!(pane.entries[0].size, None);
+        assert_eq!(pane.entries[1].metadata_level, MetadataLevel::L1);
+        assert_eq!(pane.entries[1].size, Some(20));
+        assert_eq!(
+            pane.metadata_hydration_inflight,
+            [first_key].into_iter().collect()
+        );
     }
 
     #[test]

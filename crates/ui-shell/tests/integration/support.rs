@@ -354,7 +354,7 @@ pub fn sample_state() -> AppState {
         speed_bps: Some(512_000.0),
     }];
 
-    state.preview_target_path = Some("/Users/test/Pictures/photo.jpg".into());
+    state.preview_target_key = Some(state.pane(0).entry(0).unwrap().object_ref.key.clone());
     state.preview_loading = false;
     state.preview_failed = false;
     state.preview_data = Some(PreviewData::Text {

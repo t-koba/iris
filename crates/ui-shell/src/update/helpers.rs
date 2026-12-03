@@ -49,7 +49,7 @@ pub fn reset_pane_directory_state(state: &mut AppState, pane_idx: usize) {
     pane.clear_entries();
     pane.metadata_hydration_inflight.clear();
     pane.selected_indices.clear();
-    pane.selection_anchor_path = None;
+    pane.selection_anchor_key = None;
     pane.focused_index = None;
     pane.last_click_index = None;
     pane.last_click_at = None;
@@ -71,7 +71,7 @@ pub fn directory_signature(entries: &[ListEntry]) -> Vec<DirectorySignatureRow> 
             )
         })
         .collect();
-    signature.sort_by(|a, b| a.0.cmp(&b.0));
+    signature.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
     signature
 }
 

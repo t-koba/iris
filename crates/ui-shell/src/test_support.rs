@@ -29,3 +29,13 @@ pub(crate) fn local_entry(path: &str, is_dir: bool) -> ListEntry {
 pub(crate) fn tmp_entry(name: &str) -> ListEntry {
     local_entry(&format!("/tmp/{name}"), false)
 }
+
+/// A file whose provider identity is independent of its display path.
+pub(crate) fn synthetic_remote_entry(path: &str, stable_id: &str) -> ListEntry {
+    let mut entry = local_entry(path, false);
+    entry.object_ref.key = ObjectKey {
+        backend_id: BackendId("synthetic:remote".into()),
+        stable_id: StableId(stable_id.into()),
+    };
+    entry
+}

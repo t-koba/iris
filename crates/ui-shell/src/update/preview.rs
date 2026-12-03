@@ -37,7 +37,7 @@ fn preview_load_mode(state: &AppState) -> Option<PreviewLoadMode> {
 
 pub fn clear_preview_state(state: &mut AppState) {
     state.preview_data = None;
-    state.preview_target_path = None;
+    state.preview_target_key = None;
     state.preview_target_stamp = None;
     state.preview_request_version = state.preview_request_version.wrapping_add(1);
     state.preview_loading = false;
@@ -113,10 +113,9 @@ pub fn refresh_preview_for_selection(state: &mut AppState) -> Task<Message> {
     let Some(entry) = state.active_pane().entry(index) else {
         return Task::none();
     };
-    let path = entry.object_ref.display_path.clone();
     let stamp = EntryCacheStamp::from_entry(entry);
 
-    if state.preview_target_path.as_ref() == Some(&path)
+    if state.preview_target_key.as_ref() == Some(&entry.object_ref.key)
         && state.preview_target_stamp.as_ref() == Some(&stamp)
         && !state.preview_failed
         && (state.preview_loading || state.preview_data.is_some())
@@ -124,9 +123,9 @@ pub fn refresh_preview_for_selection(state: &mut AppState) -> Task<Message> {
         return Task::none();
     }
 
+    state.preview_target_key = Some(entry.object_ref.key.clone());
     state.preview_request_version = state.preview_request_version.wrapping_add(1);
     let version = state.preview_request_version;
-    state.preview_target_path = Some(path);
     state.preview_target_stamp = Some(stamp);
     state.preview_loading = true;
     state.preview_data = None;
@@ -151,36 +150,32 @@ pub fn start_preview_load(state: &mut AppState, version: u64) -> Task<Message> {
         return Task::none();
     };
 
-    let Some(path) = state.preview_target_path.clone() else {
+    let Some(key) = state.preview_target_key.clone() else {
         return Task::none();
     };
 
-    let preview_entry = state
-        .active_pane()
-        .entry_by_display_path(&path)
-        .cloned()
-        .or_else(|| {
-            let other = 1 - state.active_pane;
-            state.pane(other).entry_by_display_path(&path).cloned()
-        });
+    let preview_entry = state.active_pane().entry_by_object_key(&key).or_else(|| {
+        let other = 1 - state.active_pane;
+        state.pane(other).entry_by_object_key(&key)
+    });
     let Some(preview_entry) = preview_entry else {
         return Task::none();
     };
 
     let cached_thumbnail = state
         .thumbnail_cache
-        .get(&crate::state::ThumbnailCacheKey::from_entry(&preview_entry))
+        .get(&crate::state::ThumbnailCacheKey::from_entry(preview_entry))
         .map(|thumbnail| thumbnail.handle.clone());
 
     let guidance = app_runtime().backend_error_guidance();
     Task::perform(
         preview_load_future(
-            preview_entry.object_ref,
+            preview_entry.object_ref.clone(),
             mode,
             cached_thumbnail,
             move |object_ref| async move { app_runtime().stat_object(&object_ref, &guidance).await },
         ),
-        move |data| Message::PreviewLoaded(version, path, data),
+        move |data| Message::PreviewLoaded(version, key, data),
     )
 }
 

@@ -229,14 +229,14 @@ fn primary_messages_keep_state_transitions_stable() {
 #[test]
 fn stale_preview_completion_does_not_overwrite_current_result() {
     let mut state = sample_state();
-    let path = state
+    let key = state
         .active_pane()
         .selected_indices
         .iter()
         .copied()
         .next()
         .and_then(|index| state.active_pane().entry(index))
-        .map(|entry| entry.object_ref.display_path.clone())
+        .map(|entry| entry.object_ref.key.clone())
         .expect("selected photo");
 
     let _ = iris_ui_shell::update::update(&mut state, Message::TogglePropertiesPanel);
@@ -251,7 +251,7 @@ fn stale_preview_completion_does_not_overwrite_current_result() {
         &mut state,
         Message::PreviewLoaded(
             current_version,
-            path.clone(),
+            key.clone(),
             Some(PreviewData::Text {
                 content: "fresh".into(),
             }),
@@ -260,10 +260,8 @@ fn stale_preview_completion_does_not_overwrite_current_result() {
     assert!(!state.preview_loading);
     assert!(!state.preview_failed);
 
-    let _ = iris_ui_shell::update::update(
-        &mut state,
-        Message::PreviewLoaded(stale_version, path, None),
-    );
+    let _ =
+        iris_ui_shell::update::update(&mut state, Message::PreviewLoaded(stale_version, key, None));
     assert!(!state.preview_loading);
     assert!(!state.preview_failed);
     assert!(matches!(
@@ -275,14 +273,14 @@ fn stale_preview_completion_does_not_overwrite_current_result() {
 #[test]
 fn quick_look_reloads_visual_preview_after_metadata_only_properties_load() {
     let mut state = sample_state();
-    let path = state
+    let key = state
         .active_pane()
         .selected_indices
         .iter()
         .copied()
         .next()
         .and_then(|index| state.active_pane().entry(index))
-        .map(|entry| entry.object_ref.display_path.clone())
+        .map(|entry| entry.object_ref.key.clone())
         .expect("selected photo");
 
     let _ = iris_ui_shell::update::update(&mut state, Message::TogglePreviewPanel);
@@ -294,7 +292,7 @@ fn quick_look_reloads_visual_preview_after_metadata_only_properties_load() {
         &mut state,
         Message::PreviewLoaded(
             metadata_version,
-            path.clone(),
+            key.clone(),
             Some(PreviewData::Image {
                 handle: None,
                 width: Some(4000),
@@ -315,7 +313,7 @@ fn quick_look_reloads_visual_preview_after_metadata_only_properties_load() {
     assert!(state.preview_loading);
     assert!(state.preview_data.is_none());
     assert!(state.preview_request_version > metadata_version);
-    assert_eq!(state.preview_target_path.as_deref(), Some(path.as_str()));
+    assert_eq!(state.preview_target_key.as_ref(), Some(&key));
 
     let mut state = sample_state();
     let _ = iris_ui_shell::update::update(&mut state, Message::ToggleQuickLook);

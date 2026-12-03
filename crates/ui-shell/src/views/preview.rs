@@ -93,8 +93,7 @@ pub fn view_preview_panel(state: &AppState) -> Element<'_, Message> {
             .clip(true),
     );
 
-    let full_path = entry.object_ref.display_path.as_str();
-    let is_active_target = state.preview_target_path.as_deref() == Some(full_path);
+    let is_active_target = state.preview_target_key.as_ref() == Some(&entry.object_ref.key);
     let thumbnail_key = crate::state::ThumbnailCacheKey::from_entry(entry);
     let cached_thumbnail = || -> Option<Element<'_, Message>> {
         state.thumbnail_cache.get(&thumbnail_key).map(|thumbnail| {
@@ -139,7 +138,8 @@ pub fn view_preview_panel(state: &AppState) -> Element<'_, Message> {
             .into()
     };
 
-    let preview_element: Element<'_, Message> = if let Some(ref data) = state.preview_data {
+    let active_data = state.preview_data.as_ref().filter(|_| is_active_target);
+    let preview_element: Element<'_, Message> = if let Some(data) = active_data {
         match data {
             PreviewData::Image {
                 handle: Some(handle),

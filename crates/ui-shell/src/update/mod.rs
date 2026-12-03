@@ -255,7 +255,7 @@ mod tests {
         TransferFailure, TransferWriteOutcome,
     };
     use crate::state::DirectoryTarget;
-    use crate::test_support::local_entry;
+    use crate::test_support::{local_entry, synthetic_remote_entry};
 
     use iris_core_domain::types::transfer::{JobId, TaskState};
     use std::path::PathBuf;
@@ -314,7 +314,6 @@ mod tests {
             pane.entries = vec![local_entry("/tmp/alpha.txt", false)];
             pane.set_filter_query("alpha".to_string());
             pane.select_single(0);
-            pane.selection_anchor_path = Some("/tmp/alpha.txt".to_string());
             pane.load_state = PaneLoadState::Failed {
                 message: "stale".to_string(),
             };
@@ -326,7 +325,7 @@ mod tests {
         assert!(pane.entries.is_empty());
         assert!(pane.filter_query.is_empty());
         assert!(pane.selected_indices.is_empty());
-        assert!(pane.selection_anchor_path.is_none());
+        assert!(pane.selection_anchor_key.is_none());
         assert!(pane.focused_index.is_none());
         assert_eq!(pane.load_state, PaneLoadState::Idle);
     }
@@ -413,38 +412,52 @@ mod tests {
     }
 
     #[test]
-    fn directory_poll_restores_selection_by_indexed_display_path() {
+    fn directory_poll_restores_selection_focus_and_range_anchor_for_same_name_objects() {
         let mut state = AppState::default();
-        let path = "/tmp/current".to_string();
-        {
-            let pane = state.pane_mut(0);
-            pane.current_path = path.clone();
-            pane.replace_entries(vec![
-                local_entry("/tmp/current/alpha.txt", false),
-                local_entry("/tmp/current/bravo.txt", false),
-            ]);
-            pane.select_single(1);
-        }
+        let target = state.pane(0).directory_target();
+        let path = "remote:/current/same.txt";
+        let mut selected = synthetic_remote_entry(path, "selected");
+        let other = synthetic_remote_entry(path, "other");
+        state
+            .pane_mut(0)
+            .replace_entries(vec![selected.clone(), other.clone()]);
+        state.pane_mut(0).select_single(0);
 
+        // A reorder alone does not replace the list or disturb selection.
         let _ = update(
             &mut state,
             DirectoryMessage::Polled {
-                target: path.into(),
-                entries: vec![
-                    local_entry("/tmp/current/bravo.txt", false),
-                    local_entry("/tmp/current/charlie.txt", false),
-                ],
+                target: target.clone(),
+                entries: vec![other.clone(), selected.clone()],
+            }
+            .into(),
+        );
+        assert_eq!(state.pane(0).selected_indices, [0].into_iter().collect());
+        assert_eq!(
+            state.pane(0).entry_object_key(0),
+            Some(&selected.object_ref.key)
+        );
+
+        // A real change forces replacement with the selected object behind its alias.
+        selected.size = Some(42);
+        let _ = update(
+            &mut state,
+            DirectoryMessage::Polled {
+                target,
+                entries: vec![other, selected.clone()],
             }
             .into(),
         );
 
-        let pane = state.pane(0);
-        assert_eq!(
-            pane.entry_index_by_display_path("/tmp/current/bravo.txt"),
-            Some(0)
-        );
-        assert_eq!(pane.selected_indices, [0].into_iter().collect());
-        assert_eq!(pane.focused_index, Some(0));
+        let pane = state.pane_mut(0);
+        assert_eq!(pane.selected_indices, [1].into_iter().collect());
+        assert_eq!(pane.focused_index, Some(1));
+        assert_eq!(pane.entry_object_key(1), Some(&selected.object_ref.key));
+        assert_eq!(pane.selection_anchor_index(), Some(1));
+
+        pane.focused_index = Some(0);
+        pane.select_range_to(1, false);
+        assert_eq!(pane.selected_indices, [1].into_iter().collect());
     }
 
     #[test]
@@ -2307,11 +2320,55 @@ mod tests {
             expected_ref.parent_stable_id
         );
         assert_eq!(selected_refs[0].display_path, expected_ref.display_path);
-        assert_eq!(
-            state.preview_target_path.as_deref(),
-            Some("/tmp/root/nested/report.pdf")
-        );
+        assert_eq!(state.preview_target_key.as_ref(), Some(&expected_ref.key));
         assert!(state.preview_loading);
+    }
+
+    #[tokio::test]
+    async fn preview_loads_exact_same_name_object_and_ignores_stale_results() {
+        let mut state = AppState::default();
+        state.preview_panel_visible = true;
+        let path = "remote:/current/same.mp4";
+        let first = synthetic_remote_entry(path, "first");
+        let second = synthetic_remote_entry(path, "second");
+        let first_key = first.object_ref.key.clone();
+        let second_key = second.object_ref.key.clone();
+        let first_thumb = iced::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]);
+        let second_thumb = iced::widget::image::Handle::from_rgba(1, 1, vec![255, 0, 0, 255]);
+        for (entry, handle) in [(&first, &first_thumb), (&second, &second_thumb)] {
+            insert_thumbnail_cache(
+                &mut state,
+                ThumbnailCacheKey::from_entry(entry),
+                crate::messages::ThumbnailData {
+                    handle: handle.clone(),
+                    memory_len: 4,
+                },
+            );
+        }
+        state.pane_mut(0).replace_entries(vec![first, second]);
+        let _ = update(&mut state, Message::Pane(0, PaneMessage::SelectItem(0)));
+        let old_version = state.preview_request_version;
+        let _ = update(&mut state, Message::Pane(0, PaneMessage::SelectItem(1)));
+        let version = state.preview_request_version;
+        assert_ne!(version, old_version);
+        assert_eq!(state.preview_target_key.as_ref(), Some(&second_key));
+
+        // The version and full key independently guard completion.
+        for (version, key) in [(old_version, second_key), (version, first_key)] {
+            let _ = update(&mut state, Message::PreviewLoaded(version, key, None));
+            assert!(state.preview_loading);
+            assert!(!state.preview_failed);
+        }
+
+        // The real load uses the cache for video, so no backend or IO is needed.
+        let load = update(&mut state, Message::PreviewDebounced(version));
+        let mut messages = collect_task_messages(load).await;
+        assert_eq!(messages.len(), 1);
+        let _ = update(&mut state, messages.pop().unwrap());
+        assert!(!state.preview_loading);
+        assert!(matches!(state.preview_data,
+            Some(crate::state::PreviewData::Video { thumbnail: Some(handle), .. }) if handle == second_thumb
+        ));
     }
 
     #[test]
@@ -2329,8 +2386,8 @@ mod tests {
 
         assert!(state.quick_look_open);
         assert_eq!(
-            state.preview_target_path.as_deref(),
-            Some("/tmp/report.pdf")
+            state.preview_target_key.as_ref(),
+            state.pane(0).entry_object_key(0)
         );
         assert!(state.preview_loading);
     }
@@ -2339,13 +2396,13 @@ mod tests {
     fn quick_look_close_clears_private_preview_state() {
         let mut state = AppState::default();
         state.quick_look_open = true;
-        state.preview_target_path = Some("/tmp/report.pdf".to_string());
+        state.preview_target_key = Some(local_entry("/tmp/report.pdf", false).object_ref.key);
         state.preview_loading = true;
 
         let _ = update(&mut state, Message::CloseQuickLook);
 
         assert!(!state.quick_look_open);
-        assert!(state.preview_target_path.is_none());
+        assert!(state.preview_target_key.is_none());
         assert!(!state.preview_loading);
     }
 
@@ -2369,7 +2426,7 @@ mod tests {
         let pane = state.pane(0);
         assert_eq!(pane.focused_index, Some(1));
         assert_eq!(pane.selected_indices, [1].into_iter().collect());
-        assert_eq!(state.preview_target_path.as_deref(), Some("/tmp/bravo.txt"));
+        assert_eq!(state.preview_target_key.as_ref(), pane.entry_object_key(1));
         assert!(state.preview_loading);
     }
 
@@ -2734,10 +2791,7 @@ mod tests {
         let pane = state.pane(1);
         assert_eq!(pane.focused_index, Some(1));
         assert_eq!(pane.selected_indices, [0, 1].into_iter().collect());
-        assert_eq!(
-            pane.selection_anchor_path.as_deref(),
-            Some("/right/alpha.txt")
-        );
+        assert_eq!(pane.selection_anchor_key.as_ref(), pane.entry_object_key(0));
     }
 
     #[test]

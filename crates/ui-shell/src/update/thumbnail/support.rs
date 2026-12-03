@@ -19,9 +19,8 @@ pub(super) fn preview_throttled_thumbnail_backend(state: &AppState) -> Option<St
     if !state.preview_loading {
         return None;
     }
-    let path = state.preview_target_path.as_deref()?;
-    let backend_type =
-        backend_type_from_backend_id(&app_runtime().backend_id_for_path(Path::new(path)));
+    let key = state.preview_target_key.as_ref()?;
+    let backend_type = backend_type_from_backend_id(&key.backend_id);
     is_network_backend_type(&backend_type).then_some(backend_type)
 }
 

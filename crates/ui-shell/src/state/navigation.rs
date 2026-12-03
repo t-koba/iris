@@ -146,9 +146,8 @@ pub struct PaneState {
     pub history_index: usize,
     pub breadcrumb_segments: Vec<BreadcrumbSegment>,
     pub selected_indices: HashSet<EntryIndex>,
-    pub selection_anchor_path: Option<String>,
+    pub selection_anchor_key: Option<ObjectKey>,
     pub focused_index: Option<EntryIndex>,
-    pub(crate) entry_indices_by_path: HashMap<String, EntryIndex>,
     pub(crate) entry_indices_by_object_key: HashMap<ObjectKey, EntryIndex>,
     pub(crate) visible_entry_indices: Vec<EntryIndex>,
     pub(crate) visible_entry_positions: Vec<usize>,
@@ -181,7 +180,7 @@ pub struct PaneState {
     pub filter_recursive_scanned: usize,
     pub filter_recursive_matched: usize,
     pub filter_cancellation_token: Option<CancellationToken>,
-    pub metadata_hydration_inflight: HashSet<String>,
+    pub metadata_hydration_inflight: HashSet<ObjectKey>,
     pub last_click_index: Option<EntryIndex>,
     pub last_click_at: Option<Instant>,
     pub view_mode: ViewMode,
@@ -254,9 +253,8 @@ impl Default for PaneState {
             history_index: 0,
             breadcrumb_segments: Vec::new(),
             selected_indices: HashSet::new(),
-            selection_anchor_path: None,
+            selection_anchor_key: None,
             focused_index: None,
-            entry_indices_by_path: HashMap::new(),
             entry_indices_by_object_key: HashMap::new(),
             visible_entry_indices: Vec::new(),
             visible_entry_positions: Vec::new(),
@@ -423,20 +421,19 @@ impl PaneState {
     pub fn replace_entries(&mut self, entries: Vec<ListEntry>) {
         self.inline_rename = None;
         self.selected_indices.clear();
-        self.selection_anchor_path = None;
+        self.selection_anchor_key = None;
         self.focused_index = None;
         self.entries = entries;
         self.facet_counts = FacetCounts::default();
         for entry in &self.entries {
             self.facet_counts.add_entry(entry);
         }
-        self.rebuild_entry_indices_by_path();
+        self.rebuild_entry_indices_by_object_key();
         self.rebuild_visible_indices();
     }
 
     pub fn clear_entries(&mut self) {
         self.entries.clear();
-        self.entry_indices_by_path.clear();
         self.entry_indices_by_object_key.clear();
         self.visible_entry_indices.clear();
         self.visible_entry_positions.clear();
@@ -458,7 +455,7 @@ impl PaneState {
         }
         let first_new_index = self.entries.len();
         self.entries.extend(entries);
-        self.index_entry_paths_from(first_new_index);
+        self.index_entries_from(first_new_index);
         self.visible_entry_positions
             .resize(self.entries.len(), ENTRY_NOT_VISIBLE);
 
@@ -510,7 +507,7 @@ impl PaneState {
         self.clear_entries();
         self.metadata_hydration_inflight.clear();
         self.selected_indices.clear();
-        self.selection_anchor_path = None;
+        self.selection_anchor_key = None;
         self.focused_index = None;
         self.load_state = PaneLoadState::LoadingInitial;
         self.filter_recursive_running = true;
@@ -646,28 +643,6 @@ impl PaneState {
             .filter(|position| *position != ENTRY_NOT_VISIBLE)
     }
 
-    pub(crate) fn entry_index_by_display_path(&self, path: &str) -> Option<EntryIndex> {
-        if let Some(index) = self.entry_indices_by_path.get(path).copied() {
-            if self
-                .entries
-                .get(entry_offset(index))
-                .is_some_and(|entry| entry.object_ref.display_path == path)
-            {
-                return Some(index);
-            }
-        }
-
-        self.entries
-            .iter()
-            .position(|entry| entry.object_ref.display_path == path)
-            .map(entry_index)
-    }
-
-    pub(crate) fn entry_by_display_path(&self, path: &str) -> Option<&ListEntry> {
-        self.entry_index_by_display_path(path)
-            .and_then(|index| self.entries.get(entry_offset(index)))
-    }
-
     pub(crate) fn entry_index_by_object_key(&self, object_key: &ObjectKey) -> Option<EntryIndex> {
         if let Some(index) = self.entry_indices_by_object_key.get(object_key).copied() {
             if self
@@ -685,28 +660,12 @@ impl PaneState {
             .map(entry_index)
     }
 
-    pub(crate) fn entry_mut_by_display_path(&mut self, path: &str) -> Option<&mut ListEntry> {
-        let indexed = self
-            .entry_indices_by_path
-            .get(path)
-            .copied()
-            .filter(|index| {
-                self.entries
-                    .get(entry_offset(*index))
-                    .is_some_and(|entry| entry.object_ref.display_path == path)
-            });
-        let index = match indexed {
-            Some(index) => index,
-            None => {
-                let index = self
-                    .entries
-                    .iter()
-                    .position(|entry| entry.object_ref.display_path == path)?;
-                let index = entry_index(index);
-                self.entry_indices_by_path.insert(path.to_string(), index);
-                index
-            }
-        };
+    pub(crate) fn entry_by_object_key(&self, key: &ObjectKey) -> Option<&ListEntry> {
+        self.entry(self.entry_index_by_object_key(key)?)
+    }
+
+    pub(crate) fn entry_mut_by_object_key(&mut self, key: &ObjectKey) -> Option<&mut ListEntry> {
+        let index = self.entry_index_by_object_key(key)?;
         self.entries.get_mut(entry_offset(index))
     }
 
@@ -749,9 +708,9 @@ impl PaneState {
             self.focused_index = self.first_visible_index();
         }
         if self.selection_anchor_index().is_none() {
-            self.selection_anchor_path = self
+            self.selection_anchor_key = self
                 .focused_index
-                .and_then(|index| self.entry_display_path(index));
+                .and_then(|index| self.entry_object_key(index).cloned());
         }
         if self.inline_rename.as_ref().is_some_and(|rename| {
             self.entry_index_by_object_key(&rename.target.key)
@@ -834,20 +793,15 @@ impl PaneState {
         }
     }
 
-    fn rebuild_entry_indices_by_path(&mut self) {
-        self.entry_indices_by_path.clear();
-        self.entry_indices_by_path.reserve(self.entries.len());
+    fn rebuild_entry_indices_by_object_key(&mut self) {
         self.entry_indices_by_object_key.clear();
         self.entry_indices_by_object_key.reserve(self.entries.len());
-        self.index_entry_paths_from(0);
+        self.index_entries_from(0);
     }
 
-    fn index_entry_paths_from(&mut self, start: usize) {
+    fn index_entries_from(&mut self, start: usize) {
         for (offset, entry) in self.entries[start..].iter().enumerate() {
             let index = start + offset;
-            self.entry_indices_by_path
-                .entry(entry.object_ref.display_path.clone())
-                .or_insert(entry_index(index));
             self.entry_indices_by_object_key
                 .entry(entry.object_ref.key.clone())
                 .or_insert(entry_index(index));

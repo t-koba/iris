@@ -1,7 +1,6 @@
 use super::*;
 use crate::messages::DirectoryMessage;
 use crate::update::metadata_hydration::schedule_visible_metadata_hydration;
-use std::collections::HashSet;
 
 pub fn handle(state: &mut AppState, message: DirectoryMessage) -> Task<Message> {
     match message {
@@ -17,19 +16,17 @@ pub fn handle(state: &mut AppState, message: DirectoryMessage) -> Task<Message> 
             let new_signature = directory_signature(&entries);
 
             if old_signature != new_signature {
-                let previous_entries = state.pane(0).entries.clone();
-                let selected_paths: HashSet<String> = state
-                    .pane(0)
+                let pane = state.pane(0);
+                let previous_entries = pane.entries.clone();
+                let selected_keys: Vec<_> = pane
                     .selected_indices
                     .iter()
-                    .filter_map(|&i| state.pane(0).entry(i))
-                    .map(|e| e.object_ref.display_path.clone())
+                    .filter_map(|&index| pane.entry_object_key(index).cloned())
                     .collect();
-                let focused_path = state
-                    .pane(0)
+                let focused_key = pane
                     .focused_index
-                    .and_then(|i| state.pane(0).entry(i))
-                    .map(|e| e.object_ref.display_path.clone());
+                    .and_then(|index| pane.entry_object_key(index).cloned());
+                let anchor_key = pane.selection_anchor_key.clone();
 
                 invalidate_changed_thumbnail_entries(state, &previous_entries, &entries);
                 state.pane_mut(0).replace_entries(entries);
@@ -38,19 +35,26 @@ pub fn handle(state: &mut AppState, message: DirectoryMessage) -> Task<Message> 
                 sync_thumbnail_generation_queue(state);
 
                 let pane = state.pane_mut(0);
-                pane.selected_indices = selected_paths
+                let visible_index_for_key = |key| {
+                    pane.entry_index_by_object_key(key)
+                        .filter(|index| pane.visible_position(*index).is_some())
+                };
+                let selected = selected_keys
                     .iter()
-                    .filter_map(|path| {
-                        pane.entry_index_by_display_path(path)
-                            .filter(|index| pane.visible_position(*index).is_some())
-                    })
+                    .filter_map(visible_index_for_key)
                     .collect();
-
-                pane.focused_index = focused_path
-                    .as_deref()
-                    .and_then(|path| pane.entry_index_by_display_path(path))
-                    .filter(|index| pane.visible_position(*index).is_some())
+                let focused = focused_key
+                    .as_ref()
+                    .and_then(visible_index_for_key)
                     .or_else(|| pane.first_visible_index());
+                pane.selected_indices = selected;
+                pane.focused_index = focused;
+                pane.selection_anchor_key = anchor_key
+                    .filter(|key| pane.entry_index_by_object_key(key).is_some())
+                    .or_else(|| {
+                        pane.focused_index
+                            .and_then(|index| pane.entry_object_key(index).cloned())
+                    });
 
                 let thumbnail_task = generate_thumbnails(state);
                 let preview_task = if state.active_pane == 0 {

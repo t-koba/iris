@@ -89,7 +89,11 @@ pub fn view_properties_panel(state: &AppState) -> Element<'_, Message> {
                     ));
                 }
 
-                if let Some(ref data) = state.preview_data {
+                if let Some(data) = state
+                    .preview_data
+                    .as_ref()
+                    .filter(|_| state.preview_target_key.as_ref() == Some(&entry.object_ref.key))
+                {
                     match data {
                         crate::state::PreviewData::Image {
                             width,

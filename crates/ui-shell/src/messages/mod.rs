@@ -14,6 +14,7 @@ use iced::keyboard;
 use iced::widget::image as iced_image;
 use iced::window;
 use iris_core_domain::types::list::ListEntry;
+use iris_core_domain::types::object::ObjectKey;
 use iris_core_domain::types::progress::ProgressInfo;
 use iris_core_domain::types::transfer::{JobId, JobState};
 use iris_platform_integration::mount::MountedVolume;
@@ -315,7 +316,7 @@ pub enum Message {
     TogglePropertiesPanel,
     PreviewDebounced(u64),
     /// Carries the request version so stale async completions can be ignored.
-    PreviewLoaded(u64, String, Option<PreviewData>),
+    PreviewLoaded(u64, ObjectKey, Option<PreviewData>),
     SetPreviewPosition(PreviewPosition),
     SetPropertiesPosition(crate::state::PropertiesPosition),
     ConfigFileChanged,
