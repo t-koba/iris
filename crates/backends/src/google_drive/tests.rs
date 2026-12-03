@@ -171,7 +171,9 @@ async fn gets_metadata_downloads_binary_and_exports_requested_mime() {
         assert_eq!((&*file.id, &*file.name, &*file.mime_type), ("one/%?#", "test.bin", "application/octet-stream"));
         assert_eq!(file.size.as_deref(), Some("257"));
         assert_eq!(file.modified_time.as_deref(), Some("2026-01-01T00:00:00Z"));
-        assert_eq!(collect(client.download(id).await.unwrap()).await, binary);
+        let (stream, length) = client.download(id).await.unwrap();
+        assert_eq!(length, Some(binary.len() as u64));
+        assert_eq!(collect(stream).await, binary);
         assert_eq!(collect(client.export(id, export_mime).await.unwrap()).await, b"<svg/>");
     }, async {
         let socket = accept(&listener, path, &[("fields", "id,name,mimeType,size,modifiedTime")]).await;
@@ -241,7 +243,7 @@ async fn media_yields_before_completion_and_reports_read_idle_timeout() {
         socket // Stay connected without sending the rest of the promised body.
     })
     .await;
-    let mut stream = response.unwrap();
+    let (mut stream, _) = response.unwrap();
     assert_eq!(
         timeout(idle, stream.try_next())
             .await
@@ -483,13 +485,14 @@ async fn adapter_streams_stored_binary_before_the_full_body_arrives() {
     let target = object("file-id", "different-display-name.bin");
     let (handle, mut socket) = bounded(adapter.read(&target, None), async {
         let mut socket = accept_media(&listener, None).await;
-        media_headers(&mut socket, 200, "Content-Length: 5\r\n").await;
+        // The metadata request reported 5 bytes, but this response carries 6.
+        media_headers(&mut socket, 200, "Content-Length: 6\r\n").await;
         socket.write_all(b"\xff\0").await.unwrap();
         socket
     })
     .await;
     let mut handle = handle.unwrap();
-    assert_eq!(handle.content_length, Some(5));
+    assert_eq!(handle.content_length, Some(6));
     assert!(handle.content_range.is_none());
     let mut prefix = [0; 2];
     timeout(
@@ -503,12 +506,33 @@ async fn adapter_streams_stored_binary_before_the_full_body_arrives() {
     let mut rest = Vec::new();
     let (read, write) = bounded(
         handle.stream.read_to_end(&mut rest),
-        socket.write_all(b"a\x80b"),
+        socket.write_all(b"a\x80bc"),
     )
     .await;
     read.unwrap();
     write.unwrap();
-    assert_eq!(rest, b"a\x80b");
+    assert_eq!(rest, b"a\x80bc");
+}
+
+#[tokio::test]
+async fn adapter_leaves_chunked_media_length_unknown() {
+    let (adapter, listener) = adapter_loopback().await;
+    let target = object("file-id", "test.bin");
+    bounded(
+        async {
+            let mut handle = adapter.read(&target, None).await.unwrap();
+            assert_eq!(handle.content_length, None);
+            let mut bytes = Vec::new();
+            handle.stream.read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(bytes, b"abcdef");
+        },
+        async {
+            let mut socket = accept_media(&listener, None).await;
+            media_headers(&mut socket, 200, "Transfer-Encoding: chunked\r\n").await;
+            socket.write_all(b"6\r\nabcdef\r\n0\r\n\r\n").await.unwrap();
+        },
+    )
+    .await;
 }
 
 #[tokio::test]

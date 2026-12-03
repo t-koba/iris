@@ -227,15 +227,16 @@ impl DriveClient {
             .await
     }
 
-    /// Downloads stored binary content (`files.get?alt=media`).
-    pub async fn download(&self, file_id: &str) -> Result<DriveStream, DriveError> {
+    /// Downloads stored binary content (`files.get?alt=media`) and reports the media body length if known.
+    pub async fn download(&self, file_id: &str) -> Result<(DriveStream, Option<u64>), DriveError> {
         let response = self.send(self.media_request(file_id)?).await?;
         if response.status() != StatusCode::OK
             || response.headers().contains_key(header::CONTENT_RANGE)
         {
             return Err(DriveError::InvalidMediaResponse);
         }
-        Ok(response_stream(response))
+        let content_length = response.content_length();
+        Ok((response_stream(response), content_length))
     }
 
     /// Downloads a single byte range of stored binary content and reports the range served.

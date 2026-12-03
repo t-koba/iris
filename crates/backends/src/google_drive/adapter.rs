@@ -233,8 +233,8 @@ impl BackendAdapter for GoogleDriveAdapter {
                 .map_err(map_error)?;
             (body, actual.length, Some(actual))
         } else {
-            let body = self.client.download(&file.id).await.map_err(map_error)?;
-            (body, file.size.as_deref().and_then(decimal), None)
+            let (body, content_length) = self.client.download(&file.id).await.map_err(map_error)?;
+            (body, content_length, None)
         };
         let body = body.map_err(|error| {
             let kind = match error {
