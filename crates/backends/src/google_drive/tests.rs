@@ -11,7 +11,7 @@ use iris_core_domain::{
 };
 use std::{future::Future, net::Ipv4Addr, time::SystemTime};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     time::timeout,
 };
@@ -29,6 +29,15 @@ async fn loopback(limits: DriveLimits) -> (DriveClient, TcpListener) {
 }
 
 async fn accept(listener: &TcpListener, path: &str, query: &[(&str, &str)]) -> TcpStream {
+    accept_with_range(listener, path, query, None).await
+}
+
+async fn accept_with_range(
+    listener: &TcpListener,
+    path: &str,
+    query: &[(&str, &str)],
+    expected_range: Option<&str>,
+) -> TcpStream {
     let (socket, _) = listener.accept().await.unwrap();
     let mut socket = BufReader::new(socket);
     let mut line = String::new();
@@ -53,6 +62,7 @@ async fn accept(listener: &TcpListener, path: &str, query: &[(&str, &str)]) -> T
     assert!(actual.next().is_none(), "extra query parameter");
 
     let mut authorized = false;
+    let mut range = None;
     loop {
         line.clear();
         assert!(socket.read_line(&mut line).await.unwrap() > 0);
@@ -72,9 +82,13 @@ async fn accept(listener: &TcpListener, path: &str, query: &[(&str, &str)]) -> T
                 !value.contains(TOKEN),
                 "authorization leaked into another header"
             );
+            if name.eq_ignore_ascii_case("range") {
+                assert!(range.replace(value.trim().to_owned()).is_none());
+            }
         }
     }
     assert!(authorized, "missing Authorization header");
+    assert_eq!(range.as_deref(), expected_range);
     socket.into_inner()
 }
 
@@ -401,6 +415,9 @@ async fn adapter_maps_errors_without_server_details() {
                     _ => panic!("wrong backend error type for status {status}"),
                 }
             }
+            let result = adapter.read(&target, None).await;
+            assert!(matches!(result, Err(BackendError::Network(detail))
+                if !detail.is_timeout && detail.message == "Google Drive returned HTTP 503"));
         },
         async {
             for status in statuses {
@@ -412,6 +429,8 @@ async fn adapter_maps_errors_without_server_details() {
                 .await;
                 reply(socket, status, b"fixture-only detail").await;
             }
+            let socket = accept_media(&listener, None).await;
+            reply(socket, 503, b"fixture-only detail").await;
         },
     )
     .await;
@@ -437,4 +456,249 @@ async fn adapter_rejects_stream_writes_without_polling_the_reader() {
             operation: "write_from_reader"
         }))
     ));
+}
+
+const MEDIA_PATH: &str = "/drive/v3/files/file-id";
+const BINARY_MIME: &str = "application/octet-stream";
+
+async fn serve_read_metadata(listener: &TcpListener, id: &str, mime: &str) {
+    let socket = accept(listener, MEDIA_PATH, &[("fields", FILE_FIELDS)]).await;
+    let body = serde_json::json!({"id": id, "name": "test.bin", "mimeType": mime, "size": "5"});
+    reply(socket, 200, body.to_string().as_bytes()).await;
+}
+
+async fn accept_media(listener: &TcpListener, range: Option<&str>) -> TcpStream {
+    serve_read_metadata(listener, "file-id", BINARY_MIME).await;
+    accept_with_range(listener, MEDIA_PATH, &[("alt", "media")], range).await
+}
+
+async fn media_headers(socket: &mut TcpStream, status: u16, headers: &str) {
+    let head = format!("HTTP/1.1 {status} Test\r\nConnection: close\r\n{headers}\r\n");
+    socket.write_all(head.as_bytes()).await.unwrap();
+}
+
+#[tokio::test]
+async fn adapter_streams_stored_binary_before_the_full_body_arrives() {
+    let (adapter, listener) = adapter_loopback().await;
+    let target = object("file-id", "different-display-name.bin");
+    let (handle, mut socket) = bounded(adapter.read(&target, None), async {
+        let mut socket = accept_media(&listener, None).await;
+        media_headers(&mut socket, 200, "Content-Length: 5\r\n").await;
+        socket.write_all(b"\xff\0").await.unwrap();
+        socket
+    })
+    .await;
+    let mut handle = handle.unwrap();
+    assert_eq!(handle.content_length, Some(5));
+    assert!(handle.content_range.is_none());
+    let mut prefix = [0; 2];
+    timeout(
+        Duration::from_secs(5),
+        handle.stream.read_exact(&mut prefix),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(prefix, [0xff, 0]);
+    let mut rest = Vec::new();
+    let (read, write) = bounded(
+        handle.stream.read_to_end(&mut rest),
+        socket.write_all(b"a\x80b"),
+    )
+    .await;
+    read.unwrap();
+    write.unwrap();
+    assert_eq!(rest, b"a\x80b");
+}
+
+#[tokio::test]
+async fn adapter_reports_the_served_range_and_length() {
+    let (adapter, listener) = adapter_loopback().await;
+    assert!(adapter.capabilities().can_range_read);
+    let target = object("file-id", "test.bin");
+    for (length, request, headers, body) in [
+        (
+            Some(2),
+            "bytes=2-3",
+            "Content-Range: bytes 2-3/*\r\nContent-Length: 2\r\n",
+            b"\x80b".as_slice(),
+        ),
+        (
+            Some(9),
+            "bytes=2-10",
+            "Content-Range: bytes 2-4/5\r\nContent-Length: 3\r\n",
+            b"\x80bc".as_slice(),
+        ),
+        (
+            None,
+            "bytes=2-",
+            "Content-Range: bytes 2-4/5\r\n",
+            b"\x80bc".as_slice(),
+        ),
+    ] {
+        bounded(
+            async {
+                let mut handle = adapter
+                    .read(&target, Some(ByteRange { offset: 2, length }))
+                    .await
+                    .unwrap();
+                let actual = handle.content_range.unwrap();
+                assert_eq!(actual.offset, 2);
+                assert_eq!(actual.length, Some(body.len() as u64));
+                assert_eq!(handle.content_length, actual.length);
+                let mut bytes = Vec::new();
+                handle.stream.read_to_end(&mut bytes).await.unwrap();
+                assert_eq!(bytes, body);
+            },
+            async {
+                let mut socket = accept_media(&listener, Some(request)).await;
+                media_headers(&mut socket, 206, headers).await;
+                socket.write_all(body).await.unwrap();
+            },
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn adapter_rejects_invalid_media_headers_without_reading_or_retrying() {
+    let (adapter, listener) = adapter_loopback().await;
+    let target = object("file-id", "test.bin");
+    for (status, ranged, headers) in [
+        (200, true, "Content-Length: 5\r\n"), // Ignored Range.
+        (206, false, "Content-Range: bytes 2-3/5\r\n"),
+        (206, true, ""),
+        (206, true, "Content-Range: fixture-only-header\r\n"),
+        (206, true, "Content-Range: bytes +2-3/5\r\n"),
+        (206, true, "Content-Range: bytes 1-2/5\r\n"),
+        (206, true, "Content-Range: bytes 2-1/5\r\n"),
+        (206, true, "Content-Range: bytes 2-3/3\r\n"),
+        (206, true, "Content-Range: bytes 2-4/5\r\n"),
+        (
+            206,
+            true,
+            "Content-Range: bytes 2-3/5\r\nContent-Range: bytes 2-3/5\r\n",
+        ),
+        (
+            206,
+            true,
+            "Content-Range: bytes 2-3/5\r\nContent-Encoding: gzip\r\n",
+        ),
+        (
+            206,
+            true,
+            "Content-Range: bytes 2-3/5\r\nContent-Length: 3\r\n",
+        ),
+    ] {
+        let range = ranged.then_some(ByteRange {
+            offset: 2,
+            length: Some(2),
+        });
+        let (result, _socket) = bounded(adapter.read(&target, range), async {
+            let mut socket = accept_media(&listener, ranged.then_some("bytes=2-3")).await;
+            media_headers(&mut socket, status, headers).await;
+            socket // The read must fail on headers alone.
+        })
+        .await;
+        assert!(
+            matches!(result, Err(BackendError::Internal(err))
+            if err.downcast_ref::<DriveError>() == Some(&DriveError::InvalidMediaResponse)),
+            "wrong result for {status} {headers:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn adapter_rejects_wrong_range_body_length_without_content_length() {
+    let (adapter, listener) = adapter_loopback().await;
+    let target = object("file-id", "test.bin");
+    for body in [b"a".as_slice(), b"abc".as_slice()] {
+        bounded(
+            async {
+                let mut handle = adapter
+                    .read(
+                        &target,
+                        Some(ByteRange {
+                            offset: 2,
+                            length: Some(2),
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                let mut bytes = Vec::new();
+                let error = handle.stream.read_to_end(&mut bytes).await.unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+                assert!(bytes.len() <= 2);
+            },
+            async {
+                let mut socket = accept_media(&listener, Some("bytes=2-3")).await;
+                media_headers(&mut socket, 206, "Content-Range: bytes 2-3/5\r\n").await;
+                socket.write_all(body).await.unwrap();
+            },
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn adapter_rejects_unsupported_or_invalid_reads_before_requesting_media() {
+    let (adapter, listener) = adapter_loopback().await;
+    let target = object("file-id", "test.bin");
+    for (id, mime, range, expected) in [
+        (
+            "file-id",
+            "application/vnd.google-apps.folder",
+            None,
+            "read Google Drive folders",
+        ),
+        (
+            "file-id",
+            "application/vnd.google-apps.document",
+            None,
+            "read Google Drive native files or shortcuts",
+        ),
+        (
+            "file-id",
+            "application/vnd.google-apps.shortcut",
+            Some((0, 1)),
+            "read Google Drive native files or shortcuts",
+        ),
+        (
+            "other-id",
+            BINARY_MIME,
+            None,
+            "Google Drive returned metadata for a different file",
+        ),
+        (
+            "file-id",
+            BINARY_MIME,
+            Some((0, 0)),
+            "invalid Google Drive byte range",
+        ),
+        (
+            "file-id",
+            BINARY_MIME,
+            Some((u64::MAX, 2)),
+            "invalid Google Drive byte range",
+        ),
+    ] {
+        let range = range.map(|(offset, length)| ByteRange {
+            offset,
+            length: Some(length),
+        });
+        let (result, ()) = bounded(
+            adapter.read(&target, range),
+            serve_read_metadata(&listener, id, mime),
+        )
+        .await;
+        match result {
+            Err(BackendError::Unsupported { operation }) if mime != BINARY_MIME => {
+                assert_eq!(operation, expected)
+            }
+            Err(BackendError::Internal(error)) if mime == BINARY_MIME => {
+                assert_eq!(error.to_string(), expected)
+            }
+            _ => panic!("wrong result for {mime}"),
+        }
+    }
 }

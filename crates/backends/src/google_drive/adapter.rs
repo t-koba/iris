@@ -1,6 +1,7 @@
-use super::{validate_file_id, DriveClient, DriveError, DriveFile};
+use super::{decimal, validate_file_id, DriveClient, DriveError, DriveFile};
 use async_trait::async_trait;
 use chrono::DateTime;
+use futures_util::TryStreamExt;
 use iris_core_domain::backend_adapter::BackendAdapter;
 use iris_core_domain::types::capability::CapabilitySet;
 use iris_core_domain::types::error::{AuthErrorDetail, BackendError, NetworkErrorDetail};
@@ -17,12 +18,14 @@ use iris_core_domain::types::session::BackendSession;
 use reqwest::StatusCode;
 use std::{io, pin::Pin};
 use tokio::io::AsyncRead;
+use tokio_util::io::StreamReader;
 
 const ROOT_ALIAS: &str = "root";
 const FOLDER_MIME_TYPE: &str = "application/vnd.google-apps.folder";
+const NATIVE_MIME_PREFIX: &str = "application/vnd.google-apps.";
 
-/// Browsing and L1 metadata for one Drive connection. Object references use Drive file IDs;
-/// `root` can address My Drive's root before its canonical ID is known.
+/// Browsing, L1 metadata, and stored binary reads for one Drive connection.
+/// Object references use Drive file IDs; `root` also addresses My Drive's root.
 pub struct GoogleDriveAdapter {
     client: DriveClient,
     backend_id: BackendId,
@@ -190,15 +193,62 @@ impl BackendAdapter for GoogleDriveAdapter {
     }
 
     fn capabilities(&self) -> CapabilitySet {
-        CapabilitySet::default()
+        CapabilitySet {
+            can_range_read: true,
+            ..CapabilitySet::default()
+        }
     }
 
     async fn read(
         &self,
-        _object: &ObjectRef,
-        _range: Option<ByteRange>,
+        object: &ObjectRef,
+        range: Option<ByteRange>,
     ) -> Result<ReadHandle, BackendError> {
-        Err(BackendError::Unsupported { operation: "read" })
+        let file = self.file_metadata(object).await?;
+        let mime_type = file.mime_type.trim();
+        if mime_type.eq_ignore_ascii_case(FOLDER_MIME_TYPE) {
+            return Err(BackendError::Unsupported {
+                operation: "read Google Drive folders",
+            });
+        }
+        if mime_type
+            .get(..NATIVE_MIME_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(NATIVE_MIME_PREFIX))
+        {
+            // Native files require an export format and output filename, not a media GET.
+            return Err(BackendError::Unsupported {
+                operation: "read Google Drive native files or shortcuts",
+            });
+        }
+        if mime_type.is_empty() {
+            return Err(invalid_data("Google Drive metadata has no MIME type"));
+        }
+
+        let map_error = |err| backend_error(err, object, "read");
+        let (body, content_length, content_range) = if let Some(range) = range {
+            let (body, actual) = self
+                .client
+                .download_range(&file.id, range)
+                .await
+                .map_err(map_error)?;
+            (body, actual.length, Some(actual))
+        } else {
+            let body = self.client.download(&file.id).await.map_err(map_error)?;
+            (body, file.size.as_deref().and_then(decimal), None)
+        };
+        let body = body.map_err(|error| {
+            let kind = match error {
+                DriveError::Timeout => io::ErrorKind::TimedOut,
+                DriveError::InvalidMediaResponse => io::ErrorKind::InvalidData,
+                _ => io::ErrorKind::Other,
+            };
+            io::Error::new(kind, error)
+        });
+        Ok(ReadHandle {
+            stream: Box::pin(StreamReader::new(body)),
+            content_length,
+            content_range,
+        })
     }
 
     async fn write_object(
@@ -261,7 +311,7 @@ impl BackendAdapter for GoogleDriveAdapter {
 }
 
 fn size_and_mtime(file: &DriveFile) -> (Option<u64>, Option<std::time::SystemTime>) {
-    let size = file.size.as_deref().and_then(|size| size.parse().ok());
+    let size = file.size.as_deref().and_then(decimal);
     let mtime = file
         .modified_time
         .as_deref()

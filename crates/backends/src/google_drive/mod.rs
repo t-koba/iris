@@ -1,4 +1,4 @@
-//! Google Drive API v3 transport and browsing adapter. The caller supplies an access token
+//! Google Drive API v3 transport and read-only adapter. The caller supplies an access token
 //! and owns refresh. The client uses Drive's default listing corpus; it does not send
 //! shared-drive options or resource keys.
 
@@ -6,9 +6,10 @@ mod adapter;
 pub use adapter::GoogleDriveAdapter;
 
 use bytes::Bytes;
-use futures_util::{Stream, TryStreamExt};
+use futures_util::{stream, Stream, TryStreamExt};
+use iris_core_domain::types::progress::ByteRange;
 use reqwest::{
-    header::{HeaderValue, AUTHORIZATION},
+    header::{self, HeaderValue, AUTHORIZATION},
     redirect::Policy,
     Client, ClientBuilder, RequestBuilder, Response, StatusCode, Url,
 };
@@ -73,6 +74,8 @@ pub enum DriveError {
     Status(StatusCode),
     JsonTooLarge,
     InvalidJson,
+    InvalidRange,
+    InvalidMediaResponse,
 }
 
 impl DriveError {
@@ -98,6 +101,8 @@ impl fmt::Display for DriveError {
             }
             Self::JsonTooLarge => "Google Drive JSON response exceeded the size limit",
             Self::InvalidJson => "invalid Google Drive JSON response",
+            Self::InvalidRange => "invalid Google Drive byte range",
+            Self::InvalidMediaResponse => "invalid Google Drive media response",
         })
     }
 }
@@ -224,16 +229,77 @@ impl DriveClient {
 
     /// Downloads stored binary content (`files.get?alt=media`).
     pub async fn download(&self, file_id: &str) -> Result<DriveStream, DriveError> {
-        let url = self.file_url(file_id, false)?;
-        self.stream(self.http.get(url).query(&[("alt", "media")]))
-            .await
+        let response = self.send(self.media_request(file_id)?).await?;
+        if response.status() != StatusCode::OK
+            || response.headers().contains_key(header::CONTENT_RANGE)
+        {
+            return Err(DriveError::InvalidMediaResponse);
+        }
+        Ok(response_stream(response))
+    }
+
+    /// Downloads a single byte range of stored binary content and reports the range served.
+    pub async fn download_range(
+        &self,
+        file_id: &str,
+        range: ByteRange,
+    ) -> Result<(DriveStream, ByteRange), DriveError> {
+        let start = range.offset;
+        let end = match range.length {
+            Some(length) => length
+                .checked_sub(1)
+                .and_then(|last| start.checked_add(last))
+                .ok_or(DriveError::InvalidRange)?
+                .to_string(),
+            None => String::new(),
+        };
+        let response = self
+            .send(
+                self.media_request(file_id)?
+                    .header(header::ACCEPT_ENCODING, "identity")
+                    .header(header::RANGE, format!("bytes={start}-{end}")),
+            )
+            .await?;
+        let length = range_length(&response, &range).ok_or(DriveError::InvalidMediaResponse)?;
+        // Without Content-Length, the response framing does not enforce the declared span.
+        let body = stream::try_unfold(
+            (response_stream(response), length),
+            |(mut body, remaining)| async move {
+                match body.try_next().await? {
+                    Some(chunk) => {
+                        let remaining = remaining
+                            .checked_sub(chunk.len() as u64)
+                            .ok_or(DriveError::InvalidMediaResponse)?;
+                        Ok(Some((chunk, (body, remaining))))
+                    }
+                    None if remaining == 0 => Ok(None),
+                    None => Err(DriveError::InvalidMediaResponse),
+                }
+            },
+        );
+        Ok((
+            Box::pin(body),
+            ByteRange {
+                offset: start,
+                length: Some(length),
+            },
+        ))
+    }
+
+    fn media_request(&self, file_id: &str) -> Result<RequestBuilder, DriveError> {
+        Ok(self
+            .http
+            .get(self.file_url(file_id, false)?)
+            .query(&[("alt", "media")]))
     }
 
     /// Exports a Google Workspace file in the caller's requested MIME type.
     pub async fn export(&self, file_id: &str, mime_type: &str) -> Result<DriveStream, DriveError> {
         let url = self.file_url(file_id, true)?;
-        self.stream(self.http.get(url).query(&[("mimeType", mime_type)]))
-            .await
+        let response = self
+            .send(self.http.get(url).query(&[("mimeType", mime_type)]))
+            .await?;
+        Ok(response_stream(response))
     }
 
     fn file_url(&self, file_id: &str, export: bool) -> Result<Url, DriveError> {
@@ -278,13 +344,52 @@ impl DriveClient {
         }
         serde_json::from_slice(&body).map_err(|_| DriveError::InvalidJson)
     }
+}
 
-    async fn stream(&self, request: RequestBuilder) -> Result<DriveStream, DriveError> {
-        let response = self.send(request).await?;
-        Ok(Box::pin(
-            response.bytes_stream().map_err(DriveError::transport),
-        ))
+fn response_stream(response: Response) -> DriveStream {
+    Box::pin(response.bytes_stream().map_err(DriveError::transport))
+}
+
+fn decimal(value: &str) -> Option<u64> {
+    if value.bytes().all(|byte| byte.is_ascii_digit()) {
+        value.parse().ok()
+    } else {
+        None
     }
+}
+
+fn range_length(response: &Response, requested: &ByteRange) -> Option<u64> {
+    if response.status() != StatusCode::PARTIAL_CONTENT
+        || !response
+            .headers()
+            .get_all(header::CONTENT_ENCODING)
+            .iter()
+            .all(|value| value.as_bytes().eq_ignore_ascii_case(b"identity"))
+    {
+        return None;
+    }
+    let values = response.headers().get_all(header::CONTENT_RANGE);
+    let mut values = values.iter();
+    let (unit, value) = values.next()?.to_str().ok()?.split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") || values.next().is_some() {
+        return None;
+    }
+    let (range, total) = value.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let (start, end) = (decimal(start)?, decimal(end)?);
+    let length = end.checked_sub(start)?.checked_add(1)?;
+    if start != requested.offset
+        || (total != "*" && end >= decimal(total)?)
+        || requested.length.is_some_and(|max| length > max)
+    {
+        return None;
+    }
+    for value in response.headers().get_all(header::CONTENT_LENGTH) {
+        if decimal(value.to_str().ok()?)? != length {
+            return None;
+        }
+    }
+    Some(length)
 }
 
 #[cfg(test)]
