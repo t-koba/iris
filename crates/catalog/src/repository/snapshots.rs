@@ -62,6 +62,60 @@ impl CatalogRepository {
         Ok(())
     }
 
+    /// Cached object IDs and paths reachable from one directory through committed or
+    /// in-flight snapshot parent identities. Display paths do not establish ancestry.
+    pub fn cached_subtree(
+        &self,
+        backend_id: &str,
+        root_dir_stable_id: &str,
+    ) -> Result<Vec<(String, Option<String>)>, CatalogError> {
+        self.conn.execute_batch(SNAPSHOT_STAGING_SCHEMA)?;
+        let mut statement = self.conn.prepare(
+            "WITH RECURSIVE
+             entries(dir_stable_id, stable_id, is_dir) AS (
+                 SELECT e.dir_stable_id, e.stable_id, e.is_dir
+                 FROM directory_snapshot_entries e
+                 JOIN directory_snapshots s
+                   ON s.backend_id = e.backend_id
+                  AND s.dir_stable_id = e.dir_stable_id
+                  AND s.generation = e.generation
+                 WHERE e.backend_id = ?1 AND s.is_complete = 1
+                   AND e.stable_id != ?3
+                 UNION ALL
+                 SELECT dir_stable_id, stable_id, is_dir
+                 FROM iris_snapshot_staging
+                 WHERE backend_id = ?1 AND stable_id != ?3
+             ),
+             directories(id) AS (
+                 SELECT ?2
+                 UNION
+                 SELECT e.stable_id FROM entries e
+                 JOIN directories d ON e.dir_stable_id = d.id
+                 WHERE e.is_dir = 1
+             ),
+             objects(id) AS (
+                 SELECT id FROM directories
+                 UNION
+                 SELECT e.stable_id FROM entries e
+                 JOIN directories d ON e.dir_stable_id = d.id
+             )
+             SELECT objects.id, cached_objects.display_path
+             FROM objects
+             LEFT JOIN cached_objects
+               ON cached_objects.backend_id = ?1
+              AND cached_objects.stable_id = objects.id",
+        )?;
+        let rows = statement.query_map(
+            rusqlite::params![
+                backend_id,
+                root_dir_stable_id,
+                SNAPSHOT_RESERVATION_STABLE_ID
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// Retire committed and in-flight listings for exact directory IDs.
     pub fn invalidate_snapshots<'a>(
         &self,

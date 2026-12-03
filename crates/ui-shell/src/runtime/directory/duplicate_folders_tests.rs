@@ -1079,3 +1079,267 @@ fn copy_delete_move_same_key_and_path_leaves_both_siblings_cached() {
 
     assert_move_cache(&runtime, &resolved, false);
 }
+
+fn seed_snapshot(
+    catalog: &mut iris_catalog::repository::CatalogRepository,
+    backend_id: &str,
+    directory_id: &str,
+    entries: &[iris_catalog::repository::CachedDirectoryEntry],
+) {
+    let generation = catalog
+        .begin_snapshot_generation(backend_id, directory_id)
+        .unwrap();
+    catalog
+        .append_snapshot_entries(backend_id, directory_id, generation, entries)
+        .unwrap();
+    catalog
+        .complete_snapshot_generation(backend_id, directory_id, generation)
+        .unwrap();
+}
+
+fn cached_entry(
+    stable_id: &str,
+    display_path: String,
+    name: &str,
+    is_dir: bool,
+) -> iris_catalog::repository::CachedDirectoryEntry {
+    iris_catalog::repository::CachedDirectoryEntry {
+        local_path_is_lossy: false,
+        stable_id: stable_id.into(),
+        display_path,
+        name: name.into(),
+        is_dir,
+        metadata_level: iris_core_domain::types::metadata::MetadataLevel::L1,
+        size: None,
+        mtime: None,
+        ctime: None,
+        is_symlink: false,
+        symlink_target: None,
+        is_inaccessible: false,
+    }
+}
+
+fn cold_remote_runtime(temp: &tempfile::TempDir) -> (Arc<AppRuntime>, PathBuf, BackendId) {
+    use iris_catalog::repository::{CachedObject, CatalogRepository, ThumbnailEntry};
+    use iris_core_domain::types::{metadata::MetadataLevel, thumbnail::ImageFormat};
+
+    let first = AppRuntime::initialize_in(temp.path());
+    let first_adapter = Arc::new(DuplicateFolders::default());
+    let root = first_adapter.register(&first);
+    let (backend_id, _) = first.parse_virtual_path(&root).unwrap();
+    let catalog_path = temp.path().join("persisted-catalog.sqlite3");
+    *first.catalog.lock().unwrap() = CatalogRepository::open(&catalog_path).unwrap();
+    {
+        let now = std::time::SystemTime::now();
+        let mut catalog = first.catalog.lock().unwrap();
+        let paths = [
+            ("a", "same"),
+            ("a-child", "same/leaf"),
+            ("a-grandchild", "same/leaf/deep"),
+            ("a-file", "same/leaf/deep/file.txt"),
+            ("b", "same"),
+            ("b-child", "same/leaf"),
+        ];
+        let objects = paths.map(|(stable_id, relative)| CachedObject {
+            backend_id: backend_id.0.clone(),
+            stable_id: stable_id.into(),
+            display_path: first.absolute_display_path(&backend_id, relative),
+            size: None,
+            mtime: None,
+            content_type: None,
+            etag: None,
+            cached_level: MetadataLevel::L1,
+            last_accessed: now,
+        });
+        catalog.upsert_objects(&objects).unwrap();
+        let absolute = |relative: &str| first.absolute_display_path(&backend_id, relative);
+        seed_snapshot(
+            &mut catalog,
+            &backend_id.0,
+            "a",
+            &[cached_entry("a-child", absolute("same/leaf"), "leaf", true)],
+        );
+        seed_snapshot(
+            &mut catalog,
+            &backend_id.0,
+            "a-child",
+            &[cached_entry(
+                "a-grandchild",
+                absolute("same/leaf/deep"),
+                "deep",
+                true,
+            )],
+        );
+        seed_snapshot(
+            &mut catalog,
+            &backend_id.0,
+            "a-grandchild",
+            &[cached_entry(
+                "a-file",
+                absolute("same/leaf/deep/file.txt"),
+                "file.txt",
+                false,
+            )],
+        );
+        seed_snapshot(
+            &mut catalog,
+            &backend_id.0,
+            "b",
+            &[cached_entry("b-child", absolute("same/leaf"), "leaf", true)],
+        );
+        seed_snapshot(&mut catalog, &backend_id.0, "b-child", &[]);
+        for stable_id in ["a-child", "b-child"] {
+            let path = temp.path().join(format!("{stable_id}-thumb.jpg"));
+            std::fs::write(&path, b"thumbnail").unwrap();
+            catalog
+                .upsert_thumbnail(&ThumbnailEntry {
+                    backend_id: backend_id.0.clone(),
+                    stable_id: stable_id.into(),
+                    dimension: 256,
+                    format: ImageFormat::Jpeg,
+                    cache_file_path: path,
+                    byte_size: 9,
+                    generated_at: now,
+                    source_size: None,
+                    source_mtime: None,
+                    source_etag: None,
+                })
+                .unwrap();
+        }
+    }
+    drop(first);
+    drop(first_adapter);
+
+    let cold = AppRuntime::initialize_in(temp.path());
+    let cold_adapter = Arc::new(DuplicateFolders::default());
+    let cold_root = cold_adapter.register(&cold);
+    *cold.catalog.lock().unwrap() = CatalogRepository::open(&catalog_path).unwrap();
+    (cold, cold_root, backend_id)
+}
+
+async fn cold_source_a(runtime: &AppRuntime, root: &Path) -> (ResolvedBackend, ObjectRef) {
+    let entries = runtime
+        .read_directory_entries(
+            root.to_string_lossy().as_ref(),
+            true,
+            None,
+            &runtime.backend_error_guidance(),
+        )
+        .await
+        .unwrap();
+    let resolved = runtime.resolve_backend(root);
+    let selected = entries
+        .iter()
+        .find(|entry| entry.object_ref.key.stable_id == StableId("a".into()))
+        .unwrap();
+    let source = runtime
+        .source_object_ref(&selected.object_ref, &resolved)
+        .unwrap();
+    (resolved, source)
+}
+
+#[tokio::test]
+async fn cold_remote_rename_reconciles_only_persisted_subtree() {
+    let temp = tempfile::tempdir().unwrap();
+    let (runtime, root, backend_id) = cold_remote_runtime(&temp);
+    let (resolved, source) = cold_source_a(&runtime, &root).await;
+    let destination = ObjectRef {
+        display_path: "renamed".into(),
+        ..source.clone()
+    };
+    runtime.reconcile_remote_mutation(&resolved, &source, Some(&destination), true);
+
+    let catalog = runtime.catalog.lock().unwrap();
+    assert_eq!(
+        catalog
+            .get_object(&backend_id.0, "a-child")
+            .unwrap()
+            .unwrap()
+            .display_path,
+        runtime.absolute_display_path(&backend_id, "renamed/leaf")
+    );
+    assert_eq!(
+        catalog
+            .get_object(&backend_id.0, "a-grandchild")
+            .unwrap()
+            .unwrap()
+            .display_path,
+        runtime.absolute_display_path(&backend_id, "renamed/leaf/deep")
+    );
+    assert_eq!(
+        catalog
+            .get_object(&backend_id.0, "a-file")
+            .unwrap()
+            .unwrap()
+            .display_path,
+        runtime.absolute_display_path(&backend_id, "renamed/leaf/deep/file.txt")
+    );
+    assert_eq!(
+        catalog
+            .get_object(&backend_id.0, "b-child")
+            .unwrap()
+            .unwrap()
+            .display_path,
+        runtime.absolute_display_path(&backend_id, "same/leaf")
+    );
+    for id in ["root", "a", "a-child", "a-grandchild"] {
+        assert!(
+            catalog.get_snapshot(&backend_id.0, id).unwrap().is_none(),
+            "{id}"
+        );
+    }
+    assert!(catalog.get_snapshot(&backend_id.0, "b").unwrap().is_some());
+    assert!(catalog
+        .get_snapshot(&backend_id.0, "b-child")
+        .unwrap()
+        .is_some());
+    assert!(catalog
+        .get_thumbnail(&backend_id.0, "a-child", 256)
+        .unwrap()
+        .is_some());
+    assert!(catalog
+        .get_thumbnail(&backend_id.0, "b-child", 256)
+        .unwrap()
+        .is_some());
+    drop(catalog);
+}
+
+#[tokio::test]
+async fn cold_remote_delete_retires_only_persisted_subtree() {
+    let temp = tempfile::tempdir().unwrap();
+    let (runtime, root, backend_id) = cold_remote_runtime(&temp);
+    let (resolved, source) = cold_source_a(&runtime, &root).await;
+    runtime.reconcile_remote_deletion(&resolved, &source);
+
+    let catalog = runtime.catalog.lock().unwrap();
+    for id in ["a", "a-child", "a-grandchild", "a-file"] {
+        assert!(
+            catalog.get_object(&backend_id.0, id).unwrap().is_none(),
+            "{id}"
+        );
+        assert!(
+            catalog.get_snapshot(&backend_id.0, id).unwrap().is_none(),
+            "{id}"
+        );
+    }
+    assert!(catalog.get_object(&backend_id.0, "b").unwrap().is_some());
+    assert!(catalog
+        .get_object(&backend_id.0, "b-child")
+        .unwrap()
+        .is_some());
+    assert!(catalog.get_snapshot(&backend_id.0, "b").unwrap().is_some());
+    assert!(catalog
+        .get_snapshot(&backend_id.0, "b-child")
+        .unwrap()
+        .is_some());
+    assert!(catalog
+        .get_thumbnail(&backend_id.0, "a-child", 256)
+        .unwrap()
+        .is_none());
+    assert!(catalog
+        .get_thumbnail(&backend_id.0, "b-child", 256)
+        .unwrap()
+        .is_some());
+    assert!(!temp.path().join("a-child-thumb.jpg").exists());
+    assert!(temp.path().join("b-child-thumb.jpg").exists());
+}

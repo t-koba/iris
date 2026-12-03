@@ -886,34 +886,104 @@ impl AppRuntime {
         preserves_id: bool,
     ) {
         let backend = &source.key.backend_id;
+        if backend != &resolved.backend_id {
+            tracing::error!(
+                backend_id = %backend.0,
+                resolved_backend_id = %resolved.backend_id.0,
+                "cannot reconcile a remote mutation against another backend"
+            );
+            return;
+        }
         let destination = destination.filter(|dst| &dst.key.backend_id == backend);
-        let mut known = self
-            .known_remote_paths
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let paths = known.entry(backend.clone()).or_default();
-        let mutation =
-            paths.reconcile_mutation(&resolved.root_stable_id, source, destination, preserves_id);
+        let mutation = {
+            let mut known = self
+                .known_remote_paths
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            known
+                .entry(backend.clone())
+                .or_default()
+                .reconcile_mutation(&resolved.root_stable_id, source, destination, preserves_id)
+        };
         let absolute = |relative: &str| self.absolute_display_path(backend, relative);
         let old_absolute = absolute(&source.display_path);
+        let persisted_subtree = {
+            let catalog = self
+                .catalog
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            match catalog.cached_subtree(&backend.0, &source.key.stable_id.0) {
+                Ok(subtree) => subtree,
+                Err(error) => {
+                    tracing::warn!(
+                        backend_id = %backend.0,
+                        stable_id_hash = %iris_core_domain::observability::path_hash(&source.key.stable_id.0),
+                        "failed to inspect persisted remote descendants: {error}"
+                    );
+                    Vec::new()
+                }
+            }
+        };
+        let persisted_ids = persisted_subtree
+            .iter()
+            .map(|(id, _)| StableId(id.clone()))
+            .collect::<HashSet<_>>();
+        let mut affected_ids = mutation.snapshots.clone();
+        affected_ids.extend(persisted_ids.iter().cloned());
         self.invalidate_remote_negative_paths(
             backend,
             &old_absolute,
             destination
                 .map(|dst| absolute(&dst.display_path))
                 .as_deref(),
-            &mutation.snapshots,
+            &affected_ids,
         );
-        // A duplicate sibling may still occupy the old display path; do not cache
-        // absence from a mutation that only establishes one object's identity.
+
+        let tracked_ids = mutation
+            .paths
+            .iter()
+            .map(|(_, id, _)| id.clone())
+            .collect::<HashSet<_>>();
+        let new_root_absolute = mutation
+            .paths
+            .iter()
+            .find(|(old, id, _)| old == &source.display_path && id == &source.key.stable_id)
+            .and_then(|(_, _, new)| new.as_deref())
+            .map(absolute);
+        // A committed listing preserves exact parent identity after RemotePaths has
+        // forgotten its in-memory descendants. Rebind only cached rows under this
+        // source's old path; unproven moves retire those exact rows instead.
         let catalog = self
             .catalog
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let _ = catalog.invalidate_snapshots(
-            &backend.0,
-            mutation.snapshots.iter().map(|id| id.0.as_str()),
-        );
+        for (id, old_path) in &persisted_subtree {
+            let stable_id = StableId(id.clone());
+            if tracked_ids.contains(&stable_id) {
+                continue;
+            }
+            let Some(old_path) = old_path else {
+                continue;
+            };
+            let Some(suffix) = component_path_suffix(old_path, &old_absolute) else {
+                continue;
+            };
+            let new_path = new_root_absolute
+                .as_ref()
+                .map(|new| format!("{new}{suffix}"));
+            if catalog
+                .reconcile_object_path(&backend.0, id, old_path, new_path.as_deref())
+                .unwrap_or_default()
+            {
+                let _ = self
+                    .session_cache
+                    .remove_prefix(&format!("thumb:{}:{}:", backend.0, id));
+            }
+        }
+        let mut snapshot_ids = mutation.snapshots.clone();
+        snapshot_ids.extend(persisted_ids);
+        let _ =
+            catalog.invalidate_snapshots(&backend.0, snapshot_ids.iter().map(|id| id.0.as_str()));
         for (old, id, new) in mutation.paths {
             if catalog
                 .reconcile_object_path(
@@ -993,6 +1063,11 @@ impl AppRuntime {
             }
         }
     }
+}
+
+fn component_path_suffix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    path.strip_prefix(prefix)
+        .filter(|suffix| suffix.is_empty() || suffix.starts_with('/'))
 }
 
 fn stat_local_path_sync(path: &Path) -> Result<MetadataResult, String> {
