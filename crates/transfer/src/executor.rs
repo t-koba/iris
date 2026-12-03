@@ -2994,13 +2994,20 @@ mod tests {
 
     #[tokio::test]
     async fn multipart_completion_recovery_never_confuses_conflict_cleanup_with_success() {
-        // Exercise normal cleanup, retryable abort failure, and a crash after
-        // remote abort but before local removal. Also retain lost-response recovery
-        // for an upload whose completion was not known to have conflicted.
+        // Cover conflict cleanup after success, retry, cancellation and crash,
+        // plus lost-response recovery for an upload without a known conflict.
+        let no_retries = RetryPolicy {
+            max_retries: 0,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            backoff_factor: 2.0,
+        };
         for scenario in [
             "abort",
             "abort failure",
+            "abort retries",
             "interrupted abort",
+            "canceled abort",
             "lost completion",
         ] {
             let src_backend = MockBackend::new("s3:source", false);
@@ -3012,9 +3019,9 @@ mod tests {
             } else {
                 dst_backend.multipart_competing_data = Some(vec![2; total_len as usize]);
             }
-            if scenario == "abort failure" {
+            if matches!(scenario, "abort failure" | "abort retries") {
                 dst_backend.fail_next_aborts(1);
-            } else if scenario == "interrupted abort" {
+            } else if matches!(scenario, "interrupted abort" | "canceled abort") {
                 dst_backend
                     .multipart_interrupt_after_abort
                     .store(1, Ordering::Relaxed);
@@ -3036,6 +3043,7 @@ mod tests {
                 })
                 .unwrap();
             let (tx, _rx) = watch::channel(ProgressInfo::single_file(0, Some(total_len), false));
+            let control = TransferControl::new();
             {
                 let context = ResumableTransferContext {
                     job_store: Arc::clone(&store),
@@ -3049,17 +3057,36 @@ mod tests {
                     &dst,
                     &tx,
                     MoveRelayOptions {
+                        control: (scenario == "canceled abort").then_some(&control),
+                        retry_policy: (scenario == "abort failure").then_some(&no_retries),
                         resumable: Some(&context),
                         ..MoveRelayOptions::default()
                     },
                 );
                 tokio::pin!(transfer);
-                if matches!(scenario, "interrupted abort" | "lost completion") {
+                if matches!(
+                    scenario,
+                    "interrupted abort" | "canceled abort" | "lost completion"
+                ) {
                     tokio::select! {
                         result = &mut transfer => panic!("expected interruption, got {result:?}"),
-                        () = dst_backend.multipart_interrupted.notified() => {},
+                        () = async {
+                            tokio::time::timeout(
+                                Duration::from_secs(5),
+                                dst_backend.multipart_interrupted.notified(),
+                            )
+                            .await
+                            .expect("multipart operation did not reach its interruption point");
+                        } => {},
                     }
-                    // Dropping the future models exit after the remote side effect,
+                    if scenario == "canceled abort" {
+                        control.cancel();
+                        assert!(matches!(
+                            transfer.await,
+                            Err(BackendError::Internal(error)) if error.to_string() == "transfer canceled"
+                        ));
+                    }
+                    // The other interruptions model exit after the remote side effect,
                     // before the local record can be removed.
                 } else {
                     assert!(matches!(transfer.await, Err(BackendError::Conflict { .. })));
@@ -3073,8 +3100,11 @@ mod tests {
             drop(store);
             let store = Arc::new(JobStore::open(&path).unwrap());
             let record = store.load_multipart_upload(&job_id, 0).unwrap();
-            if scenario == "abort" {
+            if matches!(scenario, "abort" | "abort retries") {
                 assert!(record.is_none());
+                if scenario == "abort retries" {
+                    assert_eq!(dst_backend.abort_call_count(), 2);
+                }
                 continue;
             }
             assert_eq!(
@@ -3125,6 +3155,68 @@ mod tests {
             assert!(store.load_multipart_upload(&job_id, 0).unwrap().is_none());
             assert!(dst_backend.multipart_uploads.lock().unwrap().is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn multipart_recovery_retries_abort_before_deleting_source() {
+        let source = MockBackend::new("s3:source", false);
+        let destination = MockBackend::new("s3-multipart:destination", false);
+        let total_len = crate::chunked::CHUNKED_RANGE_MIN_BYTES;
+        let contents = vec![7; total_len as usize];
+        source.put("source.bin", &contents);
+        destination.put("destination.bin", &contents);
+        destination.fail_next_completes(2);
+        destination.fail_next_aborts(1);
+
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("jobs.sqlite3");
+        let store = Arc::new(JobStore::open(&path).unwrap());
+        let job_id = JobId(96);
+        store
+            .save_job(&PersistedJob {
+                id: job_id.clone(),
+                state: JobState::Running,
+                created_at: "2026-07-10T00:00:00Z".into(),
+                updated_at: "2026-07-10T00:00:00Z".into(),
+                description: "multipart recovery abort retry".into(),
+                tasks: Vec::new(),
+            })
+            .unwrap();
+        let (progress_tx, _progress_rx) =
+            watch::channel(ProgressInfo::single_file(0, Some(total_len), false));
+        let context = ResumableTransferContext {
+            job_store: Arc::clone(&store),
+            job_id: job_id.clone(),
+            entry_index: 0,
+        };
+        let retry_policy = RetryPolicy {
+            max_retries: 1,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            backoff_factor: 2.0,
+        };
+
+        move_via_relay_with_verify_and_control(
+            &source,
+            &make_ref("s3:source", "source.bin"),
+            &destination,
+            &make_ref("s3-multipart:destination", "destination.bin"),
+            &progress_tx,
+            MoveRelayOptions {
+                retry_policy: Some(&retry_policy),
+                resumable: Some(&context),
+                ..MoveRelayOptions::default()
+            },
+        )
+        .await
+        .expect("byte-identical destination permits recovery after retryable abort");
+
+        assert_eq!(destination.abort_call_count(), 2);
+        assert_eq!(destination.created_multipart_uploads(), 1);
+        assert_eq!(destination.get("destination.bin"), Some(contents));
+        assert_eq!(source.deleted_paths(), vec!["source.bin"]);
+        assert!(destination.multipart_uploads.lock().unwrap().is_empty());
+        assert!(store.load_multipart_upload(&job_id, 0).unwrap().is_none());
     }
 
     #[tokio::test]
@@ -3565,15 +3657,73 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn stale_multipart_session_stays_journaled_until_abort_succeeds() {
-        use iris_jobstore::repository::PersistedMultipartUpload;
+    struct StaleMultipartFixture {
+        _directory: tempfile::TempDir,
+        source: MockBackend,
+        destination: MockBackend,
+        store: Arc<JobStore>,
+        job_id: JobId,
+        stale: MultipartUploadSession,
+    }
+
+    impl StaleMultipartFixture {
+        async fn new(job_id: JobId) -> Self {
+            use iris_jobstore::repository::PersistedMultipartUpload;
+
+            let source = MockBackend::new("s3:source", false);
+            source.put("source.bin", b"new");
+            let destination = MockBackend::new("s3-multipart:destination", false);
+            let dst = make_ref("s3-multipart:destination", "destination.bin");
+            let stale = destination
+                .create_multipart_upload(&dst, ConflictResolution::Overwrite)
+                .await
+                .unwrap();
+            destination
+                .upload_multipart_part(&stale, 1, Arc::from(&b"ol"[..]))
+                .await
+                .unwrap();
+
+            let directory = tempdir().unwrap();
+            let database = directory.path().join("jobs.sqlite3");
+            let store = Arc::new(JobStore::open(&database).unwrap());
+            store
+                .save_job(&PersistedJob {
+                    id: job_id.clone(),
+                    state: JobState::Running,
+                    created_at: "2026-07-10T00:00:00Z".into(),
+                    updated_at: "2026-07-10T00:00:00Z".into(),
+                    description: "stale multipart retirement".into(),
+                    tasks: Vec::new(),
+                })
+                .unwrap();
+            store
+                .save_multipart_upload(&PersistedMultipartUpload {
+                    job_id: job_id.clone(),
+                    entry_index: 0,
+                    destination_backend: "s3-multipart:destination".into(),
+                    destination_path: "destination.bin".into(),
+                    source_identity: Some("source-v1".into()),
+                    upload_id: stale.upload_id.clone(),
+                    total_len: 3,
+                    part_size: 2,
+                    cleanup_pending: false,
+                })
+                .unwrap();
+
+            Self {
+                _directory: directory,
+                source,
+                destination,
+                store,
+                job_id,
+                stale,
+            }
+        }
 
         async fn copy(
-            source: &MockBackend,
-            destination: &MockBackend,
-            store: &Arc<JobStore>,
-            job_id: &JobId,
+            &self,
+            max_retries: u32,
+            cancel_token: tokio_util::sync::CancellationToken,
         ) -> Result<(), BackendError> {
             let (progress_tx, _progress_rx) =
                 watch::channel(ProgressInfo::single_file(0, Some(3), false));
@@ -3581,117 +3731,186 @@ mod tests {
             let src = make_ref("s3:source", "source.bin");
             let dst = make_ref("s3-multipart:destination", "destination.bin");
             copy_chunked_to_multipart(MultipartCopyRequest {
-                src_backend: source,
+                src_backend: &self.source,
                 src,
-                dst_backend: destination,
+                dst_backend: &self.destination,
                 dst: &dst,
-                on_conflict: ConflictResolution::Fail,
+                on_conflict: ConflictResolution::Overwrite,
                 total_len: 3,
                 part_size: 2,
                 source_identity: Some("source-v2".into()),
                 requested_in_flight: 1,
-                job_store: Arc::clone(store),
-                job_id: job_id.clone(),
+                job_store: Arc::clone(&self.store),
+                job_id: self.job_id.clone(),
                 entry_index: 0,
                 progress_tx: &progress_tx,
                 retry: ChunkRetryControls {
                     policy: RetryPolicy {
-                        max_retries: 0,
-                        initial_delay: std::time::Duration::ZERO,
-                        max_delay: std::time::Duration::ZERO,
+                        max_retries,
+                        initial_delay: Duration::ZERO,
+                        max_delay: Duration::ZERO,
                         backoff_factor: 2.0,
                     },
                     pause_rx,
-                    cancel_token: tokio_util::sync::CancellationToken::new(),
+                    cancel_token,
                 },
             })
             .await
         }
+    }
 
-        let source = MockBackend::new("s3:source", false);
-        source.put("source.bin", b"new");
-        let destination = MockBackend::new("s3-multipart:destination", false);
-        let dst = make_ref("s3-multipart:destination", "destination.bin");
-        let stale = destination
-            .create_multipart_upload(&dst, ConflictResolution::Fail)
-            .await
-            .unwrap();
-        destination
-            .upload_multipart_part(&stale, 1, Arc::from(&b"ol"[..]))
-            .await
-            .unwrap();
-
-        let directory = tempdir().unwrap();
-        let database = directory.path().join("jobs.sqlite3");
-        let store = Arc::new(JobStore::open(&database).unwrap());
-        let job_id = JobId(93);
-        store
-            .save_job(&PersistedJob {
-                id: job_id.clone(),
-                state: JobState::Running,
-                created_at: "2026-07-10T00:00:00Z".into(),
-                updated_at: "2026-07-10T00:00:00Z".into(),
-                description: "stale multipart retirement".into(),
-                tasks: Vec::new(),
-            })
-            .unwrap();
-        store
-            .save_multipart_upload(&PersistedMultipartUpload {
-                job_id: job_id.clone(),
-                entry_index: 0,
-                destination_backend: "s3-multipart:destination".into(),
-                destination_path: "destination.bin".into(),
-                source_identity: Some("source-v1".into()),
-                upload_id: stale.upload_id.clone(),
-                total_len: 3,
-                part_size: 2,
-                cleanup_pending: false,
-            })
-            .unwrap();
-
-        destination.fail_next_aborts(1);
+    #[tokio::test]
+    async fn stale_multipart_session_stays_journaled_until_abort_succeeds() {
+        let fixture = StaleMultipartFixture::new(JobId(93)).await;
+        fixture.destination.fail_next_aborts(1);
         assert!(matches!(
-            copy(&source, &destination, &store, &job_id).await,
+            fixture
+                .copy(0, tokio_util::sync::CancellationToken::new())
+                .await,
             Err(BackendError::Network(_))
         ));
-        assert_eq!(destination.created_multipart_uploads(), 1);
-        assert_eq!(destination.abort_call_count(), 1);
-        assert!(source.read_ranges().is_empty());
+        assert_eq!(fixture.destination.created_multipart_uploads(), 1);
+        assert_eq!(fixture.destination.abort_call_count(), 1);
+        assert!(fixture.source.read_ranges().is_empty());
         assert_eq!(
-            store
-                .load_multipart_upload(&job_id, 0)
+            fixture
+                .store
+                .load_multipart_upload(&fixture.job_id, 0)
                 .unwrap()
                 .unwrap()
                 .upload_id,
-            stale.upload_id
+            fixture.stale.upload_id
         );
         assert_eq!(
-            destination.list_multipart_parts(&stale).await.unwrap()[0].size,
+            fixture
+                .destination
+                .list_multipart_parts(&fixture.stale)
+                .await
+                .unwrap()[0]
+                .size,
             2,
             "stale bytes remain owned until the upload is confirmed aborted"
         );
 
-        destination
-            .abort_multipart_upload(&stale)
+        fixture
+            .destination
+            .abort_multipart_upload(&fixture.stale)
             .await
             .expect("simulate remote abort succeeding before a crash");
         assert_eq!(
-            store
-                .load_multipart_upload(&job_id, 0)
+            fixture
+                .store
+                .load_multipart_upload(&fixture.job_id, 0)
                 .unwrap()
                 .unwrap()
                 .upload_id,
-            stale.upload_id,
+            fixture.stale.upload_id,
             "the old upload ID remains durable until cleanup is observed"
         );
-        copy(&source, &destination, &store, &job_id)
+        fixture
+            .copy(0, tokio_util::sync::CancellationToken::new())
             .await
             .expect("retry proceeds after stale session absence is confirmed");
-        assert_eq!(destination.created_multipart_uploads(), 2);
-        assert_eq!(destination.abort_call_count(), 3);
-        assert_eq!(destination.get("destination.bin"), Some(b"new".to_vec()));
-        assert!(destination.multipart_uploads.lock().unwrap().is_empty());
-        assert!(store.load_multipart_upload(&job_id, 0).unwrap().is_none());
+        assert_eq!(fixture.destination.created_multipart_uploads(), 2);
+        assert_eq!(fixture.destination.abort_call_count(), 3);
+        assert_eq!(
+            fixture.destination.get("destination.bin"),
+            Some(b"new".to_vec())
+        );
+        assert!(fixture
+            .destination
+            .multipart_uploads
+            .lock()
+            .unwrap()
+            .is_empty());
+        assert!(fixture
+            .store
+            .load_multipart_upload(&fixture.job_id, 0)
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_multipart_abort_retries_transient_errors() {
+        let fixture = StaleMultipartFixture::new(JobId(94)).await;
+        fixture.destination.fail_next_aborts(1);
+
+        fixture
+            .copy(1, tokio_util::sync::CancellationToken::new())
+            .await
+            .expect("abort retries once before replacing the stale session");
+
+        assert_eq!(fixture.destination.abort_call_count(), 2);
+        assert_eq!(fixture.destination.created_multipart_uploads(), 2);
+        assert_eq!(
+            fixture.destination.get("destination.bin"),
+            Some(b"new".to_vec())
+        );
+        assert!(fixture
+            .store
+            .load_multipart_upload(&fixture.job_id, 0)
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_stale_multipart_abort_without_replacement() {
+        let fixture = StaleMultipartFixture::new(JobId(95)).await;
+        fixture
+            .destination
+            .multipart_interrupt_after_abort
+            .store(1, Ordering::Relaxed);
+        let cancel_token = tokio_util::sync::CancellationToken::new();
+        let transfer = fixture.copy(1, cancel_token.clone());
+        tokio::pin!(transfer);
+        tokio::select! {
+            result = &mut transfer => panic!("expected the stalled abort, got {result:?}"),
+            _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                fixture.destination.multipart_interrupted.notified(),
+            ) => {},
+        }
+        cancel_token.cancel();
+
+        assert!(matches!(
+            transfer.await,
+            Err(BackendError::Internal(error)) if error.to_string() == "transfer canceled"
+        ));
+        assert_eq!(fixture.destination.abort_call_count(), 1);
+        assert_eq!(fixture.destination.created_multipart_uploads(), 1);
+        assert!(fixture.source.read_ranges().is_empty());
+        assert!(fixture
+            .destination
+            .multipart_uploads
+            .lock()
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            fixture
+                .store
+                .load_multipart_upload(&fixture.job_id, 0)
+                .unwrap()
+                .unwrap()
+                .upload_id,
+            fixture.stale.upload_id,
+            "canceling must retain the cleanup handle"
+        );
+
+        fixture
+            .copy(0, tokio_util::sync::CancellationToken::new())
+            .await
+            .expect("the resumed retry resolves the already-aborted upload as NotFound");
+        assert_eq!(fixture.destination.abort_call_count(), 2);
+        assert_eq!(fixture.destination.created_multipart_uploads(), 2);
+        assert_eq!(
+            fixture.destination.get("destination.bin"),
+            Some(b"new".to_vec())
+        );
+        assert!(fixture
+            .store
+            .load_multipart_upload(&fixture.job_id, 0)
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
