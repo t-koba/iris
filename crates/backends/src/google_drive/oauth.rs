@@ -11,10 +11,12 @@ use ring::{
 };
 use serde::Deserialize;
 use std::{
-    fmt,
-    net::Ipv4Addr,
+    fmt, io,
+    net::{Ipv4Addr, SocketAddr},
     time::{Duration, SystemTime},
 };
+#[cfg(test)]
+use tokio::sync::oneshot;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -237,7 +239,7 @@ impl DriveOAuth {
         ]);
         Ok(PendingAuthorization {
             oauth: self.clone(),
-            listener,
+            listener: CallbackListener::new(listener),
             url,
             redirect_uri,
             state,
@@ -307,12 +309,62 @@ impl DriveOAuth {
 /// A single-use authorization attempt. Dropping it closes the loopback port.
 pub struct PendingAuthorization {
     oauth: DriveOAuth,
-    listener: TcpListener,
+    listener: CallbackListener,
     url: Url,
     redirect_uri: String,
     state: String,
     verifier: String,
     scope: DriveScope,
+}
+
+// Keep the bound socket under one owner so cancellation tests can observe it closing.
+struct CallbackListener {
+    listener: Option<TcpListener>,
+    #[cfg(test)]
+    start_probe: Option<oneshot::Sender<()>>,
+    #[cfg(test)]
+    drop_probe: Option<oneshot::Sender<()>>,
+}
+
+impl CallbackListener {
+    fn new(listener: TcpListener) -> Self {
+        Self {
+            listener: Some(listener),
+            #[cfg(test)]
+            start_probe: None,
+            #[cfg(test)]
+            drop_probe: None,
+        }
+    }
+
+    fn inner(&self) -> io::Result<&TcpListener> {
+        self.listener
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "callback listener closed"))
+    }
+
+    #[cfg(test)]
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner()?.local_addr()
+    }
+
+    async fn accept(&mut self) -> io::Result<(TcpStream, SocketAddr)> {
+        #[cfg(test)]
+        if let Some(start_probe) = self.start_probe.take() {
+            let _ = start_probe.send(());
+        }
+        self.inner()?.accept().await
+    }
+}
+
+impl Drop for CallbackListener {
+    fn drop(&mut self) {
+        drop(self.listener.take());
+        #[cfg(test)]
+        if let Some(drop_probe) = self.drop_probe.take() {
+            let _ = drop_probe.send(());
+        }
+    }
 }
 
 impl PendingAuthorization {
@@ -361,7 +413,7 @@ fn random_value(rng: &SystemRandom) -> Result<String, OAuthError> {
 }
 
 async fn receive_callback(
-    listener: TcpListener,
+    mut listener: CallbackListener,
     state: &str,
     max_bytes: usize,
 ) -> Result<String, OAuthError> {

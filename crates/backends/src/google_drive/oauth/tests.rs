@@ -1,6 +1,7 @@
 use super::*;
 use std::{collections::HashMap, future::Future, net::SocketAddr};
 use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::oneshot;
 
 const CLIENT_ID: &str = "123-synthetic.apps.googleusercontent.com";
 const CODE: &str = "synthetic+/=&%code";
@@ -84,6 +85,28 @@ fn safe_error(error: OAuthError, expected: OAuthError) {
     assert_eq!(error, expected);
     assert!(!format!("{error} {error:?}").contains(MARKER));
     assert!(std::error::Error::source(&error).is_none());
+}
+
+#[tokio::test]
+async fn canceling_pending_authorization_drops_the_listener_owner() {
+    let (oauth, _endpoint) = fixture(OAuthLimits::default()).await;
+    let mut pending = oauth.begin(DriveScope::default()).await.unwrap();
+    let (start_probe, started) = oneshot::channel();
+    pending.listener.start_probe = Some(start_probe);
+    let (drop_probe, dropped) = oneshot::channel();
+    pending.listener.drop_probe = Some(drop_probe);
+
+    let task = tokio::spawn(pending.complete());
+    timeout(Duration::from_secs(5), started)
+        .await
+        .expect("callback wait did not start")
+        .expect("callback start probe sender was dropped");
+    task.abort();
+    assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+    timeout(Duration::from_secs(5), dropped)
+        .await
+        .expect("listener drop was not observed")
+        .expect("listener drop probe sender was dropped");
 }
 
 #[tokio::test]
