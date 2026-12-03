@@ -179,6 +179,33 @@ mod tests {
     }
 
     #[test]
+    fn drive_scope_help_matches_upload_support_and_picker_limit() {
+        let i18n = I18n::new(Locale::En);
+        let english = i18n.format("connections-drive-file-note", None);
+        assert!(english.contains("uploads and folder creation"));
+        assert!(english.contains("file picker"));
+        assert!(english.contains("existing files may not appear"));
+        assert!(!english.contains("does not yet create"));
+
+        let japanese = i18n.format_for_locale(Locale::Ja, "connections-drive-file-note", None);
+        assert!(japanese.contains("drive.file"));
+        assert!(japanese.contains("\u{30A2}\u{30C3}\u{30D7}\u{30ED}\u{30FC}\u{30C9}"));
+        assert!(
+            japanese.contains("\u{30D5}\u{30A1}\u{30A4}\u{30EB}\u{9078}\u{629E}\u{753B}\u{9762}")
+        );
+        assert!(japanese.contains("\u{65E2}\u{5B58}\u{306E}\u{30D5}\u{30A1}\u{30A4}\u{30EB}\u{304C}\u{8868}\u{793A}\u{3055}\u{308C}\u{306A}\u{3044}"));
+
+        let english_warning = i18n.format("connections-drive-full-warning", None);
+        assert!(english_warning.contains("scope grants Iris permission"));
+        assert!(english_warning.contains("Some of these operations are not yet available"));
+        let japanese_warning =
+            i18n.format_for_locale(Locale::Ja, "connections-drive-full-warning", None);
+        assert!(japanese_warning.contains("drive"));
+        assert!(japanese_warning
+            .contains("\u{5229}\u{7528}\u{3067}\u{304D}\u{306A}\u{3044}\u{64CD}\u{4F5C}"));
+    }
+
+    #[test]
     fn captured_locale_formats_worker_errors_independently_of_worker_locale() {
         initialize(Some("ja-JP"));
         let locale = capture_locale();
