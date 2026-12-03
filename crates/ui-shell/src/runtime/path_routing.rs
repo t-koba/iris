@@ -109,34 +109,41 @@ impl AppRuntime {
             let (parent_path, name) = relative_path
                 .rsplit_once('/')
                 .unwrap_or(("", &relative_path));
-            let (known_stable_id, parent_stable_id, parent_parent_stable_id) = {
+            let (known_stable_id, parent_stable_id, grandparent_id) = {
                 let known = self
                     .known_remote_paths
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
                 let lookup = |path: &str| {
-                    known
-                        .get(&(resolved.backend_id.0.clone(), path.to_owned()))
-                        .cloned()
-                };
-                let parent_id = if parent_path.is_empty() {
-                    Some(resolved.root_stable_id.clone())
-                } else {
-                    lookup(parent_path)
-                };
-                let parent_parent_id = if parent_path.is_empty() {
-                    None
-                } else {
-                    let grandparent_path = parent_path
-                        .rsplit_once('/')
-                        .map_or("", |(grandparent, _)| grandparent);
-                    if grandparent_path.is_empty() {
-                        Some(resolved.root_stable_id.clone())
-                    } else {
-                        lookup(grandparent_path)
+                    if path.is_empty() {
+                        return Ok(Some((resolved.root_stable_id.clone(), None)));
                     }
+                    let Some(ids) = known.get(&(resolved.backend_id.0.clone(), path.to_owned()))
+                    else {
+                        return Ok(None);
+                    };
+                    if ids.len() > 1 {
+                        return Err(format!("Ambiguous folder path: {path}. Open the intended folder from its listing."));
+                    }
+                    Ok(ids
+                        .iter()
+                        .next()
+                        .map(|(id, parent)| (id.clone(), parent.clone())))
                 };
-                (lookup(&relative_path), parent_id, parent_parent_id)
+                let target = lookup(&relative_path)?;
+                if let Some((id, Some(parent))) = target {
+                    (Some(id), Some(parent), None)
+                } else {
+                    let (parent_id, grandparent_id) = lookup(parent_path)?.unzip();
+                    let mut grandparent_id = grandparent_id.flatten();
+                    if parent_id.is_some() && grandparent_id.is_none() && !parent_path.is_empty() {
+                        let prefix = parent_path
+                            .rsplit_once('/')
+                            .map_or("", |(prefix, _)| prefix);
+                        grandparent_id = lookup(prefix)?.map(|(id, _)| id);
+                    }
+                    (target.map(|(id, _)| id), parent_id, grandparent_id)
+                }
             };
             if known_stable_id.is_none() {
                 let mut object = if let Some(stable_id) = &parent_stable_id {
@@ -146,7 +153,7 @@ impl AppRuntime {
                             backend_id: resolved.backend_id.clone(),
                             stable_id: stable_id.clone(),
                         },
-                        parent_stable_id: parent_parent_stable_id.clone(),
+                        parent_stable_id: grandparent_id,
                         display_path: parent_path.to_owned(),
                     };
                     resolved.adapter.object_ref_for_child(&parent, name)
@@ -285,10 +292,14 @@ impl AppRuntime {
             .ensure_operable()
             .map_err(|error| error.to_string())?;
         let path = Path::new(&source.display_path);
-        let mut object = self.object_ref_for_path(path, resolved)?;
-        object.key.stable_id = source.key.stable_id.clone();
-        object.parent_stable_id = source.parent_stable_id.clone();
-        Ok(object)
+        Ok(ObjectRef {
+            key: ObjectKey {
+                backend_id: resolved.backend_id.clone(),
+                stable_id: source.key.stable_id.clone(),
+            },
+            display_path: self.relative_display_path(path, resolved)?,
+            ..source.clone()
+        })
     }
 
     pub(super) fn ensure_local_adapter(

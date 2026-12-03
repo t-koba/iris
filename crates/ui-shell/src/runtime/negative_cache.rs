@@ -1,13 +1,13 @@
 use super::{AppRuntime, NEGATIVE_PATH_CACHE_TTL};
-use iris_core_domain::types::object::BackendId;
+use iris_core_domain::types::object::{BackendId, StableId};
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) enum NegativeCacheKind {
     MissingPath,
-    EmptyDirectory,
+    EmptyDirectory(StableId),
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -191,7 +191,7 @@ mod tests {
             cache.insert(
                 backend_id,
                 display_path,
-                NegativeCacheKind::EmptyDirectory,
+                NegativeCacheKind::EmptyDirectory(StableId("dir".into())),
                 now,
                 Duration::from_secs(30),
             );
@@ -199,23 +199,28 @@ mod tests {
 
         cache.remove_prefix("remote-a", "/root");
 
-        assert!(!cache.contains("remote-a", "/root", NegativeCacheKind::EmptyDirectory, now,));
+        assert!(!cache.contains(
+            "remote-a",
+            "/root",
+            NegativeCacheKind::EmptyDirectory(StableId("dir".into())),
+            now,
+        ));
         assert!(!cache.contains(
             "remote-a",
             "/root/child",
-            NegativeCacheKind::EmptyDirectory,
+            NegativeCacheKind::EmptyDirectory(StableId("dir".into())),
             now,
         ));
         assert!(cache.contains(
             "remote-a",
             "/rooted/child",
-            NegativeCacheKind::EmptyDirectory,
+            NegativeCacheKind::EmptyDirectory(StableId("dir".into())),
             now,
         ));
         assert!(cache.contains(
             "remote-b",
             "/root/child",
-            NegativeCacheKind::EmptyDirectory,
+            NegativeCacheKind::EmptyDirectory(StableId("dir".into())),
             now,
         ));
     }

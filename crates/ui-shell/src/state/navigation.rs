@@ -8,6 +8,7 @@ use iris_search::token::{parse_filter_tokens, ParseWarning};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -32,9 +33,46 @@ pub struct InlineRenameState {
 }
 
 #[derive(Clone, Debug)]
+pub enum DirectoryTarget {
+    /// A native path or a virtual path not yet resolved to an object.
+    Path(String),
+    /// The exact remote directory; the display path is not an address.
+    Object(Arc<ObjectRef>),
+}
+
+impl DirectoryTarget {
+    pub fn display_path(&self) -> &str {
+        match self {
+            Self::Path(path) => path,
+            Self::Object(object) => &object.display_path,
+        }
+    }
+}
+
+impl From<String> for DirectoryTarget {
+    fn from(path: String) -> Self {
+        Self::Path(path)
+    }
+}
+
+impl PartialEq for DirectoryTarget {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Path(a), Self::Path(b)) => a == b,
+            (Self::Object(a), Self::Object(b)) => {
+                a.key == b.key && a.display_path == b.display_path
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for DirectoryTarget {}
+
+#[derive(Clone, Debug)]
 pub struct BreadcrumbSegment {
     pub name: String,
-    pub full_path: String,
+    pub target: DirectoryTarget,
 }
 
 /// One segment per path component; a Windows drive and its root form one segment.
@@ -50,7 +88,7 @@ pub fn local_breadcrumbs(path: &Path) -> Vec<BreadcrumbSegment> {
             }
             std::path::Component::RootDir => match segments.last_mut() {
                 Some(drive) => {
-                    drive.full_path = full_path;
+                    drive.target = full_path.into();
                     continue;
                 }
                 None => "/".to_string(),
@@ -58,7 +96,10 @@ pub fn local_breadcrumbs(path: &Path) -> Vec<BreadcrumbSegment> {
             std::path::Component::Normal(segment) => segment.to_string_lossy().into_owned(),
             std::path::Component::CurDir | std::path::Component::ParentDir => continue,
         };
-        segments.push(BreadcrumbSegment { name, full_path });
+        segments.push(BreadcrumbSegment {
+            name,
+            target: full_path.into(),
+        });
     }
     segments
 }
@@ -98,9 +139,10 @@ impl PaneLoadState {
 
 pub struct PaneState {
     pub current_path: String,
+    pub(super) current_directory_object: Option<Arc<ObjectRef>>,
     pub entries: Vec<ListEntry>,
     pub load_state: PaneLoadState,
-    pub navigation_history: Vec<String>,
+    pub navigation_history: Vec<DirectoryTarget>,
     pub history_index: usize,
     pub breadcrumb_segments: Vec<BreadcrumbSegment>,
     pub selected_indices: HashSet<EntryIndex>,
@@ -205,6 +247,7 @@ impl Default for PaneState {
     fn default() -> Self {
         Self {
             current_path: String::new(),
+            current_directory_object: None,
             entries: Vec::new(),
             load_state: PaneLoadState::Idle,
             navigation_history: Vec::new(),
@@ -292,11 +335,26 @@ impl PaneState {
         }
     }
 
-    pub fn push_to_history(&mut self, path: String) {
+    pub fn directory_target(&self) -> DirectoryTarget {
+        self.current_directory_object.as_ref().map_or_else(
+            || DirectoryTarget::Path(self.current_path.clone()),
+            |object| DirectoryTarget::Object(object.clone()),
+        )
+    }
+
+    pub fn set_directory_target(&mut self, target: DirectoryTarget) {
+        self.current_path = target.display_path().to_owned();
+        self.current_directory_object = match target {
+            DirectoryTarget::Path(_) => None,
+            DirectoryTarget::Object(object) => Some(object),
+        };
+    }
+
+    pub fn push_to_history(&mut self, target: DirectoryTarget) {
         if self.history_index < self.navigation_history.len() {
             self.navigation_history.truncate(self.history_index);
         }
-        self.navigation_history.push(path);
+        self.navigation_history.push(target);
         self.history_index = self.navigation_history.len();
     }
 
@@ -308,7 +366,7 @@ impl PaneState {
         self.history_index < self.navigation_history.len()
     }
 
-    pub fn go_back(&mut self) -> Option<String> {
+    pub fn go_back(&mut self) -> Option<DirectoryTarget> {
         if self.can_go_back() {
             self.history_index -= 1;
             self.navigation_history.get(self.history_index - 1).cloned()
@@ -317,7 +375,7 @@ impl PaneState {
         }
     }
 
-    pub fn go_forward(&mut self) -> Option<String> {
+    pub fn go_forward(&mut self) -> Option<DirectoryTarget> {
         if self.can_go_forward() {
             let path = self.navigation_history.get(self.history_index).cloned();
             self.history_index += 1;

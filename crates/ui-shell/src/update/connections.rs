@@ -1,5 +1,5 @@
+use super::helpers::navigate_pane_to_path;
 use super::helpers::navigate_to_path;
-use super::pane::navigate_pane_to_path;
 use crate::i18n::{capture_locale, tr, tr_with, tr_with_locale};
 use crate::messages::{ConnectionMessage, Message};
 use crate::runtime::{app_runtime, CloudSidebarLocation, SmbNativeConnectRequest};
@@ -255,8 +255,8 @@ fn leave_disconnected_root(state: &mut AppState, mount_path: &Path) -> Task<Mess
         if is_active {
             active_panes.push(pane_idx);
         } else {
-            tab.current_path = fallback.clone();
-            tab.push_to_history(fallback.clone());
+            tab.set_directory_target(fallback.clone().into());
+            tab.push_to_history(tab.directory_target());
         }
     }
     Task::batch(

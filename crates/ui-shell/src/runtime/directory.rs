@@ -1,5 +1,5 @@
 use super::*;
-use crate::state::{local_breadcrumbs, BreadcrumbSegment};
+use crate::state::{local_breadcrumbs, BreadcrumbSegment, DirectoryTarget};
 use iris_backends::localfs::adapter::metadata_result;
 use tokio::task::JoinSet;
 
@@ -18,6 +18,24 @@ impl AppRuntime {
         if dir_stable_id.0.starts_with("pending:") {
             return Vec::new();
         }
+        self.cached_entries_for_key(
+            &ObjectKey {
+                backend_id,
+                stable_id: dir_stable_id,
+            },
+            show_hidden,
+        )
+    }
+
+    pub(crate) fn cached_entries_for_key(
+        &self,
+        key: &ObjectKey,
+        show_hidden: bool,
+    ) -> Vec<iris_core_domain::types::list::ListEntry> {
+        let ObjectKey {
+            backend_id,
+            stable_id: dir_stable_id,
+        } = key;
         let cached = self
             .catalog
             .lock()
@@ -54,6 +72,13 @@ impl AppRuntime {
                 symlink_target: entry.symlink_target,
                 is_inaccessible: entry.is_inaccessible,
                 annotation: None,
+            })
+            .inspect(|entry| {
+                if let Some((_, relative)) =
+                    self.parse_virtual_display_path(&entry.object_ref.display_path)
+                {
+                    self.remember_remote_object(&entry.object_ref, &relative);
+                }
             })
             .collect()
     }
@@ -309,7 +334,8 @@ impl AppRuntime {
         candidates
     }
 
-    pub fn breadcrumbs_for_display_path(&self, path: &str) -> Vec<BreadcrumbSegment> {
+    pub fn breadcrumbs_for_directory(&self, target: &DirectoryTarget) -> Vec<BreadcrumbSegment> {
+        let path = target.display_path();
         if let Some((backend_id, relative_path)) = self.parse_virtual_display_path(path) {
             let backend_name = self
                 .registered_backends
@@ -322,15 +348,48 @@ impl AppRuntime {
             let root_path = virtual_root_path(&backend_id).to_string_lossy().to_string();
             let mut segments = vec![BreadcrumbSegment {
                 name: backend_name,
-                full_path: root_path.clone(),
+                target: root_path.clone().into(),
             }];
             let mut current = root_path;
             for part in relative_path.split('/').filter(|part| !part.is_empty()) {
                 current = join_display_path(&current, part);
                 segments.push(BreadcrumbSegment {
                     name: part.to_string(),
-                    full_path: current.clone(),
+                    target: current.clone().into(),
                 });
+            }
+            if let DirectoryTarget::Object(object) = target {
+                let known = self
+                    .known_remote_paths
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let mut object = object.clone();
+                for segment in segments.iter_mut().rev() {
+                    let parent = object.parent_stable_id.clone();
+                    segment.target = DirectoryTarget::Object(object.clone());
+                    let Some(parent) = parent else { break };
+                    let Some((_, relative)) = self.parse_virtual_display_path(&object.display_path)
+                    else {
+                        break;
+                    };
+                    let relative = relative
+                        .rsplit_once('/')
+                        .map_or_else(String::new, |(prefix, _)| prefix.to_owned());
+                    let parent_stable_id = known
+                        .get(&(backend_id.0.clone(), relative.clone()))
+                        .and_then(|ids| ids.get(&parent))
+                        .cloned()
+                        .flatten();
+                    object = Arc::new(ObjectRef {
+                        key: ObjectKey {
+                            backend_id: backend_id.clone(),
+                            stable_id: parent,
+                        },
+                        display_path: self.absolute_display_path(&backend_id, &relative),
+                        parent_stable_id,
+                        local_path_is_lossy: false,
+                    });
+                }
             }
             return segments;
         }
@@ -345,28 +404,63 @@ impl AppRuntime {
         limit: Option<usize>,
         guidance: &BackendErrorGuidance,
     ) -> Result<Vec<iris_core_domain::types::list::ListEntry>, String> {
-        let resolved = self.resolve_backend(Path::new(path));
-        if !self.is_virtual_display_path(path) {
-            return Err(format!("{} is not a virtual backend path", path));
+        let dir = self.remote_directory_target(path)?;
+        self.read_directory_object(&dir, show_hidden, limit, guidance)
+            .await
+    }
+
+    pub(crate) fn remote_directory_target(&self, path: &str) -> Result<ObjectRef, String> {
+        let (backend_id, _) = self
+            .parse_virtual_display_path(path)
+            .ok_or_else(|| format!("{path} is not a virtual backend path"))?;
+        let mut object = self.object_ref_for_display_path(Path::new(path), true)?;
+        if object.key.backend_id != backend_id {
+            return Err(format!("Backend is not connected: {backend_id}"));
         }
-        if self.negative_cache_contains(
-            &resolved.backend_id,
-            path,
-            NegativeCacheKind::EmptyDirectory,
-        ) {
+        object.display_path = path.to_owned();
+        Ok(object)
+    }
+
+    pub(crate) async fn read_directory_object(
+        &self,
+        object: &ObjectRef,
+        show_hidden: bool,
+        limit: Option<usize>,
+        guidance: &BackendErrorGuidance,
+    ) -> Result<Vec<iris_core_domain::types::list::ListEntry>, String> {
+        object
+            .ensure_operable()
+            .map_err(|error| error.to_string())?;
+        let ObjectKey {
+            backend_id,
+            stable_id,
+        } = &object.key;
+        let adapter = self
+            .registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(backend_id)
+            .ok_or_else(|| format!("Backend is not connected: {backend_id}"))?;
+        let path = &object.display_path;
+        let (_, relative) = self
+            .parse_virtual_display_path(path)
+            .filter(|(id, _)| id == backend_id)
+            .ok_or_else(|| "Invalid backend directory display path".to_owned())?;
+        let dir = ObjectRef {
+            display_path: relative,
+            ..object.clone()
+        };
+        let empty = NegativeCacheKind::EmptyDirectory(stable_id.clone());
+        if self.negative_cache_contains(backend_id, path, empty.clone()) {
             return Ok(Vec::new());
         }
-
-        let dir = self.object_ref_for_display_path(Path::new(path), true)?;
-        let mut snapshot_write =
-            self.begin_directory_snapshot(&resolved.backend_id, &dir.key.stable_id);
+        let mut snapshot_write = self.begin_directory_snapshot(backend_id, stable_id);
         let mut entries = Vec::new();
         let mut cursor = None;
         let mut listed_count = 0usize;
 
         loop {
-            let page = resolved
-                .adapter
+            let page = adapter
                 .list_names(&dir, cursor.clone())
                 .await
                 .map_err(|error| guidance.format_backend(error))?;
@@ -376,13 +470,9 @@ impl AppRuntime {
                 listed_count += 1;
                 let mut entry =
                     iris_core_domain::types::list::ListEntry::from_listed_entry(listed_entry);
-                let full_path = self
-                    .absolute_display_path(&resolved.backend_id, &entry.object_ref.display_path);
-                self.remember_remote_path(
-                    &resolved.backend_id,
-                    &entry.object_ref.display_path,
-                    &entry.object_ref.key.stable_id,
-                );
+                let full_path =
+                    self.absolute_display_path(backend_id, &entry.object_ref.display_path);
+                self.remember_remote_object(&entry.object_ref, &entry.object_ref.display_path);
                 entry.object_ref.display_path = full_path.clone();
                 if !entry.metadata_pending() {
                     metadata_page.push(CachedObject {
@@ -439,13 +529,9 @@ impl AppRuntime {
         }
 
         if listed_count == 0 {
-            self.remember_negative_path(
-                &resolved.backend_id,
-                path,
-                NegativeCacheKind::EmptyDirectory,
-            );
+            self.remember_negative_path(backend_id, path, empty);
         } else {
-            self.clear_negative_path(&resolved.backend_id, path);
+            self.clear_negative_path(backend_id, path);
         }
         if let Some(write) = snapshot_write {
             let _ = self.complete_directory_snapshot(write);
@@ -658,7 +744,8 @@ impl AppRuntime {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .get(&(backend_id.0.clone(), relative_path.clone()))
-                .cloned()
+                .filter(|ids| ids.len() == 1)
+                .and_then(|ids| ids.keys().next().cloned())
             {
                 return stable_id;
             }
@@ -674,13 +761,8 @@ impl AppRuntime {
         mtime: Option<SystemTime>,
         content_type: Option<String>,
     ) {
-        if let Some((backend_id, relative_path)) =
-            self.parse_virtual_display_path(&object.display_path)
-        {
-            self.known_remote_paths
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .insert((backend_id.0, relative_path), object.key.stable_id.clone());
+        if let Some((_, relative_path)) = self.parse_virtual_display_path(&object.display_path) {
+            self.remember_remote_object(object, &relative_path);
         }
 
         let cached = CachedObject {
@@ -723,9 +805,11 @@ impl AppRuntime {
             .upsert_snapshot(&snapshot);
     }
 
-    pub(crate) fn has_recent_complete_directory_snapshot(&self, path: &str) -> bool {
-        let backend_id = self.backend_id_for_path(Path::new(path));
-        let stable_id = self.stable_id_for_path(Path::new(path));
+    pub(crate) fn has_recent_complete_directory_snapshot(&self, key: &ObjectKey) -> bool {
+        let ObjectKey {
+            backend_id,
+            stable_id,
+        } = key;
         if stable_id.0.starts_with("pending:") {
             return false;
         }
@@ -832,10 +916,10 @@ impl AppRuntime {
             let suffix = old_relative_path
                 .strip_prefix(&old_relative)
                 .unwrap_or_default();
-            known.insert(
-                (backend_id.0.clone(), format!("{new_relative}{suffix}")),
-                stable_id,
-            );
+            known
+                .entry((backend_id.0.clone(), format!("{new_relative}{suffix}")))
+                .or_default()
+                .extend(stable_id);
         }
     }
 
@@ -955,7 +1039,7 @@ mod tests {
         assert_eq!(
             local_breadcrumbs(Path::new("/Users/me"))
                 .into_iter()
-                .map(|segment| (segment.name, segment.full_path))
+                .map(|segment| (segment.name, segment.target.display_path().to_owned()))
                 .collect::<Vec<_>>(),
             vec![
                 ("/".to_string(), "/".to_string()),
@@ -971,7 +1055,7 @@ mod tests {
         assert_eq!(
             local_breadcrumbs(Path::new(r"C:\Users"))
                 .into_iter()
-                .map(|segment| (segment.name, segment.full_path))
+                .map(|segment| (segment.name, segment.target.display_path().to_owned()))
                 .collect::<Vec<_>>(),
             vec![
                 ("C:".to_string(), r"C:\".to_string()),
@@ -986,7 +1070,7 @@ mod tests {
         assert_eq!(
             local_breadcrumbs(Path::new(r"C:\"))
                 .into_iter()
-                .map(|segment| (segment.name, segment.full_path))
+                .map(|segment| (segment.name, segment.target.display_path().to_owned()))
                 .collect::<Vec<_>>(),
             vec![("C:".to_string(), r"C:\".to_string())]
         );
@@ -1138,7 +1222,11 @@ mod tests {
             .expect("snapshot generation");
         assert!(runtime.append_directory_snapshot_entries(&write, &entries));
         assert!(runtime.complete_directory_snapshot(write));
-        assert!(runtime.has_recent_complete_directory_snapshot(&root));
+        let key = ObjectKey {
+            backend_id: backend_id.clone(),
+            stable_id: parent_stable_id.clone(),
+        };
+        assert!(runtime.has_recent_complete_directory_snapshot(&key));
 
         let visible = runtime.cached_directory_entries(&root, false);
         assert_eq!(visible.len(), 1);
@@ -1163,7 +1251,7 @@ mod tests {
             .unwrap_or_else(|error| error.into_inner())
             .upsert_snapshot(&snapshot)
             .expect("age snapshot");
-        assert!(!runtime.has_recent_complete_directory_snapshot(&root));
+        assert!(!runtime.has_recent_complete_directory_snapshot(&key));
     }
 
     #[test]
@@ -1197,3 +1285,6 @@ mod tests {
         assert!(candidates.contains(&child));
     }
 }
+
+#[cfg(test)]
+mod duplicate_folders_tests;

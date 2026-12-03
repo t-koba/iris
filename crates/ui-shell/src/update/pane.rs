@@ -1,6 +1,8 @@
 use crate::messages::{Message, PaneMessage};
 use crate::runtime::app_runtime;
-use crate::state::{AppState, PaneLoadState, PaneState, PathSuggestion, SortOrder, ViewMode};
+use crate::state::{
+    AppState, DirectoryTarget, PaneLoadState, PaneState, PathSuggestion, SortOrder, ViewMode,
+};
 use crate::update::file_ops::open_object_task;
 use crate::update::helpers::*;
 use crate::update::metadata_hydration::{
@@ -122,8 +124,7 @@ pub fn handle_pane_message(
         PaneMessage::NavigateTo(index) => {
             if let Some(entry) = state.pane(pane_idx).entry(index) {
                 if entry.is_dir {
-                    let new_path = format!("{}/{}", state.pane(pane_idx).current_path, entry.name);
-                    return navigate_pane_to_path(state, pane_idx, new_path);
+                    return navigate_to_folder(state, pane_idx, entry.object_ref.clone());
                 }
                 state.pane_mut(pane_idx).select_single(index);
             }
@@ -133,35 +134,36 @@ pub fn handle_pane_message(
             return navigate_pane_to_path(state, pane_idx, path);
         }
 
+        PaneMessage::RetryDirectory => return load_current_directory(state, pane_idx),
+
         PaneMessage::NavigateToBreadcrumb(index) => {
             if let Some(segment) = state.pane(pane_idx).breadcrumb_segments.get(index) {
-                let path = segment.full_path.clone();
-                return navigate_pane_to_path(state, pane_idx, path);
+                return navigate_to_target(state, pane_idx, segment.target.clone());
             }
         }
 
-        PaneMessage::DirectoryHeadLoaded { path, entries } => {
-            return apply_directory_entries(state, pane_idx, path, entries, true);
+        PaneMessage::DirectoryHeadLoaded { target, entries } => {
+            return apply_directory_entries(state, pane_idx, target, entries, true);
         }
 
-        PaneMessage::DirectoryLoaded { path, entries } => {
-            return apply_directory_entries(state, pane_idx, path, entries, false);
+        PaneMessage::DirectoryLoaded { target, entries } => {
+            return apply_directory_entries(state, pane_idx, target, entries, false);
         }
 
         PaneMessage::DirectoryBatchLoaded {
-            path,
+            target,
             entries,
             done,
         } => {
-            return apply_directory_entry_batch(state, pane_idx, path, entries, done);
+            return apply_directory_entry_batch(state, pane_idx, target, entries, done);
         }
 
         PaneMessage::MetadataHydrated(updates) => {
             return apply_metadata_hydration(state, pane_idx, updates);
         }
 
-        PaneMessage::DirectoryLoadFailed { path, error } => {
-            if state.pane(pane_idx).current_path != path {
+        PaneMessage::DirectoryLoadFailed { target, error } => {
+            if state.pane(pane_idx).directory_target() != target {
                 return Task::none();
             }
             let pane = state.pane_mut(pane_idx);
@@ -207,16 +209,8 @@ pub fn handle_pane_message(
 
             if is_double_click {
                 if let Some(entry) = state.pane(pane_idx).entry(index) {
-                    if entry.object_ref.ensure_operable().is_err() {
-                        // Surface the normal open error instead of navigating into its alias.
-                        return open_object_task(entry.object_ref.clone());
-                    }
-                    let entry_name = entry.name.clone();
-                    let is_dir = entry.is_dir;
-                    if is_dir {
-                        let new_path =
-                            format!("{}/{}", state.pane(pane_idx).current_path, entry_name);
-                        return navigate_pane_to_path(state, pane_idx, new_path);
+                    if entry.is_dir {
+                        return navigate_to_folder(state, pane_idx, entry.object_ref.clone());
                     }
                     return Task::batch([preview_task, open_object_task(entry.object_ref.clone())]);
                 }
@@ -264,16 +258,9 @@ pub fn handle_pane_message(
         PaneMessage::ActivateFocused => {
             if let Some(index) = state.pane(pane_idx).focused_index {
                 if let Some(entry) = state.pane(pane_idx).entry(index) {
-                    if entry.object_ref.ensure_operable().is_err() {
-                        // Surface the normal open error instead of navigating into its alias.
-                        return open_object_task(entry.object_ref.clone());
-                    }
-                    let entry_name = entry.name.clone();
                     let object_ref = entry.object_ref.clone();
                     if entry.is_dir {
-                        let new_path =
-                            format!("{}/{}", state.pane(pane_idx).current_path, entry_name);
-                        return navigate_pane_to_path(state, pane_idx, new_path);
+                        return navigate_to_folder(state, pane_idx, object_ref);
                     }
                     state.pane_mut(pane_idx).select_single(index);
                     let preview_task = refresh_preview_for_selection(state);
@@ -1058,11 +1045,11 @@ fn format_date_input_from_timestamp(timestamp: i64) -> Option<String> {
 fn apply_directory_entries(
     state: &mut AppState,
     pane_idx: usize,
-    path: String,
+    target: DirectoryTarget,
     entries: Vec<iris_core_domain::types::list::ListEntry>,
     loading_full: bool,
 ) -> Task<Message> {
-    if state.pane(pane_idx).current_path != path {
+    if state.pane(pane_idx).directory_target() != target {
         return Task::none();
     }
 
@@ -1095,11 +1082,11 @@ fn apply_directory_entries(
 fn apply_directory_entry_batch(
     state: &mut AppState,
     pane_idx: usize,
-    path: String,
+    target: DirectoryTarget,
     entries: Vec<iris_core_domain::types::list::ListEntry>,
     done: bool,
 ) -> Task<Message> {
-    if state.pane(pane_idx).current_path != path {
+    if state.pane(pane_idx).directory_target() != target {
         return Task::none();
     }
 
@@ -1206,7 +1193,7 @@ fn collect_entry_path_suggestions(
 
 fn collect_known_path_suggestions(
     input: &str,
-    history: &[String],
+    history: &[DirectoryTarget],
     breadcrumbs: &[crate::state::BreadcrumbSegment],
     suggestions: &mut Vec<PathSuggestion>,
     seen: &mut HashSet<String>,
@@ -1220,7 +1207,8 @@ fn collect_known_path_suggestions(
     for path in history
         .iter()
         .rev()
-        .chain(breadcrumbs.iter().rev().map(|segment| &segment.full_path))
+        .chain(breadcrumbs.iter().rev().map(|segment| &segment.target))
+        .map(DirectoryTarget::display_path)
     {
         let display_path = app_runtime().format_display_path(path);
         if display_path.to_lowercase().starts_with(&query)
@@ -1316,25 +1304,13 @@ fn accept_path_suggestion(state: &mut AppState, pane_idx: usize) {
 }
 
 /// Loads an already canonical right-pane history target without changing its history.
-pub(crate) fn load_pane_1_history_target(state: &mut AppState, canonical: String) -> Task<Message> {
-    state.pane_mut(1).current_path = canonical.clone();
-    reset_pane_directory_state(state, 1);
-    state.pane_mut(1).load_state = PaneLoadState::LoadingInitial;
-    refresh_breadcrumbs(state, 1);
-    load_secondary_directory_task(canonical, state.show_hidden_files)
-}
-
-/// Pane 0 loads progressively, pane 1 loads in full.
-pub(crate) fn navigate_pane_to_path(
-    state: &mut AppState,
-    pane_idx: usize,
-    path: String,
-) -> Task<Message> {
-    if pane_idx == 0 {
-        navigate_to_path(state, path)
+fn navigate_to_folder(state: &mut AppState, pane_idx: usize, object: ObjectRef) -> Task<Message> {
+    if object.ensure_operable().is_err() {
+        return open_object_task(object);
+    }
+    if app_runtime().is_virtual_display_path(&object.display_path) {
+        navigate_to_target(state, pane_idx, DirectoryTarget::Object(object.into()))
     } else {
-        let canonical = pane_display_path(path);
-        state.pane_mut(1).push_to_history(canonical.clone());
-        load_pane_1_history_target(state, canonical)
+        navigate_pane_to_path(state, pane_idx, object.display_path)
     }
 }

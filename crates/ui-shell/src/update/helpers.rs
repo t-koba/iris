@@ -1,7 +1,7 @@
 use crate::i18n::tr;
 use crate::messages::{DirectoryMessage, Message, PaneMessage};
 use crate::runtime::{app_runtime, BackendErrorGuidance, StorageCategory};
-use crate::state::{AppState, PaneLoadState, StorageUsage};
+use crate::state::{AppState, DirectoryTarget, PaneLoadState, StorageUsage};
 use crate::update::preview::clear_preview_state;
 use crate::update::thumbnail::clear_thumbnail_cache;
 use iced::futures::SinkExt;
@@ -51,6 +51,8 @@ pub fn reset_pane_directory_state(state: &mut AppState, pane_idx: usize) {
     pane.selected_indices.clear();
     pane.selection_anchor_path = None;
     pane.focused_index = None;
+    pane.last_click_index = None;
+    pane.last_click_at = None;
     pane.stop_recursive_filter();
     pane.load_state = PaneLoadState::Idle;
     pane.set_filter_query(String::new());
@@ -87,22 +89,75 @@ pub fn pane_display_path(path: String) -> String {
 }
 
 pub fn navigate_to_path(state: &mut AppState, path: String) -> Task<Message> {
-    let canonical = pane_display_path(path);
-
-    state.pane_mut(0).current_path = canonical.clone();
-    reset_directory_state(state);
-    state.pane_mut(0).load_state = PaneLoadState::LoadingInitial;
-    state.pane_mut(0).scroll_y = 0.0;
-    state.pane_mut(0).push_to_history(canonical.clone());
-    refresh_breadcrumbs(state, 0);
-
-    load_directory_progressively(canonical, state.show_hidden_files)
+    navigate_pane_to_path(state, 0, path)
 }
 
-pub fn refresh_breadcrumbs(state: &mut AppState, pane_idx: usize) {
-    let current_path = state.pane(pane_idx).current_path.clone();
-    state.pane_mut(pane_idx).breadcrumb_segments =
-        app_runtime().breadcrumbs_for_display_path(&current_path);
+pub(crate) fn navigate_pane_to_path(
+    state: &mut AppState,
+    pane_idx: usize,
+    path: String,
+) -> Task<Message> {
+    navigate_to_target(state, pane_idx, pane_display_path(path).into())
+}
+
+pub(crate) fn navigate_to_target(
+    state: &mut AppState,
+    pane_idx: usize,
+    target: DirectoryTarget,
+) -> Task<Message> {
+    state.pane_mut(pane_idx).push_to_history(target.clone());
+    load_history_target(state, pane_idx, target)
+}
+
+pub(crate) fn load_history_target(
+    state: &mut AppState,
+    pane_idx: usize,
+    target: DirectoryTarget,
+) -> Task<Message> {
+    if pane_idx == 0 {
+        reset_directory_state(state);
+    } else {
+        reset_pane_directory_state(state, pane_idx);
+    }
+    let pane = state.pane_mut(pane_idx);
+    pane.set_directory_target(target);
+    pane.scroll_y = 0.0;
+    load_current_directory(state, pane_idx)
+}
+
+pub(crate) fn load_current_directory(state: &mut AppState, pane_idx: usize) -> Task<Message> {
+    let pane = state.pane_mut(pane_idx);
+    let mut target = pane.directory_target();
+    if target.display_path().is_empty() {
+        return Task::none();
+    }
+    pane.load_state = PaneLoadState::LoadingInitial;
+    if let DirectoryTarget::Path(path) = &target {
+        if app_runtime().is_virtual_display_path(path) {
+            let resolved = app_runtime().remote_directory_target(path);
+            match resolved {
+                Ok(object) => {
+                    let exact = DirectoryTarget::Object(Arc::new(object));
+                    if let Some(previous) = pane
+                        .history_index
+                        .checked_sub(1)
+                        .and_then(|index| pane.navigation_history.get_mut(index))
+                        .filter(|previous| **previous == target)
+                    {
+                        *previous = exact.clone();
+                    }
+                    pane.set_directory_target(exact.clone());
+                    target = exact;
+                }
+                Err(message) => pane.load_state = PaneLoadState::Failed { message },
+            }
+        }
+    }
+    pane.breadcrumb_segments = app_runtime().breadcrumbs_for_directory(&target);
+    if !pane.load_state.is_loading() {
+        return Task::none();
+    }
+    load_pane_directory(pane_idx, target, state.show_hidden_files)
 }
 
 struct FolderOpenGuidance {
@@ -122,27 +177,27 @@ impl FolderOpenGuidance {
 }
 
 pub(crate) fn read_directory_task(
-    path: String,
+    target: DirectoryTarget,
     show_hidden: bool,
 ) -> impl std::future::Future<Output = Result<Vec<ListEntry>, String>> + Send + 'static {
     let guidance = FolderOpenGuidance::localized();
     let backend_guidance = app_runtime().backend_error_guidance();
-    async move { read_directory_with_guidance(path, show_hidden, &guidance, &backend_guidance).await }
+    async move { read_directory_with_guidance(&target, show_hidden, &guidance, &backend_guidance).await }
 }
 
 async fn read_directory_with_guidance(
-    path: String,
+    target: &DirectoryTarget,
     show_hidden: bool,
     guidance: &FolderOpenGuidance,
     backend_guidance: &BackendErrorGuidance,
 ) -> Result<Vec<ListEntry>, String> {
-    if app_runtime().is_virtual_display_path(&path) {
+    if let DirectoryTarget::Object(object) = target {
         return app_runtime()
-            .read_directory_entries(&path, show_hidden, None, backend_guidance)
+            .read_directory_object(object, show_hidden, None, backend_guidance)
             .await;
     }
 
-    let path = PathBuf::from(&path);
+    let path = PathBuf::from(target.display_path());
     let mut rd = tokio::fs::read_dir(&path)
         .await
         .map_err(|error| folder_open_error(&error, guidance))?;
@@ -648,22 +703,35 @@ async fn build_local_l0_entry_safe(
     }
 }
 
-pub fn load_directory_progressively(path: String, show_hidden: bool) -> Task<Message> {
-    use crate::messages::PaneMessage;
+fn load_pane_directory(
+    pane_idx: usize,
+    target: DirectoryTarget,
+    show_hidden: bool,
+) -> Task<Message> {
+    let folder_open_guidance = FolderOpenGuidance::localized();
     let backend_guidance = app_runtime().backend_error_guidance();
     Task::run(
         stream::channel::<Message>(
             2,
             move |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
-                let cached_entries = app_runtime().cached_directory_entries(&path, show_hidden);
-                let recent_complete_snapshot = app_runtime().is_virtual_display_path(&path)
-                    && app_runtime().has_recent_complete_directory_snapshot(&path);
-                if !cached_entries.is_empty()
+                let runtime = app_runtime();
+                let path = target.display_path();
+                let (cached_entries, recent_complete_snapshot) = match &target {
+                    DirectoryTarget::Object(object) => (
+                        runtime.cached_entries_for_key(&object.key, show_hidden),
+                        runtime.has_recent_complete_directory_snapshot(&object.key),
+                    ),
+                    DirectoryTarget::Path(path) => {
+                        (runtime.cached_directory_entries(path, show_hidden), false)
+                    }
+                };
+                if !recent_complete_snapshot
+                    && !cached_entries.is_empty()
                     && output
                         .send(Message::Pane(
-                            0,
+                            pane_idx,
                             PaneMessage::DirectoryHeadLoaded {
-                                path: path.clone(),
+                                target: target.clone(),
                                 entries: cached_entries.clone(),
                             },
                         ))
@@ -673,70 +741,51 @@ pub fn load_directory_progressively(path: String, show_hidden: bool) -> Task<Mes
                     return;
                 }
 
-                if app_runtime().is_virtual_display_path(&path) {
-                    if recent_complete_snapshot {
-                        let _ = output
-                            .send(
-                                DirectoryMessage::Polled {
-                                    path: path.clone(),
-                                    entries: cached_entries,
-                                }
-                                .into(),
-                            )
-                            .await;
-                        return;
-                    }
-
-                    match app_runtime()
-                        .read_directory_entries(&path, show_hidden, None, &backend_guidance)
+                if pane_idx != 0 || matches!(&target, DirectoryTarget::Object(_)) {
+                    let result = if recent_complete_snapshot {
+                        Ok(cached_entries)
+                    } else {
+                        read_directory_with_guidance(
+                            &target,
+                            show_hidden,
+                            &folder_open_guidance,
+                            &backend_guidance,
+                        )
                         .await
-                    {
-                        Ok(entries) => {
-                            if !entries.is_empty()
-                                && output
-                                    .send(Message::Pane(
-                                        0,
-                                        PaneMessage::DirectoryHeadLoaded {
-                                            path: path.clone(),
-                                            entries: entries
-                                                [..entries.len().min(DIRECTORY_HEAD_LIMIT)]
-                                                .to_vec(),
-                                        },
-                                    ))
-                                    .await
-                                    .is_err()
-                            {
-                                return;
-                            }
-
-                            let _ = output
-                                .send(DirectoryMessage::Polled { path, entries }.into())
-                                .await;
-                            return;
-                        }
-                        Err(error) => {
-                            let _ = output
-                                .send(
-                                    DirectoryMessage::LoadFailed {
-                                        path: path.clone(),
-                                        error: error.to_string(),
-                                    }
-                                    .into(),
-                                )
-                                .await;
+                    };
+                    if let Ok(entries) = &result {
+                        if pane_idx == 0
+                            && !recent_complete_snapshot
+                            && !entries.is_empty()
+                            && output
+                                .send(Message::Pane(
+                                    pane_idx,
+                                    PaneMessage::DirectoryHeadLoaded {
+                                        target: target.clone(),
+                                        entries: entries[..entries.len().min(DIRECTORY_HEAD_LIMIT)]
+                                            .to_vec(),
+                                    },
+                                ))
+                                .await
+                                .is_err()
+                        {
                             return;
                         }
                     }
+                    let _ = output
+                        .send(directory_result_message(pane_idx, target, result))
+                        .await;
+                    return;
                 }
 
-                let local_path = PathBuf::from(&path);
+                let local_path = PathBuf::from(path);
                 let mut rd = match tokio::fs::read_dir(&local_path).await {
                     Ok(rd) => rd,
                     Err(error) => {
                         let _ = output
                             .send(
                                 DirectoryMessage::LoadFailed {
-                                    path: path.clone(),
+                                    target: target.clone(),
                                     error: format!("{}: {}", local_path.display(), error),
                                 }
                                 .into(),
@@ -748,7 +797,7 @@ pub fn load_directory_progressively(path: String, show_hidden: bool) -> Task<Mes
 
                 let backend_id = app_runtime().backend_id_for_path(&local_path);
                 let parent_stable_id = app_runtime().stable_id_for_path(&local_path);
-                let mut snapshot_write = app_runtime().begin_directory_snapshot_for_path(&path);
+                let mut snapshot_write = app_runtime().begin_directory_snapshot_for_path(path);
                 let mut snapshot_batch = Vec::with_capacity(DIRECTORY_BATCH_LIMIT);
                 let mut batch = Vec::with_capacity(DIRECTORY_HEAD_LIMIT);
                 let mut head_sent = false;
@@ -759,7 +808,7 @@ pub fn load_directory_progressively(path: String, show_hidden: bool) -> Task<Mes
                             let _ = output
                                 .send(
                                     DirectoryMessage::LoadFailed {
-                                        path: path.clone(),
+                                        target: target.clone(),
                                         error: error.to_string(),
                                     }
                                     .into(),
@@ -802,7 +851,7 @@ pub fn load_directory_progressively(path: String, show_hidden: bool) -> Task<Mes
                             Message::Pane(
                                 0,
                                 PaneMessage::DirectoryBatchLoaded {
-                                    path: path.clone(),
+                                    target: target.clone(),
                                     entries,
                                     done: false,
                                 },
@@ -812,7 +861,7 @@ pub fn load_directory_progressively(path: String, show_hidden: bool) -> Task<Mes
                             Message::Pane(
                                 0,
                                 PaneMessage::DirectoryHeadLoaded {
-                                    path: path.clone(),
+                                    target: target.clone(),
                                     entries,
                                 },
                             )
@@ -841,7 +890,7 @@ pub fn load_directory_progressively(path: String, show_hidden: bool) -> Task<Mes
                         Message::Pane(
                             0,
                             PaneMessage::DirectoryBatchLoaded {
-                                path: path.clone(),
+                                target: target.clone(),
                                 entries,
                                 done: false,
                             },
@@ -850,7 +899,7 @@ pub fn load_directory_progressively(path: String, show_hidden: bool) -> Task<Mes
                         Message::Pane(
                             0,
                             PaneMessage::DirectoryHeadLoaded {
-                                path: path.clone(),
+                                target: target.clone(),
                                 entries,
                             },
                         )
@@ -864,7 +913,7 @@ pub fn load_directory_progressively(path: String, show_hidden: bool) -> Task<Mes
                     .send(Message::Pane(
                         0,
                         PaneMessage::DirectoryBatchLoaded {
-                            path,
+                            target,
                             entries: Vec::new(),
                             done: true,
                         },
@@ -876,70 +925,31 @@ pub fn load_directory_progressively(path: String, show_hidden: bool) -> Task<Mes
     )
 }
 
-pub fn load_secondary_directory_task(path: String, show_hidden: bool) -> Task<Message> {
-    use crate::messages::PaneMessage;
-    let folder_open_guidance = FolderOpenGuidance::localized();
-    let backend_guidance = app_runtime().backend_error_guidance();
-    Task::run(
-        stream::channel::<Message>(
-            2,
-            move |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
-                let cached_entries = app_runtime().cached_directory_entries(&path, show_hidden);
-                let recent_complete_snapshot = app_runtime().is_virtual_display_path(&path)
-                    && app_runtime().has_recent_complete_directory_snapshot(&path);
-                if recent_complete_snapshot {
-                    let _ = output
-                        .send(Message::Pane(
-                            1,
-                            PaneMessage::DirectoryLoaded {
-                                path,
-                                entries: cached_entries,
-                            },
-                        ))
-                        .await;
-                    return;
-                }
-                if !cached_entries.is_empty()
-                    && output
-                        .send(Message::Pane(
-                            1,
-                            PaneMessage::DirectoryLoaded {
-                                path: path.clone(),
-                                entries: cached_entries,
-                            },
-                        ))
-                        .await
-                        .is_err()
-                {
-                    return;
-                }
-                let message = match read_directory_with_guidance(
-                    path.clone(),
-                    show_hidden,
-                    &folder_open_guidance,
-                    &backend_guidance,
-                )
-                .await
-                {
-                    Ok(entries) => Message::Pane(
-                        1,
-                        PaneMessage::DirectoryLoaded {
-                            path: path.clone(),
-                            entries,
-                        },
-                    ),
-                    Err(error) => Message::Pane(
-                        1,
-                        PaneMessage::DirectoryLoadFailed {
-                            path: path.clone(),
-                            error,
-                        },
-                    ),
-                };
-                let _ = output.send(message).await;
-            },
-        ),
-        |message| message,
+fn directory_result_message(
+    pane_idx: usize,
+    target: DirectoryTarget,
+    result: Result<Vec<ListEntry>, String>,
+) -> Message {
+    match result {
+        Ok(entries) if pane_idx == 0 => DirectoryMessage::Polled { target, entries }.into(),
+        Ok(entries) => Message::Pane(pane_idx, PaneMessage::DirectoryLoaded { target, entries }),
+        Err(error) if pane_idx == 0 => DirectoryMessage::LoadFailed { target, error }.into(),
+        Err(error) => Message::Pane(pane_idx, PaneMessage::DirectoryLoadFailed { target, error }),
+    }
+}
+
+pub(crate) fn refresh_directory_task(state: &mut AppState, pane_idx: usize) -> Task<Message> {
+    let target = state.pane(pane_idx).directory_target();
+    // A failed virtual path has no exact object yet. Retry resolution (including the
+    // ambiguity check) instead of sending its display path to the native loader.
+    if let DirectoryTarget::Path(path) = &target {
+        if app_runtime().is_virtual_display_path(path) {
+            return load_current_directory(state, pane_idx);
+        }
+    }
+    Task::perform(
+        read_directory_task(target.clone(), state.show_hidden_files),
+        move |result| directory_result_message(pane_idx, target, result),
     )
 }
 
@@ -1083,7 +1093,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let missing = temp.path().join("gone");
 
-        let error = read_directory_task(missing.to_string_lossy().into_owned(), false)
+        let error = read_directory_task(missing.to_string_lossy().into_owned().into(), false)
             .await
             .expect_err("missing folder");
 
@@ -1138,7 +1148,7 @@ mod tests {
         for (ui_locale, worker_locale) in [("en", "ja"), ("ja", "en")] {
             crate::i18n::initialize(Some(ui_locale));
             let expected = tr("folder-error-not-found");
-            let future = read_directory_task(missing.to_string_lossy().into_owned(), false);
+            let future = read_directory_task(missing.to_string_lossy().into_owned().into(), false);
             let error = std::thread::spawn(move || {
                 crate::i18n::initialize(Some(worker_locale));
                 tokio::runtime::Builder::new_current_thread()
@@ -1184,7 +1194,7 @@ mod tests {
         std::fs::write(temp.path().join(".hidden.txt"), b"hidden").expect("hidden file");
         let root = temp.path().to_string_lossy().to_string();
 
-        let visible = read_directory_task(root.clone(), false)
+        let visible = read_directory_task(root.clone().into(), false)
             .await
             .expect("read directory");
         assert_eq!(visible.len(), 1);
@@ -1206,7 +1216,7 @@ mod tests {
                         \u{30d5}\u{30a1}\u{30a4}\u{30eb}\u{540d}.txt";
         std::fs::File::create(temp.path().join(cjk_name)).expect("create CJK fixture");
 
-        let entries = read_directory_task(temp.path().to_string_lossy().to_string(), false)
+        let entries = read_directory_task(temp.path().to_string_lossy().into_owned().into(), false)
             .await
             .expect("read directory");
 

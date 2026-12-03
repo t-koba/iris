@@ -409,7 +409,7 @@ impl AppRuntime {
         if self.negative_cache_contains(
             &resolved.backend_id,
             &dir.display_path,
-            NegativeCacheKind::EmptyDirectory,
+            NegativeCacheKind::EmptyDirectory(dir.key.stable_id.clone()),
         ) {
             return Ok(Vec::new());
         }
@@ -444,11 +444,7 @@ impl AppRuntime {
                     .map_err(|error| error.to_string())?;
                 for listed_entry in page.entries {
                     let mut entry = ListEntry::from_listed_entry(listed_entry);
-                    self.remember_remote_path(
-                        &resolved.backend_id,
-                        &entry.object_ref.display_path,
-                        &entry.object_ref.key.stable_id,
-                    );
+                    self.remember_remote_object(&entry.object_ref, &entry.object_ref.display_path);
                     entry.object_ref.display_path = self.absolute_display_path(
                         &resolved.backend_id,
                         &entry.object_ref.display_path,
@@ -466,7 +462,7 @@ impl AppRuntime {
             self.remember_negative_path(
                 &resolved.backend_id,
                 &dir.display_path,
-                NegativeCacheKind::EmptyDirectory,
+                NegativeCacheKind::EmptyDirectory(dir.key.stable_id.clone()),
             );
         } else {
             self.clear_negative_path(&resolved.backend_id, &dir.display_path);
@@ -584,7 +580,7 @@ mod tests {
         let runtime = app_runtime();
         let root = temp.path().to_str().unwrap();
         // Exercise the progressive L0 listing and its persistent directory snapshot.
-        let entries = crate::update::helpers::read_directory_task(root.into(), true)
+        let entries = crate::update::helpers::read_directory_task(root.to_owned().into(), true)
             .await
             .unwrap();
         let cached = runtime.cached_directory_entries(root, true);

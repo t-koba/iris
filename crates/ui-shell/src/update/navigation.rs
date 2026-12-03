@@ -3,41 +3,27 @@ use crate::messages::NavigationMessage;
 
 pub fn handle(state: &mut AppState, message: NavigationMessage) -> Task<Message> {
     match message {
-        NavigationMessage::Back => {
+        NavigationMessage::Back | NavigationMessage::Forward => {
             let pi = state.active_pane;
-            if let Some(path) = state.pane_mut(pi).go_back() {
-                if pi == 0 {
-                    state.pane_mut(0).current_path = path.clone();
-                    reset_directory_state(state);
-                    state.pane_mut(0).scroll_y = 0.0;
-                    refresh_breadcrumbs(state, 0);
-                    return load_directory_progressively(path, state.show_hidden_files);
-                }
-                return pane::load_pane_1_history_target(state, path);
-            }
-        }
-        NavigationMessage::Forward => {
-            let pi = state.active_pane;
-            if let Some(path) = state.pane_mut(pi).go_forward() {
-                if pi == 0 {
-                    state.pane_mut(0).current_path = path.clone();
-                    reset_directory_state(state);
-                    state.pane_mut(0).scroll_y = 0.0;
-                    refresh_breadcrumbs(state, 0);
-                    return load_directory_progressively(path, state.show_hidden_files);
-                }
-                return pane::load_pane_1_history_target(state, path);
+            let pane = state.pane_mut(pi);
+            let target = if matches!(message, NavigationMessage::Back) {
+                pane.go_back()
+            } else {
+                pane.go_forward()
+            };
+            if let Some(target) = target {
+                return load_history_target(state, pi, target);
             }
         }
         NavigationMessage::Up => {
             let pi = state.active_pane;
-            let current = state.pane(pi).current_path.clone();
-            if let Some(parent) = Path::new(&current).parent() {
-                let parent_str = parent.to_string_lossy().to_string();
-                if pi == 0 {
-                    return navigate_to_path(state, parent_str);
+            let pane = state.pane(pi);
+            if app_runtime().is_virtual_display_path(&pane.current_path) {
+                if let Some(parent) = pane.breadcrumb_segments.iter().rev().nth(1) {
+                    return navigate_to_target(state, pi, parent.target.clone());
                 }
-                return Task::done(Message::Pane(1, PaneMessage::NavigateToPath(parent_str)));
+            } else if let Some(parent) = Path::new(&pane.current_path).parent() {
+                return navigate_pane_to_path(state, pi, parent.to_string_lossy().into_owned());
             }
         }
         NavigationMessage::EditPath { pane: target_pane } => {

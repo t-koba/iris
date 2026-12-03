@@ -302,12 +302,9 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
         Message::ToggleDualPane => {
             state.dual_pane_enabled = !state.dual_pane_enabled;
             if state.dual_pane_enabled && state.pane(1).current_path.is_empty() {
-                let path = state.pane(0).current_path.clone();
-                state.pane_mut(1).current_path = path.clone();
-                state.pane_mut(1).push_to_history(path.clone());
-                refresh_breadcrumbs(state, 1);
+                let target = state.pane(0).directory_target();
                 return Task::batch([
-                    load_secondary_directory_task(path, state.show_hidden_files),
+                    navigate_to_target(state, 1, target),
                     Task::done(Message::SaveLayoutConfig),
                 ]);
             }
@@ -469,42 +466,10 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             } else {
                 Task::none()
             };
-            if restored_tabs {
-                refresh_breadcrumbs(state, 0);
-                refresh_breadcrumbs(state, 1);
-                let primary_path = state.pane(0).current_path.clone();
-                let secondary_path = state.pane(1).current_path.clone();
-                let primary_task = if primary_path.is_empty() {
-                    Task::none()
-                } else {
-                    state.pane_mut(0).load_state = PaneLoadState::LoadingInitial;
-                    load_directory_progressively(primary_path, state.show_hidden_files)
-                };
-                let secondary_task = if secondary_path.is_empty() {
-                    Task::none()
-                } else {
-                    state.pane_mut(1).load_state = PaneLoadState::LoadingInitial;
-                    load_secondary_directory_task(secondary_path, state.show_hidden_files)
-                };
-                return Task::batch([preview_task, window_task, primary_task, secondary_task]);
-            }
-            // The start-up listings were read before the saved hidden-files setting was known.
             let mut tasks = vec![preview_task, window_task];
-            if hidden_files_changed {
-                let primary_path = state.pane(0).current_path.clone();
-                let secondary_path = state.pane(1).current_path.clone();
-                if !primary_path.is_empty() {
-                    tasks.push(load_directory_progressively(
-                        primary_path,
-                        state.show_hidden_files,
-                    ));
-                }
-                if !secondary_path.is_empty() {
-                    tasks.push(load_secondary_directory_task(
-                        secondary_path,
-                        state.show_hidden_files,
-                    ));
-                }
+            // Start-up listings were read before the saved hidden-files setting was known.
+            if restored_tabs || hidden_files_changed {
+                tasks.extend((0..2).map(|pane_idx| load_current_directory(state, pane_idx)));
             }
             return Task::batch(tasks);
         }

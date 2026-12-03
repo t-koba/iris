@@ -502,7 +502,10 @@ fn sample_pane(current_path: &str, history: &[&str], entries: Vec<ListEntry>) ->
     pane.current_path = current_path.into();
     pane.replace_entries(entries);
     pane.load_state = iris_ui_shell::state::PaneLoadState::Loaded;
-    pane.navigation_history = history.iter().map(|path| (*path).to_string()).collect();
+    pane.navigation_history = history
+        .iter()
+        .map(|path| (*path).to_string().into())
+        .collect();
     pane.history_index = pane.navigation_history.len();
     pane.breadcrumb_segments =
         iris_ui_shell::state::local_breadcrumbs(std::path::Path::new(&pane.current_path));
@@ -519,7 +522,11 @@ fn pane_snapshot(pane: &PaneState) -> PaneSnapshot {
             .collect(),
         selected_names: pane.selected_names(),
         focused_index: pane.focused_index,
-        history: pane.navigation_history.clone(),
+        history: pane
+            .navigation_history
+            .iter()
+            .map(|target| target.display_path().to_owned())
+            .collect(),
         history_index: pane.history_index,
         view_mode: format!("{:?}", pane.view_mode),
         sort_key: pane.sort_key.to_string(),

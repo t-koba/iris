@@ -22,8 +22,7 @@ use crate::config::LayoutConfig;
 use crate::i18n::tr;
 use crate::input::dnd::{DndState, DndTarget};
 use crate::messages::{
-    AppMenuCommand, DirectoryMessage, Message, NavigationMessage, PaneMessage, SettingsMessage,
-    SidebarMessage,
+    AppMenuCommand, Message, NavigationMessage, PaneMessage, SettingsMessage, SidebarMessage,
 };
 use crate::runtime::app_runtime;
 use crate::state::{
@@ -250,10 +249,12 @@ fn dispatch(state: &mut AppState, message: Message) -> Task<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::messages::DirectoryMessage;
     use crate::runtime::{
         install_cancel_after_destination_write, install_post_resolution_pause, remove_pause_hook,
         TransferFailure, TransferWriteOutcome,
     };
+    use crate::state::DirectoryTarget;
     use crate::test_support::local_entry;
 
     use iris_core_domain::types::transfer::{JobId, TaskState};
@@ -269,7 +270,9 @@ mod tests {
         state.active_pane = 1;
         {
             let pane = state.pane_mut(1);
-            pane.navigation_history = vec!["/a".into(), "/b".into(), "/c".into()];
+            pane.navigation_history = ["/a", "/b", "/c"]
+                .map(|path| DirectoryTarget::Path(path.into()))
+                .to_vec();
             pane.history_index = 3;
             pane.current_path = "/c".into();
         }
@@ -284,7 +287,10 @@ mod tests {
             let pane = state.pane(1);
             assert_eq!(pane.current_path, expected_path);
             assert_eq!(pane.history_index, expected_index);
-            assert_eq!(pane.navigation_history, vec!["/a", "/b", "/c"]);
+            assert_eq!(
+                pane.navigation_history,
+                ["/a", "/b", "/c"].map(|path| DirectoryTarget::Path(path.into()))
+            );
         }
 
         let _ = update(&mut state, Message::Navigation(NavigationMessage::Back));
@@ -293,7 +299,10 @@ mod tests {
             Message::Pane(1, PaneMessage::NavigateToPath("/d".into())),
         );
         assert_eq!(state.pane(1).current_path, "/d");
-        assert_eq!(state.pane(1).navigation_history, vec!["/a", "/b", "/d"]);
+        assert_eq!(
+            state.pane(1).navigation_history,
+            ["/a", "/b", "/d"].map(|path| DirectoryTarget::Path(path.into()))
+        );
         assert_eq!(state.pane(1).history_index, 3);
     }
 
@@ -356,7 +365,11 @@ mod tests {
 
         let _ = update(
             &mut state,
-            DirectoryMessage::Polled { path, entries }.into(),
+            DirectoryMessage::Polled {
+                target: path.into(),
+                entries,
+            }
+            .into(),
         );
 
         assert_eq!(state.pane(0).load_state, PaneLoadState::Loaded);
@@ -371,7 +384,7 @@ mod tests {
         let _ = update(
             &mut state,
             DirectoryMessage::LoadFailed {
-                path: "/tmp/missing".to_string(),
+                target: "/tmp/missing".to_string().into(),
                 error: "not found".to_string(),
             }
             .into(),
@@ -389,7 +402,7 @@ mod tests {
         let _ = update(
             &mut state,
             DirectoryMessage::Polled {
-                path: "/tmp/old".to_string(),
+                target: "/tmp/old".to_string().into(),
                 entries: vec![local_entry("/tmp/old/alpha.txt", false)],
             }
             .into(),
@@ -416,7 +429,7 @@ mod tests {
         let _ = update(
             &mut state,
             DirectoryMessage::Polled {
-                path,
+                target: path.into(),
                 entries: vec![
                     local_entry("/tmp/current/bravo.txt", false),
                     local_entry("/tmp/current/charlie.txt", false),
@@ -444,7 +457,7 @@ mod tests {
             Message::Pane(
                 1,
                 PaneMessage::DirectoryLoaded {
-                    path: "/tmp/old".to_string(),
+                    target: "/tmp/old".to_string().into(),
                     entries: vec![local_entry("/tmp/old/alpha.txt", false)],
                 },
             ),
@@ -465,7 +478,7 @@ mod tests {
             Message::Pane(
                 0,
                 PaneMessage::DirectoryHeadLoaded {
-                    path: path.clone(),
+                    target: path.clone().into(),
                     entries: vec![local_entry("/tmp/current/beta.txt", false)],
                 },
             ),
@@ -475,7 +488,7 @@ mod tests {
             Message::Pane(
                 0,
                 PaneMessage::DirectoryBatchLoaded {
-                    path,
+                    target: path.into(),
                     entries: vec![local_entry("/tmp/current/alpha.txt", false)],
                     done: true,
                 },
@@ -504,7 +517,7 @@ mod tests {
             Message::Pane(
                 0,
                 PaneMessage::DirectoryBatchLoaded {
-                    path: "/tmp/old".to_string(),
+                    target: "/tmp/old".to_string().into(),
                     entries: vec![local_entry("/tmp/old/alpha.txt", false)],
                     done: true,
                 },

@@ -16,31 +16,13 @@ fn external_dnd_target(state: &AppState) -> Option<DndTarget> {
 
 /// Re-reads the folder shown in `pane_index`, keeping the current listing on screen meanwhile.
 fn refresh_pane(state: &mut AppState, pane_index: usize) -> Task<Message> {
-    let path = state.pane(pane_index).current_path.clone();
     let load_state = if state.pane(pane_index).entries.is_empty() {
         PaneLoadState::LoadingInitial
     } else {
         PaneLoadState::LoadingMore
     };
     state.pane_mut(pane_index).load_state = load_state;
-    let show_hidden = state.show_hidden_files;
-    if pane_index == 0 {
-        return Task::perform(
-            read_directory_task(path.clone(), show_hidden),
-            move |result| match result {
-                Ok(entries) => DirectoryMessage::Polled { path, entries }.into(),
-                Err(error) => DirectoryMessage::LoadFailed { path, error }.into(),
-            },
-        );
-    }
-
-    Task::perform(
-        read_directory_task(path.clone(), show_hidden),
-        move |result| match result {
-            Ok(entries) => Message::Pane(1, PaneMessage::DirectoryLoaded { path, entries }),
-            Err(error) => Message::Pane(1, PaneMessage::DirectoryLoadFailed { path, error }),
-        },
-    )
+    refresh_directory_task(state, pane_index)
 }
 
 fn list_column_resized_width(kind: ListColumnKind, value: f32) -> f32 {

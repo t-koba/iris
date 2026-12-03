@@ -1,4 +1,4 @@
-use crate::state::{EntryIndex, SortKey, ViewMode};
+use crate::state::{DirectoryTarget, EntryIndex, SortKey, ViewMode};
 use iris_core_domain::types::list::ListEntry;
 use iris_core_domain::types::metadata::MetadataResult;
 use iris_core_domain::types::object::ObjectRef;
@@ -14,26 +14,27 @@ pub struct EntryMetadataUpdate {
 pub enum PaneMessage {
     NavigateTo(EntryIndex),
     NavigateToPath(String),
+    RetryDirectory,
     NavigateToBreadcrumb(usize),
     DirectoryLoaded {
-        path: String,
+        target: DirectoryTarget,
         entries: Vec<ListEntry>,
     },
     /// First batch of a progressive load.
     DirectoryHeadLoaded {
-        path: String,
+        target: DirectoryTarget,
         entries: Vec<ListEntry>,
     },
     /// Following batches of a progressive load.
     DirectoryBatchLoaded {
-        path: String,
+        target: DirectoryTarget,
         entries: Vec<ListEntry>,
         done: bool,
     },
     /// Lazy metadata for the visible range.
     MetadataHydrated(Vec<EntryMetadataUpdate>),
     DirectoryLoadFailed {
-        path: String,
+        target: DirectoryTarget,
         error: String,
     },
     SelectItem(EntryIndex),

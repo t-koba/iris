@@ -1,8 +1,6 @@
 use crate::messages::{Message, TabMessage};
 use crate::state::{AppState, TabDragState};
-use crate::update::helpers::{
-    load_directory_progressively, load_secondary_directory_task, refresh_breadcrumbs,
-};
+use crate::update::helpers::load_current_directory;
 use crate::update::preview::refresh_preview_for_selection;
 use iced::Task;
 
@@ -123,22 +121,12 @@ pub fn finish_tab_drag(state: &mut AppState) -> Task<Message> {
 }
 
 fn reload_active_tab(state: &mut AppState, pane: usize) -> Task<Message> {
-    refresh_breadcrumbs(state, pane);
     let preview_task = if state.active_pane == pane {
         refresh_preview_for_selection(state)
     } else {
         Task::none()
     };
 
-    let path = state.pane(pane).current_path.clone();
-    if path.is_empty() {
-        return preview_task;
-    }
-
-    let load_task = if pane == 0 {
-        load_directory_progressively(path, state.show_hidden_files)
-    } else {
-        load_secondary_directory_task(path, state.show_hidden_files)
-    };
+    let load_task = load_current_directory(state, pane);
     Task::batch([preview_task, load_task])
 }

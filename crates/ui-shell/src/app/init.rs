@@ -1,8 +1,8 @@
 use crate::i18n::tr;
 use crate::messages::{DirectoryMessage, Message};
 use crate::runtime::{app_runtime, CloudSidebarLocation};
-use crate::state::{AppState, PaneLoadState, SidebarGroup, SidebarGroupKind, SidebarItem};
-use crate::update::helpers::{load_directory_progressively, refresh_breadcrumbs};
+use crate::state::{AppState, SidebarGroup, SidebarGroupKind, SidebarItem};
+use crate::update::helpers::navigate_to_target;
 use iced::Task;
 use std::path::PathBuf;
 
@@ -18,14 +18,10 @@ pub fn init() -> (AppState, Task<Message>) {
 
     let mut state = AppState::default();
     state.launched_with_path = launch_path.is_some();
-    state.pane_mut(0).current_path = path_str.clone();
-    state.pane_mut(0).load_state = PaneLoadState::LoadingInitial;
     state.sidebar_visible = true;
     state.sidebar_groups = init_sidebar_groups();
-    state.pane_mut(0).push_to_history(path_str.clone());
-    refresh_breadcrumbs(&mut state, 0);
 
-    let dir_task = load_directory_progressively(path_str, state.show_hidden_files);
+    let dir_task = navigate_to_target(&mut state, 0, path_str.into());
     let config_task = Task::perform(crate::config::load_config(), Message::LayoutConfigLoaded);
     let restore_jobs_task = Task::perform(async move { app_runtime().restore_jobs() }, |jobs| {
         DirectoryMessage::RestoredJobsLoaded(jobs).into()

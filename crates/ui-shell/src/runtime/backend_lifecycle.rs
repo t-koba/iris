@@ -817,13 +817,37 @@ impl AppRuntime {
         relative_path: &str,
         stable_id: &StableId,
     ) {
-        self.known_remote_paths
+        self.remember_remote_identity(backend_id, relative_path, stable_id, None);
+    }
+
+    pub(super) fn remember_remote_object(&self, object: &ObjectRef, relative_path: &str) {
+        self.remember_remote_identity(
+            &object.key.backend_id,
+            relative_path,
+            &object.key.stable_id,
+            object.parent_stable_id.as_ref(),
+        );
+    }
+
+    fn remember_remote_identity(
+        &self,
+        backend_id: &BackendId,
+        relative_path: &str,
+        stable_id: &StableId,
+        parent: Option<&StableId>,
+    ) {
+        let mut known = self
+            .known_remote_paths
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(
-                (backend_id.0.clone(), relative_path.to_string()),
-                stable_id.clone(),
-            );
+            .unwrap_or_else(|error| error.into_inner());
+        let remembered_parent = known
+            .entry((backend_id.0.clone(), relative_path.to_owned()))
+            .or_default()
+            .entry(stable_id.clone())
+            .or_default();
+        if let Some(parent) = parent {
+            *remembered_parent = Some(parent.clone());
+        }
     }
 }
 

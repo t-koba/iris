@@ -290,6 +290,9 @@ struct TrackedThumbnailTask {
     cancel_token: CancellationToken,
 }
 
+// Each backend-relative path retains every observed ID, with its parent when known.
+type KnownRemotePaths = HashMap<(String, String), HashMap<StableId, Option<StableId>>>;
+
 pub struct AppRuntime {
     event_bus: Arc<EventBus>,
     registry: Mutex<BackendRegistry>,
@@ -311,7 +314,7 @@ pub struct AppRuntime {
     cache_encryption_policy: Mutex<CacheEncryptionPolicy>,
     thumbnail_tasks: Mutex<HashMap<String, TrackedThumbnailTask>>,
     thumbnail_cache_writes: AtomicU64,
-    known_remote_paths: Mutex<HashMap<(String, String), StableId>>,
+    known_remote_paths: Mutex<KnownRemotePaths>,
     negative_path_cache: Mutex<NegativePathCache>,
     /// User-configured remote transfer mappings (SMB/NFS mount -> SSH/rsync).
     remote_transport_mappings: Mutex<Vec<crate::remote_transport::RemoteTransportMapping>>,

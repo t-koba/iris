@@ -364,8 +364,7 @@ fn view_list_entry<'a>(context: ListEntryViewContext<'a, '_>) -> Element<'a, Mes
     } else if entry.is_dir && pane_idx == 0 {
         Some(Message::Pane(pane_idx, PaneMessage::SelectItem(index)))
     } else if entry.is_dir {
-        let path = entry.object_ref.display_path.clone();
-        Some(Message::Pane(pane_idx, PaneMessage::NavigateToPath(path)))
+        Some(Message::Pane(pane_idx, PaneMessage::NavigateTo(index)))
     } else {
         Some(Message::Pane(pane_idx, PaneMessage::SelectItem(index)))
     };
@@ -713,8 +712,7 @@ fn build_grid_rows(
                 let press_msg = if pane_idx == 0 {
                     Message::Pane(pane_idx, PaneMessage::SelectItem(index))
                 } else {
-                    let path = entry.object_ref.display_path.clone();
-                    Message::Pane(pane_idx, PaneMessage::NavigateToPath(path))
+                    Message::Pane(pane_idx, PaneMessage::NavigateTo(index))
                 };
 
                 let display_name = if entry.name.chars().count() > 16 {
@@ -1025,11 +1023,9 @@ mod tests {
 
     #[test]
     fn list_window_keeps_only_visible_rows_with_overscan() {
-        let mut pane = PaneState {
-            viewport_height: 340.0,
-            scroll_y: LIST_HEADER_HEIGHT + LIST_ROW_HEIGHT * 100.0,
-            ..PaneState::default()
-        };
+        let mut pane = PaneState::default();
+        pane.viewport_height = 340.0;
+        pane.scroll_y = LIST_HEADER_HEIGHT + LIST_ROW_HEIGHT * 100.0;
         pane.visible_list_row_offsets = (0..=1_000)
             .map(|position| position as f32 * LIST_ROW_HEIGHT)
             .collect();

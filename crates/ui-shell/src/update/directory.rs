@@ -8,8 +8,8 @@ pub fn handle(state: &mut AppState, message: DirectoryMessage) -> Task<Message> 
         DirectoryMessage::RefreshRequested { pane_idx, path } => {
             return schedule_directory_refresh(state, pane_idx, path);
         }
-        DirectoryMessage::Polled { path, entries } => {
-            if state.pane(0).current_path != path {
+        DirectoryMessage::Polled { target, entries } => {
+            if state.pane(0).directory_target() != target {
                 return Task::none();
             }
 
@@ -65,8 +65,8 @@ pub fn handle(state: &mut AppState, message: DirectoryMessage) -> Task<Message> 
             state.pane_mut(0).load_state = PaneLoadState::Loaded;
             return schedule_visible_metadata_hydration(state, 0);
         }
-        DirectoryMessage::LoadFailed { path, error } => {
-            if state.pane(0).current_path == path {
+        DirectoryMessage::LoadFailed { target, error } => {
+            if state.pane(0).directory_target() == target {
                 state.pane_mut(0).load_state = PaneLoadState::Failed { message: error };
             }
         }
@@ -102,7 +102,11 @@ pub fn handle(state: &mut AppState, message: DirectoryMessage) -> Task<Message> 
     Task::none()
 }
 
-fn schedule_directory_refresh(state: &AppState, pane_idx: usize, path: String) -> Task<Message> {
+fn schedule_directory_refresh(
+    state: &mut AppState,
+    pane_idx: usize,
+    path: String,
+) -> Task<Message> {
     if pane_idx >= 2 || state.active_dialog.is_some() || state.pending_operation.is_some() {
         return Task::none();
     }
@@ -110,14 +114,5 @@ fn schedule_directory_refresh(state: &AppState, pane_idx: usize, path: String) -
         return Task::none();
     }
 
-    let show_hidden = state.show_hidden_files;
-    Task::perform(
-        read_directory_task(path.clone(), show_hidden),
-        move |result| match result {
-            Ok(entries) if pane_idx == 0 => DirectoryMessage::Polled { path, entries }.into(),
-            Ok(entries) => Message::Pane(pane_idx, PaneMessage::DirectoryLoaded { path, entries }),
-            Err(error) if pane_idx == 0 => DirectoryMessage::LoadFailed { path, error }.into(),
-            Err(error) => Message::Pane(pane_idx, PaneMessage::DirectoryLoadFailed { path, error }),
-        },
-    )
+    refresh_directory_task(state, pane_idx)
 }

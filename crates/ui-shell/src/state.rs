@@ -28,7 +28,8 @@ pub use layout::{
 };
 pub(crate) use navigation::list_entry_kind;
 pub use navigation::{
-    local_breadcrumbs, BreadcrumbSegment, EntryIndex, PaneLoadState, PaneState, PathSuggestion,
+    local_breadcrumbs, BreadcrumbSegment, DirectoryTarget, EntryIndex, PaneLoadState, PaneState,
+    PathSuggestion,
 };
 pub use settings::{
     normalize_notification_timeout_secs, notification_timeout_input_from_secs,
@@ -333,15 +334,16 @@ impl AppState {
     pub fn open_tab(&mut self, pane_idx: usize) -> usize {
         let current = self.panes[pane_idx].active();
         let mut tab = PaneState {
-            current_path: current.current_path.clone(),
             view_mode: current.view_mode.clone(),
             sort_key: current.sort_key,
             sort_order: current.sort_order,
             list_columns: current.list_columns.clone(),
             ..PaneState::default()
         };
-        if !tab.current_path.is_empty() {
-            tab.push_to_history(tab.current_path.clone());
+        let target = current.directory_target();
+        if !target.display_path().is_empty() {
+            tab.set_directory_target(target.clone());
+            tab.push_to_history(target);
         }
 
         let tabs = &mut self.panes[pane_idx];
@@ -457,7 +459,7 @@ impl AppState {
                         current_path: config.path.clone(),
                         ..PaneState::default()
                     };
-                    tab.push_to_history(tab.current_path.clone());
+                    tab.push_to_history(tab.directory_target());
                     tab
                 })
                 .collect::<Vec<_>>();
@@ -669,7 +671,10 @@ mod tests {
         assert_eq!(state.pane(0).sort_order, SortOrder::Descending);
         assert_eq!(state.pane(0).list_column_width(ListColumnKind::Size), 123.0);
         assert_eq!(state.pane(0).list_column_width(ListColumnKind::Date), 234.0);
-        assert_eq!(state.pane(0).navigation_history, vec!["/tmp/source"]);
+        assert_eq!(
+            state.pane(0).navigation_history,
+            vec![DirectoryTarget::Path("/tmp/source".into())]
+        );
     }
 
     #[test]

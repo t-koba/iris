@@ -57,11 +57,11 @@ pub enum DirectoryMessage {
         path: String,
     },
     Polled {
-        path: String,
+        target: crate::state::DirectoryTarget,
         entries: Vec<ListEntry>,
     },
     LoadFailed {
-        path: String,
+        target: crate::state::DirectoryTarget,
         error: String,
     },
     MountedVolumesChanged(Vec<MountedVolume>),
