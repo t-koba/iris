@@ -236,13 +236,11 @@ pub(crate) async fn copy_chunked_to_multipart(
     let mut session = if persisted_is_valid {
         multipart_session_from_persisted(persisted.as_ref().expect("validated upload exists"))
     } else {
-        let replacement =
-            create_and_persist_multipart_session(dst_backend, dst, &on_conflict, &journal, &retry)
-                .await?;
         if let Some(stale) = persisted.as_ref().map(multipart_session_from_persisted) {
-            let _ = dst_backend.abort_multipart_upload(&stale).await;
+            retire_stale_multipart_session(dst_backend, &journal, &stale).await?;
         }
-        replacement
+        create_and_persist_multipart_session(dst_backend, dst, &on_conflict, &journal, &retry)
+            .await?
     };
 
     let remote_parts = match retry_backend_operation(
@@ -272,7 +270,10 @@ pub(crate) async fn copy_chunked_to_multipart(
                 Err(_) => return Err(list_error),
             }
 
-            let replacement = create_and_persist_multipart_session(
+            job_store
+                .remove_multipart_upload(&job_id, entry_index)
+                .map_err(jobstore_error_to_backend_error)?;
+            session = create_and_persist_multipart_session(
                 dst_backend,
                 dst,
                 &on_conflict,
@@ -280,8 +281,6 @@ pub(crate) async fn copy_chunked_to_multipart(
                 &retry,
             )
             .await?;
-            let _ = dst_backend.abort_multipart_upload(&session).await;
-            session = replacement;
             Vec::new()
         }
         Err(error) => return Err(error),
@@ -406,6 +405,21 @@ pub(crate) async fn copy_chunked_to_multipart(
         .remove_multipart_upload(&job_id, entry_index)
         .map_err(jobstore_error_to_backend_error)?;
     Ok(())
+}
+
+// Leave the durable handle in place on uncertain abort errors so a later resume can retry.
+async fn retire_stale_multipart_session(
+    backend: &dyn BackendAdapter,
+    journal: &MultipartJournal<'_>,
+    session: &MultipartUploadSession,
+) -> Result<(), BackendError> {
+    match backend.abort_multipart_upload(session).await {
+        Ok(()) | Err(BackendError::NotFound { .. }) => journal
+            .job_store
+            .remove_multipart_upload(journal.job_id, journal.entry_index)
+            .map_err(jobstore_error_to_backend_error),
+        Err(error) => Err(error),
+    }
 }
 
 async fn create_and_persist_multipart_session(

@@ -3566,6 +3566,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_multipart_session_stays_journaled_until_abort_succeeds() {
+        use iris_jobstore::repository::PersistedMultipartUpload;
+
+        async fn copy(
+            source: &MockBackend,
+            destination: &MockBackend,
+            store: &Arc<JobStore>,
+            job_id: &JobId,
+        ) -> Result<(), BackendError> {
+            let (progress_tx, _progress_rx) =
+                watch::channel(ProgressInfo::single_file(0, Some(3), false));
+            let (_pause_tx, pause_rx) = watch::channel(false);
+            let src = make_ref("s3:source", "source.bin");
+            let dst = make_ref("s3-multipart:destination", "destination.bin");
+            copy_chunked_to_multipart(MultipartCopyRequest {
+                src_backend: source,
+                src,
+                dst_backend: destination,
+                dst: &dst,
+                on_conflict: ConflictResolution::Fail,
+                total_len: 3,
+                part_size: 2,
+                source_identity: Some("source-v2".into()),
+                requested_in_flight: 1,
+                job_store: Arc::clone(store),
+                job_id: job_id.clone(),
+                entry_index: 0,
+                progress_tx: &progress_tx,
+                retry: ChunkRetryControls {
+                    policy: RetryPolicy {
+                        max_retries: 0,
+                        initial_delay: std::time::Duration::ZERO,
+                        max_delay: std::time::Duration::ZERO,
+                        backoff_factor: 2.0,
+                    },
+                    pause_rx,
+                    cancel_token: tokio_util::sync::CancellationToken::new(),
+                },
+            })
+            .await
+        }
+
+        let source = MockBackend::new("s3:source", false);
+        source.put("source.bin", b"new");
+        let destination = MockBackend::new("s3-multipart:destination", false);
+        let dst = make_ref("s3-multipart:destination", "destination.bin");
+        let stale = destination
+            .create_multipart_upload(&dst, ConflictResolution::Fail)
+            .await
+            .unwrap();
+        destination
+            .upload_multipart_part(&stale, 1, Arc::from(&b"ol"[..]))
+            .await
+            .unwrap();
+
+        let directory = tempdir().unwrap();
+        let database = directory.path().join("jobs.sqlite3");
+        let store = Arc::new(JobStore::open(&database).unwrap());
+        let job_id = JobId(93);
+        store
+            .save_job(&PersistedJob {
+                id: job_id.clone(),
+                state: JobState::Running,
+                created_at: "2026-07-10T00:00:00Z".into(),
+                updated_at: "2026-07-10T00:00:00Z".into(),
+                description: "stale multipart retirement".into(),
+                tasks: Vec::new(),
+            })
+            .unwrap();
+        store
+            .save_multipart_upload(&PersistedMultipartUpload {
+                job_id: job_id.clone(),
+                entry_index: 0,
+                destination_backend: "s3-multipart:destination".into(),
+                destination_path: "destination.bin".into(),
+                source_identity: Some("source-v1".into()),
+                upload_id: stale.upload_id.clone(),
+                total_len: 3,
+                part_size: 2,
+                cleanup_pending: false,
+            })
+            .unwrap();
+
+        destination.fail_next_aborts(1);
+        assert!(matches!(
+            copy(&source, &destination, &store, &job_id).await,
+            Err(BackendError::Network(_))
+        ));
+        assert_eq!(destination.created_multipart_uploads(), 1);
+        assert_eq!(destination.abort_call_count(), 1);
+        assert!(source.read_ranges().is_empty());
+        assert_eq!(
+            store
+                .load_multipart_upload(&job_id, 0)
+                .unwrap()
+                .unwrap()
+                .upload_id,
+            stale.upload_id
+        );
+        assert_eq!(
+            destination.list_multipart_parts(&stale).await.unwrap()[0].size,
+            2,
+            "stale bytes remain owned until the upload is confirmed aborted"
+        );
+
+        destination
+            .abort_multipart_upload(&stale)
+            .await
+            .expect("simulate remote abort succeeding before a crash");
+        assert_eq!(
+            store
+                .load_multipart_upload(&job_id, 0)
+                .unwrap()
+                .unwrap()
+                .upload_id,
+            stale.upload_id,
+            "the old upload ID remains durable until cleanup is observed"
+        );
+        copy(&source, &destination, &store, &job_id)
+            .await
+            .expect("retry proceeds after stale session absence is confirmed");
+        assert_eq!(destination.created_multipart_uploads(), 2);
+        assert_eq!(destination.abort_call_count(), 3);
+        assert_eq!(destination.get("destination.bin"), Some(b"new".to_vec()));
+        assert!(destination.multipart_uploads.lock().unwrap().is_empty());
+        assert!(store.load_multipart_upload(&job_id, 0).unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn multipart_copy_resumes_remote_parts_after_jobstore_reopen() {
         let src_backend = MockBackend::new("s3:multipart-source", false);
         let dst_backend = MockBackend::new("s3-multipart:destination", false);
