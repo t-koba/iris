@@ -110,6 +110,8 @@ class ReleaseAssets(unittest.TestCase):
                     verify(self.directory, invalid, ARCH)
                 with self.assertRaisesRegex(ValueError, "invalid Debian architecture"):
                     verify(self.directory, VERSION, invalid)
+        with self.assertRaisesRegex(ValueError, "filesystem component limit"):
+            verify(self.directory, "1" * 250, ARCH)
 
     def test_workflow_wiring(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")

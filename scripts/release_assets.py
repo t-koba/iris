@@ -13,6 +13,10 @@ def verify(directory: Path, version: str, deb_arch: str) -> None:
         raise ValueError("invalid release version")
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", deb_arch):
         raise ValueError("invalid Debian architecture")
+    # The longest emitted name is one filesystem component; keep derived sidecar reads bounded.
+    deb_name_length = len("iris_.deb.sha256") + len(version) + 1 + len(deb_arch)
+    if deb_name_length > 255:
+        raise ValueError("release asset filename exceeds the filesystem component limit")
 
     payloads = (
         "Iris-macos.zip",
