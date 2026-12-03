@@ -245,22 +245,28 @@ impl DriveClient {
         range: ByteRange,
     ) -> Result<(DriveStream, ByteRange), DriveError> {
         let start = range.offset;
-        let end = match range.length {
-            Some(length) => length
-                .checked_sub(1)
-                .and_then(|last| start.checked_add(last))
-                .ok_or(DriveError::InvalidRange)?
-                .to_string(),
-            None => String::new(),
+        let requested_end = match range.length {
+            Some(length) => Some(
+                length
+                    .checked_sub(1)
+                    .and_then(|last| start.checked_add(last))
+                    .ok_or(DriveError::InvalidRange)?,
+            ),
+            None => None,
+        };
+        let range_header = match requested_end {
+            Some(end) => format!("bytes={start}-{end}"),
+            None => format!("bytes={start}-"),
         };
         let response = self
             .send(
                 self.media_request(file_id)?
                     .header(header::ACCEPT_ENCODING, "identity")
-                    .header(header::RANGE, format!("bytes={start}-{end}")),
+                    .header(header::RANGE, range_header),
             )
             .await?;
-        let length = range_length(&response, &range).ok_or(DriveError::InvalidMediaResponse)?;
+        let length = range_length(&response, start, requested_end)
+            .ok_or(DriveError::InvalidMediaResponse)?;
         // Without Content-Length, the response framing does not enforce the declared span.
         let body = stream::try_unfold(
             (response_stream(response), length),
@@ -358,7 +364,11 @@ fn decimal(value: &str) -> Option<u64> {
     }
 }
 
-fn range_length(response: &Response, requested: &ByteRange) -> Option<u64> {
+fn range_length(
+    response: &Response,
+    requested_start: u64,
+    requested_end: Option<u64>,
+) -> Option<u64> {
     if response.status() != StatusCode::PARTIAL_CONTENT
         || !response
             .headers()
@@ -377,15 +387,23 @@ fn range_length(response: &Response, requested: &ByteRange) -> Option<u64> {
     let (range, total) = value.split_once('/')?;
     let (start, end) = range.split_once('-')?;
     let (start, end) = (decimal(start)?, decimal(end)?);
-    let length = end.checked_sub(start)?.checked_add(1)?;
-    if start != requested.offset
-        || (total != "*" && end >= decimal(total)?)
-        || requested.length.is_some_and(|max| length > max)
-    {
+    let eof = match total {
+        "*" => None,
+        _ => Some(decimal(total)?.checked_sub(1)?),
+    };
+    // Only a known EOF can shorten a bounded request or complete an open-ended one.
+    let expected_end = match eof {
+        Some(last) => requested_end.map_or(last, |end| end.min(last)),
+        None => requested_end?,
+    };
+    if start != requested_start || end != expected_end {
         return None;
     }
-    for value in response.headers().get_all(header::CONTENT_LENGTH) {
-        if decimal(value.to_str().ok()?)? != length {
+    let length = end.checked_sub(start)?.checked_add(1)?;
+    let values = response.headers().get_all(header::CONTENT_LENGTH);
+    let mut values = values.iter();
+    if let Some(value) = values.next() {
+        if values.next().is_some() || decimal(value.to_str().ok()?)? != length {
             return None;
         }
     }

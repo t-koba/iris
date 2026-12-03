@@ -561,6 +561,34 @@ async fn adapter_reports_the_served_range_and_length() {
 }
 
 #[tokio::test]
+async fn download_range_rejects_incomplete_ranges() {
+    let (client, listener) = loopback(DriveLimits::default()).await;
+    for (length, request, content_range) in [
+        (Some(9), "bytes=2-10", "bytes 2-3/5"),
+        (Some(9), "bytes=2-10", "bytes 2-3/*"),
+        (None, "bytes=2-", "bytes 2-3/5"),
+        (None, "bytes=2-", "bytes 2-3/*"),
+    ] {
+        let (result, _socket) = bounded(
+            client.download_range("file-id", ByteRange { offset: 2, length }),
+            async {
+                let mut socket =
+                    accept_with_range(&listener, MEDIA_PATH, &[("alt", "media")], Some(request))
+                        .await;
+                let headers = format!("Content-Range: {content_range}\r\nContent-Length: 2\r\n");
+                media_headers(&mut socket, 206, &headers).await;
+                socket // The read must fail on headers alone.
+            },
+        )
+        .await;
+        assert!(
+            matches!(result, Err(DriveError::InvalidMediaResponse)),
+            "accepted {content_range} for {request} or returned the wrong error"
+        );
+    }
+}
+
+#[tokio::test]
 async fn adapter_rejects_invalid_media_headers_without_reading_or_retrying() {
     let (adapter, listener) = adapter_loopback().await;
     let target = object("file-id", "test.bin");
@@ -588,6 +616,16 @@ async fn adapter_rejects_invalid_media_headers_without_reading_or_retrying() {
             206,
             true,
             "Content-Range: bytes 2-3/5\r\nContent-Length: 3\r\n",
+        ),
+        (
+            206,
+            true,
+            "Content-Range: bytes 2-3/5\r\nContent-Length: 2\r\nContent-Length: 2\r\n",
+        ),
+        (
+            206,
+            true,
+            "Content-Range: bytes 2-3/5\r\nContent-Length: 2, 2\r\n",
         ),
     ] {
         let range = ranged.then_some(ByteRange {
