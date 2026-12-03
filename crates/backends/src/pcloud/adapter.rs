@@ -542,6 +542,10 @@ impl BackendAdapter for PCloudAdapter {
         Ok(self.next_ticket(OperationKind::Copy))
     }
 
+    fn move_preserves_stable_ids(&self) -> bool {
+        true
+    }
+
     async fn move_object(
         &self,
         src: &ObjectRef,

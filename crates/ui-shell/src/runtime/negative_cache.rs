@@ -1,6 +1,6 @@
 use super::{AppRuntime, NEGATIVE_PATH_CACHE_TTL};
 use iris_core_domain::types::object::{BackendId, StableId};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -134,6 +134,33 @@ impl AppRuntime {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .remove_prefix(&backend_id.0, display_path);
+    }
+
+    pub(super) fn invalidate_remote_negative_paths(
+        &self,
+        backend: &BackendId,
+        old: &str,
+        new: Option<&str>,
+        affected_ids: &HashSet<StableId>,
+    ) {
+        let under = |path: &str, prefix: &str| {
+            path.strip_prefix(prefix)
+                .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+        };
+        self.negative_path_cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entries
+            .retain(|key, _| {
+                key.backend_id != backend.0
+                    || !match &key.kind {
+                        NegativeCacheKind::EmptyDirectory(id) => affected_ids.contains(id),
+                        NegativeCacheKind::MissingPath => {
+                            under(&key.display_path, old)
+                                || new.is_some_and(|new| under(&key.display_path, new))
+                        }
+                    }
+            });
     }
 
     pub(super) fn clear_parent_empty_cache(&self, backend_id: &BackendId, display_path: &str) {

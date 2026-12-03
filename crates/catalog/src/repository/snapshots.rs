@@ -62,6 +62,32 @@ impl CatalogRepository {
         Ok(())
     }
 
+    /// Retire committed and in-flight listings for exact directory IDs.
+    pub fn invalidate_snapshots<'a>(
+        &self,
+        backend_id: &str,
+        directory_ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), CatalogError> {
+        let transaction = self.conn.unchecked_transaction()?;
+        transaction.execute_batch(SNAPSHOT_STAGING_SCHEMA)?;
+        {
+            let mut snapshots = transaction.prepare(
+                "DELETE FROM directory_snapshots WHERE backend_id = ?1 AND dir_stable_id = ?2",
+            )?;
+            let mut entries = transaction.prepare("DELETE FROM directory_snapshot_entries WHERE backend_id = ?1 AND dir_stable_id = ?2")?;
+            let mut staging = transaction.prepare(
+                "DELETE FROM iris_snapshot_staging WHERE backend_id = ?1 AND dir_stable_id = ?2",
+            )?;
+            for id in directory_ids {
+                for delete in [&mut snapshots, &mut entries, &mut staging] {
+                    delete.execute(rusqlite::params![backend_id, id])?;
+                }
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub fn get_snapshot(
         &self,
         backend_id: &str,

@@ -92,6 +92,12 @@ pub(super) struct RemotePathLookup<'a> {
     pub(super) grandparent: Option<&'a StableId>,
 }
 
+#[derive(Default)]
+pub(super) struct RemoteMutation {
+    pub(super) paths: Vec<(String, StableId, Option<String>)>,
+    pub(super) snapshots: HashSet<StableId>,
+}
+
 impl RemotePaths {
     pub(super) fn paths(&self) -> impl Iterator<Item = &String> {
         self.by_path.keys()
@@ -170,38 +176,126 @@ impl RemotePaths {
         }
     }
 
-    pub(super) fn rebind_prefix(&mut self, old: &str, new: &str, new_parent: Option<&StableId>) {
-        let changes_parent = parent_path(old) != parent_path(new);
-        if changes_parent && new_parent.is_none() {
-            self.forget_prefix(old);
-            return;
-        }
-        for (path, id) in self.entries_with_prefix(old) {
-            let parent = if path == old && changes_parent {
-                new_parent
-            } else {
-                self.parent(&path, &id)
-            }
-            .cloned();
-            self.remove(&path, &id);
-            if let Some(parent) = parent {
-                self.remember(&format!("{new}{}", &path[old.len()..]), &id, &parent);
-            }
-        }
+    /// A display path is only a constraint on a walk of exact parent/child edges.
+    fn edge(&self, path: &str, id: &StableId) -> Option<&StableId> {
+        self.parent(path, id).filter(|parent| {
+            self.by_parent
+                .get(*parent)
+                .is_some_and(|children| children.contains(&(path.to_owned(), id.clone())))
+        })
     }
 
-    pub(super) fn forget_prefix(&mut self, prefix: &str) {
-        for (path, id) in self.entries_with_prefix(prefix) {
-            self.remove(&path, &id);
+    fn reaches_root(&self, root: &StableId, mut path: &str, start: &StableId) -> bool {
+        let mut id = start.clone();
+        while !path.is_empty() {
+            let Some(parent) = self.edge(path, &id).cloned() else {
+                return false;
+            };
+            id = parent;
+            path = parent_path(path);
         }
+        &id == root
     }
 
-    fn entries_with_prefix(&self, prefix: &str) -> Vec<(String, StableId)> {
-        self.by_path
-            .iter()
-            .filter(|(path, _)| path.as_str() == prefix || under_prefix(path, prefix))
-            .flat_map(|(path, ids)| ids.keys().map(|id| (path.clone(), id.clone())))
-            .collect()
+    /// Remember a path-addressed destination only when its parent chain is
+    /// established to the backend root. Pending identities are never exact.
+    pub(super) fn remember_destination_if_parent_known(
+        &mut self,
+        root: &StableId,
+        dst: &ObjectRef,
+    ) -> bool {
+        if dst.display_path.is_empty() {
+            return false;
+        }
+        if dst.key.stable_id.0.starts_with("pending:") {
+            return false;
+        }
+        let Some(parent) = dst.parent_stable_id.as_ref() else {
+            return false;
+        };
+        if !self.reaches_root(root, parent_path(&dst.display_path), parent) {
+            return false;
+        }
+        self.remember(&dst.display_path, &dst.key.stable_id, parent);
+        true
+    }
+
+    pub(super) fn reconcile_mutation(
+        &mut self,
+        root: &StableId,
+        source: &ObjectRef,
+        destination: Option<&ObjectRef>,
+        preserves_id: bool,
+    ) -> RemoteMutation {
+        if source.display_path.is_empty() || &source.key.stable_id == root {
+            return RemoteMutation::default();
+        }
+        let old = &source.display_path;
+        let source_id = &source.key.stable_id;
+        let observed_parent = self.edge(old, source_id);
+        let source_parent = source.parent_stable_id.as_ref();
+        let destination_parent = destination.and_then(|dst| dst.parent_stable_id.as_ref());
+        let new = destination.filter(|dst| {
+            preserves_id
+                && !old.is_empty()
+                && observed_parent.is_some()
+                && source_parent.is_none_or(|parent| Some(parent) == observed_parent)
+                && self.reaches_root(root, old, source_id)
+                && !dst.display_path.is_empty()
+                && destination_parent.is_some_and(|parent| {
+                    self.reaches_root(root, parent_path(&dst.display_path), parent)
+                })
+        });
+        let mut snapshots = [observed_parent, source_parent, destination_parent]
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect::<HashSet<_>>();
+        let mut entries = Vec::new();
+        let mut pending = vec![(old.clone(), source_id.clone())];
+        while let Some((path, id)) = pending.pop() {
+            snapshots.insert(id.clone());
+            pending.extend(
+                self.by_parent
+                    .get(&id)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(child, child_id)| {
+                        under_prefix(child, &path)
+                            && parent_path(child) == path
+                            && self.parent(child, child_id) == Some(&id)
+                    })
+                    .cloned(),
+            );
+            let new_binding = new.and_then(|dst| {
+                let parent = if path == *old {
+                    destination_parent
+                } else {
+                    self.parent(&path, &id)
+                }?;
+                Some((
+                    format!("{}{}", dst.display_path, &path[old.len()..]),
+                    parent.clone(),
+                ))
+            });
+            self.remove(&path, &id);
+            entries.push((path, id, new_binding));
+        }
+        for id in &snapshots {
+            self.complete_parents.remove(id);
+            self.listing_tokens.remove(id);
+        }
+        let paths = entries
+            .into_iter()
+            .map(|(old, id, binding)| {
+                let new = binding.map(|(path, parent)| {
+                    self.remember(&path, &id, &parent);
+                    path
+                });
+                (old, id, new)
+            })
+            .collect();
+        RemoteMutation { paths, snapshots }
     }
 
     fn begin_listing(&mut self, parent: &StableId) -> Arc<()> {
@@ -283,5 +377,169 @@ fn under_prefix(path: &str, prefix: &str) -> bool {
     } else {
         path.strip_prefix(prefix)
             .is_some_and(|suffix| suffix.starts_with('/'))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef};
+
+    fn object(
+        backend: &BackendId,
+        stable_id: &str,
+        display_path: &str,
+        parent: Option<&str>,
+    ) -> ObjectRef {
+        ObjectRef {
+            local_path_is_lossy: false,
+            key: ObjectKey {
+                backend_id: backend.clone(),
+                stable_id: StableId(stable_id.into()),
+            },
+            parent_stable_id: parent.map(|parent| StableId(parent.into())),
+            display_path: display_path.into(),
+        }
+    }
+
+    fn duplicate_folders() -> (BackendId, StableId, RemotePaths) {
+        let backend = BackendId("test-duplicate".into());
+        let root = StableId("root".into());
+        let mut paths = RemotePaths::default();
+        // Two folders share the display path "same"; each has a same-named child.
+        paths.remember("same", &StableId("a".into()), &root);
+        paths.remember("same", &StableId("b".into()), &root);
+        paths.remember(
+            "same/leaf",
+            &StableId("a-child".into()),
+            &StableId("a".into()),
+        );
+        paths.remember(
+            "same/leaf",
+            &StableId("b-child".into()),
+            &StableId("b".into()),
+        );
+        (backend, root, paths)
+    }
+
+    #[test]
+    fn preserving_rename_rebinds_only_the_exact_source_subtree() {
+        let (backend, root, mut paths) = duplicate_folders();
+        let src = object(&backend, "a", "same", Some("root"));
+        let dst = object(&backend, "a", "renamed", Some("root"));
+        // Simulate a stable-ID-preserving backend move.
+        let mutation = paths.reconcile_mutation(&root, &src, Some(&dst), true);
+        assert!(mutation.paths.iter().any(|(old, id, new)| {
+            old == "same" && id.0 == "a" && new.as_deref() == Some("renamed")
+        }));
+        assert!(mutation.paths.iter().any(|(old, id, new)| {
+            old == "same/leaf" && id.0 == "a-child" && new.as_deref() == Some("renamed/leaf")
+        }));
+        // The same-path sibling and its child stay bound.
+        assert_eq!(
+            paths.parent("same", &StableId("b".into())),
+            Some(&StableId("root".into()))
+        );
+        assert_eq!(
+            paths.parent("same/leaf", &StableId("b-child".into())),
+            Some(&StableId("b".into()))
+        );
+        assert_eq!(
+            paths.parent("renamed", &StableId("a".into())),
+            Some(&StableId("root".into()))
+        );
+        assert_eq!(
+            paths.parent("renamed/leaf", &StableId("a-child".into())),
+            Some(&StableId("a".into()))
+        );
+        assert!(paths.parent("same", &StableId("a".into())).is_none());
+        // Affected identities are invalidated without touching the sibling.
+        assert!(mutation.snapshots.contains(&StableId("a".into())));
+        assert!(mutation.snapshots.contains(&StableId("root".into())));
+        assert!(!mutation.snapshots.contains(&StableId("b".into())));
+    }
+
+    #[test]
+    fn path_addressed_move_retires_old_and_remembers_new_only_when_parent_known() {
+        let (backend, root, mut paths) = duplicate_folders();
+        let src = object(&backend, "a", "same", Some("root"));
+        let dst = object(&backend, "a-new", "renamed", Some("root"));
+        let mutation = paths.reconcile_mutation(&root, &src, Some(&dst), false);
+        // No rebind for a changed identity.
+        assert!(mutation.paths.iter().all(|(_, _, new)| new.is_none()));
+        assert!(paths.parent("same", &StableId("a".into())).is_none());
+        assert!(paths
+            .parent("same/leaf", &StableId("a-child".into()))
+            .is_none());
+        // Sibling bindings survive the exact retire.
+        assert_eq!(
+            paths.parent("same", &StableId("b".into())),
+            Some(&StableId("root".into()))
+        );
+        assert_eq!(
+            paths.parent("same/leaf", &StableId("b-child".into())),
+            Some(&StableId("b".into()))
+        );
+        // The new root is remembered only when its parent chain reaches the backend root.
+        assert!(paths.remember_destination_if_parent_known(&root, &dst));
+        assert_eq!(
+            paths.parent("renamed", &StableId("a-new".into())),
+            Some(&StableId("root".into()))
+        );
+        // An unknown parent never creates a binding.
+        let orphan = object(&backend, "orphan-new", "orphan/renamed", Some("orphan"));
+        assert!(!paths.remember_destination_if_parent_known(&root, &orphan));
+        assert!(paths
+            .parent("orphan/renamed", &StableId("orphan-new".into()))
+            .is_none());
+        // Pending identities are never remembered.
+        let pending = object(&backend, "pending:test:same", "pending-path", Some("root"));
+        assert!(!paths.remember_destination_if_parent_known(&root, &pending));
+    }
+
+    #[test]
+    fn root_mutation_does_not_retire_backend_children() {
+        let (backend, root, mut paths) = duplicate_folders();
+        let source = object(&backend, "root", "", None);
+        let destination = object(&backend, "root", "renamed", None);
+
+        let mutation = paths.reconcile_mutation(&root, &source, Some(&destination), true);
+
+        assert!(mutation.paths.is_empty());
+        assert_eq!(paths.parent("same", &StableId("a".into())), Some(&root));
+        assert_eq!(paths.parent("same", &StableId("b".into())), Some(&root));
+    }
+
+    #[test]
+    fn uncertain_ancestry_invalidates_only_the_selected_subtree() {
+        let (backend, root, mut paths) = duplicate_folders();
+        // Source ancestry is unknown: no observed edge for this ID at this path.
+        let unknown = object(&backend, "unknown", "same", Some("root"));
+        let dst = object(&backend, "unknown", "renamed", Some("root"));
+        let mutation = paths.reconcile_mutation(&root, &unknown, Some(&dst), true);
+        assert!(mutation.paths.iter().all(|(_, _, new)| new.is_none()));
+        // The selected unknown subtree is retired, but the proven sibling stays bound.
+        assert_eq!(
+            paths.parent("same", &StableId("b".into())),
+            Some(&StableId("root".into()))
+        );
+        assert_eq!(
+            paths.parent("same/leaf", &StableId("b-child".into())),
+            Some(&StableId("b".into()))
+        );
+        // A proven source with an unproven destination parent also fails closed.
+        let src = object(&backend, "a", "same", Some("root"));
+        let orphan_dst = object(&backend, "a", "orphan/renamed", Some("orphan"));
+        let mutation = paths.reconcile_mutation(&root, &src, Some(&orphan_dst), true);
+        assert!(mutation.paths.iter().all(|(_, _, new)| new.is_none()));
+        assert!(paths.parent("same", &StableId("a".into())).is_none());
+        assert_eq!(
+            paths.parent("same", &StableId("b".into())),
+            Some(&StableId("root".into()))
+        );
+        assert_eq!(
+            paths.parent("same/leaf", &StableId("b-child".into())),
+            Some(&StableId("b".into()))
+        );
     }
 }

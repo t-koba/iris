@@ -77,7 +77,7 @@ use iris_transfer::method_selector::{
     select_copy_method, select_move_method, CopyMethod, MoveMethod,
 };
 use negative_cache::{NegativeCacheKind, NegativePathCache};
-use remote_paths::{parent_path, KnownRemotePaths};
+use remote_paths::KnownRemotePaths;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};

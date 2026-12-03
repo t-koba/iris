@@ -956,6 +956,228 @@ mod tests {
     }
 
     #[test]
+    fn reconcile_object_path_updates_only_the_exact_stable_id() {
+        let repo = CatalogRepository::open_in_memory().unwrap();
+        let now = SystemTime::now();
+        let object = |stable_id: &str, display_path: &str| CachedObject {
+            backend_id: "remote-1".to_string(),
+            stable_id: stable_id.to_string(),
+            display_path: display_path.to_string(),
+            size: None,
+            mtime: None,
+            content_type: None,
+            etag: None,
+            cached_level: MetadataLevel::L1,
+            last_accessed: now,
+        };
+        // Same display path under two distinct stable IDs (duplicate folders).
+        repo.upsert_object(&object("a", "/virtual/same")).unwrap();
+        repo.upsert_object(&object("b", "/virtual/same")).unwrap();
+        repo.upsert_object(&object("a-child", "/virtual/same/leaf"))
+            .unwrap();
+        repo.upsert_object(&object("b-child", "/virtual/same/leaf"))
+            .unwrap();
+
+        // Rebind only the exact source ID; the same-path sibling is untouched.
+        repo.reconcile_object_path("remote-1", "a", "/virtual/same", Some("/virtual/renamed"))
+            .unwrap();
+        repo.reconcile_object_path(
+            "remote-1",
+            "a-child",
+            "/virtual/same/leaf",
+            Some("/virtual/renamed/leaf"),
+        )
+        .unwrap();
+        assert_eq!(
+            repo.get_object("remote-1", "a")
+                .unwrap()
+                .unwrap()
+                .display_path,
+            "/virtual/renamed"
+        );
+        assert_eq!(
+            repo.get_object("remote-1", "a-child")
+                .unwrap()
+                .unwrap()
+                .display_path,
+            "/virtual/renamed/leaf"
+        );
+        assert_eq!(
+            repo.get_object("remote-1", "b")
+                .unwrap()
+                .unwrap()
+                .display_path,
+            "/virtual/same"
+        );
+        assert_eq!(
+            repo.get_object("remote-1", "b-child")
+                .unwrap()
+                .unwrap()
+                .display_path,
+            "/virtual/same/leaf"
+        );
+
+        // A stale old path never rewrites the cached row.
+        repo.reconcile_object_path("remote-1", "b", "/virtual/stale", Some("/virtual/other"))
+            .unwrap();
+        assert_eq!(
+            repo.get_object("remote-1", "b")
+                .unwrap()
+                .unwrap()
+                .display_path,
+            "/virtual/same"
+        );
+    }
+
+    #[test]
+    fn reconcile_object_path_deletes_only_the_exact_stable_id() {
+        let repo = CatalogRepository::open_in_memory().unwrap();
+        let now = SystemTime::now();
+        let object = |stable_id: &str, display_path: &str| CachedObject {
+            backend_id: "remote-1".to_string(),
+            stable_id: stable_id.to_string(),
+            display_path: display_path.to_string(),
+            size: None,
+            mtime: None,
+            content_type: None,
+            etag: None,
+            cached_level: MetadataLevel::L1,
+            last_accessed: now,
+        };
+        repo.upsert_object(&object("a", "/virtual/same")).unwrap();
+        repo.upsert_object(&object("b", "/virtual/same")).unwrap();
+        let dir = tempdir().unwrap();
+        for stable_id in ["a", "b"] {
+            let thumb_path = dir.path().join(format!("{stable_id}-thumb.jpg"));
+            std::fs::write(&thumb_path, b"thumb").unwrap();
+            repo.upsert_thumbnail(&ThumbnailEntry {
+                backend_id: "remote-1".to_string(),
+                stable_id: stable_id.to_string(),
+                dimension: 256,
+                format: ImageFormat::Jpeg,
+                cache_file_path: thumb_path,
+                byte_size: 5,
+                generated_at: now,
+                source_size: None,
+                source_mtime: None,
+                source_etag: None,
+            })
+            .unwrap();
+        }
+
+        // Retire only the exact old subtree; the sibling keeps its row and thumbnail.
+        assert!(repo
+            .reconcile_object_path("remote-1", "a", "/virtual/same", None)
+            .unwrap());
+        assert!(repo.get_object("remote-1", "a").unwrap().is_none());
+        assert!(repo
+            .get_object("remote-1", "b")
+            .unwrap()
+            .is_some_and(|object| object.display_path == "/virtual/same"));
+        assert!(repo.get_thumbnail("remote-1", "a", 256).unwrap().is_none());
+        assert!(!dir.path().join("a-thumb.jpg").exists());
+        assert!(repo.get_thumbnail("remote-1", "b", 256).unwrap().is_some());
+        assert!(dir.path().join("b-thumb.jpg").exists());
+
+        // A mismatched old path never deletes.
+        assert!(!repo
+            .reconcile_object_path("remote-1", "b", "/virtual/stale", None)
+            .unwrap());
+        assert!(repo.get_object("remote-1", "b").unwrap().is_some());
+    }
+
+    #[test]
+    fn invalidate_snapshots_retires_only_exact_directory_ids() {
+        let mut repo = CatalogRepository::open_in_memory().unwrap();
+        let snapshot = |dir_stable_id: &str| DirectorySnapshot {
+            backend_id: "remote-1".to_string(),
+            dir_stable_id: dir_stable_id.to_string(),
+            generation: 1,
+            item_count: 1,
+            snapshot_at: SystemTime::now(),
+            is_complete: true,
+        };
+        for dir_stable_id in ["a", "b", "a-child"] {
+            repo.upsert_snapshot(&snapshot(dir_stable_id)).unwrap();
+        }
+        // Committed entries for the retired IDs are removed without touching siblings.
+        for dir_stable_id in ["a", "b"] {
+            let generation = repo
+                .begin_snapshot_generation("remote-1", dir_stable_id)
+                .unwrap();
+            repo.append_snapshot_entries(
+                "remote-1",
+                dir_stable_id,
+                generation,
+                &[CachedDirectoryEntry {
+                    local_path_is_lossy: false,
+                    stable_id: format!("{dir_stable_id}-child"),
+                    display_path: format!("/virtual/{dir_stable_id}/leaf"),
+                    name: "leaf".to_string(),
+                    is_dir: true,
+                    metadata_level: MetadataLevel::L1,
+                    size: None,
+                    mtime: None,
+                    ctime: None,
+                    is_symlink: false,
+                    symlink_target: None,
+                    is_inaccessible: false,
+                }],
+            )
+            .unwrap();
+            repo.complete_snapshot_generation("remote-1", dir_stable_id, generation)
+                .unwrap();
+        }
+        assert!(repo
+            .get_snapshot_entries("remote-1", "a")
+            .unwrap()
+            .is_some());
+        assert!(repo
+            .get_snapshot_entries("remote-1", "b")
+            .unwrap()
+            .is_some());
+        // In-flight staging for the same backend is seeded alongside committed rows.
+        let in_flight = repo.begin_snapshot_generation("remote-1", "a").unwrap();
+        repo.append_snapshot_entries(
+            "remote-1",
+            "a",
+            in_flight,
+            &[CachedDirectoryEntry {
+                local_path_is_lossy: false,
+                stable_id: "a-child".to_string(),
+                display_path: "/virtual/same/leaf".to_string(),
+                name: "leaf".to_string(),
+                is_dir: true,
+                metadata_level: MetadataLevel::L1,
+                size: None,
+                mtime: None,
+                ctime: None,
+                is_symlink: false,
+                symlink_target: None,
+                is_inaccessible: false,
+            }],
+        )
+        .unwrap();
+        repo.invalidate_snapshots("remote-1", ["a", "a-child"])
+            .unwrap();
+        assert!(repo.get_snapshot("remote-1", "a").unwrap().is_none());
+        assert!(repo
+            .get_snapshot_entries("remote-1", "a")
+            .unwrap()
+            .is_none());
+        assert!(repo.get_snapshot("remote-1", "a-child").unwrap().is_none());
+        assert!(repo.get_snapshot("remote-1", "b").unwrap().is_some());
+        assert!(repo
+            .get_snapshot_entries("remote-1", "b")
+            .unwrap()
+            .is_some());
+        // The retired in-flight generation is gone; completing it fails closed.
+        assert!(repo
+            .complete_snapshot_generation("remote-1", "a", in_flight)
+            .is_err());
+    }
+
+    #[test]
     fn test_delete_objects_by_display_path_prefix_removes_thumbnail_files() {
         let repo = CatalogRepository::open_in_memory().unwrap();
         let now = SystemTime::now();

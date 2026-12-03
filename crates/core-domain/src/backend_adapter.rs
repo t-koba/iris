@@ -282,6 +282,12 @@ pub trait BackendAdapter: Send + Sync {
         Ok(None)
     }
 
+    /// Whether a native move keeps the source and descendant keys at the requested
+    /// destination. Path-addressed or unknown identities must be rediscovered by listing.
+    fn move_preserves_stable_ids(&self) -> bool {
+        false
+    }
+
     async fn move_object(
         &self,
         src: &ObjectRef,

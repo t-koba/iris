@@ -855,17 +855,28 @@ impl AppRuntime {
                         control,
                     )
                     .await?;
-                    self.reconcile_cache_after_move(src, &src_resolved, dst, &dst_resolved)
-                        .await;
-                    return self
-                        .finish_server_side_transfer(
-                            dst,
-                            context,
-                            &src_resolved,
-                            &dst_resolved,
-                            started_at,
-                        )
-                        .await;
+                    self.reconcile_copy_delete_move(
+                        src_path,
+                        &src_resolved,
+                        &src_ref,
+                        dst,
+                        &dst_resolved,
+                        &dst_ref,
+                    );
+                    // The destination parent listing was invalidated; use the same ref
+                    // that verified the copy rather than resolving its cached path again.
+                    let total_bytes = dst_resolved
+                        .adapter
+                        .stat(&dst_ref)
+                        .await
+                        .map_err(|error| context.guidance.format_backend(error))?
+                        .size
+                        .unwrap_or(0);
+                    record_transfer_sample(&src_resolved, &dst_resolved, total_bytes, started_at);
+                    return Ok(iris_transfer::executor::finish_file(
+                        progress_tx,
+                        total_bytes,
+                    ));
                 }
                 MoveMethod::ClientRelayThenDelete => {
                     let result = move_via_relay_with_verify_and_control(
@@ -885,8 +896,14 @@ impl AppRuntime {
                     .await
                     .map_err(relay_move_error)?;
 
-                    self.reconcile_cache_after_move(src, &src_resolved, dst, &dst_resolved)
-                        .await;
+                    self.reconcile_copy_delete_move(
+                        src_path,
+                        &src_resolved,
+                        &src_ref,
+                        dst,
+                        &dst_resolved,
+                        &dst_ref,
+                    );
                     record_transfer_sample(
                         &src_resolved,
                         &dst_resolved,
@@ -951,7 +968,8 @@ impl AppRuntime {
         }
     }
 
-    /// Moves within one backend by renaming, keeping cached listings under the new path.
+    /// Moves within one backend by renaming; remote exact IDs are rebound only when
+    /// the adapter preserves them and both parent chains reach the backend root.
     async fn rename_move(
         &self,
         src_resolved: &ResolvedBackend,
@@ -972,11 +990,20 @@ impl AppRuntime {
             )
             .await
             .map_err(|error| error.to_string())?;
-        self.rebind_cached_display_path_prefix(
-            &src_resolved.backend_id,
-            src_display_path,
-            &dst.to_string_lossy(),
-        );
+        if self.is_virtual_display_path(src_display_path) {
+            // src_ref/dst_ref carry backend-relative paths; the source is an exact key.
+            if src_resolved.adapter.move_preserves_stable_ids() {
+                self.reconcile_remote_mutation(src_resolved, src_ref, Some(dst_ref), true);
+            } else {
+                self.retire_remote_source_and_remember_destination(src_resolved, src_ref, dst_ref);
+            }
+        } else {
+            self.rebind_local_display_path_prefix(
+                &src_resolved.backend_id,
+                src_display_path,
+                &dst.to_string_lossy(),
+            );
+        }
         Ok(())
     }
 

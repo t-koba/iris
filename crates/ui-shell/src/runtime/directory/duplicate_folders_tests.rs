@@ -32,7 +32,11 @@ struct DuplicateFolders(Mutex<RootListing>);
 
 impl DuplicateFolders {
     fn register(self: &Arc<Self>, runtime: &AppRuntime) -> PathBuf {
-        let backend_id = BackendId("test-duplicate-folders".into());
+        self.register_as(runtime, "test-duplicate-folders")
+    }
+
+    fn register_as(self: &Arc<Self>, runtime: &AppRuntime, id: &str) -> PathBuf {
+        let backend_id = BackendId(id.into());
         let root = virtual_root_path(&backend_id);
         runtime
             .registry
@@ -704,4 +708,374 @@ async fn limited_and_failed_refreshes_keep_cached_folder_ids() {
             .unwrap_err()
             .contains("Incomplete remote listing for the backend root"));
     }
+}
+
+#[tokio::test]
+async fn duplicate_rename_preserves_sibling_binding_and_catalog() {
+    use iris_catalog::repository::{CachedObject, DirectorySnapshot};
+    use iris_core_domain::types::metadata::MetadataLevel;
+
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = AppRuntime::initialize_in(temp.path());
+    let adapter = Arc::new(DuplicateFolders::default());
+    let root = adapter.register(&runtime);
+    let (backend_id, _) = runtime.parse_virtual_path(&root).unwrap();
+    let resolved = runtime.resolve_backend(&root);
+    let root_id = StableId("root".into());
+
+    let relative_object = |stable_id: &str, relative: &str, parent: Option<&str>| ObjectRef {
+        local_path_is_lossy: false,
+        key: ObjectKey {
+            backend_id: backend_id.clone(),
+            stable_id: StableId(stable_id.into()),
+        },
+        parent_stable_id: parent.map(|parent| StableId(parent.into())),
+        display_path: relative.into(),
+    };
+    let absolute = |relative: &str| runtime.absolute_display_path(&backend_id, relative);
+
+    // Two folders share "same"; each has a same-named child.
+    for (id, relative, parent) in [
+        ("a", "same", Some("root")),
+        ("b", "same", Some("root")),
+        ("a-child", "same/leaf", Some("a")),
+        ("b-child", "same/leaf", Some("b")),
+    ] {
+        let object = relative_object(id, relative, parent);
+        runtime.remember_remote_object(&object, relative);
+        runtime
+            .catalog
+            .lock()
+            .unwrap()
+            .upsert_object(&CachedObject {
+                backend_id: backend_id.0.clone(),
+                stable_id: id.into(),
+                display_path: absolute(relative),
+                size: None,
+                mtime: None,
+                content_type: None,
+                etag: None,
+                cached_level: MetadataLevel::L1,
+                last_accessed: std::time::SystemTime::now(),
+            })
+            .unwrap();
+    }
+    for dir_id in ["root", "a", "b", "a-child", "b-child"] {
+        runtime
+            .catalog
+            .lock()
+            .unwrap()
+            .upsert_snapshot(&DirectorySnapshot {
+                backend_id: backend_id.0.clone(),
+                dir_stable_id: dir_id.into(),
+                generation: 1,
+                item_count: 1,
+                snapshot_at: std::time::SystemTime::now(),
+                is_complete: true,
+            })
+            .unwrap();
+    }
+
+    // Stable-ID-preserving rename of A must rebind only its exact subtree.
+    let src = relative_object("a", "same", Some("root"));
+    let dst = relative_object("a", "renamed", Some("root"));
+    runtime.reconcile_remote_mutation(&resolved, &src, Some(&dst), true);
+
+    {
+        let known = runtime.known_remote_paths.lock().unwrap();
+        let paths = &known[&backend_id];
+        assert_eq!(paths.parent("same", &StableId("b".into())), Some(&root_id));
+        assert_eq!(
+            paths.parent("same/leaf", &StableId("b-child".into())),
+            Some(&StableId("b".into()))
+        );
+        assert_eq!(
+            paths.parent("renamed", &StableId("a".into())),
+            Some(&root_id)
+        );
+        assert_eq!(
+            paths.parent("renamed/leaf", &StableId("a-child".into())),
+            Some(&StableId("a".into()))
+        );
+        assert!(paths.parent("same", &StableId("a".into())).is_none());
+    }
+    assert!(!runtime.negative_cache_contains(
+        &backend_id,
+        &absolute("same"),
+        crate::runtime::NegativeCacheKind::MissingPath,
+    ));
+    {
+        let catalog = runtime.catalog.lock().unwrap();
+        assert_eq!(
+            catalog
+                .get_object(&backend_id.0, "a")
+                .unwrap()
+                .unwrap()
+                .display_path,
+            absolute("renamed")
+        );
+        assert_eq!(
+            catalog
+                .get_object(&backend_id.0, "a-child")
+                .unwrap()
+                .unwrap()
+                .display_path,
+            absolute("renamed/leaf")
+        );
+        assert_eq!(
+            catalog
+                .get_object(&backend_id.0, "b")
+                .unwrap()
+                .unwrap()
+                .display_path,
+            absolute("same")
+        );
+        assert_eq!(
+            catalog
+                .get_object(&backend_id.0, "b-child")
+                .unwrap()
+                .unwrap()
+                .display_path,
+            absolute("same/leaf")
+        );
+        // Affected identities are retired without prefix-clobbering the sibling.
+        assert!(catalog.get_snapshot(&backend_id.0, "a").unwrap().is_none());
+        assert!(catalog
+            .get_snapshot(&backend_id.0, "root")
+            .unwrap()
+            .is_none());
+        assert!(catalog.get_snapshot(&backend_id.0, "b").unwrap().is_some());
+    }
+
+    // Path-addressed move with a changed identity retires only the old subtree,
+    // then remembers the new root when its parent is proven.
+    let src = relative_object("b", "same", Some("root"));
+    let dst = relative_object("b-new", "renamed-b", Some("root"));
+    runtime.retire_remote_source_and_remember_destination(&resolved, &src, &dst);
+    {
+        let known = runtime.known_remote_paths.lock().unwrap();
+        let paths = &known[&backend_id];
+        assert!(paths.parent("same", &StableId("b".into())).is_none());
+        assert!(paths
+            .parent("same/leaf", &StableId("b-child".into()))
+            .is_none());
+        assert_eq!(
+            paths.parent("renamed-b", &StableId("b-new".into())),
+            Some(&root_id)
+        );
+        // Earlier rename of A is untouched.
+        assert_eq!(
+            paths.parent("renamed", &StableId("a".into())),
+            Some(&root_id)
+        );
+    }
+    {
+        let catalog = runtime.catalog.lock().unwrap();
+        assert!(catalog.get_object(&backend_id.0, "b").unwrap().is_none());
+        assert!(catalog
+            .get_object(&backend_id.0, "b-child")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            catalog
+                .get_object(&backend_id.0, "a")
+                .unwrap()
+                .unwrap()
+                .display_path,
+            absolute("renamed")
+        );
+    }
+}
+
+#[tokio::test]
+async fn duplicate_mutation_with_unknown_ancestry_fails_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = AppRuntime::initialize_in(temp.path());
+    let adapter = Arc::new(DuplicateFolders::default());
+    let root = adapter.register(&runtime);
+    let (backend_id, _) = runtime.parse_virtual_path(&root).unwrap();
+    let resolved = runtime.resolve_backend(&root);
+    let root_id = StableId("root".into());
+
+    let relative_object = |stable_id: &str, relative: &str, parent: Option<&str>| ObjectRef {
+        local_path_is_lossy: false,
+        key: ObjectKey {
+            backend_id: backend_id.clone(),
+            stable_id: StableId(stable_id.into()),
+        },
+        parent_stable_id: parent.map(|parent| StableId(parent.into())),
+        display_path: relative.into(),
+    };
+    for (id, relative, parent) in [
+        ("a", "same", Some("root")),
+        ("b", "same", Some("root")),
+        ("a-child", "same/leaf", Some("a")),
+        ("b-child", "same/leaf", Some("b")),
+    ] {
+        runtime.remember_remote_object(&relative_object(id, relative, parent), relative);
+    }
+
+    // Unknown source identity: no observed edge for this ID at this path.
+    let unknown = relative_object("unknown", "same", Some("root"));
+    let dst = relative_object("unknown", "renamed", Some("root"));
+    runtime.reconcile_remote_mutation(&resolved, &unknown, Some(&dst), true);
+    {
+        let known = runtime.known_remote_paths.lock().unwrap();
+        let paths = &known[&backend_id];
+        assert_eq!(paths.parent("same", &StableId("b".into())), Some(&root_id));
+        assert_eq!(
+            paths.parent("same/leaf", &StableId("b-child".into())),
+            Some(&StableId("b".into()))
+        );
+        assert!(paths
+            .parent("renamed", &StableId("unknown".into()))
+            .is_none());
+    }
+
+    // Proven source with an unproven destination parent also fails closed.
+    let src = relative_object("a", "same", Some("root"));
+    let orphan_dst = relative_object("a", "orphan/renamed", Some("orphan"));
+    runtime.reconcile_remote_mutation(&resolved, &src, Some(&orphan_dst), true);
+    {
+        let known = runtime.known_remote_paths.lock().unwrap();
+        let paths = &known[&backend_id];
+        assert!(paths.parent("same", &StableId("a".into())).is_none());
+        assert_eq!(paths.parent("same", &StableId("b".into())), Some(&root_id));
+        assert_eq!(
+            paths.parent("same/leaf", &StableId("b-child".into())),
+            Some(&StableId("b".into()))
+        );
+        assert!(paths
+            .parent("orphan/renamed", &StableId("a".into()))
+            .is_none());
+    }
+}
+
+// Two remote identities share a path; their descendants also share a path.
+const MOVE_CACHE_PATHS: [(&str, &str, &str); 4] = [
+    ("target", "same", "root"),
+    ("target-child", "same/leaf", "target"),
+    ("sibling", "same", "root"),
+    ("sibling-child", "same/leaf", "sibling"),
+];
+
+fn seed_move_cache(runtime: &AppRuntime, resolved: &ResolvedBackend) -> ObjectRef {
+    let backend = &resolved.backend_id;
+    let objects = MOVE_CACHE_PATHS.map(|(id, relative, parent)| {
+        let mut object = ObjectRef {
+            local_path_is_lossy: false,
+            key: ObjectKey {
+                backend_id: backend.clone(),
+                stable_id: StableId(id.into()),
+            },
+            parent_stable_id: Some(StableId(parent.into())),
+            display_path: runtime.absolute_display_path(backend, relative),
+        };
+        runtime.cache_list_entry_metadata(&object, None, None, None);
+        runtime.record_directory_snapshot(backend, &object.key.stable_id, 0, true);
+        runtime.remember_negative_path(
+            backend,
+            &object.display_path,
+            NegativeCacheKind::EmptyDirectory(object.key.stable_id.clone()),
+        );
+        object.display_path = relative.into();
+        object
+    });
+    runtime.record_directory_snapshot(backend, &resolved.root_stable_id, 2, true);
+    runtime.remember_negative_path(
+        backend,
+        &runtime.absolute_display_path(backend, "same/missing"),
+        NegativeCacheKind::MissingPath,
+    );
+    let [target, ..] = objects;
+    target
+}
+
+fn assert_move_cache(runtime: &AppRuntime, resolved: &ResolvedBackend, invalidated: bool) {
+    let backend = &resolved.backend_id;
+    let known = runtime.known_remote_paths.lock().unwrap();
+    let catalog = runtime.catalog.lock().unwrap();
+    assert_eq!(
+        catalog.get_snapshot(&backend.0, "root").unwrap().is_none(),
+        invalidated
+    );
+    for (id, relative, parent) in MOVE_CACHE_PATHS {
+        let gone = invalidated && matches!(id, "target" | "target-child");
+        assert_eq!(
+            catalog.get_snapshot(&backend.0, id).unwrap().is_none(),
+            gone,
+            "snapshot {id}"
+        );
+        assert_eq!(
+            catalog.get_object(&backend.0, id).unwrap().is_none(),
+            gone,
+            "object {id}"
+        );
+        assert_eq!(
+            known[backend].parent(relative, &StableId(id.into())),
+            (!gone).then_some(&StableId(parent.into())),
+            "binding {id}",
+        );
+        assert_eq!(
+            runtime.negative_cache_contains(
+                backend,
+                &runtime.absolute_display_path(backend, relative),
+                NegativeCacheKind::EmptyDirectory(StableId(id.into())),
+            ),
+            !gone,
+            "empty-directory cache {id}",
+        );
+    }
+    assert_eq!(
+        runtime.negative_cache_contains(
+            backend,
+            &runtime.absolute_display_path(backend, "same/missing"),
+            NegativeCacheKind::MissingPath,
+        ),
+        !invalidated,
+    );
+}
+
+#[test]
+fn copy_delete_move_invalidates_exact_caches_on_both_backends() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = AppRuntime::initialize_in(temp.path());
+    let adapter = Arc::new(DuplicateFolders::default());
+    let src = adapter
+        .register_as(&runtime, "test-copy-delete-source")
+        .join("same");
+    let dst = adapter
+        .register_as(&runtime, "test-copy-delete-dest")
+        .join("same");
+    let src_resolved = runtime.resolve_backend(&src);
+    let dst_resolved = runtime.resolve_backend(&dst);
+    let src_ref = seed_move_cache(&runtime, &src_resolved);
+    let dst_ref = seed_move_cache(&runtime, &dst_resolved);
+
+    runtime.reconcile_copy_delete_move(
+        &src,
+        &src_resolved,
+        &src_ref,
+        &dst,
+        &dst_resolved,
+        &dst_ref,
+    );
+
+    assert_move_cache(&runtime, &src_resolved, true);
+    assert_move_cache(&runtime, &dst_resolved, true);
+}
+
+#[test]
+fn copy_delete_move_same_key_and_path_leaves_both_siblings_cached() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = AppRuntime::initialize_in(temp.path());
+    let path = Arc::new(DuplicateFolders::default())
+        .register(&runtime)
+        .join("same");
+    let resolved = runtime.resolve_backend(&path);
+    let object = seed_move_cache(&runtime, &resolved);
+
+    runtime.reconcile_copy_delete_move(&path, &resolved, &object, &path, &resolved, &object);
+
+    assert_move_cache(&runtime, &resolved, false);
 }

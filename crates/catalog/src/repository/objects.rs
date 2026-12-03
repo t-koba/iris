@@ -101,6 +101,42 @@ impl CatalogRepository {
         Ok(deleted > 0)
     }
 
+    /// Reconcile one exact key only if its cached path still matches the observed path.
+    /// Returns whether an object (and its thumbnails) was removed.
+    pub fn reconcile_object_path(
+        &self,
+        backend_id: &str,
+        stable_id: &str,
+        old: &str,
+        new: Option<&str>,
+    ) -> Result<bool, CatalogError> {
+        if let Some(new) = new {
+            self.conn.execute(
+                "UPDATE cached_objects SET display_path = ?1
+                 WHERE backend_id = ?2 AND stable_id = ?3 AND display_path = ?4",
+                rusqlite::params![new, backend_id, stable_id, old],
+            )?;
+        } else if self
+            .get_object(backend_id, stable_id)?
+            .is_some_and(|object| object.display_path == old)
+        {
+            self.remove_thumbnail_files(backend_id, stable_id)?;
+            return self.delete_object(backend_id, stable_id);
+        }
+        Ok(false)
+    }
+
+    fn remove_thumbnail_files(
+        &self,
+        backend_id: &str,
+        stable_id: &str,
+    ) -> Result<(), CatalogError> {
+        for entry in self.list_thumbnails(backend_id, stable_id)? {
+            let _ = std::fs::remove_file(entry.cache_file_path);
+        }
+        Ok(())
+    }
+
     /// Display paths starting with `prefix`, for path completion.
     pub fn list_object_display_paths_by_prefix(
         &self,
@@ -150,16 +186,8 @@ impl CatalogRepository {
             .collect::<Vec<_>>();
 
         for stable_id in &stable_ids {
-            for entry in self.list_thumbnails(backend_id, stable_id)? {
-                let _ = std::fs::remove_file(entry.cache_file_path);
-            }
-        }
-
-        for stable_id in &stable_ids {
-            self.conn.execute(
-                "DELETE FROM cached_objects WHERE backend_id = ?1 AND stable_id = ?2",
-                rusqlite::params![backend_id, stable_id],
-            )?;
+            self.remove_thumbnail_files(backend_id, stable_id)?;
+            self.delete_object(backend_id, stable_id)?;
         }
         tracing::debug!(
             backend_id,

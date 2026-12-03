@@ -72,7 +72,7 @@ impl AppRuntime {
                 }
                 return Err(error.to_string());
             }
-            self.rebind_cached_display_path_prefix(
+            self.rebind_local_display_path_prefix(
                 &resolved.backend_id,
                 &target.display_path,
                 &new_path.to_string_lossy(),
@@ -104,18 +104,27 @@ impl AppRuntime {
             )
             .await
             .map_err(|error| guidance.format_backend(error))?;
-        let new_display_path = new_path.to_string_lossy();
-        if path_addressed && src.key != dst.key {
-            // A path key changes on rename. Don't rebind the old key or its descendants.
-            self.purge_cached_display_path_prefix(&resolved.backend_id, &target.display_path);
-            self.purge_cached_display_path_prefix(&resolved.backend_id, &new_display_path);
-            let renamed = ObjectRef {
-                parent_stable_id: src.parent_stable_id.or(dst.parent_stable_id),
-                ..dst
-            };
-            self.remember_remote_object(&renamed, &renamed.display_path);
+        let new_display_path = new_path.to_string_lossy().to_string();
+        if self.is_virtual_display_path(&target.display_path) {
+            // Remote paths are backend-relative in src/dst; the source is an exact key.
+            // Rebind only stable-ID-preserving moves with proven parent chains;
+            // otherwise retire the exact old subtree and remember the new root only
+            // when its parent chain is established. Never touch same-path siblings.
+            if resolved.adapter.move_preserves_stable_ids()
+                && !(path_addressed && src.key != dst.key)
+            {
+                self.reconcile_remote_mutation(&resolved, &src, Some(&dst), true);
+            } else if path_addressed && src.key != dst.key {
+                self.retire_remote_source_and_remember_destination(&resolved, &src, &dst);
+            } else {
+                self.reconcile_remote_mutation(&resolved, &src, Some(&dst), false);
+                self.remember_remote_destination_if_known(&resolved, &dst);
+            }
+        } else if path_addressed && src.key != dst.key {
+            self.purge_local_display_path_prefix(&resolved.backend_id, &target.display_path);
+            self.purge_local_display_path_prefix(&resolved.backend_id, &new_display_path);
         } else {
-            self.rebind_cached_display_path_prefix(
+            self.rebind_local_display_path_prefix(
                 &resolved.backend_id,
                 &target.display_path,
                 &new_display_path,
@@ -267,12 +276,16 @@ impl AppRuntime {
             )
             .await
             .map_err(|error| guidance.format_backend(error))?;
-        self.purge_cached_display_path_prefix(&resolved.backend_id, &object.display_path);
-        self.remember_negative_path(
-            &resolved.backend_id,
-            &object.display_path,
-            NegativeCacheKind::MissingPath,
-        );
+        if self.is_virtual_display_path(&object.display_path) {
+            self.reconcile_remote_deletion(&resolved, &object_ref);
+        } else {
+            self.purge_local_display_path_prefix(&resolved.backend_id, &object.display_path);
+            self.remember_negative_path(
+                &resolved.backend_id,
+                &object.display_path,
+                NegativeCacheKind::MissingPath,
+            );
+        }
         Ok(())
     }
 

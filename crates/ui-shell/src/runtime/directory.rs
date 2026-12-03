@@ -840,7 +840,7 @@ impl AppRuntime {
                 .is_ok_and(|age| age <= DIRECTORY_SNAPSHOT_FAST_PATH_TTL)
     }
 
-    pub(super) fn rebind_cached_display_path_prefix(
+    pub(super) fn rebind_local_display_path_prefix(
         &self,
         backend_id: &BackendId,
         old_display_path: &str,
@@ -856,10 +856,9 @@ impl AppRuntime {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .rebind_display_path_prefix(&backend_id.0, old_display_path, new_display_path);
-        self.move_known_remote_path_prefix(backend_id, old_display_path, new_display_path);
     }
 
-    pub(super) fn purge_cached_display_path_prefix(
+    pub(super) fn purge_local_display_path_prefix(
         &self,
         backend_id: &BackendId,
         display_path: &str,
@@ -877,104 +876,121 @@ impl AppRuntime {
                 .session_cache
                 .remove_prefix(&format!("thumb:{}:{}:", backend_id.0, stable_id));
         }
-        self.forget_known_remote_path_prefix(backend_id, display_path);
     }
 
-    pub(super) fn move_known_remote_path_prefix(
+    pub(super) fn reconcile_remote_mutation(
         &self,
-        backend_id: &BackendId,
-        old_display_path: &str,
-        new_display_path: &str,
-    ) {
-        let Some((_, old_relative)) = self.parse_virtual_display_path(old_display_path) else {
-            return;
-        };
-        let Some((_, new_relative)) = self.parse_virtual_display_path(new_display_path) else {
-            return;
-        };
-
-        let new_parent = (parent_path(&old_relative) != parent_path(&new_relative))
-            .then(|| Path::new(new_display_path).parent())
-            .flatten()
-            .and_then(|path| self.object_ref_for_display_path(path, true).ok())
-            .filter(|object| &object.key.backend_id == backend_id)
-            .map(|object| object.key.stable_id);
-        if let Some(paths) = self
-            .known_remote_paths
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get_mut(backend_id)
-        {
-            paths.rebind_prefix(&old_relative, &new_relative, new_parent.as_ref());
-        }
-    }
-
-    pub(super) fn forget_known_remote_path_prefix(
-        &self,
-        backend_id: &BackendId,
-        display_path: &str,
-    ) {
-        let Some((_, relative_prefix)) = self.parse_virtual_display_path(display_path) else {
-            return;
-        };
-        if let Some(paths) = self
-            .known_remote_paths
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get_mut(backend_id)
-        {
-            paths.forget_prefix(&relative_prefix);
-        }
-    }
-
-    pub(super) async fn reconcile_cache_after_move(
-        &self,
+        resolved: &ResolvedBackend,
         source: &ObjectRef,
-        src_resolved: &ResolvedBackend,
-        destination: &Path,
-        dst_resolved: &ResolvedBackend,
+        destination: Option<&ObjectRef>,
+        preserves_id: bool,
     ) {
-        if src_resolved.backend_id != dst_resolved.backend_id {
-            self.purge_cached_display_path_prefix(&src_resolved.backend_id, &source.display_path);
+        let backend = &source.key.backend_id;
+        let destination = destination.filter(|dst| &dst.key.backend_id == backend);
+        let mut known = self
+            .known_remote_paths
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let paths = known.entry(backend.clone()).or_default();
+        let mutation =
+            paths.reconcile_mutation(&resolved.root_stable_id, source, destination, preserves_id);
+        let absolute = |relative: &str| self.absolute_display_path(backend, relative);
+        let old_absolute = absolute(&source.display_path);
+        self.invalidate_remote_negative_paths(
+            backend,
+            &old_absolute,
+            destination
+                .map(|dst| absolute(&dst.display_path))
+                .as_deref(),
+            &mutation.snapshots,
+        );
+        // A duplicate sibling may still occupy the old display path; do not cache
+        // absence from a mutation that only establishes one object's identity.
+        let catalog = self
+            .catalog
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _ = catalog.invalidate_snapshots(
+            &backend.0,
+            mutation.snapshots.iter().map(|id| id.0.as_str()),
+        );
+        for (old, id, new) in mutation.paths {
+            if catalog
+                .reconcile_object_path(
+                    &backend.0,
+                    &id.0,
+                    &absolute(&old),
+                    new.as_deref().map(absolute).as_deref(),
+                )
+                .unwrap_or_default()
+            {
+                let _ = self
+                    .session_cache
+                    .remove_prefix(&format!("thumb:{}:{}:", backend.0, id.0));
+            }
+        }
+    }
+
+    /// Retire the exact old subtree for a path-addressed move/rename whose identity
+    /// changed, then remember the new root only when its parent chain is proven.
+    pub(super) fn retire_remote_source_and_remember_destination(
+        &self,
+        resolved: &ResolvedBackend,
+        src_ref: &ObjectRef,
+        dst_ref: &ObjectRef,
+    ) {
+        self.reconcile_remote_mutation(resolved, src_ref, Some(dst_ref), false);
+        self.remember_remote_destination_if_known(resolved, dst_ref);
+    }
+
+    /// Remember a path-addressed destination only when its parent chain reaches the
+    /// backend root. Pending identities are never exact and stay undiscovered.
+    pub(super) fn remember_remote_destination_if_known(
+        &self,
+        resolved: &ResolvedBackend,
+        dst_ref: &ObjectRef,
+    ) -> bool {
+        if dst_ref.key.backend_id != resolved.backend_id {
+            return false;
+        }
+        let mut known = self
+            .known_remote_paths
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let paths = known.entry(resolved.backend_id.clone()).or_default();
+        paths.remember_destination_if_parent_known(&resolved.root_stable_id, dst_ref)
+    }
+
+    pub(super) fn reconcile_remote_deletion(
+        &self,
+        resolved: &ResolvedBackend,
+        src_ref: &ObjectRef,
+    ) {
+        self.reconcile_remote_mutation(resolved, src_ref, None, false);
+    }
+
+    pub(super) fn reconcile_copy_delete_move(
+        &self,
+        src: &Path,
+        src_resolved: &ResolvedBackend,
+        src_ref: &ObjectRef,
+        dst: &Path,
+        dst_resolved: &ResolvedBackend,
+        dst_ref: &ObjectRef,
+    ) {
+        if src_ref.key == dst_ref.key && src == dst {
             return;
         }
 
-        let destination_display_path = destination.to_string_lossy().to_string();
-        let destination_object = match self.object_ref_for_path(destination, dst_resolved) {
-            Ok(object) => object,
-            Err(_) => {
-                self.purge_cached_display_path_prefix(
-                    &src_resolved.backend_id,
-                    &source.display_path,
-                );
-                return;
+        // The pre-copy destination ref identifies only what may have been replaced.
+        // Invalidate both endpoints and let a listing establish the new remote identity.
+        for (path, resolved, object) in [(src, src_resolved, src_ref), (dst, dst_resolved, dst_ref)]
+        {
+            if self.parse_virtual_path(path).is_some() {
+                self.reconcile_remote_deletion(resolved, object);
+            } else {
+                self.purge_local_display_path_prefix(&resolved.backend_id, &path.to_string_lossy());
             }
-        };
-
-        let is_remote = self.parse_virtual_path(destination).is_some();
-        let destination_stable_id = if is_remote {
-            dst_resolved
-                .adapter
-                .get_stable_id(&destination_object)
-                .await
-                .ok()
-        } else {
-            Some(destination_object.key.stable_id.clone())
-        };
-
-        if destination_stable_id.as_ref() == Some(&source.key.stable_id) {
-            self.rebind_cached_display_path_prefix(
-                &src_resolved.backend_id,
-                &source.display_path,
-                &destination_display_path,
-            );
-        } else {
-            self.purge_cached_display_path_prefix(&src_resolved.backend_id, &source.display_path);
-        }
-        if let Some(stable_id) = destination_stable_id.filter(|_| is_remote) {
-            let mut moved = destination_object;
-            moved.key.stable_id = stable_id;
-            self.remember_remote_object(&moved, &moved.display_path);
         }
     }
 }
