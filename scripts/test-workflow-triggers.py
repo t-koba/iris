@@ -718,7 +718,7 @@ def release_verification_contract():
         and not re.search(r"(?m)^    (?:if|continue-on-error):|^        continue-on-error:", parity_call + verify)
         and not any(token in verify for token in ("upload-artifact", "action-gh-release", "GITHUB_REF"))
         and "          IRIS_RELEASE_VERSION: ${{ needs.release-preflight.outputs.version }}\n" in inventory
-        and '"iris_${IRIS_RELEASE_VERSION}_${DEB_ARCH}.deb"' in inventory
+        and "          DEB_ARCH: ${{ needs.package-linux.outputs.deb-arch }}\n" in inventory
         and "    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')\n"
             "    needs: [release-preflight, verify-release]\n" in publish
         and "    permissions:\n      contents: write\n    steps:\n" in publish

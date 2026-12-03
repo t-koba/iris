@@ -91,16 +91,7 @@ class ReleaseModes(unittest.TestCase):
                             self.assertIn(marker, body)
                         self.assertNotIn("setup installer is Authenticode-signed", body)
 
-    def test_all_platform_assets_and_checksums_remain_publication_gates(self):
-        gate = step(self.text, "Verify complete release set")
-        for marker in (
-            "Iris-macos.zip", "Iris-macos.pkg", "Iris-linux-appdir.tar.gz",
-            '"iris_${IRIS_RELEASE_VERSION}_${DEB_ARCH}.deb"',
-            "Iris-windows.zip", "Iris-windows-setup.exe", "$file.sha256",
-            "diff -u", "sha256sum -c",
-        ):
-            with self.subTest(marker=marker):
-                self.assertIn(marker, gate)
+    def test_publication_requires_staged_release_assets(self):
         publish = step(self.text, "Publish complete release")
         self.assertIn("fail_on_unmatched_files: true", publish)
         self.assertIn("files: dist/release/*", publish)

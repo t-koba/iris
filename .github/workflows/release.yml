@@ -64,6 +64,9 @@ jobs:
       - name: Validate release policy gate offline
         timeout-minutes: 1
         run: python scripts/test-release-policy.py
+      - name: Validate release asset verifier offline
+        timeout-minutes: 1
+        run: python3 scripts/test-release-assets.py
       - name: Validate release parity gate offline
         timeout-minutes: 1
         run: python scripts/test-release-parity.py
@@ -642,7 +645,7 @@ jobs:
           try {
             foreach ($file in @("Iris-windows.zip", "Iris-windows-setup.exe")) {
               $hash = Get-FileHash -Algorithm SHA256 $file
-              "$($hash.Hash.ToLowerInvariant())  $file" | Out-File -Encoding ascii "$file.sha256"
+              "$($hash.Hash.ToLowerInvariant())  $file`n" | Out-File -Encoding ascii -NoNewline "$file.sha256"
               $expected = (Get-Content "$file.sha256").Split(" ")[0]
               $actual = (Get-FileHash -Algorithm SHA256 $file).Hash.ToLowerInvariant()
               if ($actual -ne $expected) { throw "checksum verification failed: $file" }
@@ -797,25 +800,9 @@ jobs:
         env:
           IRIS_RELEASE_VERSION: ${{ needs.release-preflight.outputs.version }}
           DEB_ARCH: ${{ needs.package-linux.outputs.deb-arch }}
-        run: |
-          cd dist/release
-          payloads=(
-            Iris-macos.zip
-            Iris-macos.pkg
-            Iris-linux-appdir.tar.gz
-            "iris_${IRIS_RELEASE_VERSION}_${DEB_ARCH}.deb"
-            Iris-windows.zip
-            Iris-windows-setup.exe
-          )
-          for file in "${payloads[@]}"; do
-            printf '%s\n' "$file" "$file.sha256"
-          done | sort > "$RUNNER_TEMP/expected-release-files"
-          find . -mindepth 1 -printf '%P\n' | sort > "$RUNNER_TEMP/actual-release-files"
-          diff -u "$RUNNER_TEMP/expected-release-files" "$RUNNER_TEMP/actual-release-files"
-          for file in "${payloads[@]}"; do
-            test -s "$file"
-            sha256sum -c "$file.sha256"
-          done
+        run: >-
+          python3 scripts/release_assets.py dist/release
+          --version "$IRIS_RELEASE_VERSION" --deb-arch "$DEB_ARCH"
       - name: Verify final macOS ZIP evidence
         env:
           SIGNING_MODE: ${{ needs.release-preflight.outputs.signing_mode }}
