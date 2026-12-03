@@ -1,0 +1,254 @@
+//! Google Drive API v3 transport. The caller supplies an access token and owns refresh,
+//! listing policy and selection of an export format. This client uses Drive's default listing
+//! corpus; it does not send shared-drive options or resource keys.
+
+use bytes::Bytes;
+use futures_util::{Stream, TryStreamExt};
+use reqwest::{
+    header::{HeaderValue, AUTHORIZATION},
+    redirect::Policy,
+    Client, ClientBuilder, RequestBuilder, Response, StatusCode, Url,
+};
+use serde::{de::DeserializeOwned, Deserialize};
+use std::{fmt, pin::Pin, time::Duration};
+
+const FILES_URL: &str = "https://www.googleapis.com/drive/v3/files";
+const FILE_FIELDS: &str = "id,name,mimeType,size,modifiedTime";
+// Drive API v3 accepts at most 1000 files per page; request the maximum to reduce round trips.
+const DRIVE_API_MAX_PAGE_SIZE: u16 = 1000;
+
+/// Limits for requests to Drive. The byte limit applies only to successful JSON responses.
+#[derive(Clone, Copy)]
+pub struct DriveLimits {
+    /// Connection budget (default 10 seconds).
+    pub connect_timeout: Duration,
+    /// Wait for response headers or the next body chunk (default 30 seconds).
+    pub read_idle_timeout: Duration,
+    /// Maximum buffered JSON body size (default 4 MiB).
+    pub max_json_bytes: usize,
+}
+
+impl Default for DriveLimits {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(10),
+            read_idle_timeout: Duration::from_secs(30),
+            max_json_bytes: 4 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveFile {
+    pub id: String,
+    pub name: String,
+    pub mime_type: String,
+    /// The API represents this byte count as a decimal string and can omit it.
+    pub size: Option<String>,
+    pub modified_time: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveFilePage {
+    #[serde(default)]
+    pub files: Vec<DriveFile>,
+    pub next_page_token: Option<String>,
+    #[serde(default)]
+    pub incomplete_search: bool,
+}
+
+/// No underlying error, request URL, response headers or response body is retained.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DriveError {
+    Client,
+    InvalidToken,
+    InvalidFileId,
+    Timeout,
+    Transport,
+    Status(StatusCode),
+    JsonTooLarge,
+    InvalidJson,
+}
+
+impl DriveError {
+    fn transport(error: reqwest::Error) -> Self {
+        if error.is_timeout() {
+            Self::Timeout
+        } else {
+            Self::Transport
+        }
+    }
+}
+
+impl fmt::Display for DriveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Client => "could not configure the Google Drive client",
+            Self::InvalidToken => "invalid Google Drive access token",
+            Self::InvalidFileId => "invalid Google Drive file ID",
+            Self::Timeout => "Google Drive request timed out",
+            Self::Transport => "Google Drive transport failed",
+            Self::Status(status) => {
+                return write!(f, "Google Drive returned HTTP {}", status.as_u16())
+            }
+            Self::JsonTooLarge => "Google Drive JSON response exceeded the size limit",
+            Self::InvalidJson => "invalid Google Drive JSON response",
+        })
+    }
+}
+
+impl std::error::Error for DriveError {}
+
+/// Download and export bodies are streamed without a total transfer deadline.
+pub type DriveStream = Pin<Box<dyn Stream<Item = Result<Bytes, DriveError>> + Send>>;
+
+pub struct DriveClient {
+    http: Client,
+    files_url: Url,
+    authorization: HeaderValue,
+    max_json_bytes: usize,
+}
+
+fn bearer_header(token: &str) -> Result<HeaderValue, DriveError> {
+    if token.is_empty() || token.bytes().any(|b| !b.is_ascii_graphic()) {
+        return Err(DriveError::InvalidToken);
+    }
+    let mut value =
+        HeaderValue::try_from(format!("Bearer {token}")).map_err(|_| DriveError::InvalidToken)?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+fn http_builder(limits: DriveLimits) -> Result<ClientBuilder, DriveError> {
+    if limits.max_json_bytes == 0
+        || [limits.connect_timeout, limits.read_idle_timeout]
+            .into_iter()
+            .any(|d| d.is_zero() || tokio::time::Instant::now().checked_add(d).is_none())
+    {
+        return Err(DriveError::Client);
+    }
+    crate::ensure_tls_crypto_provider();
+    Ok(Client::builder()
+        .redirect(Policy::none())
+        .connect_timeout(limits.connect_timeout)
+        .read_timeout(limits.read_idle_timeout))
+}
+
+impl DriveClient {
+    pub fn new(access_token: &str) -> Result<Self, DriveError> {
+        Self::with_limits(access_token, DriveLimits::default())
+    }
+
+    pub fn with_limits(access_token: &str, limits: DriveLimits) -> Result<Self, DriveError> {
+        Ok(Self {
+            authorization: bearer_header(access_token)?,
+            http: http_builder(limits)?
+                .https_only(true)
+                .build()
+                .map_err(|_| DriveError::Client)?,
+            files_url: Url::parse(FILES_URL).map_err(|_| DriveError::Client)?,
+            max_json_bytes: limits.max_json_bytes,
+        })
+    }
+
+    /// Returns one page. Pass the preceding page's token with the same query until no token
+    /// is returned, even if a page is empty. `query` is a Drive `q` expression, not a URL fragment:
+    /// the caller escapes Drive literals; this method applies URL encoding.
+    pub async fn list_files(
+        &self,
+        query: Option<&str>,
+        page_token: Option<&str>,
+    ) -> Result<DriveFilePage, DriveError> {
+        let fields = format!("nextPageToken,incompleteSearch,files({FILE_FIELDS})");
+        let mut request = self
+            .http
+            .get(self.files_url.clone())
+            .query(&[("fields", fields)])
+            .query(&[("pageSize", DRIVE_API_MAX_PAGE_SIZE)]);
+        if let Some(query) = query {
+            request = request.query(&[("q", query)]);
+        }
+        if let Some(token) = page_token {
+            request = request.query(&[("pageToken", token)]);
+        }
+        self.json(request).await
+    }
+
+    pub async fn metadata(&self, file_id: &str) -> Result<DriveFile, DriveError> {
+        let url = self.file_url(file_id, false)?;
+        self.json(self.http.get(url).query(&[("fields", FILE_FIELDS)]))
+            .await
+    }
+
+    /// Downloads stored binary content (`files.get?alt=media`).
+    pub async fn download(&self, file_id: &str) -> Result<DriveStream, DriveError> {
+        let url = self.file_url(file_id, false)?;
+        self.stream(self.http.get(url).query(&[("alt", "media")]))
+            .await
+    }
+
+    /// Exports a Google Workspace file in the caller's requested MIME type.
+    pub async fn export(&self, file_id: &str, mime_type: &str) -> Result<DriveStream, DriveError> {
+        let url = self.file_url(file_id, true)?;
+        self.stream(self.http.get(url).query(&[("mimeType", mime_type)]))
+            .await
+    }
+
+    fn file_url(&self, file_id: &str, export: bool) -> Result<Url, DriveError> {
+        // Url's path-segment serializer discards dot segments rather than treating them as IDs.
+        if matches!(file_id, "" | "." | "..") {
+            return Err(DriveError::InvalidFileId);
+        }
+        let mut url = self.files_url.clone();
+        {
+            let mut path = url.path_segments_mut().map_err(|_| DriveError::Client)?;
+            path.push(file_id);
+            if export {
+                path.push("export");
+            }
+        }
+        Ok(url)
+    }
+
+    async fn send(&self, request: RequestBuilder) -> Result<Response, DriveError> {
+        let response = request
+            .header(AUTHORIZATION, self.authorization.clone())
+            .send()
+            .await
+            .map_err(DriveError::transport)?;
+        if !response.status().is_success() {
+            return Err(DriveError::Status(response.status()));
+        }
+        Ok(response)
+    }
+
+    async fn json<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T, DriveError> {
+        let mut response = self.send(request).await?;
+        if response
+            .content_length()
+            .is_some_and(|n| n > self.max_json_bytes as u64)
+        {
+            return Err(DriveError::JsonTooLarge);
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(DriveError::transport)? {
+            if chunk.len() > self.max_json_bytes - body.len() {
+                return Err(DriveError::JsonTooLarge);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&body).map_err(|_| DriveError::InvalidJson)
+    }
+
+    async fn stream(&self, request: RequestBuilder) -> Result<DriveStream, DriveError> {
+        let response = self.send(request).await?;
+        Ok(Box::pin(
+            response.bytes_stream().map_err(DriveError::transport),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests;
