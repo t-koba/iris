@@ -12,7 +12,7 @@ impl AppRuntime {
         runtime
     }
 
-    fn initialize_in(data_dir: &Path) -> Arc<Self> {
+    pub(super) fn initialize_in(data_dir: &Path) -> Arc<Self> {
         let event_bus = Arc::new(EventBus::new(1024));
         let mut registry = BackendRegistry::new();
         let local_backend_id = BackendId("local".to_string());
@@ -358,7 +358,7 @@ impl AppRuntime {
         self.known_remote_paths
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .retain(|(id, _), _| id != &backend_id.0);
+            .remove(&backend_id);
         Ok(true)
     }
 
@@ -718,7 +718,6 @@ impl AppRuntime {
                 root_stable_id: root_stable_id.clone(),
             });
         }
-        self.remember_remote_path(&backend_id, "", &root_stable_id);
         CloudSidebarLocation {
             name: display_name,
             path: root_path.to_string_lossy().to_string(),
@@ -811,42 +810,14 @@ impl AppRuntime {
         serde_json::from_slice(&bytes).map_err(|error| error.to_string())
     }
 
-    pub(super) fn remember_remote_path(
-        &self,
-        backend_id: &BackendId,
-        relative_path: &str,
-        stable_id: &StableId,
-    ) {
-        self.remember_remote_identity(backend_id, relative_path, stable_id, None);
-    }
-
     pub(super) fn remember_remote_object(&self, object: &ObjectRef, relative_path: &str) {
-        self.remember_remote_identity(
-            &object.key.backend_id,
-            relative_path,
-            &object.key.stable_id,
-            object.parent_stable_id.as_ref(),
-        );
-    }
-
-    fn remember_remote_identity(
-        &self,
-        backend_id: &BackendId,
-        relative_path: &str,
-        stable_id: &StableId,
-        parent: Option<&StableId>,
-    ) {
-        let mut known = self
-            .known_remote_paths
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let remembered_parent = known
-            .entry((backend_id.0.clone(), relative_path.to_owned()))
-            .or_default()
-            .entry(stable_id.clone())
-            .or_default();
-        if let Some(parent) = parent {
-            *remembered_parent = Some(parent.clone());
+        if let Some(parent) = &object.parent_stable_id {
+            self.known_remote_paths
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .entry(object.key.backend_id.clone())
+                .or_default()
+                .remember(relative_path, &object.key.stable_id, parent);
         }
     }
 }

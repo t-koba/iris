@@ -109,7 +109,11 @@ impl AppRuntime {
             // A path key changes on rename. Don't rebind the old key or its descendants.
             self.purge_cached_display_path_prefix(&resolved.backend_id, &target.display_path);
             self.purge_cached_display_path_prefix(&resolved.backend_id, &new_display_path);
-            self.remember_remote_path(&resolved.backend_id, &dst.display_path, &dst.key.stable_id);
+            let renamed = ObjectRef {
+                parent_stable_id: src.parent_stable_id.or(dst.parent_stable_id),
+                ..dst
+            };
+            self.remember_remote_object(&renamed, &renamed.display_path);
         } else {
             self.rebind_cached_display_path_prefix(
                 &resolved.backend_id,

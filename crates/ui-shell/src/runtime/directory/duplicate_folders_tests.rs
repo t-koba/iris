@@ -13,20 +13,69 @@ use iris_core_domain::types::{
     session::BackendSession,
 };
 
-struct DuplicateFolders;
+#[derive(Clone, Copy, Default)]
+enum RootListing {
+    #[default]
+    Both,
+    SurvivorOnly,
+    FailSecondPage,
+    Renamed,
+}
+
+#[derive(Default)]
+struct DuplicateFolders(Mutex<RootListing>);
+
+impl DuplicateFolders {
+    fn register(self: &Arc<Self>, runtime: &AppRuntime) -> PathBuf {
+        let backend_id = BackendId("test-duplicate-folders".into());
+        let root = virtual_root_path(&backend_id);
+        runtime
+            .registry
+            .lock()
+            .unwrap()
+            .register(backend_id.clone(), self.clone());
+        runtime
+            .registered_backends
+            .lock()
+            .unwrap()
+            .push(RegisteredBackend {
+                backend_id,
+                root_path: root.clone(),
+                kind: VolumeKind::OtherNetwork,
+                display_name: "Duplicate folders test".into(),
+                root_stable_id: StableId("root".into()),
+            });
+        root
+    }
+}
 
 #[async_trait]
 impl BackendAdapter for DuplicateFolders {
     async fn list_names(
         &self,
         dir: &ObjectRef,
-        _: Option<ListCursor>,
+        cursor: Option<ListCursor>,
     ) -> Result<ListPage, BackendError> {
-        let children: &[(&str, &str)] = match dir.key.stable_id.0.as_str() {
-            "root" => &[("a", "same"), ("b", "same")],
-            "a" => &[("a-child", "left")],
-            "b" => &[("b-child", "right")],
-            "a-child" | "b-child" => &[],
+        let (children, more): (&[(&str, &str)], bool) = match dir.key.stable_id.0.as_str() {
+            "root" => match (*self.0.lock().unwrap(), cursor.is_some()) {
+                (RootListing::Both, false) => (&[("a", "same")], true),
+                (RootListing::Both, true) | (RootListing::SurvivorOnly, false) => {
+                    (&[("b", "same")], false)
+                }
+                (RootListing::FailSecondPage, false) => (&[("b", "same")], true),
+                (RootListing::FailSecondPage, true) => {
+                    return Err(BackendError::PermissionDenied {
+                        object: dir.clone(),
+                        operation: "list second page",
+                    });
+                }
+                (RootListing::Renamed, false) => (&[("b", "renamed")], false),
+                _ => panic!("unexpected cursor: {cursor:?}"),
+            },
+            "a" => (&[("a-child", "left")], false),
+            "b" => (&[("b-child", "right")], false),
+            "a-child" => (&[("a-grandchild", "deep")], false),
+            "a-grandchild" | "b-child" => (&[], false),
             id => panic!("unexpected directory ID: {id}"),
         };
         Ok(ListPage {
@@ -54,7 +103,7 @@ impl BackendAdapter for DuplicateFolders {
                     })
                 })
                 .collect(),
-            next_cursor: None,
+            next_cursor: more.then(|| ListCursor("next".into())),
         })
     }
 
@@ -133,24 +182,8 @@ async fn dispatch(state: &mut AppState, message: Message) {
 async fn duplicate_folder_navigation_preserves_object_identity() {
     // Only a synthetic adapter in memory: no cloud accounts, credentials or remote requests.
     let runtime = app_runtime();
-    let backend_id = BackendId("test-duplicate-folders".into());
-    let root = virtual_root_path(&backend_id);
-    runtime
-        .registry
-        .lock()
-        .unwrap()
-        .register(backend_id.clone(), Arc::new(DuplicateFolders));
-    runtime
-        .registered_backends
-        .lock()
-        .unwrap()
-        .push(RegisteredBackend {
-            backend_id: backend_id.clone(),
-            root_path: root.clone(),
-            kind: VolumeKind::OtherNetwork,
-            display_name: "Duplicate folders test".into(),
-            root_stable_id: StableId("root".into()),
-        });
+    let root = Arc::new(DuplicateFolders::default()).register(runtime);
+    let (backend_id, _) = runtime.parse_virtual_path(&root).unwrap();
 
     for pane in 0..2 {
         let mut state = AppState::default();
@@ -285,5 +318,124 @@ async fn duplicate_folder_navigation_preserves_object_identity() {
         .known_remote_paths
         .lock()
         .unwrap()
-        .retain(|(id, _), _| id != &backend_id.0);
+        .remove(&backend_id);
+}
+
+#[tokio::test]
+async fn complete_refresh_retires_deleted_and_renamed_folder_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = AppRuntime::initialize_in(temp.path());
+    let adapter = Arc::new(DuplicateFolders::default());
+    let root = adapter.register(&runtime);
+    let root = root.to_str().unwrap();
+    let guidance = runtime.backend_error_guidance();
+    let folders = runtime
+        .read_directory_entries(root, true, None, &guidance)
+        .await
+        .unwrap();
+    let [a, b] = folders.as_slice() else {
+        panic!("expected two folders")
+    };
+    let a_children = runtime
+        .read_directory_object(&a.object_ref, true, None, &guidance)
+        .await
+        .unwrap();
+    let left = &a_children[0].object_ref;
+    let descendants = runtime
+        .read_directory_object(left, true, None, &guidance)
+        .await
+        .unwrap();
+    let deep = &descendants[0].object_ref;
+    let b_children = runtime
+        .read_directory_object(&b.object_ref, true, None, &guidance)
+        .await
+        .unwrap();
+    let right = &b_children[0].object_ref;
+    let route = |object: &ObjectRef| {
+        runtime
+            .remote_directory_target(&object.display_path)
+            .unwrap()
+            .key
+    };
+    assert!(runtime
+        .remote_directory_target(&a.object_ref.display_path)
+        .unwrap_err()
+        .contains("Ambiguous remote path"));
+    assert_eq!(route(deep), deep.key);
+
+    *adapter.0.lock().unwrap() = RootListing::SurvivorOnly;
+    runtime
+        .read_directory_entries(root, true, None, &guidance)
+        .await
+        .unwrap();
+    assert_eq!(route(&b.object_ref), b.object_ref.key);
+    assert_eq!(route(right), right.key);
+    for stale in [left, deep] {
+        let (_, relative) = runtime
+            .parse_virtual_display_path(&stale.display_path)
+            .unwrap();
+        assert!(
+            runtime.known_remote_paths.lock().unwrap()[&stale.key.backend_id]
+                .parent(&relative, &stale.key.stable_id)
+                .is_none()
+        );
+        // A delayed cached observation may restore an edge, but not its deleted ancestor.
+        runtime.remember_remote_object(stale, &relative);
+        assert!(route(stale).stable_id.0.starts_with("pending:"));
+        assert!(runtime
+            .stable_id_for_path(Path::new(&stale.display_path))
+            .0
+            .starts_with("pending:"));
+    }
+
+    *adapter.0.lock().unwrap() = RootListing::Renamed;
+    let renamed = runtime
+        .read_directory_entries(root, true, None, &guidance)
+        .await
+        .unwrap();
+    assert_eq!(route(&renamed[0].object_ref), b.object_ref.key);
+    assert!(route(&b.object_ref).stable_id.0.starts_with("pending:"));
+    let (_, relative) = runtime
+        .parse_virtual_display_path(&right.display_path)
+        .unwrap();
+    assert!(
+        runtime.known_remote_paths.lock().unwrap()[&right.key.backend_id]
+            .parent(&relative, &right.key.stable_id)
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn limited_and_failed_refreshes_keep_cached_folder_ids() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = AppRuntime::initialize_in(temp.path());
+    let adapter = Arc::new(DuplicateFolders::default());
+    let root = adapter.register(&runtime);
+    let root = root.to_str().unwrap();
+    let guidance = runtime.backend_error_guidance();
+    let folders = runtime
+        .read_directory_entries(root, true, None, &guidance)
+        .await
+        .unwrap();
+    assert_eq!(folders.len(), 2);
+    let same = &folders[0].object_ref.display_path;
+    for (listing, limit) in [
+        (RootListing::FailSecondPage, Some(1)), // returns before the next page
+        (RootListing::SurvivorOnly, Some(2)),   // reaches EOF with a limit still set
+        (RootListing::FailSecondPage, None),    // fails after the first page succeeded
+    ] {
+        *adapter.0.lock().unwrap() = listing;
+        let result = runtime
+            .read_directory_entries(root, true, limit, &guidance)
+            .await;
+        if limit.is_some() {
+            assert_eq!(result.unwrap()[0].object_ref.key, folders[1].object_ref.key);
+        } else {
+            assert!(result.is_err());
+        }
+        assert!(runtime
+            .remote_directory_target(same)
+            .unwrap_err()
+            .contains("Ambiguous remote path"));
+    }
 }

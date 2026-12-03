@@ -312,9 +312,10 @@ impl AppRuntime {
                 .known_remote_paths
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .keys()
-                .filter(|(id, _)| id == &backend_id.0)
-                .map(|(_, relative)| relative.clone())
+                .get(&backend_id)
+                .into_iter()
+                .flat_map(remote_paths::RemotePaths::paths)
+                .cloned()
                 .collect::<Vec<_>>();
             for relative in known_paths {
                 let path = self.absolute_display_path(&backend_id, &relative);
@@ -376,10 +377,9 @@ impl AppRuntime {
                         .rsplit_once('/')
                         .map_or_else(String::new, |(prefix, _)| prefix.to_owned());
                     let parent_stable_id = known
-                        .get(&(backend_id.0.clone(), relative.clone()))
-                        .and_then(|ids| ids.get(&parent))
-                        .cloned()
-                        .flatten();
+                        .get(&backend_id)
+                        .and_then(|paths| paths.parent(&relative, &parent))
+                        .cloned();
                     object = Arc::new(ObjectRef {
                         key: ObjectKey {
                             backend_id: backend_id.clone(),
@@ -458,6 +458,7 @@ impl AppRuntime {
         let mut entries = Vec::new();
         let mut cursor = None;
         let mut listed_count = 0usize;
+        let mut seen = limit.is_none().then(remote_paths::RemoteChildren::new);
 
         loop {
             let page = adapter
@@ -472,6 +473,12 @@ impl AppRuntime {
                     iris_core_domain::types::list::ListEntry::from_listed_entry(listed_entry);
                 let full_path =
                     self.absolute_display_path(backend_id, &entry.object_ref.display_path);
+                if let Some(seen) = &mut seen {
+                    seen.insert((
+                        entry.object_ref.display_path.clone(),
+                        entry.object_ref.key.stable_id.clone(),
+                    ));
+                }
                 self.remember_remote_object(&entry.object_ref, &entry.object_ref.display_path);
                 entry.object_ref.display_path = full_path.clone();
                 if !entry.metadata_pending() {
@@ -525,6 +532,18 @@ impl AppRuntime {
             cursor = page.next_cursor;
             if cursor.is_none() {
                 break;
+            }
+        }
+
+        // A cursor reaching EOF, without a caller limit, is the only evidence of absence.
+        if let Some(seen) = seen {
+            if let Some(paths) = self
+                .known_remote_paths
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get_mut(backend_id)
+            {
+                paths.reconcile(&dir, &seen);
             }
         }
 
@@ -739,13 +758,14 @@ impl AppRuntime {
                     .map(|backend| backend.root_stable_id.clone())
                     .unwrap_or_else(|| StableId(format!("root:{}", backend_id.0)));
             }
+            let resolved = self.resolve_backend(path);
             if let Some(stable_id) = self
                 .known_remote_paths
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .get(&(backend_id.0.clone(), relative_path.clone()))
-                .filter(|ids| ids.len() == 1)
-                .and_then(|ids| ids.keys().next().cloned())
+                .get(&backend_id)
+                .and_then(|paths| paths.lookup(&resolved, &relative_path).ok().flatten())
+                .map(|(id, _)| id.clone())
             {
                 return stable_id;
             }
@@ -884,42 +904,19 @@ impl AppRuntime {
             return;
         };
 
-        let descendant_prefix = if old_relative.is_empty() {
-            None
-        } else {
-            Some(format!("{old_relative}/"))
-        };
-        let mut known = self
+        let new_parent = (parent_path(&old_relative) != parent_path(&new_relative))
+            .then(|| Path::new(new_display_path).parent())
+            .flatten()
+            .and_then(|path| self.object_ref_for_display_path(path, true).ok())
+            .filter(|object| &object.key.backend_id == backend_id)
+            .map(|object| object.key.stable_id);
+        if let Some(paths) = self
             .known_remote_paths
             .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let updates = known
-            .iter()
-            .filter_map(|((known_backend, relative_path), stable_id)| {
-                if known_backend != &backend_id.0 {
-                    return None;
-                }
-                let matches_exact = relative_path == &old_relative;
-                let matches_descendant = descendant_prefix
-                    .as_ref()
-                    .is_some_and(|prefix| relative_path.starts_with(prefix));
-                if matches_exact || matches_descendant {
-                    Some((relative_path.clone(), stable_id.clone()))
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
-
-        for (old_relative_path, stable_id) in updates {
-            known.remove(&(backend_id.0.clone(), old_relative_path.clone()));
-            let suffix = old_relative_path
-                .strip_prefix(&old_relative)
-                .unwrap_or_default();
-            known
-                .entry((backend_id.0.clone(), format!("{new_relative}{suffix}")))
-                .or_default()
-                .extend(stable_id);
+            .unwrap_or_else(|error| error.into_inner())
+            .get_mut(backend_id)
+        {
+            paths.rebind_prefix(&old_relative, &new_relative, new_parent.as_ref());
         }
     }
 
@@ -931,28 +928,13 @@ impl AppRuntime {
         let Some((_, relative_prefix)) = self.parse_virtual_display_path(display_path) else {
             return;
         };
-        let descendant_prefix = if relative_prefix.is_empty() {
-            None
-        } else {
-            Some(format!("{relative_prefix}/"))
-        };
-        let mut known = self
+        if let Some(paths) = self
             .known_remote_paths
             .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let stale_keys = known
-            .keys()
-            .filter(|(known_backend, relative_path)| {
-                known_backend == &backend_id.0
-                    && (relative_path == &relative_prefix
-                        || descendant_prefix
-                            .as_ref()
-                            .is_some_and(|prefix| relative_path.starts_with(prefix)))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        for key in stale_keys {
-            known.remove(&key);
+            .unwrap_or_else(|error| error.into_inner())
+            .get_mut(backend_id)
+        {
+            paths.forget_prefix(&relative_prefix);
         }
     }
 
@@ -980,7 +962,8 @@ impl AppRuntime {
             }
         };
 
-        let destination_stable_id = if self.parse_virtual_path(destination).is_some() {
+        let is_remote = self.parse_virtual_path(destination).is_some();
+        let destination_stable_id = if is_remote {
             dst_resolved
                 .adapter
                 .get_stable_id(&destination_object)
@@ -990,36 +973,19 @@ impl AppRuntime {
             Some(destination_object.key.stable_id.clone())
         };
 
-        match destination_stable_id {
-            Some(stable_id) if stable_id == source.key.stable_id => {
-                self.rebind_cached_display_path_prefix(
-                    &src_resolved.backend_id,
-                    &source.display_path,
-                    &destination_display_path,
-                );
-                if let Some((backend_id, relative_path)) =
-                    self.parse_virtual_display_path(&destination_display_path)
-                {
-                    self.remember_remote_path(&backend_id, &relative_path, &stable_id);
-                }
-            }
-            Some(stable_id) => {
-                self.purge_cached_display_path_prefix(
-                    &src_resolved.backend_id,
-                    &source.display_path,
-                );
-                if let Some((backend_id, relative_path)) =
-                    self.parse_virtual_display_path(&destination_display_path)
-                {
-                    self.remember_remote_path(&backend_id, &relative_path, &stable_id);
-                }
-            }
-            None => {
-                self.purge_cached_display_path_prefix(
-                    &src_resolved.backend_id,
-                    &source.display_path,
-                );
-            }
+        if destination_stable_id.as_ref() == Some(&source.key.stable_id) {
+            self.rebind_cached_display_path_prefix(
+                &src_resolved.backend_id,
+                &source.display_path,
+                &destination_display_path,
+            );
+        } else {
+            self.purge_cached_display_path_prefix(&src_resolved.backend_id, &source.display_path);
+        }
+        if let Some(stable_id) = destination_stable_id.filter(|_| is_remote) {
+            let mut moved = destination_object;
+            moved.key.stable_id = stable_id;
+            self.remember_remote_object(&moved, &moved.display_path);
         }
     }
 }

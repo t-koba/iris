@@ -106,7 +106,7 @@ impl AppRuntime {
                 });
             }
 
-            let (parent_path, name) = relative_path
+            let (parent_relative, name) = relative_path
                 .rsplit_once('/')
                 .unwrap_or(("", &relative_path));
             let (known_stable_id, parent_stable_id, grandparent_id) = {
@@ -114,37 +114,24 @@ impl AppRuntime {
                     .known_remote_paths
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
-                let lookup = |path: &str| {
-                    if path.is_empty() {
-                        return Ok(Some((resolved.root_stable_id.clone(), None)));
-                    }
-                    let Some(ids) = known.get(&(resolved.backend_id.0.clone(), path.to_owned()))
-                    else {
-                        return Ok(None);
-                    };
-                    if ids.len() > 1 {
-                        return Err(format!(
-                            "Ambiguous remote path: {path}. Select the intended item from its listing."
-                        ));
-                    }
-                    Ok(ids
-                        .iter()
-                        .next()
-                        .map(|(id, parent)| (id.clone(), parent.clone())))
+                let lookup = |path: &str| match known.get(&resolved.backend_id) {
+                    Some(paths) => paths.lookup(resolved, path),
+                    None => Ok(None),
                 };
-                let target = lookup(&relative_path)?;
-                if let Some((id, Some(parent))) = target {
-                    (Some(id), Some(parent), None)
+                if let Some((id, parent)) = lookup(&relative_path)? {
+                    (Some(id.clone()), Some(parent.clone()), None)
+                } else if parent_relative.is_empty() {
+                    (None, Some(resolved.root_stable_id.clone()), None)
+                } else if let Some((id, grandparent)) = lookup(parent_relative)? {
+                    (None, Some(id.clone()), Some(grandparent.clone()))
                 } else {
-                    let (parent_id, grandparent_id) = lookup(parent_path)?.unzip();
-                    let mut grandparent_id = grandparent_id.flatten();
-                    if parent_id.is_some() && grandparent_id.is_none() && !parent_path.is_empty() {
-                        let prefix = parent_path
-                            .rsplit_once('/')
-                            .map_or("", |(prefix, _)| prefix);
-                        grandparent_id = lookup(prefix)?.map(|(id, _)| id);
+                    // An uncached intermediate component must not hide an ambiguous ancestor.
+                    let mut prefix = parent_path(parent_relative);
+                    while !prefix.is_empty() {
+                        lookup(prefix)?;
+                        prefix = parent_path(prefix);
                     }
-                    (target.map(|(id, _)| id), parent_id, grandparent_id)
+                    (None, None, None)
                 }
             };
             if known_stable_id.is_none() {
@@ -156,7 +143,7 @@ impl AppRuntime {
                             stable_id: stable_id.clone(),
                         },
                         parent_stable_id: grandparent_id,
-                        display_path: parent_path.to_owned(),
+                        display_path: parent_relative.to_owned(),
                     };
                     resolved.adapter.object_ref_for_child(&parent, name)
                 } else {

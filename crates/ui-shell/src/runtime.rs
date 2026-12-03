@@ -6,6 +6,7 @@ mod jobs_bridge;
 mod map_tiles;
 mod negative_cache;
 mod path_routing;
+mod remote_paths;
 mod remote_shortcuts;
 mod thumbnail_bridge;
 mod transfer_driver;
@@ -76,6 +77,7 @@ use iris_transfer::method_selector::{
     select_copy_method, select_move_method, CopyMethod, MoveMethod,
 };
 use negative_cache::{NegativeCacheKind, NegativePathCache};
+use remote_paths::{parent_path, KnownRemotePaths};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -289,9 +291,6 @@ struct TrackedThumbnailTask {
     abort_handle: AbortHandle,
     cancel_token: CancellationToken,
 }
-
-// Each backend-relative path retains every observed ID, with its parent when known.
-type KnownRemotePaths = HashMap<(String, String), HashMap<StableId, Option<StableId>>>;
 
 pub struct AppRuntime {
     event_bus: Arc<EventBus>,

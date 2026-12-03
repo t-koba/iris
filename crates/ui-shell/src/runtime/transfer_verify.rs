@@ -32,11 +32,7 @@ impl AppRuntime {
             .mkdir(&parent_ref, name)
             .await
             .map_err(|error| error.to_string())?;
-        self.remember_remote_path(
-            &resolved.backend_id,
-            &created.display_path,
-            &created.key.stable_id,
-        );
+        self.remember_remote_object(&created, &created.display_path);
         Ok(true)
     }
 
