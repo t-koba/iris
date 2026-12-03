@@ -5,8 +5,9 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use thiserror::Error;
 
 const TOKEN_SERVICE_PREFIX: &str = "iris-fm";
-// Outside the `iris-fm-` token namespace, and contains no Windows keyring separator.
+// Outside the `iris-fm-` token namespace, with no Windows keyring separator.
 const WEBDAV_SERVICE: &str = "iris-webdav";
+const GOOGLE_DRIVE_SERVICE: &str = "iris-google-drive";
 
 /// A WebDAV username and password, with no public serialization or formatting.
 pub struct WebDavSecret(WebDavSecretFields);
@@ -25,6 +26,30 @@ impl WebDavSecret {
     /// Consumes the secret to hand its username and password to an authentication caller.
     pub fn into_parts(self) -> (String, String) {
         (self.0.username, self.0.password)
+    }
+}
+
+/// A Google Drive refresh token and its granted scope URI, with no public serialization or formatting.
+pub struct GoogleDriveSecret(GoogleDriveSecretFields);
+
+#[derive(Serialize, Deserialize)]
+struct GoogleDriveSecretFields {
+    refresh_token: String,
+    scope_uri: String,
+}
+
+impl GoogleDriveSecret {
+    /// Stores the exact granted scope URI without interpreting or normalizing it.
+    pub fn new(refresh_token: String, scope_uri: String) -> Self {
+        Self(GoogleDriveSecretFields {
+            refresh_token,
+            scope_uri,
+        })
+    }
+
+    /// Consumes the secret and returns the refresh token and granted scope URI, in that order.
+    pub fn into_parts(self) -> (String, String) {
+        (self.0.refresh_token, self.0.scope_uri)
     }
 }
 
@@ -71,6 +96,21 @@ fn map_load_error(error: PlatformError, key: String) -> CredentialError {
     }
 }
 
+fn map_google_drive_load_error(error: PlatformError, key: String) -> CredentialError {
+    // Do not expose diagnostics from the underlying store when loading Drive secrets.
+    match error {
+        PlatformError::CredentialNotFound { .. }
+        | PlatformError::CredentialStoreInitializationFailed
+        | PlatformError::CredentialDataUnreadable { .. } => map_load_error(error, key),
+        PlatformError::CredentialStoreUnavailable { .. } => CredentialError::StoreUnavailable {
+            message: "OS credential store is unavailable".into(),
+        },
+        _ => CredentialError::Platform(PlatformError::CredentialStoreOperation {
+            message: "could not load credential".into(),
+        }),
+    }
+}
+
 fn map_delete_result(result: Result<(), PlatformError>) -> Result<(), CredentialError> {
     match result {
         Ok(()) | Err(PlatformError::CredentialNotFound { .. }) => Ok(()),
@@ -78,7 +118,7 @@ fn map_delete_result(result: Result<(), PlatformError>) -> Result<(), Credential
     }
 }
 
-fn webdav_account_key(backend_id: &str) -> String {
+fn escape_account_key(backend_id: &str) -> String {
     // Windows keyring joins account and service with `.`. Escape it to preserve the
     // namespace boundary even when a token's backend id contains dots. Escape `%`
     // to keep the mapping unambiguous and NUL to avoid truncation.
@@ -99,7 +139,7 @@ fn parse_saved<T: DeserializeOwned>(value: &str) -> Result<T, CredentialError> {
     })
 }
 
-/// Persists backend tokens and WebDAV secrets in the OS credential store.
+/// Persists backend tokens and secrets in the OS credential store.
 pub struct CredentialManager {
     store: OsCredentialStore,
 }
@@ -155,14 +195,14 @@ impl CredentialManager {
     ) -> Result<(), CredentialError> {
         let value = serde_json::to_string(&secret.0)?;
         self.store
-            .store(WEBDAV_SERVICE, &webdav_account_key(backend_id), &value)?;
+            .store(WEBDAV_SERVICE, &escape_account_key(backend_id), &value)?;
         Ok(())
     }
 
     pub fn load_webdav_secret(&self, backend_id: &str) -> Result<WebDavSecret, CredentialError> {
         let value = self
             .store
-            .load(WEBDAV_SERVICE, &webdav_account_key(backend_id))
+            .load(WEBDAV_SERVICE, &escape_account_key(backend_id))
             .map_err(|error| map_load_error(error, backend_id.to_owned()))?;
         parse_saved(&value).map(WebDavSecret)
     }
@@ -171,7 +211,40 @@ impl CredentialManager {
     pub fn delete_webdav_secret(&self, backend_id: &str) -> Result<(), CredentialError> {
         map_delete_result(
             self.store
-                .delete(WEBDAV_SERVICE, &webdav_account_key(backend_id)),
+                .delete(WEBDAV_SERVICE, &escape_account_key(backend_id)),
+        )
+    }
+
+    pub fn save_google_drive_secret(
+        &self,
+        backend_id: &str,
+        secret: &GoogleDriveSecret,
+    ) -> Result<(), CredentialError> {
+        let value = serde_json::to_string(&secret.0)?;
+        self.store.store(
+            GOOGLE_DRIVE_SERVICE,
+            &escape_account_key(backend_id),
+            &value,
+        )?;
+        Ok(())
+    }
+
+    pub fn load_google_drive_secret(
+        &self,
+        backend_id: &str,
+    ) -> Result<GoogleDriveSecret, CredentialError> {
+        let value = self
+            .store
+            .load(GOOGLE_DRIVE_SERVICE, &escape_account_key(backend_id))
+            .map_err(|error| map_google_drive_load_error(error, backend_id.to_owned()))?;
+        parse_saved(&value).map(GoogleDriveSecret)
+    }
+
+    /// Removes a Google Drive secret. A missing entry is already deleted.
+    pub fn delete_google_drive_secret(&self, backend_id: &str) -> Result<(), CredentialError> {
+        map_delete_result(
+            self.store
+                .delete(GOOGLE_DRIVE_SERVICE, &escape_account_key(backend_id)),
         )
     }
 }
@@ -243,11 +316,19 @@ mod tests {
     }
 
     #[test]
-    fn webdav_backend_id_serializes_as_one_account_component() {
-        assert_eq!(webdav_account_key("webdav:1"), "webdav:1");
+    fn backend_id_escapes_as_one_unambiguous_account_component() {
+        assert_eq!(escape_account_key("webdav:1"), "webdav:1");
         assert_eq!(
-            webdav_account_key("server.iris-fm-test%2E\0"),
+            escape_account_key("server.iris-fm-test%2E\0"),
             "server%2Eiris-fm-test%252E%00"
+        );
+        assert_ne!(
+            escape_account_key("server."),
+            escape_account_key("server%2E")
+        );
+        assert_ne!(
+            escape_account_key("server\0"),
+            escape_account_key("server%00")
         );
     }
 
@@ -277,6 +358,66 @@ mod tests {
             ));
             assert!(!error.to_string().contains("sample-value"));
             assert!(!format!("{error:?}").contains("sample-value"));
+        }
+    }
+
+    #[test]
+    fn google_drive_secret_round_trips_only_refresh_token_and_exact_scope_uri() {
+        let refresh_token = r#"synthetic-"quoted"-\-refresh"#;
+        for scope_uri in [
+            "https://www.googleapis.com/auth/drive.file",
+            "https://www.googleapis.com/auth/drive",
+        ] {
+            let secret = GoogleDriveSecret::new(refresh_token.into(), scope_uri.into());
+            let json = serde_json::to_string(&secret.0).unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+                serde_json::json!({"refresh_token": refresh_token, "scope_uri": scope_uri})
+            );
+            let loaded = parse_saved(&json).map(GoogleDriveSecret).unwrap();
+            assert_eq!(
+                loaded.into_parts(),
+                (refresh_token.into(), scope_uri.into())
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_google_drive_secret_does_not_echo_saved_data() {
+        for json in [
+            r#""synthetic-saved-value""#,
+            r#"{"refresh_token":"synthetic-saved-value"}"#,
+            r#"{"refresh_token":"synthetic-saved-value","scope_uri":false}"#,
+        ] {
+            let error = parse_saved::<GoogleDriveSecretFields>(json)
+                .err()
+                .expect("malformed Google Drive data must fail to parse");
+            assert!(matches!(
+                error,
+                CredentialError::InvalidSavedCredential { .. }
+            ));
+            assert!(!error.to_string().contains("synthetic-saved-value"));
+            assert!(!format!("{error:?}").contains("synthetic-saved-value"));
+        }
+    }
+
+    #[test]
+    fn google_drive_load_does_not_echo_store_diagnostics() {
+        let message = "synthetic-saved-value";
+        for error in [
+            PlatformError::CredentialStoreUnavailable {
+                message: message.into(),
+            },
+            PlatformError::CredentialDataUnreadable {
+                message: message.into(),
+            },
+            PlatformError::CredentialStoreOperation {
+                message: message.into(),
+            },
+        ] {
+            let error = map_google_drive_load_error(error, "drive:1".into());
+            assert!(!error.to_string().contains(message));
+            assert!(!format!("{error:?}").contains(message));
         }
     }
 
