@@ -329,7 +329,9 @@ fn invalid_data(message: &'static str) -> BackendError {
 
 fn backend_error(error: DriveError, object: &ObjectRef, operation: &'static str) -> BackendError {
     match error {
-        DriveError::InvalidToken | DriveError::Status(StatusCode::UNAUTHORIZED) => {
+        DriveError::InvalidToken
+        | DriveError::TokenUnavailable
+        | DriveError::Status(StatusCode::UNAUTHORIZED) => {
             BackendError::Auth(AuthErrorDetail {
                 message: error.to_string(),
                 // Unauthorized does not distinguish expiration from revocation or other failures.

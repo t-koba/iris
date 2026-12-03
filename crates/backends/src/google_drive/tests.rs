@@ -1,4 +1,5 @@
 use super::*;
+use futures_util::FutureExt;
 use iris_core_domain::{
     backend_adapter::BackendAdapter,
     types::{
@@ -9,7 +10,12 @@ use iris_core_domain::{
         options::ConflictResolution,
     },
 };
-use std::{future::Future, net::Ipv4Addr, time::SystemTime};
+use std::{
+    future::Future,
+    net::Ipv4Addr,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::SystemTime,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -28,14 +34,43 @@ async fn loopback(limits: DriveLimits) -> (DriveClient, TcpListener) {
     (client, listener)
 }
 
-async fn accept(listener: &TcpListener, path: &str, query: &[(&str, &str)]) -> TcpStream {
-    accept_with_range(listener, path, query, None).await
+struct TestTokenProvider {
+    responses: &'static [Result<&'static str, DriveError>],
+    next: AtomicUsize,
 }
 
-async fn accept_with_range(
+#[async_trait]
+impl AccessTokenProvider for TestTokenProvider {
+    async fn access_token(&self) -> Result<String, DriveError> {
+        self.responses[self.next.fetch_add(1, Ordering::Relaxed)].map(str::to_owned)
+    }
+}
+
+async fn provider_loopback(
+    responses: &'static [Result<&'static str, DriveError>],
+) -> (DriveClient, TcpListener) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let client = DriveClient::with_loopback_provider(
+        TestTokenProvider {
+            responses,
+            next: AtomicUsize::new(0),
+        },
+        DriveLimits::default(),
+        listener.local_addr().unwrap(),
+    )
+    .unwrap();
+    (client, listener)
+}
+
+async fn accept(listener: &TcpListener, path: &str, query: &[(&str, &str)]) -> TcpStream {
+    accept_request(listener, path, query, TOKEN, None).await
+}
+
+async fn accept_request(
     listener: &TcpListener,
     path: &str,
     query: &[(&str, &str)],
+    expected_token: &str,
     expected_range: Option<&str>,
 ) -> TcpStream {
     let (socket, _) = listener.accept().await.unwrap();
@@ -47,7 +82,7 @@ async fn accept_with_range(
         .and_then(|line| line.strip_suffix(" HTTP/1.1\r\n"))
         .expect("expected an HTTP GET");
     assert!(
-        !target.contains(TOKEN),
+        !target.contains(expected_token),
         "authorization leaked into request target"
     );
     let url = Url::parse(&format!("http://localhost{target}")).unwrap();
@@ -73,13 +108,13 @@ async fn accept_with_range(
         if name.eq_ignore_ascii_case("authorization") {
             assert!(!authorized, "duplicate Authorization header");
             assert!(
-                value.trim().strip_prefix("Bearer ") == Some(TOKEN),
+                value.trim().strip_prefix("Bearer ") == Some(expected_token),
                 "wrong Authorization"
             );
             authorized = true;
         } else {
             assert!(
-                !value.contains(TOKEN),
+                !value.contains(expected_token),
                 "authorization leaked into another header"
             );
             if name.eq_ignore_ascii_case("range") {
@@ -124,12 +159,84 @@ fn production_origin_and_sensitive_authorization() {
         client.files_url.as_str(),
         "https://www.googleapis.com/drive/v3/files"
     );
-    assert!(client.authorization.is_sensitive());
-    assert!(!format!("{:?}", client.authorization).contains(TOKEN));
+    let header = bearer_header(TOKEN).unwrap();
+    assert!(header.is_sensitive());
+    assert!(!format!("{header:?}").contains(TOKEN));
     assert!(matches!(
         DriveClient::new("bad\r\nheader"),
         Err(DriveError::InvalidToken)
     ));
+}
+
+#[tokio::test]
+async fn gets_rotated_tokens_for_successive_requests() {
+    const ROTATED: &str = "rotated-drive-fixture";
+    let (client, listener) = provider_loopback(&[Ok(TOKEN), Ok(ROTATED)]).await;
+    bounded(
+        async {
+            for _ in 0..2 {
+                client.list_files(None, None).await.unwrap();
+            }
+        },
+        async {
+            let query = [("fields", PAGE_FIELDS), ("pageSize", "1000")];
+            for token in [TOKEN, ROTATED] {
+                let socket = accept_request(&listener, FILES_PATH, &query, token, None).await;
+                reply(socket, 200, br#"{"files":[]}"#).await;
+            }
+        },
+    )
+    .await;
+}
+
+async fn list_auth_error(client: &DriveClient, listener: &TcpListener) -> DriveError {
+    let error = timeout(Duration::from_secs(5), client.list_files(None, None))
+        .await
+        .expect("expected a token error before sending the request")
+        .err()
+        .expect("expected a token error");
+    assert!(
+        listener.accept().now_or_never().is_none(),
+        "unexpected TCP connection"
+    );
+    error
+}
+
+#[tokio::test]
+async fn rejects_invalid_provider_tokens_before_connecting() {
+    let (client, listener) =
+        provider_loopback(&[Ok(""), Ok("bad\r\nheader"), Ok("has space")]).await;
+    for _ in 0..3 {
+        assert_eq!(
+            list_auth_error(&client, &listener).await,
+            DriveError::InvalidToken
+        );
+    }
+}
+
+#[tokio::test]
+async fn adapter_maps_unavailable_token_source_to_authentication() {
+    let (client, listener) = provider_loopback(&[Err(DriveError::TokenUnavailable)]).await;
+    let adapter = GoogleDriveAdapter::new(client, BackendId("fixture-drive".into()));
+    let error = adapter
+        .stat(&object("file-id", "display.txt"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, BackendError::Auth(detail) if !detail.is_token_expired));
+    assert!(listener.accept().now_or_never().is_none());
+}
+
+#[tokio::test]
+async fn sanitizes_provider_failure_without_connecting() {
+    let (client, listener) = provider_loopback(&[Err(DriveError::TokenUnavailable)]).await;
+    let error = list_auth_error(&client, &listener).await;
+    assert_eq!(error, DriveError::TokenUnavailable);
+    assert_eq!(
+        error.to_string(),
+        "could not obtain a Google Drive access token"
+    );
+    assert!(!format!("{error:?}").contains(TOKEN));
+    assert!(error.source().is_none());
 }
 
 #[tokio::test]
@@ -471,7 +578,7 @@ async fn serve_read_metadata(listener: &TcpListener, id: &str, mime: &str) {
 
 async fn accept_media(listener: &TcpListener, range: Option<&str>) -> TcpStream {
     serve_read_metadata(listener, "file-id", BINARY_MIME).await;
-    accept_with_range(listener, MEDIA_PATH, &[("alt", "media")], range).await
+    accept_request(listener, MEDIA_PATH, &[("alt", "media")], TOKEN, range).await
 }
 
 async fn media_headers(socket: &mut TcpStream, status: u16, headers: &str) {
@@ -596,9 +703,14 @@ async fn download_range_rejects_incomplete_ranges() {
         let (result, _socket) = bounded(
             client.download_range("file-id", ByteRange { offset: 2, length }),
             async {
-                let mut socket =
-                    accept_with_range(&listener, MEDIA_PATH, &[("alt", "media")], Some(request))
-                        .await;
+                let mut socket = accept_request(
+                    &listener,
+                    MEDIA_PATH,
+                    &[("alt", "media")],
+                    TOKEN,
+                    Some(request),
+                )
+                .await;
                 let headers = format!("Content-Range: {content_range}\r\nContent-Length: 2\r\n");
                 media_headers(&mut socket, 206, &headers).await;
                 socket // The read must fail on headers alone.

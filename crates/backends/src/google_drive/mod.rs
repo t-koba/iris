@@ -1,11 +1,13 @@
 //! Google Drive API v3 transport and read-only adapter, with a separate desktop OAuth helper.
-//! The adapter takes a caller-supplied access token and does not refresh it. The API client
-//! uses Drive's default listing corpus and does not send shared-drive options or resource keys.
+//! The client takes a fixed access token or asks a caller-supplied provider for one on each
+//! request. It does not manage token refresh. It uses Drive's default listing corpus and does
+//! not send shared-drive options or resource keys.
 
 mod adapter;
 pub mod oauth;
 pub use adapter::GoogleDriveAdapter;
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::{stream, Stream, TryStreamExt};
 use iris_core_domain::types::progress::ByteRange;
@@ -15,7 +17,7 @@ use reqwest::{
     Client, ClientBuilder, RequestBuilder, Response, StatusCode, Url,
 };
 use serde::{de::DeserializeOwned, Deserialize};
-use std::{fmt, pin::Pin, time::Duration};
+use std::{error::Error, fmt, pin::Pin, time::Duration};
 
 const FILES_URL: &str = "https://www.googleapis.com/drive/v3/files";
 const FILE_FIELDS: &str = "id,name,mimeType,size,modifiedTime";
@@ -65,10 +67,11 @@ pub struct DriveFilePage {
 }
 
 /// No underlying error, request URL, response headers or response body is retained.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriveError {
     Client,
     InvalidToken,
+    TokenUnavailable,
     InvalidFileId,
     Timeout,
     Transport,
@@ -94,6 +97,7 @@ impl fmt::Display for DriveError {
         f.write_str(match self {
             Self::Client => "could not configure the Google Drive client",
             Self::InvalidToken => "invalid Google Drive access token",
+            Self::TokenUnavailable => "could not obtain a Google Drive access token",
             Self::InvalidFileId => "invalid Google Drive file ID",
             Self::Timeout => "Google Drive request timed out",
             Self::Transport => "Google Drive transport failed",
@@ -108,15 +112,40 @@ impl fmt::Display for DriveError {
     }
 }
 
-impl std::error::Error for DriveError {}
+impl Error for DriveError {}
 
 /// Download and export bodies are streamed without a total transfer deadline.
 pub type DriveStream = Pin<Box<dyn Stream<Item = Result<Bytes, DriveError>> + Send>>;
 
+/// Supplies a raw access token (without the `Bearer` prefix) for each Drive request.
+/// Calls may overlap. The provider owns any caching or refresh policy and maps its failures to
+/// the sanitized [`DriveError`] variants; arbitrary source messages cannot cross this boundary.
+#[async_trait]
+pub trait AccessTokenProvider: Send + Sync {
+    async fn access_token(&self) -> Result<String, DriveError>;
+}
+
+struct FixedAccessToken(String);
+
+impl FixedAccessToken {
+    fn new(token: &str) -> Result<Self, DriveError> {
+        // Preserve eager rejection for the fixed-token constructors.
+        bearer_header(token)?;
+        Ok(Self(token.to_owned()))
+    }
+}
+
+#[async_trait]
+impl AccessTokenProvider for FixedAccessToken {
+    async fn access_token(&self) -> Result<String, DriveError> {
+        Ok(self.0.clone())
+    }
+}
+
 pub struct DriveClient {
     http: Client,
     files_url: Url,
-    authorization: HeaderValue,
+    token_provider: Box<dyn AccessTokenProvider>,
     max_json_bytes: usize,
 }
 
@@ -160,8 +189,17 @@ impl DriveClient {
     }
 
     pub fn with_limits(access_token: &str, limits: DriveLimits) -> Result<Self, DriveError> {
+        Self::with_token_provider(FixedAccessToken::new(access_token)?, limits)
+    }
+
+    /// Uses the provider before each request to the fixed Google Drive HTTPS endpoint.
+    /// The HTTP limits do not apply to the provider call itself.
+    pub fn with_token_provider(
+        token_provider: impl AccessTokenProvider + 'static,
+        limits: DriveLimits,
+    ) -> Result<Self, DriveError> {
         Self::build(
-            access_token,
+            token_provider,
             limits,
             FILES_URL,
             http_builder(limits)?.https_only(true),
@@ -174,11 +212,20 @@ impl DriveClient {
         limits: DriveLimits,
         addr: std::net::SocketAddr,
     ) -> Result<Self, DriveError> {
+        Self::with_loopback_provider(FixedAccessToken::new(access_token)?, limits, addr)
+    }
+
+    #[cfg(test)]
+    fn with_loopback_provider(
+        token_provider: impl AccessTokenProvider + 'static,
+        limits: DriveLimits,
+        addr: std::net::SocketAddr,
+    ) -> Result<Self, DriveError> {
         if !addr.ip().is_loopback() {
             return Err(DriveError::Client);
         }
         Self::build(
-            access_token,
+            token_provider,
             limits,
             &format!("http://{addr}/drive/v3/files"),
             http_builder(limits)?.no_proxy(),
@@ -186,13 +233,13 @@ impl DriveClient {
     }
 
     fn build(
-        access_token: &str,
+        token_provider: impl AccessTokenProvider + 'static,
         limits: DriveLimits,
         files_url: &str,
         builder: ClientBuilder,
     ) -> Result<Self, DriveError> {
         Ok(Self {
-            authorization: bearer_header(access_token)?,
+            token_provider: Box::new(token_provider),
             http: builder.build().map_err(|_| DriveError::Client)?,
             files_url: Url::parse(files_url).map_err(|_| DriveError::Client)?,
             max_json_bytes: limits.max_json_bytes,
@@ -324,8 +371,12 @@ impl DriveClient {
     }
 
     async fn send(&self, request: RequestBuilder) -> Result<Response, DriveError> {
+        let authorization = {
+            let token = self.token_provider.access_token().await?;
+            bearer_header(&token)?
+        };
         let response = request
-            .header(AUTHORIZATION, self.authorization.clone())
+            .header(AUTHORIZATION, authorization)
             .send()
             .await
             .map_err(DriveError::transport)?;
