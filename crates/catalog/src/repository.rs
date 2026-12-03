@@ -1179,12 +1179,15 @@ mod tests {
 
     #[test]
     fn cached_subtree_follows_exact_snapshot_parent_ids() {
-        let mut repo = CatalogRepository::open_in_memory().unwrap();
-        let entry = |stable_id: &str, path: &str, name: &str, is_dir: bool| CachedDirectoryEntry {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("catalog.db");
+        let mut repo = CatalogRepository::open(&db_path).unwrap();
+        let backend = "remote-1";
+        let entry = |stable_id: &str, path: &str, is_dir: bool| CachedDirectoryEntry {
             local_path_is_lossy: false,
             stable_id: stable_id.to_string(),
             display_path: path.to_string(),
-            name: name.to_string(),
+            name: path.rsplit('/').next().unwrap().to_string(),
             is_dir,
             metadata_level: MetadataLevel::L1,
             size: None,
@@ -1194,63 +1197,62 @@ mod tests {
             symlink_target: None,
             is_inaccessible: false,
         };
-        fn commit(repo: &mut CatalogRepository, dir: &str, entries: &[CachedDirectoryEntry]) {
-            let generation = repo.begin_snapshot_generation("remote-1", dir).unwrap();
-            repo.append_snapshot_entries("remote-1", dir, generation, entries)
+        for (backend, parent, children) in [
+            (
+                backend,
+                "a",
+                vec![entry("a-child", "/virtual/same/leaf", true)],
+            ),
+            (
+                backend,
+                "a-child",
+                vec![
+                    entry("a", "/virtual/same", true), // Cycle back to the root.
+                    entry("a-file", "/virtual/same/leaf/file.txt", false),
+                ],
+            ),
+            (
+                backend,
+                "b",
+                vec![entry("b-child", "/virtual/same/leaf", true)],
+            ),
+            (
+                "remote-2",
+                "a",
+                vec![entry("other-child", "/virtual/same/leaf", true)],
+            ),
+            (
+                backend,
+                "a-file",
+                vec![entry("unreachable", "/file/child", false)],
+            ),
+            (
+                backend,
+                "staged-dir",
+                vec![entry("staged-child", "/staged/child", false)],
+            ),
+        ] {
+            let generation = repo.begin_snapshot_generation(backend, parent).unwrap();
+            repo.append_snapshot_entries(backend, parent, generation, &children)
                 .unwrap();
-            repo.complete_snapshot_generation("remote-1", dir, generation)
+            repo.complete_snapshot_generation(backend, parent, generation)
                 .unwrap();
         }
-
-        commit(
-            &mut repo,
-            "a",
-            &[entry("a-child", "/virtual/same/leaf", "leaf", true)],
-        );
-        commit(
-            &mut repo,
-            "a-child",
-            &[entry(
-                "a-grandchild",
-                "/virtual/same/leaf/deep",
-                "deep",
-                true,
-            )],
-        );
-        commit(
-            &mut repo,
-            "a-grandchild",
-            &[entry(
-                "a-file",
-                "/virtual/same/leaf/deep/file.txt",
-                "file.txt",
-                false,
-            )],
-        );
-        commit(
-            &mut repo,
-            "b",
-            &[entry("b-child", "/virtual/same/leaf", "leaf", true)],
-        );
-        let in_flight = repo
-            .begin_snapshot_generation("remote-1", "a-grandchild")
-            .unwrap();
+        let in_flight = repo.begin_snapshot_generation(backend, "a").unwrap();
         repo.append_snapshot_entries(
-            "remote-1",
-            "a-grandchild",
+            backend,
+            "a",
             in_flight,
-            &[entry(
-                "a-staged",
-                "/virtual/same/leaf/deep/staged.txt",
-                "staged.txt",
-                false,
-            )],
+            &[
+                entry("a-child", "/virtual/same/leaf", false), // Same ID, conflicting type.
+                entry("staged-dir", "/staged", true),
+            ],
         )
         .unwrap();
         repo.upsert_object(&CachedObject {
-            backend_id: "remote-1".into(),
+            backend_id: backend.into(),
             stable_id: "a-child".into(),
-            display_path: "/virtual/same/leaf".into(),
+            display_path: "/cached/leaf".into(),
             size: None,
             mtime: None,
             content_type: None,
@@ -1260,20 +1262,26 @@ mod tests {
         })
         .unwrap();
 
-        let subtree = repo.cached_subtree("remote-1", "a").unwrap();
-        let ids = subtree
-            .iter()
-            .map(|(stable_id, _)| stable_id.as_str())
-            .collect::<std::collections::HashSet<_>>();
+        let mut subtree = repo.cached_subtree(backend, "a").unwrap();
+        subtree.sort_unstable();
+        let committed = [
+            ("a".into(), None),
+            ("a-child".into(), Some("/cached/leaf".into())),
+            ("a-file".into(), None),
+        ];
         assert_eq!(
-            ids,
-            ["a", "a-child", "a-grandchild", "a-file", "a-staged"]
-                .into_iter()
-                .collect()
+            subtree,
+            [
+                committed.as_slice(),
+                &[("staged-child".into(), None), ("staged-dir".into(), None)]
+            ]
+            .concat()
         );
-        assert!(subtree.iter().any(|(id, path)| {
-            id == "a-child" && path.as_deref() == Some("/virtual/same/leaf")
-        }));
+
+        let other = CatalogRepository::open(&db_path).unwrap();
+        let mut subtree = other.cached_subtree(backend, "a").unwrap();
+        subtree.sort_unstable();
+        assert_eq!(subtree, committed);
     }
 
     #[test]

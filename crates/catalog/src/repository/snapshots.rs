@@ -70,37 +70,30 @@ impl CatalogRepository {
         root_dir_stable_id: &str,
     ) -> Result<Vec<(String, Option<String>)>, CatalogError> {
         self.conn.execute_batch(SNAPSHOT_STAGING_SCHEMA)?;
+        // CROSS JOIN keeps each lookup driven by the reached parent, not a backend-wide
+        // scan. UNION visits each (ID, directory flag) once, even if snapshots form cycles.
         let mut statement = self.conn.prepare(
-            "WITH RECURSIVE
-             entries(dir_stable_id, stable_id, is_dir) AS (
-                 SELECT e.dir_stable_id, e.stable_id, e.is_dir
-                 FROM directory_snapshot_entries e
-                 JOIN directory_snapshots s
-                   ON s.backend_id = e.backend_id
-                  AND s.dir_stable_id = e.dir_stable_id
-                  AND s.generation = e.generation
-                 WHERE e.backend_id = ?1 AND s.is_complete = 1
-                   AND e.stable_id != ?3
-                 UNION ALL
-                 SELECT dir_stable_id, stable_id, is_dir
-                 FROM iris_snapshot_staging
-                 WHERE backend_id = ?1 AND stable_id != ?3
-             ),
-             directories(id) AS (
-                 SELECT ?2
+            "WITH RECURSIVE reached(id, is_dir) AS (
+                 SELECT ?2, 1
                  UNION
-                 SELECT e.stable_id FROM entries e
-                 JOIN directories d ON e.dir_stable_id = d.id
-                 WHERE e.is_dir = 1
-             ),
-             objects(id) AS (
-                 SELECT id FROM directories
+                 SELECT e.stable_id, e.is_dir = 1
+                 FROM reached r
+                 CROSS JOIN directory_snapshots s
+                   ON s.backend_id = ?1 AND s.dir_stable_id = r.id
+                 CROSS JOIN directory_snapshot_entries e
+                   ON e.backend_id = s.backend_id
+                  AND e.dir_stable_id = s.dir_stable_id
+                  AND e.generation = s.generation
+                 WHERE r.is_dir = 1 AND s.is_complete = 1 AND e.stable_id != ?3
                  UNION
-                 SELECT e.stable_id FROM entries e
-                 JOIN directories d ON e.dir_stable_id = d.id
+                 SELECT e.stable_id, e.is_dir = 1
+                 FROM reached r
+                 CROSS JOIN iris_snapshot_staging e
+                   ON e.backend_id = ?1 AND e.dir_stable_id = r.id
+                 WHERE r.is_dir = 1 AND e.stable_id != ?3
              )
              SELECT objects.id, cached_objects.display_path
-             FROM objects
+             FROM (SELECT DISTINCT id FROM reached) AS objects
              LEFT JOIN cached_objects
                ON cached_objects.backend_id = ?1
               AND cached_objects.stable_id = objects.id",
