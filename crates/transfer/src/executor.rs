@@ -12,12 +12,14 @@ use iris_core_domain::types::metadata::MetadataResult;
 use iris_core_domain::types::object::ObjectRef;
 use iris_core_domain::types::options::ConflictResolution;
 use iris_core_domain::types::progress::ProgressInfo;
+use iris_core_domain::types::read_handle::ReadHandle;
 use iris_core_domain::types::transfer::JobId;
 use iris_jobstore::writer_task::JobStore;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::SystemTime;
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::watch;
 use tokio::time::{Duration, Instant};
@@ -343,12 +345,59 @@ pub async fn client_relay_copy(
     Ok(result)
 }
 
+/// Writes an already-open full stream with a known length, without range reads or a resume journal.
+/// Reports progress and preserves `source_mtime` when provided and supported by the destination.
+pub async fn client_relay_copy_from_handle(
+    source: ReadHandle,
+    source_mtime: Option<SystemTime>,
+    dst_backend: &dyn BackendAdapter,
+    dst: &ObjectRef,
+    progress_tx: &watch::Sender<ProgressInfo>,
+    on_conflict: ConflictResolution,
+    control: Option<&TransferControl>,
+) -> Result<TransferResult, BackendError> {
+    let ReadHandle {
+        stream,
+        content_length: Some(total_bytes),
+        content_range: None,
+    } = source
+    else {
+        return Err(BackendError::Internal(Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "relay copy requires a full stream with a known content length",
+        ))));
+    };
+    let control = control.cloned().unwrap_or_default();
+    if control.cancel_token.is_cancelled() {
+        return transfer_canceled();
+    }
+    let result = write_relay_stream(
+        stream,
+        Some(total_bytes),
+        dst_backend,
+        dst,
+        progress_tx,
+        on_conflict,
+        &control,
+    )
+    .await?;
+    if let Some(mtime) = source_mtime {
+        preserve_destination_mtime(
+            dst_backend,
+            result.destination.as_ref().unwrap_or(dst),
+            mtime,
+        )
+        .await;
+    }
+    Ok(result)
+}
+
 /// Give the destination the source's modification time instead of the relay write time. Destinations that cannot store one (S3, pCloud) are left as they are, and a
 /// failure only loses the timestamp, never the copied bytes, so it is logged rather than returned.
 async fn preserve_destination_mtime(
     dst_backend: &dyn BackendAdapter,
     dst: &ObjectRef,
-    mtime: std::time::SystemTime,
+    mtime: SystemTime,
 ) {
     match dst_backend.set_mtime(dst, mtime).await {
         Ok(()) | Err(BackendError::Unsupported { .. }) => {}
@@ -461,6 +510,27 @@ async fn relay_copy_data(
             };
             (src_handle.stream, total_bytes)
         };
+    write_relay_stream(
+        source_reader,
+        total_bytes,
+        dst_backend,
+        dst,
+        progress_tx,
+        options.on_conflict,
+        &control,
+    )
+    .await
+}
+
+async fn write_relay_stream(
+    source_reader: Pin<Box<dyn AsyncRead + Send>>,
+    total_bytes: Option<u64>,
+    dst_backend: &dyn BackendAdapter,
+    dst: &ObjectRef,
+    progress_tx: &watch::Sender<ProgressInfo>,
+    on_conflict: ConflictResolution,
+    control: &TransferControl,
+) -> Result<TransferResult, BackendError> {
     let reader = ProgressReader::new(
         source_reader,
         total_bytes,
@@ -470,7 +540,7 @@ async fn relay_copy_data(
     );
 
     let write_result = dst_backend
-        .write_from_reader(dst, Box::pin(reader), total_bytes, options.on_conflict)
+        .write_from_reader(dst, Box::pin(reader), total_bytes, on_conflict)
         .await;
     let destination = write_result?.stable_id.map(|id| {
         let mut destination = dst.clone();
@@ -615,7 +685,6 @@ mod tests {
     };
     use iris_core_domain::types::options::{CopyOptions, DeleteMode, MoveOptions};
     use iris_core_domain::types::progress::ByteRange;
-    use iris_core_domain::types::read_handle::ReadHandle;
     use iris_core_domain::types::session::BackendSession;
     use std::io::Cursor;
 
@@ -775,6 +844,83 @@ mod tests {
             .await
             .expect("read copied file");
         assert_eq!(copied, b"relay-copy-regression");
+    }
+
+    #[tokio::test]
+    async fn client_relay_copy_from_handle_writes_exact_bytes_and_preserves_mtime() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("snapshot.bin");
+        fs::write(&path, b"previous destination content")
+            .await
+            .unwrap();
+        let dst_backend = LocalFsAdapter::new(root.path().to_path_buf(), BackendId("dst".into()));
+        let dst = make_ref("dst", "snapshot.bin");
+        let payload = b"snapshot\0bytes".repeat(8192);
+        let length = payload.len() as u64;
+        let mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_500_000_000);
+        let (tx, rx) = watch::channel(ProgressInfo::single_file(0, None, false));
+
+        let result = client_relay_copy_from_handle(
+            ReadHandle {
+                stream: Box::pin(Cursor::new(payload.clone())),
+                content_length: Some(length),
+                content_range: None,
+            },
+            Some(mtime),
+            &dst_backend,
+            &dst,
+            &tx,
+            ConflictResolution::Overwrite,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(fs::read(&path).await.unwrap(), payload);
+        assert_eq!(file_mtime(&path), mtime);
+        assert_eq!(result.bytes_transferred, length);
+        let progress = rx.borrow();
+        assert_eq!(progress.bytes_total, Some(length));
+        assert_eq!(progress.bytes_completed, length);
+        assert_eq!(progress.files_completed, 1);
+    }
+
+    #[tokio::test]
+    async fn client_relay_copy_from_handle_rejects_range_and_unknown_length() {
+        let dst_backend = MockBackend::new("dst", false);
+        let dst = make_ref("dst", "snapshot.bin");
+        let (tx, rx) = watch::channel(ProgressInfo::single_file(0, None, false));
+        for (content_length, content_range) in [
+            (
+                Some(3),
+                Some(ByteRange {
+                    offset: 0,
+                    length: Some(3),
+                }),
+            ),
+            (None, None),
+        ] {
+            let error = client_relay_copy_from_handle(
+                ReadHandle {
+                    stream: Box::pin(Cursor::new(b"abc")),
+                    content_length,
+                    content_range,
+                },
+                None,
+                &dst_backend,
+                &dst,
+                &tx,
+                ConflictResolution::Fail,
+                None,
+            )
+            .await
+            .unwrap_err();
+
+            assert!(matches!(error, BackendError::Internal(error)
+                if error.downcast_ref::<std::io::Error>().unwrap().kind() == std::io::ErrorKind::InvalidInput));
+        }
+        assert_eq!(dst_backend.stream_write_count(), 0);
+        assert_eq!(rx.borrow().files_completed, 0);
     }
 
     #[tokio::test]

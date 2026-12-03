@@ -213,6 +213,8 @@ pub struct PendingFileOperation {
     pub skipped: BTreeSet<usize>,
     /// Launch-locale notification titles for active conflict checks and item transfers.
     pub failure_titles: HashMap<usize, String>,
+    /// Exact Drive IDs shown in a conflict, kept across in-session retries.
+    pub(crate) drive_targets: HashMap<usize, ObjectRef>,
 }
 
 impl PendingFileOperation {
@@ -239,6 +241,7 @@ impl PendingFileOperation {
             persisted: false,
             skipped: BTreeSet::new(),
             failure_titles: HashMap::new(),
+            drive_targets: HashMap::new(),
         }
     }
 

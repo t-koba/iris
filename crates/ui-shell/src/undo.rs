@@ -7,6 +7,7 @@ const DEFAULT_UNDO_LIMIT: usize = 100;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UndoOpKind {
     Copy,
+    DriveOverwrite,
     Move,
     Rename,
     CreateFolder,
@@ -25,6 +26,7 @@ pub struct UndoItem {
     pub normalized_path: Option<PathBuf>,
     /// Nonce binding the undo entry to one specific system Trash deletion.
     pub deletion_instance: Option<String>,
+    pub(crate) drive_overwrite: Option<crate::runtime::drive_overwrite::DriveOverwrite>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,6 +175,7 @@ mod tests {
                 trash_id: None,
                 normalized_path: None,
                 deletion_instance: None,
+                drive_overwrite: None,
             }],
             performed_at: SystemTime::UNIX_EPOCH,
         }

@@ -40,6 +40,9 @@ struct TransferExecutionContext<'a> {
     job_id: &'a JobId,
     task_index: usize,
     record_chunk_state: bool,
+    is_move: bool,
+    drive_target: Option<&'a ObjectRef>,
+    overwrites: &'a Mutex<Vec<crate::undo::UndoItem>>,
     progress_tx: &'a watch::Sender<ProgressInfo>,
     control: &'a TransferControl,
     evidence: &'a DestinationWriteEvidence,
@@ -68,17 +71,17 @@ impl TransferExecutionContext<'_> {
 /// Tracks the strongest destination-write knowledge reached by one item. The state only
 /// advances, so a cancellation can never downgrade a write that may already have happened.
 #[derive(Clone, Default)]
-struct DestinationWriteEvidence(Arc<Mutex<TransferWriteOutcome>>);
+pub(super) struct DestinationWriteEvidence(Arc<Mutex<TransferWriteOutcome>>);
 
 impl DestinationWriteEvidence {
-    fn may_have_written(&self) {
+    pub(super) fn may_have_written(&self) {
         let mut evidence = self.0.lock().unwrap_or_else(|error| error.into_inner());
         if *evidence == TransferWriteOutcome::NoWrite {
             *evidence = TransferWriteOutcome::MayHaveWritten;
         }
     }
 
-    fn applied(&self, installed_path: Option<String>) {
+    pub(super) fn applied(&self, installed_path: Option<String>) {
         let mut evidence = self.0.lock().unwrap_or_else(|error| error.into_inner());
         if !matches!(
             &*evidence,
@@ -90,7 +93,7 @@ impl DestinationWriteEvidence {
         }
     }
 
-    fn failure(&self, error: String) -> TransferFailure {
+    pub(super) fn failure(&self, error: String) -> TransferFailure {
         if error == "transfer canceled" {
             TransferFailure::Canceled(
                 self.0
@@ -101,6 +104,14 @@ impl DestinationWriteEvidence {
         } else {
             TransferFailure::Error(error)
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn current(&self) -> TransferWriteOutcome {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 }
 
@@ -356,9 +367,8 @@ impl AppRuntime {
         })
     }
 
-    /// On the UI thread, captures the job's cancellation generation and error guidance
-    /// before the returned future is polled.
-    pub fn apply_pending_item(
+    #[cfg(test)]
+    pub(crate) fn apply_pending_item(
         self: Arc<Self>,
         job_id: JobId,
         task_index: usize,
@@ -368,9 +378,37 @@ impl AppRuntime {
         base_bytes_completed: u64,
     ) -> impl std::future::Future<Output = Result<TransferItemOutcome, TransferFailure>> + Send + 'static
     {
+        let execution = self.apply_pending_item_recording(
+            job_id,
+            task_index,
+            (item, None),
+            is_move,
+            resolution,
+            base_bytes_completed,
+        );
+        async move { execution.await.0 }
+    }
+
+    /// Capture the cancellation generation and error guidance on the UI thread.
+    pub(crate) fn apply_pending_item_recording(
+        self: Arc<Self>,
+        job_id: JobId,
+        task_index: usize,
+        item: (PendingFileItem, Option<ObjectRef>),
+        is_move: bool,
+        resolution: ConflictResolution,
+        base_bytes_completed: u64,
+    ) -> impl std::future::Future<
+        Output = (
+            Result<TransferItemOutcome, TransferFailure>,
+            Vec<crate::undo::UndoItem>,
+        ),
+    > + Send
+           + 'static {
         let dispatch_generation = self.job_manager.cancel_generation(&job_id);
         let guidance = self.backend_error_guidance();
         async move {
+            let overwrites = Mutex::new(Vec::new());
             let result = self
                 .clone()
                 .apply_pending_item_inner(
@@ -382,10 +420,11 @@ impl AppRuntime {
                     base_bytes_completed,
                     dispatch_generation,
                     &guidance,
+                    &overwrites,
                 )
                 .await;
             // An admitted dispatch keeps its canceled control even after the job resumes.
-            match result {
+            let result = match result {
                 Err(TransferFailure::Canceled(_))
                     if self.job_manager.cancel_generation(&job_id) != dispatch_generation
                         && self.job_manager.get_state(&job_id) != Some(JobState::Canceled) =>
@@ -393,7 +432,8 @@ impl AppRuntime {
                     Err(TransferFailure::Error(STALE_TRANSFER_DISPATCH.to_string()))
                 }
                 result => result,
-            }
+            };
+            (result, overwrites.into_inner().expect("overwrite receipts"))
         }
     }
 
@@ -405,13 +445,15 @@ impl AppRuntime {
         self: Arc<Self>,
         job_id: JobId,
         task_index: usize,
-        item: PendingFileItem,
+        item: (PendingFileItem, Option<ObjectRef>),
         is_move: bool,
         resolution: ConflictResolution,
         base_bytes_completed: u64,
         dispatch_generation: u64,
         guidance: &BackendErrorGuidance,
+        overwrites: &Mutex<Vec<crate::undo::UndoItem>>,
     ) -> Result<TransferItemOutcome, TransferFailure> {
+        let (item, drive_target) = item;
         #[cfg(test)]
         tests::pause_admission(&job_id, tests::AdmissionStage::BeforeRegistration).await;
 
@@ -466,6 +508,9 @@ impl AppRuntime {
             job_id: &job_id,
             task_index,
             record_chunk_state: true,
+            is_move,
+            drive_target: drive_target.as_ref(),
+            overwrites,
             progress_tx: &progress_tx,
             control,
             evidence: &evidence,
@@ -526,7 +571,7 @@ impl AppRuntime {
     }
 
     fn transfer_path<'a>(
-        &'a self,
+        self: &'a Arc<Self>,
         context: &'a TransferExecutionContext<'a>,
         request: TransferPathRequest<'a>,
     ) -> std::pin::Pin<
@@ -583,6 +628,54 @@ impl AppRuntime {
             // Record the exact installed path, including when it equals the requested
             // destination: a completion without this proof cannot support Undo later.
             let installed_path = Some(final_dst.to_string_lossy().into_owned());
+            let mut resolution = resolution;
+            if matches!(resolution, ConflictResolution::Overwrite) {
+                let dst = self.resolve_backend(&final_dst);
+                if dst.backend_id.0.starts_with("google-drive:")
+                    && !self.is_directory_object(source).await?
+                {
+                    let target = self.object_ref_for_path(&final_dst, &dst)?;
+                    self.check_drive_overwrite_target(&target, context.drive_target)?;
+                    if target.key.stable_id.0.starts_with("pending:") {
+                        // A proved absent name may be created, but cannot authorize an overwrite.
+                        resolution = ConflictResolution::Fail;
+                    } else {
+                        if context.is_move {
+                            if !self
+                                .drive_move_target_matches_source(source, &dst, &target, control)
+                                .await?
+                            {
+                                return Err("Cannot safely move over an existing Drive file unless its bytes already match the source; copy it first or choose another name".into());
+                            }
+                        } else {
+                            let (bytes_completed, undo) = self
+                                .overwrite_drive_file(
+                                    source,
+                                    &final_dst,
+                                    &dst,
+                                    &target,
+                                    (job_id.clone(), task_index),
+                                    context.progress_tx,
+                                    control,
+                                    context.evidence,
+                                )
+                                .await?;
+                            evidence.applied(installed_path.clone());
+                            context
+                                .overwrites
+                                .lock()
+                                .expect("overwrite receipts")
+                                .push(undo);
+                            return Ok(TransferItemOutcome {
+                                bytes_completed,
+                                applied: true,
+                                installed_path,
+                                undoable: false,
+                            });
+                        }
+                    }
+                }
+            }
             // Past this point an installed symlink, directory, child or file may write to the
             // destination. A cancellation from here on is never proof of a no-write replay.
             evidence.may_have_written();
@@ -652,7 +745,7 @@ impl AppRuntime {
     }
 
     fn transfer_directory<'a>(
-        &'a self,
+        self: &'a Arc<Self>,
         context: &'a TransferExecutionContext<'a>,
         request: TransferDirectoryRequest<'a>,
     ) -> std::pin::Pin<
@@ -664,6 +757,9 @@ impl AppRuntime {
                 job_id: context.job_id,
                 task_index: context.task_index,
                 record_chunk_state: false,
+                is_move: context.is_move,
+                drive_target: None,
+                overwrites: context.overwrites,
                 progress_tx: context.progress_tx,
                 control,
                 evidence: context.evidence,

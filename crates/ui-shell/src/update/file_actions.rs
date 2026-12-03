@@ -360,6 +360,7 @@ async fn run_batch_rename(
                 trash_id: None,
                 normalized_path: None,
                 deletion_instance: None,
+                drive_overwrite: None,
             }),
             Err(error) => failures.push(format!(
                 "{}: {error}",
@@ -628,6 +629,7 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                             trash_id: None,
                             normalized_path: None,
                             deletion_instance: None,
+                            drive_overwrite: None,
                         }],
                     ),
                     update(state, Message::Refresh),
@@ -699,6 +701,7 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                             trash_id: None,
                             normalized_path: None,
                             deletion_instance: None,
+                            drive_overwrite: None,
                         }],
                     ),
                     update(state, Message::Refresh),
@@ -925,6 +928,13 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                 }
             }
         }
+        Message::DriveOverwritesCompleted(items, completion) => {
+            // Record even when a later directory child failed or the enclosing job was canceled.
+            for item in items {
+                record_undo_op(state, UndoOpKind::DriveOverwrite, vec![item]);
+            }
+            return handle(state, *completion);
+        }
         Message::PendingItemCompleted(job_id, index, dispatch_generation, result) => {
             // A completion can be queued before Cancel/Resume but applied after it.
             let superseded = app_runtime().cancel_generation(&job_id) != dispatch_generation;
@@ -1046,6 +1056,9 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             }
             match result {
                 Ok(Some(conflict)) => {
+                    if let Some(target) = conflict.drive_target {
+                        pending.drive_targets.entry(task_index).or_insert(target);
+                    }
                     state.active_dialog = Some(DialogState::Conflict {
                         source: conflict.source,
                         destination_path: conflict.destination_path,

@@ -31,6 +31,7 @@ pub(crate) fn record_undo_op_task(kind: UndoOpKind, items: Vec<UndoItem>) -> Tas
 
 pub(crate) fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message> {
     match op.kind {
+        UndoOpKind::DriveOverwrite => replay_drive_overwrite(op, true),
         UndoOpKind::Move => {
             if let Err(error) = validate_undo_op(&op, UndoValidationTarget::Destination) {
                 return undo_failure_task(op, error);
@@ -131,6 +132,7 @@ pub(crate) fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message
 
 pub(crate) fn perform_redo(state: &mut AppState, op: UndoableOp) -> Task<Message> {
     match op.kind {
+        UndoOpKind::DriveOverwrite => replay_drive_overwrite(op, false),
         UndoOpKind::Copy | UndoOpKind::Move => {
             if let Err(error) = validate_undo_op(&op, UndoValidationTarget::Source) {
                 return redo_failure_task(op, error);
@@ -200,6 +202,38 @@ pub(crate) fn perform_redo(state: &mut AppState, op: UndoableOp) -> Task<Message
     }
 }
 
+fn replay_drive_overwrite(op: UndoableOp, undo: bool) -> Task<Message> {
+    let failure_title = tr(if undo {
+        "notification-undo-failed-title"
+    } else {
+        "notification-redo-failed-title"
+    });
+    Task::perform(
+        async move {
+            let result = match op.items.as_slice() {
+                [item] => app_runtime().replay_drive_overwrite(item, undo).await,
+                _ => Err("Expected one exact Drive overwrite target".into()),
+            };
+            if undo {
+                Message::UndoCompleted {
+                    redo_op: result.is_ok().then(|| op.clone()),
+                    op,
+                    failure_title,
+                    result,
+                }
+            } else {
+                Message::RedoCompleted {
+                    undo_op: result.is_ok().then(|| op.clone()),
+                    op,
+                    failure_title,
+                    result,
+                }
+            }
+        },
+        |message| message,
+    )
+}
+
 fn trash_redo_completed(
     op: UndoableOp,
     result: Result<Vec<UndoItem>, String>,
@@ -240,6 +274,7 @@ async fn enrich_undo_items(kind: UndoOpKind, items: Vec<UndoItem>) -> Vec<UndoIt
 
 async fn enrich_undo_item_async(kind: UndoOpKind, mut item: UndoItem) -> UndoItem {
     let path = match kind {
+        UndoOpKind::DriveOverwrite => return item,
         UndoOpKind::Copy | UndoOpKind::Move | UndoOpKind::Rename | UndoOpKind::CreateFolder => {
             &item.destination_path
         }
@@ -575,6 +610,7 @@ pub(crate) async fn trash_paths_for_undo(paths: Vec<PathBuf>) -> Result<Vec<Undo
             trash_id: receipt.trash_id,
             normalized_path: receipt.normalized_path,
             deletion_instance: receipt.deletion_instance,
+            drive_overwrite: None,
         })
         .collect();
     Ok(items)
@@ -597,7 +633,7 @@ fn undo_redo_success_message(key: &str, op: &UndoableOp) -> String {
 
 fn undo_operation_key(kind: &UndoOpKind) -> &'static str {
     match kind {
-        UndoOpKind::Copy => "undo-operation-copy",
+        UndoOpKind::Copy | UndoOpKind::DriveOverwrite => "undo-operation-copy",
         UndoOpKind::Move => "undo-operation-move",
         UndoOpKind::Rename => "undo-operation-rename",
         UndoOpKind::CreateFolder => "undo-operation-create-folder",
@@ -623,6 +659,7 @@ mod tests {
             trash_id: None,
             normalized_path: None,
             deletion_instance: None,
+            drive_overwrite: None,
         }
     }
 
@@ -640,6 +677,7 @@ mod tests {
                 trash_id: Some(name.into()),
                 normalized_path: Some(PathBuf::from("backend").join(name)),
                 deletion_instance: Some(format!("instance-{name}")),
+                drive_overwrite: None,
             })
             .collect();
         let op = UndoableOp {
@@ -739,6 +777,7 @@ mod tests {
                 trash_id: None,
                 normalized_path: None,
                 deletion_instance: None,
+                drive_overwrite: None,
             }],
         )
         .await;

@@ -76,6 +76,7 @@ impl AppRuntime {
             drive_secrets,
             job_store,
             job_manager,
+            drive_overwrites: drive_overwrite::DriveOverwrites::default(),
             active_transfers: Mutex::new(HashMap::new()),
             active_transfer_progress: Mutex::new(HashMap::new()),
             catalog,
@@ -704,7 +705,7 @@ impl AppRuntime {
         )
     }
 
-    fn register_remote_backend(
+    pub(super) fn register_remote_backend(
         &self,
         backend_id: BackendId,
         display_name: String,

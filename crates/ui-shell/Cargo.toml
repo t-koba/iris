@@ -67,6 +67,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 regex = { workspace = true }
 getrandom = { workspace = true }
+ring = { workspace = true }
 tempfile = { workspace = true }
 fluent-bundle = "0.16"
 unic-langid = "0.9"

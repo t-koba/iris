@@ -196,6 +196,7 @@ fn dispatch(state: &mut AppState, message: Message) -> Task<Message> {
         | Message::UndoCompleted { .. }
         | Message::RedoCompleted { .. }
         | Message::RsyncBatchCompleted(..)
+        | Message::DriveOverwritesCompleted(..)
         | Message::PendingItemCompleted(..)
         | Message::ConflictCheckCompleted(..)
         | Message::SetDeleteUseTrash(..)
@@ -1305,6 +1306,7 @@ mod tests {
                     trash_id: None,
                     normalized_path: None,
                     deletion_instance: None,
+                    drive_overwrite: None,
                 }],
             },
         );
@@ -1329,6 +1331,7 @@ mod tests {
                     trash_id: None,
                     normalized_path: None,
                     deletion_instance: None,
+                    drive_overwrite: None,
                 }],
             },
         );
@@ -1352,6 +1355,7 @@ mod tests {
                     trash_id: None,
                     normalized_path: None,
                     deletion_instance: None,
+                    drive_overwrite: None,
                 }],
             },
         );
@@ -1394,6 +1398,7 @@ mod tests {
                 trash_id: None,
                 normalized_path: None,
                 deletion_instance: None,
+                drive_overwrite: None,
             }],
             performed_at: std::time::SystemTime::UNIX_EPOCH,
         };
@@ -1423,6 +1428,7 @@ mod tests {
                 trash_id: None,
                 normalized_path: None,
                 deletion_instance: None,
+                drive_overwrite: None,
             }],
             performed_at: std::time::SystemTime::UNIX_EPOCH,
         };
@@ -1449,6 +1455,7 @@ mod tests {
                 trash_id: None,
                 normalized_path: None,
                 deletion_instance: None,
+                drive_overwrite: None,
             }],
             performed_at: std::time::SystemTime::UNIX_EPOCH,
         };
@@ -1481,6 +1488,7 @@ mod tests {
                 trash_id: None,
                 normalized_path: None,
                 deletion_instance: None,
+                drive_overwrite: None,
             }],
             performed_at: std::time::SystemTime::UNIX_EPOCH,
         };
@@ -1513,6 +1521,7 @@ mod tests {
                 trash_id: None,
                 normalized_path: None,
                 deletion_instance: None,
+                drive_overwrite: None,
             }],
             performed_at: std::time::SystemTime::UNIX_EPOCH,
         };
@@ -1549,6 +1558,7 @@ mod tests {
                     trash_id: None,
                     normalized_path: None,
                     deletion_instance: None,
+                    drive_overwrite: None,
                 })
                 .collect(),
             performed_at: std::time::SystemTime::UNIX_EPOCH,
@@ -1650,6 +1660,7 @@ mod tests {
                 trash_id: None,
                 normalized_path: None,
                 deletion_instance: None,
+                drive_overwrite: None,
             }],
             performed_at: std::time::SystemTime::UNIX_EPOCH,
         };
@@ -1716,6 +1727,7 @@ mod tests {
                 trash_id: None,
                 normalized_path: None,
                 deletion_instance: None,
+                drive_overwrite: None,
             }],
             performed_at: std::time::SystemTime::UNIX_EPOCH,
         };
@@ -1745,6 +1757,7 @@ mod tests {
                 trash_id: None,
                 normalized_path: None,
                 deletion_instance: None,
+                drive_overwrite: None,
             }],
             performed_at: std::time::SystemTime::UNIX_EPOCH,
         };
@@ -1794,6 +1807,7 @@ mod tests {
                 trash_id: None,
                 normalized_path: None,
                 deletion_instance: None,
+                drive_overwrite: None,
             }],
             performed_at: std::time::SystemTime::UNIX_EPOCH,
         }

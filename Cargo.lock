@@ -3607,6 +3607,7 @@ dependencies = [
  "proptest",
  "regex",
  "reqwest",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

@@ -1,6 +1,7 @@
 mod backend_lifecycle;
 mod directory;
 mod dnd;
+pub(crate) mod drive_overwrite;
 mod fileops_dispatch;
 mod jobs_bridge;
 mod map_tiles;
@@ -277,6 +278,7 @@ fn default_pcloud_transfer_idle_timeout_secs() -> u64 {
 
 #[derive(Clone, Debug)]
 pub struct ConflictMetadata {
+    pub(crate) drive_target: Option<ObjectRef>,
     pub source: ObjectRef,
     pub destination_path: String,
     pub source_size: u64,
@@ -306,6 +308,7 @@ pub struct AppRuntime {
     cloud_accounts_lock: tokio::sync::Mutex<()>,
     job_store: Arc<JobStore>,
     job_manager: Arc<JobManager>,
+    drive_overwrites: drive_overwrite::DriveOverwrites,
     active_transfers: Mutex<HashMap<u64, Arc<TransferControl>>>,
     active_transfer_progress: Mutex<HashMap<u64, ActiveJobProgress>>,
     catalog: Arc<Mutex<CatalogRepository>>,
@@ -368,6 +371,7 @@ pub fn app_runtime() -> &'static Arc<AppRuntime> {
 /// static, so its session-cache `Drop` cannot run on normal shutdown.
 pub fn shutdown() {
     if let Some(runtime) = APP_RUNTIME.get() {
+        runtime.drive_overwrites.shutdown();
         runtime.session_cache.shutdown();
     }
 }

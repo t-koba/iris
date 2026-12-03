@@ -151,7 +151,7 @@ impl AppRuntime {
         destination_path: &str,
         guidance: &BackendErrorGuidance,
     ) -> Result<Option<ConflictMetadata>, String> {
-        let destination = match self
+        let (destination, destination_ref) = match self
             .stat_path_with_listing(destination_path, guidance, true)
             .await?
         {
@@ -162,6 +162,8 @@ impl AppRuntime {
         Ok(Some(ConflictMetadata {
             source: source.clone(),
             destination_path: destination_path.to_string(),
+            drive_target: destination_ref
+                .filter(|object| object.key.backend_id.0.starts_with("google-drive:")),
             source_size: source_meta.size.unwrap_or(0),
             destination_size: destination.size.unwrap_or(0),
             source_mtime: source_meta.mtime,
@@ -174,7 +176,9 @@ impl AppRuntime {
         path: &str,
         guidance: &BackendErrorGuidance,
     ) -> Result<Option<MetadataResult>, String> {
-        self.stat_path_with_listing(path, guidance, false).await
+        self.stat_path_with_listing(path, guidance, false)
+            .await
+            .map(|result| result.map(|(meta, _)| meta))
     }
 
     async fn stat_path_with_listing(
@@ -182,7 +186,7 @@ impl AppRuntime {
         path: &str,
         guidance: &BackendErrorGuidance,
         refresh_transfer_parent: bool,
-    ) -> Result<Option<MetadataResult>, String> {
+    ) -> Result<Option<(MetadataResult, Option<ObjectRef>)>, String> {
         let path = Path::new(path);
         let resolved = self.resolve_backend(path);
         let display_path = path.to_string_lossy();
@@ -199,7 +203,10 @@ impl AppRuntime {
             return match tokio::fs::metadata(path).await {
                 Ok(metadata) => {
                     self.clear_negative_path(&resolved.backend_id, &display_path);
-                    Ok(Some(metadata_result(path, &metadata, MetadataLevel::L1)))
+                    Ok(Some((
+                        metadata_result(path, &metadata, MetadataLevel::L1),
+                        None,
+                    )))
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     self.remember_negative_path(
@@ -236,7 +243,7 @@ impl AppRuntime {
         match resolved.adapter.stat(&object).await {
             Ok(metadata) => {
                 self.clear_negative_path(&resolved.backend_id, &display_path);
-                Ok(Some(metadata))
+                Ok(Some((metadata, Some(object))))
             }
             Err(BackendError::NotFound { .. }) => {
                 self.remember_negative_path(

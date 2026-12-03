@@ -17,6 +17,7 @@ pub mod state;
 #[cfg(test)]
 mod test_support;
 pub mod undo;
+mod undo_backup;
 pub mod update;
 pub mod views;
 pub mod widgets;

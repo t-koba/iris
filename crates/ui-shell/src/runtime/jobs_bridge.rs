@@ -216,6 +216,7 @@ impl AppRuntime {
         // Serialize the authoritative lifecycle signal with admission, not just control removal.
         // In-flight items retain their canceled control; later admissions see Canceled.
         self.job_manager.cancel_job(job_id);
+        self.drive_overwrites.discard_unchanged(job_id, None);
         self.clear_active_job_progress(job_id);
         self.persist_job_state(job_id, JobState::Canceled);
     }
@@ -248,6 +249,8 @@ impl AppRuntime {
     }
 
     pub fn skip_task(&self, job_id: &JobId, task_index: usize) {
+        self.drive_overwrites
+            .discard_unchanged(job_id, Some(task_index));
         self.update_task_state(job_id, task_index, TaskState::Skipped, None);
     }
 

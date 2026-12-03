@@ -353,6 +353,7 @@ fn finish_pending_operation(state: &mut AppState) -> Task<Message> {
                         trash_id: None,
                         normalized_path: None,
                         deletion_instance: None,
+                        drive_overwrite: None,
                     })
                 })
                 .collect();
@@ -556,10 +557,13 @@ fn dispatch_pending_item(
     let runtime = app_runtime();
     let callback_job_id = pending.job_id.clone();
     let dispatch_generation = runtime.cancel_generation(&pending.job_id);
-    let transfer = Arc::clone(runtime).apply_pending_item(
+    let transfer = Arc::clone(runtime).apply_pending_item_recording(
         pending.job_id.clone(),
         task_index,
-        pending.items[task_index].clone(),
+        (
+            pending.items[task_index].clone(),
+            pending.drive_targets.get(&task_index).cloned(),
+        ),
         pending.is_move,
         resolution,
         base_bytes_completed,
@@ -567,16 +571,28 @@ fn dispatch_pending_item(
 
     Task::perform(
         async move {
-            transfer.await.map(|outcome| PendingItemResult {
+            let (result, overwrites) = transfer.await;
+            let result = result.map(|outcome| PendingItemResult {
                 bytes_completed: outcome.bytes_completed,
                 files_completed: 1,
                 applied: outcome.applied,
                 installed_path: outcome.installed_path,
                 undoable: outcome.undoable,
-            })
+            });
+            (result, overwrites)
         },
-        move |result| {
-            Message::PendingItemCompleted(callback_job_id, task_index, dispatch_generation, result)
+        move |(result, overwrites)| {
+            let completion = Message::PendingItemCompleted(
+                callback_job_id,
+                task_index,
+                dispatch_generation,
+                result,
+            );
+            if overwrites.is_empty() {
+                completion
+            } else {
+                Message::DriveOverwritesCompleted(overwrites, Box::new(completion))
+            }
         },
     )
 }

@@ -739,16 +739,32 @@ impl DriveRelayFixture {
         job: u64,
         is_move: bool,
     ) -> Result<TransferItemOutcome, TransferFailure> {
+        self.transfer_recording(job, is_move).await.0
+    }
+
+    async fn transfer_recording(
+        &self,
+        job: u64,
+        is_move: bool,
+    ) -> (
+        Result<TransferItemOutcome, TransferFailure>,
+        Vec<crate::undo::UndoItem>,
+    ) {
+        let mut source = self.runtime.object_ref_for_drop_path(&self.source).unwrap();
+        source.display_path = self.source.to_string_lossy().into_owned();
         Arc::clone(&self.runtime)
-            .apply_pending_item(
+            .apply_pending_item_recording(
                 JobId(job),
                 0,
-                PendingFileItem {
-                    source: crate::test_support::local_object_ref(&self.source.to_string_lossy()),
-                    destination_path: self.destination.clone(),
-                    installed_path: None,
-                    undoable: true,
-                },
+                (
+                    PendingFileItem {
+                        source,
+                        destination_path: self.destination.clone(),
+                        installed_path: None,
+                        undoable: true,
+                    },
+                    None,
+                ),
                 is_move,
                 ConflictResolution::Overwrite,
                 0,
@@ -764,7 +780,22 @@ impl DriveRelayFixture {
     ) {
         let before = existing_size.map(|size| Self::file_metadata(size).to_string());
         if let Some(metadata) = &before {
-            self.get(DRIVE_FILE, metadata).await;
+            self.get(DRIVE_FILE, metadata).await; // destination path resolution
+            for _ in 0..if is_move { 1 } else { 2 } {
+                // Move retries compare once; Copy overwrite captures and compares.
+                self.get(DRIVE_FILE, metadata).await;
+                self.get(DRIVE_FILE, metadata).await;
+                let media: &[u8] = if is_move { DRIVE_PAYLOAD } else { b"x" };
+                assert!(drive_exchange(
+                    &self.listener,
+                    "GET",
+                    "/drive/v3/files/uploaded-id?alt=media",
+                    "Content-Type: application/octet-stream\r\n",
+                    media
+                )
+                .await
+                .is_empty());
+            }
         }
         self.get(
             "/drive/v3/files/root",
@@ -924,20 +955,22 @@ async fn workspace_export_copy_uses_the_paste_filename_and_exact_drive_id() {
 }
 
 #[tokio::test]
-async fn local_relay_overwrites_the_exact_listed_drive_file_for_copy_and_move() {
-    for is_move in [false, true] {
-        tokio::time::timeout(StdDuration::from_secs(10), async {
-            let drive = DriveRelayFixture::new().await;
-            drive.seed_listing(Some(1)).await;
-            let (result, ()) = tokio::join!(
-                drive.transfer(9_001_001, is_move),
-                drive.serve_transfer(Some(1), is_move, RelayResponse::Success),
-            );
-            drive.assert_success(result.unwrap(), is_move);
-        })
-        .await
-        .expect("loopback Drive overwrite completed");
-    }
+async fn local_relay_overwrites_the_exact_listed_drive_file() {
+    tokio::time::timeout(StdDuration::from_secs(10), async {
+        let drive = DriveRelayFixture::new().await;
+        drive.seed_listing(Some(1)).await;
+        let ((result, overwrites), ()) = tokio::join!(
+            drive.transfer_recording(9_001_001, false),
+            drive.serve_transfer(Some(1), false, RelayResponse::Success),
+        );
+        let result = result.unwrap();
+        assert!(!result.undoable, "this must not enter path-based Copy Undo");
+        assert_eq!(overwrites.len(), 1);
+        assert!(overwrites[0].drive_overwrite.is_some());
+        drive.assert_success(result, false);
+    })
+    .await
+    .expect("loopback Drive overwrite completed");
 }
 
 async fn run_drive_create_move(response: RelayResponse) {
