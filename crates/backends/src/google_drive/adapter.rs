@@ -29,7 +29,7 @@ use tokio_util::io::StreamReader;
 
 const ROOT_ALIAS: &str = "root";
 
-/// Browsing, L1 metadata, binary transfers, and folder creation for one Drive connection.
+/// Browsing, L1 metadata, binary transfers, Workspace exports, and folder creation for Drive.
 /// Object references use Drive file IDs; `root` also addresses My Drive's root.
 pub struct GoogleDriveAdapter {
     client: DriveClient,
@@ -235,13 +235,23 @@ impl BackendAdapter for GoogleDriveAdapter {
         let entries = page
             .files
             .into_iter()
-            .map(|file| {
+            .map(|mut file| {
                 if !actual_id(&file.id) {
                     return Err(invalid_data(
                         "Google Drive listing contains an invalid file ID",
                     ));
                 }
-                let (size, mtime) = size_and_mtime(&file);
+                let export = workspace_export(&file.mime_type);
+                let (size, mtime) = size_and_mtime(&file, export.is_some());
+                if let Some((_, suffix)) = export {
+                    if !file
+                        .name
+                        .rsplit_once('.')
+                        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(&suffix[1..]))
+                    {
+                        file.name.push_str(suffix);
+                    }
+                }
                 let display_path = child_display_path(parent_path, &file.name);
                 Ok(ListedEntry::WithMeta(EntryWithMeta {
                     name: EntryNameOnly {
@@ -272,14 +282,15 @@ impl BackendAdapter for GoogleDriveAdapter {
 
     async fn stat(&self, object: &ObjectRef) -> Result<MetadataResult, BackendError> {
         let file = self.file_metadata(object).await?;
-        let (size, mtime) = size_and_mtime(&file);
+        let export = workspace_export(&file.mime_type);
+        let (size, mtime) = size_and_mtime(&file, export.is_some());
         Ok(MetadataResult {
             level: MetadataLevel::L1,
             is_dir: file.mime_type == FOLDER_MIME_TYPE,
             size,
             mtime,
             ctime: None,
-            content_type: Some(file.mime_type),
+            content_type: Some(export.map_or(file.mime_type, |(mime, _)| mime.into())),
             etag: None,
         })
     }
@@ -318,18 +329,37 @@ impl BackendAdapter for GoogleDriveAdapter {
                 operation: "read Google Drive folders",
             });
         }
-        if native_mime(mime_type) {
-            // Native files require an export format and output filename, not a media GET.
-            return Err(BackendError::Unsupported {
-                operation: "read Google Drive native files or shortcuts",
-            });
-        }
         if mime_type.is_empty() {
             return Err(invalid_data("Google Drive metadata has no MIME type"));
         }
 
         let map_error = |err| backend_error(err, object, "read");
-        let (body, content_length, content_range) = if let Some(range) = range {
+        let (body, content_length, content_range) = if native_mime(mime_type) {
+            let (export_mime, _) =
+                workspace_export(mime_type).ok_or(BackendError::Unsupported {
+                    operation: "read unsupported Google Drive native file types",
+                })?;
+            if range.is_some() {
+                return Err(BackendError::Unsupported {
+                    operation: "range read Google Workspace exports",
+                });
+            }
+            if !file
+                .capabilities
+                .is_some_and(|caps| caps.can_download == Some(true))
+            {
+                return Err(BackendError::PermissionDenied {
+                    object: object.clone(),
+                    operation: "read",
+                });
+            }
+            let (body, content_length) = self
+                .client
+                .export(&file.id, export_mime)
+                .await
+                .map_err(map_error)?;
+            (body, content_length, None)
+        } else if let Some(range) = range {
             let (body, actual) = self
                 .client
                 .download_range(&file.id, range)
@@ -343,7 +373,9 @@ impl BackendAdapter for GoogleDriveAdapter {
         let body = body.map_err(|error| {
             let kind = match error {
                 DriveError::Timeout => io::ErrorKind::TimedOut,
-                DriveError::InvalidMediaResponse => io::ErrorKind::InvalidData,
+                DriveError::InvalidMediaResponse | DriveError::ExportTooLarge => {
+                    io::ErrorKind::InvalidData
+                }
                 _ => io::ErrorKind::Other,
             };
             io::Error::new(kind, error)
@@ -528,8 +560,41 @@ fn binary_mime(mime: &str) -> bool {
     !native_mime(mime) && mime.parse::<mime_guess::Mime>().is_ok()
 }
 
-fn size_and_mtime(file: &DriveFile) -> (Option<u64>, Option<std::time::SystemTime>) {
-    let size = file.size.as_deref().and_then(decimal);
+// The same format determines both the export request and the user-visible filename.
+fn workspace_export(mime: &str) -> Option<(&'static str, &'static str)> {
+    let mime = mime.trim();
+    if mime.eq_ignore_ascii_case("application/vnd.google-apps.document") {
+        Some((
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ".docx",
+        ))
+    } else if mime.eq_ignore_ascii_case("application/vnd.google-apps.spreadsheet") {
+        Some((
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ".xlsx",
+        ))
+    } else if mime.eq_ignore_ascii_case("application/vnd.google-apps.presentation") {
+        Some((
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            ".pptx",
+        ))
+    } else if mime.eq_ignore_ascii_case("application/vnd.google-apps.drawing") {
+        Some(("image/svg+xml", ".svg"))
+    } else {
+        None
+    }
+}
+
+fn size_and_mtime(
+    file: &DriveFile,
+    is_export: bool,
+) -> (Option<u64>, Option<std::time::SystemTime>) {
+    // The native size does not describe the export and must not trigger ranged transfers.
+    let size = if is_export {
+        None
+    } else {
+        file.size.as_deref().and_then(decimal)
+    };
     let mtime = file
         .modified_time
         .as_deref()

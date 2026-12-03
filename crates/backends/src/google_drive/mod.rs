@@ -21,10 +21,13 @@ use std::{error::Error, fmt, io, pin::Pin, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 const FILES_URL: &str = "https://www.googleapis.com/drive/v3/files";
-const FILE_FIELDS: &str = "id,name,mimeType,size,modifiedTime";
+const LIST_FIELDS: &str = "id,name,mimeType,size,modifiedTime";
+const FILE_FIELDS: &str = "id,name,mimeType,size,modifiedTime,capabilities(canDownload)";
 const WRITE_FIELDS: &str = "id,name,mimeType,size,parents,trashed";
 const FOLDER_MIME_TYPE: &str = "application/vnd.google-apps.folder";
 const NATIVE_MIME_PREFIX: &str = "application/vnd.google-apps.";
+// Drive's files.export API limits the full response body to 10 MB.
+const EXPORT_MAX_BYTES: u64 = 10_000_000;
 const UPLOAD_PATH: &str = "/upload/drive/v3/files";
 // Drive requires each non-final chunk to be a multiple of 256 KiB.
 const UPLOAD_CHUNK_UNIT: usize = 256 * 1024;
@@ -64,9 +67,16 @@ pub struct DriveFile {
     /// The API represents this byte count as a decimal string and can omit it.
     pub size: Option<String>,
     pub modified_time: Option<String>,
+    capabilities: Option<DriveFileCapabilities>,
     parents: Option<Vec<String>>,
     #[serde(default)]
     trashed: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DriveFileCapabilities {
+    can_download: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -93,6 +103,7 @@ pub enum DriveError {
     InvalidJson,
     InvalidRange,
     InvalidMediaResponse,
+    ExportTooLarge,
     InvalidUploadSession,
     InvalidUploadResponse,
     UploadLength,
@@ -126,6 +137,7 @@ impl fmt::Display for DriveError {
             Self::InvalidJson => "invalid Google Drive JSON response",
             Self::InvalidRange => "invalid Google Drive byte range",
             Self::InvalidMediaResponse => "invalid Google Drive media response",
+            Self::ExportTooLarge => "Google Drive export exceeded the 10 MB size limit",
             Self::InvalidUploadSession => "invalid Google Drive upload session URL",
             Self::InvalidUploadResponse => "invalid Google Drive upload response",
             Self::UploadLength => "Google Drive upload source does not match its declared length",
@@ -286,7 +298,7 @@ impl DriveClient {
         query: Option<&str>,
         page_token: Option<&str>,
     ) -> Result<DriveFilePage, DriveError> {
-        let fields = format!("nextPageToken,incompleteSearch,files({FILE_FIELDS})");
+        let fields = format!("nextPageToken,incompleteSearch,files({LIST_FIELDS})");
         let mut request = self
             .http
             .get(self.files_url.clone())
@@ -443,12 +455,7 @@ impl DriveClient {
     /// Downloads stored binary content (`files.get?alt=media`) and reports the media body length if known.
     pub async fn download(&self, file_id: &str) -> Result<(DriveStream, Option<u64>), DriveError> {
         let response = self.send(self.media_request(file_id)?).await?;
-        if response.status() != StatusCode::OK
-            || response.headers().contains_key(header::CONTENT_RANGE)
-        {
-            return Err(DriveError::InvalidMediaResponse);
-        }
-        let content_length = response.content_length();
+        let content_length = full_response_length(&response)?;
         Ok((response_stream(response), content_length))
     }
 
@@ -513,13 +520,34 @@ impl DriveClient {
             .query(&[("alt", "media")]))
     }
 
-    /// Exports a Google Workspace file in the caller's requested MIME type.
-    pub async fn export(&self, file_id: &str, mime_type: &str) -> Result<DriveStream, DriveError> {
+    /// Streams a full Workspace export in the requested MIME type with its length, if known.
+    /// The caller must check `capabilities.canDownload` before requesting an export.
+    pub async fn export(
+        &self,
+        file_id: &str,
+        mime_type: &str,
+    ) -> Result<(DriveStream, Option<u64>), DriveError> {
         let url = self.file_url(file_id, true)?;
         let response = self
             .send(self.http.get(url).query(&[("mimeType", mime_type)]))
             .await?;
-        Ok(response_stream(response))
+        let content_length = full_response_length(&response)?;
+        if content_length.is_some_and(|length| length > EXPORT_MAX_BYTES) {
+            return Err(DriveError::ExportTooLarge);
+        }
+        let body = stream::try_unfold(
+            (response_stream(response), EXPORT_MAX_BYTES),
+            |(mut body, remaining)| async move {
+                let Some(chunk) = body.try_next().await? else {
+                    return Ok(None);
+                };
+                let remaining = remaining
+                    .checked_sub(chunk.len() as u64)
+                    .ok_or(DriveError::ExportTooLarge)?;
+                Ok(Some((chunk, (body, remaining))))
+            },
+        );
+        Ok((Box::pin(body), content_length))
     }
 
     fn file_url(&self, file_id: &str, export: bool) -> Result<Url, DriveError> {
@@ -616,6 +644,14 @@ fn acknowledged(response: &Response) -> Option<u64> {
 fn native_mime(mime: &str) -> bool {
     mime.get(..NATIVE_MIME_PREFIX.len())
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(NATIVE_MIME_PREFIX))
+}
+
+fn full_response_length(response: &Response) -> Result<Option<u64>, DriveError> {
+    if response.status() != StatusCode::OK || response.headers().contains_key(header::CONTENT_RANGE)
+    {
+        return Err(DriveError::InvalidMediaResponse);
+    }
+    Ok(response.content_length())
 }
 
 fn response_stream(response: Response) -> DriveStream {

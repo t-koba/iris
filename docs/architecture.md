@@ -79,7 +79,9 @@ graph TD
 3. 画面に見えている範囲の項目だけ、サイズや日時（L1）を後から取得します。
 4. フォルダの変更は `subscription-manager` が監視し、変化があれば一覧を読み直します。
 
-リモートのストレージ（SMB・S3・pCloud・WebDAV）は `BackendAdapter::list_names` でページ単位に読みます。画面上は `/__iris_remote__/<backend_id>/...` という仮想パスで表します。
+リモートのストレージ（SMB・S3・pCloud・WebDAV・Google Drive）は `BackendAdapter::list_names` でページ単位に読みます。画面上は `/__iris_remote__/<backend_id>/...` という仮想パスで表します。
+
+Google Drive 上の Google ドキュメント、スプレッドシート、スライド、図形描画は、それぞれ `.docx`、`.xlsx`、`.pptx`、`.svg` として表示され、コピー時にもその拡張子が付きます。Drive 上の名前やファイル ID は変わりません。エクスポートにはダウンロード権限が必要で、上限は 10,000,000 バイトです。エクスポートの部分読み取りや、その他の Google Workspace 形式の読み取りには対応しません。
 
 ### ローカルのネイティブ名と操作の安全性
 

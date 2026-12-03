@@ -872,6 +872,58 @@ impl DriveRelayFixture {
 }
 
 #[tokio::test]
+async fn workspace_export_copy_uses_the_paste_filename_and_exact_drive_id() {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        const FILE: &str = "/drive/v3/files/drawing-id";
+        const EXPORT: &str = "/drive/v3/files/drawing-id/export?mimeType=image%2Fsvg%2Bxml";
+        const PAYLOAD: &[u8] = b"<svg/>";
+        let drive = DriveRelayFixture::new().await;
+        let metadata = serde_json::json!({
+            "id": "drawing-id", "name": "Floor plan", "mimeType": "application/vnd.google-apps.drawing",
+            "size": "123456789", "capabilities": {"canDownload": true},
+        });
+        let listing = serde_json::json!({"files": [&metadata]}).to_string();
+        let guidance = drive.runtime.backend_error_guidance();
+        let (entries, ()) = tokio::join!(
+            drive.runtime.read_directory_entries(&drive.root, true, None, &guidance),
+            drive.get(DRIVE_FILES, &listing),
+        );
+        let [entry] = entries.unwrap().try_into().expect("one Workspace entry");
+        assert_eq!(entry.name, "Floor plan.svg");
+        let source = entry.object_ref;
+        assert_eq!(source.key.stable_id.0, "drawing-id");
+        // Use the same destination basename as the Paste handler, from the listed ObjectRef.
+        let filename = crate::update::file_ops::file_name_from_path(&source.display_path);
+        let destination = drive._temp.path().join(filename);
+        assert_eq!(destination, drive._temp.path().join("Floor plan.svg"));
+        let item = PendingFileItem {
+            source,
+            destination_path: destination.to_string_lossy().into_owned(),
+            installed_path: None,
+            undoable: true,
+        };
+        let (result, ()) = tokio::join!(
+            Arc::clone(&drive.runtime).apply_pending_item(
+                JobId(1), 0, item, false, ConflictResolution::Fail, 0,
+            ),
+            async {
+                let metadata = metadata.to_string();
+                drive.get(FILE, &metadata).await; // source stat for the transfer plan
+                drive.get(FILE, &metadata).await; // source read capability check
+                let body = drive_exchange(&drive.listener, "GET", EXPORT, "", PAYLOAD).await;
+                assert!(body.is_empty());
+            },
+        );
+        let result = result.unwrap();
+        assert!(result.applied);
+        assert_eq!(result.bytes_completed, PAYLOAD.len() as u64);
+        assert_eq!(std::fs::read(destination).unwrap(), PAYLOAD);
+    })
+    .await
+    .expect("loopback Workspace copy completed");
+}
+
+#[tokio::test]
 async fn local_relay_overwrites_the_exact_listed_drive_file_for_copy_and_move() {
     for is_move in [false, true] {
         tokio::time::timeout(StdDuration::from_secs(10), async {
