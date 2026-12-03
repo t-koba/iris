@@ -150,6 +150,7 @@ impl AppRuntime {
                     Ok(None)
                 }
                 .map_err(|error| error.to_string())?;
+                let from_exact_parent = object.is_some();
                 if object.is_none() {
                     object = resolved
                         .adapter
@@ -159,6 +160,24 @@ impl AppRuntime {
                 if let Some(mut object) = object {
                     if object.key.backend_id != resolved.backend_id {
                         return Err("backend resolved a path for another backend".to_string());
+                    }
+                    if let Some(expected_parent) = &parent_stable_id {
+                        match object.parent_stable_id.as_ref() {
+                            Some(actual_parent) if actual_parent != expected_parent => {
+                                return Err(
+                                    "backend resolved a path under a different parent identity"
+                                        .to_string(),
+                                );
+                            }
+                            Some(_) => {}
+                            None if from_exact_parent => {
+                                object.parent_stable_id = Some(expected_parent.clone());
+                            }
+                            None => {
+                                return Err("backend could not verify the path's parent identity"
+                                    .to_string());
+                            }
+                        }
                     }
                     object.display_path = relative_path;
                     return Ok(object);

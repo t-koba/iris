@@ -107,6 +107,21 @@ impl BackendAdapter for DuplicateFolders {
         })
     }
 
+    fn object_ref_for_relative_path(
+        &self,
+        relative_path: &str,
+    ) -> Result<Option<ObjectRef>, BackendError> {
+        Ok((relative_path == "same/left").then(|| ObjectRef {
+            key: ObjectKey {
+                backend_id: BackendId("test-duplicate-folders".into()),
+                stable_id: StableId("a-child".into()),
+            },
+            display_path: relative_path.into(),
+            parent_stable_id: Some(StableId("a".into())),
+            local_path_is_lossy: false,
+        }))
+    }
+
     async fn connect(&self) -> Result<BackendSession, BackendError> {
         unreachable!()
     }
@@ -379,9 +394,16 @@ async fn complete_refresh_retires_deleted_and_renamed_folder_paths() {
                 .parent(&relative, &stale.key.stable_id)
                 .is_none()
         );
-        // A delayed cached observation may restore an edge, but not its deleted ancestor.
+        // A delayed cached observation or a stale path-addressed adapter must not route
+        // the child through a different same-name parent.
+        let assert_not_routed_through_stale_parent =
+            || match runtime.remote_directory_target(&stale.display_path) {
+                Err(error) => assert!(error.contains("parent identity")),
+                Ok(object) => assert!(object.key.stable_id.0.starts_with("pending:")),
+            };
+        assert_not_routed_through_stale_parent();
         runtime.remember_remote_object(stale, &relative);
-        assert!(route(stale).stable_id.0.starts_with("pending:"));
+        assert_not_routed_through_stale_parent();
         assert!(runtime
             .stable_id_for_path(Path::new(&stale.display_path))
             .0
