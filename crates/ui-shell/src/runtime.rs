@@ -12,7 +12,7 @@ mod thumbnail_bridge;
 mod transfer_driver;
 mod transfer_verify;
 
-use backend_lifecycle::google_drive::{DriveAccount, DriveSecretStore};
+use backend_lifecycle::google_drive::{DriveAccount, DriveSecretStore, DriveTokenRevoker};
 pub(crate) use fileops_dispatch::local_list_entry;
 pub use thumbnail_bridge::ThumbnailGenerationError;
 #[cfg(test)]
@@ -197,6 +197,7 @@ impl Drop for DirectorySnapshotWrite {
 #[derive(Clone)]
 struct RegisteredBackend {
     drive_oauth: Option<(String, iris_backends::google_drive::oauth::DriveScope)>,
+    drive_token_revoker: Option<DriveTokenRevoker>,
     backend_id: BackendId,
     root_path: PathBuf,
     kind: VolumeKind,

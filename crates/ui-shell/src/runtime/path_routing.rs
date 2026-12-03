@@ -32,6 +32,7 @@ impl AppRuntime {
             .register(backend_id.clone(), adapter);
         registered_backends.push(RegisteredBackend {
             drive_oauth: None,
+            drive_token_revoker: None,
             backend_id: backend_id.clone(),
             root_path: volume.mount_path.clone(),
             kind: volume.kind,

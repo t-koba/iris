@@ -136,8 +136,33 @@ fn provider(runtime: &AppRuntime, refresher: FakeRefresh) -> DriveTokenProvider<
         accounts_path: runtime.cloud_accounts_path.clone(),
         backend_id: ID.into(),
         grant: SCOPE,
-        access: Arc::new(tokio::sync::Mutex::new(None)),
+        validity: Arc::new(DriveTokenValidity::new(None)),
     }))
+}
+
+fn test_account() -> DriveAccount {
+    DriveAccount {
+        backend_id: ID.into(),
+        display_name: "Drive".into(),
+        client_id: CLIENT.into(),
+        scope_uri: SCOPE.as_str().into(),
+    }
+}
+
+fn register_provider(runtime: &AppRuntime, provider: &DriveTokenProvider<FakeRefresh>) -> PathBuf {
+    let backend_id = BackendId(ID.into());
+    let client =
+        DriveClient::with_token_provider(provider.clone(), DriveLimits::default()).unwrap();
+    let adapter = Arc::new(GoogleDriveAdapter::new(client, backend_id.clone()));
+    let root = virtual_root_path(&backend_id);
+    runtime.register_google_drive_backend(
+        test_account(),
+        backend_id,
+        SCOPE,
+        adapter,
+        provider.revoker(),
+    );
+    root
 }
 
 #[test]
@@ -245,7 +270,15 @@ async fn concurrent_requests_share_a_refresh_and_persist_rotation_with_the_same_
     );
     assert_eq!(store.writes.load(Ordering::Relaxed), 1);
 
-    provider.0.access.lock().await.as_mut().unwrap().refresh_at = SystemTime::UNIX_EPOCH;
+    provider
+        .0
+        .validity
+        .access
+        .lock()
+        .await
+        .as_mut()
+        .unwrap()
+        .refresh_at = SystemTime::UNIX_EPOCH;
     gate.1.notify_one();
     assert_eq!(provider.access_token().await, Ok(ACCESS.into()));
     assert!(provider.0.refresher.replies.lock().unwrap().is_empty());
@@ -290,7 +323,7 @@ async fn provider_fails_closed_on_scope_and_credential_errors() {
         provider.access_token().await,
         Err(DriveError::TokenUnavailable)
     );
-    assert!(provider.0.access.lock().await.is_none());
+    assert!(provider.0.validity.access.lock().await.is_none());
     assert!(provider.0.refresher.replies.lock().unwrap().is_empty());
 }
 
@@ -316,6 +349,121 @@ async fn connect(
 
 fn disconnect(runtime: &AppRuntime, root: &Path) -> Result<(), String> {
     runtime.disconnect_cloud_account(root, "not saved".into(), &runtime.backend_error_guidance())
+}
+
+#[tokio::test]
+async fn disconnect_revokes_cached_access_from_a_retained_drive_provider() {
+    let (_temp, runtime, store) = test_runtime();
+    seed_account(&runtime);
+    seed_secret(&store, SCOPE.as_str());
+    let provider = provider(
+        &runtime,
+        FakeRefresh {
+            replies: Mutex::new(VecDeque::from([(REFRESH, Ok(fake_tokens(None, SCOPE)))])),
+            gate: None,
+        },
+    );
+    let root = register_provider(&runtime, &provider);
+    assert_eq!(provider.access_token().await, Ok(ACCESS.into()));
+
+    let runtime_for_disconnect = Arc::clone(&runtime);
+    let root_for_disconnect = root.clone();
+    tokio::task::spawn_blocking(move || disconnect(&runtime_for_disconnect, &root_for_disconnect))
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(
+        provider.access_token().await,
+        Err(DriveError::TokenUnavailable)
+    );
+    assert!(provider.0.validity.access.lock().await.is_none());
+}
+
+#[tokio::test]
+async fn restoring_the_same_grant_keeps_the_existing_provider_active() {
+    let (_temp, runtime, store) = test_runtime();
+    seed_account(&runtime);
+    seed_secret(&store, SCOPE.as_str());
+    let provider = provider(
+        &runtime,
+        FakeRefresh {
+            replies: Mutex::new(VecDeque::from([(REFRESH, Ok(fake_tokens(None, SCOPE)))])),
+            gate: None,
+        },
+    );
+    register_provider(&runtime, &provider);
+    assert_eq!(provider.access_token().await, Ok(ACCESS.into()));
+
+    runtime
+        .restore_google_drive_account(test_account())
+        .await
+        .unwrap();
+
+    assert_eq!(provider.access_token().await, Ok(ACCESS.into()));
+    assert!(provider.0.refresher.replies.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn rejected_grant_replacement_revokes_the_old_cached_provider() {
+    let (_temp, runtime, store) = test_runtime();
+    seed_account(&runtime);
+    seed_secret(&store, SCOPE.as_str());
+    let provider = provider(
+        &runtime,
+        FakeRefresh {
+            replies: Mutex::new(VecDeque::from([(REFRESH, Ok(fake_tokens(None, SCOPE)))])),
+            gate: None,
+        },
+    );
+    register_provider(&runtime, &provider);
+    assert_eq!(provider.access_token().await, Ok(ACCESS.into()));
+
+    seed_secret(&store, DriveScope::FullDrive.as_str());
+    runtime
+        .restore_google_drive_account(test_account())
+        .await
+        .unwrap();
+    assert_eq!(
+        provider.access_token().await,
+        Err(DriveError::TokenUnavailable)
+    );
+    assert!(provider.0.validity.access.lock().await.is_none());
+}
+
+#[tokio::test]
+async fn refresh_racing_with_revocation_neither_returns_nor_persists_a_token() {
+    let (_temp, runtime, store) = test_runtime();
+    seed_secret(&store, SCOPE.as_str());
+    let gate = Arc::new((Notify::new(), Notify::new()));
+    let provider = provider(
+        &runtime,
+        FakeRefresh {
+            replies: Mutex::new(VecDeque::from([(
+                REFRESH,
+                Ok(fake_tokens(Some(ROTATED), SCOPE)),
+            )])),
+            gate: Some(gate.clone()),
+        },
+    );
+    let revoker = provider.revoker();
+    let request = tokio::spawn({
+        let provider = provider.clone();
+        async move { provider.access_token().await }
+    });
+    tokio::time::timeout(StdDuration::from_secs(5), gate.0.notified())
+        .await
+        .unwrap();
+    revoker.revoke();
+    gate.1.notify_one();
+
+    assert_eq!(request.await.unwrap(), Err(DriveError::TokenUnavailable));
+    assert_eq!(
+        store.load(ID).unwrap().into_parts(),
+        (REFRESH.into(), SCOPE.as_str().into())
+    );
+    assert_eq!(store.writes.load(Ordering::Relaxed), 0);
+    assert!(provider.0.validity.access.lock().await.is_none());
 }
 
 #[tokio::test]

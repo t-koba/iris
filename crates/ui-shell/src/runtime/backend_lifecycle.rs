@@ -560,8 +560,11 @@ impl AppRuntime {
             .iter()
             .position(|backend| backend.root_path == mount_path)
         {
-            let backend_id = registered_backends[index].backend_id.clone();
-            registered_backends.remove(index);
+            let backend = registered_backends.remove(index);
+            let backend_id = backend.backend_id;
+            if let Some(revoker) = backend.drive_token_revoker {
+                revoker.revoke();
+            }
             self.registry
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
@@ -717,6 +720,7 @@ impl AppRuntime {
                 root_stable_id,
                 kind,
                 drive_oauth: None,
+                drive_token_revoker: None,
             },
             adapter,
         )
@@ -735,16 +739,31 @@ impl AppRuntime {
             .registered_backends
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        self.registry
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .register(entry.backend_id.clone(), adapter);
-        if let Some(existing) = backends
-            .iter_mut()
-            .find(|backend| backend.backend_id == entry.backend_id)
+        if let Some(index) = backends
+            .iter()
+            .position(|backend| backend.backend_id == entry.backend_id)
         {
-            *existing = entry;
+            let existing = &backends[index];
+            let same_provider = existing
+                .drive_token_revoker
+                .as_ref()
+                .zip(entry.drive_token_revoker.as_ref())
+                .is_some_and(|(old, new)| old.same_provider(new));
+            if !same_provider {
+                if let Some(revoker) = &existing.drive_token_revoker {
+                    revoker.revoke();
+                }
+            }
+            self.registry
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .register(entry.backend_id.clone(), adapter);
+            backends[index] = entry;
         } else {
+            self.registry
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .register(entry.backend_id.clone(), adapter);
             backends.push(entry);
         }
         location
