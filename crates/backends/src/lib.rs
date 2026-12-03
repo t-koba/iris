@@ -1,5 +1,5 @@
 //! `BackendAdapter` implementations: the local file system (NFS mounts included), SMB, S3,
-//! pCloud and WebDAV. The Google Drive API client is not yet a `BackendAdapter`.
+//! pCloud, WebDAV and Google Drive (browsing and metadata only).
 
 pub mod common;
 pub mod google_drive;

@@ -1,6 +1,9 @@
-//! Google Drive API v3 transport. The caller supplies an access token and owns refresh,
-//! listing policy and selection of an export format. This client uses Drive's default listing
-//! corpus; it does not send shared-drive options or resource keys.
+//! Google Drive API v3 transport and browsing adapter. The caller supplies an access token
+//! and owns refresh. The client uses Drive's default listing corpus; it does not send
+//! shared-drive options or resource keys.
+
+mod adapter;
+pub use adapter::GoogleDriveAdapter;
 
 use bytes::Bytes;
 use futures_util::{Stream, TryStreamExt};
@@ -136,19 +139,56 @@ fn http_builder(limits: DriveLimits) -> Result<ClientBuilder, DriveError> {
         .read_timeout(limits.read_idle_timeout))
 }
 
+fn validate_file_id(file_id: &str) -> Result<(), DriveError> {
+    // Url's path-segment serializer discards dot segments rather than treating them as IDs.
+    if matches!(file_id, "" | "." | "..") {
+        Err(DriveError::InvalidFileId)
+    } else {
+        Ok(())
+    }
+}
+
 impl DriveClient {
     pub fn new(access_token: &str) -> Result<Self, DriveError> {
         Self::with_limits(access_token, DriveLimits::default())
     }
 
     pub fn with_limits(access_token: &str, limits: DriveLimits) -> Result<Self, DriveError> {
+        Self::build(
+            access_token,
+            limits,
+            FILES_URL,
+            http_builder(limits)?.https_only(true),
+        )
+    }
+
+    #[cfg(test)]
+    fn with_loopback(
+        access_token: &str,
+        limits: DriveLimits,
+        addr: std::net::SocketAddr,
+    ) -> Result<Self, DriveError> {
+        if !addr.ip().is_loopback() {
+            return Err(DriveError::Client);
+        }
+        Self::build(
+            access_token,
+            limits,
+            &format!("http://{addr}/drive/v3/files"),
+            http_builder(limits)?.no_proxy(),
+        )
+    }
+
+    fn build(
+        access_token: &str,
+        limits: DriveLimits,
+        files_url: &str,
+        builder: ClientBuilder,
+    ) -> Result<Self, DriveError> {
         Ok(Self {
             authorization: bearer_header(access_token)?,
-            http: http_builder(limits)?
-                .https_only(true)
-                .build()
-                .map_err(|_| DriveError::Client)?,
-            files_url: Url::parse(FILES_URL).map_err(|_| DriveError::Client)?,
+            http: builder.build().map_err(|_| DriveError::Client)?,
+            files_url: Url::parse(files_url).map_err(|_| DriveError::Client)?,
             max_json_bytes: limits.max_json_bytes,
         })
     }
@@ -197,10 +237,7 @@ impl DriveClient {
     }
 
     fn file_url(&self, file_id: &str, export: bool) -> Result<Url, DriveError> {
-        // Url's path-segment serializer discards dot segments rather than treating them as IDs.
-        if matches!(file_id, "" | "." | "..") {
-            return Err(DriveError::InvalidFileId);
-        }
+        validate_file_id(file_id)?;
         let mut url = self.files_url.clone();
         {
             let mut path = url.path_segments_mut().map_err(|_| DriveError::Client)?;

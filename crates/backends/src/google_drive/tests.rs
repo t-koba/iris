@@ -1,5 +1,15 @@
 use super::*;
-use std::{future::Future, net::Ipv4Addr};
+use iris_core_domain::{
+    backend_adapter::BackendAdapter,
+    types::{
+        error::BackendError,
+        list::ListedEntry,
+        metadata::MetadataLevel,
+        object::{BackendId, ObjectKey, ObjectRef, StableId},
+        options::ConflictResolution,
+    },
+};
+use std::{future::Future, net::Ipv4Addr, time::SystemTime};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -14,13 +24,7 @@ const PAGE_FIELDS: &str =
 
 async fn loopback(limits: DriveLimits) -> (DriveClient, TcpListener) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let files_url = format!("http://{}{FILES_PATH}", listener.local_addr().unwrap());
-    let client = DriveClient {
-        http: http_builder(limits).unwrap().no_proxy().build().unwrap(),
-        files_url: Url::parse(&files_url).unwrap(),
-        authorization: bearer_header(TOKEN).unwrap(),
-        max_json_bytes: limits.max_json_bytes,
-    };
+    let client = DriveClient::with_loopback(TOKEN, limits, listener.local_addr().unwrap()).unwrap();
     (client, listener)
 }
 
@@ -238,4 +242,199 @@ async fn media_yields_before_completion_and_reports_read_idle_timeout() {
         timeout(idle * 2, stream.try_next()).await.unwrap(),
         Err(DriveError::Timeout)
     );
+}
+
+fn object(id: &str, display_path: &str) -> ObjectRef {
+    ObjectRef {
+        key: ObjectKey {
+            backend_id: BackendId("fixture-drive".into()),
+            stable_id: StableId(id.into()),
+        },
+        parent_stable_id: None,
+        display_path: display_path.into(),
+        local_path_is_lossy: false,
+    }
+}
+
+async fn adapter_loopback() -> (GoogleDriveAdapter, TcpListener) {
+    let (client, listener) = loopback(DriveLimits::default()).await;
+    let adapter = GoogleDriveAdapter::new(client, BackendId("fixture-drive".into()));
+    (adapter, listener)
+}
+
+#[tokio::test]
+async fn adapter_validates_my_drive_root_and_resolves_its_alias() {
+    let (adapter, listener) = adapter_loopback().await;
+    let root = object("root", "");
+    bounded(
+        async {
+            let session = adapter.connect().await.unwrap();
+            assert_eq!(session.backend_id, root.key.backend_id);
+            assert_eq!(session.display_name, "Google Drive");
+            assert_eq!(adapter.get_stable_id(&root).await.unwrap().0, "drive-root-id");
+            for _ in 0..2 {
+                let err = adapter.connect().await.unwrap_err();
+                assert!(matches!(&err, BackendError::Internal(_)));
+                assert_eq!(err.to_string(), "internal error: Google Drive root is not a folder with a file ID");
+            }
+        },
+        async {
+            let valid = br#"{"id":"drive-root-id","name":"My Drive","mimeType":"application/vnd.google-apps.folder"}"#;
+            let not_folder = br#"{"id":"drive-root-id","name":"My Drive","mimeType":"application/octet-stream"}"#;
+            let no_id = br#"{"id":"","name":"My Drive","mimeType":"application/vnd.google-apps.folder"}"#;
+            for body in [valid.as_slice(), valid, not_folder, no_id] {
+                let socket = accept(&listener, "/drive/v3/files/root", &[("fields", FILE_FIELDS)]).await;
+                reply(socket, 200, body).await;
+            }
+        },
+    ).await;
+}
+
+#[tokio::test]
+async fn adapter_lists_escaped_parent_pages_using_drive_ids_not_names() {
+    let (adapter, listener) = adapter_loopback().await;
+    let dir = object(r"fixture\' &+parent", "parent");
+    let q = r"'fixture\\\' &+parent' in parents and trashed = false";
+    let cursor = "next+/=&%";
+    bounded(
+        async {
+            let first = adapter.list_names(&dir, None).await.unwrap();
+            assert!(first.entries.is_empty());
+            assert_eq!(first.next_cursor.as_ref().unwrap().0, cursor);
+            let last = adapter.list_names(&dir, first.next_cursor).await.unwrap();
+            assert!(last.next_cursor.is_none());
+            let [ListedEntry::WithMeta(file), ListedEntry::WithMeta(folder)] = last.entries.as_slice() else {
+                panic!("expected two entries with L1 metadata");
+            };
+            assert!(!file.name.is_dir);
+            assert_eq!(file.size, Some(42));
+            assert!(folder.name.is_dir);
+            assert_eq!(folder.size, None);
+            for (entry, id) in [(&file.name, "file-id"), (&folder.name, "folder-id")] {
+                assert_eq!(entry.name, "same name");
+                assert!(!entry.is_symlink);
+                assert!(!entry.is_inaccessible);
+                assert_eq!(entry.object_ref.display_path, "parent/same name");
+                assert_eq!(entry.object_ref.key.backend_id, dir.key.backend_id);
+                assert_eq!(entry.object_ref.parent_stable_id.as_ref(), Some(&dir.key.stable_id));
+                assert_eq!(adapter.get_stable_id(&entry.object_ref).await.unwrap().0, id);
+            }
+        },
+        async {
+            let query = [("fields", PAGE_FIELDS), ("pageSize", "1000"), ("q", q), ("pageToken", cursor)];
+            let socket = accept(&listener, FILES_PATH, &query[..3]).await;
+            reply(socket, 200, br#"{"files":[],"nextPageToken":"next+/=&%"}"#).await;
+            let socket = accept(&listener, FILES_PATH, &query).await;
+            reply(socket, 200, br#"{"files":[{"id":"file-id","name":"same name","mimeType":"application/octet-stream","size":"42"},{"id":"folder-id","name":"same name","mimeType":"application/vnd.google-apps.folder"}]}"#).await;
+        },
+    ).await;
+}
+
+#[tokio::test]
+async fn adapter_returns_only_l1_metadata_with_optional_fields() {
+    let (adapter, listener) = adapter_loopback().await;
+    bounded(
+        async {
+            let file = adapter.stat(&object("object/%?", "ignored/path.txt")).await.unwrap();
+            assert_eq!(file.level, MetadataLevel::L1);
+            assert!(!file.is_dir);
+            assert_eq!(file.size, Some(123));
+            assert_eq!(file.mtime, Some(SystemTime::UNIX_EPOCH + Duration::from_millis(1250)));
+            assert_eq!(file.content_type.as_deref(), Some("image/jpeg"));
+            assert_eq!(file.ctime, None);
+            assert_eq!(file.etag, None);
+            let folder = adapter.get_metadata(&object("folder-id", "ignored"), MetadataLevel::L3).await.unwrap();
+            assert_eq!(folder.level, MetadataLevel::L1);
+            assert!(folder.is_dir);
+            assert_eq!(folder.size, None);
+            assert_eq!(folder.mtime, None);
+        },
+        async {
+            let socket = accept(&listener, "/drive/v3/files/object%2F%25%3F", &[("fields", FILE_FIELDS)]).await;
+            reply(socket, 200, br#"{"id":"object/%?","name":"photo","mimeType":"image/jpeg","size":"123","modifiedTime":"1970-01-01T01:00:01.250+01:00"}"#).await;
+            let socket = accept(&listener, "/drive/v3/files/folder-id", &[("fields", FILE_FIELDS)]).await;
+            reply(socket, 200, br#"{"id":"folder-id","name":"folder","mimeType":"application/vnd.google-apps.folder"}"#).await;
+        },
+    ).await;
+}
+
+#[tokio::test]
+async fn adapter_rejects_incomplete_search_even_with_entries_and_a_cursor() {
+    let (adapter, listener) = adapter_loopback().await;
+    let root = object("root", "");
+    let (result, ()) = bounded(adapter.list_names(&root, None), async {
+        let query = [("fields", PAGE_FIELDS), ("pageSize", "1000"), ("q", "'root' in parents and trashed = false")];
+        let socket = accept(&listener, FILES_PATH, &query).await;
+        reply(socket, 200, br#"{"incompleteSearch":true,"nextPageToken":"next","files":[{"id":"file-id","name":"file","mimeType":"text/plain"}]}"#).await;
+    }).await;
+    let err = result.unwrap_err();
+    assert!(matches!(&err, BackendError::Internal(_)));
+    assert_eq!(
+        err.to_string(),
+        "internal error: Google Drive returned an incomplete listing"
+    );
+}
+
+#[tokio::test]
+async fn adapter_maps_errors_without_server_details() {
+    let (adapter, listener) = adapter_loopback().await;
+    let target = object("file-id", "display.txt");
+    let statuses = [401, 403, 404, 429, 504, 200];
+    bounded(
+        async {
+            for status in statuses {
+                let err = adapter.stat(&target).await.unwrap_err();
+                assert!(!format!("{err:?} {err}").contains("fixture-only detail"));
+                match (status, err) {
+                    (401, BackendError::Auth(detail)) => assert!(!detail.is_token_expired),
+                    (403, BackendError::PermissionDenied { object, operation }) => {
+                        assert_eq!(operation, "metadata");
+                        assert_eq!(object.key, target.key);
+                    }
+                    (404, BackendError::NotFound { object }) => assert_eq!(object.key, target.key),
+                    (429 | 504, BackendError::Network(detail)) => {
+                        assert_eq!(detail.is_timeout, status == 504)
+                    }
+                    (200, BackendError::Internal(err)) => {
+                        assert_eq!(err.to_string(), "invalid Google Drive JSON response")
+                    }
+                    _ => panic!("wrong backend error type for status {status}"),
+                }
+            }
+        },
+        async {
+            for status in statuses {
+                let socket = accept(
+                    &listener,
+                    "/drive/v3/files/file-id",
+                    &[("fields", FILE_FIELDS)],
+                )
+                .await;
+                reply(socket, status, b"fixture-only detail").await;
+            }
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn adapter_rejects_stream_writes_without_polling_the_reader() {
+    use futures_util::FutureExt;
+
+    let (adapter, _listener) = adapter_loopback().await;
+    let (_writer, reader) = tokio::io::duplex(1);
+    let result = adapter
+        .write_from_reader(
+            &object("file-id", "display.txt"),
+            Box::pin(reader),
+            Some(1),
+            ConflictResolution::Overwrite,
+        )
+        .now_or_never();
+    assert!(matches!(
+        result,
+        Some(Err(BackendError::Unsupported {
+            operation: "write_from_reader"
+        }))
+    ));
 }
