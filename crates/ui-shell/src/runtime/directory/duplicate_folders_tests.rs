@@ -49,6 +49,7 @@ impl DuplicateFolders {
             .lock()
             .unwrap()
             .push(RegisteredBackend {
+                drive_oauth: None,
                 backend_id,
                 root_path: root.clone(),
                 kind: VolumeKind::OtherNetwork,

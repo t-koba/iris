@@ -12,6 +12,7 @@ mod thumbnail_bridge;
 mod transfer_driver;
 mod transfer_verify;
 
+use backend_lifecycle::google_drive::{DriveAccount, DriveSecretStore};
 pub(crate) use fileops_dispatch::local_list_entry;
 pub use thumbnail_bridge::ThumbnailGenerationError;
 #[cfg(test)]
@@ -195,6 +196,7 @@ impl Drop for DirectorySnapshotWrite {
 
 #[derive(Clone)]
 struct RegisteredBackend {
+    drive_oauth: Option<(String, iris_backends::google_drive::oauth::DriveScope)>,
     backend_id: BackendId,
     root_path: PathBuf,
     kind: VolumeKind,
@@ -257,6 +259,7 @@ enum CloudAccountConfig {
         display_name: String,
         base_url: String,
     },
+    GoogleDrive(DriveAccount),
     PCloud {
         backend_id: String,
         display_name: String,
@@ -298,6 +301,7 @@ pub struct AppRuntime {
     backend_error_guidance: Mutex<Arc<BackendErrorGuidance>>,
     registered_backends: Mutex<Vec<RegisteredBackend>>,
     cloud_accounts_path: PathBuf,
+    drive_secrets: Arc<dyn DriveSecretStore>,
     cloud_accounts_lock: tokio::sync::Mutex<()>,
     job_store: Arc<JobStore>,
     job_manager: Arc<JobManager>,
@@ -850,13 +854,14 @@ fn cloud_account_backend_id(config: &CloudAccountConfig) -> &str {
         CloudAccountConfig::S3 { backend_id, .. }
         | CloudAccountConfig::PCloud { backend_id, .. }
         | CloudAccountConfig::WebDav { backend_id, .. } => backend_id,
+        CloudAccountConfig::GoogleDrive(account) => &account.backend_id,
     }
 }
 
 fn is_cloud_backend_id(backend_id: &BackendId) -> bool {
     matches!(
         backend_id.0.split_once(':'),
-        Some(("s3" | "pcloud" | "webdav", _))
+        Some(("s3" | "pcloud" | "webdav" | "google-drive", _))
     )
 }
 

@@ -1,3 +1,5 @@
+pub(super) mod google_drive;
+
 use super::*;
 use iris_auth::credential_manager::WebDavSecret;
 use iris_backends::webdav::{WebDavAdapter, WebDavBaseUrl, WebDavCredentials};
@@ -13,6 +15,13 @@ impl AppRuntime {
     }
 
     pub(super) fn initialize_in(data_dir: &Path) -> Arc<Self> {
+        Self::initialize_with_drive_store(data_dir, Arc::new(CredentialManager::new()))
+    }
+
+    fn initialize_with_drive_store(
+        data_dir: &Path,
+        drive_secrets: Arc<dyn DriveSecretStore>,
+    ) -> Arc<Self> {
         let event_bus = Arc::new(EventBus::new(1024));
         let mut registry = BackendRegistry::new();
         let local_backend_id = BackendId("local".to_string());
@@ -64,6 +73,7 @@ impl AppRuntime {
             registered_backends: Mutex::new(Vec::new()),
             cloud_accounts_path: data_dir.join("cloud-accounts.json"),
             cloud_accounts_lock: tokio::sync::Mutex::new(()),
+            drive_secrets,
             job_store,
             job_manager,
             active_transfers: Mutex::new(HashMap::new()),
@@ -301,6 +311,9 @@ impl AppRuntime {
             let manager = CredentialManager::new();
             match config {
                 CloudAccountConfig::S3 { .. } => Ok(()), // S3 uses external credentials.
+                CloudAccountConfig::GoogleDrive(account) => {
+                    return self.delete_google_drive_secret(&account.backend_id)
+                }
                 CloudAccountConfig::PCloud {
                     backend_id,
                     account_id,
@@ -562,6 +575,10 @@ impl AppRuntime {
         verify_s3: bool,
     ) -> Result<CloudSidebarLocation, String> {
         match config {
+            CloudAccountConfig::GoogleDrive(account) => self
+                .restore_google_drive_account(account)
+                .await
+                .map_err(|error| error.to_string()),
             CloudAccountConfig::S3 {
                 backend_id,
                 display_name,
@@ -692,36 +709,45 @@ impl AppRuntime {
         kind: VolumeKind,
         adapter: Arc<dyn BackendAdapter>,
     ) -> CloudSidebarLocation {
-        let root_path = virtual_root_path(&backend_id);
-        self.registry
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .register(backend_id.clone(), adapter);
+        self.register_remote_backend_entry(
+            RegisteredBackend {
+                root_path: virtual_root_path(&backend_id),
+                backend_id,
+                display_name,
+                root_stable_id,
+                kind,
+                drive_oauth: None,
+            },
+            adapter,
+        )
+    }
+
+    fn register_remote_backend_entry(
+        &self,
+        entry: RegisteredBackend,
+        adapter: Arc<dyn BackendAdapter>,
+    ) -> CloudSidebarLocation {
+        let location = CloudSidebarLocation {
+            name: entry.display_name.clone(),
+            path: entry.root_path.to_string_lossy().into_owned(),
+        };
         let mut backends = self
             .registered_backends
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        self.registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .register(entry.backend_id.clone(), adapter);
         if let Some(existing) = backends
             .iter_mut()
-            .find(|entry| entry.backend_id == backend_id)
+            .find(|backend| backend.backend_id == entry.backend_id)
         {
-            existing.root_path = root_path.clone();
-            existing.kind = kind;
-            existing.display_name = display_name.clone();
-            existing.root_stable_id = root_stable_id.clone();
+            *existing = entry;
         } else {
-            backends.push(RegisteredBackend {
-                backend_id: backend_id.clone(),
-                root_path: root_path.clone(),
-                kind,
-                display_name: display_name.clone(),
-                root_stable_id: root_stable_id.clone(),
-            });
+            backends.push(entry);
         }
-        CloudSidebarLocation {
-            name: display_name,
-            path: root_path.to_string_lossy().to_string(),
-        }
+        location
     }
 
     async fn mutate_cloud_accounts<T: Send + 'static>(
@@ -752,16 +778,7 @@ impl AppRuntime {
 
     fn open_cloud_accounts_lock(&self) -> std::io::Result<std::fs::File> {
         // The config itself is replaced atomically, so lock a persistent sibling file.
-        let path = self.cloud_accounts_path.with_extension("lock");
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
+        open_cloud_accounts_lock(&self.cloud_accounts_path)
     }
 
     fn stage_cloud_account_replacement(
@@ -820,6 +837,19 @@ impl AppRuntime {
                 .remember(relative_path, &object.key.stable_id, parent);
         }
     }
+}
+
+fn open_cloud_accounts_lock(config_path: &Path) -> std::io::Result<std::fs::File> {
+    let path = config_path.with_extension("lock");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
 }
 
 fn webdav_credential_loader(
