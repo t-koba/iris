@@ -46,6 +46,10 @@ async fn token_request(endpoint: &TcpListener, fields: &[(&str, &str)]) -> TcpSt
     url.set_query(Some(std::str::from_utf8(&body).unwrap()));
     let actual: Vec<_> = url.query_pairs().collect();
     assert_eq!(actual.len(), fields.len() + 1, "unexpected form parameters");
+    assert!(
+        actual.iter().all(|(key, _)| key != "client_secret"),
+        "public Desktop OAuth requests must not send a client secret"
+    );
     for (key, value) in std::iter::once(("client_id", CLIENT_ID)).chain(fields.iter().copied()) {
         assert_eq!(
             actual
@@ -101,6 +105,7 @@ async fn authorization_url_uses_bound_loopback_port_and_s256_with_two_scopes() {
         assert_eq!(url.path(), "/o/oauth2/v2/auth");
         let pairs: HashMap<_, _> = url.query_pairs().collect();
         assert_eq!(pairs.len(), 9);
+        assert!(!pairs.contains_key("client_secret"));
         assert_eq!(pairs["client_id"], CLIENT_ID);
         assert_eq!(
             pairs["scope"],
