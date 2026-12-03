@@ -454,6 +454,7 @@ connections-drive-auth-rejected = Google の認証が拒否されました。接
 connections-drive-scope-mismatch = 選択したアクセス権限が Google から付与されませんでした。権限を確認して、もう一度お試しください。
 connections-drive-auth-failed = Google の認証に失敗しました。デスクトップ用クライアントの設定を確認して、もう一度お試しください。
 connections-drive-connect-failed = Google Drive の接続を確認または保存できませんでした。もう一度お試しください。
+notification-drive-connect-failed-title = Google Drive に接続できませんでした
 connections-webdav-url-label = HTTPS URL:
 connections-webdav-url-placeholder = https://server.example/dav/
 connections-open-auth-page = 認証ページを開く

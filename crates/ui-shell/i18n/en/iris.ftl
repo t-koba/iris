@@ -458,6 +458,7 @@ connections-drive-auth-rejected = Google authorization was declined. Try again i
 connections-drive-scope-mismatch = Google did not grant the selected access. Review the permissions and try again.
 connections-drive-auth-failed = Google authorization failed. Check your desktop client setup and try again.
 connections-drive-connect-failed = Iris could not verify or save the Google Drive connection. Try again.
+notification-drive-connect-failed-title = Google Drive connection failed
 connections-webdav-url-label = HTTPS URL:
 connections-webdav-url-placeholder = https://server.example/dav/
 connections-open-auth-page = Open authorization page

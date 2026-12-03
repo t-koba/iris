@@ -774,20 +774,26 @@ fn drive_connect_completed(
     id: &Arc<()>,
     result: Result<SidebarItem, &'static str>,
 ) -> Task<Message> {
-    if active_drive_attempt(state, id).is_some() {
-        match result {
-            Ok(item) => return connect_cloud_completed(state, Ok(item)),
-            Err(key) => {
-                if let Some(form) = active_cloud_form_mut(&mut state.active_dialog) {
-                    form.drive_attempt = None;
-                    form.error_message = Some(tr(key));
-                }
+    let active = active_drive_attempt(state, id).is_some();
+    match result {
+        Ok(item) if active => return connect_cloud_completed(state, Ok(item)),
+        Ok(item) => {
+            // Persistence was already approved. Show the saved connection without interrupting
+            // the user's current dialog or navigation.
+            add_item_to_group(state, SidebarGroupKind::Cloud, item);
+        }
+        Err(key) if active => {
+            if let Some(form) = active_cloud_form_mut(&mut state.active_dialog) {
+                form.drive_attempt = None;
+                form.error_message = Some(tr(key));
             }
         }
-    } else if let Ok(item) = result {
-        // Persistence was already approved. Show the saved connection without interrupting
-        // the user's current dialog or navigation.
-        add_item_to_group(state, SidebarGroupKind::Cloud, item);
+        Err(key) => state.add_notification(
+            NotificationSeverity::Error,
+            tr("notification-drive-connect-failed-title"),
+            tr(key),
+            vec![NotificationAction::Dismiss],
+        ),
     }
     Task::none()
 }
@@ -1027,7 +1033,11 @@ mod tests {
             }]
         ));
         let _ = handle(&mut state, messages[0].clone());
-        assert!(drive_form(&state).error_message.is_some());
+        assert_eq!(
+            drive_form(&state).error_message,
+            Some(tr("connections-drive-client-id-invalid"))
+        );
+        assert!(state.notifications.is_empty());
         let _ = handle(
             &mut state,
             ConnectionMessage::CloudDriveClientIdChanged(format!("  {TEST_DRIVE_CLIENT}  ")),
@@ -1121,6 +1131,43 @@ mod tests {
                 }
             }).await.unwrap_or_else(|_| panic!("Drive task did not finish: {abandon}"));
         }
+    }
+
+    #[test]
+    fn drive_failure_after_closing_the_dialog_notifies_globally() {
+        let mut state = drive_dialog();
+        let id = Arc::new(());
+        let (approved, _approval) = watch::channel(true);
+        active_cloud_form_mut(&mut state.active_dialog)
+            .unwrap()
+            .drive_attempt = Some(DriveAuthorizationAttempt {
+            id: id.clone(),
+            approved,
+        });
+        assert!(active_drive_attempt(&state, &id).unwrap().is_finishing());
+        let _ =
+            super::super::dialogs::handle_dialog(&mut state, crate::messages::DialogMessage::Close);
+        let _ = handle(
+            &mut state,
+            ConnectionMessage::DriveConnectCompleted {
+                id,
+                result: Err("connections-drive-connect-failed"),
+            },
+        );
+
+        assert!(state.active_dialog.is_none());
+        assert_eq!(state.notifications.len(), 1);
+        let notification = &state.notifications[0];
+        assert_eq!(
+            notification.title,
+            tr("notification-drive-connect-failed-title")
+        );
+        assert_eq!(notification.message, tr("connections-drive-connect-failed"));
+        assert_eq!(notification.severity, NotificationSeverity::Error);
+        assert!(matches!(
+            notification.actions.as_slice(),
+            [NotificationAction::Dismiss]
+        ));
     }
 
     #[test]
