@@ -232,6 +232,8 @@ impl DriveOAuth {
             ("code_challenge", &challenge),
             ("code_challenge_method", "S256"),
             ("access_type", "offline"),
+            // Google may omit refresh tokens on later authorizations without explicit consent.
+            ("prompt", "consent"),
         ]);
         Ok(PendingAuthorization {
             oauth: self.clone(),

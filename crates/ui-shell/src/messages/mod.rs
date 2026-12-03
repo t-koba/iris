@@ -13,6 +13,7 @@ use crate::undo::{UndoItem, UndoOpKind};
 use iced::keyboard;
 use iced::widget::image as iced_image;
 use iced::window;
+use iris_backends::google_drive::oauth::DriveScope;
 use iris_core_domain::types::list::ListEntry;
 use iris_core_domain::types::object::ObjectKey;
 use iris_core_domain::types::progress::ProgressInfo;
@@ -20,6 +21,7 @@ use iris_core_domain::types::transfer::{JobId, JobState};
 use iris_platform_integration::mount::MountedVolume;
 use iris_transfer::job_manager::RestoredJob;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct ThumbnailData {
@@ -139,6 +141,14 @@ pub enum ConnectionMessage {
     CloudPCloudClientIdChanged(String),
     CloudPCloudRedirectUrlChanged(String),
     CloudPCloudCallbackChanged(String),
+    CloudDriveClientIdChanged(String),
+    CloudDriveScopeChanged(DriveScope),
+    CancelDriveAuthorization,
+    DriveAuthorizationReady(Arc<()>),
+    DriveConnectCompleted {
+        id: Arc<()>,
+        result: Result<SidebarItem, &'static str>,
+    },
     CloudWebDavBaseUrlChanged(WebDavInput),
     CloudWebDavUsernameChanged(WebDavInput),
     CloudWebDavPasswordChanged(WebDavInput),

@@ -32,6 +32,7 @@ pub use navigation::{
     local_breadcrumbs, BreadcrumbSegment, DirectoryTarget, EntryIndex, PaneLoadState, PaneState,
     PathSuggestion,
 };
+pub use settings::DriveAuthorizationAttempt;
 pub use settings::{
     normalize_notification_timeout_secs, notification_timeout_input_from_secs,
     parse_notification_timeout_input_secs, parse_smb_port_input, CacheEncryptionPolicy,

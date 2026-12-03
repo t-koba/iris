@@ -5,14 +5,18 @@ use crate::messages::{ConnectionMessage, Message};
 use crate::runtime::{app_runtime, CloudSidebarLocation, SmbNativeConnectRequest};
 use crate::state::{
     parse_smb_port_input, AppState, CloudConnectFormState, CloudProvider, DialogState,
-    NetworkConnectFormState, NetworkProtocol, NotificationAction, NotificationSeverity,
-    SidebarGroup, SidebarGroupKind, SidebarItem,
+    DriveAuthorizationAttempt, NetworkConnectFormState, NetworkProtocol, NotificationAction,
+    NotificationSeverity, SettingsSection, SidebarGroup, SidebarGroupKind, SidebarItem,
 };
+use iced::futures::SinkExt;
 use iced::Task;
 use iris_auth::credential_manager::WebDavSecret;
-use iris_platform_integration::mount::MountedVolume;
+use iris_backends::google_drive::oauth::{DriveOAuth, OAuthError};
+use iris_platform_integration::{default_app, mount::MountedVolume};
 use std::future::Future;
 use std::path::Path;
+use std::sync::Arc;
+use tokio::sync::watch;
 
 fn unmount_completion_task(
     operation: impl Future<Output = Result<Result<String, String>, String>> + Send + 'static,
@@ -114,6 +118,41 @@ pub fn handle(state: &mut AppState, message: ConnectionMessage) -> Task<Message>
         ConnectionMessage::CloudPCloudCallbackChanged(value) => {
             cloud_pcloud_callback_changed(state, value);
             Task::none()
+        }
+        ConnectionMessage::CloudDriveClientIdChanged(value) => {
+            if let Some(form) = editable_drive_form(state) {
+                form.drive_client_id = value;
+                form.error_message = None;
+            }
+            Task::none()
+        }
+        ConnectionMessage::CloudDriveScopeChanged(scope) => {
+            if let Some(form) = editable_drive_form(state) {
+                form.drive_scope = scope;
+                form.error_message = None;
+            }
+            Task::none()
+        }
+        ConnectionMessage::CancelDriveAuthorization => {
+            if let Some(form) = active_cloud_form_mut(&mut state.active_dialog) {
+                if form
+                    .drive_attempt
+                    .as_ref()
+                    .is_some_and(|attempt| !attempt.is_finishing())
+                {
+                    form.drive_attempt = None;
+                }
+            }
+            Task::none()
+        }
+        ConnectionMessage::DriveAuthorizationReady(id) => {
+            if let Some(attempt) = active_drive_attempt(state, &id) {
+                attempt.approved.send_replace(true);
+            }
+            Task::none()
+        }
+        ConnectionMessage::DriveConnectCompleted { id, result } => {
+            drive_connect_completed(state, &id, result)
         }
         ConnectionMessage::CloudWebDavBaseUrlChanged(value) => {
             if let Some(form) = active_cloud_form_mut(&mut state.active_dialog) {
@@ -277,6 +316,9 @@ pub fn set_network_protocol(state: &mut AppState, protocol: NetworkProtocol) {
 
 pub fn set_cloud_provider(state: &mut AppState, provider: CloudProvider) {
     if let Some(form) = active_cloud_form_mut(&mut state.active_dialog) {
+        if form.provider != provider {
+            form.drive_attempt = None;
+        }
         form.provider = provider;
         form.error_message = None;
     }
@@ -410,6 +452,9 @@ pub fn network_smb_password_changed(state: &mut AppState, value: String) {
 
 pub fn cloud_display_name_changed(state: &mut AppState, value: String) {
     if let Some(form) = active_cloud_form_mut(&mut state.active_dialog) {
+        if form.drive_attempt.is_some() {
+            return;
+        }
         form.display_name = value;
         form.error_message = None;
     }
@@ -473,7 +518,7 @@ pub fn start_cloud_authorization(state: &mut AppState) {
             {
                 Ok(url) => {
                     form.pcloud_auth_url = Some(url.clone());
-                    form.error_message = iris_platform_integration::default_app::open_url(&url)
+                    form.error_message = default_app::open_url(&url)
                         .err()
                         .map(|error| error.to_string());
                 }
@@ -584,12 +629,11 @@ fn network_sidebar_item(location: CloudSidebarLocation) -> SidebarItem {
 }
 
 pub fn perform_connect_cloud(state: &mut AppState) -> Task<Message> {
-    let Some(form) = active_cloud_form(&state.active_dialog) else {
+    let cloud_form_visible = !matches!(&state.active_dialog, Some(DialogState::Settings { selected_section, .. }) if *selected_section != SettingsSection::Connections);
+    let Some(form) = active_cloud_form_mut(&mut state.active_dialog) else {
         return Task::none();
     };
     let display_name = form.display_name.clone();
-    // Capture guidance on the UI thread before entering Task::perform.
-    let guidance = app_runtime().backend_error_guidance();
     let completed = |result: Result<CloudSidebarLocation, String>| {
         ConnectionMessage::ConnectCloudCompleted(result.map(cloud_sidebar_item)).into()
     };
@@ -617,6 +661,7 @@ pub fn perform_connect_cloud(state: &mut AppState) -> Task<Message> {
             )
         }
         CloudProvider::PCloud => {
+            let guidance = app_runtime().backend_error_guidance();
             let callback_url = form.pcloud_callback_url.clone();
             Task::perform(
                 async move {
@@ -627,7 +672,12 @@ pub fn perform_connect_cloud(state: &mut AppState) -> Task<Message> {
                 completed,
             )
         }
+        CloudProvider::GoogleDrive if cloud_form_visible => {
+            perform_connect_drive(form, |url| default_app::open_url(url).is_ok())
+        }
+        CloudProvider::GoogleDrive => Task::none(),
         CloudProvider::WebDav => {
+            let guidance = app_runtime().backend_error_guidance();
             let base_url = form.webdav_base_url.as_str().to_owned();
             let secret = WebDavSecret::new(
                 form.webdav_username.as_str().to_owned(),
@@ -643,6 +693,103 @@ pub fn perform_connect_cloud(state: &mut AppState) -> Task<Message> {
             )
         }
     }
+}
+
+fn perform_connect_drive(
+    form: &mut CloudConnectFormState,
+    open_url: impl FnOnce(&str) -> bool + Send + 'static,
+) -> Task<Message> {
+    if !form.can_connect() {
+        return Task::none();
+    }
+    let id = Arc::new(());
+    let (approved, mut approval) = watch::channel(false);
+    form.drive_attempt = Some(DriveAuthorizationAttempt {
+        id: id.clone(),
+        approved,
+    });
+    form.error_message = None;
+    let display_name = form.display_name.trim().to_owned();
+    let client_id = form.drive_client_id.trim().to_owned();
+    let scope = form.drive_scope;
+    Task::run(
+        iced::stream::channel(1, async move |mut events| {
+            let authorize = async {
+                let oauth = DriveOAuth::new(&client_id).map_err(drive_oauth_error)?;
+                let pending = oauth.begin(scope).await.map_err(drive_oauth_error)?;
+                let url = pending.authorization_url().to_string();
+                if !tokio::task::spawn_blocking(move || open_url(&url))
+                    .await
+                    .unwrap_or(false)
+                {
+                    return Err("connections-drive-browser-failed");
+                }
+                pending.complete().await.map_err(drive_oauth_error)
+            };
+            let authorized = tokio::select! {
+                biased;
+                _ = approval.changed() => return, // The form dropped the sender before approval.
+                result = authorize => result,
+            };
+            let result = match authorized {
+                Err(key) => Err(key),
+                Ok(tokens) => {
+                    // Only a form that still owns this attempt may approve persistence. The task
+                    // keeps the tokens while waiting, and the loopback listener is already closed.
+                    if events
+                        .send(ConnectionMessage::DriveAuthorizationReady(id.clone()))
+                        .await
+                        .is_err()
+                        || approval.wait_for(|approved| *approved).await.is_err()
+                    {
+                        return;
+                    }
+                    app_runtime()
+                        .connect_google_drive_account(display_name, client_id, scope, tokens)
+                        .await
+                        .map(cloud_sidebar_item)
+                        .map_err(|_| "connections-drive-connect-failed")
+                }
+            };
+            let _ = events
+                .send(ConnectionMessage::DriveConnectCompleted { id, result })
+                .await;
+        }),
+        Message::from,
+    )
+}
+
+fn drive_oauth_error(error: OAuthError) -> &'static str {
+    match error {
+        OAuthError::InvalidClientId => "connections-drive-client-id-invalid",
+        OAuthError::CallbackTimeout => "connections-drive-auth-timeout",
+        OAuthError::AuthorizationRejected => "connections-drive-auth-rejected",
+        OAuthError::ScopeMismatch => "connections-drive-scope-mismatch",
+        _ => "connections-drive-auth-failed",
+    }
+}
+
+fn drive_connect_completed(
+    state: &mut AppState,
+    id: &Arc<()>,
+    result: Result<SidebarItem, &'static str>,
+) -> Task<Message> {
+    if active_drive_attempt(state, id).is_some() {
+        match result {
+            Ok(item) => return connect_cloud_completed(state, Ok(item)),
+            Err(key) => {
+                if let Some(form) = active_cloud_form_mut(&mut state.active_dialog) {
+                    form.drive_attempt = None;
+                    form.error_message = Some(tr(key));
+                }
+            }
+        }
+    } else if let Ok(item) = result {
+        // Persistence was already approved. Show the saved connection without interrupting
+        // the user's current dialog or navigation.
+        add_item_to_group(state, SidebarGroupKind::Cloud, item);
+    }
+    Task::none()
 }
 
 pub fn connect_network_completed(
@@ -764,6 +911,21 @@ fn active_network_form_mut(
     }
 }
 
+fn editable_drive_form(state: &mut AppState) -> Option<&mut CloudConnectFormState> {
+    active_cloud_form_mut(&mut state.active_dialog)
+        .filter(|form| form.provider == CloudProvider::GoogleDrive && form.drive_attempt.is_none())
+}
+
+fn active_drive_attempt<'a>(
+    state: &'a AppState,
+    id: &Arc<()>,
+) -> Option<&'a DriveAuthorizationAttempt> {
+    active_cloud_form(&state.active_dialog)?
+        .drive_attempt
+        .as_ref()
+        .filter(|attempt| Arc::ptr_eq(&attempt.id, id))
+}
+
 fn active_cloud_form(dialog: &Option<DialogState>) -> Option<&CloudConnectFormState> {
     match dialog {
         Some(DialogState::Settings { cloud_form, .. }) => Some(cloud_form.as_ref()),
@@ -811,6 +973,204 @@ fn cloud_sidebar_item(location: CloudSidebarLocation) -> SidebarItem {
 mod tests {
     use super::*;
     use crate::state::PaneLoadState;
+    use iris_backends::google_drive::oauth::DriveScope;
+
+    const TEST_DRIVE_CLIENT: &str = "sample-desktop.apps.googleusercontent.com";
+
+    fn drive_dialog() -> AppState {
+        let mut state = AppState::default();
+        state.active_dialog = Some(DialogState::ConnectCloud {
+            form: CloudConnectFormState::default(),
+        });
+        set_cloud_provider(&mut state, CloudProvider::GoogleDrive);
+        state
+    }
+
+    fn drive_form(state: &AppState) -> &CloudConnectFormState {
+        active_cloud_form(&state.active_dialog).expect("cloud form is visible")
+    }
+
+    async fn drive_outputs(task: Task<Message>) -> Vec<ConnectionMessage> {
+        use iced::futures::StreamExt;
+        let mut stream = iced_runtime::task::into_stream(task).expect("expected Drive task");
+        let mut outputs = Vec::new();
+        while let Some(action) = stream.next().await {
+            if let iced_runtime::Action::Output(Message::Connection(message)) = action {
+                outputs.push(message);
+            }
+        }
+        outputs
+    }
+
+    #[tokio::test]
+    async fn drive_requires_inputs_and_rejects_malformed_client_id_without_opening_browser() {
+        let mut state = drive_dialog();
+        assert!(drive_form(&state).drive_client_id.is_empty());
+        assert!(!drive_form(&state).can_connect());
+        let _ = handle(
+            &mut state,
+            ConnectionMessage::CloudDriveClientIdChanged("not-a-client-id".into()),
+        );
+        cloud_display_name_changed(&mut state, "  ".into());
+        assert!(!drive_form(&state).can_connect());
+        cloud_display_name_changed(&mut state, "Test Drive".into());
+        let form = active_cloud_form_mut(&mut state.active_dialog).unwrap();
+        assert!(form.can_connect());
+        let task = perform_connect_drive(form, |_| panic!("invalid input must not open a browser"));
+        assert!(!form.can_connect());
+        let messages = drive_outputs(task).await;
+        assert!(matches!(
+            messages.as_slice(),
+            [ConnectionMessage::DriveConnectCompleted {
+                result: Err("connections-drive-client-id-invalid"),
+                ..
+            }]
+        ));
+        let _ = handle(&mut state, messages[0].clone());
+        assert!(drive_form(&state).error_message.is_some());
+        let _ = handle(
+            &mut state,
+            ConnectionMessage::CloudDriveClientIdChanged(format!("  {TEST_DRIVE_CLIENT}  ")),
+        );
+        assert!(drive_form(&state).can_connect());
+        assert!(drive_form(&state).error_message.is_none());
+    }
+
+    #[tokio::test]
+    async fn drive_authorization_uses_selected_scope_and_releases_listener_on_cancel_or_abandon() {
+        use std::time::Duration;
+        use tokio::{net::TcpStream, sync::oneshot, time::timeout};
+        for abandon in [
+            "cancel",
+            "provider",
+            "dialog",
+            "settings",
+            "browser failure",
+            "decline",
+        ] {
+            timeout(Duration::from_secs(10), async {
+                let mut state = drive_dialog();
+                if abandon == "settings" {
+                    let _ = super::super::settings::open_settings_dialog(&mut state, SettingsSection::Connections);
+                    set_cloud_provider(&mut state, CloudProvider::GoogleDrive);
+                }
+                cloud_display_name_changed(&mut state, "Test Drive".into());
+                let _ = handle(&mut state, ConnectionMessage::CloudDriveClientIdChanged(TEST_DRIVE_CLIENT.into()));
+                let scope = if abandon == "provider" {
+                    let _ = handle(&mut state, ConnectionMessage::CloudDriveScopeChanged(DriveScope::FullDrive));
+                    DriveScope::FullDrive
+                } else {
+                    DriveScope::File
+                };
+                let (opened, opening) = oneshot::channel();
+                let form = active_cloud_form_mut(&mut state.active_dialog).unwrap();
+                let task = perform_connect_drive(form, move |url| {
+                    let _ = opened.send(url.to_string());
+                    abandon != "browser failure"
+                });
+                let output = tokio::spawn(drive_outputs(task));
+                let url = reqwest::Url::parse(&opening.await.unwrap()).unwrap();
+                let param = |name| url.query_pairs().find(|(key, _)| key == name).unwrap().1;
+                assert_eq!(param("client_id"), TEST_DRIVE_CLIENT);
+                assert_eq!(param("scope"), scope.as_str());
+                let redirect = reqwest::Url::parse(&param("redirect_uri")).unwrap();
+                assert_eq!(redirect.host_str(), Some("127.0.0.1"));
+                let address = (std::net::Ipv4Addr::LOCALHOST, redirect.port().unwrap());
+                match abandon {
+                    "browser failure" => (),
+                    "decline" => {
+                        use tokio::io::AsyncWriteExt;
+                        let mut callback = TcpStream::connect(address).await.unwrap();
+                        let request = format!("GET /?error=access_denied&state={} HTTP/1.1\r\nHost: localhost\r\n\r\n", param("state"));
+                        callback.write_all(request.as_bytes()).await.unwrap();
+                    }
+                    _ => {
+                        let connection = TcpStream::connect(address).await.unwrap();
+                        match abandon {
+                            "cancel" => {
+                                let _ = handle(&mut state, ConnectionMessage::CancelDriveAuthorization);
+                                assert!(drive_form(&state).can_connect());
+                            }
+                            "provider" => set_cloud_provider(&mut state, CloudProvider::S3),
+                            "dialog" => {
+                                let _ = super::super::dialogs::handle_dialog(&mut state, crate::messages::DialogMessage::Close);
+                            }
+                            "settings" => {
+                                let _ = super::super::settings::handle(&mut state, crate::messages::SettingsMessage::SelectSection(SettingsSection::Appearance));
+                            }
+                            _ => unreachable!(),
+                        }
+                        drop(connection);
+                    }
+                }
+                let messages = output.await.unwrap();
+                assert!(TcpStream::connect(address).await.is_err(), "listener remained open: {abandon}");
+                match abandon {
+                    "browser failure" | "decline" => {
+                        let expected = if abandon == "decline" { "connections-drive-auth-rejected" } else { "connections-drive-browser-failed" };
+                        assert!(matches!(messages.as_slice(), [ConnectionMessage::DriveConnectCompleted { result: Err(key), .. }] if *key == expected));
+                        let debug = format!("{:?}", messages[0].clone());
+                        for name in ["state", "code_challenge", "redirect_uri"] {
+                            assert!(!debug.contains(param(name).as_ref()));
+                        }
+                        let _ = handle(&mut state, messages[0].clone());
+                        assert!(drive_form(&state).can_connect());
+                        assert!(drive_form(&state).error_message.is_some());
+                    }
+                    _ => assert!(messages.is_empty()),
+                }
+            }).await.unwrap_or_else(|_| panic!("Drive task did not finish: {abandon}"));
+        }
+    }
+
+    #[test]
+    fn drive_completion_is_scoped_to_the_attempt_but_keeps_an_already_saved_account() {
+        let mut state = drive_dialog();
+        let form = active_cloud_form_mut(&mut state.active_dialog).unwrap();
+        form.display_name = "Test Drive".into();
+        form.drive_client_id = TEST_DRIVE_CLIENT.into();
+        let _pending = perform_connect_drive(form, |_| false);
+        let old_id = form.drive_attempt.as_ref().unwrap().id.clone();
+        let _ = handle(&mut state, ConnectionMessage::CancelDriveAuthorization);
+        let form = active_cloud_form_mut(&mut state.active_dialog).unwrap();
+        let _pending = perform_connect_drive(form, |_| false);
+        let id = form.drive_attempt.as_ref().unwrap().id.clone();
+        let _ = handle(
+            &mut state,
+            ConnectionMessage::DriveAuthorizationReady(old_id.clone()),
+        );
+        let _ = handle(
+            &mut state,
+            ConnectionMessage::DriveConnectCompleted {
+                id: old_id,
+                result: Err("connections-drive-auth-failed"),
+            },
+        );
+        assert!(!active_drive_attempt(&state, &id).unwrap().is_finishing());
+        assert!(drive_form(&state).error_message.is_none());
+        let _ = handle(
+            &mut state,
+            ConnectionMessage::DriveAuthorizationReady(id.clone()),
+        );
+        assert!(active_drive_attempt(&state, &id).unwrap().is_finishing());
+        set_cloud_provider(&mut state, CloudProvider::S3);
+        let location = CloudSidebarLocation {
+            name: "Test Drive".into(),
+            path: "/__iris_remote__/google-drive:example".into(),
+        };
+        let _ = handle(
+            &mut state,
+            ConnectionMessage::DriveConnectCompleted {
+                id,
+                result: Ok(cloud_sidebar_item(location)),
+            },
+        );
+        assert_eq!(drive_form(&state).provider, CloudProvider::S3);
+        assert_eq!(
+            group_of_kind(&mut state, SidebarGroupKind::Cloud).items[0].name,
+            "Test Drive"
+        );
+    }
 
     #[test]
     fn webdav_form_uses_redacted_fields_and_enables_connect_when_ready() {

@@ -100,7 +100,7 @@ async fn authorization_url_uses_bound_loopback_port_and_s256_with_two_scopes() {
         assert_eq!(url.host_str(), Some("accounts.google.com"));
         assert_eq!(url.path(), "/o/oauth2/v2/auth");
         let pairs: HashMap<_, _> = url.query_pairs().collect();
-        assert_eq!(pairs.len(), 8);
+        assert_eq!(pairs.len(), 9);
         assert_eq!(pairs["client_id"], CLIENT_ID);
         assert_eq!(
             pairs["scope"],
@@ -108,6 +108,7 @@ async fn authorization_url_uses_bound_loopback_port_and_s256_with_two_scopes() {
         );
         assert_eq!(DriveScope::from_uri(&pairs["scope"]), Some(scope));
         assert_eq!(pairs["access_type"], "offline");
+        assert_eq!(pairs["prompt"], "consent");
         assert_eq!(pairs["response_type"], "code");
         assert_eq!(pairs["code_challenge_method"], "S256");
         let port = pending.listener.local_addr().unwrap().port();

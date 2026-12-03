@@ -6,13 +6,13 @@ use crate::state::{
 use crate::views::theme;
 use iced::widget::{button, checkbox, column, container, pick_list, row, text, text_input};
 use iced::{Element, Length};
+use iris_backends::google_drive::oauth::DriveScope;
 
 pub(super) fn build_connections_settings_section<'a>(
     network_form: &'a NetworkConnectFormState,
     cloud_form: &'a CloudConnectFormState,
 ) -> Element<'a, Message> {
     let network_can_connect = network_form.can_connect();
-    let cloud_can_connect = cloud_form.can_connect();
 
     column![
         text(tr("connections-description"))
@@ -51,17 +51,7 @@ pub(super) fn build_connections_settings_section<'a>(
                 build_cloud_connect_fields(cloud_form),
                 row![
                     iced::widget::space::horizontal(),
-                    button(
-                        text(match cloud_form.provider {
-                            CloudProvider::S3 | CloudProvider::WebDav => tr("connections-connect"),
-                            CloudProvider::PCloud => tr("connections-connect-after-auth"),
-                        })
-                        .size(12)
-                    )
-                    .on_press_maybe(
-                        cloud_can_connect.then_some(ConnectionMessage::PerformConnectCloud.into())
-                    )
-                    .padding(8),
+                    cloud_connect_action(cloud_form),
                 ]
                 .spacing(8),
             ]
@@ -282,7 +272,11 @@ fn build_cloud_connect_fields<'a>(
             &tr("connections-display-name-placeholder"),
             &form.display_name,
         )
-        .on_input(|value| ConnectionMessage::CloudDisplayNameChanged(value).into())
+        .on_input_maybe(
+            form.drive_attempt
+                .is_none()
+                .then_some(|value| ConnectionMessage::CloudDisplayNameChanged(value).into()),
+        )
         .padding(6)
         .size(12),
     ));
@@ -387,6 +381,52 @@ fn build_cloud_connect_fields<'a>(
                     .style(button::secondary),
             );
         }
+        CloudProvider::GoogleDrive => {
+            let editable = form.drive_attempt.is_none();
+            content = content
+                .push(labeled(
+                    tr("connections-drive-client-id-label"),
+                    110.0,
+                    text_input(
+                        &tr("connections-drive-client-id-placeholder"),
+                        &form.drive_client_id,
+                    )
+                    .on_input_maybe(editable.then_some(|value| {
+                        ConnectionMessage::CloudDriveClientIdChanged(value).into()
+                    }))
+                    .padding(6)
+                    .size(12),
+                ))
+                .push(
+                    text(tr("connections-drive-client-id-note"))
+                        .size(10)
+                        .style(theme::muted_text_style),
+                )
+                .push(text(tr("connections-drive-file-note")).size(12))
+                .push(
+                    checkbox(form.drive_scope == DriveScope::FullDrive)
+                        .label(tr("connections-drive-full-choice"))
+                        .on_toggle_maybe(editable.then_some(|full| {
+                            ConnectionMessage::CloudDriveScopeChanged(if full {
+                                DriveScope::FullDrive
+                            } else {
+                                DriveScope::File
+                            })
+                            .into()
+                        })),
+                )
+                .push(text(tr("connections-drive-full-warning")).size(12));
+            if let Some(attempt) = &form.drive_attempt {
+                content = content.push(
+                    text(tr(if attempt.is_finishing() {
+                        "connections-drive-finishing"
+                    } else {
+                        "connections-drive-authorizing"
+                    }))
+                    .size(12),
+                );
+            }
+        }
         CloudProvider::WebDav => {
             content = content
                 .push(labeled(
@@ -433,28 +473,51 @@ fn build_cloud_connect_fields<'a>(
     content
 }
 
-pub fn view_connect_cloud_dialog<'a>(form: &'a CloudConnectFormState) -> Element<'a, Message> {
-    let can_connect = form.can_connect();
-    let connect_label = match form.provider {
-        CloudProvider::S3 | CloudProvider::WebDav => tr("connections-connect"),
-        CloudProvider::PCloud => tr("connections-connect-after-auth"),
+fn cloud_connect_action(form: &CloudConnectFormState) -> Element<'_, Message> {
+    if let Some(attempt) = &form.drive_attempt {
+        if !attempt.is_finishing() {
+            return button(text(tr("connections-drive-cancel-auth")).size(12))
+                .on_press(ConnectionMessage::CancelDriveAuthorization.into())
+                .padding(8)
+                .style(button::secondary)
+                .into();
+        }
+    }
+    let label = match form.provider {
+        CloudProvider::S3 | CloudProvider::WebDav => "connections-connect",
+        CloudProvider::PCloud => "connections-connect-after-auth",
+        CloudProvider::GoogleDrive => "connections-drive-authorize",
     };
+    button(text(tr(label)).size(12))
+        .on_press_maybe(
+            form.can_connect()
+                .then_some(ConnectionMessage::PerformConnectCloud.into()),
+        )
+        .padding(8)
+        .into()
+}
 
+pub fn view_connect_cloud_dialog<'a>(form: &'a CloudConnectFormState) -> Element<'a, Message> {
+    let dismiss_label = if form
+        .drive_attempt
+        .as_ref()
+        .is_some_and(|attempt| attempt.is_finishing())
+    {
+        "common-close"
+    } else {
+        "common-cancel"
+    };
     let content = column![
         text(tr("connections-cloud-dialog-title")).size(16),
         iced::widget::rule::horizontal(1),
         build_cloud_connect_fields(form),
         row![
             iced::widget::space::horizontal(),
-            button(text(tr("common-cancel")).size(12))
+            button(text(tr(dismiss_label)).size(12))
                 .on_press(DialogMessage::Close.into())
                 .padding(8)
                 .style(button::secondary),
-            button(text(connect_label).size(12))
-                .on_press_maybe(
-                    can_connect.then_some(ConnectionMessage::PerformConnectCloud.into())
-                )
-                .padding(8),
+            cloud_connect_action(form),
         ]
         .spacing(8),
     ]

@@ -21,10 +21,14 @@ pub fn handle(state: &mut AppState, message: SettingsMessage) -> Task<Message> {
             if let Some(DialogState::Settings {
                 selected_section,
                 storage_usage,
+                cloud_form,
                 ..
             }) = &mut state.active_dialog
             {
                 *selected_section = section;
+                if section != SettingsSection::Connections {
+                    cloud_form.drive_attempt = None;
+                }
                 if section == SettingsSection::Cache && storage_usage.is_none() {
                     return Task::perform(async { calculate_storage_usage().await }, |usage| {
                         SettingsMessage::StorageUsageCalculated(usage).into()
@@ -87,10 +91,15 @@ pub fn handle(state: &mut AppState, message: SettingsMessage) -> Task<Message> {
 
 pub fn open_settings_dialog(state: &mut AppState, section: SettingsSection) -> Task<Message> {
     if let Some(DialogState::Settings {
-        selected_section, ..
+        selected_section,
+        cloud_form,
+        ..
     }) = &mut state.active_dialog
     {
         *selected_section = section;
+        if section != SettingsSection::Connections {
+            cloud_form.drive_attempt = None;
+        }
     } else {
         state.active_dialog = Some(DialogState::Settings {
             selected_section: section,
