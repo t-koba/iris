@@ -11,6 +11,7 @@ use iris_core_domain::{
     },
 };
 use std::{
+    collections::HashMap,
     future::Future,
     net::Ipv4Addr,
     sync::atomic::{AtomicUsize, Ordering},
@@ -73,20 +74,14 @@ async fn accept_request(
     expected_token: &str,
     expected_range: Option<&str>,
 ) -> TcpStream {
-    let (socket, _) = listener.accept().await.unwrap();
-    let mut socket = BufReader::new(socket);
-    let mut line = String::new();
-    socket.read_line(&mut line).await.unwrap();
-    let target = line
-        .strip_prefix("GET ")
-        .and_then(|line| line.strip_suffix(" HTTP/1.1\r\n"))
-        .expect("expected an HTTP GET");
-    assert!(
-        !target.contains(expected_token),
-        "authorization leaked into request target"
-    );
-    let url = Url::parse(&format!("http://localhost{target}")).unwrap();
-    assert_eq!(url.path(), path);
+    let (socket, url, headers) = request(listener, "GET", expected_token).await;
+    assert_target(&url, path, query);
+    assert_eq!(headers.get("range").map(String::as_str), expected_range);
+    socket.into_inner()
+}
+
+fn assert_target(url: &Url, path: &str, query: &[(&str, &str)]) {
+    assert!(url.path() == path, "wrong request path");
     let mut actual = url.query_pairs();
     for &(key, value) in query {
         assert!(
@@ -95,9 +90,30 @@ async fn accept_request(
         );
     }
     assert!(actual.next().is_none(), "extra query parameter");
+}
+
+async fn request(
+    listener: &TcpListener,
+    method: &str,
+    expected_token: &str,
+) -> (BufReader<TcpStream>, Url, HashMap<String, String>) {
+    let (socket, _) = listener.accept().await.unwrap();
+    let mut socket = BufReader::new(socket);
+    let mut line = String::new();
+    socket.read_line(&mut line).await.unwrap();
+    let (actual_method, target) = line
+        .strip_suffix(" HTTP/1.1\r\n")
+        .and_then(|line| line.split_once(' '))
+        .expect("expected an HTTP request");
+    assert!(actual_method == method, "wrong HTTP method");
+    assert!(
+        !target.contains(expected_token),
+        "authorization leaked into request target"
+    );
+    let url = Url::parse(&format!("http://localhost{target}")).unwrap();
 
     let mut authorized = false;
-    let mut range = None;
+    let mut headers = HashMap::new();
     loop {
         line.clear();
         assert!(socket.read_line(&mut line).await.unwrap() > 0);
@@ -117,14 +133,13 @@ async fn accept_request(
                 !value.contains(expected_token),
                 "authorization leaked into another header"
             );
-            if name.eq_ignore_ascii_case("range") {
-                assert!(range.replace(value.trim().to_owned()).is_none());
-            }
+            assert!(headers
+                .insert(name.to_ascii_lowercase(), value.trim().to_owned())
+                .is_none());
         }
     }
     assert!(authorized, "missing Authorization header");
-    assert_eq!(range.as_deref(), expected_range);
-    socket.into_inner()
+    (socket, url, headers)
 }
 
 async fn bounded<A, B>(client: impl Future<Output = A>, server: impl Future<Output = B>) -> (A, B) {
@@ -545,28 +560,6 @@ async fn adapter_maps_errors_without_server_details() {
     .await;
 }
 
-#[tokio::test]
-async fn adapter_rejects_stream_writes_without_polling_the_reader() {
-    use futures_util::FutureExt;
-
-    let (adapter, _listener) = adapter_loopback().await;
-    let (_writer, reader) = tokio::io::duplex(1);
-    let result = adapter
-        .write_from_reader(
-            &object("file-id", "display.txt"),
-            Box::pin(reader),
-            Some(1),
-            ConflictResolution::Overwrite,
-        )
-        .now_or_never();
-    assert!(matches!(
-        result,
-        Some(Err(BackendError::Unsupported {
-            operation: "write_from_reader"
-        }))
-    ));
-}
-
 const MEDIA_PATH: &str = "/drive/v3/files/file-id";
 const BINARY_MIME: &str = "application/octet-stream";
 
@@ -874,5 +867,724 @@ async fn adapter_rejects_unsupported_or_invalid_reads_before_requesting_media() 
             }
             _ => panic!("wrong result for {mime}"),
         }
+    }
+}
+
+const FOLDER: &str = "application/vnd.google-apps.folder";
+const SESSION_QUERY: &str = "upload_id=fixture%2f%2B+%2525&x=1&x=2";
+const STANDARD_Q: &str = "'parent-id' in parents and trashed = false and name = 'sample.bin'";
+
+fn pending(parent: &str, path: &str) -> ObjectRef {
+    destination(&format!("pending:fixture-drive:{path}"), parent, path)
+}
+
+fn destination(id: &str, parent: &str, path: &str) -> ObjectRef {
+    let mut dst = object(id, path);
+    dst.parent_stable_id = Some(StableId(parent.into()));
+    dst
+}
+
+fn no_connection(listener: &TcpListener) {
+    assert!(
+        listener.accept().now_or_never().is_none(),
+        "unexpected TCP connection"
+    );
+}
+
+async fn children(
+    listener: &TcpListener,
+    query: &str,
+    token: Option<&str>,
+    page: serde_json::Value,
+) {
+    let mut params = vec![("fields", PAGE_FIELDS), ("pageSize", "1000"), ("q", query)];
+    if let Some(token) = token {
+        params.push(("pageToken", token));
+    }
+    let socket = accept(listener, FILES_PATH, &params).await;
+    reply_json(socket, 200, page).await;
+}
+
+fn file(id: &str, name: &str, mime: &str, parent: &str) -> serde_json::Value {
+    serde_json::json!({"id": id, "name": name, "mimeType": mime, "parents": [parent]})
+}
+
+async fn reply_json(socket: TcpStream, status: u16, value: serde_json::Value) {
+    reply(socket, status, value.to_string().as_bytes()).await;
+}
+
+async fn request_json(
+    mut socket: BufReader<TcpStream>,
+    headers: &HashMap<String, String>,
+    expected: serde_json::Value,
+) -> TcpStream {
+    assert_eq!(headers["content-type"], "application/json");
+    let len: usize = headers["content-length"].parse().unwrap();
+    assert!(len < 1024);
+    let mut body = vec![0; len];
+    socket.read_exact(&mut body).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        expected
+    );
+    socket.into_inner()
+}
+
+async fn initiation(
+    listener: &TcpListener,
+    target: Option<&str>,
+    mime: &str,
+    len: usize,
+    metadata: serde_json::Value,
+) -> TcpStream {
+    let (method, path) = match target {
+        Some(encoded_id) => ("PATCH", format!("{UPLOAD_PATH}/{encoded_id}")),
+        None => ("POST", UPLOAD_PATH.to_owned()),
+    };
+    let (socket, url, headers) = request(listener, method, TOKEN).await;
+    assert_target(
+        &url,
+        &path,
+        &[("uploadType", "resumable"), ("fields", WRITE_FIELDS)],
+    );
+    assert_eq!(headers["x-upload-content-type"], mime);
+    assert_eq!(headers["x-upload-content-length"], len.to_string());
+    request_json(socket, &headers, metadata).await
+}
+
+async fn start_session(mut socket: TcpStream, listener: &TcpListener, path: &str) {
+    let address = listener.local_addr().unwrap();
+    media_headers(
+        &mut socket,
+        200,
+        &format!("Content-Length: 0\r\nLocation: http://{address}{path}?{SESSION_QUERY}\r\n"),
+    )
+    .await;
+}
+
+async fn chunk(
+    listener: &TcpListener,
+    path: &str,
+    mime: &str,
+    range: Option<&str>,
+    expected: &[u8],
+) -> TcpStream {
+    let (mut socket, url, headers) = request(listener, "PUT", TOKEN).await;
+    assert!(
+        url.path() == path && url.query() == Some(SESSION_QUERY),
+        "wrong upload session target"
+    );
+    assert_eq!(headers["content-type"], mime);
+    assert_eq!(headers["content-length"], expected.len().to_string());
+    assert_eq!(headers.get("content-range").map(String::as_str), range);
+    assert!(!headers.contains_key("transfer-encoding"));
+    let mut body = vec![0; expected.len()];
+    socket.read_exact(&mut body).await.unwrap();
+    assert!(body == expected, "wrong chunk bytes");
+    socket.into_inner()
+}
+
+#[test]
+fn requires_positive_aligned_upload_chunks() {
+    assert_eq!(DriveLimits::default().upload_chunk_bytes, 4 * 1024 * 1024);
+    for upload_chunk_bytes in [0, 1, UPLOAD_CHUNK_UNIT + 1] {
+        assert!(matches!(
+            DriveClient::with_limits(
+                TOKEN,
+                DriveLimits {
+                    upload_chunk_bytes,
+                    ..DriveLimits::default()
+                }
+            ),
+            Err(DriveError::Client)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn creates_binary_with_exact_parent_and_streams_multiple_chunks() {
+    let (client, listener) = loopback(DriveLimits {
+        upload_chunk_bytes: UPLOAD_CHUNK_UNIT,
+        ..DriveLimits::default()
+    })
+    .await;
+    let adapter = GoogleDriveAdapter::new(client, BackendId("fixture-drive".into()));
+    let name = "l'été\\100%+ photo.jpg";
+    let parent = "id'\\p";
+    let dst = pending(parent, &format!("not-an-id/nested/{name}"));
+    let query = r"'id\'\\p' in parents and trashed = false and name = 'l\'été\\100%+ photo.jpg'";
+    let len = 2 * UPLOAD_CHUNK_UNIT + 3;
+    let mime = "image/jpeg";
+    let (mut writer, reader) = tokio::io::duplex(8192);
+    let (advance, advance_rx) = tokio::sync::oneshot::channel();
+    let full = vec![0x5a; UPLOAD_CHUNK_UNIT];
+    let (result, ()) = bounded(
+        adapter.write_from_reader(
+            &dst,
+            Box::pin(reader),
+            Some(len as u64),
+            ConflictResolution::Overwrite,
+        ),
+        async {
+            let producer = async {
+                writer.write_all(&full).await.unwrap();
+                // Make the remainder unavailable until the first chunk reaches the server.
+                advance_rx.await.unwrap();
+                writer.write_all(&full).await.unwrap();
+                writer.write_all(b"end").await.unwrap();
+                writer.shutdown().await.unwrap();
+            };
+            let server = async {
+                children(
+                    &listener,
+                    query,
+                    None,
+                    serde_json::json!({"files": [], "nextPageToken": "next+%"}),
+                )
+                .await;
+                children(
+                    &listener,
+                    query,
+                    Some("next+%"),
+                    serde_json::json!({"files": []}),
+                )
+                .await;
+                let socket = initiation(
+                    &listener,
+                    None,
+                    mime,
+                    len,
+                    serde_json::json!({"name": name, "parents": [parent]}),
+                )
+                .await;
+                start_session(socket, &listener, UPLOAD_PATH).await;
+                let mut advance = Some(advance);
+                for offset in [0, UPLOAD_CHUNK_UNIT] {
+                    let end = offset + UPLOAD_CHUNK_UNIT - 1;
+                    let mut socket = chunk(
+                        &listener,
+                        UPLOAD_PATH,
+                        mime,
+                        Some(&format!("bytes {offset}-{end}/{len}")),
+                        &full,
+                    )
+                    .await;
+                    media_headers(
+                        &mut socket,
+                        308,
+                        &format!("Content-Length: 0\r\nRange: bytes=0-{end}\r\n"),
+                    )
+                    .await;
+                    if let Some(advance) = advance.take() {
+                        advance.send(()).unwrap();
+                    }
+                }
+                let end = 2 * UPLOAD_CHUNK_UNIT - 1;
+                let socket = chunk(
+                    &listener,
+                    UPLOAD_PATH,
+                    mime,
+                    Some(&format!("bytes {}-{}/{len}", end + 1, len - 1)),
+                    b"end",
+                )
+                .await;
+                let mut metadata = file("new-id", name, mime, parent);
+                metadata["size"] = serde_json::json!(len.to_string());
+                reply_json(socket, 201, metadata).await;
+            };
+            tokio::join!(producer, server);
+        },
+    )
+    .await;
+    assert!(result.is_ok());
+    assert!(!adapter.capabilities().can_range_write);
+    no_connection(&listener);
+}
+
+#[tokio::test]
+async fn creates_zero_byte_file_with_drive_empty_range() {
+    let (adapter, listener) = adapter_loopback().await;
+    let dst = pending("parent-id", "empty.dat");
+    let query = "'parent-id' in parents and trashed = false and name = 'empty.dat'";
+    let (result, ()) = bounded(
+        adapter.write_object(&dst, Vec::new(), ConflictResolution::Fail),
+        async {
+            children(&listener, query, None, serde_json::json!({"files": []})).await;
+            let socket = initiation(
+                &listener,
+                None,
+                BINARY_MIME,
+                0,
+                serde_json::json!({"name": "empty.dat", "parents": ["parent-id"]}),
+            )
+            .await;
+            start_session(socket, &listener, UPLOAD_PATH).await;
+            let socket = chunk(&listener, UPLOAD_PATH, BINARY_MIME, Some("bytes */0"), &[]).await;
+            let mut metadata = file("new-empty", "empty.dat", BINARY_MIME, "parent-id");
+            metadata["size"] = serde_json::json!("0");
+            reply_json(socket, 201, metadata).await;
+        },
+    )
+    .await;
+    assert!(result.is_ok());
+}
+
+#[tokio::test]
+async fn overwrites_only_verified_binary_id_including_root_alias() {
+    let (adapter, listener) = adapter_loopback().await;
+    let dst = destination("file/%?", "root", "sample.unmapped-iris-type");
+    let encoded = "file%2F%25%3F";
+    let (result, ()) = bounded(
+        adapter.write_object(&dst, Vec::new(), ConflictResolution::Overwrite),
+        async {
+            let socket = accept(
+                &listener,
+                "/drive/v3/files/root",
+                &[("fields", FILE_FIELDS)],
+            )
+            .await;
+            reply_json(
+                socket,
+                200,
+                file("canonical-root", "My Drive", FOLDER, "unused"),
+            )
+            .await;
+            let socket = accept(
+                &listener,
+                &format!("{FILES_PATH}/{encoded}"),
+                &[("fields", WRITE_FIELDS)],
+            )
+            .await;
+            let mut metadata = file(
+                "file/%?",
+                "sample.unmapped-iris-type",
+                BINARY_MIME,
+                "canonical-root",
+            );
+            metadata["size"] = serde_json::json!("0");
+            reply_json(socket, 200, metadata.clone()).await;
+            let socket = initiation(
+                &listener,
+                Some(encoded),
+                BINARY_MIME,
+                0,
+                serde_json::json!({}),
+            )
+            .await;
+            let path = format!("{UPLOAD_PATH}/{encoded}");
+            start_session(socket, &listener, &path).await;
+            let socket = chunk(&listener, &path, BINARY_MIME, Some("bytes */0"), b"").await;
+            reply_json(socket, 200, metadata).await;
+        },
+    )
+    .await;
+    assert!(result.is_ok());
+    no_connection(&listener);
+}
+
+#[tokio::test]
+async fn refuses_stale_exact_targets_and_folder_overwrite() {
+    let (adapter, listener) = adapter_loopback().await;
+    let dst = destination("file-id", "parent-id", "sample.bin");
+    let valid = file("file-id", "sample.bin", BINARY_MIME, "parent-id");
+    for (field, bad_value) in [
+        ("id", serde_json::json!("other")),
+        ("name", serde_json::json!("other")),
+        ("parents", serde_json::json!(["other"])),
+        ("parents", serde_json::Value::Null),
+        ("trashed", serde_json::json!(true)),
+        ("mimeType", serde_json::json!(FOLDER)),
+    ] {
+        let mut metadata = valid.clone();
+        metadata[field] = bad_value;
+        let (result, ()) = bounded(
+            adapter.write_object(&dst, vec![], ConflictResolution::Overwrite),
+            async {
+                let socket = accept(&listener, MEDIA_PATH, &[("fields", WRITE_FIELDS)]).await;
+                reply_json(socket, 200, metadata).await;
+            },
+        )
+        .await;
+        let err = result.unwrap_err();
+        if field == "mimeType" {
+            assert!(matches!(err, BackendError::Conflict { .. }));
+        } else {
+            assert!(matches!(err, BackendError::Internal(_)));
+        }
+        no_connection(&listener);
+    }
+}
+
+#[tokio::test]
+async fn pending_conflicts_never_replace_by_name_and_rename_uses_a_free_candidate() {
+    let (adapter, listener) = adapter_loopback().await;
+    let dst = pending("parent-id", "elsewhere/sample.bin");
+    let occupied = file("existing", "sample.bin", BINARY_MIME, "parent-id");
+    for policy in [
+        ConflictResolution::Fail,
+        ConflictResolution::Skip,
+        ConflictResolution::Overwrite,
+    ] {
+        let (result, ()) = bounded(adapter.write_object(&dst, Vec::new(), policy), async {
+            children(
+                &listener,
+                STANDARD_Q,
+                None,
+                serde_json::json!({"files": [occupied]}),
+            )
+            .await;
+        })
+        .await;
+        assert!(matches!(result, Err(BackendError::Conflict { object }) if object.key == dst.key));
+        no_connection(&listener);
+    }
+    let (result, ()) = bounded(adapter.write_object(&dst, vec![7], ConflictResolution::Rename), async {
+        children(&listener, STANDARD_Q, None, serde_json::json!({"files": [occupied]})).await;
+        children(&listener, "'parent-id' in parents and trashed = false and name = 'sample (1).bin'", None,
+            serde_json::json!({"files": [file("other", "sample (1).bin", FOLDER, "parent-id")]})).await;
+        children(&listener, "'parent-id' in parents and trashed = false and name = 'sample (2).bin'", None,
+            serde_json::json!({"files": []})).await;
+        let socket = initiation(&listener, None, BINARY_MIME, 1, serde_json::json!({"name": "sample (2).bin", "parents": ["parent-id"]})).await;
+        start_session(socket, &listener, UPLOAD_PATH).await;
+        let socket = chunk(&listener, UPLOAD_PATH, BINARY_MIME, Some("bytes 0-0/1"), &[7]).await;
+        let mut metadata = file("new", "sample (2).bin", BINARY_MIME, "parent-id");
+        metadata["size"] = serde_json::json!("1");
+        reply_json(socket, 200, metadata).await;
+    }).await;
+    assert!(result.is_ok());
+}
+
+#[tokio::test]
+async fn does_not_mutate_after_an_incomplete_ambiguous_or_cyclic_listing() {
+    let (adapter, listener) = adapter_loopback().await;
+    let dst = pending("parent-id", "sample.bin");
+    for second_page in [
+        serde_json::json!({"incompleteSearch": true}),
+        serde_json::json!({"files": [file("second", "sample.bin", BINARY_MIME, "parent-id")]}),
+        serde_json::json!({"nextPageToken": "next"}),
+    ] {
+        let (result, ()) = bounded(adapter.write_object(&dst, Vec::new(), ConflictResolution::Rename), async {
+            children(&listener, STANDARD_Q, None, serde_json::json!({"files": [file("first", "sample.bin", BINARY_MIME, "parent-id")], "nextPageToken": "next"})).await;
+            children(&listener, STANDARD_Q, Some("next"), second_page).await;
+        }).await;
+        assert!(matches!(result, Err(BackendError::Internal(_))));
+        no_connection(&listener);
+    }
+}
+
+#[tokio::test]
+async fn creates_folder_with_metadata_only_and_checks_returned_identity() {
+    let (adapter, listener) = adapter_loopback().await;
+    let parent = object("parent-id", "display/parent");
+    let name = "new folder%";
+    for id in ["new-id", "root", "parent-id"] {
+        let (result, ()) = bounded(adapter.mkdir(&parent, name), async {
+            children(
+                &listener,
+                "'parent-id' in parents and trashed = false and name = 'new folder%'",
+                None,
+                serde_json::json!({"files": []}),
+            )
+            .await;
+            let (socket, url, headers) = request(&listener, "POST", TOKEN).await;
+            assert_target(&url, FILES_PATH, &[("fields", WRITE_FIELDS)]);
+            let socket = request_json(
+                socket,
+                &headers,
+                serde_json::json!({"name": name, "parents": ["parent-id"], "mimeType": FOLDER}),
+            )
+            .await;
+            reply_json(socket, 200, file(id, name, FOLDER, "parent-id")).await;
+        })
+        .await;
+        if id == "new-id" {
+            let folder = result.unwrap();
+            assert_eq!(folder.key.stable_id.0, id);
+            assert_eq!(folder.parent_stable_id, Some(parent.key.stable_id.clone()));
+            assert_eq!(folder.display_path, "display/parent/new folder%");
+        } else {
+            assert!(matches!(result, Err(BackendError::Internal(_))));
+        }
+        no_connection(&listener);
+    }
+}
+
+#[tokio::test]
+async fn rejects_unknown_length_and_invalid_targets_without_network_or_reading() {
+    let (adapter, listener) = adapter_loopback().await;
+    let dst = pending("parent-id", "file.bin");
+    let (_writer, reader) = tokio::io::duplex(1);
+    assert!(matches!(
+        adapter
+            .write_from_reader(&dst, Box::pin(reader), None, ConflictResolution::Fail)
+            .now_or_never(),
+        Some(Err(BackendError::Unsupported { .. }))
+    ));
+    let mut foreign = dst.clone();
+    foreign.key.backend_id = BackendId("foreign".into());
+    for invalid in [
+        foreign.clone(),
+        object("file-id", "file.bin"),
+        pending("pending:fixture-drive:p", "file.bin"),
+        pending("parent-id", "parent/"),
+    ] {
+        assert!(matches!(
+            adapter
+                .write_object(&invalid, Vec::new(), ConflictResolution::Fail)
+                .now_or_never(),
+            Some(Err(_))
+        ));
+    }
+    assert!(matches!(
+        adapter.mkdir(&foreign, "valid").now_or_never(),
+        Some(Err(_))
+    ));
+    let parent = object("parent-id", "display parent");
+    for name in ["", ".", "..", "a/b", "x\0y"] {
+        assert!(matches!(
+            adapter.mkdir(&parent, name).now_or_never(),
+            Some(Err(_))
+        ));
+    }
+    no_connection(&listener);
+}
+
+async fn sample_initiation(listener: &TcpListener, len: usize) -> TcpStream {
+    initiation(
+        listener,
+        None,
+        BINARY_MIME,
+        len,
+        serde_json::json!({"name": "sample.bin", "parents": ["parent-id"]}),
+    )
+    .await
+}
+
+fn assert_sanitized(err: DriveError) {
+    let text = format!("{err:?} {err}");
+    for private in [TOKEN, SESSION_QUERY, "source-only detail", "127.0.0.1"] {
+        assert!(!text.contains(private), "error disclosed private data");
+    }
+    assert!(err.source().is_none());
+}
+
+#[tokio::test]
+async fn rejects_short_long_and_erroring_streams_before_sending_the_final_chunk() {
+    let (client, listener) = loopback(DriveLimits {
+        upload_chunk_bytes: UPLOAD_CHUNK_UNIT,
+        ..DriveLimits::default()
+    })
+    .await;
+    use tokio_util::io::StreamReader;
+    let full = vec![1; UPLOAD_CHUNK_UNIT];
+    for (tail, expected) in [
+        (Ok(Bytes::new()), DriveError::UploadLength),
+        (
+            Ok(Bytes::from_static(b"too long")),
+            DriveError::UploadLength,
+        ),
+        (
+            Err(std::io::Error::other("source-only detail")),
+            DriveError::UploadSource,
+        ),
+    ] {
+        let len = UPLOAD_CHUNK_UNIT + 1;
+        let input = stream::iter([Ok(Bytes::copy_from_slice(&full)), tail]);
+        let (result, ()) = bounded(
+            client.upload(
+                "parent-id",
+                "sample.bin",
+                None,
+                Box::pin(StreamReader::new(input)),
+                len as u64,
+            ),
+            async {
+                start_session(
+                    sample_initiation(&listener, len).await,
+                    &listener,
+                    UPLOAD_PATH,
+                )
+                .await;
+                let end = UPLOAD_CHUNK_UNIT - 1;
+                let mut socket = chunk(
+                    &listener,
+                    UPLOAD_PATH,
+                    BINARY_MIME,
+                    Some(&format!("bytes 0-{end}/{len}")),
+                    &full,
+                )
+                .await;
+                media_headers(
+                    &mut socket,
+                    308,
+                    &format!("Content-Length: 0\r\nRange: bytes=0-{end}\r\n"),
+                )
+                .await;
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(err) if err == expected));
+        assert_sanitized(result.err().unwrap());
+        no_connection(&listener);
+    }
+}
+
+#[tokio::test]
+async fn refuses_invalid_session_locations_before_connecting_or_authorizing() {
+    let (client, listener) = loopback(DriveLimits::default()).await;
+    let other = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let other_addr = other.local_addr().unwrap();
+    let base = format!("http://{addr}{UPLOAD_PATH}?{SESSION_QUERY}");
+    for header in [
+        String::new(),
+        "Location: not a URL\r\n".into(),
+        format!("Location: {UPLOAD_PATH}?{SESSION_QUERY}\r\n"),
+        format!("Location: http://{other_addr}{UPLOAD_PATH}?{SESSION_QUERY}\r\n"),
+        format!("Location: https://{addr}{UPLOAD_PATH}?{SESSION_QUERY}\r\n"),
+        format!("Location: http://{addr}{FILES_PATH}?{SESSION_QUERY}\r\n"),
+        format!("Location: http://{addr}{UPLOAD_PATH}/other-id?{SESSION_QUERY}\r\n"),
+        format!("Location: http://{addr}/other/..{UPLOAD_PATH}?{SESSION_QUERY}\r\n"),
+        format!("Location: http://@{addr}{UPLOAD_PATH}?{SESSION_QUERY}\r\n"),
+        format!("Location: {base}#fragment\r\n"),
+        format!("Location: {base}\r\nLocation: {base}\r\n"),
+    ] {
+        let (result, ()) = bounded(
+            client.upload("parent-id", "sample.bin", None, Box::pin(&b"x"[..]), 1),
+            async {
+                let mut socket = sample_initiation(&listener, 1).await;
+                media_headers(&mut socket, 200, &format!("Content-Length: 0\r\n{header}")).await;
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(DriveError::InvalidUploadSession)));
+        no_connection(&listener);
+        no_connection(&other);
+    }
+}
+
+#[tokio::test]
+async fn rejects_missing_or_partial_acknowledgments_and_early_completion() {
+    let (client, listener) = loopback(DriveLimits {
+        upload_chunk_bytes: UPLOAD_CHUNK_UNIT,
+        ..DriveLimits::default()
+    })
+    .await;
+    let data = vec![7; UPLOAD_CHUNK_UNIT + 1];
+    let len = data.len();
+    for (status, headers) in [(308, ""), (308, "Range: bytes=0-3\r\n"), (201, "")] {
+        let (result, ()) = bounded(
+            client.upload(
+                "parent-id",
+                "sample.bin",
+                None,
+                Box::pin(std::io::Cursor::new(data.clone())),
+                len as u64,
+            ),
+            async {
+                start_session(
+                    sample_initiation(&listener, len).await,
+                    &listener,
+                    UPLOAD_PATH,
+                )
+                .await;
+                let end = UPLOAD_CHUNK_UNIT - 1;
+                let mut socket = chunk(
+                    &listener,
+                    UPLOAD_PATH,
+                    BINARY_MIME,
+                    Some(&format!("bytes 0-{end}/{len}")),
+                    &data[..UPLOAD_CHUNK_UNIT],
+                )
+                .await;
+                media_headers(
+                    &mut socket,
+                    status,
+                    &format!("Content-Length: 0\r\n{headers}"),
+                )
+                .await;
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(DriveError::InvalidUploadResponse)));
+        no_connection(&listener);
+    }
+}
+
+#[tokio::test]
+async fn upload_errors_are_sanitized_and_redirects_are_not_followed() {
+    let (client, listener) = loopback(DriveLimits::default()).await;
+    for status in [None, Some(503), Some(308), Some(307)] {
+        let (result, ()) = bounded(client.upload("parent-id", "sample.bin", None, Box::pin(&b"x"[..]), 1), async {
+            start_session(sample_initiation(&listener, 1).await, &listener, UPLOAD_PATH).await;
+            let mut socket = chunk(&listener, UPLOAD_PATH, BINARY_MIME, Some("bytes 0-0/1"), b"x").await;
+            match status {
+                None => drop(socket),
+                Some(307) => {
+                    let addr = listener.local_addr().unwrap();
+                    media_headers(&mut socket, 307, &format!("Content-Length: 0\r\nLocation: http://{addr}{UPLOAD_PATH}?{SESSION_QUERY}\r\n")).await;
+                }
+                Some(code) => reply(socket, code, format!("{TOKEN} {SESSION_QUERY}").as_bytes()).await,
+            }
+        }).await;
+        let err = result.err().expect("upload must fail");
+        assert_eq!(
+            err,
+            match status {
+                None => DriveError::Transport,
+                Some(308) => DriveError::InvalidUploadResponse,
+                Some(code) => DriveError::Status(StatusCode::from_u16(code).unwrap()),
+            }
+        );
+        assert_sanitized(err);
+        no_connection(&listener);
+    }
+}
+
+#[tokio::test]
+async fn validates_binary_result_metadata_and_does_not_request_native_mime() {
+    let (adapter, listener) = adapter_loopback().await;
+    let dst = pending("parent-id", "sample.gdoc");
+    let metadata = file("new-id", "sample.gdoc", BINARY_MIME, "parent-id");
+    for (field, value) in [
+        ("id", serde_json::json!("root")),
+        ("mimeType", serde_json::json!(FOLDER)),
+        ("size", serde_json::json!("9")),
+    ] {
+        let mut invalid = metadata.clone();
+        invalid[field] = value;
+        let (result, ()) = bounded(
+            adapter.write_object(&dst, vec![1], ConflictResolution::Fail),
+            async {
+                children(
+                    &listener,
+                    "'parent-id' in parents and trashed = false and name = 'sample.gdoc'",
+                    None,
+                    serde_json::json!({"files": []}),
+                )
+                .await;
+                let socket = initiation(
+                    &listener,
+                    None,
+                    BINARY_MIME,
+                    1,
+                    serde_json::json!({"name": "sample.gdoc", "parents": ["parent-id"]}),
+                )
+                .await;
+                start_session(socket, &listener, UPLOAD_PATH).await;
+                let socket = chunk(
+                    &listener,
+                    UPLOAD_PATH,
+                    BINARY_MIME,
+                    Some("bytes 0-0/1"),
+                    &[1],
+                )
+                .await;
+                reply_json(socket, 200, invalid).await;
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(BackendError::Internal(_))));
+        no_connection(&listener);
     }
 }

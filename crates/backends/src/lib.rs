@@ -1,5 +1,5 @@
 //! `BackendAdapter` implementations: the local file system (NFS mounts included), SMB, S3,
-//! pCloud, WebDAV and Google Drive (browsing and metadata only).
+//! pCloud, WebDAV and Google Drive.
 
 pub mod common;
 pub mod google_drive;

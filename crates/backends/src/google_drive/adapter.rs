@@ -1,4 +1,6 @@
-use super::{decimal, validate_file_id, DriveClient, DriveError, DriveFile};
+use super::{
+    decimal, native_mime, validate_file_id, DriveClient, DriveError, DriveFile, FOLDER_MIME_TYPE,
+};
 use async_trait::async_trait;
 use chrono::DateTime;
 use futures_util::TryStreamExt;
@@ -10,30 +12,38 @@ use iris_core_domain::types::list::{
 };
 use iris_core_domain::types::metadata::{MetadataLevel, MetadataResult};
 use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef, StableId};
-use iris_core_domain::types::operation::OperationTicket;
+use iris_core_domain::types::operation::{OperationKind, OperationTicket, TicketId};
 use iris_core_domain::types::options::{ConflictResolution, CopyOptions, DeleteMode, MoveOptions};
 use iris_core_domain::types::progress::ByteRange;
 use iris_core_domain::types::read_handle::ReadHandle;
 use iris_core_domain::types::session::BackendSession;
 use reqwest::StatusCode;
-use std::{io, pin::Pin};
+use std::{
+    collections::HashSet,
+    io,
+    pin::Pin,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use tokio::io::AsyncRead;
 use tokio_util::io::StreamReader;
 
 const ROOT_ALIAS: &str = "root";
-const FOLDER_MIME_TYPE: &str = "application/vnd.google-apps.folder";
-const NATIVE_MIME_PREFIX: &str = "application/vnd.google-apps.";
 
-/// Browsing, L1 metadata, and stored binary reads for one Drive connection.
+/// Browsing, L1 metadata, binary transfers, and folder creation for one Drive connection.
 /// Object references use Drive file IDs; `root` also addresses My Drive's root.
 pub struct GoogleDriveAdapter {
     client: DriveClient,
     backend_id: BackendId,
+    ticket_counter: AtomicU64,
 }
 
 impl GoogleDriveAdapter {
     pub fn new(client: DriveClient, backend_id: BackendId) -> Self {
-        Self { client, backend_id }
+        Self {
+            client,
+            backend_id,
+            ticket_counter: AtomicU64::new(1),
+        }
     }
 
     fn object_ref(
@@ -53,13 +63,18 @@ impl GoogleDriveAdapter {
         }
     }
 
-    fn file_id<'a>(&self, object: &'a ObjectRef) -> Result<&'a str, BackendError> {
+    fn check_backend(&self, object: &ObjectRef) -> Result<(), BackendError> {
         if object.key.backend_id != self.backend_id {
             return Err(BackendError::Internal(Box::new(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "object belongs to a different backend",
             ))));
         }
+        Ok(())
+    }
+
+    fn file_id<'a>(&self, object: &'a ObjectRef) -> Result<&'a str, BackendError> {
+        self.check_backend(object)?;
         let id = &object.key.stable_id.0;
         validate_file_id(id).map_err(|err| BackendError::Internal(Box::new(err)))?;
         Ok(id)
@@ -73,10 +88,7 @@ impl GoogleDriveAdapter {
             .await
             .map_err(|err| backend_error(err, object, "metadata"))?;
         if id == ROOT_ALIAS {
-            if file.mime_type != FOLDER_MIME_TYPE
-                || file.id == ROOT_ALIAS
-                || validate_file_id(&file.id).is_err()
-            {
+            if file.mime_type != FOLDER_MIME_TYPE || !actual_id(&file.id) {
                 return Err(invalid_data(
                     "Google Drive root is not a folder with a file ID",
                 ));
@@ -87,6 +99,106 @@ impl GoogleDriveAdapter {
             ));
         }
         Ok(file)
+    }
+
+    async fn exact_parent_id(&self, id: &str) -> Result<String, BackendError> {
+        validate_file_id(id).map_err(|err| BackendError::Internal(Box::new(err)))?;
+        if id == ROOT_ALIAS {
+            // Drive reports the canonical ID (not "root") in a child's parents.
+            let root = self.object_ref(ROOT_ALIAS.into(), None, String::new());
+            return Ok(self.file_metadata(&root).await?.id);
+        }
+        Ok(id.to_owned())
+    }
+
+    // Drive permits duplicate names and does not offer a conditional create by name.
+    // Only a complete, unambiguous observation can inform conflict policy; it is not a lock.
+    async fn named_child(
+        &self,
+        context: &ObjectRef,
+        parent: &str,
+        name: &str,
+    ) -> Result<Option<String>, BackendError> {
+        let query = format!("{} and name = {}", children_query(parent), q_literal(name));
+        let mut tokens = HashSet::new();
+        let mut token = None::<String>;
+        let mut found = None;
+        loop {
+            let page = self
+                .client
+                .list_files(Some(&query), token.as_deref())
+                .await
+                .map_err(|err| backend_error(err, context, "list_names"))?;
+            if page.incomplete_search {
+                return Err(invalid_data("Google Drive returned an incomplete listing"));
+            }
+            for file in page.files {
+                if !actual_id(&file.id) || file.id == parent || file.name != name {
+                    return Err(invalid_data(
+                        "Google Drive returned an invalid child listing",
+                    ));
+                }
+                if found.replace(file.id).is_some() {
+                    return Err(invalid_data(
+                        "Google Drive returned an ambiguous child listing",
+                    ));
+                }
+            }
+            let Some(next) = page.next_page_token.filter(|next| !next.is_empty()) else {
+                return Ok(found);
+            };
+            if !tokens.insert(next.clone()) {
+                return Err(invalid_data("Google Drive repeated a listing page token"));
+            }
+            token = Some(next);
+        }
+    }
+
+    async fn upload_target<'a>(
+        &self,
+        dst: &'a ObjectRef,
+        parent: &str,
+        name: &str,
+        existing_id: Option<&'a str>,
+        policy: ConflictResolution,
+    ) -> Result<(String, Option<&'a str>), BackendError> {
+        if let Some(id) = existing_id {
+            let file = self
+                .client
+                .write_metadata(id)
+                .await
+                .map_err(|err| backend_error(err, dst, "write"))?;
+            if !matches_child(&file, parent, name) || file.id != id {
+                return Err(invalid_data(
+                    "Google Drive upload target no longer matches its identity",
+                ));
+            }
+            if matches!(policy, ConflictResolution::Overwrite) && binary_mime(&file.mime_type) {
+                return Ok((name.to_owned(), Some(id)));
+            }
+        } else if self.named_child(dst, parent, name).await?.is_none() {
+            return Ok((name.to_owned(), None));
+        }
+
+        if !matches!(policy, ConflictResolution::Rename) {
+            // Fail and Skip report a conflict, as do overwrites without a verified binary ID.
+            return Err(BackendError::Conflict {
+                object: dst.clone(),
+            });
+        }
+        let (base, extension) = name
+            .rsplit_once('.')
+            .filter(|(base, _)| !base.is_empty())
+            .map_or((name, ""), |(base, _)| (base, &name[base.len()..]));
+        for number in 1..=u32::MAX {
+            let candidate = format!("{base} ({number}){extension}");
+            if self.named_child(dst, parent, &candidate).await?.is_none() {
+                return Ok((candidate, None));
+            }
+        }
+        Err(BackendError::Conflict {
+            object: dst.clone(),
+        })
     }
 }
 
@@ -107,8 +219,7 @@ impl BackendAdapter for GoogleDriveAdapter {
         cursor: Option<ListCursor>,
     ) -> Result<ListPage, BackendError> {
         let id = self.file_id(dir)?;
-        let literal = id.replace('\\', "\\\\").replace('\'', "\\'");
-        let query = format!("'{literal}' in parents and trashed = false");
+        let query = children_query(id);
         let page = self
             .client
             .list_files(
@@ -125,17 +236,13 @@ impl BackendAdapter for GoogleDriveAdapter {
             .files
             .into_iter()
             .map(|file| {
-                if validate_file_id(&file.id).is_err() || file.id == ROOT_ALIAS {
+                if !actual_id(&file.id) {
                     return Err(invalid_data(
                         "Google Drive listing contains an invalid file ID",
                     ));
                 }
                 let (size, mtime) = size_and_mtime(&file);
-                let display_path = if parent_path.is_empty() {
-                    file.name.clone()
-                } else {
-                    format!("{parent_path}/{}", file.name)
-                };
+                let display_path = child_display_path(parent_path, &file.name);
                 Ok(ListedEntry::WithMeta(EntryWithMeta {
                     name: EntryNameOnly {
                         object_ref: self.object_ref(
@@ -211,10 +318,7 @@ impl BackendAdapter for GoogleDriveAdapter {
                 operation: "read Google Drive folders",
             });
         }
-        if mime_type
-            .get(..NATIVE_MIME_PREFIX.len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(NATIVE_MIME_PREFIX))
-        {
+        if native_mime(mime_type) {
             // Native files require an export format and output filename, not a media GET.
             return Err(BackendError::Unsupported {
                 operation: "read Google Drive native files or shortcuts",
@@ -253,30 +357,97 @@ impl BackendAdapter for GoogleDriveAdapter {
 
     async fn write_object(
         &self,
-        _dst: &ObjectRef,
-        _data: Vec<u8>,
-        _on_conflict: ConflictResolution,
+        dst: &ObjectRef,
+        data: Vec<u8>,
+        on_conflict: ConflictResolution,
     ) -> Result<OperationTicket, BackendError> {
-        Err(BackendError::Unsupported {
-            operation: "write_object",
-        })
+        let length = data.len() as u64;
+        self.write_from_reader(
+            dst,
+            Box::pin(io::Cursor::new(data)),
+            Some(length),
+            on_conflict,
+        )
+        .await
     }
 
     async fn write_from_reader(
         &self,
-        _dst: &ObjectRef,
-        _reader: Pin<Box<dyn AsyncRead + Send>>,
-        _content_length: Option<u64>,
-        _on_conflict: ConflictResolution,
+        dst: &ObjectRef,
+        reader: Pin<Box<dyn AsyncRead + Send>>,
+        content_length: Option<u64>,
+        on_conflict: ConflictResolution,
     ) -> Result<OperationTicket, BackendError> {
-        // The trait default reads and buffers the stream before calling write_object.
-        Err(BackendError::Unsupported {
-            operation: "write_from_reader",
+        self.check_backend(dst)?;
+        let length = content_length.ok_or(BackendError::Unsupported {
+            operation: "upload to Google Drive without a known length",
+        })?;
+        let id = dst.key.stable_id.0.as_str();
+        let existing_id = if id.starts_with("pending:") {
+            None
+        } else {
+            if !actual_id(id) {
+                return Err(invalid_data("invalid Google Drive upload target ID"));
+            }
+            Some(id)
+        };
+        // Path routing supplies decoded display paths. Only the final component is a name;
+        // neither the display parent path nor the pending ID can address a Drive object.
+        let name = dst.display_path.rsplit('/').next().unwrap_or_default();
+        validate_name(name)?;
+        let parent_id = dst
+            .parent_stable_id
+            .as_ref()
+            .ok_or_else(|| invalid_data("Google Drive upload requires an exact parent ID"))?;
+        let parent = self.exact_parent_id(&parent_id.0).await?;
+        let (name, existing_id) = self
+            .upload_target(dst, &parent, name, existing_id, on_conflict)
+            .await?;
+        let file = self
+            .client
+            .upload(&parent, &name, existing_id, reader, length)
+            .await
+            .map_err(|err| backend_error(err, dst, "write"))?;
+        if !matches_child(&file, &parent, &name)
+            || existing_id.is_some_and(|id| file.id != id)
+            || !binary_mime(&file.mime_type)
+            || file.size.as_deref().and_then(decimal) != Some(length)
+        {
+            return Err(invalid_data(
+                "Google Drive returned invalid uploaded file metadata",
+            ));
+        }
+        Ok(OperationTicket {
+            id: TicketId(self.ticket_counter.fetch_add(1, Ordering::Relaxed)),
+            kind: OperationKind::Copy,
         })
     }
 
-    async fn mkdir(&self, _parent: &ObjectRef, _name: &str) -> Result<ObjectRef, BackendError> {
-        Err(BackendError::Unsupported { operation: "mkdir" })
+    async fn mkdir(&self, parent: &ObjectRef, name: &str) -> Result<ObjectRef, BackendError> {
+        let id = self.file_id(parent)?;
+        validate_name(name)?;
+        let exact_id = self.exact_parent_id(id).await?;
+        let display_path = child_display_path(&parent.display_path, name);
+        if let Some(occupied_id) = self.named_child(parent, &exact_id, name).await? {
+            return Err(BackendError::Conflict {
+                object: self.object_ref(
+                    occupied_id,
+                    Some(parent.key.stable_id.clone()),
+                    display_path,
+                ),
+            });
+        }
+        let file = self
+            .client
+            .create_folder(&exact_id, name)
+            .await
+            .map_err(|err| backend_error(err, parent, "mkdir"))?;
+        if !matches_child(&file, &exact_id, name) || file.mime_type != FOLDER_MIME_TYPE {
+            return Err(invalid_data(
+                "Google Drive returned invalid folder metadata",
+            ));
+        }
+        Ok(self.object_ref(file.id, Some(parent.key.stable_id.clone()), display_path))
     }
 
     async fn copy(
@@ -308,6 +479,49 @@ impl BackendAdapter for GoogleDriveAdapter {
             operation: "delete",
         })
     }
+}
+
+fn q_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+
+fn children_query(parent: &str) -> String {
+    format!("{} in parents and trashed = false", q_literal(parent))
+}
+
+fn child_display_path(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{parent}/{name}")
+    }
+}
+
+fn validate_name(name: &str) -> Result<(), BackendError> {
+    if matches!(name, "" | "." | "..") || name.contains('/') || name.chars().any(char::is_control) {
+        return Err(invalid_data("invalid Google Drive child name"));
+    }
+    Ok(())
+}
+
+fn actual_id(id: &str) -> bool {
+    id != ROOT_ALIAS && validate_file_id(id).is_ok()
+}
+
+fn matches_child(file: &DriveFile, parent: &str, name: &str) -> bool {
+    actual_id(&file.id)
+        && file.id != parent
+        && file.name == name
+        && !file.trashed
+        && file
+            .parents
+            .as_deref()
+            .is_some_and(|parents| parents == [parent])
+}
+
+fn binary_mime(mime: &str) -> bool {
+    let mime = mime.trim();
+    !native_mime(mime) && mime.parse::<mime_guess::Mime>().is_ok()
 }
 
 fn size_and_mtime(file: &DriveFile) -> (Option<u64>, Option<std::time::SystemTime>) {

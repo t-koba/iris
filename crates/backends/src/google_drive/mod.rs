@@ -1,4 +1,4 @@
-//! Google Drive API v3 transport and read-only adapter, with a separate desktop OAuth helper.
+//! Google Drive API v3 transport and adapter, with a separate desktop OAuth helper.
 //! The client takes a fixed access token or asks a caller-supplied provider for one on each
 //! request. It does not manage token refresh. It uses Drive's default listing corpus and does
 //! not send shared-drive options or resource keys.
@@ -10,21 +10,28 @@ pub use adapter::GoogleDriveAdapter;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::{stream, Stream, TryStreamExt};
-use iris_core_domain::types::progress::ByteRange;
+use iris_core_domain::{memory_budget::MemoryBudget, types::progress::ByteRange};
 use reqwest::{
     header::{self, HeaderValue, AUTHORIZATION},
     redirect::Policy,
-    Client, ClientBuilder, RequestBuilder, Response, StatusCode, Url,
+    Client, ClientBuilder, Method, RequestBuilder, Response, StatusCode, Url,
 };
 use serde::{de::DeserializeOwned, Deserialize};
-use std::{error::Error, fmt, pin::Pin, time::Duration};
+use std::{error::Error, fmt, io, pin::Pin, time::Duration};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 const FILES_URL: &str = "https://www.googleapis.com/drive/v3/files";
 const FILE_FIELDS: &str = "id,name,mimeType,size,modifiedTime";
+const WRITE_FIELDS: &str = "id,name,mimeType,size,parents,trashed";
+const FOLDER_MIME_TYPE: &str = "application/vnd.google-apps.folder";
+const NATIVE_MIME_PREFIX: &str = "application/vnd.google-apps.";
+const UPLOAD_PATH: &str = "/upload/drive/v3/files";
+// Drive requires each non-final chunk to be a multiple of 256 KiB.
+const UPLOAD_CHUNK_UNIT: usize = 256 * 1024;
 // Drive API v3 accepts at most 1000 files per page; request the maximum to reduce round trips.
 const DRIVE_API_MAX_PAGE_SIZE: u16 = 1000;
 
-/// Limits for requests to Drive. The byte limit applies only to successful JSON responses.
+/// Limits for requests to Drive.
 #[derive(Clone, Copy)]
 pub struct DriveLimits {
     /// Connection budget (default 10 seconds).
@@ -33,6 +40,8 @@ pub struct DriveLimits {
     pub read_idle_timeout: Duration,
     /// Maximum buffered JSON body size (default 4 MiB).
     pub max_json_bytes: usize,
+    /// Maximum upload chunk size (default 4 MiB); a positive multiple of 256 KiB.
+    pub upload_chunk_bytes: usize,
 }
 
 impl Default for DriveLimits {
@@ -41,6 +50,7 @@ impl Default for DriveLimits {
             connect_timeout: Duration::from_secs(10),
             read_idle_timeout: Duration::from_secs(30),
             max_json_bytes: 4 * 1024 * 1024,
+            upload_chunk_bytes: 4 * 1024 * 1024,
         }
     }
 }
@@ -54,6 +64,9 @@ pub struct DriveFile {
     /// The API represents this byte count as a decimal string and can omit it.
     pub size: Option<String>,
     pub modified_time: Option<String>,
+    parents: Option<Vec<String>>,
+    #[serde(default)]
+    trashed: bool,
 }
 
 #[derive(Deserialize)]
@@ -80,6 +93,11 @@ pub enum DriveError {
     InvalidJson,
     InvalidRange,
     InvalidMediaResponse,
+    InvalidUploadSession,
+    InvalidUploadResponse,
+    UploadLength,
+    UploadSource,
+    UploadMemory,
 }
 
 impl DriveError {
@@ -108,6 +126,11 @@ impl fmt::Display for DriveError {
             Self::InvalidJson => "invalid Google Drive JSON response",
             Self::InvalidRange => "invalid Google Drive byte range",
             Self::InvalidMediaResponse => "invalid Google Drive media response",
+            Self::InvalidUploadSession => "invalid Google Drive upload session URL",
+            Self::InvalidUploadResponse => "invalid Google Drive upload response",
+            Self::UploadLength => "Google Drive upload source does not match its declared length",
+            Self::UploadSource => "could not read Google Drive upload source",
+            Self::UploadMemory => "Google Drive upload chunk exceeds available memory budget",
         })
     }
 }
@@ -146,7 +169,7 @@ pub struct DriveClient {
     http: Client,
     files_url: Url,
     token_provider: Box<dyn AccessTokenProvider>,
-    max_json_bytes: usize,
+    limits: DriveLimits,
 }
 
 fn bearer_header(token: &str) -> Result<HeaderValue, DriveError> {
@@ -161,6 +184,8 @@ fn bearer_header(token: &str) -> Result<HeaderValue, DriveError> {
 
 fn http_builder(limits: DriveLimits) -> Result<ClientBuilder, DriveError> {
     if limits.max_json_bytes == 0
+        || limits.upload_chunk_bytes == 0
+        || !limits.upload_chunk_bytes.is_multiple_of(UPLOAD_CHUNK_UNIT)
         || [limits.connect_timeout, limits.read_idle_timeout]
             .into_iter()
             .any(|d| d.is_zero() || tokio::time::Instant::now().checked_add(d).is_none())
@@ -176,7 +201,10 @@ fn http_builder(limits: DriveLimits) -> Result<ClientBuilder, DriveError> {
 
 fn validate_file_id(file_id: &str) -> Result<(), DriveError> {
     // Url's path-segment serializer discards dot segments rather than treating them as IDs.
-    if matches!(file_id, "" | "." | "..") {
+    if matches!(file_id, "" | "." | "..")
+        || file_id.starts_with("pending:")
+        || file_id.chars().any(char::is_control)
+    {
         Err(DriveError::InvalidFileId)
     } else {
         Ok(())
@@ -242,7 +270,7 @@ impl DriveClient {
             token_provider: Box::new(token_provider),
             http: builder.build().map_err(|_| DriveError::Client)?,
             files_url: Url::parse(files_url).map_err(|_| DriveError::Client)?,
-            max_json_bytes: limits.max_json_bytes,
+            limits,
         })
     }
 
@@ -273,6 +301,139 @@ impl DriveClient {
         let url = self.file_url(file_id, false)?;
         self.json(self.http.get(url).query(&[("fields", FILE_FIELDS)]))
             .await
+    }
+
+    async fn write_metadata(&self, file_id: &str) -> Result<DriveFile, DriveError> {
+        let url = self.file_url(file_id, false)?;
+        self.json(self.http.get(url).query(&[("fields", WRITE_FIELDS)]))
+            .await
+    }
+
+    async fn create_folder(&self, parent: &str, name: &str) -> Result<DriveFile, DriveError> {
+        self.json(
+            self.http
+                .post(self.files_url.clone())
+                .query(&[("fields", WRITE_FIELDS)])
+                .json(
+                    &serde_json::json!({"name": name, "parents": [parent], "mimeType": FOLDER_MIME_TYPE}),
+                ),
+        )
+        .await
+    }
+
+    // Keep one chunk in memory and never send the final chunk until EOF is verified.
+    // An unexpected acknowledgement (including a partial write) fails the session rather
+    // than skipping bytes or retrying a request that might already have committed.
+    async fn upload(
+        &self,
+        parent: &str,
+        name: &str,
+        existing_id: Option<&str>,
+        mut source: Pin<Box<dyn AsyncRead + Send>>,
+        length: u64,
+    ) -> Result<DriveFile, DriveError> {
+        let mime = name
+            .rsplit_once('.')
+            .filter(|(stem, _)| !stem.is_empty())
+            .and_then(|(_, extension)| mime_guess::from_ext(extension).first())
+            .filter(|mime| !native_mime(mime.as_ref()))
+            .unwrap_or(mime_guess::mime::APPLICATION_OCTET_STREAM);
+        let mut url = self.files_url.clone();
+        url.set_path(UPLOAD_PATH);
+        let (method, metadata) = if let Some(id) = existing_id {
+            validate_file_id(id)?;
+            url.path_segments_mut()
+                .map_err(|_| DriveError::Client)?
+                .push(id);
+            (Method::PATCH, serde_json::json!({}))
+        } else {
+            (
+                Method::POST,
+                serde_json::json!({"name": name, "parents": [parent]}),
+            )
+        };
+        let response = self
+            .send(
+                self.http
+                    .request(method, url.clone())
+                    .query(&[("uploadType", "resumable"), ("fields", WRITE_FIELDS)])
+                    .header("X-Upload-Content-Type", mime.as_ref())
+                    .header("X-Upload-Content-Length", length)
+                    .json(&metadata),
+            )
+            .await?;
+        if !matches!(response.status(), StatusCode::OK | StatusCode::CREATED) {
+            return Err(DriveError::Status(response.status()));
+        }
+        let session = upload_session(&url, &response)?;
+        drop(response);
+
+        let budget = MemoryBudget::global();
+        let mut offset = 0;
+        loop {
+            let chunk_len = (length - offset).min(self.limits.upload_chunk_bytes as u64) as usize;
+            let _permit = if chunk_len == 0 {
+                None
+            } else {
+                Some(
+                    budget
+                        .acquire(chunk_len)
+                        .await
+                        .ok_or(DriveError::UploadMemory)?,
+                )
+            };
+            let mut chunk = Vec::new();
+            chunk
+                .try_reserve_exact(chunk_len)
+                .map_err(|_| DriveError::UploadMemory)?;
+            chunk.resize(chunk_len, 0);
+            source.read_exact(&mut chunk).await.map_err(|err| {
+                if err.kind() == io::ErrorKind::UnexpectedEof {
+                    DriveError::UploadLength
+                } else {
+                    DriveError::UploadSource
+                }
+            })?;
+            let next = offset + chunk_len as u64;
+            if next == length
+                && source
+                    .read(&mut [0])
+                    .await
+                    .map_err(|_| DriveError::UploadSource)?
+                    != 0
+            {
+                return Err(DriveError::UploadLength);
+            }
+
+            let mut request = self
+                .http
+                .put(session.clone())
+                .header(header::CONTENT_TYPE, mime.as_ref())
+                .header(header::CONTENT_LENGTH, chunk_len)
+                .body(chunk);
+            let content_range = if chunk_len == 0 {
+                // Drive uses this special range for a zero-byte media upload.
+                format!("bytes */{length}")
+            } else {
+                format!("bytes {offset}-{}/{length}", next - 1)
+            };
+            request = request.header(header::CONTENT_RANGE, content_range);
+            let response = self.send_authorized(request).await?;
+            match response.status() {
+                StatusCode::OK | StatusCode::CREATED if next == length => {
+                    return self.response_json(response).await;
+                }
+                StatusCode::PERMANENT_REDIRECT
+                    if next < length && acknowledged(&response) == Some(next) =>
+                {
+                    offset = next;
+                }
+                StatusCode::OK | StatusCode::CREATED | StatusCode::PERMANENT_REDIRECT => {
+                    return Err(DriveError::InvalidUploadResponse);
+                }
+                status => return Err(DriveError::Status(status)),
+            }
+        }
     }
 
     /// Downloads stored binary content (`files.get?alt=media`) and reports the media body length if known.
@@ -370,16 +531,20 @@ impl DriveClient {
         Ok(url)
     }
 
-    async fn send(&self, request: RequestBuilder) -> Result<Response, DriveError> {
+    async fn send_authorized(&self, request: RequestBuilder) -> Result<Response, DriveError> {
         let authorization = {
             let token = self.token_provider.access_token().await?;
             bearer_header(&token)?
         };
-        let response = request
+        request
             .header(AUTHORIZATION, authorization)
             .send()
             .await
-            .map_err(DriveError::transport)?;
+            .map_err(DriveError::transport)
+    }
+
+    async fn send(&self, request: RequestBuilder) -> Result<Response, DriveError> {
+        let response = self.send_authorized(request).await?;
         if !response.status().is_success() {
             return Err(DriveError::Status(response.status()));
         }
@@ -387,22 +552,66 @@ impl DriveClient {
     }
 
     async fn json<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T, DriveError> {
-        let mut response = self.send(request).await?;
+        self.response_json(self.send(request).await?).await
+    }
+
+    async fn response_json<T: DeserializeOwned>(
+        &self,
+        mut response: Response,
+    ) -> Result<T, DriveError> {
         if response
             .content_length()
-            .is_some_and(|n| n > self.max_json_bytes as u64)
+            .is_some_and(|n| n > self.limits.max_json_bytes as u64)
         {
             return Err(DriveError::JsonTooLarge);
         }
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(DriveError::transport)? {
-            if chunk.len() > self.max_json_bytes - body.len() {
+            if chunk.len() > self.limits.max_json_bytes - body.len() {
                 return Err(DriveError::JsonTooLarge);
             }
             body.extend_from_slice(&chunk);
         }
         serde_json::from_slice(&body).map_err(|_| DriveError::InvalidJson)
     }
+}
+
+fn single_header(response: &Response, name: header::HeaderName) -> Option<&str> {
+    let mut values = response.headers().get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
+
+fn upload_session(initiation: &Url, response: &Response) -> Result<Url, DriveError> {
+    let invalid = DriveError::InvalidUploadSession;
+    let location = single_header(response, header::LOCATION).ok_or(invalid)?;
+    let url = Url::parse(location).map_err(|_| invalid)?;
+    let (_, rest) = location.split_once("://").ok_or(invalid)?;
+    let (authority, _) = rest.split_once('/').ok_or(invalid)?;
+    let (raw_path, query) = rest[authority.len()..].split_once('?').ok_or(invalid)?;
+    // Check the raw authority and path as well: URL parsing can normalize away empty
+    // userinfo and dot segments. Do not decode or rebuild the session query.
+    if url.origin() != initiation.origin()
+        || authority.contains(['@', '\\'])
+        || url.fragment().is_some()
+        || raw_path != url.path()
+        || (raw_path != UPLOAD_PATH && raw_path != initiation.path())
+        || query.is_empty()
+        || url.query() != Some(query)
+    {
+        return Err(invalid);
+    }
+    Ok(url)
+}
+
+fn acknowledged(response: &Response) -> Option<u64> {
+    let end = single_header(response, header::RANGE)?.strip_prefix("bytes=0-")?;
+    decimal(end)?.checked_add(1)
+}
+
+fn native_mime(mime: &str) -> bool {
+    mime.get(..NATIVE_MIME_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(NATIVE_MIME_PREFIX))
 }
 
 fn response_stream(response: Response) -> DriveStream {
@@ -431,10 +640,8 @@ fn range_length(
     {
         return None;
     }
-    let values = response.headers().get_all(header::CONTENT_RANGE);
-    let mut values = values.iter();
-    let (unit, value) = values.next()?.to_str().ok()?.split_once(' ')?;
-    if !unit.eq_ignore_ascii_case("bytes") || values.next().is_some() {
+    let (unit, value) = single_header(response, header::CONTENT_RANGE)?.split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
         return None;
     }
     let (range, total) = value.split_once('/')?;
