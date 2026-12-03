@@ -229,6 +229,15 @@ async fn rejects_invalid_provider_tokens_before_connecting() {
     }
 }
 
+#[test]
+fn loopback_test_client_rejects_non_loopback_endpoints() {
+    let addr = "192.0.2.1:4321".parse().unwrap();
+    assert!(matches!(
+        DriveClient::with_loopback("test-access", DriveLimits::default(), addr),
+        Err(DriveError::Client)
+    ));
+}
+
 #[tokio::test]
 async fn adapter_maps_unavailable_token_source_to_authentication() {
     let (client, listener) = provider_loopback(&[Err(DriveError::TokenUnavailable)]).await;
@@ -1183,7 +1192,7 @@ async fn overwrites_only_verified_binary_id_including_root_alias() {
 }
 
 #[tokio::test]
-async fn refuses_stale_exact_targets_and_folder_overwrite() {
+async fn refuses_stale_exact_targets_and_nonbinary_overwrite() {
     let (adapter, listener) = adapter_loopback().await;
     let dst = destination("file-id", "parent-id", "sample.bin");
     let valid = file("file-id", "sample.bin", BINARY_MIME, "parent-id");
@@ -1194,6 +1203,10 @@ async fn refuses_stale_exact_targets_and_folder_overwrite() {
         ("parents", serde_json::Value::Null),
         ("trashed", serde_json::json!(true)),
         ("mimeType", serde_json::json!(FOLDER)),
+        (
+            "mimeType",
+            serde_json::json!("application/vnd.google-apps.document"),
+        ),
     ] {
         let mut metadata = valid.clone();
         metadata[field] = bad_value;
@@ -1549,6 +1562,10 @@ async fn validates_binary_result_metadata_and_does_not_request_native_mime() {
     for (field, value) in [
         ("id", serde_json::json!("root")),
         ("mimeType", serde_json::json!(FOLDER)),
+        (
+            "mimeType",
+            serde_json::json!("application/vnd.google-apps.document"),
+        ),
         ("size", serde_json::json!("9")),
     ] {
         let mut invalid = metadata.clone();

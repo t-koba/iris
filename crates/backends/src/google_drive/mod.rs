@@ -234,16 +234,20 @@ impl DriveClient {
         )
     }
 
-    #[cfg(test)]
-    fn with_loopback(
+    #[cfg(any(test, feature = "drive-test-support"))]
+    #[doc(hidden)]
+    pub fn with_loopback(
         access_token: &str,
         limits: DriveLimits,
         addr: std::net::SocketAddr,
     ) -> Result<Self, DriveError> {
+        if !addr.ip().is_loopback() {
+            return Err(DriveError::Client);
+        }
         Self::with_loopback_provider(FixedAccessToken::new(access_token)?, limits, addr)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "drive-test-support"))]
     fn with_loopback_provider(
         token_provider: impl AccessTokenProvider + 'static,
         limits: DriveLimits,

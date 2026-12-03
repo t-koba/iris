@@ -1,6 +1,7 @@
 /// How to resolve a same-name conflict.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub enum ConflictResolution {
+    #[default]
     Fail,
     Skip,
     /// Rename automatically by adding a suffix.

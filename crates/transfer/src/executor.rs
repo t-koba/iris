@@ -232,8 +232,10 @@ impl Default for TransferControl {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct MoveRelayOptions<'a> {
+    /// Conflict policy for a streaming destination write; defaults to no replacement.
+    pub on_conflict: ConflictResolution,
     pub control: Option<&'a TransferControl>,
     pub resumable: Option<&'a ResumableTransferContext>,
     pub user_requested_strong_verify: bool,
@@ -251,8 +253,10 @@ pub struct ResumableTransferContext {
     pub entry_index: u64,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct CopyRelayOptions<'a> {
+    /// Conflict policy for a streaming destination write; defaults to no replacement.
+    pub on_conflict: ConflictResolution,
     pub control: Option<&'a TransferControl>,
     pub resumable: Option<&'a ResumableTransferContext>,
     pub retry_policy: Option<&'a RetryPolicy>,
@@ -309,8 +313,7 @@ pub async fn client_relay_copy(
     Ok(result)
 }
 
-/// The relay wrote a new object, which always carries the time of the write; give it the source's
-/// modification time. Destinations that cannot store one (S3, pCloud) are left as they are, and a
+/// Give the destination the source's modification time instead of the relay write time. Destinations that cannot store one (S3, pCloud) are left as they are, and a
 /// failure only loses the timestamp, never the copied bytes, so it is logged rather than returned.
 async fn preserve_destination_mtime(
     dst_backend: &dyn BackendAdapter,
@@ -447,7 +450,7 @@ async fn relay_copy_data(
     );
 
     let write_result = dst_backend
-        .write_from_reader(dst, Box::pin(reader), total_bytes, ConflictResolution::Fail)
+        .write_from_reader(dst, Box::pin(reader), total_bytes, options.on_conflict)
         .await;
     if let Some((recorder, total_len)) = &chunk_recording {
         recorder.record_transfer_outcome(
@@ -516,6 +519,7 @@ pub async fn move_via_relay_with_verify_and_control(
     options: MoveRelayOptions<'_>,
 ) -> Result<TransferResult, BackendError> {
     let MoveRelayOptions {
+        on_conflict,
         control,
         resumable,
         user_requested_strong_verify,
@@ -531,6 +535,7 @@ pub async fn move_via_relay_with_verify_and_control(
             dst,
             progress_tx,
             CopyRelayOptions {
+                on_conflict,
                 control,
                 resumable,
                 retry_policy,
@@ -1951,9 +1956,8 @@ mod tests {
             &dst,
             &tx,
             CopyRelayOptions {
-                control: None,
-                resumable: None,
                 retry_policy: Some(&retry_policy),
+                ..CopyRelayOptions::default()
             },
         )
         .await
@@ -2026,9 +2030,8 @@ mod tests {
             &dst,
             &tx,
             CopyRelayOptions {
-                control: None,
                 resumable: Some(&resumable),
-                retry_policy: None,
+                ..CopyRelayOptions::default()
             },
         )
         .await
@@ -3215,9 +3218,8 @@ mod tests {
             &dst,
             &tx,
             CopyRelayOptions {
-                control: None,
                 resumable: Some(&first_context),
-                retry_policy: None,
+                ..CopyRelayOptions::default()
             },
         )
         .await;
@@ -3243,9 +3245,8 @@ mod tests {
             &dst,
             &tx,
             CopyRelayOptions {
-                control: None,
                 resumable: Some(&resumed_context),
-                retry_policy: None,
+                ..CopyRelayOptions::default()
             },
         )
         .await

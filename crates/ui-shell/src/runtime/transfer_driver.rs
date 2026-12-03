@@ -808,6 +808,13 @@ impl AppRuntime {
                 entry_index: context.task_index as u64,
             });
 
+        // Preflight handles Skip and picks the exact destination for Rename. Keep those
+        // writes no-replace so a late conflict cannot redirect them to an untracked path.
+        let relay_conflict = match resolution {
+            ConflictResolution::Overwrite => ConflictResolution::Overwrite,
+            _ => ConflictResolution::Fail,
+        };
+
         if is_move {
             match select_move_method(
                 &src_resolved.adapter.capabilities(),
@@ -886,6 +893,7 @@ impl AppRuntime {
                         &dst_ref,
                         progress_tx,
                         MoveRelayOptions {
+                            on_conflict: relay_conflict,
                             control: Some(control),
                             resumable: resumable.as_ref(),
                             user_requested_strong_verify: false,
@@ -949,6 +957,7 @@ impl AppRuntime {
                     &dst_ref,
                     progress_tx,
                     CopyRelayOptions {
+                        on_conflict: relay_conflict,
                         control: Some(control),
                         resumable: resumable.as_ref(),
                         retry_policy: None,

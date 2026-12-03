@@ -634,3 +634,167 @@ async fn a_late_rotation_cannot_resurrect_a_disconnected_secret() {
     assert!(store.values.lock().unwrap().is_empty());
     assert_eq!(store.writes.load(Ordering::Relaxed), 0);
 }
+
+#[tokio::test]
+async fn local_relay_overwrites_the_exact_listed_drive_file_for_copy_and_move() {
+    use tokio::net::TcpListener;
+
+    const FILE: &str = "/drive/v3/files/listed-id";
+    const UPLOAD: &str = "/upload/drive/v3/files/listed-id";
+    const PAYLOAD: &[u8] = b"replacement bytes";
+
+    for is_move in [false, true] {
+        let (temp, runtime, _store) = test_runtime();
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let backend_id = BackendId(ID.into());
+        let client = DriveClient::with_loopback(ACCESS, DriveLimits::default(), addr).unwrap();
+        let location = runtime.register_remote_backend(
+            backend_id.clone(),
+            "Loopback Drive".into(),
+            StableId("root".into()),
+            VolumeKind::OtherNetwork,
+            Arc::new(GoogleDriveAdapter::new(client, backend_id)),
+        );
+        let root = Path::new(&location.path);
+        let source = temp.path().join("source.bin");
+        std::fs::write(&source, PAYLOAD).unwrap();
+        let source_ref = crate::test_support::local_object_ref(&source.to_string_lossy());
+        let destination = root.join("existing.bin").to_string_lossy().into_owned();
+        let before = serde_json::json!({
+            "id": "listed-id", "name": "existing.bin", "mimeType": "application/octet-stream",
+            "parents": ["canonical-root"], "trashed": false, "size": "1",
+        });
+        let mut after = before.clone();
+        after["size"] = serde_json::json!(PAYLOAD.len().to_string());
+
+        tokio::time::timeout(StdDuration::from_secs(10), async {
+            let guidance = runtime.backend_error_guidance();
+            let listing = serde_json::json!({"files": [before.clone()]}).to_string();
+            let (entries, _) = tokio::join!(
+                runtime.read_directory_entries(&location.path, true, None, &guidance),
+                drive_exchange(&listener, "GET", "/drive/v3/files", "", listing.as_bytes()),
+            );
+            assert_eq!(entries.unwrap()[0].object_ref.key.stable_id.0, "listed-id");
+
+            let transfer = Arc::clone(&runtime).apply_pending_item(
+                JobId(9_001_001),
+                0,
+                PendingFileItem {
+                    source: source_ref,
+                    destination_path: destination.clone(),
+                    installed_path: None,
+                    undoable: true,
+                },
+                is_move,
+                ConflictResolution::Overwrite,
+                0,
+            );
+            let server = async {
+                let before = before.to_string();
+                drive_exchange(&listener, "GET", FILE, "", before.as_bytes()).await;
+                let root_metadata = serde_json::json!({
+                    "id": "canonical-root", "name": "My Drive",
+                    "mimeType": "application/vnd.google-apps.folder",
+                })
+                .to_string();
+                drive_exchange(
+                    &listener,
+                    "GET",
+                    "/drive/v3/files/root",
+                    "",
+                    root_metadata.as_bytes(),
+                )
+                .await;
+                drive_exchange(&listener, "GET", FILE, "", before.as_bytes()).await;
+
+                let session = format!("{UPLOAD}?upload_id=synthetic");
+                let location = format!("Location: http://{addr}{session}\r\n");
+                assert_eq!(
+                    drive_exchange(&listener, "PATCH", UPLOAD, &location, b"").await,
+                    b"{}"
+                );
+                let metadata = after.to_string();
+                let stored =
+                    drive_exchange(&listener, "PUT", &session, "", metadata.as_bytes()).await;
+                assert_eq!(stored, PAYLOAD);
+                if is_move {
+                    // Verify by reading the newly written object back by the same Drive ID.
+                    for _ in 0..2 {
+                        drive_exchange(&listener, "GET", FILE, "", metadata.as_bytes()).await;
+                    }
+                    drive_exchange(
+                        &listener,
+                        "GET",
+                        &format!("{FILE}?alt=media"),
+                        "Content-Type: application/octet-stream\r\n",
+                        &stored,
+                    )
+                    .await;
+                }
+                Ok(())
+            };
+            let (result, ()) = tokio::try_join!(transfer, server).unwrap();
+            assert_eq!(result.bytes_completed, PAYLOAD.len() as u64);
+            assert_eq!(result.installed_path.as_deref(), Some(destination.as_str()));
+        })
+        .await
+        .expect("loopback Drive transfer completed");
+
+        if is_move {
+            assert!(!source.exists());
+        } else {
+            assert_eq!(std::fs::read(source).unwrap(), PAYLOAD);
+        }
+    }
+}
+
+/// Serve one request and return its body. A path with no query only pins the endpoint.
+async fn drive_exchange(
+    listener: &tokio::net::TcpListener,
+    method: &str,
+    route: &str,
+    extra_headers: &str,
+    response: &[u8],
+) -> Vec<u8> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+    let mut line = String::new();
+    socket.read_line(&mut line).await.unwrap();
+    let mut parts = line.split_whitespace();
+    assert_eq!(parts.next(), Some(method));
+    let target = parts.next().unwrap();
+    if route.contains('?') {
+        assert_eq!(target, route);
+    } else {
+        assert_eq!(target.split('?').next(), Some(route));
+    }
+    let mut length = 0;
+    loop {
+        line.clear();
+        assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+        let (header, value) = line.split_once(':').unwrap();
+        if header.eq_ignore_ascii_case("content-length") {
+            length = value.trim().parse().unwrap();
+        }
+    }
+    let mut body = vec![0; length];
+    socket.read_exact(&mut body).await.unwrap();
+    let headers = format!(
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n{extra_headers}\r\n",
+        response.len()
+    );
+    socket
+        .get_mut()
+        .write_all(headers.as_bytes())
+        .await
+        .unwrap();
+    socket.get_mut().write_all(response).await.unwrap();
+    body
+}
