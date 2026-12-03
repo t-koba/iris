@@ -11,6 +11,11 @@ pub(super) struct RemotePaths {
     listing_tokens: HashMap<StableId, Arc<()>>,
 }
 
+pub(super) enum EmptyListingCache {
+    Allow,
+    Bypass,
+}
+
 /// Only the latest listing of a parent can publish an authoritative child set.
 pub(super) struct RemoteListing<'a> {
     runtime: &'a AppRuntime,
@@ -19,7 +24,12 @@ pub(super) struct RemoteListing<'a> {
 }
 
 impl<'a> RemoteListing<'a> {
-    pub(super) fn begin(runtime: &'a AppRuntime, dir: &'a ObjectRef, path: &str) -> Option<Self> {
+    pub(super) fn begin(
+        runtime: &'a AppRuntime,
+        dir: &'a ObjectRef,
+        path: &str,
+        empty_cache: EmptyListingCache,
+    ) -> Option<Self> {
         let ObjectKey {
             backend_id,
             stable_id,
@@ -29,7 +39,8 @@ impl<'a> RemoteListing<'a> {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let paths = known.entry(backend_id.clone()).or_default();
-        if paths.is_complete(stable_id)
+        if matches!(empty_cache, EmptyListingCache::Allow)
+            && paths.is_complete(stable_id)
             && !paths.by_parent.contains_key(stable_id)
             && runtime.negative_cache_contains(
                 backend_id,

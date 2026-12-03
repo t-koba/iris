@@ -1,4 +1,4 @@
-use super::*;
+use super::{remote_paths::EmptyListingCache, *};
 use crate::state::{local_breadcrumbs, BreadcrumbSegment, DirectoryTarget};
 use iris_backends::localfs::adapter::metadata_result;
 use tokio::task::JoinSet;
@@ -404,7 +404,9 @@ impl AppRuntime {
         limit: Option<usize>,
         guidance: &BackendErrorGuidance,
     ) -> Result<Vec<iris_core_domain::types::list::ListEntry>, String> {
-        let dir = self.resolve_typed_remote_directory(path, guidance).await?;
+        let dir = self
+            .resolve_remote_directory_path(path, guidance, false)
+            .await?;
         self.read_directory_object(&dir, show_hidden, limit, guidance)
             .await
     }
@@ -422,11 +424,21 @@ impl AppRuntime {
         Ok(object)
     }
 
-    /// Resolve typed navigation using only identities from complete sibling listings.
+    /// Resolve typed navigation using fresh, complete listings of the exact parents.
     pub(crate) async fn resolve_typed_remote_directory(
         &self,
         path: &str,
         guidance: &BackendErrorGuidance,
+    ) -> Result<ObjectRef, String> {
+        self.resolve_remote_directory_path(path, guidance, true)
+            .await
+    }
+
+    async fn resolve_remote_directory_path(
+        &self,
+        path: &str,
+        guidance: &BackendErrorGuidance,
+        refresh_ancestors: bool,
     ) -> Result<ObjectRef, String> {
         let (backend_id, relative) = self
             .parse_virtual_display_path(path)
@@ -465,15 +477,20 @@ impl AppRuntime {
             .filter(|prefix| !prefix.is_empty())
         {
             let parent = &dir.key.stable_id;
-            let complete = self
-                .known_remote_paths
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .get(&backend_id)
-                .is_some_and(|paths| paths.is_complete(parent));
-            if !complete {
-                self.read_directory_object(&dir, true, None, guidance)
+            if refresh_ancestors {
+                self.list_directory_object(&dir, true, None, guidance, EmptyListingCache::Bypass)
                     .await?;
+            } else {
+                let complete = self
+                    .known_remote_paths
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .get(&backend_id)
+                    .is_some_and(|paths| paths.is_complete(parent));
+                if !complete {
+                    self.read_directory_object(&dir, true, None, guidance)
+                        .await?;
+                }
             }
             let known = self
                 .known_remote_paths
@@ -516,6 +533,24 @@ impl AppRuntime {
         limit: Option<usize>,
         guidance: &BackendErrorGuidance,
     ) -> Result<Vec<iris_core_domain::types::list::ListEntry>, String> {
+        self.list_directory_object(
+            object,
+            show_hidden,
+            limit,
+            guidance,
+            EmptyListingCache::Allow,
+        )
+        .await
+    }
+
+    async fn list_directory_object(
+        &self,
+        object: &ObjectRef,
+        show_hidden: bool,
+        limit: Option<usize>,
+        guidance: &BackendErrorGuidance,
+        empty_cache: EmptyListingCache,
+    ) -> Result<Vec<iris_core_domain::types::list::ListEntry>, String> {
         object
             .ensure_operable()
             .map_err(|error| error.to_string())?;
@@ -538,7 +573,8 @@ impl AppRuntime {
             display_path: relative,
             ..object.clone()
         };
-        let Some(listing) = remote_paths::RemoteListing::begin(self, &dir, path) else {
+        let Some(listing) = remote_paths::RemoteListing::begin(self, &dir, path, empty_cache)
+        else {
             return Ok(Vec::new());
         };
         let mut snapshot_write = self.begin_directory_snapshot(backend_id, stable_id);

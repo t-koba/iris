@@ -21,6 +21,7 @@ enum RootListing {
     #[default]
     Both,
     SurvivorOnly,
+    EmptySurvivor,
     Paused(Arc<tokio::sync::Notify>),
     FailSecondPage,
     Renamed,
@@ -70,7 +71,8 @@ impl BackendAdapter for DuplicateFolders {
                 let listing = self.0.lock().unwrap().clone();
                 match (listing, cursor.is_some()) {
                     (RootListing::Both, false) => (&[("a", "same")], true),
-                    (RootListing::Both, true) | (RootListing::SurvivorOnly, false) => {
+                    (RootListing::Both, true)
+                    | (RootListing::SurvivorOnly | RootListing::EmptySurvivor, false) => {
                         (&[("b", "same")], false)
                     }
                     (RootListing::Paused(resume), false) => {
@@ -90,6 +92,7 @@ impl BackendAdapter for DuplicateFolders {
                 }
             }
             "a" => (&[("a-child", "leaf")], false),
+            "b" if matches!(*self.0.lock().unwrap(), RootListing::EmptySurvivor) => (&[], false),
             "b" => (&[("b-child", "leaf")], false),
             "a-child" => (&[("a-grandchild", "deep")], false),
             "a-grandchild" | "b-child" => (&[], false),
@@ -352,6 +355,88 @@ async fn typed_deep_link_rejects_ambiguous_missing_and_failed_listings() {
             .await
             .unwrap_err();
         assert_eq!(error, expected.unwrap_or(&guidance.permission));
+    }
+}
+
+#[tokio::test]
+async fn typed_retry_finds_a_child_added_to_an_empty_parent() {
+    let runtime = app_runtime();
+    let adapter = Arc::new(DuplicateFolders(Mutex::new(RootListing::EmptySurvivor)));
+    let root = adapter.register_as(runtime, "test-typed-retry-empty-parent");
+    let path = root.join("same/leaf").to_string_lossy().into_owned();
+    let mut state = AppState::default();
+
+    dispatch(
+        &mut state,
+        Message::Pane(1, PaneMessage::NavigateToPath(path.clone())),
+    )
+    .await;
+    assert_eq!(
+        state.pane(1).directory_target(),
+        DirectoryTarget::Path(path)
+    );
+    assert_eq!(
+        state.pane(1).load_state,
+        PaneLoadState::Failed {
+            message: "Remote path not found: same/leaf".into(),
+        }
+    );
+
+    *adapter.0.lock().unwrap() = RootListing::SurvivorOnly;
+    dispatch(&mut state, Message::Pane(1, PaneMessage::RetryDirectory)).await;
+    let DirectoryTarget::Object(dir) = state.pane(1).directory_target() else {
+        panic!("retry did not resolve the exact directory");
+    };
+    assert_eq!(dir.key.stable_id.0, "b-child");
+    assert_eq!(state.pane(1).load_state, PaneLoadState::Loaded);
+}
+
+#[tokio::test]
+async fn typed_retry_finds_a_child_added_to_an_empty_root() {
+    let runtime = app_runtime();
+    let adapter = Arc::new(DuplicateFolders(Mutex::new(RootListing::Empty)));
+    let root = adapter.register_as(runtime, "test-typed-retry-empty-root");
+    let path = root.join("same/leaf").to_string_lossy().into_owned();
+    let mut state = AppState::default();
+
+    dispatch(
+        &mut state,
+        Message::Pane(1, PaneMessage::NavigateToPath(path.clone())),
+    )
+    .await;
+    assert!(state.pane(1).load_state.error_message().is_some());
+
+    *adapter.0.lock().unwrap() = RootListing::SurvivorOnly;
+    dispatch(&mut state, Message::Pane(1, PaneMessage::RetryDirectory)).await;
+    let DirectoryTarget::Object(dir) = state.pane(1).directory_target() else {
+        panic!("retry did not resolve the exact directory");
+    };
+    assert_eq!(dir.key.stable_id.0, "b-child");
+    assert_eq!(state.pane(1).load_state, PaneLoadState::Loaded);
+}
+
+#[tokio::test]
+async fn typed_resolution_rejects_a_cached_name_that_becomes_ambiguous_or_renamed() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = AppRuntime::initialize_in(temp.path());
+    let adapter = Arc::new(DuplicateFolders::default());
+    let root = adapter.register(&runtime);
+    let path = root.join("same/leaf");
+    let guidance = runtime.backend_error_guidance();
+    let resolve = || runtime.resolve_typed_remote_directory(path.to_str().unwrap(), &guidance);
+
+    for (listing, error) in [
+        (
+            RootListing::Both,
+            "Ambiguous remote path: same. Select the intended item from its listing.",
+        ),
+        (RootListing::Renamed, "Remote path not found: same"),
+    ] {
+        *adapter.0.lock().unwrap() = RootListing::SurvivorOnly;
+        assert_eq!(resolve().await.unwrap().key.stable_id.0, "b-child");
+
+        *adapter.0.lock().unwrap() = listing;
+        assert_eq!(resolve().await.unwrap_err(), error);
     }
 }
 
