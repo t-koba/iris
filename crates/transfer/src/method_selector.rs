@@ -154,21 +154,26 @@ pub fn select_copy_method(
     CopyMethod::ClientRelayCopy
 }
 
-/// Preference: RenameMove, then server-side copy + verify + delete, then relay copy + verify + delete.
+/// Prefer same-backend rename. Otherwise the source must support permanent deletion;
+/// prefer server-side copy + verify + delete over relay copy + verify + delete.
 pub fn select_move_method(
     src_capabilities: &CapabilitySet,
     _dst_capabilities: &CapabilitySet,
     same_backend: bool,
-) -> MoveMethod {
+) -> Option<MoveMethod> {
     if same_backend && src_capabilities.can_rename {
-        return MoveMethod::RenameMove;
+        return Some(MoveMethod::RenameMove);
+    }
+
+    if !src_capabilities.can_permanently_delete {
+        return None;
     }
 
     if same_backend && src_capabilities.can_server_side_copy {
-        return MoveMethod::ServerSideCopyThenDelete;
+        return Some(MoveMethod::ServerSideCopyThenDelete);
     }
 
-    MoveMethod::ClientRelayThenDelete
+    Some(MoveMethod::ClientRelayThenDelete)
 }
 
 #[cfg(test)]
@@ -201,6 +206,7 @@ mod tests {
             can_clone: true,
             can_provide_progress: true,
             can_verify_by_checksum: true,
+            can_permanently_delete: true,
             can_trash: true,
             ..CapabilitySet::default()
         }
@@ -211,6 +217,7 @@ mod tests {
             can_range_read: true,
             can_server_side_copy: true,
             can_verify_by_checksum: true,
+            can_permanently_delete: true,
             can_etag: true,
             ..CapabilitySet::default()
         }
@@ -237,23 +244,40 @@ mod tests {
     }
 
     #[test]
-    fn test_local_same_backend_move_selects_rename() {
-        let caps = local_caps();
-        let method = select_move_method(&caps, &caps, true);
-        assert_eq!(method, MoveMethod::RenameMove);
+    fn same_backend_rename_does_not_require_permanent_delete() {
+        let source = CapabilitySet {
+            can_rename: true,
+            ..CapabilitySet::default()
+        };
+        assert_eq!(
+            select_move_method(&source, &source, true),
+            Some(MoveMethod::RenameMove)
+        );
+        assert_eq!(select_move_method(&source, &local_caps(), false), None);
     }
 
     #[test]
     fn test_s3_same_backend_move_selects_server_side() {
         let caps = s3_caps();
         let method = select_move_method(&caps, &caps, true);
-        assert_eq!(method, MoveMethod::ServerSideCopyThenDelete);
+        assert_eq!(method, Some(MoveMethod::ServerSideCopyThenDelete));
     }
 
     #[test]
     fn test_cross_backend_move_selects_relay() {
         let method = select_move_method(&local_caps(), &s3_caps(), false);
-        assert_eq!(method, MoveMethod::ClientRelayThenDelete);
+        assert_eq!(method, Some(MoveMethod::ClientRelayThenDelete));
+    }
+
+    #[test]
+    fn moves_without_rename_require_permanent_delete_on_the_source() {
+        let source = CapabilitySet {
+            can_server_side_copy: true,
+            can_trash: true,
+            ..CapabilitySet::default()
+        };
+        assert_eq!(select_move_method(&source, &source, true), None);
+        assert_eq!(select_move_method(&source, &local_caps(), false), None);
     }
 
     #[test]

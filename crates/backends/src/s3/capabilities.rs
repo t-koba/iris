@@ -10,6 +10,7 @@ pub fn s3_capabilities() -> CapabilitySet {
         can_server_side_copy: true,
         can_provide_progress: false, // CopyObject reports no progress
         can_verify_by_checksum: true,
+        can_permanently_delete: true,
         can_trash: false,
         can_etag: true,
     }

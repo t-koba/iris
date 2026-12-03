@@ -10,6 +10,7 @@ pub fn localfs_capabilities(can_clone: bool) -> CapabilitySet {
         can_server_side_copy: false,
         can_provide_progress: true,
         can_verify_by_checksum: true,
+        can_permanently_delete: true,
         can_trash: true,
         can_etag: false,
     }

@@ -634,6 +634,7 @@ impl BackendAdapter for PCloudAdapter {
             can_rename: true,
             can_server_side_copy: true,
             can_verify_by_checksum: true,
+            can_permanently_delete: true,
             can_etag: true,
             ..CapabilitySet::default()
         }

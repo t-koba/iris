@@ -46,6 +46,25 @@ struct TransferExecutionContext<'a> {
     guidance: &'a BackendErrorGuidance,
 }
 
+impl TransferExecutionContext<'_> {
+    fn require_move_method(
+        &self,
+        source: &ResolvedBackend,
+        destination: &ResolvedBackend,
+        same_backend: bool,
+    ) -> Result<MoveMethod, String> {
+        select_move_method(
+            &source.adapter.capabilities(),
+            &destination.adapter.capabilities(),
+            same_backend,
+        )
+        .ok_or_else(|| {
+            self.guidance
+                .format_backend(BackendError::Unsupported { operation: "move" })
+        })
+    }
+}
+
 /// Tracks the strongest destination-write knowledge reached by one item. The state only
 /// advances, so a cancellation can never downgrade a write that may already have happened.
 #[derive(Clone, Default)]
@@ -668,13 +687,8 @@ impl AppRuntime {
                 is_high_risk_path(&src_resolved, &dst_resolved, src_path, destination);
 
             if is_move
-                && same_backend
                 && matches!(
-                    select_move_method(
-                        &src_resolved.adapter.capabilities(),
-                        &dst_resolved.adapter.capabilities(),
-                        true,
-                    ),
+                    context.require_move_method(&src_resolved, &dst_resolved, same_backend)?,
                     MoveMethod::RenameMove
                 )
             {
@@ -816,11 +830,7 @@ impl AppRuntime {
         };
 
         if is_move {
-            match select_move_method(
-                &src_resolved.adapter.capabilities(),
-                &dst_resolved.adapter.capabilities(),
-                same_backend,
-            ) {
+            match context.require_move_method(&src_resolved, &dst_resolved, same_backend)? {
                 MoveMethod::RenameMove => {
                     self.rename_move(
                         &src_resolved,
@@ -1245,6 +1255,13 @@ async fn remove_symlink(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use iris_core_domain::types::{
+        capability::CapabilitySet,
+        list::{ListCursor, ListPage},
+        operation::OperationTicket,
+        read_handle::ReadHandle,
+        session::BackendSession,
+    };
 
     static CANCEL_ON_WRITE: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
 
@@ -1629,6 +1646,184 @@ pub(crate) mod tests {
             parent_stable_id: None,
             display_path: path.to_string_lossy().into_owned(),
         }
+    }
+
+    const READ_ONLY_BYTES: &[u8] = b"\x00\xff\x80\x01";
+
+    struct ReadOnlySource;
+
+    #[async_trait::async_trait]
+    impl BackendAdapter for ReadOnlySource {
+        async fn connect(&self) -> Result<BackendSession, BackendError> {
+            unreachable!("synthetic backend is registered directly")
+        }
+
+        async fn list_names(
+            &self,
+            _: &ObjectRef,
+            _: Option<ListCursor>,
+        ) -> Result<ListPage, BackendError> {
+            Ok(ListPage {
+                entries: Vec::new(),
+                next_cursor: None,
+            })
+        }
+
+        async fn stat(&self, object: &ObjectRef) -> Result<MetadataResult, BackendError> {
+            self.get_metadata(object, MetadataLevel::L1).await
+        }
+
+        async fn read(
+            &self,
+            _: &ObjectRef,
+            range: Option<ByteRange>,
+        ) -> Result<ReadHandle, BackendError> {
+            assert!(range.is_none(), "the binary fixture fits a single read");
+            Ok(ReadHandle {
+                stream: Box::pin(READ_ONLY_BYTES),
+                content_length: Some(READ_ONLY_BYTES.len() as u64),
+                content_range: None,
+            })
+        }
+
+        async fn write_object(
+            &self,
+            _: &ObjectRef,
+            _: Vec<u8>,
+            _: ConflictResolution,
+        ) -> Result<OperationTicket, BackendError> {
+            unreachable!("fixture is only used as a source")
+        }
+
+        async fn mkdir(&self, _: &ObjectRef, _: &str) -> Result<ObjectRef, BackendError> {
+            unreachable!("fixture is only used as a source")
+        }
+
+        async fn copy(
+            &self,
+            _: &ObjectRef,
+            _: &ObjectRef,
+            _: CopyOptions,
+        ) -> Result<OperationTicket, BackendError> {
+            unreachable!("fixture does not support server-side copy")
+        }
+
+        async fn move_object(
+            &self,
+            _: &ObjectRef,
+            _: &ObjectRef,
+            _: MoveOptions,
+        ) -> Result<OperationTicket, BackendError> {
+            unreachable!("fixture does not support rename")
+        }
+
+        async fn delete(
+            &self,
+            _: &ObjectRef,
+            _: DeleteMode,
+        ) -> Result<OperationTicket, BackendError> {
+            Err(BackendError::Unsupported {
+                operation: "delete",
+            })
+        }
+
+        async fn get_metadata(
+            &self,
+            object: &ObjectRef,
+            level: MetadataLevel,
+        ) -> Result<MetadataResult, BackendError> {
+            let is_dir = object.key.stable_id.0.starts_with("folder:");
+            Ok(MetadataResult {
+                level,
+                is_dir,
+                size: (!is_dir).then_some(READ_ONLY_BYTES.len() as u64),
+                mtime: None,
+                ctime: None,
+                content_type: None,
+                etag: None,
+            })
+        }
+
+        async fn get_stable_id(&self, object: &ObjectRef) -> Result<StableId, BackendError> {
+            Ok(object.key.stable_id.clone())
+        }
+
+        fn capabilities(&self) -> CapabilitySet {
+            CapabilitySet::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_source_moves_are_rejected_before_destination_mutation() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
+        let backend_id = BackendId("test-read-only".into());
+        let root = virtual_root_path(&backend_id);
+        let root_stable_id = StableId("root".into());
+        runtime
+            .registry
+            .lock()
+            .unwrap()
+            .register(backend_id.clone(), Arc::new(ReadOnlySource));
+        runtime
+            .registered_backends
+            .lock()
+            .unwrap()
+            .push(RegisteredBackend {
+                drive_oauth: None,
+                drive_token_revoker: None,
+                backend_id: backend_id.clone(),
+                root_path: root.clone(),
+                kind: VolumeKind::OtherNetwork,
+                display_name: "Read-only test source".into(),
+                root_stable_id: root_stable_id.clone(),
+            });
+
+        let apply = |job, name: &str, stable_id: &str, destination: &Path, is_move| {
+            Arc::clone(&runtime).apply_pending_item(
+                JobId(job),
+                0,
+                PendingFileItem {
+                    source: ObjectRef {
+                        key: ObjectKey {
+                            backend_id: backend_id.clone(),
+                            stable_id: StableId(stable_id.into()),
+                        },
+                        display_path: root.join(name).to_string_lossy().into_owned(),
+                        parent_stable_id: Some(root_stable_id.clone()),
+                        local_path_is_lossy: false,
+                    },
+                    destination_path: destination.to_string_lossy().into_owned(),
+                    installed_path: None,
+                    undoable: true,
+                },
+                is_move,
+                ConflictResolution::Overwrite,
+                0,
+            )
+        };
+        let unsupported =
+            TransferFailure::Error(runtime.backend_error_guidance().unsupported.clone());
+        let file = temp.path().join("target.bin");
+        let original = b"\x80\x00original\xfe";
+        std::fs::write(&file, original).unwrap();
+        let error = apply(1, "source.bin", "file", &file, true)
+            .await
+            .expect_err("source cannot be permanently deleted");
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        assert_eq!(error, unsupported);
+
+        let folder = temp.path().join("target-folder");
+        let error = apply(2, "source-folder", "folder:source", &folder, true)
+            .await
+            .expect_err("source folder cannot be permanently deleted");
+        assert!(!folder.exists());
+        assert_eq!(error, unsupported);
+
+        apply(3, "source.bin", "file", &file, false)
+            .await
+            .expect("copy does not require source deletion");
+        assert_eq!(std::fs::read(&file).unwrap(), READ_ONLY_BYTES);
     }
 
     async fn assert_rejected_without_writes(source: &Path, destination: &Path) {

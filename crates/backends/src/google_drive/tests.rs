@@ -698,6 +698,7 @@ async fn adapter_leaves_chunked_media_length_unknown() {
 async fn adapter_reports_the_served_range_and_length() {
     let (adapter, listener) = adapter_loopback().await;
     assert!(adapter.capabilities().can_range_read);
+    assert!(!adapter.capabilities().can_permanently_delete);
     let target = object("file-id", "test.bin");
     for (length, request, headers, body) in [
         (

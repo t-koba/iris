@@ -734,6 +734,7 @@ impl BackendAdapter for WebDavAdapter {
             can_range_read: flags & RANGE != 0,
             can_rename: flags & MOVE != 0,
             can_server_side_copy: flags & COPY != 0,
+            can_permanently_delete: true,
             can_etag: flags & ETAG != 0,
             ..CapabilitySet::default()
         }

@@ -313,6 +313,7 @@ impl BackendAdapter for GoogleDriveAdapter {
     fn capabilities(&self) -> CapabilitySet {
         CapabilitySet {
             can_range_read: true,
+            can_permanently_delete: false,
             ..CapabilitySet::default()
         }
     }
