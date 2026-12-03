@@ -286,6 +286,7 @@ pub(crate) struct ChunkedRangeWriteRequest<'a> {
     pub(crate) src: ObjectRef,
     pub(crate) dst_backend: &'a dyn BackendAdapter,
     pub(crate) dst: &'a ObjectRef,
+    pub(crate) on_conflict: ConflictResolution,
     pub(crate) total_len: u64,
     pub(crate) source_identity: Option<String>,
     pub(crate) requested_in_flight: usize,
@@ -301,6 +302,7 @@ pub(crate) struct MultipartCopyRequest<'a> {
     pub(crate) src: ObjectRef,
     pub(crate) dst_backend: &'a dyn BackendAdapter,
     pub(crate) dst: &'a ObjectRef,
+    pub(crate) on_conflict: ConflictResolution,
     pub(crate) total_len: u64,
     pub(crate) part_size: u64,
     pub(crate) source_identity: Option<String>,
@@ -310,6 +312,17 @@ pub(crate) struct MultipartCopyRequest<'a> {
     pub(crate) entry_index: u64,
     pub(crate) progress_tx: &'a watch::Sender<ProgressInfo>,
     pub(crate) retry: ChunkRetryControls,
+}
+
+// These sessions finish at a caller-selected destination. Neither completion API
+// can report an alternate final object for verification or source deletion.
+fn require_exact_chunked_destination(on_conflict: &ConflictResolution) -> Result<(), BackendError> {
+    if matches!(on_conflict, ConflictResolution::Rename) {
+        return Err(BackendError::Unsupported {
+            operation: "automatic rename in chunked relay; select the destination first",
+        });
+    }
+    Ok(())
 }
 
 struct MultipartJournal<'a> {
@@ -329,6 +342,7 @@ pub(crate) async fn copy_chunked_to_multipart(
         src,
         dst_backend,
         dst,
+        on_conflict,
         total_len,
         part_size,
         source_identity,
@@ -339,6 +353,7 @@ pub(crate) async fn copy_chunked_to_multipart(
         progress_tx,
         retry,
     } = request;
+    require_exact_chunked_destination(&on_conflict)?;
     let plan = plan_chunked_transfer(total_len, part_size, requested_in_flight);
     let _request_budget = request_budget(plan.max_in_flight).await?;
     if plan.ranges.len() > 10_000 {
@@ -373,6 +388,17 @@ pub(crate) async fn copy_chunked_to_multipart(
             object: dst.clone(),
         });
     }
+    if let Some(upload) = &persisted {
+        // The journal stores the multipart adapter's canonical destination key.
+        // Never resume a session for a different exact target under any policy.
+        if upload.destination_backend != dst.key.backend_id.0
+            || upload.destination_path != dst_backend.get_stable_id(dst).await?.0
+        {
+            return Err(BackendError::Conflict {
+                object: dst.clone(),
+            });
+        }
+    }
     let persisted_is_valid = persisted.as_ref().is_some_and(|upload| {
         upload.destination_backend == dst.key.backend_id.0
             && source_identity.is_some()
@@ -385,7 +411,8 @@ pub(crate) async fn copy_chunked_to_multipart(
         multipart_session_from_persisted(persisted.as_ref().expect("validated upload exists"))
     } else {
         let replacement =
-            create_and_persist_multipart_session(dst_backend, dst, &journal, &retry).await?;
+            create_and_persist_multipart_session(dst_backend, dst, &on_conflict, &journal, &retry)
+                .await?;
         if let Some(stale) = persisted.as_ref().map(multipart_session_from_persisted) {
             let _ = dst_backend.abort_multipart_upload(&stale).await;
         }
@@ -405,8 +432,8 @@ pub(crate) async fn copy_chunked_to_multipart(
             // Size alone cannot prove the destination holds our bytes: a
             // same-size competitor must never be mistaken for success.
             // Only byte-identical content recovers. A proven mismatch falls
-            // through to a fresh upload (which will conflict if the
-            // competitor remains); an unverifiable destination fails closed
+            // through to a fresh upload with the requested conflict policy;
+            // an unverifiable destination fails closed
             // with the original error so a move never deletes the source.
             match verified_destination_match(src_backend, &src, dst_backend, dst, total_len).await {
                 Ok(true) => {
@@ -419,8 +446,14 @@ pub(crate) async fn copy_chunked_to_multipart(
                 Err(_) => return Err(list_error),
             }
 
-            let replacement =
-                create_and_persist_multipart_session(dst_backend, dst, &journal, &retry).await?;
+            let replacement = create_and_persist_multipart_session(
+                dst_backend,
+                dst,
+                &on_conflict,
+                &journal,
+                &retry,
+            )
+            .await?;
             let _ = dst_backend.abort_multipart_upload(&session).await;
             session = replacement;
             Vec::new()
@@ -519,7 +552,7 @@ pub(crate) async fn copy_chunked_to_multipart(
     }
     let completion =
         retry_backend_operation(&retry.policy, retry.pause_rx, retry.cancel_token, || {
-            dst_backend.complete_multipart_upload(&session, parts.clone(), ConflictResolution::Fail)
+            dst_backend.complete_multipart_upload(&session, parts.clone(), on_conflict.clone())
         })
         .await;
     if let Err(error) = completion {
@@ -558,6 +591,7 @@ pub(crate) async fn copy_chunked_to_multipart(
 async fn create_and_persist_multipart_session(
     backend: &dyn BackendAdapter,
     dst: &ObjectRef,
+    on_conflict: &ConflictResolution,
     journal: &MultipartJournal<'_>,
     retry: &ChunkRetryControls,
 ) -> Result<MultipartUploadSession, BackendError> {
@@ -565,7 +599,7 @@ async fn create_and_persist_multipart_session(
         &retry.policy,
         retry.pause_rx.clone(),
         retry.cancel_token.clone(),
-        || backend.create_multipart_upload(dst, ConflictResolution::Fail),
+        || backend.create_multipart_upload(dst, on_conflict.clone()),
     )
     .await?;
     if let Err(error) = persist_multipart_session(journal, &session, false) {
@@ -727,6 +761,7 @@ pub(crate) async fn copy_chunked_with_range_writes(
         src,
         dst_backend,
         dst,
+        on_conflict,
         total_len,
         requested_in_flight,
         mut recorder,
@@ -736,6 +771,7 @@ pub(crate) async fn copy_chunked_with_range_writes(
         cancel_token,
         retry_policy,
     } = request;
+    require_exact_chunked_destination(&on_conflict)?;
     let plan = plan_chunked_transfer(total_len, CHUNKED_RANGE_CHUNK_BYTES, requested_in_flight);
     let _request_budget = request_budget(plan.max_in_flight).await?;
     let retry = ChunkRetryControls {
@@ -744,6 +780,11 @@ pub(crate) async fn copy_chunked_with_range_writes(
         cancel_token: cancel_token.clone(),
     };
     wait_for_resume_or_cancel(pause_rx.clone(), cancel_token.clone()).await?;
+    // Persistent range sessions only support no-replace installation. Use a
+    // fresh owned stage when the caller requests a different policy.
+    if !matches!(on_conflict, ConflictResolution::Fail) {
+        recorder = None;
+    }
     if source_identity.is_none() {
         if let Some(recorder) = &recorder {
             // No stable source version means no persisted ranges are reusable.
@@ -954,7 +995,7 @@ pub(crate) async fn copy_chunked_with_range_writes(
         staging
     } else {
         dst_backend
-            .begin_range_write(dst, total_len, ConflictResolution::Fail)
+            .begin_range_write(dst, total_len, on_conflict)
             .await?
     };
     let mut completed_bytes = plan

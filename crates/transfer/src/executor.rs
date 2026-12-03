@@ -236,7 +236,7 @@ impl Default for TransferControl {
 
 #[derive(Clone, Default)]
 pub struct MoveRelayOptions<'a> {
-    /// Conflict policy for a streaming destination write; defaults to no replacement.
+    /// Conflict policy for the destination write; defaults to no replacement.
     pub on_conflict: ConflictResolution,
     pub control: Option<&'a TransferControl>,
     pub resumable: Option<&'a ResumableTransferContext>,
@@ -257,7 +257,7 @@ pub struct ResumableTransferContext {
 
 #[derive(Clone, Default)]
 pub struct CopyRelayOptions<'a> {
-    /// Conflict policy for a streaming destination write; defaults to no replacement.
+    /// Conflict policy for the destination write; defaults to no replacement.
     pub on_conflict: ConflictResolution,
     pub control: Option<&'a TransferControl>,
     pub resumable: Option<&'a ResumableTransferContext>,
@@ -366,6 +366,7 @@ async fn relay_copy_data(
                 src: src.clone(),
                 dst_backend,
                 dst,
+                on_conflict: options.on_conflict,
                 total_len,
                 part_size,
                 source_identity: range_metadata.and_then(source_resume_identity),
@@ -412,6 +413,7 @@ async fn relay_copy_data(
                 src: src.clone(),
                 dst_backend,
                 dst,
+                on_conflict: options.on_conflict,
                 total_len: total_bytes,
                 source_identity: range_metadata.and_then(source_resume_identity),
                 requested_in_flight: max_in_flight,
@@ -776,7 +778,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_range_relay_cleans_partial_staging_without_touching_final() {
-        for outcome in ["failure", "cancel", "concurrent"] {
+        for outcome in ["read failure", "write failure", "cancel", "concurrent"] {
             let total_len = CHUNKED_RANGE_MIN_BYTES + 1;
             let root = tempdir().unwrap();
             let final_path = root.path().join("final");
@@ -785,7 +787,7 @@ mod tests {
                 std::fs::write(&final_path, &original).unwrap();
             }
             let control = TransferControl::new();
-            let mut source = MockBackend::new("source", false);
+            let mut source = MockBackend::new("remote-source", false);
             source.put("source", &vec![7; total_len as usize]);
             let (tx, _rx) = watch::channel(ProgressInfo::single_file(0, Some(total_len), false));
             let cancel = control.cancel_token();
@@ -799,11 +801,29 @@ mod tests {
                     progress.borrow().bytes_completed,
                     crate::chunked::CHUNKED_RANGE_CHUNK_BYTES
                 );
+                if outcome != "concurrent" {
+                    assert_eq!(std::fs::read(&path).unwrap(), competing);
+                }
                 match outcome {
-                    "failure" => {
+                    "read failure" => {
                         return Err(BackendError::Unsupported {
                             operation: "injected read failure",
                         })
+                    }
+                    "write failure" => {
+                        let stage_dir = std::fs::read_dir(path.parent().unwrap())
+                            .unwrap()
+                            .map(|entry| entry.unwrap().path())
+                            .find(|entry| entry.is_dir())
+                            .expect("owned range staging directory");
+                        // The next range must fail opening the existing stage, not
+                        // create a new one or fall back to writing the public file.
+                        let stage = std::fs::read_dir(stage_dir)
+                            .unwrap()
+                            .next()
+                            .unwrap()
+                            .unwrap();
+                        std::fs::remove_file(stage.path()).unwrap();
                     }
                     "cancel" => cancel.cancel(),
                     _ => {
@@ -823,9 +843,14 @@ mod tests {
             let dst = make_ref("local-dst", "final");
             let result = copy_chunked_with_range_writes(ChunkedRangeWriteRequest {
                 src_backend: &source,
-                src: make_ref("source", "source"),
+                src: make_ref("remote-source", "source"),
                 dst_backend: &destination,
                 dst: &dst,
+                on_conflict: if outcome == "concurrent" {
+                    ConflictResolution::Fail
+                } else {
+                    ConflictResolution::Overwrite
+                },
                 total_len,
                 source_identity: None,
                 requested_in_flight: 1,
@@ -836,10 +861,23 @@ mod tests {
                 retry_policy: RetryPolicy::default(),
             })
             .await;
-            if outcome == "concurrent" {
-                assert!(matches!(result, Err(BackendError::Conflict { .. })));
-            } else {
-                assert!(result.is_err());
+            match outcome {
+                "read failure" => assert!(matches!(
+                    result,
+                    Err(BackendError::Unsupported {
+                        operation: "injected read failure"
+                    })
+                )),
+                "write failure" => assert!(
+                    matches!(
+                        result,
+                        Err(BackendError::Internal(ref error))
+                            if error.downcast_ref::<std::io::Error>().is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                    ),
+                    "{result:?}"
+                ),
+                "concurrent" => assert!(matches!(result, Err(BackendError::Conflict { .. }))),
+                _ => assert!(result.is_err()),
             }
             assert_eq!(std::fs::read(final_path).unwrap(), original, "{outcome}");
             assert_eq!(
@@ -849,6 +887,48 @@ mod tests {
             );
             assert_eq!(tx.borrow().files_completed, 0);
         }
+    }
+
+    #[tokio::test]
+    async fn chunked_remote_to_local_overwrite_replaces_existing_file() {
+        let root = tempdir().unwrap();
+        let store_dir = tempdir().unwrap();
+        let total_len = CHUNKED_RANGE_MIN_BYTES + 1;
+        let final_path = root.path().join("final");
+        fs::write(&final_path, vec![0xa5; total_len as usize + 37])
+            .await
+            .unwrap();
+        let source = MockBackend::new("remote-source", false);
+        let payload: Vec<_> = (0..total_len).map(|i| (i % 251) as u8).collect();
+        source.put("source", &payload);
+        let destination = LocalFsAdapter::new(root.path().into(), BackendId("local-dst".into()));
+        let (tx, rx) = watch::channel(ProgressInfo::single_file(0, Some(total_len), false));
+        let resumable = ResumableTransferContext {
+            job_store: Arc::new(JobStore::open(&store_dir.path().join("jobs.sqlite3")).unwrap()),
+            job_id: JobId(1),
+            entry_index: 0,
+        };
+        let result = client_relay_copy(
+            &source,
+            &make_ref("remote-source", "source"),
+            &destination,
+            &make_ref("local-dst", "final"),
+            &tx,
+            CopyRelayOptions {
+                on_conflict: ConflictResolution::Overwrite,
+                resumable: Some(&resumable),
+                ..CopyRelayOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.bytes_transferred, total_len);
+        assert_eq!(rx.borrow().files_completed, 1);
+        let reads = source.read_ranges();
+        assert!(reads.len() > 1 && reads.iter().all(Option::is_some));
+        assert_eq!(fs::read(final_path).await.unwrap(), payload);
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
     }
 
     #[tokio::test]
@@ -1037,6 +1117,7 @@ mod tests {
         read_failures_remaining: Arc<AtomicU32>,
         short_reads_remaining: Arc<AtomicU32>,
         range_write_failures_remaining: Arc<AtomicU32>,
+        expect_overwrite: bool,
         multipart_uploads: MockMultipartUploads,
         multipart_next_id: Arc<AtomicU32>,
         multipart_successes_remaining: Arc<AtomicU32>,
@@ -1066,6 +1147,7 @@ mod tests {
                 read_failures_remaining: Arc::new(AtomicU32::new(0)),
                 short_reads_remaining: Arc::new(AtomicU32::new(0)),
                 range_write_failures_remaining: Arc::new(AtomicU32::new(0)),
+                expect_overwrite: false,
                 multipart_uploads: Arc::new(Mutex::new(HashMap::new())),
                 multipart_next_id: Arc::new(AtomicU32::new(1)),
                 multipart_successes_remaining: Arc::new(AtomicU32::new(u32::MAX)),
@@ -1336,8 +1418,11 @@ mod tests {
             dst: &ObjectRef,
             mut reader: Pin<Box<dyn AsyncRead + Send>>,
             _content_length: Option<u64>,
-            _on_conflict: ConflictResolution,
+            on_conflict: ConflictResolution,
         ) -> Result<WriteOutcome, BackendError> {
+            if self.expect_overwrite {
+                assert!(matches!(on_conflict, ConflictResolution::Overwrite));
+            }
             let mut data = Vec::new();
             reader
                 .read_to_end(&mut data)
@@ -1390,8 +1475,11 @@ mod tests {
         async fn create_multipart_upload(
             &self,
             dst: &ObjectRef,
-            _on_conflict: ConflictResolution,
+            on_conflict: ConflictResolution,
         ) -> Result<MultipartUploadSession, BackendError> {
+            if self.expect_overwrite {
+                assert!(matches!(on_conflict, ConflictResolution::Overwrite));
+            }
             let id = format!(
                 "upload-{}",
                 self.multipart_next_id.fetch_add(1, Ordering::Relaxed)
@@ -1639,7 +1727,11 @@ mod tests {
         }
 
         async fn get_stable_id(&self, object: &ObjectRef) -> Result<StableId, BackendError> {
-            Ok(object.key.stable_id.clone())
+            if self.multipart_part_size().is_some() {
+                Ok(StableId(object.display_path.clone()))
+            } else {
+                Ok(object.key.stable_id.clone())
+            }
         }
 
         fn capabilities(&self) -> CapabilitySet {
@@ -2126,6 +2218,7 @@ mod tests {
             src: make_ref("source", "source"),
             dst_backend: destination,
             dst,
+            on_conflict: ConflictResolution::Fail,
             total_len,
             source_identity: version.map(str::to_owned),
             requested_in_flight: 1,
@@ -2923,6 +3016,7 @@ mod tests {
                 src: make_ref("s3:source", "source.bin"),
                 dst_backend,
                 dst: &make_ref("s3-multipart:destination", "destination.bin"),
+                on_conflict: ConflictResolution::Fail,
                 total_len: 3,
                 part_size: 2,
                 source_identity: Some("source-etag".into()),
@@ -3186,6 +3280,113 @@ mod tests {
             assert!(src_backend.deleted_paths().is_empty());
             assert!(store.load_multipart_upload(&job_id, 0).unwrap().is_some());
             assert_eq!(dst_backend.multipart_uploads.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn local_relay_overwrites_s3_like_destination_across_multipart_threshold() {
+        let root = tempdir().unwrap();
+        let source = LocalFsAdapter::new(root.path().into(), BackendId("local-src".into()));
+        let src = make_ref("local-src", "source");
+        let mut destination = MockBackend::new("s3-multipart:destination", false);
+        destination.expect_overwrite = true;
+        let dst = make_ref("s3-multipart:destination", "destination.bin");
+        let other = make_ref("s3-multipart:destination", "other.bin");
+        destination.put(&other.display_path, b"unrelated destination");
+        let store = Arc::new(JobStore::open(&root.path().join("jobs.sqlite3")).unwrap());
+        let job_id = JobId(1);
+        store
+            .save_job(&PersistedJob {
+                id: job_id.clone(),
+                state: JobState::Running,
+                created_at: "2026-07-10T00:00:00Z".into(),
+                updated_at: "2026-07-10T00:00:00Z".into(),
+                description: "multipart overwrite".into(),
+                tasks: Vec::new(),
+            })
+            .unwrap();
+        let context = ResumableTransferContext {
+            job_store: Arc::clone(&store),
+            job_id,
+            entry_index: 0,
+        };
+        let retry = RetryPolicy {
+            max_retries: 0,
+            ..RetryPolicy::default()
+        };
+        let options = CopyRelayOptions {
+            on_conflict: ConflictResolution::Overwrite,
+            resumable: Some(&context),
+            retry_policy: Some(&retry),
+            ..CopyRelayOptions::default()
+        };
+        for total_len in [CHUNKED_RANGE_MIN_BYTES - 1, CHUNKED_RANGE_MIN_BYTES] {
+            let payload: Vec<_> = (0..total_len).map(|i| (i % 251) as u8).collect();
+            fs::write(root.path().join("source"), &payload)
+                .await
+                .unwrap();
+            let old = vec![0xa5; total_len as usize + 37];
+            destination.put(&dst.display_path, &old);
+            let (tx, rx) = watch::channel(ProgressInfo::single_file(0, Some(total_len), false));
+            let copy = |target, on_conflict| {
+                client_relay_copy(
+                    &source,
+                    &src,
+                    &destination,
+                    target,
+                    &tx,
+                    CopyRelayOptions {
+                        on_conflict,
+                        ..options.clone()
+                    },
+                )
+            };
+            let multipart = total_len == CHUNKED_RANGE_MIN_BYTES;
+            if multipart {
+                destination.fail_next_completes(1);
+                assert!(
+                    matches!(copy(&dst, ConflictResolution::Overwrite).await, Err(BackendError::Network(detail)) if detail.message == "injected multipart complete failure")
+                );
+                assert_eq!(rx.borrow().files_completed, 0);
+                assert_eq!(
+                    destination.get(&dst.display_path).as_deref(),
+                    Some(old.as_slice())
+                );
+                assert!(store
+                    .load_multipart_upload(&context.job_id, 0)
+                    .unwrap()
+                    .is_some());
+                assert_eq!(destination.created_multipart_uploads(), 1);
+
+                // Reusing the same journal entry must not let a copy to another
+                // exact key finish the pending overwrite at the original key.
+                for on_conflict in [ConflictResolution::Overwrite, ConflictResolution::Fail] {
+                    assert!(
+                        matches!(copy(&other, on_conflict).await, Err(BackendError::Conflict { object }) if object.display_path == other.display_path)
+                    );
+                }
+                assert_eq!(
+                    destination.get(&dst.display_path).as_deref(),
+                    Some(old.as_slice())
+                );
+            }
+            let result = copy(&dst, ConflictResolution::Overwrite).await.unwrap();
+            assert_eq!(result.bytes_transferred, total_len);
+            assert_eq!(rx.borrow().files_completed, 1);
+            assert_eq!(destination.get(&dst.display_path), Some(payload));
+            assert_eq!(
+                destination.get(&other.display_path).as_deref(),
+                Some(b"unrelated destination".as_slice())
+            );
+            assert_eq!(destination.stream_write_count(), 1);
+            assert_eq!(
+                destination.created_multipart_uploads(),
+                u32::from(multipart)
+            );
+            assert!(store
+                .load_multipart_upload(&context.job_id, 0)
+                .unwrap()
+                .is_none());
         }
     }
 
