@@ -23,6 +23,7 @@ use iris_search::filter::{GpsBounds, GpsFilter, RangeFilter};
 use iris_search::token::format_filter_tokens;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 const DOUBLE_CLICK_THRESHOLD_MS: u64 = 400;
@@ -139,6 +140,42 @@ pub fn handle_pane_message(
         PaneMessage::NavigateToBreadcrumb(index) => {
             if let Some(segment) = state.pane(pane_idx).breadcrumb_segments.get(index) {
                 return navigate_to_target(state, pane_idx, segment.target.clone());
+            }
+        }
+
+        PaneMessage::RemotePathResolved {
+            target,
+            request,
+            result,
+        } => {
+            let Some(pane) = state.pane_checked(pane_idx) else {
+                return Task::none();
+            };
+            if pane.directory_target() != target
+                || !pane
+                    .remote_path_request
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &request))
+            {
+                return Task::none();
+            }
+            let pane = state.pane_mut(pane_idx);
+            pane.remote_path_request = None;
+            match result {
+                Ok(object) => {
+                    let exact = DirectoryTarget::Object(Arc::new(object));
+                    if let Some(previous) = pane
+                        .history_index
+                        .checked_sub(1)
+                        .and_then(|index| pane.navigation_history.get_mut(index))
+                        .filter(|previous| **previous == target)
+                    {
+                        *previous = exact.clone();
+                    }
+                    pane.set_directory_target(exact);
+                    return load_current_directory(state, pane_idx);
+                }
+                Err(message) => pane.load_state = PaneLoadState::Failed { message },
             }
         }
 

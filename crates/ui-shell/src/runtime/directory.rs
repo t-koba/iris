@@ -404,11 +404,12 @@ impl AppRuntime {
         limit: Option<usize>,
         guidance: &BackendErrorGuidance,
     ) -> Result<Vec<iris_core_domain::types::list::ListEntry>, String> {
-        let dir = self.remote_directory_target(path)?;
+        let dir = self.resolve_typed_remote_directory(path, guidance).await?;
         self.read_directory_object(&dir, show_hidden, limit, guidance)
             .await
     }
 
+    #[cfg(test)]
     pub(crate) fn remote_directory_target(&self, path: &str) -> Result<ObjectRef, String> {
         let (backend_id, _) = self
             .parse_virtual_display_path(path)
@@ -419,6 +420,93 @@ impl AppRuntime {
         }
         object.display_path = path.to_owned();
         Ok(object)
+    }
+
+    /// Resolve typed navigation using only identities from complete sibling listings.
+    pub(crate) async fn resolve_typed_remote_directory(
+        &self,
+        path: &str,
+        guidance: &BackendErrorGuidance,
+    ) -> Result<ObjectRef, String> {
+        let (backend_id, relative) = self
+            .parse_virtual_display_path(path)
+            .ok_or_else(|| format!("{path} is not a virtual backend path"))?;
+        let disconnected = || format!("Backend is not connected: {backend_id}");
+        let root = self
+            .registered_backends
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .find(|backend| backend.backend_id == backend_id)
+            .map(|backend| backend.root_stable_id.clone())
+            .ok_or_else(disconnected)?;
+        if self
+            .registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&backend_id)
+            .is_none()
+        {
+            return Err(disconnected());
+        }
+        let mut dir = ObjectRef {
+            key: ObjectKey {
+                backend_id: backend_id.clone(),
+                stable_id: root.clone(),
+            },
+            parent_stable_id: None,
+            display_path: self.absolute_display_path(&backend_id, ""),
+            local_path_is_lossy: false,
+        };
+        for prefix in relative
+            .match_indices('/')
+            .map(|(end, _)| &relative[..end])
+            .chain(std::iter::once(relative.as_str()))
+            .filter(|prefix| !prefix.is_empty())
+        {
+            let parent = &dir.key.stable_id;
+            let complete = self
+                .known_remote_paths
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&backend_id)
+                .is_some_and(|paths| paths.is_complete(parent));
+            if !complete {
+                self.read_directory_object(&dir, true, None, guidance)
+                    .await?;
+            }
+            let known = self
+                .known_remote_paths
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let paths = known.get(&backend_id).ok_or_else(|| {
+                remote_paths::incomplete_listing(remote_paths::parent_path(prefix))
+            })?;
+            // Even a successful fetch may not have published an authoritative listing.
+            let child = paths
+                .unique_child(prefix, parent)?
+                .ok_or_else(|| format!("Remote path not found: {prefix}"))?;
+            dir.parent_stable_id = Some(std::mem::replace(&mut dir.key.stable_id, child.clone()));
+            dir.display_path = self.absolute_display_path(&backend_id, prefix);
+        }
+        if !relative.is_empty() {
+            // An earlier ancestor may have been invalidated while a deeper listing was in flight.
+            let known = self
+                .known_remote_paths
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let paths = known
+                .get(&backend_id)
+                .ok_or_else(|| remote_paths::incomplete_listing(""))?;
+            let matched = paths.lookup(&root, &relative)?;
+            if matched.id != Some(&dir.key.stable_id)
+                || Some(matched.parent) != dir.parent_stable_id.as_ref()
+            {
+                return Err(format!("Remote path changed while opening: {relative}"));
+            }
+        }
+        dir.display_path = path.to_owned();
+        Ok(dir)
     }
 
     pub(crate) async fn read_directory_object(

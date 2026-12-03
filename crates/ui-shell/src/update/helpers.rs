@@ -47,6 +47,7 @@ pub fn reset_directory_state(state: &mut AppState) {
 
 pub fn reset_pane_directory_state(state: &mut AppState, pane_idx: usize) {
     let pane = state.pane_mut(pane_idx);
+    pane.remote_path_request = None;
     pane.clear_entries();
     pane.metadata_hydration_inflight.clear();
     pane.selected_indices.clear();
@@ -129,35 +130,37 @@ pub(crate) fn load_history_target(
 
 pub(crate) fn load_current_directory(state: &mut AppState, pane_idx: usize) -> Task<Message> {
     let pane = state.pane_mut(pane_idx);
-    let mut target = pane.directory_target();
+    let target = pane.directory_target();
     if target.display_path().is_empty() {
         return Task::none();
     }
     pane.load_state = PaneLoadState::LoadingInitial;
+    let runtime = app_runtime();
+    pane.breadcrumb_segments = runtime.breadcrumbs_for_directory(&target);
     if let DirectoryTarget::Path(path) = &target {
-        if app_runtime().is_virtual_display_path(path) {
-            let resolved = app_runtime().remote_directory_target(path);
-            match resolved {
-                Ok(object) => {
-                    let exact = DirectoryTarget::Object(Arc::new(object));
-                    if let Some(previous) = pane
-                        .history_index
-                        .checked_sub(1)
-                        .and_then(|index| pane.navigation_history.get_mut(index))
-                        .filter(|previous| **previous == target)
-                    {
-                        *previous = exact.clone();
-                    }
-                    pane.set_directory_target(exact.clone());
-                    target = exact;
-                }
-                Err(message) => pane.load_state = PaneLoadState::Failed { message },
-            }
+        if runtime.is_virtual_display_path(path) {
+            let request = Arc::new(());
+            pane.remote_path_request = Some(request.clone());
+            let path = path.clone();
+            let guidance = runtime.backend_error_guidance();
+            return Task::perform(
+                async move {
+                    runtime
+                        .resolve_typed_remote_directory(&path, &guidance)
+                        .await
+                },
+                move |result| {
+                    Message::Pane(
+                        pane_idx,
+                        PaneMessage::RemotePathResolved {
+                            target,
+                            request,
+                            result,
+                        },
+                    )
+                },
+            );
         }
-    }
-    pane.breadcrumb_segments = app_runtime().breadcrumbs_for_directory(&target);
-    if !pane.load_state.is_loading() {
-        return Task::none();
     }
     load_pane_directory(pane_idx, target, state.show_hidden_files)
 }

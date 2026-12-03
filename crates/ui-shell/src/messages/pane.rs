@@ -2,6 +2,7 @@ use crate::state::{DirectoryTarget, EntryIndex, SortKey, ViewMode};
 use iris_core_domain::types::list::ListEntry;
 use iris_core_domain::types::metadata::MetadataResult;
 use iris_core_domain::types::object::ObjectRef;
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct EntryMetadataUpdate {
@@ -16,6 +17,11 @@ pub enum PaneMessage {
     NavigateToPath(String),
     RetryDirectory,
     NavigateToBreadcrumb(usize),
+    RemotePathResolved {
+        target: DirectoryTarget,
+        request: Arc<()>,
+        result: Result<ObjectRef, String>,
+    },
     DirectoryLoaded {
         target: DirectoryTarget,
         entries: Vec<ListEntry>,

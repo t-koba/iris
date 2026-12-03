@@ -140,6 +140,7 @@ impl PaneLoadState {
 pub struct PaneState {
     pub current_path: String,
     pub(super) current_directory_object: Option<Arc<ObjectRef>>,
+    pub(crate) remote_path_request: Option<Arc<()>>,
     pub entries: Vec<ListEntry>,
     pub load_state: PaneLoadState,
     pub navigation_history: Vec<DirectoryTarget>,
@@ -247,6 +248,7 @@ impl Default for PaneState {
         Self {
             current_path: String::new(),
             current_directory_object: None,
+            remote_path_request: None,
             entries: Vec::new(),
             load_state: PaneLoadState::Idle,
             navigation_history: Vec::new(),
@@ -341,6 +343,7 @@ impl PaneState {
     }
 
     pub fn set_directory_target(&mut self, target: DirectoryTarget) {
+        self.remote_path_request = None;
         self.current_path = target.display_path().to_owned();
         self.current_directory_object = match target {
             DirectoryTarget::Path(_) => None,

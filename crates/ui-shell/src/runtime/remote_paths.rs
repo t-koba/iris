@@ -338,7 +338,11 @@ impl RemotePaths {
         })
     }
 
-    fn unique_child(&self, path: &str, parent: &StableId) -> Result<Option<&StableId>, String> {
+    pub(super) fn unique_child(
+        &self,
+        path: &str,
+        parent: &StableId,
+    ) -> Result<Option<&StableId>, String> {
         if !self.is_complete(parent) {
             return Err(incomplete_listing(parent_path(path)));
         }

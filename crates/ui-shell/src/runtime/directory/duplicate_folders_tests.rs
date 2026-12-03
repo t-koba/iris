@@ -130,14 +130,16 @@ impl BackendAdapter for DuplicateFolders {
         name: &str,
     ) -> Result<Option<ObjectRef>, BackendError> {
         Ok(
-            (parent.key.stable_id.0 == "b" && name == "leaf").then(|| ObjectRef {
-                key: ObjectKey {
-                    backend_id: parent.key.backend_id.clone(),
-                    stable_id: StableId("b-child".into()),
-                },
-                display_path: format!("{}/{name}", parent.display_path),
-                parent_stable_id: Some(parent.key.stable_id.clone()),
-                local_path_is_lossy: false,
+            (parent.key.stable_id.0 == "b" && matches!(name, "leaf" | "absent")).then(|| {
+                ObjectRef {
+                    key: ObjectKey {
+                        backend_id: parent.key.backend_id.clone(),
+                        stable_id: StableId("b-child".into()),
+                    },
+                    display_path: format!("{}/{name}", parent.display_path),
+                    parent_stable_id: Some(parent.key.stable_id.clone()),
+                    local_path_is_lossy: false,
+                }
             }),
         )
     }
@@ -214,7 +216,9 @@ impl BackendAdapter for DuplicateFolders {
 }
 
 async fn collect(task: Task<Message>) -> Vec<Message> {
-    let mut stream = iced_runtime::task::into_stream(task).expect("directory task");
+    let Some(mut stream) = iced_runtime::task::into_stream(task) else {
+        return Vec::new();
+    };
     let mut messages = Vec::new();
     while let Some(action) = stream.next().await {
         if let iced_runtime::Action::Output(message) = action {
@@ -226,8 +230,156 @@ async fn collect(task: Task<Message>) -> Vec<Message> {
 
 async fn dispatch(state: &mut AppState, message: Message) {
     for result in collect(update(state, message)).await {
-        let _ = update(state, result);
+        let resolved = matches!(
+            result,
+            Message::Pane(_, PaneMessage::RemotePathResolved { .. })
+        );
+        let next = update(state, result);
+        if resolved {
+            for listing in collect(next).await {
+                let _ = update(state, listing);
+            }
+        }
     }
+}
+
+#[tokio::test]
+async fn typed_deep_link_loads_an_unvisited_folder_in_the_originating_pane() {
+    let runtime = app_runtime();
+    let root = Arc::new(DuplicateFolders(Mutex::new(RootListing::SurvivorOnly)))
+        .register_as(runtime, "test-typed-deep-link");
+    let (backend_id, _) = runtime.parse_virtual_path(&root).unwrap();
+    let path = root.join("same/leaf").to_string_lossy().into_owned();
+    let typed = DirectoryTarget::Path(path.clone());
+    let mut state = AppState::default();
+    let other = state.pane(0).directory_target();
+
+    let load = update(
+        &mut state,
+        Message::Pane(1, PaneMessage::NavigateToPath(path)),
+    );
+    assert_eq!(state.pane(1).directory_target(), typed);
+    assert_eq!(state.pane(1).load_state, PaneLoadState::LoadingInitial);
+    let is_resolution = |message: &Message| {
+        matches!(
+            message,
+            Message::Pane(1, PaneMessage::RemotePathResolved { .. })
+        )
+    };
+    let resolved = collect(load).await.into_iter().find(is_resolution).unwrap();
+
+    // A result for the previous tab must not bind the same typed path in a new tab.
+    state.open_tab(1);
+    let retry = update(&mut state, Message::Pane(1, PaneMessage::RetryDirectory));
+    let _ = update(&mut state, resolved);
+    assert_eq!(state.pane(1).directory_target(), typed);
+    assert_eq!(state.pane(1).navigation_history, [typed]);
+
+    let resolved = collect(retry)
+        .await
+        .into_iter()
+        .find(is_resolution)
+        .unwrap();
+    let listing = update(&mut state, resolved);
+    let target = state.pane(1).directory_target();
+    let DirectoryTarget::Object(dir) = &target else {
+        panic!("expected exact directory")
+    };
+    assert_eq!(dir.key.backend_id, backend_id);
+    assert_eq!(dir.key.stable_id.0, "b-child");
+    assert_eq!(dir.parent_stable_id, Some(StableId("b".into())));
+    assert_eq!(state.pane(1).navigation_history, [target]);
+    for result in collect(listing).await {
+        let _ = update(&mut state, result);
+    }
+    assert_eq!(state.pane(1).load_state, PaneLoadState::Loaded);
+    assert_eq!(state.pane(0).directory_target(), other);
+}
+
+#[tokio::test]
+async fn reset_ignores_an_in_flight_typed_path_resolution() {
+    let runtime = app_runtime();
+    let root = Arc::new(DuplicateFolders(Mutex::new(RootListing::SurvivorOnly)))
+        .register_as(runtime, "test-typed-reset");
+    let path = root.join("same/leaf").to_string_lossy().into_owned();
+    let target = DirectoryTarget::Path(path.clone());
+    let mut state = AppState::default();
+
+    let task = update(
+        &mut state,
+        Message::Pane(1, PaneMessage::NavigateToPath(path)),
+    );
+    let resolved = collect(task)
+        .await
+        .into_iter()
+        .find(|message| {
+            matches!(
+                message,
+                Message::Pane(1, PaneMessage::RemotePathResolved { .. })
+            )
+        })
+        .unwrap();
+    crate::update::helpers::reset_pane_directory_state(&mut state, 1);
+    let _ = update(&mut state, resolved);
+
+    assert_eq!(state.pane(1).directory_target(), target);
+    assert_eq!(state.pane(1).load_state, PaneLoadState::Idle);
+    assert!(state.pane(1).remote_path_request.is_none());
+}
+
+#[tokio::test]
+async fn typed_deep_link_rejects_ambiguous_missing_and_failed_listings() {
+    for (listing, relative, expected) in [
+        (
+            RootListing::Both,
+            "same/leaf",
+            Some("Ambiguous remote path: same. Select the intended item from its listing."),
+        ),
+        (
+            RootListing::SurvivorOnly,
+            "same/absent",
+            Some("Remote path not found: same/absent"),
+        ),
+        (RootListing::FailSecondPage, "same/leaf", None),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = AppRuntime::initialize_in(temp.path());
+        let root = Arc::new(DuplicateFolders(Mutex::new(listing))).register(&runtime);
+        let path = root.join(relative);
+        let guidance = runtime.backend_error_guidance();
+        let error = runtime
+            .resolve_typed_remote_directory(path.to_str().unwrap(), &guidance)
+            .await
+            .unwrap_err();
+        assert_eq!(error, expected.unwrap_or(&guidance.permission));
+    }
+}
+
+#[tokio::test]
+async fn typed_deep_link_rejects_a_fetch_that_did_not_publish_completeness() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = AppRuntime::initialize_in(temp.path());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let adapter = Arc::new(DuplicateFolders(Mutex::new(RootListing::Paused(
+        resume.clone(),
+    ))));
+    let root = adapter.register(&runtime);
+    let path = root.join("same/leaf");
+    let guidance = runtime.backend_error_guidance();
+    let mut walk =
+        Box::pin(runtime.resolve_typed_remote_directory(path.to_str().unwrap(), &guidance));
+    assert!(poll!(&mut walk).is_pending());
+
+    *adapter.0.lock().unwrap() = RootListing::Both;
+    runtime
+        .read_directory_entries(root.to_str().unwrap(), true, Some(1), &guidance)
+        .await
+        .unwrap();
+    resume.notify_one();
+    assert!(walk
+        .await
+        .unwrap_err()
+        .contains("Incomplete remote listing for the backend root"));
 }
 
 #[tokio::test]
@@ -284,14 +436,14 @@ async fn duplicate_folder_navigation_preserves_object_identity() {
             .await
             .unwrap_err()
             .contains("Ambiguous remote path"));
-        let _ = update(&mut state, msg(PaneMessage::NavigateToPath(path.clone())));
+        dispatch(&mut state, msg(PaneMessage::NavigateToPath(path.clone()))).await;
         assert!(state
             .pane(pane)
             .load_state
             .error_message()
             .unwrap()
             .contains("Ambiguous remote path"));
-        let _ = update(&mut state, Message::Refresh);
+        dispatch(&mut state, Message::Refresh).await;
         assert!(state
             .pane(pane)
             .load_state
