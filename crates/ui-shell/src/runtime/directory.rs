@@ -450,10 +450,9 @@ impl AppRuntime {
             display_path: relative,
             ..object.clone()
         };
-        let empty = NegativeCacheKind::EmptyDirectory(stable_id.clone());
-        if self.negative_cache_contains(backend_id, path, empty.clone()) {
+        let Some(listing) = remote_paths::RemoteListing::begin(self, &dir, path) else {
             return Ok(Vec::new());
-        }
+        };
         let mut snapshot_write = self.begin_directory_snapshot(backend_id, stable_id);
         let mut entries = Vec::new();
         let mut cursor = None;
@@ -537,19 +536,9 @@ impl AppRuntime {
 
         // A cursor reaching EOF, without a caller limit, is the only evidence of absence.
         if let Some(seen) = seen {
-            if let Some(paths) = self
-                .known_remote_paths
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .get_mut(backend_id)
-            {
-                paths.reconcile(&dir, &seen);
-            }
+            listing.complete(path, &seen);
         }
-
-        if listed_count == 0 {
-            self.remember_negative_path(backend_id, path, empty);
-        } else {
+        if listed_count != 0 {
             self.clear_negative_path(backend_id, path);
         }
         if let Some(write) = snapshot_write {
@@ -764,8 +753,8 @@ impl AppRuntime {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .get(&backend_id)
-                .and_then(|paths| paths.lookup(&resolved, &relative_path).ok().flatten())
-                .map(|(id, _)| id.clone())
+                .and_then(|paths| paths.lookup(&resolved.root_stable_id, &relative_path).ok())
+                .and_then(|matched| matched.id.cloned())
             {
                 return stable_id;
             }

@@ -7,6 +7,89 @@ pub(super) type RemoteChildren = HashSet<(String, StableId)>;
 pub(super) struct RemotePaths {
     by_path: HashMap<String, HashMap<StableId, StableId>>,
     by_parent: HashMap<StableId, RemoteChildren>,
+    complete_parents: HashSet<StableId>,
+    listing_tokens: HashMap<StableId, Arc<()>>,
+}
+
+/// Only the latest listing of a parent can publish an authoritative child set.
+pub(super) struct RemoteListing<'a> {
+    runtime: &'a AppRuntime,
+    dir: &'a ObjectRef,
+    token: Arc<()>,
+}
+
+impl<'a> RemoteListing<'a> {
+    pub(super) fn begin(runtime: &'a AppRuntime, dir: &'a ObjectRef, path: &str) -> Option<Self> {
+        let ObjectKey {
+            backend_id,
+            stable_id,
+        } = &dir.key;
+        let mut known = runtime
+            .known_remote_paths
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let paths = known.entry(backend_id.clone()).or_default();
+        if paths.is_complete(stable_id)
+            && !paths.by_parent.contains_key(stable_id)
+            && runtime.negative_cache_contains(
+                backend_id,
+                path,
+                NegativeCacheKind::EmptyDirectory(stable_id.clone()),
+            )
+        {
+            return None;
+        }
+        let token = paths.begin_listing(stable_id);
+        Some(Self {
+            runtime,
+            dir,
+            token,
+        })
+    }
+
+    pub(super) fn complete(self, path: &str, seen: &RemoteChildren) {
+        self.with_current(|paths| {
+            paths.complete_listing(self.dir, seen);
+            // Publish the empty hint under the same lock as the identity set.
+            if seen.is_empty() {
+                self.runtime.remember_negative_path(
+                    &self.dir.key.backend_id,
+                    path,
+                    NegativeCacheKind::EmptyDirectory(self.dir.key.stable_id.clone()),
+                );
+            }
+        });
+    }
+
+    fn with_current(&self, update: impl FnOnce(&mut RemotePaths)) {
+        let mut known = self
+            .runtime
+            .known_remote_paths
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(paths) = known.get_mut(&self.dir.key.backend_id).filter(|paths| {
+            paths
+                .listing_tokens
+                .get(&self.dir.key.stable_id)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.token))
+        }) {
+            update(paths);
+        }
+    }
+}
+
+impl Drop for RemoteListing<'_> {
+    fn drop(&mut self) {
+        self.with_current(|paths| {
+            paths.listing_tokens.remove(&self.dir.key.stable_id);
+        });
+    }
+}
+
+pub(super) struct RemotePathLookup<'a> {
+    pub(super) id: Option<&'a StableId>,
+    pub(super) parent: &'a StableId,
+    pub(super) grandparent: Option<&'a StableId>,
 }
 
 impl RemotePaths {
@@ -23,6 +106,7 @@ impl RemotePaths {
             return;
         }
         self.remove(path, id);
+        self.complete_parents.remove(parent);
         self.by_path
             .entry(path.to_owned())
             .or_default()
@@ -40,6 +124,8 @@ impl RemotePaths {
         let Some(parent) = ids.remove(id) else {
             return;
         };
+        self.complete_parents.remove(&parent);
+        self.complete_parents.remove(id);
         if ids.is_empty() {
             self.by_path.remove(path);
         }
@@ -51,7 +137,7 @@ impl RemotePaths {
         }
     }
 
-    pub(super) fn reconcile(&mut self, parent: &ObjectRef, seen: &RemoteChildren) {
+    fn complete_listing(&mut self, parent: &ObjectRef, seen: &RemoteChildren) {
         let mut stale = self
             .by_parent
             .get(&parent.key.stable_id)
@@ -70,6 +156,17 @@ impl RemotePaths {
                     .filter(|(child_path, _)| under_prefix(child_path, &path))
                     .cloned(),
             );
+        }
+        // A concurrent cache change or an entry without this parent can leave an
+        // observed child out of the identity index even though the cursor reached EOF.
+        let parent_id = &parent.key.stable_id;
+        if seen
+            .iter()
+            .all(|(path, id)| self.parent(path, id) == Some(parent_id))
+        {
+            self.complete_parents.insert(parent_id.clone());
+        } else {
+            self.complete_parents.remove(parent_id);
         }
     }
 
@@ -107,74 +204,73 @@ impl RemotePaths {
             .collect()
     }
 
-    pub(super) fn lookup(
-        &self,
-        resolved: &ResolvedBackend,
+    fn begin_listing(&mut self, parent: &StableId) -> Arc<()> {
+        self.complete_parents.remove(parent);
+        let token = Arc::new(());
+        self.listing_tokens.insert(parent.clone(), token.clone());
+        token
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_listing_token(&self, parent: &StableId) -> bool {
+        self.listing_tokens.contains_key(parent)
+    }
+
+    pub(super) fn is_complete(&self, parent: &StableId) -> bool {
+        self.complete_parents.contains(parent)
+    }
+
+    pub(super) fn lookup<'a>(
+        &'a self,
+        root: &'a StableId,
         path: &str,
-    ) -> Result<Option<(&StableId, &StableId)>, String> {
-        let Some(ids) = self.by_path.get(path) else {
-            return Ok(None);
-        };
-        let mut valid = ids
-            .iter()
-            .filter(|(_, parent)| self.has_parent_chain(resolved, path, parent));
-        let first = valid.next();
-        if valid.next().is_some() {
+    ) -> Result<RemotePathLookup<'a>, String> {
+        let mut parent = root;
+        let mut grandparent = None;
+        for (end, _) in path.match_indices('/') {
+            let prefix = &path[..end];
+            let id = self.unique_child(prefix, parent)?.ok_or_else(|| {
+                format!(
+                    "Remote path ancestor not found: {prefix}. Select an item from its listing."
+                )
+            })?;
+            grandparent = Some(parent);
+            parent = id;
+        }
+        Ok(RemotePathLookup {
+            id: self.unique_child(path, parent)?,
+            parent,
+            grandparent,
+        })
+    }
+
+    fn unique_child(&self, path: &str, parent: &StableId) -> Result<Option<&StableId>, String> {
+        if !self.is_complete(parent) {
+            return Err(incomplete_listing(parent_path(path)));
+        }
+        let mut ids = self
+            .by_path
+            .get(path)
+            .into_iter()
+            .flatten()
+            .filter_map(|(id, listed_parent)| (listed_parent == parent).then_some(id));
+        let id = ids.next();
+        if ids.next().is_some() {
             return Err(format!(
                 "Ambiguous remote path: {path}. Select the intended item from its listing."
             ));
         }
-        Ok(first)
+        Ok(id)
     }
+}
 
-    fn has_parent_chain(
-        &self,
-        resolved: &ResolvedBackend,
-        mut path: &str,
-        parent: &StableId,
-    ) -> bool {
-        let mut parent = parent.clone();
-        loop {
-            let prefix = parent_path(path);
-            if prefix.is_empty() {
-                return parent == resolved.root_stable_id;
-            }
-            parent = if let Some(ids) = self.by_path.get(prefix) {
-                let Some(id) = ids.get(&parent) else {
-                    return false;
-                };
-                id.clone()
-            } else {
-                // A path-addressed adapter can establish the identity of an uncached prefix.
-                // Never use this fallback to override a conflicting cached prefix.
-                let Ok(Some(reference)) = resolved.adapter.object_ref_for_relative_path(prefix)
-                else {
-                    return false;
-                };
-                if reference.key.backend_id != resolved.backend_id {
-                    return false;
-                }
-                if reference.key.stable_id != parent
-                    && !resolved
-                        .adapter
-                        .object_ref_for_relative_path(path)
-                        .is_ok_and(|object| {
-                            object.is_some_and(|object| {
-                                object.key.backend_id == resolved.backend_id
-                                    && object.parent_stable_id.as_ref() == Some(&parent)
-                            })
-                        })
-                {
-                    return false;
-                }
-                let Some(parent) = reference.parent_stable_id else {
-                    return false;
-                };
-                parent
-            };
-            path = prefix;
-        }
-    }
+pub(super) fn incomplete_listing(directory: &str) -> String {
+    let directory = if directory.is_empty() {
+        "the backend root"
+    } else {
+        directory
+    };
+    format!("Incomplete remote listing for {directory}. Open or refresh that directory first.")
 }
 
 pub(super) fn parent_path(path: &str) -> &str {

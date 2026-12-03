@@ -3,7 +3,10 @@ use crate::messages::{DirectoryMessage, Message, NavigationMessage, PaneMessage}
 use crate::state::{AppState, PaneLoadState};
 use crate::update::update;
 use async_trait::async_trait;
-use iced::{futures::StreamExt, Task};
+use iced::{
+    futures::{poll, StreamExt},
+    Task,
+};
 use iris_core_domain::types::{
     capability::CapabilitySet,
     list::{EntryNameOnly, ListCursor, ListPage, ListedEntry},
@@ -13,13 +16,15 @@ use iris_core_domain::types::{
     session::BackendSession,
 };
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 enum RootListing {
     #[default]
     Both,
     SurvivorOnly,
+    Paused(Arc<tokio::sync::Notify>),
     FailSecondPage,
     Renamed,
+    Empty,
 }
 
 #[derive(Default)]
@@ -57,23 +62,31 @@ impl BackendAdapter for DuplicateFolders {
         cursor: Option<ListCursor>,
     ) -> Result<ListPage, BackendError> {
         let (children, more): (&[(&str, &str)], bool) = match dir.key.stable_id.0.as_str() {
-            "root" => match (*self.0.lock().unwrap(), cursor.is_some()) {
-                (RootListing::Both, false) => (&[("a", "same")], true),
-                (RootListing::Both, true) | (RootListing::SurvivorOnly, false) => {
-                    (&[("b", "same")], false)
+            "root" => {
+                let listing = self.0.lock().unwrap().clone();
+                match (listing, cursor.is_some()) {
+                    (RootListing::Both, false) => (&[("a", "same")], true),
+                    (RootListing::Both, true) | (RootListing::SurvivorOnly, false) => {
+                        (&[("b", "same")], false)
+                    }
+                    (RootListing::Paused(resume), false) => {
+                        resume.notified().await;
+                        (&[("a", "same")], false)
+                    }
+                    (RootListing::FailSecondPage, false) => (&[("b", "same")], true),
+                    (RootListing::FailSecondPage, true) => {
+                        return Err(BackendError::PermissionDenied {
+                            object: dir.clone(),
+                            operation: "list second page",
+                        });
+                    }
+                    (RootListing::Renamed, false) => (&[("b", "renamed")], false),
+                    (RootListing::Empty, false) => (&[], false),
+                    _ => panic!("unexpected cursor: {cursor:?}"),
                 }
-                (RootListing::FailSecondPage, false) => (&[("b", "same")], true),
-                (RootListing::FailSecondPage, true) => {
-                    return Err(BackendError::PermissionDenied {
-                        object: dir.clone(),
-                        operation: "list second page",
-                    });
-                }
-                (RootListing::Renamed, false) => (&[("b", "renamed")], false),
-                _ => panic!("unexpected cursor: {cursor:?}"),
-            },
-            "a" => (&[("a-child", "left")], false),
-            "b" => (&[("b-child", "right")], false),
+            }
+            "a" => (&[("a-child", "leaf")], false),
+            "b" => (&[("b-child", "leaf")], false),
             "a-child" => (&[("a-grandchild", "deep")], false),
             "a-grandchild" | "b-child" => (&[], false),
             id => panic!("unexpected directory ID: {id}"),
@@ -107,19 +120,39 @@ impl BackendAdapter for DuplicateFolders {
         })
     }
 
+    fn object_ref_for_child(
+        &self,
+        parent: &ObjectRef,
+        name: &str,
+    ) -> Result<Option<ObjectRef>, BackendError> {
+        Ok(
+            (parent.key.stable_id.0 == "b" && name == "leaf").then(|| ObjectRef {
+                key: ObjectKey {
+                    backend_id: parent.key.backend_id.clone(),
+                    stable_id: StableId("b-child".into()),
+                },
+                display_path: format!("{}/{name}", parent.display_path),
+                parent_stable_id: Some(parent.key.stable_id.clone()),
+                local_path_is_lossy: false,
+            }),
+        )
+    }
+
     fn object_ref_for_relative_path(
         &self,
         relative_path: &str,
     ) -> Result<Option<ObjectRef>, BackendError> {
-        Ok((relative_path == "same/left").then(|| ObjectRef {
-            key: ObjectKey {
-                backend_id: BackendId("test-duplicate-folders".into()),
-                stable_id: StableId("a-child".into()),
-            },
-            display_path: relative_path.into(),
-            parent_stable_id: Some(StableId("a".into())),
-            local_path_is_lossy: false,
-        }))
+        Ok(
+            matches!(relative_path, "same/leaf" | "missing/leaf").then(|| ObjectRef {
+                key: ObjectKey {
+                    backend_id: BackendId("test-duplicate-folders".into()),
+                    stable_id: StableId("a-child".into()),
+                },
+                display_path: relative_path.into(),
+                parent_stable_id: Some(StableId("a".into())),
+                local_path_is_lossy: false,
+            }),
+        )
     }
 
     async fn connect(&self) -> Result<BackendSession, BackendError> {
@@ -279,7 +312,7 @@ async fn duplicate_folder_navigation_preserves_object_identity() {
         for result in a_results.iter().cloned() {
             let _ = update(&mut state, result);
         }
-        assert_listing(&state, "a", "left");
+        assert_listing(&state, "a", "leaf");
         dispatch(&mut state, NavigationMessage::Up.into()).await;
         let b = folder_index(&state, "b");
         let b_task = update(&mut state, msg(PaneMessage::NavigateTo(b)));
@@ -307,26 +340,28 @@ async fn duplicate_folder_navigation_preserves_object_identity() {
         for result in collect(b_task).await {
             let _ = update(&mut state, result);
         }
-        assert_listing(&state, "b", "right");
+        assert_listing(&state, "b", "leaf");
 
         for direction in [NavigationMessage::Back, NavigationMessage::Back] {
             dispatch(&mut state, direction.into()).await;
         }
-        assert_listing(&state, "a", "left");
+        assert_listing(&state, "a", "leaf");
         for direction in [NavigationMessage::Forward, NavigationMessage::Forward] {
             dispatch(&mut state, direction.into()).await;
         }
-        assert_listing(&state, "b", "right");
+        assert_listing(&state, "b", "leaf");
 
-        // Even path lookup of the unambiguous child must retain its actual parent,
-        // rather than trying to resolve the duplicate folder's path during Up.
-        let child_path = state.pane(pane).entries[0].object_ref.display_path.clone();
-        dispatch(&mut state, msg(PaneMessage::NavigateToPath(child_path))).await;
+        // The leaf's explicit ObjectKey must take Up back to its exact same-name parent.
+        dispatch(&mut state, msg(PaneMessage::NavigateTo(0))).await;
+        let DirectoryTarget::Object(leaf) = state.pane(pane).directory_target() else {
+            panic!("expected exact leaf")
+        };
+        assert_eq!(leaf.key.stable_id.0, "b-child");
         dispatch(&mut state, NavigationMessage::Up.into()).await;
-        assert_listing(&state, "b", "right");
+        assert_listing(&state, "b", "leaf");
         dispatch(&mut state, msg(PaneMessage::NavigateTo(0))).await;
         dispatch(&mut state, msg(PaneMessage::NavigateToBreadcrumb(1))).await;
-        assert_listing(&state, "b", "right");
+        assert_listing(&state, "b", "leaf");
     }
     runtime.unregister_mount(&root);
     runtime
@@ -334,6 +369,199 @@ async fn duplicate_folder_navigation_preserves_object_identity() {
         .lock()
         .unwrap()
         .remove(&backend_id);
+}
+
+fn listing_active(runtime: &AppRuntime, dir: &ObjectRef) -> bool {
+    runtime
+        .known_remote_paths
+        .lock()
+        .unwrap()
+        .get(&dir.key.backend_id)
+        .is_some_and(|paths| paths.has_listing_token(&dir.key.stable_id))
+}
+
+#[tokio::test]
+async fn typed_leaf_requires_complete_unique_ancestors() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = AppRuntime::initialize_in(temp.path());
+    let adapter = Arc::new(DuplicateFolders::default());
+    let root = adapter.register(&runtime);
+    let guidance = runtime.backend_error_guidance();
+    let list_root =
+        |limit| runtime.read_directory_entries(root.to_str().unwrap(), true, limit, &guidance);
+    let dir = runtime
+        .remote_directory_target(root.to_str().unwrap())
+        .unwrap();
+    let leaf_path = root.join("same/leaf");
+    let route_leaf = || runtime.remote_directory_target(leaf_path.to_str().unwrap());
+    let assert_incomplete_root = || {
+        assert!(!listing_active(&runtime, &dir));
+        assert!(route_leaf()
+            .unwrap_err()
+            .contains("Incomplete remote listing for the backend root"));
+    };
+
+    let first_page = list_root(Some(1)).await.unwrap();
+    assert_eq!(first_page.len(), 1);
+    let children = runtime
+        .read_directory_object(&first_page[0].object_ref, true, None, &guidance)
+        .await
+        .unwrap();
+    assert_eq!(children[0].name, "leaf");
+    assert_incomplete_root();
+
+    *adapter.0.lock().unwrap() = RootListing::SurvivorOnly;
+    assert_eq!(list_root(Some(2)).await.unwrap().len(), 1); // limited, even at EOF
+    assert_incomplete_root();
+    *adapter.0.lock().unwrap() = RootListing::FailSecondPage;
+    assert!(list_root(None).await.is_err());
+    assert_incomplete_root();
+
+    *adapter.0.lock().unwrap() = RootListing::Both;
+    assert_eq!(list_root(None).await.unwrap().len(), 2);
+    // Only a's leaf is cached; a complete root listing proves that 'same' is ambiguous.
+    assert!(route_leaf()
+        .unwrap_err()
+        .contains("Ambiguous remote path: same"));
+
+    *adapter.0.lock().unwrap() = RootListing::SurvivorOnly;
+    let survivor = list_root(None).await.unwrap();
+    assert!(route_leaf()
+        .unwrap_err()
+        .contains("Incomplete remote listing for same"));
+    assert!(runtime
+        .remote_directory_target(root.join("missing/leaf").to_str().unwrap())
+        .unwrap_err()
+        .contains("Remote path ancestor not found: missing"));
+    let children = runtime
+        .read_directory_object(&survivor[0].object_ref, true, None, &guidance)
+        .await
+        .unwrap();
+    assert_eq!(route_leaf().unwrap().key, children[0].object_ref.key);
+}
+
+#[tokio::test]
+async fn superseded_listing_cannot_prune_newer_identities() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = AppRuntime::initialize_in(temp.path());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let adapter = Arc::new(DuplicateFolders(Mutex::new(RootListing::Paused(
+        resume.clone(),
+    ))));
+    let root = adapter.register(&runtime);
+    let dir = runtime
+        .remote_directory_target(root.to_str().unwrap())
+        .unwrap();
+    let guidance = runtime.backend_error_guidance();
+    let list = || runtime.read_directory_object(&dir, true, None, &guidance);
+    let mut older = Box::pin(list());
+    assert!(poll!(&mut older).is_pending());
+
+    *adapter.0.lock().unwrap() = RootListing::SurvivorOnly;
+    let newer = list().await.unwrap();
+    assert!(!listing_active(&runtime, &dir));
+    let survivor = &newer[0].object_ref;
+    assert_eq!(survivor.key.stable_id.0, "b");
+    assert_eq!(
+        runtime
+            .remote_directory_target(&survivor.display_path)
+            .unwrap()
+            .key,
+        survivor.key
+    );
+
+    resume.notify_one();
+    let older = older.await.unwrap();
+    assert_eq!(older[0].object_ref.key.stable_id.0, "a");
+    let known = runtime.known_remote_paths.lock().unwrap();
+    let paths = &known[&dir.key.backend_id];
+    assert_eq!(
+        paths.parent("same", &survivor.key.stable_id),
+        Some(&dir.key.stable_id)
+    );
+    assert!(!paths.has_listing_token(&dir.key.stable_id));
+    drop(known);
+    // A's late observation added another candidate. Typed lookup must fail closed.
+    assert!(runtime
+        .remote_directory_target(&survivor.display_path)
+        .unwrap_err()
+        .contains("Incomplete remote listing for the backend root"));
+}
+
+#[tokio::test]
+async fn cancelled_listing_releases_only_its_own_token() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = AppRuntime::initialize_in(temp.path());
+    let adapter = Arc::new(DuplicateFolders(Mutex::new(RootListing::SurvivorOnly)));
+    let root = adapter.register(&runtime);
+    let dir = runtime
+        .remote_directory_target(root.to_str().unwrap())
+        .unwrap();
+    let guidance = runtime.backend_error_guidance();
+    let list = || runtime.read_directory_object(&dir, true, None, &guidance);
+    let survivor = list().await.unwrap().remove(0).object_ref;
+    assert_eq!(
+        runtime
+            .remote_directory_target(&survivor.display_path)
+            .unwrap()
+            .key,
+        survivor.key
+    );
+
+    *adapter.0.lock().unwrap() = RootListing::Paused(Arc::new(tokio::sync::Notify::new()));
+    let mut older = Box::pin(list());
+    assert!(poll!(&mut older).is_pending());
+    let mut newer = Box::pin(list());
+    assert!(poll!(&mut newer).is_pending());
+    drop(older);
+    assert!(listing_active(&runtime, &dir));
+    drop(newer);
+    assert!(!listing_active(&runtime, &dir));
+    assert!(runtime
+        .remote_directory_target(&survivor.display_path)
+        .unwrap_err()
+        .contains("Incomplete remote listing for the backend root"));
+}
+
+#[tokio::test]
+async fn empty_listing_requires_unbounded_eof() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = AppRuntime::initialize_in(temp.path());
+    let adapter = Arc::new(DuplicateFolders(Mutex::new(RootListing::Empty)));
+    let root = adapter.register(&runtime);
+    let guidance = runtime.backend_error_guidance();
+    let dir = runtime
+        .remote_directory_target(root.to_str().unwrap())
+        .unwrap();
+    let complete = || {
+        runtime
+            .known_remote_paths
+            .lock()
+            .unwrap()
+            .get(&dir.key.backend_id)
+            .is_some_and(|paths| paths.is_complete(&dir.key.stable_id))
+    };
+    for limit in [Some(1), None] {
+        assert!(runtime
+            .read_directory_object(&dir, true, limit, &guidance)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(complete(), limit.is_none());
+    }
+
+    // A new edge from a limited listing invalidates the previously complete sibling set.
+    *adapter.0.lock().unwrap() = RootListing::Both;
+    runtime.clear_negative_path(&dir.key.backend_id, &dir.display_path);
+    assert_eq!(
+        runtime
+            .read_directory_object(&dir, true, Some(1), &guidance)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(!complete());
 }
 
 #[tokio::test]
@@ -376,7 +604,10 @@ async fn complete_refresh_retires_deleted_and_renamed_folder_paths() {
         .remote_directory_target(&a.object_ref.display_path)
         .unwrap_err()
         .contains("Ambiguous remote path"));
-    assert_eq!(route(deep), deep.key);
+    assert!(runtime
+        .remote_directory_target(&deep.display_path)
+        .unwrap_err()
+        .contains("Ambiguous remote path"));
 
     *adapter.0.lock().unwrap() = RootListing::SurvivorOnly;
     runtime
@@ -394,21 +625,13 @@ async fn complete_refresh_retires_deleted_and_renamed_folder_paths() {
                 .parent(&relative, &stale.key.stable_id)
                 .is_none()
         );
-        // A delayed cached observation or a stale path-addressed adapter must not route
-        // the child through a different same-name parent.
-        let assert_not_routed_through_stale_parent =
-            || match runtime.remote_directory_target(&stale.display_path) {
-                Err(error) => assert!(error.contains("parent identity")),
-                Ok(object) => assert!(object.key.stable_id.0.starts_with("pending:")),
-            };
-        assert_not_routed_through_stale_parent();
-        runtime.remember_remote_object(stale, &relative);
-        assert_not_routed_through_stale_parent();
-        assert!(runtime
-            .stable_id_for_path(Path::new(&stale.display_path))
-            .0
-            .starts_with("pending:"));
     }
+    // A delayed observation beneath the retired branch cannot select it over the survivor.
+    let (_, relative) = runtime
+        .parse_virtual_display_path(&left.display_path)
+        .unwrap();
+    runtime.remember_remote_object(left, &relative);
+    assert_eq!(route(left), right.key);
 
     *adapter.0.lock().unwrap() = RootListing::Renamed;
     let renamed = runtime
@@ -417,6 +640,10 @@ async fn complete_refresh_retires_deleted_and_renamed_folder_paths() {
         .unwrap();
     assert_eq!(route(&renamed[0].object_ref), b.object_ref.key);
     assert!(route(&b.object_ref).stable_id.0.starts_with("pending:"));
+    assert!(runtime
+        .remote_directory_target(&format!("{}/leaf", renamed[0].object_ref.display_path))
+        .unwrap_err()
+        .contains("Incomplete remote listing for renamed"));
     let (_, relative) = runtime
         .parse_virtual_display_path(&right.display_path)
         .unwrap();
@@ -441,6 +668,11 @@ async fn limited_and_failed_refreshes_keep_cached_folder_ids() {
         .unwrap();
     assert_eq!(folders.len(), 2);
     let same = &folders[0].object_ref.display_path;
+    let root_id = StableId("root".into());
+    assert!(
+        runtime.known_remote_paths.lock().unwrap()[&folders[0].object_ref.key.backend_id]
+            .is_complete(&root_id)
+    );
     for (listing, limit) in [
         (RootListing::FailSecondPage, Some(1)), // returns before the next page
         (RootListing::SurvivorOnly, Some(2)),   // reaches EOF with a limit still set
@@ -455,9 +687,21 @@ async fn limited_and_failed_refreshes_keep_cached_folder_ids() {
         } else {
             assert!(result.is_err());
         }
+        let known = runtime.known_remote_paths.lock().unwrap();
+        let paths = &known[&folders[0].object_ref.key.backend_id];
+        assert!(!paths.is_complete(&root_id));
+        assert_eq!(
+            paths.parent("same", &folders[0].object_ref.key.stable_id),
+            Some(&root_id)
+        );
+        assert_eq!(
+            paths.parent("same", &folders[1].object_ref.key.stable_id),
+            Some(&root_id)
+        );
+        drop(known);
         assert!(runtime
             .remote_directory_target(same)
             .unwrap_err()
-            .contains("Ambiguous remote path"));
+            .contains("Incomplete remote listing for the backend root"));
     }
 }

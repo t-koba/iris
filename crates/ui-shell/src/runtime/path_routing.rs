@@ -114,42 +114,32 @@ impl AppRuntime {
                     .known_remote_paths
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
-                let lookup = |path: &str| match known.get(&resolved.backend_id) {
-                    Some(paths) => paths.lookup(resolved, path),
-                    None => Ok(None),
-                };
-                if let Some((id, parent)) = lookup(&relative_path)? {
-                    (Some(id.clone()), Some(parent.clone()), None)
-                } else if parent_relative.is_empty() {
-                    (None, Some(resolved.root_stable_id.clone()), None)
-                } else if let Some((id, grandparent)) = lookup(parent_relative)? {
-                    (None, Some(id.clone()), Some(grandparent.clone()))
-                } else {
-                    // An uncached intermediate component must not hide an ambiguous ancestor.
-                    let mut prefix = parent_path(parent_relative);
-                    while !prefix.is_empty() {
-                        lookup(prefix)?;
-                        prefix = parent_path(prefix);
-                    }
-                    (None, None, None)
-                }
+                let paths = known
+                    .get(&resolved.backend_id)
+                    .ok_or_else(|| remote_paths::incomplete_listing(""))?;
+                let matched = paths.lookup(&resolved.root_stable_id, &relative_path)?;
+                (
+                    matched.id.cloned(),
+                    matched.parent.clone(),
+                    matched.grandparent.cloned(),
+                )
             };
+            // Only construct an uncached final name after proving its exact parent chain
+            // and absence from that parent's complete listing (e.g. a new upload target).
             if known_stable_id.is_none() {
-                let mut object = if let Some(stable_id) = &parent_stable_id {
-                    let parent = ObjectRef {
-                        local_path_is_lossy: false,
-                        key: ObjectKey {
-                            backend_id: resolved.backend_id.clone(),
-                            stable_id: stable_id.clone(),
-                        },
-                        parent_stable_id: grandparent_id,
-                        display_path: parent_relative.to_owned(),
-                    };
-                    resolved.adapter.object_ref_for_child(&parent, name)
-                } else {
-                    Ok(None)
-                }
-                .map_err(|error| error.to_string())?;
+                let parent = ObjectRef {
+                    local_path_is_lossy: false,
+                    key: ObjectKey {
+                        backend_id: resolved.backend_id.clone(),
+                        stable_id: parent_stable_id.clone(),
+                    },
+                    parent_stable_id: grandparent_id,
+                    display_path: parent_relative.to_owned(),
+                };
+                let mut object = resolved
+                    .adapter
+                    .object_ref_for_child(&parent, name)
+                    .map_err(|error| error.to_string())?;
                 let from_exact_parent = object.is_some();
                 if object.is_none() {
                     object = resolved
@@ -161,22 +151,21 @@ impl AppRuntime {
                     if object.key.backend_id != resolved.backend_id {
                         return Err("backend resolved a path for another backend".to_string());
                     }
-                    if let Some(expected_parent) = &parent_stable_id {
-                        match object.parent_stable_id.as_ref() {
-                            Some(actual_parent) if actual_parent != expected_parent => {
-                                return Err(
-                                    "backend resolved a path under a different parent identity"
-                                        .to_string(),
-                                );
-                            }
-                            Some(_) => {}
-                            None if from_exact_parent => {
-                                object.parent_stable_id = Some(expected_parent.clone());
-                            }
-                            None => {
-                                return Err("backend could not verify the path's parent identity"
-                                    .to_string());
-                            }
+                    match object.parent_stable_id.as_ref() {
+                        Some(actual_parent) if actual_parent != &parent_stable_id => {
+                            return Err(
+                                "backend resolved a path under a different parent identity"
+                                    .to_string(),
+                            );
+                        }
+                        Some(_) => {}
+                        None if from_exact_parent => {
+                            object.parent_stable_id = Some(parent_stable_id);
+                        }
+                        None => {
+                            return Err(
+                                "backend could not verify the path's parent identity".to_string()
+                            );
                         }
                     }
                     object.display_path = relative_path;
@@ -196,7 +185,7 @@ impl AppRuntime {
                     backend_id: resolved.backend_id.clone(),
                     stable_id,
                 },
-                parent_stable_id,
+                parent_stable_id: Some(parent_stable_id),
                 display_path: relative_path,
             });
         }

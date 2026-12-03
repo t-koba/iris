@@ -1084,7 +1084,10 @@ mod tests {
                         if status == 201 {
                             result.unwrap();
                             let path = Path::new(&location.path).join("new name.txt");
-                            assert_eq!(runtime.stable_id_for_path(&path).0, "new%20name.txt");
+                            assert!(runtime
+                                .remote_directory_target(path.to_str().unwrap())
+                                .unwrap_err()
+                                .contains("Incomplete remote listing"));
                         } else {
                             assert_eq!(result.unwrap_err(), guidance.unsupported);
                             assert!(!adapter.capabilities().can_rename);
@@ -1200,6 +1203,24 @@ mod tests {
             let parent_id = runtime.stable_id_for_path(&parent_path);
             assert_eq!(parent_id.0, parent_wire.trim_start_matches('/'));
 
+            let (listing, ()) = bounded(
+                runtime.read_directory_object(&entries[0].object_ref, false, None, &guidance),
+                async {
+                    let mut contents = resource(parent_wire, COLLECTION);
+                    if dir.is_empty() {
+                        contents.push_str(&resource(cases[1].3, COLLECTION));
+                    }
+                    let document = xml(&contents);
+                    let (mut socket, request) =
+                        server.accept(&format!("PROPFIND {parent_wire}")).await;
+                    assert_eq!(request.header("depth"), Some("1"));
+                    request.body(&mut socket).await;
+                    response(&mut socket, 207, "", document.as_bytes()).await;
+                },
+            )
+            .await;
+            assert_eq!(listing.unwrap().len(), usize::from(dir.is_empty()));
+
             let upload = runtime
                 .object_ref_for_display_path(&parent_path.join(child_name), false)
                 .unwrap();
@@ -1244,10 +1265,72 @@ mod tests {
         let runtime = AppRuntime::initialize_in(temp.path());
         let location = restore_webdav_loopback(&runtime, &format!("{}/team/", server.origin));
         let adapter = runtime.resolve_backend(Path::new(&location.path)).adapter;
-        let upload_path = Path::new(&location.path)
-            .join("nested %")
-            .join("child dir")
-            .join("100% report.txt");
+        let root = Path::new(&location.path);
+        let nested = root.join("nested %");
+        let nested_path = nested.join("child dir");
+        let guidance = runtime.backend_error_guidance();
+        for (path, wire, child) in [
+            (root, "/team/", "/team/nested%20%25/"),
+            (
+                &nested,
+                "/team/nested%20%25/",
+                "/team/nested%20%25/child%20dir/",
+            ),
+        ] {
+            let (listing, ()) = bounded(
+                runtime.read_directory_entries(path.to_str().unwrap(), false, None, &guidance),
+                async {
+                    let document = xml(&format!(
+                        "{}{}",
+                        resource(wire, COLLECTION),
+                        resource(child, COLLECTION)
+                    ));
+                    let (mut socket, request) = server.accept(&format!("PROPFIND {wire}")).await;
+                    assert_eq!(request.header("depth"), Some("1"));
+                    request.body(&mut socket).await;
+                    response(&mut socket, 207, "", document.as_bytes()).await;
+                    if path == root {
+                        let (mut socket, _) = server.accept("OPTIONS /team/").await;
+                        response(&mut socket, 200, MOVE_ALLOWED, b"").await;
+                    }
+                },
+            )
+            .await;
+            assert_eq!(listing.unwrap().len(), 1);
+        }
+        let document = xml(&format!(
+            "{}{}",
+            resource("/team/nested%20%25/child%20dir/", COLLECTION),
+            resource(
+                "/team/nested%20%25/child%20dir/old%20%25%20source.txt",
+                "<resourcetype/>"
+            )
+        ));
+        let (entries, ()) = bounded(
+            async {
+                runtime
+                    .read_directory_entries(nested_path.to_str().unwrap(), false, None, &guidance)
+                    .await
+                    .unwrap()
+            },
+            async {
+                let (mut socket, request) = server
+                    .accept("PROPFIND /team/nested%20%25/child%20dir/")
+                    .await;
+                assert_eq!(request.header("depth"), Some("1"));
+                request.body(&mut socket).await;
+                response(&mut socket, 207, "", document.as_bytes()).await;
+            },
+        )
+        .await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "old % source.txt");
+        assert_eq!(
+            entries[0].object_ref.key.stable_id.0,
+            "nested%20%25/child%20dir/old%20%25%20source.txt"
+        );
+
+        let upload_path = nested_path.join("100% report.txt");
         let upload = runtime
             .object_ref_for_display_path(&upload_path, false)
             .unwrap();
@@ -1283,43 +1366,6 @@ mod tests {
             stored.get(upload_target).map(Vec::as_slice),
             Some(&b"synthetic upload"[..])
         );
-        let nested_path = Path::new(&location.path).join("nested %").join("child dir");
-        let nested_display = nested_path.to_string_lossy().to_string();
-        let guidance = runtime.backend_error_guidance();
-        let document = xml(&format!(
-            "{}{}",
-            resource("/team/nested%20%25/child%20dir/", COLLECTION),
-            resource(
-                "/team/nested%20%25/child%20dir/old%20%25%20source.txt",
-                "<resourcetype/>"
-            )
-        ));
-        let (entries, ()) = bounded(
-            async {
-                runtime
-                    .read_directory_entries(&nested_display, false, None, &guidance)
-                    .await
-                    .unwrap()
-            },
-            async {
-                let (mut socket, request) = server
-                    .accept("PROPFIND /team/nested%20%25/child%20dir/")
-                    .await;
-                assert_eq!(request.header("depth"), Some("1"));
-                request.body(&mut socket).await;
-                response(&mut socket, 207, "", document.as_bytes()).await;
-                let (mut socket, _) = server.accept("OPTIONS /team/").await;
-                response(&mut socket, 200, MOVE_ALLOWED, b"").await;
-            },
-        )
-        .await;
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].name, "old % source.txt");
-        assert_eq!(
-            entries[0].object_ref.key.stable_id.0,
-            "nested%20%25/child%20dir/old%20%25%20source.txt"
-        );
-
         wait_for_webdav_rename(adapter.as_ref()).await;
         let source_target = "/team/nested%20%25/child%20dir/old%20%25%20source.txt";
         let destination_target = "/team/nested%20%25/child%20dir/new%20%25%20destination.txt";
@@ -1346,10 +1392,10 @@ mod tests {
         )
         .await;
         let renamed_path = nested_path.join("new % destination.txt");
-        assert_eq!(
-            runtime.stable_id_for_path(&renamed_path).0,
-            "nested%20%25/child%20dir/new%20%25%20destination.txt"
-        );
+        assert!(runtime
+            .remote_directory_target(renamed_path.to_str().unwrap())
+            .unwrap_err()
+            .contains("Incomplete remote listing"));
         assert!(!stored.contains_key(source_target));
         assert_eq!(
             stored.get(destination_target).map(Vec::as_slice),
