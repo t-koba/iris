@@ -158,6 +158,13 @@ pub type DriveStream = Pin<Box<dyn Stream<Item = Result<Bytes, DriveError>> + Se
 #[async_trait]
 pub trait AccessTokenProvider: Send + Sync {
     async fn access_token(&self) -> Result<String, DriveError>;
+
+    /// [`DriveClient`] calls this after awaiting `access_token()` and validating the token,
+    /// immediately before dispatch. Success admits the request: later revocation cannot recall it,
+    /// and it may still proceed. The default permits all requests.
+    fn ensure_request_admission(&self) -> Result<(), DriveError> {
+        Ok(())
+    }
 }
 
 struct FixedAccessToken(String);
@@ -568,11 +575,9 @@ impl DriveClient {
             let token = self.token_provider.access_token().await?;
             bearer_header(&token)?
         };
-        request
-            .header(AUTHORIZATION, authorization)
-            .send()
-            .await
-            .map_err(DriveError::transport)
+        let request = request.header(AUTHORIZATION, authorization);
+        self.token_provider.ensure_request_admission()?;
+        request.send().await.map_err(DriveError::transport)
     }
 
     async fn send(&self, request: RequestBuilder) -> Result<Response, DriveError> {

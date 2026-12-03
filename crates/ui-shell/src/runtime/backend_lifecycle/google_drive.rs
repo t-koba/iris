@@ -270,6 +270,10 @@ impl<R: DriveRefresh> AccessTokenProvider for DriveTokenProvider<R> {
         .await
         .map_err(|_| DriveError::TokenUnavailable)?
     }
+
+    fn ensure_request_admission(&self) -> Result<(), DriveError> {
+        self.0.validity.ensure_active()
+    }
 }
 
 impl DriveAccount {

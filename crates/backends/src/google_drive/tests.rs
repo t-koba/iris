@@ -14,12 +14,16 @@ use std::{
     collections::HashMap,
     future::Future,
     net::Ipv4Addr,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
     time::SystemTime,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
+    sync::Notify,
     time::timeout,
 };
 
@@ -215,6 +219,50 @@ async fn list_auth_error(client: &DriveClient, listener: &TcpListener) -> DriveE
         "unexpected TCP connection"
     );
     error
+}
+
+#[tokio::test]
+async fn revocation_after_refresh_prevents_request_dispatch() {
+    #[derive(Default)]
+    struct PausedTokenProvider {
+        refreshed: Notify,
+        handoff: Notify,
+        revoked: AtomicBool,
+    }
+
+    #[async_trait]
+    impl AccessTokenProvider for Arc<PausedTokenProvider> {
+        async fn access_token(&self) -> Result<String, DriveError> {
+            let token = TOKEN.to_owned();
+            self.refreshed.notify_one();
+            self.handoff.notified().await;
+            Ok(token)
+        }
+
+        fn ensure_request_admission(&self) -> Result<(), DriveError> {
+            if self.revoked.load(Ordering::Acquire) {
+                Err(DriveError::TokenUnavailable)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let provider = Arc::new(PausedTokenProvider::default());
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let client = DriveClient::with_loopback_provider(
+        Arc::clone(&provider),
+        DriveLimits::default(),
+        listener.local_addr().unwrap(),
+    )
+    .unwrap();
+    let (error, ()) = bounded(list_auth_error(&client, &listener), async {
+        provider.refreshed.notified().await;
+        provider.revoked.store(true, Ordering::Release);
+        provider.handoff.notify_one();
+    })
+    .await;
+    assert_eq!(error, DriveError::TokenUnavailable);
 }
 
 #[tokio::test]
