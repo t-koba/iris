@@ -1,8 +1,7 @@
 use crate::chunked::{
-    copy_chunked_to_multipart, copy_chunked_with_range_writes, read_chunked_to_vec,
-    should_use_chunked_range, should_use_chunked_range_write, transfer_canceled,
-    ChunkRetryControls, ChunkStateRecorder, ChunkedRangeWriteRequest, MultipartCopyRequest,
-    CHUNKED_RANGE_DEFAULT_IN_FLIGHT, CHUNKED_RANGE_MIN_BYTES,
+    copy_chunked_to_multipart, copy_chunked_with_range_writes, should_use_chunked_range_write,
+    transfer_canceled, ChunkRetryControls, ChunkStateRecorder, ChunkedRangeWriteRequest,
+    MultipartCopyRequest, CHUNKED_RANGE_DEFAULT_IN_FLIGHT, CHUNKED_RANGE_MIN_BYTES,
 };
 use crate::error_handler::RetryPolicy;
 use crate::method_selector::recommended_workers_for_backend;
@@ -14,10 +13,8 @@ use iris_core_domain::types::object::ObjectRef;
 use iris_core_domain::types::options::ConflictResolution;
 use iris_core_domain::types::progress::ProgressInfo;
 use iris_core_domain::types::transfer::JobId;
-use iris_jobstore::repository::PersistedChunkState;
 use iris_jobstore::writer_task::JobStore;
 use std::future::Future;
-use std::io::Cursor;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -165,12 +162,38 @@ impl AsyncRead for ProgressReader {
         match this.inner.as_mut().poll_read(cx, buf) {
             Poll::Ready(Ok(())) => {
                 let bytes_just_read = (buf.filled().len() - filled_before) as u64;
+                let Some(next_bytes_read) = this.bytes_read.checked_add(bytes_just_read) else {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "source byte count overflow",
+                    )));
+                };
+                if this
+                    .bytes_total
+                    .is_some_and(|total| next_bytes_read > total)
+                {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "source stream exceeded its advertised length",
+                    )));
+                }
+                if bytes_just_read == 0
+                    && this
+                        .bytes_total
+                        .is_some_and(|total| next_bytes_read < total)
+                {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "source stream ended before its advertised length",
+                    )));
+                }
                 if bytes_just_read > 0 {
-                    this.bytes_read += bytes_just_read;
+                    this.bytes_read = next_bytes_read;
                     let now = Instant::now();
                     let delta = this.bytes_read - this.bytes_last_notified;
-                    let is_eof = bytes_just_read == 0
-                        || this.bytes_total.is_some_and(|t| this.bytes_read >= t);
+                    let is_eof = this
+                        .bytes_total
+                        .is_some_and(|total| this.bytes_read >= total);
                     let interval = this.notify_interval_bytes(now);
                     let elapsed = now.saturating_duration_since(this.last_notify_at);
                     if delta >= interval || elapsed >= PROGRESS_NOTIFY_MIN_ELAPSED || is_eof {
@@ -397,7 +420,6 @@ async fn relay_copy_data(
             )
         })
     };
-    let mut chunk_recording = None;
     let (source_reader, total_bytes): (Pin<Box<dyn AsyncRead + Send>>, Option<u64>) =
         if should_use_chunked_range_write(
             range_total_bytes,
@@ -425,30 +447,19 @@ async fn relay_copy_data(
             })
             .await?;
             return Ok(finish_file(progress_tx, total_bytes));
-        } else if should_use_chunked_range(range_total_bytes, src_capabilities.can_range_read) {
-            let total_bytes = range_total_bytes.expect("chunked range copy requires known size");
-            let max_in_flight = chunked_in_flight();
-            let recorder = new_recorder();
-            chunk_recording = recorder
-                .as_ref()
-                .map(|recorder| (recorder.clone(), total_bytes));
-            let bytes = read_chunked_to_vec(
-                src_backend,
-                src.clone(),
-                total_bytes,
-                max_in_flight,
-                recorder,
-                ChunkRetryControls {
-                    policy: retry_policy,
-                    pause_rx: control.pause_receiver(),
-                    cancel_token: control.cancel_token(),
-                },
-            )
-            .await?;
-            (Box::pin(Cursor::new(bytes)), Some(total_bytes))
         } else {
             let src_handle = src_backend.read(src, None).await?;
-            (src_handle.stream, src_handle.content_length)
+            let total_bytes = match (range_total_bytes, src_handle.content_length) {
+                (Some(expected), Some(actual)) if expected != actual => {
+                    return Err(BackendError::Internal(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "source size changed between metadata and read",
+                    ))));
+                }
+                (Some(expected), _) => Some(expected),
+                (None, actual) => actual,
+            };
+            (src_handle.stream, total_bytes)
         };
     let reader = ProgressReader::new(
         source_reader,
@@ -461,16 +472,6 @@ async fn relay_copy_data(
     let write_result = dst_backend
         .write_from_reader(dst, Box::pin(reader), total_bytes, options.on_conflict)
         .await;
-    if let Some((recorder, total_len)) = &chunk_recording {
-        recorder.record_transfer_outcome(
-            *total_len,
-            if write_result.is_ok() {
-                PersistedChunkState::Completed
-            } else {
-                PersistedChunkState::Failed
-            },
-        )?;
-    }
     let destination = write_result?.stable_id.map(|id| {
         let mut destination = dst.clone();
         destination.key.stable_id = id;
@@ -616,12 +617,12 @@ mod tests {
     use iris_core_domain::types::progress::ByteRange;
     use iris_core_domain::types::read_handle::ReadHandle;
     use iris_core_domain::types::session::BackendSession;
+    use std::io::Cursor;
 
     use iris_core_domain::types::transfer::{JobState, TaskId, TaskKind, TaskState};
     use iris_jobstore::repository::{PersistedChunkState, PersistedJob, PersistedTask};
     use std::collections::HashMap;
-    use std::io::Cursor;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use tempfile::tempdir;
     use tokio::fs;
@@ -1105,6 +1106,56 @@ mod tests {
         cancel_on_finish: Option<TransferControl>,
     }
 
+    const STREAM_PROBE_CHUNK_BYTES: usize = 64 * 1024;
+
+    struct StreamWriteGate {
+        source_bytes_read: Arc<AtomicU64>,
+        source_bytes_at_first_write: AtomicU64,
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl StreamWriteGate {
+        fn new(source_bytes_read: Arc<AtomicU64>) -> Self {
+            Self {
+                source_bytes_read,
+                source_bytes_at_first_write: AtomicU64::new(0),
+                started: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+            }
+        }
+    }
+
+    struct GeneratedReader {
+        position: u64,
+        end: u64,
+        bytes_read: Arc<AtomicU64>,
+    }
+
+    impl AsyncRead for GeneratedReader {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            let count = (this.end.saturating_sub(this.position) as usize)
+                .min(buf.remaining())
+                .min(STREAM_PROBE_CHUNK_BYTES);
+            if count == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            let start = this.position;
+            for (index, byte) in buf.initialize_unfilled_to(count).iter_mut().enumerate() {
+                *byte = ((start + index as u64) % 251) as u8;
+            }
+            buf.advance(count);
+            this.position += count as u64;
+            this.bytes_read.fetch_add(count as u64, Ordering::Relaxed);
+            Poll::Ready(Ok(()))
+        }
+    }
+
     struct MockBackend {
         backend_id: String,
         files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
@@ -1117,6 +1168,10 @@ mod tests {
         read_failures_remaining: Arc<AtomicU32>,
         short_reads_remaining: Arc<AtomicU32>,
         range_write_failures_remaining: Arc<AtomicU32>,
+        range_write_supported: bool,
+        generated_source: Option<(String, u64)>,
+        source_bytes_read: Arc<AtomicU64>,
+        stream_write_gate: Option<Arc<StreamWriteGate>>,
         expect_overwrite: bool,
         multipart_uploads: MockMultipartUploads,
         multipart_next_id: Arc<AtomicU32>,
@@ -1147,6 +1202,10 @@ mod tests {
                 read_failures_remaining: Arc::new(AtomicU32::new(0)),
                 short_reads_remaining: Arc::new(AtomicU32::new(0)),
                 range_write_failures_remaining: Arc::new(AtomicU32::new(0)),
+                range_write_supported: true,
+                generated_source: None,
+                source_bytes_read: Arc::new(AtomicU64::new(0)),
+                stream_write_gate: None,
                 expect_overwrite: false,
                 multipart_uploads: Arc::new(Mutex::new(HashMap::new())),
                 multipart_next_id: Arc::new(AtomicU32::new(1)),
@@ -1169,6 +1228,10 @@ mod tests {
                 .lock()
                 .expect("files lock")
                 .insert(path.to_string(), bytes.to_vec());
+        }
+
+        fn generate_source(&mut self, path: &str, len: u64) {
+            self.generated_source = Some((path.to_string(), len));
         }
 
         fn get(&self, path: &str) -> Option<Vec<u8>> {
@@ -1354,6 +1417,32 @@ mod tests {
             if consume_failure(&self.read_failures_remaining) {
                 return Err(injected_network_error("range read"));
             }
+            if let Some((_, total_len)) = self
+                .generated_source
+                .as_ref()
+                .filter(|(path, _)| path == &object.display_path)
+            {
+                let start = range
+                    .as_ref()
+                    .map_or(0, |range| range.offset)
+                    .min(*total_len);
+                let end = range
+                    .as_ref()
+                    .and_then(|range| range.length)
+                    .map_or(*total_len, |length| {
+                        start.saturating_add(length).min(*total_len)
+                    })
+                    .max(start);
+                return Ok(ReadHandle {
+                    stream: Box::pin(GeneratedReader {
+                        position: start,
+                        end,
+                        bytes_read: Arc::clone(&self.source_bytes_read),
+                    }),
+                    content_length: Some(end - start),
+                    content_range: range,
+                });
+            }
             let data = self
                 .files
                 .lock()
@@ -1424,10 +1513,34 @@ mod tests {
                 assert!(matches!(on_conflict, ConflictResolution::Overwrite));
             }
             let mut data = Vec::new();
-            reader
-                .read_to_end(&mut data)
-                .await
-                .map_err(|e| BackendError::Internal(Box::new(e)))?;
+            if let Some(gate) = &self.stream_write_gate {
+                let mut buffer = [0; STREAM_PROBE_CHUNK_BYTES];
+                let mut first_read = true;
+                loop {
+                    let bytes_read = reader
+                        .read(&mut buffer)
+                        .await
+                        .map_err(|e| BackendError::Internal(Box::new(e)))?;
+                    if bytes_read == 0 {
+                        break;
+                    }
+                    data.extend_from_slice(&buffer[..bytes_read]);
+                    if first_read {
+                        gate.source_bytes_at_first_write.store(
+                            gate.source_bytes_read.load(Ordering::Relaxed),
+                            Ordering::Relaxed,
+                        );
+                        gate.started.notify_one();
+                        gate.release.notified().await;
+                        first_read = false;
+                    }
+                }
+            } else {
+                reader
+                    .read_to_end(&mut data)
+                    .await
+                    .map_err(|e| BackendError::Internal(Box::new(e)))?;
+            }
             let bytes = if self.corrupt_writes {
                 data.into_iter().take(1).collect()
             } else {
@@ -1709,12 +1822,18 @@ mod tests {
             level: MetadataLevel,
         ) -> Result<MetadataResult, BackendError> {
             let len = self
-                .files
-                .lock()
-                .expect("files lock")
-                .get(&object.display_path)
-                .map(|v| v.len() as u64)
-                .unwrap_or(0);
+                .generated_source
+                .as_ref()
+                .filter(|(path, _)| path == &object.display_path)
+                .map(|(_, len)| *len)
+                .unwrap_or_else(|| {
+                    self.files
+                        .lock()
+                        .expect("files lock")
+                        .get(&object.display_path)
+                        .map(|v| v.len() as u64)
+                        .unwrap_or(0)
+                });
             Ok(MetadataResult {
                 level,
                 is_dir: false,
@@ -1737,7 +1856,7 @@ mod tests {
         fn capabilities(&self) -> CapabilitySet {
             CapabilitySet {
                 can_range_read: true,
-                can_range_write: true,
+                can_range_write: self.range_write_supported,
                 can_rename: true,
                 can_provide_progress: true,
                 can_verify_by_checksum: true,
@@ -2027,6 +2146,62 @@ mod tests {
                 crate::chunked::CHUNKED_RANGE_CHUNK_BYTES * 2
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn upload_only_relay_backpressures_range_capable_source() {
+        let total_len = crate::chunked::CHUNKED_RANGE_MIN_BYTES + 1;
+        let mut source = MockBackend::new("range-source", false);
+        source.generate_source("generated.bin", total_len);
+        let mut destination = MockBackend::new("upload-only-destination", false);
+        destination.range_write_supported = false;
+        let gate = Arc::new(StreamWriteGate::new(Arc::clone(&source.source_bytes_read)));
+        destination.stream_write_gate = Some(Arc::clone(&gate));
+        let src = make_ref("range-source", "generated.bin");
+        let dst = make_ref("upload-only-destination", "large-copy.bin");
+        let (tx, _rx) = watch::channel(ProgressInfo::single_file(0, Some(total_len), false));
+
+        let transfer = client_relay_copy(
+            &source,
+            &src,
+            &destination,
+            &dst,
+            &tx,
+            CopyRelayOptions::default(),
+        );
+        tokio::pin!(transfer);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut transfer => panic!("upload completed before its source was released: {result:?}"),
+                () = gate.started.notified() => {},
+            }
+        })
+        .await
+        .expect("destination should consume source data promptly");
+
+        let bytes_at_first_write = gate.source_bytes_at_first_write.load(Ordering::Relaxed);
+        assert_eq!(bytes_at_first_write, STREAM_PROBE_CHUNK_BYTES as u64);
+        assert!(bytes_at_first_write < total_len);
+        tokio::task::yield_now().await;
+        assert_eq!(
+            source.source_bytes_read.load(Ordering::Relaxed),
+            bytes_at_first_write,
+            "source must not read ahead while destination consumption is paused"
+        );
+
+        gate.release.notify_one();
+        let result = transfer.await.expect("streaming relay should complete");
+        assert_eq!(result.bytes_transferred, total_len);
+        let source_ranges = source.read_ranges();
+        assert_eq!(source_ranges.len(), 1);
+        assert!(source_ranges[0].is_none());
+        assert_eq!(source.source_bytes_read.load(Ordering::Relaxed), total_len);
+        let output = destination.get("large-copy.bin").unwrap();
+        assert_eq!(output.len() as u64, total_len);
+        assert!(output
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| *byte == (index % 251) as u8));
     }
 
     #[tokio::test]

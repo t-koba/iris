@@ -1,7 +1,7 @@
 use crate::error_handler::RetryPolicy;
 use crate::method_selector::global_concurrency_governor;
 use crate::verify::{verify_strong, VerifyResult};
-use futures_util::stream::{FuturesUnordered, Stream, StreamExt};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use iris_core_domain::backend_adapter::BackendAdapter;
 use iris_core_domain::memory_budget::{MemoryBudget, MemoryBudgetPermit};
 use iris_core_domain::types::error::{BackendError, NetworkErrorDetail};
@@ -16,20 +16,18 @@ use iris_jobstore::repository::{
 };
 use iris_jobstore::writer_task::JobStore;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::future::Future;
 use std::io::Cursor;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
-use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) const CHUNKED_RANGE_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 pub(crate) const CHUNKED_RANGE_MIN_BYTES: u64 = CHUNKED_RANGE_CHUNK_BYTES * 2;
-pub(crate) const CHUNKED_RANGE_MAX_BUFFERED_BYTES: u64 = 256 * 1024 * 1024;
 pub(crate) const CHUNKED_RANGE_DEFAULT_IN_FLIGHT: usize = 8;
 const CHUNKED_RANGE_MAX_IN_FLIGHT: usize = 16;
 const TRANSFER_MEMORY_BUDGET_EXCEEDED_OPERATION: &str =
@@ -60,153 +58,9 @@ pub(crate) struct ChunkedTransferPlan {
 
 #[derive(Debug)]
 struct RangeChunk {
-    index: usize,
     range: ByteRange,
     bytes: Vec<u8>,
     _permit: MemoryBudgetPermit,
-}
-
-#[derive(Debug)]
-struct BufferedRangeChunk {
-    bytes: Vec<u8>,
-    _permit: MemoryBudgetPermit,
-}
-
-pub(crate) struct ChunkedRangeReader<'a> {
-    backend: &'a dyn BackendAdapter,
-    object: ObjectRef,
-    plan: ChunkedTransferPlan,
-    recorder: Option<ChunkStateRecorder>,
-    next_to_schedule: usize,
-    next_to_emit: usize,
-    in_flight: FuturesUnordered<ChunkFuture<'a>>,
-    ready: BTreeMap<usize, BufferedRangeChunk>,
-    current: Option<(BufferedRangeChunk, usize)>,
-    retry: ChunkRetryControls,
-}
-
-impl<'a> ChunkedRangeReader<'a> {
-    fn with_plan(
-        backend: &'a dyn BackendAdapter,
-        object: ObjectRef,
-        plan: ChunkedTransferPlan,
-        recorder: Option<ChunkStateRecorder>,
-        retry: ChunkRetryControls,
-    ) -> Self {
-        Self {
-            backend,
-            object,
-            plan,
-            recorder,
-            next_to_schedule: 0,
-            next_to_emit: 0,
-            in_flight: FuturesUnordered::new(),
-            ready: BTreeMap::new(),
-            current: None,
-            retry,
-        }
-    }
-
-    fn schedule_available(&mut self) {
-        while self.in_flight.len() < self.plan.max_in_flight
-            && self.next_to_schedule < self.plan.ranges.len()
-        {
-            let index = self.next_to_schedule;
-            let range = self.plan.ranges[index].clone();
-            self.in_flight.push(read_range_chunk(
-                self.backend,
-                self.object.clone(),
-                index,
-                range,
-                self.recorder.clone(),
-                self.retry.clone(),
-            ));
-            self.next_to_schedule += 1;
-        }
-    }
-
-    fn load_ready_chunk(&mut self) -> bool {
-        let Some(chunk) = self.ready.remove(&self.next_to_emit) else {
-            return false;
-        };
-        self.next_to_emit += 1;
-        if chunk.bytes.is_empty() {
-            return true;
-        }
-        self.current = Some((chunk, 0));
-        true
-    }
-
-    fn copy_current_to(&mut self, buf: &mut ReadBuf<'_>) -> bool {
-        let Some((chunk, offset)) = self.current.as_mut() else {
-            return false;
-        };
-        let remaining = &chunk.bytes[*offset..];
-        let to_copy = remaining.len().min(buf.remaining());
-        buf.put_slice(&remaining[..to_copy]);
-        *offset += to_copy;
-        if *offset == chunk.bytes.len() {
-            self.current = None;
-        }
-        to_copy > 0
-    }
-
-    fn is_complete(&self) -> bool {
-        self.next_to_emit == self.plan.ranges.len()
-            && self.current.is_none()
-            && self.ready.is_empty()
-            && self.in_flight.is_empty()
-    }
-}
-
-impl AsyncRead for ChunkedRangeReader<'_> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        if buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-
-        loop {
-            if self.copy_current_to(buf) {
-                return Poll::Ready(Ok(()));
-            }
-
-            if self.load_ready_chunk() {
-                continue;
-            }
-
-            if self.is_complete() {
-                return Poll::Ready(Ok(()));
-            }
-
-            self.schedule_available();
-            match Pin::new(&mut self.in_flight).poll_next(cx) {
-                Poll::Ready(Some(Ok(chunk))) => {
-                    self.ready.insert(
-                        chunk.index,
-                        BufferedRangeChunk {
-                            bytes: chunk.bytes,
-                            _permit: chunk._permit,
-                        },
-                    );
-                }
-                Poll::Ready(Some(Err(error))) => {
-                    return Poll::Ready(Err(std::io::Error::other(format!(
-                        "range read failed: {error}"
-                    ))));
-                }
-                Poll::Ready(None) => {
-                    if self.is_complete() {
-                        return Poll::Ready(Ok(()));
-                    }
-                }
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-    }
 }
 
 impl ChunkStateRecorder {
@@ -222,27 +76,6 @@ impl ChunkStateRecorder {
             entry_index,
             etag,
         }
-    }
-
-    fn record_plan(&self, plan: &ChunkedTransferPlan) -> Result<(), BackendError> {
-        for range in &plan.ranges {
-            self.record(range, PersistedChunkState::Pending, None)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn record_transfer_outcome(
-        &self,
-        total_len: u64,
-        state: PersistedChunkState,
-    ) -> Result<(), BackendError> {
-        let plan = plan_chunked_transfer(total_len, CHUNKED_RANGE_CHUNK_BYTES, 1);
-        for range in &plan.ranges {
-            self.record(range, state.clone(), None)?;
-        }
-        self.job_store
-            .flush()
-            .map_err(jobstore_error_to_backend_error)
     }
 
     fn record(
@@ -264,13 +97,6 @@ impl ChunkStateRecorder {
             .upsert_chunk_state(&chunk)
             .map_err(jobstore_error_to_backend_error)
     }
-}
-
-pub(crate) fn should_use_chunked_range(total_len: Option<u64>, can_range_read: bool) -> bool {
-    can_range_read
-        && total_len.is_some_and(|len| {
-            (CHUNKED_RANGE_MIN_BYTES..=CHUNKED_RANGE_MAX_BUFFERED_BYTES).contains(&len)
-        })
 }
 
 pub(crate) fn should_use_chunked_range_write(
@@ -502,15 +328,9 @@ pub(crate) async fn copy_chunked_to_multipart(
             let session = session.clone();
             let retry = retry.clone();
             in_flight.push(async move {
-                let chunk = read_range_chunk(
-                    src_backend,
-                    source,
-                    index,
-                    range.clone(),
-                    None,
-                    retry.clone(),
-                )
-                .await?;
+                let chunk =
+                    read_range_chunk(src_backend, source, range.clone(), None, retry.clone())
+                        .await?;
                 let bytes: Arc<[u8]> = chunk.bytes.into();
                 let part = retry_backend_operation(
                     &retry.policy,
@@ -1029,7 +849,6 @@ pub(crate) async fn copy_chunked_with_range_writes(
                 in_flight.push(read_range_chunk(
                     src_backend,
                     src.clone(),
-                    index,
                     range,
                     recorder.clone(),
                     retry.clone(),
@@ -1147,43 +966,6 @@ pub(crate) async fn copy_chunked_with_range_writes(
     result
 }
 
-pub(crate) async fn read_chunked_to_vec(
-    backend: &dyn BackendAdapter,
-    object: ObjectRef,
-    total_len: u64,
-    requested_in_flight: usize,
-    recorder: Option<ChunkStateRecorder>,
-    retry: ChunkRetryControls,
-) -> Result<Vec<u8>, BackendError> {
-    let capacity = usize::try_from(total_len.min(CHUNKED_RANGE_MAX_BUFFERED_BYTES)).unwrap_or(0);
-    let mut bytes = Vec::with_capacity(capacity);
-    let plan = plan_chunked_transfer(total_len, CHUNKED_RANGE_CHUNK_BYTES, requested_in_flight);
-    let _request_budget = request_budget(plan.max_in_flight).await?;
-    if let Some(recorder) = &recorder {
-        recorder.record_plan(&plan)?;
-    }
-    let mut reader = ChunkedRangeReader::with_plan(backend, object, plan, recorder.clone(), retry);
-    if let Err(error) = reader.read_to_end(&mut bytes).await {
-        if let Some(recorder) = &recorder {
-            recorder
-                .job_store
-                .flush()
-                .map_err(jobstore_error_to_backend_error)?;
-        }
-        return Err(BackendError::Internal(Box::new(error)));
-    }
-    if bytes.len() as u64 != total_len {
-        return Err(BackendError::Internal(Box::new(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            format!(
-                "chunked range read returned {} bytes for expected {total_len}",
-                bytes.len()
-            ),
-        ))));
-    }
-    Ok(bytes)
-}
-
 pub(crate) fn plan_chunked_transfer(
     total_len: u64,
     chunk_len: u64,
@@ -1210,7 +992,6 @@ pub(crate) fn plan_chunked_transfer(
 fn read_range_chunk<'a>(
     backend: &'a dyn BackendAdapter,
     object: ObjectRef,
-    index: usize,
     range: ByteRange,
     recorder: Option<ChunkStateRecorder>,
     retry: ChunkRetryControls,
@@ -1261,7 +1042,6 @@ fn read_range_chunk<'a>(
 
         match result {
             Ok((bytes, permit)) => Ok(RangeChunk {
-                index,
                 range,
                 bytes,
                 _permit: permit,
@@ -1399,27 +1179,6 @@ mod tests {
 
         let capped = plan_chunked_transfer(10, 4, CHUNKED_RANGE_MAX_IN_FLIGHT + 1);
         assert_eq!(capped.max_in_flight, CHUNKED_RANGE_MAX_IN_FLIGHT);
-    }
-
-    #[test]
-    fn should_use_chunked_range_requires_size_and_capability() {
-        assert!(should_use_chunked_range(
-            Some(CHUNKED_RANGE_MIN_BYTES),
-            true
-        ));
-        assert!(!should_use_chunked_range(
-            Some(CHUNKED_RANGE_MIN_BYTES - 1),
-            true
-        ));
-        assert!(!should_use_chunked_range(
-            Some(CHUNKED_RANGE_MAX_BUFFERED_BYTES + 1),
-            true
-        ));
-        assert!(!should_use_chunked_range(
-            Some(CHUNKED_RANGE_MIN_BYTES),
-            false
-        ));
-        assert!(!should_use_chunked_range(None, true));
     }
 
     #[tokio::test]
