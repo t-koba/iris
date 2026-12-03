@@ -151,9 +151,11 @@ pub fn handle(state: &mut AppState, message: ConnectionMessage) -> Task<Message>
             }
             Task::none()
         }
-        ConnectionMessage::DriveConnectCompleted { id, result } => {
-            drive_connect_completed(state, &id, result)
-        }
+        ConnectionMessage::DriveConnectCompleted {
+            id,
+            persistence_approved,
+            result,
+        } => drive_connect_completed(state, &id, persistence_approved, result),
         ConnectionMessage::CloudWebDavBaseUrlChanged(value) => {
             if let Some(form) = active_cloud_form_mut(&mut state.active_dialog) {
                 form.webdav_base_url = value;
@@ -703,7 +705,7 @@ fn perform_connect_drive(
         return Task::none();
     }
     let id = Arc::new(());
-    let (approved, mut approval) = watch::channel(false);
+    let (approved, approval) = watch::channel(false);
     form.drive_attempt = Some(DriveAuthorizationAttempt {
         id: id.clone(),
         approved,
@@ -712,27 +714,51 @@ fn perform_connect_drive(
     let display_name = form.display_name.trim().to_owned();
     let client_id = form.drive_client_id.trim().to_owned();
     let scope = form.drive_scope;
+    let authorize = async move {
+        let oauth = DriveOAuth::new(&client_id).map_err(drive_oauth_error)?;
+        let pending = oauth.begin(scope).await.map_err(drive_oauth_error)?;
+        let url = pending.authorization_url().to_string();
+        if !tokio::task::spawn_blocking(move || open_url(&url))
+            .await
+            .unwrap_or(false)
+        {
+            return Err("connections-drive-browser-failed");
+        }
+        let tokens = pending.complete().await.map_err(drive_oauth_error)?;
+        Ok((client_id, tokens))
+    };
+    drive_connect_task(
+        id,
+        approval,
+        authorize,
+        move |(client_id, tokens)| async move {
+            app_runtime()
+                .connect_google_drive_account(display_name, client_id, scope, tokens)
+                .await
+                .map(cloud_sidebar_item)
+                .map_err(|_| "connections-drive-connect-failed")
+        },
+    )
+}
+
+fn drive_connect_task<T: Send + 'static, P>(
+    id: Arc<()>,
+    mut approval: watch::Receiver<bool>,
+    authorize: impl Future<Output = Result<T, &'static str>> + Send + 'static,
+    persist: impl FnOnce(T) -> P + Send + 'static,
+) -> Task<Message>
+where
+    P: Future<Output = Result<SidebarItem, &'static str>> + Send + 'static,
+{
     Task::run(
         iced::stream::channel(1, async move |mut events| {
-            let authorize = async {
-                let oauth = DriveOAuth::new(&client_id).map_err(drive_oauth_error)?;
-                let pending = oauth.begin(scope).await.map_err(drive_oauth_error)?;
-                let url = pending.authorization_url().to_string();
-                if !tokio::task::spawn_blocking(move || open_url(&url))
-                    .await
-                    .unwrap_or(false)
-                {
-                    return Err("connections-drive-browser-failed");
-                }
-                pending.complete().await.map_err(drive_oauth_error)
-            };
             let authorized = tokio::select! {
                 biased;
                 _ = approval.changed() => return, // The form dropped the sender before approval.
                 result = authorize => result,
             };
-            let result = match authorized {
-                Err(key) => Err(key),
+            let (persistence_approved, result) = match authorized {
+                Err(key) => (false, Err(key)),
                 Ok(tokens) => {
                     // Only a form that still owns this attempt may approve persistence. The task
                     // keeps the tokens while waiting, and the loopback listener is already closed.
@@ -744,15 +770,15 @@ fn perform_connect_drive(
                     {
                         return;
                     }
-                    app_runtime()
-                        .connect_google_drive_account(display_name, client_id, scope, tokens)
-                        .await
-                        .map(cloud_sidebar_item)
-                        .map_err(|_| "connections-drive-connect-failed")
+                    (true, persist(tokens).await)
                 }
             };
             let _ = events
-                .send(ConnectionMessage::DriveConnectCompleted { id, result })
+                .send(ConnectionMessage::DriveConnectCompleted {
+                    id,
+                    persistence_approved,
+                    result,
+                })
                 .await;
         }),
         Message::from,
@@ -772,6 +798,7 @@ fn drive_oauth_error(error: OAuthError) -> &'static str {
 fn drive_connect_completed(
     state: &mut AppState,
     id: &Arc<()>,
+    persistence_approved: bool,
     result: Result<SidebarItem, &'static str>,
 ) -> Task<Message> {
     let active = active_drive_attempt(state, id).is_some();
@@ -788,12 +815,13 @@ fn drive_connect_completed(
                 form.error_message = Some(tr(key));
             }
         }
-        Err(key) => state.add_notification(
+        Err(key) if persistence_approved => state.add_notification(
             NotificationSeverity::Error,
             tr("notification-drive-connect-failed-title"),
             tr(key),
             vec![NotificationAction::Dismiss],
         ),
+        Err(_) => {}
     }
     Task::none()
 }
@@ -1028,6 +1056,7 @@ mod tests {
         assert!(matches!(
             messages.as_slice(),
             [ConnectionMessage::DriveConnectCompleted {
+                persistence_approved: false,
                 result: Err("connections-drive-client-id-invalid"),
                 ..
             }]
@@ -1118,7 +1147,7 @@ mod tests {
                 match abandon {
                     "browser failure" | "decline" => {
                         let expected = if abandon == "decline" { "connections-drive-auth-rejected" } else { "connections-drive-browser-failed" };
-                        assert!(matches!(messages.as_slice(), [ConnectionMessage::DriveConnectCompleted { result: Err(key), .. }] if *key == expected));
+                        assert!(matches!(messages.as_slice(), [ConnectionMessage::DriveConnectCompleted { persistence_approved: false, result: Err(key), .. }] if *key == expected));
                         let debug = format!("{:?}", messages[0].clone());
                         for name in ["state", "code_challenge", "redirect_uri"] {
                             assert!(!debug.contains(param(name).as_ref()));
@@ -1133,27 +1162,47 @@ mod tests {
         }
     }
 
-    #[test]
-    fn drive_failure_after_closing_the_dialog_notifies_globally() {
+    #[tokio::test]
+    async fn drive_approved_persistence_failure_after_closing_the_dialog_notifies_globally() {
+        use iced::futures::{FutureExt, StreamExt};
+        use iced_runtime::Action::Output;
+        use std::future::ready;
+
         let mut state = drive_dialog();
         let id = Arc::new(());
-        let (approved, _approval) = watch::channel(true);
+        let (approved, approval) = watch::channel(false);
         active_cloud_form_mut(&mut state.active_dialog)
             .unwrap()
             .drive_attempt = Some(DriveAuthorizationAttempt {
             id: id.clone(),
             approved,
         });
+        let task = drive_connect_task(id.clone(), approval, ready(Ok(())), |()| {
+            ready(Err("connections-drive-connect-failed"))
+        });
+        let mut stream = iced_runtime::task::into_stream(task).expect("expected Drive task");
+        let Some(Output(Message::Connection(
+            ready @ ConnectionMessage::DriveAuthorizationReady(_),
+        ))) = stream.next().await
+        else {
+            panic!("expected authorization ready");
+        };
+        assert!(stream.next().now_or_never().is_none());
+        let _ = handle(&mut state, ready);
         assert!(active_drive_attempt(&state, &id).unwrap().is_finishing());
         let _ =
             super::super::dialogs::handle_dialog(&mut state, crate::messages::DialogMessage::Close);
-        let _ = handle(
-            &mut state,
-            ConnectionMessage::DriveConnectCompleted {
-                id,
+        let Some(Output(Message::Connection(
+            completed @ ConnectionMessage::DriveConnectCompleted {
+                persistence_approved: true,
                 result: Err("connections-drive-connect-failed"),
+                ..
             },
-        );
+        ))) = stream.next().await
+        else {
+            panic!("expected an approved persistence failure");
+        };
+        let _ = handle(&mut state, completed);
 
         assert!(state.active_dialog.is_none());
         assert_eq!(state.notifications.len(), 1);
@@ -1190,11 +1239,13 @@ mod tests {
             &mut state,
             ConnectionMessage::DriveConnectCompleted {
                 id: old_id,
+                persistence_approved: false,
                 result: Err("connections-drive-auth-failed"),
             },
         );
         assert!(!active_drive_attempt(&state, &id).unwrap().is_finishing());
         assert!(drive_form(&state).error_message.is_none());
+        assert!(state.notifications.is_empty());
         let _ = handle(
             &mut state,
             ConnectionMessage::DriveAuthorizationReady(id.clone()),
@@ -1209,6 +1260,7 @@ mod tests {
             &mut state,
             ConnectionMessage::DriveConnectCompleted {
                 id,
+                persistence_approved: true,
                 result: Ok(cloud_sidebar_item(location)),
             },
         );

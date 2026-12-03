@@ -147,6 +147,7 @@ pub enum ConnectionMessage {
     DriveAuthorizationReady(Arc<()>),
     DriveConnectCompleted {
         id: Arc<()>,
+        persistence_approved: bool,
         result: Result<SidebarItem, &'static str>,
     },
     CloudWebDavBaseUrlChanged(WebDavInput),
