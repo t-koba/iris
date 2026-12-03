@@ -1,8 +1,9 @@
-//! Google Drive API v3 transport and read-only adapter. The caller supplies an access token
-//! and owns refresh. The client uses Drive's default listing corpus; it does not send
-//! shared-drive options or resource keys.
+//! Google Drive API v3 transport and read-only adapter, with a separate desktop OAuth helper.
+//! The adapter takes a caller-supplied access token and does not refresh it. The API client
+//! uses Drive's default listing corpus and does not send shared-drive options or resource keys.
 
 mod adapter;
+pub mod oauth;
 pub use adapter::GoogleDriveAdapter;
 
 use bytes::Bytes;

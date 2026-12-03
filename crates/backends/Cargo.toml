@@ -17,7 +17,7 @@ iris-smb-client = { workspace = true }
 async-trait = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
-reqwest = { workspace = true, features = ["multipart"] }
+reqwest = { workspace = true, features = ["form", "multipart"] }
 rustls = { workspace = true }
 aws-sdk-s3 = { workspace = true }
 aws-config = { workspace = true }
