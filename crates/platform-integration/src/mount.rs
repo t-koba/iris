@@ -134,16 +134,7 @@ pub fn is_local_filesystem(path: &Path) -> bool {
         else {
             return false;
         };
-        let candidates = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|line| {
-                let (mount, _) = parse_macos_mount_line(line)?;
-                let (_, opts) = line.rsplit_once(" (")?;
-                let local = opts.split([',', ')']).any(|flag| flag.trim() == "local");
-                path.starts_with(&mount).then_some((mount, local))
-            })
-            .collect();
-        is_longest_mount_local(candidates)
+        is_local_macos_mount(path, &String::from_utf8_lossy(&output.stdout))
     }
     #[cfg(target_os = "windows")]
     {
@@ -154,7 +145,7 @@ pub fn is_local_filesystem(path: &Path) -> bool {
         // Both arguments are NUL-terminated or bounded output buffers.
         unsafe {
             GetVolumePathNameW(path.as_ptr(), root.as_mut_ptr(), root.len() as u32) != 0
-                && matches!(GetDriveTypeW(root.as_ptr()), 2 | 3 | 6) // removable, fixed, RAM disk
+                && is_local_windows_drive_type(GetDriveTypeW(root.as_ptr()))
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -164,7 +155,26 @@ pub fn is_local_filesystem(path: &Path) -> bool {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "macos", test))]
+fn is_local_macos_mount(path: &Path, table: &str) -> bool {
+    let candidates = table
+        .lines()
+        .filter_map(|line| {
+            let (mount, opts) = macos_mount_fields(line)?;
+            let mount = PathBuf::from(mount);
+            let local = opts.split([',', ')']).any(|flag| flag.trim() == "local");
+            path.starts_with(&mount).then_some((mount, local))
+        })
+        .collect();
+    is_longest_mount_local(candidates)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_local_windows_drive_type(drive_type: u32) -> bool {
+    matches!(drive_type, 2 | 3 | 6) // DRIVE_REMOVABLE, DRIVE_FIXED, DRIVE_RAMDISK
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn is_longest_mount_local(candidates: Vec<(PathBuf, bool)>) -> bool {
     let Some(longest) = candidates
         .iter()
@@ -624,8 +634,7 @@ fn macos_mount_table() -> Vec<(PathBuf, VolumeKind)> {
 /// `//user@server/share on /Volumes/share (smbfs, nodev, ...)`
 #[cfg(any(target_os = "macos", test))]
 fn parse_macos_mount_line(line: &str) -> Option<(PathBuf, VolumeKind)> {
-    let (_, rest) = line.split_once(" on ")?;
-    let (mount_point, options) = rest.rsplit_once(" (")?;
+    let (mount_point, options) = macos_mount_fields(line)?;
     let fs_type = options.split([',', ')']).next()?.trim();
     let kind = match fs_type {
         "smbfs" => VolumeKind::Smb,
@@ -634,6 +643,12 @@ fn parse_macos_mount_line(line: &str) -> Option<(PathBuf, VolumeKind)> {
         _ => VolumeKind::Local,
     };
     Some((PathBuf::from(mount_point), kind))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_mount_fields(line: &str) -> Option<(&str, &str)> {
+    let (_, rest) = line.split_once(" on ")?;
+    rest.rsplit_once(" (")
 }
 
 /// `server/share[/subdir]`, the source of an SMB mount without its leading `//`.
@@ -1061,6 +1076,44 @@ mod tests {
         assert_eq!(percent_decode("My%20Share"), "My Share");
         assert_eq!(percent_decode("100%"), "100%");
         assert_eq!(percent_decode("%zz"), "%zz");
+    }
+
+    #[test]
+    fn drive_move_classifies_macos_mounts_by_longest_match() {
+        // Deliberately out of nesting order, with a mount point containing a space.
+        let table = concat!(
+            "/dev/disk2s1 on /Volumes/My Share/cache (apfs, local)\n",
+            "//nas/share on /Volumes/My Share (smbfs, nodev, mounted by localuser)\n",
+            "/dev/disk1s1 on / (apfs, local, read-only)\n",
+        );
+        assert!(is_local_macos_mount(Path::new("/Users/test/file"), table));
+        assert!(is_local_macos_mount(
+            Path::new("/Volumes/My Shared/file"),
+            table
+        ));
+        assert!(!is_local_macos_mount(
+            Path::new("/Volumes/My Share/file"),
+            table
+        ));
+        let cached = Path::new("/Volumes/My Share/cache/file");
+        assert!(is_local_macos_mount(cached, table));
+
+        let ambiguous = format!("{table}nas:/cache on /Volumes/My Share/cache (nfs, nodev)\n");
+        assert!(!is_local_macos_mount(cached, &ambiguous));
+        assert!(!is_local_macos_mount(cached, "unrecognized mount output"));
+        assert!(!is_local_macos_mount(cached, "disk on / (unknown, nodev)"));
+    }
+
+    #[test]
+    fn drive_move_accepts_only_known_local_windows_drive_types() {
+        for local in [2, 3, 6] {
+            // Removable, fixed, RAM disk.
+            assert!(is_local_windows_drive_type(local), "drive type {local}");
+        }
+        for other in [0, 1, 4, 5, 7] {
+            // Unknown, no root, remote, optical, unrecognized.
+            assert!(!is_local_windows_drive_type(other), "drive type {other}");
+        }
     }
 
     #[test]

@@ -2216,6 +2216,117 @@ async fn drive_to_local_move_checks_destination_identity_and_content_before_undo
     assert_eq!(std::fs::read(path).unwrap(), DRIVE_PAYLOAD);
 }
 
+#[tokio::test]
+async fn drive_to_local_move_retries_exact_fake_trash_receipt_after_conflicts() {
+    use iris_backends::common::rename_no_replace;
+    use iris_platform_integration::trash::TrashReceipt;
+    use std::cell::{Cell, RefCell};
+
+    let f = DriveRelayFixture::new().await;
+    let ((outcome, receipts), ()) = bounded_download(async {
+        tokio::join!(f.download_move(f.download_source()), async {
+            f.serve_download_copy().await;
+            f.download_metadata(1, false).await;
+            f.download_patch(2, true).await;
+        })
+    })
+    .await;
+    assert!(outcome.unwrap().applied);
+    let receipt = receipts[0].drive_local_move.as_ref().unwrap();
+    let destination = f.download_path();
+    let id = get_local_stable_id(&destination).unwrap();
+    let guidance = f.runtime.backend_error_guidance();
+    let fake_trash = tempfile::tempdir_in(destination.parent().unwrap()).unwrap();
+    let trashed_path = fake_trash.path().join("entry");
+    let issued = RefCell::new(None);
+    let restores = Cell::new(0);
+    let replay = |undo| {
+        f.runtime.replay_drive_local_move_with_trash(
+            receipt,
+            undo,
+            &guidance,
+            async |original_path: PathBuf| {
+                rename_no_replace(&original_path, &trashed_path).unwrap();
+                let exact = TrashReceipt {
+                    original_path,
+                    trashed_path: Some(trashed_path.clone()),
+                    trash_id: None,
+                    normalized_path: None,
+                    deletion_instance: Some("synthetic-deletion".into()),
+                };
+                assert!(issued.replace(Some(exact.clone())).is_none());
+                Ok(exact)
+            },
+            async |exact: TrashReceipt| {
+                assert_eq!(Some(&exact), issued.borrow().as_ref());
+                restores.set(restores.get() + 1);
+                if restores.get() == 1 {
+                    return Err("synthetic restore failure".into());
+                }
+                rename_no_replace(exact.trashed_path.as_deref().unwrap(), &exact.original_path)
+                    .unwrap();
+                Ok(())
+            },
+        )
+    };
+
+    let (undo, ()) = bounded_download(async {
+        tokio::join!(replay(true), async {
+            f.download_metadata(2, true).await;
+            f.download_patch(3, false).await;
+        })
+    })
+    .await;
+    undo.unwrap();
+    assert!(!destination.exists());
+    assert_eq!(get_local_stable_id(&trashed_path).unwrap(), id);
+    let staged = issued.borrow().as_ref().unwrap().original_path.clone();
+    assert!(!staged.exists());
+
+    std::fs::write(&destination, b"occupied").unwrap();
+    // No Drive response is scripted: a destination conflict must stop replay first.
+    assert!(bounded_download(replay(false))
+        .await
+        .unwrap_err()
+        .contains("occupied"));
+    assert_eq!(std::fs::read(&destination).unwrap(), b"occupied");
+    std::fs::remove_file(&destination).unwrap();
+
+    // Even identical bytes at the staging path are not the trashed file.
+    std::fs::write(&staged, DRIVE_PAYLOAD).unwrap();
+    let conflict_id = get_local_stable_id(&staged).unwrap();
+    let (redo, ()) =
+        bounded_download(async { tokio::join!(replay(false), f.download_metadata(3, false)) })
+            .await;
+    assert!(redo.unwrap_err().contains("identity changed"));
+    assert_eq!(get_local_stable_id(&staged).unwrap(), conflict_id);
+    assert_eq!(std::fs::read(&staged).unwrap(), DRIVE_PAYLOAD);
+    assert!(!destination.exists());
+    assert_eq!(restores.get(), 0);
+    std::fs::remove_file(&staged).unwrap();
+
+    let (redo, ()) =
+        bounded_download(async { tokio::join!(replay(false), f.download_metadata(3, false)) })
+            .await;
+    assert_eq!(redo.unwrap_err(), "synthetic restore failure");
+    assert_eq!(get_local_stable_id(&trashed_path).unwrap(), id);
+    assert!(!destination.exists());
+
+    let (redo, ()) = bounded_download(async {
+        tokio::join!(replay(false), async {
+            f.download_metadata(3, false).await;
+            f.download_metadata(3, false).await;
+            f.download_patch(4, true).await;
+        })
+    })
+    .await;
+    redo.unwrap();
+    assert_eq!(restores.get(), 2);
+    assert!(!trashed_path.exists());
+    assert_eq!(get_local_stable_id(&destination).unwrap(), id);
+    assert_eq!(std::fs::read(destination).unwrap(), DRIVE_PAYLOAD);
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn drive_to_local_move_undo_redo_reuses_exact_os_trash_receipt() {

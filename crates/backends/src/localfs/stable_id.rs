@@ -85,3 +85,23 @@ pub fn get_stable_id_from_metadata(
     canonical.hash(&mut hasher);
     Ok(StableId(format!("path:{}", hasher.finish())))
 }
+
+#[cfg(all(test, any(unix, windows)))]
+mod tests {
+    use super::get_stable_id;
+    use std::fs;
+
+    #[test]
+    fn stable_id_survives_rename_and_distinguishes_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original");
+        let renamed = dir.path().join("renamed");
+        let other = dir.path().join("other");
+        fs::write(&original, b"same content").unwrap();
+        fs::write(&other, b"same content").unwrap();
+        let id = get_stable_id(&original).unwrap();
+        assert_ne!(id, get_stable_id(&other).unwrap());
+        fs::rename(&original, &renamed).unwrap();
+        assert_eq!(id, get_stable_id(&renamed).unwrap());
+    }
+}

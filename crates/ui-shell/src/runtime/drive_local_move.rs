@@ -320,6 +320,24 @@ impl AppRuntime {
         undo: bool,
         guidance: &BackendErrorGuidance,
     ) -> Result<(), String> {
+        self.replay_drive_local_move_with_trash(
+            receipt,
+            undo,
+            guidance,
+            trash_staged_file,
+            async |receipt| restore_trash_receipts(vec![receipt]).await,
+        )
+        .await
+    }
+
+    pub(super) async fn replay_drive_local_move_with_trash(
+        &self,
+        receipt: &DriveLocalMove,
+        undo: bool,
+        guidance: &BackendErrorGuidance,
+        trash: impl AsyncFnOnce(PathBuf) -> Result<TrashReceipt, String>,
+        restore: impl AsyncFnOnce(TrashReceipt) -> Result<(), String>,
+    ) -> Result<(), String> {
         let change = &receipt.0;
         self.require_drive_move_local(&change.destination)?;
         let registered = self.drive_move_backend(&change.backend)?;
@@ -327,11 +345,26 @@ impl AppRuntime {
         let mut state = change.state.lock().await;
         change.check_parent().await?;
         if undo {
-            change.undo(drive, &mut state, guidance).await
+            change.undo(drive, &mut state, guidance, trash).await
         } else {
-            change.redo(drive, &mut state, guidance).await
+            change.redo(drive, &mut state, guidance, restore).await
         }
     }
+}
+
+async fn trash_staged_file(staged: PathBuf) -> Result<TrashReceipt, String> {
+    let items = trash_paths_for_undo(vec![staged.clone()])
+        .await
+        .map_err(|error| {
+            format!(
+                "Google Drive source restored; cannot confirm local Trash for {}: {error}",
+                staged.display()
+            )
+        })?;
+    let [receipt] = trash_receipts_for_undo(&items)
+        .try_into()
+        .map_err(|_| "Missing local Trash receipt")?;
+    Ok(receipt)
 }
 
 async fn ensure_local_volume(parent: &Path) -> Result<(), String> {
@@ -426,6 +459,7 @@ impl Change {
         drive: &GoogleDriveAdapter,
         state: &mut Replay,
         guidance: &BackendErrorGuidance,
+        trash: impl AsyncFnOnce(PathBuf) -> Result<TrashReceipt, String>,
     ) -> Result<(), String> {
         let staged = self.stage.join("file");
         match state.local {
@@ -463,17 +497,7 @@ impl Change {
             }
         }
         self.check_vacant().await?;
-        let items = trash_paths_for_undo(vec![staged.clone()])
-            .await
-            .map_err(|error| {
-                format!(
-                    "Google Drive source restored; cannot confirm local Trash for {}: {error}",
-                    staged.display()
-                )
-            })?;
-        let [receipt] = trash_receipts_for_undo(&items)
-            .try_into()
-            .map_err(|_| "Missing local Trash receipt")?;
+        let receipt = trash(staged).await?;
         state.local = Local::Trashed(receipt);
         Ok(())
     }
@@ -483,6 +507,7 @@ impl Change {
         drive: &GoogleDriveAdapter,
         state: &mut Replay,
         guidance: &BackendErrorGuidance,
+        restore: impl AsyncFnOnce(TrashReceipt) -> Result<(), String>,
     ) -> Result<(), String> {
         state
             .source
@@ -508,7 +533,7 @@ impl Change {
                     if let Some(path) = &receipt.trashed_path {
                         self.check_file(path).await?;
                     }
-                    let result = restore_trash_receipts(vec![receipt.clone()]).await;
+                    let result = restore(receipt.clone()).await;
                     if result.is_err() {
                         self.check_file(&staged).await.or(result)?;
                     }
