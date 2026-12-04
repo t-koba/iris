@@ -16,9 +16,9 @@ use iris_smb_client::{
     close, copy_file_chunks, create_directory, delete, list_directory_once, open_file_and_read,
     open_file_for_read, open_file_for_write, read_file_ranges_pipelined, rename, set_basic_info,
     stat_path, write_file_at, write_file_chunks_pipelined, Smb2CreateDisposition,
-    Smb2FileAttributes, Smb2FileBasicInformation, SmbConnectionActor, SmbConnectionError,
-    SmbDirectoryEntry, SmbDirectoryEnumeration, SmbHandle, SmbNtStatus, SmbReadRange,
-    DEFAULT_READ_CHUNK_LENGTH, DEFAULT_WRITE_CHUNK_LENGTH,
+    Smb2CreateResponse, Smb2FileAttributes, Smb2FileBasicInformation, SmbConnectionActor,
+    SmbConnectionError, SmbDirectoryEntry, SmbDirectoryEnumeration, SmbHandle, SmbNtStatus,
+    SmbReadRange, DEFAULT_READ_CHUNK_LENGTH, DEFAULT_WRITE_CHUNK_LENGTH,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use std::collections::HashMap;
@@ -412,6 +412,10 @@ impl SmbAdapter {
 
     fn native_listed_entry(&self, dir: &ObjectRef, entry: SmbDirectoryEntry) -> ListedEntry {
         let display_path = child_display_path(&dir.display_path, &entry.file_name);
+        // Reparse tags are not interpreted here, so none is safe to traverse as a directory.
+        let is_reparse_point = entry
+            .file_attributes
+            .contains(Smb2FileAttributes::REPARSE_POINT);
         ListedEntry::NameOnly(EntryNameOnly {
             object_ref: ObjectRef {
                 local_path_is_lossy: false,
@@ -425,10 +429,29 @@ impl SmbAdapter {
             name: entry.file_name,
             is_dir: entry
                 .file_attributes
-                .contains(Smb2FileAttributes::DIRECTORY),
-            is_symlink: false,
+                .contains(Smb2FileAttributes::DIRECTORY)
+                && !is_reparse_point,
+            is_symlink: is_reparse_point,
             is_inaccessible: false,
         })
+    }
+
+    async fn stat_path_native(
+        &self,
+        native: &SmbNativeSession,
+        object: &ObjectRef,
+    ) -> Result<Smb2CreateResponse, BackendError> {
+        stat_path(&native.actor, smb_relative_path(&object.display_path)?)
+            .await
+            .map_err(|error| match error {
+                SmbConnectionError::UnexpectedStatus {
+                    status: 0xc000_000f | 0xc000_0034 | 0xc000_003a,
+                    ..
+                } => BackendError::NotFound {
+                    object: object.clone(),
+                },
+                error => smb_network_error("stat child", error),
+            })
     }
 
     async fn stat_native(
@@ -449,20 +472,13 @@ impl SmbAdapter {
             });
         }
 
-        let entry = stat_path(&native.actor, smb_relative_path(&object.display_path)?)
-            .await
-            .map_err(|error| match error {
-                SmbConnectionError::UnexpectedStatus {
-                    status: 0xc000_000f | 0xc000_0034 | 0xc000_003a,
-                    ..
-                } => BackendError::NotFound {
-                    object: object.clone(),
-                },
-                error => smb_network_error("stat child", error),
-            })?;
+        let entry = self.stat_path_native(native, object).await?;
         let is_dir = entry
             .file_attributes
-            .contains(Smb2FileAttributes::DIRECTORY);
+            .contains(Smb2FileAttributes::DIRECTORY)
+            && !entry
+                .file_attributes
+                .contains(Smb2FileAttributes::REPARSE_POINT);
 
         Ok(MetadataResult {
             level,
@@ -773,9 +789,15 @@ impl SmbAdapter {
         let mut stack = vec![(object.display_path.clone(), false)];
         while let Some((display_path, visited)) = stack.pop() {
             let object = self.object_ref_for_display_path(&display_path);
-            let metadata = self.stat_native(native, &object, MetadataLevel::L0).await?;
+            let metadata = self.stat_path_native(native, &object).await?;
+            let is_directory = metadata
+                .file_attributes
+                .contains(Smb2FileAttributes::DIRECTORY);
+            let is_reparse_point = metadata
+                .file_attributes
+                .contains(Smb2FileAttributes::REPARSE_POINT);
             let smb_path = smb_relative_path(&display_path)?;
-            if metadata.is_dir {
+            if is_directory && !is_reparse_point {
                 if visited {
                     delete(&native.actor, smb_path, true)
                         .await
@@ -794,7 +816,7 @@ impl SmbAdapter {
                     stack.push((child_display_path(&display_path, &entry.file_name), false));
                 }
             } else {
-                delete(&native.actor, smb_path, false)
+                delete(&native.actor, smb_path, is_directory)
                     .await
                     .map_err(|error| smb_network_error("delete file", error))?;
             }
@@ -1800,6 +1822,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_directory_reparse_points_are_not_traversed_and_delete_as_links() {
+        let (config, server_task) =
+            start_fake_native_server(FakeNativeScenario::ReparsePoint).await;
+        let backend_id = BackendId("smb:reparse".into());
+        let adapter = SmbAdapter::new(config, backend_id.clone());
+        let root = object_ref(&backend_id, "");
+        let page = adapter
+            .list_names(&root, None)
+            .await
+            .expect("list reparse point");
+        assert_eq!(page.entries.len(), 1);
+        let link = page.entries[0].name();
+        assert_eq!(link.name, "junction");
+        assert!(link.is_symlink);
+        assert!(!link.is_dir);
+
+        let object = link.object_ref.clone();
+        let metadata = adapter.stat(&object).await.expect("stat reparse point");
+        assert!(!metadata.is_dir);
+        adapter
+            .delete(&object, DeleteMode::Permanent)
+            .await
+            .expect("delete the reparse point");
+        server_task.await.expect("server task");
+    }
+
+    #[tokio::test]
     async fn native_list_names_uses_smb_actor_session() {
         let (config, server_task) = start_fake_native_server(FakeNativeScenario::ListRoot).await;
         let backend_id = BackendId("smb:native".to_string());
@@ -2265,6 +2314,7 @@ mod tests {
             release_close: tokio::sync::oneshot::Receiver<()>,
         },
         StatMetadata,
+        ReparsePoint,
         PoolInvalidation,
         ListRoot,
         ReadFile,
@@ -2322,6 +2372,7 @@ mod tests {
                     )
                     .await
                 }
+                FakeNativeScenario::ReparsePoint => handle_reparse_point(&mut transport).await,
                 FakeNativeScenario::StatMetadata => {
                     for (name, attributes, size) in [
                         ("folder/report.pdf", Smb2FileAttributes::ARCHIVE, 512),
@@ -2628,6 +2679,110 @@ mod tests {
             }
             transport.send_packet(&response_packet).await.unwrap();
         }
+    }
+
+    async fn handle_reparse_point<T>(transport: &mut DirectTcpTransport<T>)
+    where
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let file_id = fake_file_id();
+        let attributes = Smb2FileAttributes(
+            Smb2FileAttributes::DIRECTORY.0 | Smb2FileAttributes::REPARSE_POINT.0,
+        );
+        let record = directory_entry_record(1, "junction", 0, 0x777, attributes);
+        for (step, expected) in [
+            Smb2Command::Create,
+            Smb2Command::QueryDirectory,
+            Smb2Command::QueryDirectory,
+            Smb2Command::Close,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let request = transport.recv_packet().await.expect("list reparse point");
+            let header = Smb2Header::decode(&request).expect("list header");
+            assert_eq!(header.command, expected);
+            let body = &request[SMB2_HEADER_BYTES..];
+            let response_body = match expected {
+                Smb2Command::Create => {
+                    let create = Smb2CreateRequest::decode(body).expect("open root");
+                    assert_eq!(create.name, "");
+                    create_response_body(file_id, Smb2FileAttributes::DIRECTORY, 0)
+                }
+                Smb2Command::QueryDirectory if step == 1 => query_directory_response_body(&record),
+                Smb2Command::QueryDirectory => Vec::new(),
+                Smb2Command::Close => {
+                    assert_eq!(
+                        Smb2CloseRequest::decode(body).expect("close root").file_id,
+                        file_id
+                    );
+                    close_response_body(Smb2FileAttributes::DIRECTORY, 0)
+                }
+                _ => unreachable!("covered command list"),
+            };
+            let mut response_header = Smb2Header::new(expected, header.message_id);
+            if step == 2 {
+                response_header.status_or_channel_sequence = SmbNtStatus::NO_MORE_FILES.0;
+            }
+            transport
+                .send_packet(&response_packet(response_header, &response_body))
+                .await
+                .expect("list response");
+        }
+
+        handle_stat_found(transport, "", record.clone()).await;
+        handle_stat_found(transport, "", record).await;
+
+        // A directory reparse point is deleted as the link itself. There must be no
+        // QueryDirectory request between the fresh stat and this disposition request.
+        let request = transport.recv_packet().await.expect("delete reparse point");
+        let create_header = Smb2Header::decode(&request).expect("delete create header");
+        assert_eq!(create_header.command, Smb2Command::Create);
+        let set_info_offset = create_header.next_command as usize;
+        let set_info_header =
+            Smb2Header::decode(&request[set_info_offset..]).expect("delete set-info header");
+        assert_eq!(set_info_header.command, Smb2Command::SetInfo);
+        let close_offset = set_info_offset + set_info_header.next_command as usize;
+        let close_header =
+            Smb2Header::decode(&request[close_offset..]).expect("delete close header");
+        assert_eq!(close_header.command, Smb2Command::Close);
+        let create = Smb2CreateRequest::decode(&request[SMB2_HEADER_BYTES..set_info_offset])
+            .expect("delete create");
+        assert_eq!(create.name, "junction");
+        assert!(create
+            .create_options
+            .contains(Smb2CreateOptions::DIRECTORY_FILE));
+        assert!(create
+            .create_options
+            .contains(Smb2CreateOptions::OPEN_REPARSE_POINT));
+        let set_info =
+            Smb2SetInfoRequest::decode(&request[set_info_offset + SMB2_HEADER_BYTES..close_offset])
+                .expect("delete disposition");
+        assert_eq!(
+            set_info.file_info_class,
+            Smb2FileInfoClass::FILE_DISPOSITION_INFORMATION
+        );
+        let close = Smb2CloseRequest::decode(&request[close_offset + SMB2_HEADER_BYTES..])
+            .expect("delete close");
+        assert_eq!(close.file_id.persistent, u64::MAX);
+        assert_eq!(close.file_id.volatile, u64::MAX);
+        transport
+            .send_packet(&compound_response_packet(vec![
+                (
+                    Smb2Header::new(Smb2Command::Create, create_header.message_id),
+                    create_response_body(fake_file_id(), attributes, 0),
+                ),
+                (
+                    Smb2Header::new(Smb2Command::SetInfo, set_info_header.message_id),
+                    set_info_response_body(),
+                ),
+                (
+                    Smb2Header::new(Smb2Command::Close, close_header.message_id),
+                    close_response_body(attributes, 0),
+                ),
+            ]))
+            .await
+            .expect("delete response");
     }
 
     async fn handle_list_root<T>(transport: &mut DirectTcpTransport<T>)
@@ -3324,7 +3479,7 @@ mod tests {
             Smb2DesiredAccess::FILE_READ_ATTRIBUTES
         );
         assert_eq!(create.create_disposition, Smb2CreateDisposition::Open);
-        assert_eq!(create.create_options, Smb2CreateOptions::default());
+        assert_eq!(create.create_options, Smb2CreateOptions::OPEN_REPARSE_POINT);
     }
 
     async fn handle_stat_missing<T>(transport: &mut DirectTcpTransport<T>, path: &str)

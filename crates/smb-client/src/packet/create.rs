@@ -87,6 +87,7 @@ pub struct Smb2FileAttributes(pub u32);
 impl Smb2FileAttributes {
     pub const DIRECTORY: Self = Self(0x0000_0010);
     pub const ARCHIVE: Self = Self(0x0000_0020);
+    pub const REPARSE_POINT: Self = Self(0x0000_0400);
     pub const NORMAL: Self = Self(0x0000_0080);
 
     pub fn contains(self, attributes: Self) -> bool {
@@ -143,6 +144,7 @@ impl Smb2CreateOptions {
     pub const DIRECTORY_FILE: Self = Self(0x0000_0001);
     pub const SEQUENTIAL_ONLY: Self = Self(0x0000_0004);
     pub const NON_DIRECTORY_FILE: Self = Self(0x0000_0040);
+    pub const OPEN_REPARSE_POINT: Self = Self(0x0020_0000);
 
     pub fn contains(self, options: Self) -> bool {
         self.0 & options.0 == options.0

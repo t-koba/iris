@@ -86,7 +86,7 @@ pub async fn stat_path(
         Smb2DesiredAccess::FILE_READ_ATTRIBUTES.0,
         Smb2FileAttributes::default(),
         Smb2CreateDisposition::Open,
-        Smb2CreateOptions::default(),
+        Smb2CreateOptions::OPEN_REPARSE_POINT,
     );
     let response = connection
         .request(Smb2Command::Create, request.encode()?)
@@ -215,7 +215,7 @@ fn delete_access_request(path: impl Into<String>, is_directory: bool) -> Smb2Cre
         Smb2DesiredAccess::DELETE.0 | Smb2DesiredAccess::SYNCHRONIZE.0,
         attributes,
         Smb2CreateDisposition::Open,
-        options,
+        Smb2CreateOptions(options.0 | Smb2CreateOptions::OPEN_REPARSE_POINT.0),
     )
 }
 
@@ -560,6 +560,72 @@ mod tests {
         let close = close(&actor, file).await.expect("close");
         assert_eq!(close.end_of_file, 7);
         server_task.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn stat_opens_the_reparse_point_instead_of_its_target() {
+        let (client, server) = duplex(4096);
+        let actor = SmbConnectionActor::spawn(client);
+        actor.set_ids(0, 0x1122_3344).await.expect("ids");
+        let file_id = Smb2FileId {
+            persistent: 0x0102_0304_0506_0708,
+            volatile: 0x1112_1314_1516_1718,
+        };
+        let server_task = tokio::spawn(async move {
+            let mut transport = DirectTcpTransport::new(server);
+            let request = transport.recv_packet().await.expect("create request");
+            let header = Smb2Header::decode(&request).expect("create header");
+            assert_eq!(header.command, Smb2Command::Create);
+            let create = Smb2CreateRequest::decode(&request[SMB2_HEADER_BYTES..])
+                .expect("create request body");
+            assert_eq!(create.name, "folder/junction");
+            assert!(create
+                .create_options
+                .contains(Smb2CreateOptions::OPEN_REPARSE_POINT));
+            let attributes = Smb2FileAttributes(
+                Smb2FileAttributes::DIRECTORY.0 | Smb2FileAttributes::REPARSE_POINT.0,
+            );
+            transport
+                .send_packet(&response_packet(
+                    Smb2Header::new(Smb2Command::Create, header.message_id),
+                    &create_response_body(file_id, attributes, 0),
+                ))
+                .await
+                .expect("create response");
+
+            let request = transport.recv_packet().await.expect("close request");
+            let header = Smb2Header::decode(&request).expect("close header");
+            assert_eq!(header.command, Smb2Command::Close);
+            transport
+                .send_packet(&response_packet(
+                    Smb2Header::new(Smb2Command::Close, header.message_id),
+                    &close_response_body(attributes, 0),
+                ))
+                .await
+                .expect("close response");
+        });
+
+        let metadata = stat_path(&actor, "folder/junction")
+            .await
+            .expect("stat link itself");
+        assert!(metadata
+            .file_attributes
+            .contains(Smb2FileAttributes::REPARSE_POINT));
+        server_task.await.expect("server task");
+    }
+
+    #[test]
+    fn delete_opens_the_requested_kind_without_following_reparse_points() {
+        for (is_directory, kind_option) in [
+            (false, Smb2CreateOptions::NON_DIRECTORY_FILE),
+            (true, Smb2CreateOptions::DIRECTORY_FILE),
+        ] {
+            let create = delete_access_request("link", is_directory);
+            assert!(create.create_options.contains(kind_option));
+            assert!(create
+                .create_options
+                .contains(Smb2CreateOptions::OPEN_REPARSE_POINT));
+        }
     }
 
     #[tokio::test]
