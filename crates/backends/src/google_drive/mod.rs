@@ -326,6 +326,23 @@ impl DriveClient {
             .await
     }
 
+    /// Moves one exact file ID to Drive's reversible trash; this never permanently deletes.
+    pub async fn trash_file(&self, file_id: &str) -> Result<(), DriveError> {
+        let url = self.file_url(file_id, false)?;
+        let file: DriveFile = self
+            .json(
+                self.http
+                    .patch(url)
+                    .query(&[("fields", WRITE_FIELDS)])
+                    .json(&serde_json::json!({"trashed": true})),
+            )
+            .await?;
+        if file.id != file_id || !file.trashed {
+            return Err(DriveError::Client);
+        }
+        Ok(())
+    }
+
     async fn write_metadata(&self, file_id: &str) -> Result<DriveFile, DriveError> {
         let url = self.file_url(file_id, false)?;
         self.json(self.http.get(url).query(&[("fields", WRITE_FIELDS)]))

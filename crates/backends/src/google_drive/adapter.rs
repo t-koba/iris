@@ -313,6 +313,7 @@ impl BackendAdapter for GoogleDriveAdapter {
     fn capabilities(&self) -> CapabilitySet {
         CapabilitySet {
             can_range_read: true,
+            can_trash: true,
             can_permanently_delete: false,
             ..CapabilitySet::default()
         }
@@ -509,11 +510,30 @@ impl BackendAdapter for GoogleDriveAdapter {
 
     async fn delete(
         &self,
-        _object: &ObjectRef,
-        _mode: DeleteMode,
+        object: &ObjectRef,
+        mode: DeleteMode,
     ) -> Result<OperationTicket, BackendError> {
-        Err(BackendError::Unsupported {
-            operation: "delete",
+        let file_id = self.file_id(object)?;
+        match mode {
+            DeleteMode::Trash if file_id == ROOT_ALIAS => {
+                return Err(BackendError::Unsupported {
+                    operation: "trash Drive root",
+                });
+            }
+            DeleteMode::Trash => self
+                .client
+                .trash_file(file_id)
+                .await
+                .map_err(|err| backend_error(err, object, "trash"))?,
+            DeleteMode::Permanent => {
+                return Err(BackendError::Unsupported {
+                    operation: "permanent delete",
+                });
+            }
+        }
+        Ok(OperationTicket {
+            id: TicketId(self.ticket_counter.fetch_add(1, Ordering::Relaxed)),
+            kind: OperationKind::Delete,
         })
     }
 }

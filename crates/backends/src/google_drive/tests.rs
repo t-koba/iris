@@ -695,6 +695,57 @@ async fn adapter_leaves_chunked_media_length_unknown() {
 }
 
 #[tokio::test]
+async fn trashes_only_the_exact_id_without_enabling_permanent_delete() {
+    let (adapter, listener) = adapter_loopback().await;
+    assert!(adapter.capabilities().can_trash);
+    assert!(!adapter.capabilities().can_permanently_delete);
+    let target = object("file-id", "parent/sample.bin");
+    let (result, ()) = bounded(
+        adapter.delete(&target, iris_core_domain::types::options::DeleteMode::Trash),
+        async {
+            let (socket, url, headers) = request(&listener, "PATCH", TOKEN).await;
+            assert_target(&url, "/drive/v3/files/file-id", &[("fields", WRITE_FIELDS)]);
+            let socket = request_json(socket, &headers, serde_json::json!({"trashed": true})).await;
+            let mut response = file("file-id", "sample.bin", BINARY_MIME, "parent");
+            response["trashed"] = serde_json::json!(true);
+            reply_json(socket, 200, response).await;
+        },
+    )
+    .await;
+    assert!(matches!(
+        result.unwrap().kind,
+        iris_core_domain::types::operation::OperationKind::Delete
+    ));
+    assert!(matches!(
+        adapter
+            .delete(
+                &target,
+                iris_core_domain::types::options::DeleteMode::Permanent
+            )
+            .now_or_never(),
+        Some(Err(BackendError::Unsupported { .. }))
+    ));
+    let root = object("root", "");
+    assert!(matches!(
+        adapter
+            .delete(&root, iris_core_domain::types::options::DeleteMode::Trash)
+            .now_or_never(),
+        Some(Err(BackendError::Unsupported { .. }))
+    ));
+    let pending = object("pending:unknown", "parent/sample.bin");
+    assert!(matches!(
+        adapter
+            .delete(
+                &pending,
+                iris_core_domain::types::options::DeleteMode::Trash
+            )
+            .now_or_never(),
+        Some(Err(BackendError::Internal(_)))
+    ));
+    no_connection(&listener);
+}
+
+#[tokio::test]
 async fn adapter_reports_the_served_range_and_length() {
     let (adapter, listener) = adapter_loopback().await;
     assert!(adapter.capabilities().can_range_read);
