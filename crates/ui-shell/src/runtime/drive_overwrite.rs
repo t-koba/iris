@@ -24,6 +24,7 @@ struct Recovery {
     undo: bool,
     transfer: Option<Transfer>,
     uncertain: bool,
+    is_move: bool,
 }
 
 #[derive(Debug)]
@@ -34,6 +35,12 @@ struct Change {
     after: SnapshotLease,
     before_mtime: Option<SystemTime>,
     after_mtime: Option<SystemTime>,
+    is_move: bool,
+    /// Latest known source ref after an Undo recreation. Google Drive (and local
+    /// inode IDs) cannot generally recreate a deleted source with its old file
+    /// ID, so a recreated source carries a new ID. Redo verifies against this
+    /// updated ref instead of claiming the original ID is preserved.
+    current_source: Mutex<Option<ObjectRef>>,
 }
 
 /// The journal owns both leases together. Equality is identity of this capture, not its bytes.
@@ -47,6 +54,12 @@ impl PartialEq for DriveOverwrite {
 }
 
 impl Eq for DriveOverwrite {}
+
+impl DriveOverwrite {
+    pub(crate) fn is_move(&self) -> bool {
+        self.0.is_move
+    }
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
@@ -80,7 +93,8 @@ impl DriveOverwrites {
 
     pub(super) fn discard_unchanged(&self, job: &JobId, index: Option<usize>) {
         lock(&self.recovery).retain(|_, recovery| {
-            recovery.uncertain
+            recovery.is_move
+                || recovery.uncertain
                 || !recovery
                     .transfer
                     .as_ref()
@@ -134,11 +148,21 @@ impl AppRuntime {
         let source = self.source_object_ref(source, &src)?;
         let reservation = self.drive_overwrites.reserve(target)?;
         let saved = reservation.saved();
+        if saved.as_ref().is_some_and(|saved| saved.is_move) {
+            return Err(recovery_error(
+                "A pending Drive move still needs reconciliation",
+            ));
+        }
         let owner_changed = saved
             .as_ref()
             .is_some_and(|saved| saved.transfer.as_ref() != Some(&transfer));
         let superseded = if owner_changed {
             if let Some(saved) = saved.as_ref().filter(|saved| saved.uncertain) {
+                if saved.is_move {
+                    return Err(recovery_error(
+                        "A pending Drive move still needs reconciliation",
+                    ));
+                }
                 if !same_target(&saved.overwrite.0.target, target) {
                     return Err(recovery_error(
                         "The previous Drive overwrite target identity changed",
@@ -169,6 +193,7 @@ impl AppRuntime {
         };
         let overwrite = if let Some(saved) = saved.as_ref().filter(|_| !owner_changed) {
             if saved.undo
+                || saved.is_move
                 || saved.transfer.is_none()
                 || saved.overwrite.0.source.key != source.key
                 || !same_target(&saved.overwrite.0.target, target)
@@ -192,8 +217,36 @@ impl AppRuntime {
                 after,
                 before_mtime,
                 after_mtime,
+                is_move: false,
+                current_source: Mutex::new(None),
             }))
         };
+        // The old remote comparison happens before potentially lengthy source capture.
+        // Validate the freshly captured target bytes too, so a concurrent edit during
+        // that capture cannot silently become the new overwrite baseline.
+        if let Some(previous) = &superseded {
+            let matches_before = snapshots_equal(
+                &overwrite.0.before,
+                &previous.overwrite.0.before,
+                Some(control),
+            )
+            .await?;
+            let matches_after = if matches_before {
+                false
+            } else {
+                snapshots_equal(
+                    &overwrite.0.before,
+                    &previous.overwrite.0.after,
+                    Some(control),
+                )
+                .await?
+            };
+            if !matches_before && !matches_after {
+                return Err(recovery_error(
+                    "The captured Drive target matches neither retained snapshot",
+                ));
+            }
+        }
         let result = reservation
             .apply(
                 dst.adapter.as_ref(),
@@ -230,20 +283,266 @@ impl AppRuntime {
         })
     }
 
-    pub(super) async fn drive_move_target_matches_source(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Carries exact endpoints and the parent transfer controls"
+    )]
+    pub(super) async fn move_drive_file(
         self: &Arc<Self>,
         source: &ObjectRef,
+        destination: &Path,
         dst: &ResolvedBackend,
         target: &ObjectRef,
+        transfer: Transfer,
+        progress: &watch::Sender<ProgressInfo>,
         control: &TransferControl,
-    ) -> Result<bool, String> {
-        let src = self.resolve_backend(Path::new(&source.display_path));
+        evidence: &DestinationWriteEvidence,
+    ) -> Result<(u64, UndoItem), String> {
+        let source_path = Path::new(&source.display_path);
+        let src = self.resolve_backend(source_path);
         let source = self.source_object_ref(source, &src)?;
-        let store = self.overwrite_store().await?;
-        let (snapshot, _) = capture(&store, src.adapter.as_ref(), &source, false, control).await?;
-        Ok(matches!(
-            compare(dst.adapter.as_ref(), target, &snapshot, None, Some(control),).await?,
-            Match::Expected
+        if source.key == target.key {
+            return Err("Cannot move a Drive file onto itself".into());
+        }
+        // Directories and native Drive exports cannot be represented by the
+        // binary snapshot used for an exact-ID destination overwrite.
+        if !src.adapter.capabilities().can_permanently_delete {
+            return Err(
+                "Drive move requires permanent deletion support on the source; destination was left unchanged"
+                    .into(),
+            );
+        }
+        let reservation = self.drive_overwrites.reserve(target)?;
+        let saved = reservation.saved();
+        if saved.as_ref().is_some_and(|saved| !saved.is_move) {
+            return Err(recovery_error(
+                "A pending Drive copy still needs reconciliation",
+            ));
+        }
+        if saved.as_ref().is_some_and(|saved| {
+            saved.undo
+                || saved.transfer.is_none()
+                || saved.overwrite.0.source.key != source.key
+                || !same_target(&saved.overwrite.0.source, &source)
+                || !same_target(&saved.overwrite.0.target, target)
+        }) {
+            return Err(recovery_error(
+                "A different Drive move still needs reconciliation",
+            ));
+        }
+        let guidance = self.backend_error_guidance();
+        let source_present = self
+            .destination_entry_exists(source_path, &guidance)
+            .await?;
+        let overwrite = if let Some(saved) = saved.as_ref() {
+            if !source_present {
+                match src.adapter.stat(&saved.overwrite.0.source).await {
+                    Err(error) if is_not_found(&error) => {}
+                    Ok(_) => {
+                        return Err(recovery_error(
+                            "Drive move source identity no longer exists at its original path",
+                        ));
+                    }
+                    Err(error) => return Err(recovery_error(&error.to_string())),
+                }
+                match compare(
+                    dst.adapter.as_ref(),
+                    target,
+                    &saved.overwrite.0.after,
+                    None,
+                    Some(control),
+                )
+                .await?
+                {
+                    Match::Expected => {
+                        lock(&self.drive_overwrites.recovery).remove(&reservation.key);
+                        self.invalidate_transfer_path(source_path, &src, &saved.overwrite.0.source);
+                        self.reconcile_remote_mutation(dst, target, Some(target), true);
+                        return Ok((
+                            saved.overwrite.0.after.len(),
+                            drive_move_undo_item(source_path, destination, saved.overwrite.clone()),
+                        ));
+                    }
+                    Match::Replacement | Match::Neither => {
+                        return Err(recovery_error(
+                            "Drive move source is missing and destination is not the completed snapshot",
+                        ));
+                    }
+                }
+            }
+            let live_source = self.object_ref_for_path(source_path, &src)?;
+            if !same_target(&live_source, &saved.overwrite.0.source) {
+                return Err(recovery_error(
+                    "Drive move source path now names another object",
+                ));
+            }
+            match compare(
+                src.adapter.as_ref(),
+                &live_source,
+                &saved.overwrite.0.after,
+                None,
+                Some(control),
+            )
+            .await?
+            {
+                Match::Expected => {}
+                Match::Replacement | Match::Neither => {
+                    return Err(recovery_error(
+                        "Drive move source no longer matches the captured snapshot",
+                    ));
+                }
+            }
+            match compare(
+                dst.adapter.as_ref(),
+                target,
+                &saved.overwrite.0.before,
+                Some(&saved.overwrite.0.after),
+                Some(control),
+            )
+            .await?
+            {
+                Match::Expected | Match::Replacement => {}
+                Match::Neither => {
+                    return Err(recovery_error(
+                        "Drive move destination matches neither retained snapshot",
+                    ));
+                }
+            }
+            if saved.transfer.as_ref() != Some(&transfer) {
+                if let Some(recovery) =
+                    lock(&self.drive_overwrites.recovery).get_mut(&reservation.key)
+                {
+                    recovery.transfer = Some(transfer.clone());
+                }
+            }
+            saved.overwrite.clone()
+        } else {
+            if !source_present {
+                return Err("Drive move source is no longer present at its selected path".into());
+            }
+            let live_source = self.object_ref_for_path(source_path, &src)?;
+            if !same_target(&live_source, &source) {
+                return Err("Drive move source identity changed at its selected path".into());
+            }
+            let store = self.overwrite_store().await?;
+            let (after, after_mtime) =
+                capture(&store, src.adapter.as_ref(), &live_source, true, control).await?;
+            wait_if_paused_or_canceled(control).await?;
+            let (before, before_mtime) =
+                capture(&store, dst.adapter.as_ref(), target, true, control).await?;
+            DriveOverwrite(Arc::new(Change {
+                source: live_source,
+                target: target.clone(),
+                before,
+                after,
+                before_mtime,
+                after_mtime,
+                is_move: true,
+                current_source: Mutex::new(None),
+            }))
+        };
+        // Exact-ID overwrite preserving the destination ID.
+        let bytes = reservation
+            .apply(
+                dst.adapter.as_ref(),
+                &overwrite,
+                false,
+                Some(transfer.clone()),
+                None,
+                ApplyContext {
+                    progress,
+                    control: Some(control),
+                    evidence: Some(evidence),
+                },
+            )
+            .await;
+        let bytes = match bytes {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.invalidate_transfer_path(destination, dst, target);
+                return Err(error);
+            }
+        };
+        self.reconcile_remote_mutation(dst, target, Some(target), true);
+        if control.cancel_token().is_cancelled() {
+            return Err(recovery_error("transfer canceled"));
+        }
+        // Verify the exact destination before the irreversible source deletion.
+        match compare(
+            dst.adapter.as_ref(),
+            target,
+            &overwrite.0.after,
+            None,
+            Some(control),
+        )
+        .await
+        {
+            Ok(Match::Expected) => {}
+            Ok(Match::Replacement) | Ok(Match::Neither) => {
+                return Err(recovery_error(
+                    "Drive move destination changed before source deletion",
+                ));
+            }
+            Err(error) => {
+                if control.cancel_token().is_cancelled() {
+                    return Err(recovery_error("transfer canceled"));
+                }
+                return Err(recovery_error(&error));
+            }
+        }
+        if control.cancel_token().is_cancelled() {
+            return Err(recovery_error("transfer canceled"));
+        }
+        // Verify the selected source path still names the exact captured object.
+        if !self
+            .destination_entry_exists(source_path, &self.backend_error_guidance())
+            .await
+            .map_err(|error| recovery_error(&error))?
+        {
+            return Err(recovery_error(
+                "Drive move source disappeared before deletion",
+            ));
+        }
+        let live_source = self
+            .object_ref_for_path(source_path, &src)
+            .map_err(|error| recovery_error(&error))?;
+        if !same_target(&live_source, &overwrite.0.source) {
+            return Err(recovery_error(
+                "Drive move source path now names another object",
+            ));
+        }
+        // Verify the source still matches the captured bytes before deleting it.
+        match compare(
+            src.adapter.as_ref(),
+            &live_source,
+            &overwrite.0.after,
+            None,
+            Some(control),
+        )
+        .await
+        {
+            Ok(Match::Expected) => {}
+            Ok(Match::Replacement) | Ok(Match::Neither) => {
+                return Err(recovery_error("Drive move source changed before deletion"));
+            }
+            Err(error) => {
+                if control.cancel_token().is_cancelled() {
+                    return Err(recovery_error("transfer canceled"));
+                }
+                return Err(recovery_error(&error));
+            }
+        }
+        if control.cancel_token().is_cancelled() {
+            return Err(recovery_error("transfer canceled"));
+        }
+        delete_exact_source(src.adapter.as_ref(), &live_source).await?;
+        // A lost delete acknowledgement is reconciled only after an exact-ID
+        // stat confirms the source is gone; cancellation cannot undo that fact.
+        lock(&self.drive_overwrites.recovery).remove(&reservation.key);
+        self.invalidate_transfer_path(source_path, &src, &live_source);
+        Ok((
+            bytes,
+            drive_move_undo_item(source_path, destination, overwrite),
         ))
     }
 
@@ -256,18 +555,88 @@ impl AppRuntime {
             .drive_overwrite
             .as_ref()
             .ok_or("Missing Drive overwrite snapshots")?;
+        if !overwrite.0.is_move {
+            let target = &overwrite.0.target;
+            let dst = self.resolve_backend(&item.destination_path);
+            if dst.backend_id != target.key.backend_id {
+                return Err("The exact Drive target backend is unavailable".into());
+            }
+            let reservation = self.drive_overwrites.reserve(target)?;
+            let (progress, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+            let result = reservation
+                .apply(
+                    dst.adapter.as_ref(),
+                    overwrite,
+                    undo,
+                    None,
+                    None,
+                    ApplyContext {
+                        progress: &progress,
+                        control: None,
+                        evidence: None,
+                    },
+                )
+                .await;
+            self.invalidate_transfer_path(&item.destination_path, &dst, target);
+            if result.is_ok() {
+                self.remember_remote_destination_if_known(&dst, target);
+            }
+            return result.map(|_| ());
+        }
+        if undo {
+            self.replay_drive_move_undo(item, overwrite).await
+        } else {
+            self.replay_drive_move_redo(item, overwrite).await
+        }
+    }
+
+    async fn replay_drive_move_undo(
+        &self,
+        item: &UndoItem,
+        overwrite: &DriveOverwrite,
+    ) -> Result<(), String> {
         let target = &overwrite.0.target;
         let dst = self.resolve_backend(&item.destination_path);
         if dst.backend_id != target.key.backend_id {
             return Err("The exact Drive target backend is unavailable".into());
         }
         let reservation = self.drive_overwrites.reserve(target)?;
+        let saved = reservation.saved();
+        if saved
+            .as_ref()
+            .is_some_and(|saved| !saved.is_move || !saved.undo || saved.overwrite != *overwrite)
+        {
+            return Err(recovery_error(
+                "A different Drive write still needs reconciliation",
+            ));
+        }
+        // Check the destination before recreating a deleted source. A concurrent
+        // destination edit must not cause even the source endpoint to be changed.
+        let already_restored = saved.is_some();
+        match compare(
+            dst.adapter.as_ref(),
+            target,
+            &overwrite.0.after,
+            already_restored.then_some(&overwrite.0.before),
+            None,
+        )
+        .await?
+        {
+            Match::Expected => {}
+            Match::Replacement if already_restored => {}
+            Match::Replacement | Match::Neither => {
+                return Err(
+                    "Drive move destination no longer matches the captured snapshot".into(),
+                );
+            }
+        }
+        self.recreate_drive_move_source(item, overwrite).await?;
         let (progress, _) = watch::channel(ProgressInfo::single_file(0, None, false));
         let result = reservation
             .apply(
                 dst.adapter.as_ref(),
                 overwrite,
-                undo,
+                true,
                 None,
                 None,
                 ApplyContext {
@@ -277,11 +646,280 @@ impl AppRuntime {
                 },
             )
             .await;
-        self.invalidate_transfer_path(&item.destination_path, &dst, target);
-        if result.is_ok() {
-            self.remember_remote_destination_if_known(&dst, target);
+        if let Err(error) = result {
+            self.invalidate_transfer_path(&item.destination_path, &dst, target);
+            return Err(error);
         }
-        result.map(|_| ())
+        self.reconcile_remote_mutation(&dst, target, Some(target), true);
+        lock(&self.drive_overwrites.recovery).remove(&reservation.key);
+        Ok(())
+    }
+
+    async fn replay_drive_move_redo(
+        &self,
+        item: &UndoItem,
+        overwrite: &DriveOverwrite,
+    ) -> Result<(), String> {
+        let target = &overwrite.0.target;
+        let dst = self.resolve_backend(&item.destination_path);
+        if dst.backend_id != target.key.backend_id {
+            return Err("The exact Drive target backend is unavailable".into());
+        }
+        let reservation = self.drive_overwrites.reserve(target)?;
+        let saved = reservation.saved();
+        if saved
+            .as_ref()
+            .is_some_and(|saved| !saved.is_move || saved.undo || saved.overwrite != *overwrite)
+        {
+            return Err(recovery_error(
+                "A different Drive write still needs reconciliation",
+            ));
+        }
+        let source_path = Path::new(&item.source_path);
+        let src = self.resolve_backend(source_path);
+        let expected_source = lock(&overwrite.0.current_source)
+            .clone()
+            .unwrap_or_else(|| overwrite.0.source.clone());
+        if src.backend_id != expected_source.key.backend_id {
+            return Err("The Drive move source backend is unavailable".into());
+        }
+        let guidance = self.backend_error_guidance();
+        if !self
+            .destination_entry_exists(source_path, &guidance)
+            .await?
+        {
+            // A failed/ambiguous prior Redo may have deleted the source before
+            // losing its acknowledgement. Accept completion only with retained
+            // Move recovery and the exact post-move destination state.
+            if saved.is_some() {
+                match compare(dst.adapter.as_ref(), target, &overwrite.0.after, None, None).await? {
+                    Match::Expected => {
+                        lock(&self.drive_overwrites.recovery).remove(&reservation.key);
+                        self.reconcile_copy_delete_move(
+                            source_path,
+                            &src,
+                            &expected_source,
+                            &item.destination_path,
+                            &dst,
+                            target,
+                        );
+                        return Ok(());
+                    }
+                    Match::Replacement | Match::Neither => {}
+                }
+            }
+            return Err("Drive move source is no longer available".into());
+        }
+        let live_source = self.object_ref_for_path(source_path, &src)?;
+        if !same_target(&live_source, &expected_source) {
+            return Err("Drive move source path holds an unexpected entry".into());
+        }
+        match compare(
+            src.adapter.as_ref(),
+            &live_source,
+            &overwrite.0.after,
+            None,
+            None,
+        )
+        .await
+        {
+            Ok(Match::Expected) => {}
+            Ok(Match::Replacement) | Ok(Match::Neither) => {
+                return Err("Drive move source no longer matches the captured snapshot".into());
+            }
+            Err(error) => return Err(error),
+        }
+        let already_applied = saved.is_some();
+        match compare(
+            dst.adapter.as_ref(),
+            target,
+            &overwrite.0.before,
+            already_applied.then_some(&overwrite.0.after),
+            None,
+        )
+        .await?
+        {
+            Match::Expected => {}
+            Match::Replacement if already_applied => {}
+            Match::Replacement | Match::Neither => {
+                return Err(
+                    "Drive move destination no longer matches the preimage snapshot".into(),
+                );
+            }
+        }
+        let (progress, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+        let applied = reservation
+            .apply(
+                dst.adapter.as_ref(),
+                overwrite,
+                false,
+                None,
+                None,
+                ApplyContext {
+                    progress: &progress,
+                    control: None,
+                    evidence: None,
+                },
+            )
+            .await;
+        if let Err(error) = applied {
+            self.invalidate_transfer_path(&item.destination_path, &dst, target);
+            return Err(error);
+        }
+        self.reconcile_remote_mutation(&dst, target, Some(target), true);
+        match compare(dst.adapter.as_ref(), target, &overwrite.0.after, None, None).await {
+            Ok(Match::Expected) => {}
+            _ => {
+                return Err(recovery_error(
+                    "Drive move destination changed before source deletion",
+                ));
+            }
+        }
+        match compare(
+            src.adapter.as_ref(),
+            &live_source,
+            &overwrite.0.after,
+            None,
+            None,
+        )
+        .await
+        {
+            Ok(Match::Expected) => {}
+            _ => {
+                return Err(recovery_error("Drive move source changed before deletion"));
+            }
+        }
+        delete_exact_source(src.adapter.as_ref(), &live_source).await?;
+        lock(&self.drive_overwrites.recovery).remove(&reservation.key);
+        self.invalidate_transfer_path(source_path, &src, &live_source);
+        Ok(())
+    }
+
+    async fn recreate_drive_move_source(
+        &self,
+        item: &UndoItem,
+        overwrite: &DriveOverwrite,
+    ) -> Result<(), String> {
+        let source_path = Path::new(&item.source_path);
+        let src = self.resolve_backend(source_path);
+        if src.backend_id != overwrite.0.source.key.backend_id {
+            // A recreated source keeps the original backend; a different backend
+            // means the environment changed.
+            if lock(&overwrite.0.current_source)
+                .as_ref()
+                .is_none_or(|current| src.backend_id != current.key.backend_id)
+            {
+                return Err("The Drive move source backend is unavailable".into());
+            }
+        }
+        // Resolve the source path freshly. Stat-by-ID alone could mistake an
+        // externally moved source for one still at the original location.
+        let probe = lock(&overwrite.0.current_source)
+            .clone()
+            .unwrap_or_else(|| overwrite.0.source.clone());
+        let guidance = self.backend_error_guidance();
+        if self
+            .destination_entry_exists(source_path, &guidance)
+            .await?
+        {
+            let live = self.object_ref_for_path(source_path, &src)?;
+            if !same_target(&live, &probe) {
+                return Err("Drive move source path holds an unexpected entry".into());
+            }
+            match compare(src.adapter.as_ref(), &live, &overwrite.0.after, None, None).await {
+                Ok(Match::Expected) => {
+                    *lock(&overwrite.0.current_source) = Some(live.clone());
+                    self.invalidate_transfer_path(source_path, &src, &live);
+                    self.remember_remote_destination_if_known(&src, &live);
+                    return Ok(());
+                }
+                _ => return Err("Drive move source path holds unexpected bytes".into()),
+            }
+        }
+        match src.adapter.stat(&probe).await {
+            Ok(_) => {
+                return Err(
+                    "Drive move source identity no longer exists at its original path".into(),
+                );
+            }
+            Err(error) if is_not_found(&error) => {}
+            Err(error) => {
+                return Err(format!("Drive move source is no longer available: {error}"));
+            }
+        }
+        let create_ref = ObjectRef {
+            key: ObjectKey {
+                backend_id: src.backend_id.clone(),
+                stable_id: StableId(format!(
+                    "pending:recreate:{}",
+                    overwrite.0.source.display_path
+                )),
+            },
+            parent_stable_id: overwrite.0.source.parent_stable_id.clone(),
+            display_path: overwrite.0.source.display_path.clone(),
+            local_path_is_lossy: false,
+        };
+        let handle = overwrite
+            .0
+            .after
+            .read_handle()
+            .await
+            .map_err(snapshot_error)?;
+        let length = overwrite.0.after.len();
+        let outcome = src
+            .adapter
+            .write_from_reader(
+                &create_ref,
+                handle.stream,
+                Some(length),
+                ConflictResolution::Fail,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        // Google Drive cannot recreate the deleted source with its old file ID:
+        // retain the newly created ref for Redo instead of claiming preservation.
+        let new_ref = if let Some(stable_id) = outcome.stable_id {
+            ObjectRef {
+                key: ObjectKey {
+                    backend_id: create_ref.key.backend_id.clone(),
+                    stable_id,
+                },
+                ..create_ref.clone()
+            }
+        } else {
+            self.object_ref_for_path(source_path, &src)
+                .map_err(|error| format!("Drive move source is no longer available: {error}"))?
+        };
+        if let Some(mtime) = overwrite.0.after_mtime {
+            let _ = src.adapter.set_mtime(&new_ref, mtime).await;
+        }
+        self.invalidate_transfer_path(source_path, &src, &new_ref);
+        if !self
+            .destination_entry_exists(source_path, &self.backend_error_guidance())
+            .await?
+        {
+            return Err(recovery_error(
+                "Recreated Drive move source is not present at its original path",
+            ));
+        }
+        let live = self.object_ref_for_path(source_path, &src)?;
+        if !same_target(&live, &new_ref) {
+            return Err(recovery_error(
+                "Recreated Drive move source identity changed",
+            ));
+        }
+        // Verify the recreated bytes before reporting success.
+        match compare(src.adapter.as_ref(), &live, &overwrite.0.after, None, None).await {
+            Ok(Match::Expected) => {}
+            _ => {
+                return Err(recovery_error(
+                    "Recreated Drive move source does not match the snapshot",
+                ));
+            }
+        }
+        *lock(&overwrite.0.current_source) = Some(live.clone());
+        self.remember_remote_destination_if_known(&src, &live);
+        Ok(())
     }
 
     // Even when a listing now says the name is missing, a retry must not create a new ID.
@@ -303,6 +941,24 @@ impl AppRuntime {
             ));
         }
         Ok(())
+    }
+}
+
+fn drive_move_undo_item(
+    source_path: &Path,
+    destination: &Path,
+    overwrite: DriveOverwrite,
+) -> UndoItem {
+    UndoItem {
+        source_path: source_path.to_owned(),
+        destination_path: destination.to_owned(),
+        size: None,
+        mtime: None,
+        trashed_path: None,
+        trash_id: None,
+        normalized_path: None,
+        deletion_instance: None,
+        drive_overwrite: Some(overwrite),
     }
 }
 
@@ -342,15 +998,22 @@ impl Reservation<'_> {
                     && saved.undo == superseded.undo
                     && saved.transfer == superseded.transfer
                     && saved.uncertain == superseded.uncertain
+                    && saved.is_move == superseded.is_move
             }) {
                 return Err(recovery_error(
                     "The previous Drive recovery changed before replacement",
                 ));
             }
-        } else if saved
-            .as_ref()
-            .is_some_and(|saved| saved.overwrite != *overwrite || saved.undo != undo)
-        {
+            if superseded.is_move != overwrite.0.is_move {
+                return Err(recovery_error(
+                    "A pending Drive move still needs reconciliation",
+                ));
+            }
+        } else if saved.as_ref().is_some_and(|saved| {
+            saved.overwrite != *overwrite
+                || saved.undo != undo
+                || saved.is_move != overwrite.0.is_move
+        }) {
             return Err(recovery_error(
                 "A different Drive write still needs reconciliation",
             ));
@@ -359,7 +1022,10 @@ impl Reservation<'_> {
             wait_if_paused_or_canceled(control).await?;
         }
         let handle = replacement.read_handle().await.map_err(snapshot_error)?;
-        let uncertain = superseded.is_none() && saved.as_ref().is_some_and(|saved| saved.uncertain);
+        let uncertain = superseded.is_none()
+            && saved
+                .as_ref()
+                .is_some_and(|saved| saved.uncertain || saved.is_move);
         match compare(
             backend,
             &change.target,
@@ -371,7 +1037,9 @@ impl Reservation<'_> {
         {
             Ok(Match::Expected) => {}
             Ok(Match::Replacement) => {
-                lock(&self.state.recovery).remove(&self.key);
+                if !change.is_move {
+                    lock(&self.state.recovery).remove(&self.key);
+                }
                 return Ok(
                     iris_transfer::executor::finish_file(progress, replacement.len())
                         .bytes_transferred,
@@ -404,6 +1072,7 @@ impl Reservation<'_> {
                 undo,
                 transfer: transfer.clone(),
                 uncertain: true,
+                is_move: overwrite.0.is_move,
             },
         );
         if let Some(evidence) = evidence {
@@ -426,7 +1095,11 @@ impl Reservation<'_> {
                     .as_ref()
                     .is_some_and(|dst| same_target(dst, &change.target)) =>
             {
-                lock(&self.state.recovery).remove(&self.key);
+                if !change.is_move {
+                    lock(&self.state.recovery).remove(&self.key);
+                } else if let Some(recovery) = lock(&self.state.recovery).get_mut(&self.key) {
+                    recovery.uncertain = false;
+                }
                 return Ok(result.bytes_transferred);
             }
             Ok(_) => "Drive did not confirm the exact overwrite target".to_owned(),
@@ -451,14 +1124,20 @@ impl Reservation<'_> {
         }
         match comparison {
             Ok(Match::Expected) => {
-                lock(&self.state.recovery).remove(&self.key);
+                if !change.is_move {
+                    lock(&self.state.recovery).remove(&self.key);
+                } else if let Some(recovery) = lock(&self.state.recovery).get_mut(&self.key) {
+                    recovery.uncertain = false;
+                }
                 Ok(
                     iris_transfer::executor::finish_file(progress, replacement.len())
                         .bytes_transferred,
                 )
             }
             Ok(Match::Replacement) => {
-                if let Some(recovery) = lock(&self.state.recovery).get_mut(&self.key) {
+                if change.is_move {
+                    lock(&self.state.recovery).remove(&self.key);
+                } else if let Some(recovery) = lock(&self.state.recovery).get_mut(&self.key) {
                     recovery.uncertain = false;
                 }
                 Err(error)
@@ -471,6 +1150,37 @@ impl Reservation<'_> {
 
 fn snapshot_error(error: impl std::fmt::Display) -> String {
     format!("Drive overwrite snapshot: {error}")
+}
+
+async fn delete_exact_source(
+    backend: &dyn BackendAdapter,
+    source: &ObjectRef,
+) -> Result<(), String> {
+    let delete_error = backend
+        .delete(source, DeleteMode::Permanent)
+        .await
+        .err()
+        .map(|error| error.to_string());
+    match backend.stat(source).await {
+        Err(error) if is_not_found(&error) => Ok(()),
+        Ok(_) => Err(recovery_error(
+            delete_error
+                .as_deref()
+                .unwrap_or("Drive move source still exists after deletion"),
+        )),
+        Err(error) => Err(recovery_error(&error.to_string())),
+    }
+}
+
+fn is_not_found(error: &BackendError) -> bool {
+    matches!(error, BackendError::NotFound { .. })
+        || matches!(
+            error,
+            BackendError::Internal(cause)
+                if cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+        )
 }
 
 fn recovery_error(error: &str) -> String {
@@ -598,6 +1308,35 @@ where
     };
     let (snapshot, ()) = tokio::try_join!(capture, relay)?;
     Ok(snapshot)
+}
+
+async fn snapshots_equal(
+    first: &SnapshotLease,
+    second: &SnapshotLease,
+    control: Option<&TransferControl>,
+) -> Result<bool, String> {
+    if first.len() != second.len() {
+        return Ok(false);
+    }
+    let mut remaining = first.len();
+    let mut first = first.reader().await.map_err(snapshot_error)?;
+    let mut second = second.reader().await.map_err(snapshot_error)?;
+    let mut first_chunk = [0; 16 * 1024];
+    let mut second_chunk = [0; 16 * 1024];
+    while remaining > 0 {
+        let count = remaining.min(first_chunk.len() as u64) as usize;
+        read_exact_for_compare(&mut first, &mut first_chunk[..count], control).await?;
+        read_exact_for_compare(&mut second, &mut second_chunk[..count], control).await?;
+        if first_chunk[..count] != second_chunk[..count] {
+            return Ok(false);
+        }
+        remaining -= count as u64;
+    }
+    let mut extra = [0; 1];
+    Ok(
+        read_for_compare(&mut first, &mut extra, control).await? == 0
+            && read_for_compare(&mut second, &mut extra, control).await? == 0,
+    )
 }
 
 #[derive(PartialEq, Eq)]

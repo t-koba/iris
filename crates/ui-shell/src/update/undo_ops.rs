@@ -31,7 +31,9 @@ pub(crate) fn record_undo_op_task(kind: UndoOpKind, items: Vec<UndoItem>) -> Tas
 
 pub(crate) fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message> {
     match op.kind {
-        UndoOpKind::DriveOverwrite => replay_drive_overwrite(op, true),
+        UndoOpKind::DriveOverwrite | UndoOpKind::DriveMoveOverwrite => {
+            replay_drive_overwrite(op, true)
+        }
         UndoOpKind::Move => {
             if let Err(error) = validate_undo_op(&op, UndoValidationTarget::Destination) {
                 return undo_failure_task(op, error);
@@ -132,7 +134,9 @@ pub(crate) fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message
 
 pub(crate) fn perform_redo(state: &mut AppState, op: UndoableOp) -> Task<Message> {
     match op.kind {
-        UndoOpKind::DriveOverwrite => replay_drive_overwrite(op, false),
+        UndoOpKind::DriveOverwrite | UndoOpKind::DriveMoveOverwrite => {
+            replay_drive_overwrite(op, false)
+        }
         UndoOpKind::Copy | UndoOpKind::Move => {
             if let Err(error) = validate_undo_op(&op, UndoValidationTarget::Source) {
                 return redo_failure_task(op, error);
@@ -274,7 +278,7 @@ async fn enrich_undo_items(kind: UndoOpKind, items: Vec<UndoItem>) -> Vec<UndoIt
 
 async fn enrich_undo_item_async(kind: UndoOpKind, mut item: UndoItem) -> UndoItem {
     let path = match kind {
-        UndoOpKind::DriveOverwrite => return item,
+        UndoOpKind::DriveOverwrite | UndoOpKind::DriveMoveOverwrite => return item,
         UndoOpKind::Copy | UndoOpKind::Move | UndoOpKind::Rename | UndoOpKind::CreateFolder => {
             &item.destination_path
         }
@@ -634,7 +638,7 @@ fn undo_redo_success_message(key: &str, op: &UndoableOp) -> String {
 fn undo_operation_key(kind: &UndoOpKind) -> &'static str {
     match kind {
         UndoOpKind::Copy | UndoOpKind::DriveOverwrite => "undo-operation-copy",
-        UndoOpKind::Move => "undo-operation-move",
+        UndoOpKind::DriveMoveOverwrite | UndoOpKind::Move => "undo-operation-move",
         UndoOpKind::Rename => "undo-operation-rename",
         UndoOpKind::CreateFolder => "undo-operation-create-folder",
         UndoOpKind::TrashDelete => "undo-operation-trash-delete",
@@ -647,6 +651,18 @@ mod tests {
     use crate::state::NotificationSeverity;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn drive_move_overwrite_uses_move_undo_label() {
+        assert_eq!(
+            undo_operation_key(&UndoOpKind::DriveMoveOverwrite),
+            "undo-operation-move"
+        );
+        assert_eq!(
+            undo_operation_key(&UndoOpKind::DriveOverwrite),
+            "undo-operation-copy"
+        );
+    }
 
     fn rename_item(original: &Path, renamed: &Path) -> UndoItem {
         let metadata = fs::metadata(renamed).unwrap();

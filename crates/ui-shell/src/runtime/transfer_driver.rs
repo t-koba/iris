@@ -641,12 +641,30 @@ impl AppRuntime {
                         resolution = ConflictResolution::Fail;
                     } else {
                         if context.is_move {
-                            if !self
-                                .drive_move_target_matches_source(source, &dst, &target, control)
-                                .await?
-                            {
-                                return Err("Cannot safely move over an existing Drive file unless its bytes already match the source; copy it first or choose another name".into());
-                            }
+                            let (bytes_completed, undo) = self
+                                .move_drive_file(
+                                    source,
+                                    &final_dst,
+                                    &dst,
+                                    &target,
+                                    (job_id.clone(), task_index),
+                                    context.progress_tx,
+                                    control,
+                                    context.evidence,
+                                )
+                                .await?;
+                            evidence.applied(installed_path.clone());
+                            context
+                                .overwrites
+                                .lock()
+                                .expect("overwrite receipts")
+                                .push(undo);
+                            return Ok(TransferItemOutcome {
+                                bytes_completed,
+                                applied: true,
+                                installed_path,
+                                undoable: false,
+                            });
                         } else {
                             let (bytes_completed, undo) = self
                                 .overwrite_drive_file(

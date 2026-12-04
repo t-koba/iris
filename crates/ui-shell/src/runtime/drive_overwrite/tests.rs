@@ -2,7 +2,7 @@ use super::*;
 use crate::undo::{UndoJournal, UndoOpKind, UndoableOp};
 use iris_core_domain::types::capability::CapabilitySet;
 use iris_core_domain::types::error::NetworkErrorDetail;
-use iris_core_domain::types::list::{ListCursor, ListPage};
+use iris_core_domain::types::list::{EntryNameOnly, ListCursor, ListPage, ListedEntry};
 use iris_core_domain::types::operation::{OperationKind, OperationTicket, TicketId, WriteOutcome};
 use iris_core_domain::types::session::BackendSession;
 use std::io::Cursor;
@@ -14,6 +14,7 @@ use tokio::sync::Notify;
 const BEFORE: &[u8] = b"\0old";
 const AFTER: &[u8] = b"\xffnew!";
 const CHANGED: &[u8] = b"\x80edit";
+const RACED: &[u8] = b"race";
 const TRANSFER: Transfer = (JobId(1), 0);
 
 struct File {
@@ -51,17 +52,16 @@ struct DriveState {
     source_read_length: Option<u64>,
     source_read_blocks: bool,
     source_read_notify: Arc<Notify>,
-}
-
-impl DriveState {
-    fn file(&self, object: &ObjectRef) -> &File {
-        assert_eq!(object.key.backend_id, self.target.object.key.backend_id);
-        match object.display_path.as_str() {
-            "source.bin" => &self.source,
-            "target.bin" => &self.target,
-            other => panic!("unexpected object {other}"),
-        }
-    }
+    mutate_target_after_source_read: bool,
+    replace_source_after_target_write: bool,
+    supports_delete: bool,
+    source_exists: bool,
+    delete_fault: bool,
+    delete_after_commit_error: bool,
+    delete_after_commit_wait: bool,
+    delete_after_commit_started: Arc<Notify>,
+    delete_after_commit_continue: Arc<Notify>,
+    source_id_seq: u64,
 }
 
 struct PendingRead {
@@ -93,10 +93,34 @@ impl BackendAdapter for MemoryDrive {
 
     async fn list_names(
         &self,
-        _: &ObjectRef,
-        _: Option<ListCursor>,
+        parent: &ObjectRef,
+        cursor: Option<ListCursor>,
     ) -> Result<ListPage, BackendError> {
-        unreachable!("exact overwrite does not list names")
+        assert!(cursor.is_none());
+        let drive = lock(&self.0);
+        let mut entries = Vec::new();
+        if Some(&parent.key.stable_id) == drive.target.object.parent_stable_id.as_ref() {
+            if drive.source_exists {
+                entries.push(ListedEntry::NameOnly(EntryNameOnly {
+                    object_ref: drive.source.object.clone(),
+                    name: drive.source.object.display_path.clone(),
+                    is_dir: false,
+                    is_symlink: false,
+                    is_inaccessible: false,
+                }));
+            }
+            entries.push(ListedEntry::NameOnly(EntryNameOnly {
+                object_ref: drive.target.object.clone(),
+                name: drive.target.object.display_path.clone(),
+                is_dir: false,
+                is_symlink: false,
+                is_inaccessible: false,
+            }));
+        }
+        Ok(ListPage {
+            entries,
+            next_cursor: None,
+        })
     }
 
     async fn stat(&self, object: &ObjectRef) -> Result<MetadataResult, BackendError> {
@@ -109,12 +133,20 @@ impl BackendAdapter for MemoryDrive {
         level: MetadataLevel,
     ) -> Result<MetadataResult, BackendError> {
         let drive = lock(&self.0);
-        let size = if object.display_path == drive.source.object.display_path {
+        let is_source =
+            drive.source_exists && object.key.stable_id == drive.source.object.key.stable_id;
+        let is_target = object.key.stable_id == drive.target.object.key.stable_id;
+        if !is_source && !is_target {
+            return Err(BackendError::NotFound {
+                object: object.clone(),
+            });
+        }
+        let size = if is_source {
             drive.source_metadata_size
         } else {
-            Some(drive.file(object).bytes.len() as u64)
+            Some(drive.target.bytes.len() as u64)
         };
-        let content_type = if object.display_path == drive.source.object.display_path {
+        let content_type = if is_source {
             drive.source_content_type.clone()
         } else {
             "application/octet-stream".into()
@@ -136,18 +168,31 @@ impl BackendAdapter for MemoryDrive {
         range: Option<ByteRange>,
     ) -> Result<ReadHandle, BackendError> {
         assert!(range.is_none());
-        let drive = lock(&self.0);
-        if object.display_path == drive.source.object.display_path && drive.source_read_blocks {
+        let mut drive = lock(&self.0);
+        let is_source =
+            drive.source_exists && object.key.stable_id == drive.source.object.key.stable_id;
+        let is_target = object.key.stable_id == drive.target.object.key.stable_id;
+        if !is_source && !is_target {
+            return Err(BackendError::NotFound {
+                object: object.clone(),
+            });
+        }
+        if is_source && drive.mutate_target_after_source_read {
+            drive.mutate_target_after_source_read = false;
+            drive.target.bytes = RACED.to_vec();
+            drive.target_read_fault = None;
+        }
+        if is_source && drive.source_read_blocks {
             return Ok(ReadHandle {
                 stream: Box::pin(PendingRead {
                     notify: drive.source_read_notify.clone(),
                     notified: false,
                 }),
-                content_length: None,
+                content_length: Some(drive.source.bytes.len() as u64),
                 content_range: None,
             });
         }
-        if object.display_path == drive.target.object.display_path && drive.target_read_blocks {
+        if is_target && drive.target_read_blocks {
             return Ok(ReadHandle {
                 stream: Box::pin(PendingRead {
                     notify: drive.target_read_notify.clone(),
@@ -157,13 +202,17 @@ impl BackendAdapter for MemoryDrive {
                 content_range: None,
             });
         }
-        let mut bytes = drive.file(object).bytes.clone();
-        let mut length = if object.display_path == drive.source.object.display_path {
+        let mut bytes = if is_source {
+            drive.source.bytes.clone()
+        } else {
+            drive.target.bytes.clone()
+        };
+        let mut length = if is_source {
             drive.source_read_length
         } else {
             Some(bytes.len() as u64)
         };
-        if object.display_path == drive.target.object.display_path {
+        if is_target {
             match drive.target_read_fault {
                 Some(ReadFault::WrongLengthHeader) => length = length.map(|length| length + 1),
                 Some(ReadFault::Truncated) => {
@@ -180,7 +229,22 @@ impl BackendAdapter for MemoryDrive {
     }
 
     async fn get_stable_id(&self, object: &ObjectRef) -> Result<StableId, BackendError> {
-        Ok(lock(&self.0).file(object).object.key.stable_id.clone())
+        let drive = lock(&self.0);
+        if drive.source_exists
+            && object.display_path == drive.source.object.display_path
+            && object.key.stable_id.0.starts_with("pending:")
+        {
+            return Ok(drive.source.object.key.stable_id.clone());
+        }
+        if drive.source_exists && object.key.stable_id == drive.source.object.key.stable_id {
+            return Ok(drive.source.object.key.stable_id.clone());
+        }
+        if object.key.stable_id == drive.target.object.key.stable_id {
+            return Ok(drive.target.object.key.stable_id.clone());
+        }
+        Err(BackendError::NotFound {
+            object: object.clone(),
+        })
     }
 
     async fn write_from_reader(
@@ -196,6 +260,43 @@ impl BackendAdapter for MemoryDrive {
             .await
             .map_err(|error| BackendError::Internal(Box::new(error)))?;
         assert_eq!(length, Some(bytes.len() as u64));
+        // Source recreation uses Fail; destination overwrites use Overwrite.
+        if target.display_path == lock(&self.0).source.object.display_path {
+            assert!(matches!(policy, ConflictResolution::Fail));
+            let mut drive = lock(&self.0);
+            if drive.source_exists {
+                // Fail must not overwrite an existing entry.
+                if drive.source.bytes == bytes {
+                    // Idempotent retry after a lost acknowledgement.
+                    return Ok(WriteOutcome {
+                        ticket: OperationTicket {
+                            id: TicketId(drive.writes as u64),
+                            kind: OperationKind::Copy,
+                        },
+                        stable_id: Some(drive.source.object.key.stable_id.clone()),
+                    });
+                }
+                return Err(BackendError::Conflict {
+                    object: target.clone(),
+                });
+            }
+            drive.writes += 1;
+            drive.source_id_seq += 1;
+            let new_id = StableId(format!("source-id-recreated-{}", drive.source_id_seq));
+            drive.source.object.key.stable_id = new_id.clone();
+            drive.source.bytes = bytes.clone();
+            drive.source_exists = true;
+            drive.source_metadata_size = Some(bytes.len() as u64);
+            drive.source_read_length = Some(bytes.len() as u64);
+            drive.source_content_type = "application/octet-stream".into();
+            return Ok(WriteOutcome {
+                ticket: OperationTicket {
+                    id: TicketId(drive.writes as u64),
+                    kind: OperationKind::Copy,
+                },
+                stable_id: Some(new_id),
+            });
+        }
         assert!(matches!(policy, ConflictResolution::Overwrite));
 
         let mut drive = lock(&self.0);
@@ -214,6 +315,11 @@ impl BackendAdapter for MemoryDrive {
             }
             WriteFault::AfterCommitReadBlocks => drive.target_read_blocks = true,
             _ => {}
+        }
+        if drive.replace_source_after_target_write {
+            drive.replace_source_after_target_write = false;
+            drive.source.object.key.stable_id = StableId("replacement-after-write".into());
+            drive.source.bytes = RACED.to_vec();
         }
         if !matches!(fault, WriteFault::None) {
             return Err(BackendError::Network(NetworkErrorDetail {
@@ -261,12 +367,74 @@ impl BackendAdapter for MemoryDrive {
         unreachable!("exact overwrite does not move objects")
     }
 
-    async fn delete(&self, _: &ObjectRef, _: DeleteMode) -> Result<OperationTicket, BackendError> {
-        unreachable!("exact overwrite does not delete objects")
+    async fn delete(
+        &self,
+        object: &ObjectRef,
+        _: DeleteMode,
+    ) -> Result<OperationTicket, BackendError> {
+        let (ticket, after_commit) = {
+            let mut drive = lock(&self.0);
+            if object.key.stable_id != drive.source.object.key.stable_id {
+                return Err(BackendError::Unsupported {
+                    operation: "delete non-source in synthetic Drive",
+                });
+            }
+            if !drive.supports_delete {
+                return Err(BackendError::Unsupported {
+                    operation: "delete",
+                });
+            }
+            if !drive.source_exists || object.key.stable_id != drive.source.object.key.stable_id {
+                return Err(BackendError::NotFound {
+                    object: object.clone(),
+                });
+            }
+            if drive.delete_fault {
+                drive.delete_fault = false;
+                return Err(BackendError::Network(NetworkErrorDetail {
+                    message: "synthetic delete timeout".into(),
+                    is_timeout: true,
+                }));
+            }
+            let ticket = OperationTicket {
+                id: TicketId(drive.writes as u64 + 1000),
+                kind: OperationKind::Copy,
+            };
+            let after_commit = if drive.delete_after_commit_error || drive.delete_after_commit_wait
+            {
+                let wait = drive.delete_after_commit_wait;
+                drive.delete_after_commit_error = false;
+                drive.delete_after_commit_wait = false;
+                Some((
+                    wait,
+                    drive.delete_after_commit_started.clone(),
+                    drive.delete_after_commit_continue.clone(),
+                ))
+            } else {
+                None
+            };
+            drive.source_exists = false;
+            (ticket, after_commit)
+        };
+        if let Some((wait, started, continue_delete)) = after_commit {
+            if wait {
+                started.notify_one();
+                continue_delete.notified().await;
+            }
+            return Err(BackendError::Network(NetworkErrorDetail {
+                message: "synthetic lost delete acknowledgement".into(),
+                is_timeout: true,
+            }));
+        }
+        Ok(ticket)
     }
 
     fn capabilities(&self) -> CapabilitySet {
-        CapabilitySet::default()
+        let supports = lock(&self.0).supports_delete;
+        CapabilitySet {
+            can_permanently_delete: supports,
+            ..CapabilitySet::default()
+        }
     }
 }
 
@@ -331,6 +499,16 @@ impl Fixture {
             source_read_length: Some(AFTER.len() as u64),
             source_read_blocks: false,
             source_read_notify: Arc::new(Notify::new()),
+            mutate_target_after_source_read: false,
+            replace_source_after_target_write: false,
+            supports_delete: true,
+            source_exists: true,
+            delete_fault: false,
+            delete_after_commit_error: false,
+            delete_after_commit_wait: false,
+            delete_after_commit_started: Arc::new(Notify::new()),
+            delete_after_commit_continue: Arc::new(Notify::new()),
+            source_id_seq: 0,
         })));
         runtime.register_remote_backend(
             backend,
@@ -397,11 +575,67 @@ impl Fixture {
         self.runtime.replay_drive_overwrite(item, undo).await
     }
 
+    async fn drive_move(&self) -> Result<(u64, UndoItem), String> {
+        self.drive_move_with_evidence(&DestinationWriteEvidence::default())
+            .await
+    }
+
+    async fn drive_move_with_evidence(
+        &self,
+        evidence: &DestinationWriteEvidence,
+    ) -> Result<(u64, UndoItem), String> {
+        self.drive_move_with_control(evidence, &TransferControl::default())
+            .await
+    }
+
+    async fn drive_move_with_control(
+        &self,
+        evidence: &DestinationWriteEvidence,
+        control: &TransferControl,
+    ) -> Result<(u64, UndoItem), String> {
+        self.drive_move_for_transfer(TRANSFER, evidence, control)
+            .await
+    }
+
+    async fn drive_move_for_transfer(
+        &self,
+        transfer: Transfer,
+        evidence: &DestinationWriteEvidence,
+        control: &TransferControl,
+    ) -> Result<(u64, UndoItem), String> {
+        let dst = self.runtime.resolve_backend(&self.destination);
+        let (progress, _receiver) = watch::channel(ProgressInfo::single_file(0, None, false));
+        self.runtime
+            .move_drive_file(
+                &self.source,
+                &self.destination,
+                &dst,
+                &self.target,
+                transfer,
+                &progress,
+                control,
+                evidence,
+            )
+            .await
+    }
+
     fn assert_target(&self, expected: &ObjectRef, bytes: &[u8], writes: usize) {
         let drive = lock(&self.drive.0);
         assert_ref(&drive.target.object, expected);
         assert_eq!(drive.target.bytes, bytes);
         assert_eq!(drive.writes, writes);
+    }
+
+    fn assert_source(&self, exists: bool, bytes: &[u8]) {
+        let drive = lock(&self.drive.0);
+        assert_eq!(drive.source_exists, exists);
+        if exists {
+            assert_eq!(drive.source.bytes, bytes);
+        }
+    }
+
+    fn source_id(&self) -> StableId {
+        lock(&self.drive.0).source.object.key.stable_id.clone()
     }
 
     fn recovery(&self) -> Option<Recovery> {
@@ -457,28 +691,6 @@ async fn cancel_interrupts_a_blocked_snapshot_capture_before_any_write() {
 }
 
 #[tokio::test]
-async fn drive_move_overwrite_requires_source_bytes_to_match_exact_target() {
-    let fixture = Fixture::new();
-    {
-        let mut drive = lock(&fixture.drive.0);
-        drive.target.bytes = CHANGED.to_vec();
-    }
-    let destination = fixture.runtime.resolve_backend(&fixture.destination);
-
-    assert!(!fixture
-        .runtime
-        .drive_move_target_matches_source(
-            &fixture.source,
-            &destination,
-            &fixture.target,
-            &TransferControl::default(),
-        )
-        .await
-        .unwrap());
-    fixture.assert_target(&fixture.target, CHANGED, 0);
-}
-
-#[tokio::test]
 async fn unknown_length_workspace_export_source_is_staged_before_overwrite() {
     let f = Fixture::new();
     {
@@ -515,7 +727,10 @@ async fn undo_refuses_a_different_stable_id_even_with_matching_bytes() {
     lock(&f.drive.0).target.object = replacement.clone();
 
     let error = f.replay(&item, true).await.unwrap_err();
-    assert!(error.contains("file identity changed"), "{error}");
+    assert!(
+        error.contains("file identity changed") || error.contains("not found"),
+        "{error}"
+    );
     f.assert_target(&replacement, AFTER, 1);
 }
 
@@ -576,6 +791,32 @@ async fn a_new_transfer_reconciles_an_abandoned_write_and_captures_current_sourc
         assert!(fixture.recovery().is_none());
         fixture.assert_target(&fixture.target, CHANGED, 2);
     }
+}
+
+#[tokio::test]
+async fn a_target_change_during_fresh_capture_keeps_the_old_recovery() {
+    let fixture = Fixture::new();
+    lock(&fixture.drive.0).write_fault = WriteFault::AfterCommitUnreadable;
+    assert!(fixture.overwrite().await.is_err());
+    {
+        let mut drive = lock(&fixture.drive.0);
+        drive.source.bytes = CHANGED.to_vec();
+        drive.target_read_fault = None;
+        drive.mutate_target_after_source_read = true;
+    }
+
+    let evidence = DestinationWriteEvidence::default();
+    let error = fixture
+        .overwrite_for_transfer((JobId(2), 0), &evidence, &TransferControl::default())
+        .await
+        .unwrap_err();
+
+    assert!(error.contains("captured Drive target"), "{error}");
+    assert_eq!(evidence.current(), TransferWriteOutcome::NoWrite);
+    assert!(fixture
+        .recovery()
+        .is_some_and(|recovery| recovery.uncertain && recovery.transfer == Some(TRANSFER)));
+    fixture.assert_target(&fixture.target, RACED, 1);
 }
 
 #[tokio::test]
@@ -742,6 +983,8 @@ async fn snapshot_files_follow_undo_history_eviction_and_redo_clearing() {
             after,
             before_mtime: None,
             after_mtime: None,
+            is_move: false,
+            current_source: Mutex::new(None),
         }));
         (overwrite, paths)
     }
@@ -789,4 +1032,438 @@ async fn snapshot_files_follow_undo_history_eviction_and_redo_clearing() {
     assert!(undo_paths.iter().all(|path| path.is_file()));
     journal.record(operation(&fixture.source, &fixture.target, None));
     assert!(undo_paths.iter().all(|path| !path.exists()));
+}
+
+#[tokio::test]
+async fn drive_move_with_differing_content_preserves_destination_id_and_deletes_source() {
+    let f = Fixture::new();
+    let target_before = f.target.clone();
+    let (bytes, item) = f.drive_move().await.unwrap();
+    assert_eq!(bytes, AFTER.len() as u64);
+    let overwrite = item.drive_overwrite.as_ref().unwrap();
+    assert!(overwrite.0.is_move);
+    assert_ref(&overwrite.0.target, &target_before);
+    // Destination ID is preserved, content is the captured source bytes.
+    f.assert_target(&target_before, AFTER, 1);
+    f.assert_source(false, AFTER);
+    assert!(f.recovery().is_none());
+    // Snapshots are retained by the journal entry.
+    assert!(overwrite.0.before.test_path().is_file());
+    assert!(overwrite.0.after.test_path().is_file());
+}
+
+#[tokio::test]
+async fn drive_move_with_same_content_still_uses_snapshot_journal() {
+    let f = Fixture::new();
+    {
+        let mut drive = lock(&f.drive.0);
+        drive.target.bytes = AFTER.to_vec();
+    }
+    let target_before = f.target.clone();
+    let (bytes, item) = f.drive_move().await.unwrap();
+    assert_eq!(bytes, AFTER.len() as u64);
+    let overwrite = item.drive_overwrite.as_ref().unwrap();
+    assert!(overwrite.0.is_move);
+    // Same bytes: destination ID still preserved, source removed. The entry is a
+    // DriveOverwrite (snapshot journal), never a generic newly-created path.
+    f.assert_target(&target_before, AFTER, 1);
+    f.assert_source(false, AFTER);
+}
+
+#[tokio::test]
+async fn drive_move_rejects_workspace_export_source_before_mutation() {
+    let f = Fixture::new();
+    {
+        let mut drive = lock(&f.drive.0);
+        drive.source_content_type = "application/vnd.google-apps.document".into();
+        drive.source_metadata_size = None;
+        drive.source_read_length = None;
+    }
+    let evidence = DestinationWriteEvidence::default();
+
+    let error = f.drive_move_with_evidence(&evidence).await.unwrap_err();
+
+    assert!(
+        error.contains("binary files") || error.contains("known binary"),
+        "{error}"
+    );
+    assert_eq!(evidence.current(), TransferWriteOutcome::NoWrite);
+    f.assert_target(&f.target, BEFORE, 0);
+    f.assert_source(true, AFTER);
+    assert!(f.recovery().is_none());
+}
+
+#[tokio::test]
+async fn drive_move_rejects_without_permanent_delete_before_mutation() {
+    let f = Fixture::new();
+    lock(&f.drive.0).supports_delete = false;
+    let evidence = DestinationWriteEvidence::default();
+    let error = f.drive_move_with_evidence(&evidence).await.unwrap_err();
+    assert!(error.contains("permanent deletion"), "{error}");
+    assert_eq!(evidence.current(), TransferWriteOutcome::NoWrite);
+    // Destination untouched, source preserved, no recovery.
+    f.assert_target(&f.target, BEFORE, 0);
+    f.assert_source(true, AFTER);
+    assert!(f.recovery().is_none());
+}
+
+#[tokio::test]
+async fn drive_move_preserves_source_when_delete_fails() {
+    let f = Fixture::new();
+    lock(&f.drive.0).delete_fault = true;
+    let evidence = DestinationWriteEvidence::default();
+    let error = f.drive_move_with_evidence(&evidence).await.unwrap_err();
+    assert!(
+        error.contains("Drive move") || error.contains("not reconciled"),
+        "{error}"
+    );
+    assert_eq!(evidence.current(), TransferWriteOutcome::MayHaveWritten);
+    // Destination was overwritten (exact ID kept) but the source must survive.
+    f.assert_target(&f.target, AFTER, 1);
+    f.assert_source(true, AFTER);
+    // Move recovery survives job cleanup and a new job can take over only after
+    // checking the same exact source and one of the retained target snapshots.
+    f.runtime
+        .drive_overwrites
+        .discard_unchanged(&JobId(1), Some(0));
+    let saved = f.recovery().expect("move delete failure keeps recovery");
+    assert!(saved.is_move);
+    assert!(!saved.uncertain);
+    let (_, item) = f
+        .drive_move_for_transfer(
+            (JobId(2), 0),
+            &DestinationWriteEvidence::default(),
+            &TransferControl::default(),
+        )
+        .await
+        .unwrap();
+    f.assert_target(&f.target, AFTER, 1);
+    f.assert_source(false, AFTER);
+    assert!(f.recovery().is_none());
+    f.replay(&item, true).await.unwrap();
+    f.assert_target(&f.target, BEFORE, 3);
+    f.assert_source(true, AFTER);
+}
+
+#[tokio::test]
+async fn drive_move_undo_restores_destination_and_source_with_new_source_id() {
+    let f = Fixture::new();
+    let target_before = f.target.clone();
+    let source_id_before = f.source_id();
+    let (_, item) = f.drive_move().await.unwrap();
+    f.assert_source(false, AFTER);
+    f.replay(&item, true).await.unwrap();
+    // Destination preimage restored with the exact ID (two destination writes so
+    // far, plus the recreated source makes three total writes).
+    f.assert_target(&target_before, BEFORE, 3);
+    // Source recreated from the snapshot; Drive cannot keep the old file ID.
+    f.assert_source(true, AFTER);
+    let source_id_after = f.source_id();
+    assert_ne!(source_id_before, source_id_after);
+    // Redo re-applies the move: destination gets source bytes, source deleted.
+    f.replay(&item, false).await.unwrap();
+    f.assert_target(&target_before, AFTER, 4);
+    f.assert_source(false, AFTER);
+}
+
+#[tokio::test]
+async fn a_new_move_job_recovers_a_completed_delete_with_pending_snapshots() {
+    let f = Fixture::new();
+    lock(&f.drive.0).delete_fault = true;
+    assert!(f.drive_move().await.is_err());
+    assert!(f.recovery().is_some_and(|saved| saved.is_move));
+    // Model a task loss after source deletion but before it cleared recovery.
+    lock(&f.drive.0).source_exists = false;
+
+    let (_, item) = f
+        .drive_move_for_transfer(
+            (JobId(2), 0),
+            &DestinationWriteEvidence::default(),
+            &TransferControl::default(),
+        )
+        .await
+        .unwrap();
+    f.assert_target(&f.target, AFTER, 1);
+    f.assert_source(false, AFTER);
+    assert!(f.recovery().is_none());
+    f.replay(&item, true).await.unwrap();
+    f.assert_target(&f.target, BEFORE, 3);
+    f.assert_source(true, AFTER);
+}
+
+#[tokio::test]
+async fn drive_move_cancel_after_ambiguous_write_keeps_recovery_for_retry() {
+    let fixture = Arc::new(Fixture::new());
+    let target_read_notify = {
+        let mut drive = lock(&fixture.drive.0);
+        drive.write_fault = WriteFault::AfterCommitReadBlocks;
+        drive.target_read_notify.clone()
+    };
+    let control = Arc::new(TransferControl::default());
+    let evidence = DestinationWriteEvidence::default();
+    let task_fixture = Arc::clone(&fixture);
+    let task_control = Arc::clone(&control);
+    let task_evidence = evidence.clone();
+    let task = tokio::spawn(async move {
+        task_fixture
+            .drive_move_with_control(&task_evidence, &task_control)
+            .await
+    });
+    target_read_notify.notified().await;
+    control.cancel();
+    let error = task.await.unwrap().unwrap_err();
+    assert!(error.contains("transfer canceled"), "{error}");
+    assert_eq!(evidence.current(), TransferWriteOutcome::MayHaveWritten);
+    fixture.assert_target(&fixture.target, AFTER, 1);
+    fixture.assert_source(true, AFTER);
+    let recovery = fixture.recovery().expect("Move recovery retained");
+    assert!(recovery.is_move && recovery.uncertain);
+
+    lock(&fixture.drive.0).target_read_blocks = false;
+    let (_, item) = fixture.drive_move().await.unwrap();
+    fixture.assert_target(&fixture.target, AFTER, 1);
+    fixture.assert_source(false, AFTER);
+    assert!(fixture.recovery().is_none());
+    fixture.replay(&item, true).await.unwrap();
+    fixture.assert_target(&fixture.target, BEFORE, 3);
+    fixture.assert_source(true, AFTER);
+}
+
+#[tokio::test]
+async fn move_does_not_delete_a_source_replaced_during_the_destination_write() {
+    let f = Fixture::new();
+    lock(&f.drive.0).replace_source_after_target_write = true;
+    let evidence = DestinationWriteEvidence::default();
+
+    let error = f.drive_move_with_evidence(&evidence).await.unwrap_err();
+
+    assert!(error.contains("source path"), "{error}");
+    assert_eq!(evidence.current(), TransferWriteOutcome::MayHaveWritten);
+    f.assert_target(&f.target, AFTER, 1);
+    f.assert_source(true, RACED);
+    assert!(f.recovery().is_some_and(|saved| saved.is_move));
+}
+
+#[tokio::test]
+async fn cancellation_after_source_delete_commit_keeps_the_move_undo_receipt() {
+    let f = Arc::new(Fixture::new());
+    let delete_notify = {
+        let mut drive = lock(&f.drive.0);
+        drive.delete_after_commit_wait = true;
+        (
+            drive.delete_after_commit_started.clone(),
+            drive.delete_after_commit_continue.clone(),
+        )
+    };
+    let control = Arc::new(TransferControl::default());
+    let task_fixture = Arc::clone(&f);
+    let task_control = Arc::clone(&control);
+    let task = tokio::spawn(async move {
+        task_fixture
+            .drive_move_with_control(&DestinationWriteEvidence::default(), &task_control)
+            .await
+    });
+
+    let (delete_started, continue_delete) = delete_notify;
+    delete_started.notified().await;
+    control.cancel();
+    continue_delete.notify_one();
+    let (_, item) = task.await.unwrap().unwrap();
+    f.assert_target(&f.target, AFTER, 1);
+    f.assert_source(false, AFTER);
+    f.replay(&item, true).await.unwrap();
+    f.assert_target(&f.target, BEFORE, 3);
+    f.assert_source(true, AFTER);
+}
+
+#[tokio::test]
+async fn drive_move_reconciles_a_lost_delete_acknowledgement() {
+    let f = Fixture::new();
+    lock(&f.drive.0).delete_after_commit_error = true;
+
+    let (_, item) = f.drive_move().await.unwrap();
+    f.assert_target(&f.target, AFTER, 1);
+    f.assert_source(false, AFTER);
+    assert!(f.recovery().is_none());
+
+    f.replay(&item, true).await.unwrap();
+    f.assert_target(&f.target, BEFORE, 3);
+    f.assert_source(true, AFTER);
+    f.replay(&item, false).await.unwrap();
+    f.assert_target(&f.target, AFTER, 4);
+    f.assert_source(false, AFTER);
+}
+
+#[tokio::test]
+async fn move_undo_refuses_a_replacement_at_the_source_path_before_mutating_target() {
+    let f = Fixture::new();
+    let (_, item) = f.drive_move().await.unwrap();
+    {
+        let mut drive = lock(&f.drive.0);
+        drive.source.object.key.stable_id = StableId("replacement-source-id".into());
+        drive.source.bytes = RACED.to_vec();
+        drive.source_exists = true;
+    }
+
+    let error = f.replay(&item, true).await.unwrap_err();
+    assert!(error.contains("unexpected entry"), "{error}");
+    f.assert_target(&f.target, AFTER, 1);
+    f.assert_source(true, RACED);
+}
+
+#[tokio::test]
+async fn move_undo_refuses_a_source_moved_to_another_path() {
+    let f = Fixture::new();
+    let (_, item) = f.drive_move().await.unwrap();
+    {
+        let mut drive = lock(&f.drive.0);
+        drive.source.object.display_path = "moved.bin".into();
+        drive.source_exists = true;
+    }
+
+    let error = f.replay(&item, true).await.unwrap_err();
+    assert!(error.contains("original path"), "{error}");
+    f.assert_target(&f.target, AFTER, 1);
+    f.assert_source(true, AFTER);
+}
+
+#[tokio::test]
+async fn drive_move_undo_refuses_changed_destination() {
+    let f = Fixture::new();
+    let (_, item) = f.drive_move().await.unwrap();
+    lock(&f.drive.0).target.bytes = CHANGED.to_vec();
+    let error = f.replay(&item, true).await.unwrap_err();
+    assert!(
+        error.contains("destination") || error.contains("snapshot"),
+        "{error}"
+    );
+    // Failed undo leaves the live bytes alone and keeps the source deleted.
+    f.assert_target(&f.target, CHANGED, 1);
+    f.assert_source(false, AFTER);
+}
+
+#[tokio::test]
+async fn drive_move_redo_refuses_changed_source_bytes() {
+    let f = Fixture::new();
+    let (_, item) = f.drive_move().await.unwrap();
+    f.replay(&item, true).await.unwrap();
+    // Corrupt the recreated source: undo must not have overwritten it, redo must refuse.
+    lock(&f.drive.0).source.bytes = CHANGED.to_vec();
+    // Undo again would see destination mismatch (already before) or source mismatch;
+    // redo must verify source ID/content and refuse.
+    let error = f.replay(&item, false).await.unwrap_err();
+    assert!(
+        error.contains("source") || error.contains("snapshot"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn drive_move_redo_verifies_source_and_preimage() {
+    let f = Fixture::new();
+    let (_, item) = f.drive_move().await.unwrap();
+    f.replay(&item, true).await.unwrap();
+    // Change the destination preimage: redo must refuse before writing/deleting.
+    lock(&f.drive.0).target.bytes = CHANGED.to_vec();
+    let error = f.replay(&item, false).await.unwrap_err();
+    assert!(
+        error.contains("preimage")
+            || error.contains("snapshot")
+            || error.contains("no longer match"),
+        "{error}"
+    );
+    // Neither side is further mutated on a refused redo.
+    f.assert_source(true, AFTER);
+}
+
+#[tokio::test]
+async fn drive_move_cancel_during_capture_keeps_no_write_and_no_recovery() {
+    let fixture = Arc::new(Fixture::new());
+    let source_read_notify = {
+        let mut drive = lock(&fixture.drive.0);
+        drive.source_read_blocks = true;
+        drive.source_read_notify.clone()
+    };
+    let control = Arc::new(TransferControl::default());
+    let evidence = DestinationWriteEvidence::default();
+    let task_fixture = Arc::clone(&fixture);
+    let task_control = Arc::clone(&control);
+    let task_evidence = evidence.clone();
+    let mut task = tokio::spawn(async move {
+        task_fixture
+            .drive_move_with_control(&task_evidence, &task_control)
+            .await
+    });
+    if tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        source_read_notify.notified(),
+    )
+    .await
+    .is_err()
+    {
+        match tokio::time::timeout(std::time::Duration::from_secs(1), &mut task).await {
+            Ok(Ok(Err(error))) => panic!("move failed before source read: {error}"),
+            Ok(Ok(Ok(_))) => panic!("move completed before source read"),
+            Ok(Err(error)) => panic!("move task failed before source read: {error}"),
+            Err(_) => panic!("move blocked before source read"),
+        }
+    }
+    control.cancel();
+    let error = task.await.unwrap().unwrap_err();
+    assert!(error.contains("transfer canceled"), "{error}");
+    assert_eq!(evidence.current(), TransferWriteOutcome::NoWrite);
+    fixture.assert_target(&fixture.target, BEFORE, 0);
+    fixture.assert_source(true, AFTER);
+}
+
+#[tokio::test]
+async fn drive_copy_does_not_discard_pending_move_recovery() {
+    let f = Fixture::new();
+    // Create an uncertain move recovery via a delete failure.
+    lock(&f.drive.0).delete_fault = true;
+    assert!(f.drive_move().await.is_err());
+    let saved = f.recovery().expect("move recovery kept");
+    assert!(saved.is_move && !saved.uncertain);
+    // A copy overwrite for the same target must fail closed, not discard the move.
+    let error = f.overwrite().await.unwrap_err();
+    assert!(
+        error.contains("pending Drive move") || error.contains("reconciliation"),
+        "{error}"
+    );
+    let still = f
+        .recovery()
+        .expect("move recovery must survive copy attempt");
+    assert!(still.is_move);
+    // Destination still holds the move's source bytes; source still exists.
+    f.assert_target(&f.target, AFTER, 1);
+    f.assert_source(true, AFTER);
+}
+
+#[tokio::test]
+async fn drive_move_rejects_self_move_before_mutation() {
+    let f = Fixture::new();
+    let dst = f.runtime.resolve_backend(&f.destination);
+    let (progress, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+    let evidence = DestinationWriteEvidence::default();
+    let self_source = ObjectRef {
+        display_path: f.destination.to_str().unwrap().into(),
+        ..f.target.clone()
+    };
+    let error = f
+        .runtime
+        .move_drive_file(
+            &self_source,
+            &f.destination,
+            &dst,
+            &f.target,
+            TRANSFER,
+            &progress,
+            &TransferControl::default(),
+            &evidence,
+        )
+        .await
+        .unwrap_err();
+    assert!(error.contains("itself"), "{error}");
+    assert_eq!(evidence.current(), TransferWriteOutcome::NoWrite);
+    f.assert_target(&f.target, BEFORE, 0);
 }

@@ -931,7 +931,16 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
         Message::DriveOverwritesCompleted(items, completion) => {
             // Record even when a later directory child failed or the enclosing job was canceled.
             for item in items {
-                record_undo_op(state, UndoOpKind::DriveOverwrite, vec![item]);
+                let kind = if item
+                    .drive_overwrite
+                    .as_ref()
+                    .is_some_and(crate::runtime::drive_overwrite::DriveOverwrite::is_move)
+                {
+                    UndoOpKind::DriveMoveOverwrite
+                } else {
+                    UndoOpKind::DriveOverwrite
+                };
+                record_undo_op(state, kind, vec![item]);
             }
             return handle(state, *completion);
         }

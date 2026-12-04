@@ -8,6 +8,7 @@ const DEFAULT_UNDO_LIMIT: usize = 100;
 pub enum UndoOpKind {
     Copy,
     DriveOverwrite,
+    DriveMoveOverwrite,
     Move,
     Rename,
     CreateFolder,

@@ -640,6 +640,7 @@ const DRIVE_FILE: &str = "/drive/v3/files/uploaded-id";
 const DRIVE_UPLOAD: &str = "/upload/drive/v3/files";
 const DRIVE_PATCH: &str = "/upload/drive/v3/files/uploaded-id";
 const DRIVE_PAYLOAD: &[u8] = b"replacement bytes";
+const DRIVE_BEFORE: &[u8] = b"previous destination";
 
 #[derive(Clone, Copy)]
 enum RelayResponse {
@@ -781,11 +782,23 @@ impl DriveRelayFixture {
         let before = existing_size.map(|size| Self::file_metadata(size).to_string());
         if let Some(metadata) = &before {
             self.get(DRIVE_FILE, metadata).await; // destination path resolution
-            for _ in 0..if is_move { 1 } else { 2 } {
-                // Move retries compare once; Copy overwrite captures and compares.
+            for _ in 0..if is_move && existing_size.is_some() {
+                2
+            } else if is_move {
+                1
+            } else {
+                2
+            } {
+                // Existing Move captures and compares the exact destination before writing.
                 self.get(DRIVE_FILE, metadata).await;
                 self.get(DRIVE_FILE, metadata).await;
-                let media: &[u8] = if is_move { DRIVE_PAYLOAD } else { b"x" };
+                let media: &[u8] = if is_move && existing_size == Some(DRIVE_BEFORE.len()) {
+                    DRIVE_BEFORE
+                } else if is_move {
+                    DRIVE_PAYLOAD
+                } else {
+                    b"x"
+                };
                 assert!(drive_exchange(
                     &self.listener,
                     "GET",
@@ -860,6 +873,61 @@ impl DriveRelayFixture {
                 &bytes,
             )
             .await;
+        }
+    }
+
+    async fn serve_snapshot_restore(
+        &self,
+        current: &[u8],
+        replacement: &[u8],
+        verify_replacement: bool,
+    ) {
+        let current_metadata = Self::file_metadata(current.len()).to_string();
+        for _ in 0..2 {
+            self.get(DRIVE_FILE, &current_metadata).await;
+            self.get(DRIVE_FILE, &current_metadata).await;
+            assert!(drive_exchange(
+                &self.listener,
+                "GET",
+                "/drive/v3/files/uploaded-id?alt=media",
+                "Content-Type: application/octet-stream\r\n",
+                current,
+            )
+            .await
+            .is_empty());
+        }
+        self.get(
+            "/drive/v3/files/root",
+            r#"{"id":"canonical-root","name":"My Drive","mimeType":"application/vnd.google-apps.folder"}"#,
+        )
+        .await;
+        self.get(DRIVE_FILE, &current_metadata).await;
+        let session = format!("{DRIVE_PATCH}?upload_id=synthetic");
+        let location = format!(
+            "Location: http://{}{session}\r\n",
+            self.listener.local_addr().unwrap()
+        );
+        assert_eq!(
+            drive_exchange(&self.listener, "PATCH", DRIVE_PATCH, &location, b"").await,
+            b"{}"
+        );
+        let (socket, stored) = drive_request(&self.listener, "PUT", &session).await;
+        assert_eq!(stored, replacement);
+        let metadata = Self::file_metadata(stored.len()).to_string();
+        drive_reply(socket, "200 OK", "", metadata.as_bytes()).await;
+        if verify_replacement {
+            for _ in 0..2 {
+                self.get(DRIVE_FILE, &metadata).await;
+            }
+            assert!(drive_exchange(
+                &self.listener,
+                "GET",
+                "/drive/v3/files/uploaded-id?alt=media",
+                "Content-Type: application/octet-stream\r\n",
+                replacement,
+            )
+            .await
+            .is_empty());
         }
     }
 
@@ -971,6 +1039,44 @@ async fn local_relay_overwrites_the_exact_listed_drive_file() {
     })
     .await
     .expect("loopback Drive overwrite completed");
+}
+
+#[tokio::test]
+async fn local_relay_move_overwrites_existing_drive_file_and_records_exact_move_undo() {
+    tokio::time::timeout(StdDuration::from_secs(10), async {
+        let drive = DriveRelayFixture::new().await;
+        drive.seed_listing(Some(DRIVE_BEFORE.len())).await;
+        let ((result, overwrites), ()) = tokio::join!(
+            drive.transfer_recording(9_001_003, true),
+            drive.serve_transfer(Some(DRIVE_BEFORE.len()), true, RelayResponse::Success,),
+        );
+        let result = result.unwrap();
+        assert!(!result.undoable, "Move Undo must use exact Drive snapshots");
+        assert_eq!(overwrites.len(), 1);
+        let overwrite = overwrites[0]
+            .drive_overwrite
+            .as_ref()
+            .expect("Move overwrite snapshot receipt");
+        assert!(overwrite.is_move());
+        drive.assert_success(result, true);
+
+        let item = &overwrites[0];
+        let (undo, ()) = tokio::join!(
+            drive.runtime.replay_drive_overwrite(item, true),
+            drive.serve_snapshot_restore(DRIVE_PAYLOAD, DRIVE_BEFORE, false),
+        );
+        undo.unwrap();
+        assert_eq!(std::fs::read(&drive.source).unwrap(), DRIVE_PAYLOAD);
+
+        let (redo, ()) = tokio::join!(
+            drive.runtime.replay_drive_overwrite(item, false),
+            drive.serve_snapshot_restore(DRIVE_BEFORE, DRIVE_PAYLOAD, true),
+        );
+        redo.unwrap();
+        assert!(!drive.source.exists());
+    })
+    .await
+    .expect("loopback Drive Move overwrite completed");
 }
 
 async fn run_drive_create_move(response: RelayResponse) {
