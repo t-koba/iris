@@ -479,7 +479,10 @@ mod tests {
             None
         );
         assert_eq!(
-            matching_display_backend(&[first.clone()], &format!("{label}/Shared folder")),
+            matching_display_backend(
+                std::slice::from_ref(&first),
+                &format!("{label}/Shared folder")
+            ),
             Some((first.backend_id.clone(), label.len()))
         );
 
