@@ -1,6 +1,8 @@
 use super::drive_transfer_move::{drive_adapter, DriveTransferMove};
+use super::fileops_dispatch::drive_directory_transfer_error;
 use super::transfer_verify::{require_exact_drive_creation, verify_object_copy};
 use super::*;
+use iris_backends::google_drive::GoogleDriveAdapter;
 use iris_backends::localfs::stable_id::get_stable_id_from_metadata;
 
 /// Keeps a job's control reachable by Cancel for the entire admission and transfer.
@@ -49,6 +51,7 @@ pub(super) struct TransferExecutionContext<'a> {
     pub(super) overwrites: &'a Mutex<Vec<crate::undo::UndoItem>>,
     created_drive_objects: Option<&'a Mutex<Vec<CreatedDriveObject>>>,
     drive_move_sources: Option<&'a Mutex<DriveMoveSources>>,
+    drive_copy_source: Option<&'a ObjectRef>,
     pub(super) progress_tx: &'a watch::Sender<ProgressInfo>,
     pub(super) control: &'a TransferControl,
     pub(super) evidence: &'a DestinationWriteEvidence,
@@ -191,6 +194,7 @@ fn with_rollback_error(error: String, failures: Vec<String>) -> String {
 
 struct TransferPathRequest<'a> {
     source: &'a ObjectRef,
+    remote_is_directory: Option<bool>,
     destination: &'a str,
     is_move: bool,
     resolution: ConflictResolution,
@@ -252,16 +256,17 @@ enum SymlinkTransfer {
 
 impl AppRuntime {
     /// Preflight real directories before starting a transfer (including external batch tools).
-    /// Symlinks are copied as links; any fallback that traverses their target is checked below.
+    /// Return the remote source kind for reuse; local symlinks are handled at execution.
     pub(super) async fn ensure_safe_transfer_destination(
         &self,
         source: &ObjectRef,
         destination: &Path,
-    ) -> Result<(), String> {
+    ) -> Result<Option<bool>, String> {
         source
             .ensure_operable()
             .map_err(|error| error.to_string())?;
-        let is_directory = if !self.is_virtual_display_path(&source.display_path) {
+        let remote = self.is_virtual_display_path(&source.display_path);
+        let is_directory = if !remote {
             tokio::fs::symlink_metadata(&source.display_path)
                 .await
                 .map_err(|error| error.to_string())?
@@ -273,7 +278,7 @@ impl AppRuntime {
             self.ensure_directory_destination_outside_source(source, destination)
                 .await?;
         }
-        Ok(())
+        Ok(remote.then_some(is_directory))
     }
 
     async fn ensure_directory_destination_outside_source(
@@ -552,6 +557,7 @@ impl AppRuntime {
         let preflight = if is_move && is_google_drive_backend_id(&item.source.key.backend_id) {
             item.source
                 .ensure_operable()
+                .map(|()| None)
                 .map_err(|error| error.to_string())
         } else {
             self.ensure_safe_transfer_destination(&item.source, Path::new(&item.destination_path))
@@ -564,7 +570,7 @@ impl AppRuntime {
         {
             return Err(evidence.failure("transfer canceled".to_string()));
         }
-        preflight.map_err(|error| evidence.failure(error))?;
+        let remote_is_directory = preflight.map_err(|error| evidence.failure(error))?;
         let task_id = persisted_task_id(&job_id, task_index);
 
         let (progress_tx, mut progress_rx) =
@@ -603,6 +609,7 @@ impl AppRuntime {
             overwrites,
             created_drive_objects: None,
             drive_move_sources: None,
+            drive_copy_source: None,
             progress_tx: &progress_tx,
             control,
             evidence: &evidence,
@@ -613,6 +620,7 @@ impl AppRuntime {
                 &context,
                 TransferPathRequest {
                     source: &item.source,
+                    remote_is_directory,
                     destination: &item.destination_path,
                     is_move,
                     resolution,
@@ -677,6 +685,7 @@ impl AppRuntime {
             let evidence = context.evidence;
             let TransferPathRequest {
                 source,
+                remote_is_directory,
                 destination,
                 is_move,
                 resolution,
@@ -732,10 +741,13 @@ impl AppRuntime {
             // destination: a completion without this proof cannot support Undo later.
             let installed_path = Some(final_dst.to_string_lossy().into_owned());
             let mut resolution = resolution;
+            let mut source_is_directory = remote_is_directory;
             if matches!(resolution, ConflictResolution::Overwrite) {
                 let dst = self.resolve_backend(&final_dst);
-                if is_google_drive_backend_id(&dst.backend_id)
-                    && !self.is_directory_object(source).await?
+                if is_google_drive_backend_id(&dst.backend_id) && source_is_directory.is_none() {
+                    source_is_directory = Some(self.is_directory_object(source).await?);
+                }
+                if is_google_drive_backend_id(&dst.backend_id) && source_is_directory == Some(false)
                 {
                     let target = self.object_ref_for_path(&final_dst, &dst)?;
                     self.check_drive_overwrite_target(&target, context.drive_target)?;
@@ -833,7 +845,11 @@ impl AppRuntime {
                 SymlinkTransfer::NotHandled => {}
             }
 
-            if self.is_directory_object(source).await? {
+            let is_directory = match source_is_directory {
+                Some(is_directory) => is_directory,
+                None => self.is_directory_object(source).await?,
+            };
+            if is_directory {
                 return self
                     .transfer_directory(
                         context,
@@ -1008,8 +1024,41 @@ impl AppRuntime {
                 });
             }
 
-            let children = self.list_directory_children(source, &src_resolved).await?;
+            let is_drive_source = is_google_drive_backend_id(&src_resolved.backend_id);
             let is_drive_destination = is_google_drive_backend_id(&dst_resolved.backend_id);
+            let drive_copy_source = if is_drive_source && is_drive_destination {
+                let root_source = context.drive_copy_source.unwrap_or(source);
+                let src_ref = self.source_object_ref(root_source, &src_resolved)?;
+                let source_id = src_resolved
+                    .adapter
+                    .get_stable_id(&src_ref)
+                    .await
+                    .map_err(|error| context.guidance.format_backend(error))?;
+                let parent = destination
+                    .parent()
+                    .ok_or("Google Drive copy has no destination parent")?;
+                let parent = self.object_ref_for_path(parent, &dst_resolved)?;
+                let target = self.object_ref_for_path(destination, &dst_resolved)?;
+                // The final name has already been resolved against the destination listing.
+                let merge_into =
+                    (!target.key.stable_id.0.starts_with("pending:")).then_some(&target);
+                drive_adapter(dst_resolved.adapter.as_ref())?
+                    .ensure_directory_copy_outside_source(&source_id.0, &parent, merge_into)
+                    .await
+                    .map_err(|error| drive_directory_transfer_error(context.guidance, error))?;
+                Some(root_source)
+            } else {
+                None
+            };
+            let children = self.list_directory_children(source, &src_resolved).await?;
+            if is_drive_source
+                && children
+                    .iter()
+                    .any(|child| child.is_dir && child.is_symlink)
+            {
+                return Err(GoogleDriveAdapter::FOLDER_SHORTCUT_COPY_ERROR.into());
+            }
+            wait_if_paused_or_canceled(control).await?;
             // Only the root Move owns the shared source journal. Nested directory calls
             // reuse the parent journal and must not consume an empty local one.
             let is_root_drive_move =
@@ -1041,6 +1090,7 @@ impl AppRuntime {
                 overwrites: context.overwrites,
                 created_drive_objects: is_drive_destination.then_some(created_drive_objects),
                 drive_move_sources: move_sources.filter(|_| !source_is_link),
+                drive_copy_source,
                 progress_tx: context.progress_tx,
                 control,
                 evidence: context.evidence,
@@ -1093,6 +1143,7 @@ impl AppRuntime {
                                 &child_context,
                                 TransferPathRequest {
                                     source: &child.object_ref,
+                                    remote_is_directory: is_drive_source.then_some(child.is_dir),
                                     destination: &child_dst_string,
                                     is_move: false,
                                     resolution: resolution.clone(),

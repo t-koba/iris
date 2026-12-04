@@ -1,7 +1,26 @@
+use super::drive_transfer_move::drive_adapter;
 use super::*;
+use iris_backends::google_drive::GoogleDriveAdapter;
 use iris_backends::localfs::adapter::metadata_result;
 use iris_backends::localfs::stable_id::get_stable_id_from_metadata;
 use iris_core_domain::types::list::ListEntry;
+
+pub(super) fn drive_directory_transfer_error(
+    guidance: &BackendErrorGuidance,
+    error: BackendError,
+) -> String {
+    match error {
+        BackendError::Unsupported {
+            operation: GoogleDriveAdapter::DIRECTORY_CONTAINMENT_OPERATION,
+        } => {
+            format!(
+                "Cannot {}",
+                GoogleDriveAdapter::DIRECTORY_CONTAINMENT_OPERATION
+            )
+        }
+        error => guidance.format_backend(error),
+    }
+}
 
 #[derive(Clone, Debug)]
 pub enum CreatedFolder {
@@ -348,7 +367,9 @@ impl AppRuntime {
         guidance: &BackendErrorGuidance,
     ) -> Result<Option<Box<ExactMove>>, String> {
         let result = resolved.adapter.move_with_identity(src, dst, options).await;
-        let Some(mut receipt) = result.map_err(|error| guidance.format_backend(error))? else {
+        let Some(mut receipt) =
+            result.map_err(|error| drive_directory_transfer_error(guidance, error))?
+        else {
             return Ok(None);
         };
         self.reconcile_remote_mutation(
@@ -597,6 +618,18 @@ impl AppRuntime {
                 .map_err(|error| error.to_string());
         }
         let object_ref = self.source_object_ref(object, &resolved)?;
+        if is_google_drive_backend_id(&resolved.backend_id) {
+            if let Some((is_dir, is_symlink)) = self.snapshot_entry_kind(object) {
+                if is_dir && is_symlink {
+                    return Err(GoogleDriveAdapter::FOLDER_SHORTCUT_COPY_ERROR.into());
+                }
+                return Ok(is_dir);
+            }
+            return drive_adapter(resolved.adapter.as_ref())?
+                .is_directory_copy_source(&object_ref)
+                .await
+                .map_err(|error| error.to_string());
+        }
         if object_ref.key.stable_id == resolved.root_stable_id {
             return Ok(true);
         }

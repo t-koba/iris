@@ -392,6 +392,31 @@ impl CatalogRepository {
         Ok(snapshot)
     }
 
+    /// `(is_dir, is_symlink)` for one exact object in its parent's committed listing.
+    pub fn snapshot_entry_kind(
+        &self,
+        backend_id: &str,
+        parent_id: &str,
+        stable_id: &str,
+        display_path: &str,
+    ) -> Result<Option<(bool, bool)>, CatalogError> {
+        use rusqlite::OptionalExtension;
+
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT e.is_dir, e.is_symlink
+             FROM directory_snapshots s JOIN directory_snapshot_entries e
+               ON e.backend_id = s.backend_id AND e.dir_stable_id = s.dir_stable_id
+                 AND e.generation = s.generation
+             WHERE s.backend_id = ?1 AND s.dir_stable_id = ?2 AND s.is_complete = 1
+               AND e.stable_id = ?3 AND e.display_path = ?4",
+                rusqlite::params![backend_id, parent_id, stable_id, display_path],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
     pub fn get_snapshot_entries(
         &self,
         backend_id: &str,

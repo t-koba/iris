@@ -1002,32 +1002,29 @@ impl AppRuntime {
                 .is_ok_and(|age| age <= DIRECTORY_SNAPSHOT_FAST_PATH_TTL)
     }
 
+    pub(super) fn snapshot_entry_kind(&self, object: &ObjectRef) -> Option<(bool, bool)> {
+        let parent = object.parent_stable_id.as_ref()?;
+        self.catalog
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .snapshot_entry_kind(
+                &object.key.backend_id.0,
+                &parent.0,
+                &object.key.stable_id.0,
+                &object.display_path,
+            )
+            .ok()
+            .flatten()
+    }
+
     /// A Drive folder shortcut is identified by its exact parent snapshot row
     /// (`is_symlink && is_dir`). Unknown routes revalidate rather than trust a snapshot.
     pub(crate) fn drive_directory_needs_revalidation(&self, object: &ObjectRef) -> bool {
-        if !is_google_drive_backend_id(&object.key.backend_id) {
-            return false;
-        }
-        let Some(parent) = object.parent_stable_id.as_ref() else {
-            return false;
-        };
-        let entries = self
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get_snapshot_entries(&object.key.backend_id.0, &parent.0)
-            .ok()
-            .flatten();
-        let Some(entries) = entries else {
-            return true;
-        };
-        entries
-            .iter()
-            .find(|entry| {
-                entry.stable_id == object.key.stable_id.0
-                    && entry.display_path == object.display_path
-            })
-            .is_none_or(|entry| entry.is_symlink && entry.is_dir)
+        is_google_drive_backend_id(&object.key.backend_id)
+            && object.parent_stable_id.is_some()
+            && self
+                .snapshot_entry_kind(object)
+                .is_none_or(|(is_dir, is_symlink)| is_dir && is_symlink)
     }
 
     /// A physical Drive folder keeps one snapshot per stable ID, but that folder can

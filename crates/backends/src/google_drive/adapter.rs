@@ -162,6 +162,10 @@ impl DriveMoveSource {
 }
 
 impl GoogleDriveAdapter {
+    pub const DIRECTORY_CONTAINMENT_OPERATION: &str =
+        "copy or move a directory into itself or one of its descendants";
+    pub const FOLDER_SHORTCUT_COPY_ERROR: &str = "Cannot copy a Google Drive folder shortcut";
+
     pub async fn capture_move_source(
         &self,
         object: &ObjectRef,
@@ -264,6 +268,62 @@ impl GoogleDriveAdapter {
             pending: None,
             invalidated_at: None,
         })
+    }
+
+    /// Unlike browsing stat, never report a shortcut target as a traversable source folder.
+    pub async fn is_directory_copy_source(&self, object: &ObjectRef) -> Result<bool, BackendError> {
+        let id = self.object_id(object)?;
+        if id == SHARED_DRIVE_CATALOG_ROOT_ID {
+            return Ok(true);
+        }
+        let file = self.file_metadata(id, object).await?;
+        if shortcut_mime(&file.mime_type) {
+            let target = self.shortcut_target(&file, object).await?;
+            if target.mime_type == FOLDER_MIME_TYPE || shortcut_mime(&target.mime_type) {
+                return Err(invalid_data(Self::FOLDER_SHORTCUT_COPY_ERROR));
+            }
+            return Ok(false);
+        }
+        Ok(file.mime_type == FOLDER_MIME_TYPE)
+    }
+
+    /// Resolve the physical destination(s) before recursive copy (native Move checks
+    /// ancestry in `move_with_identity`). An overwrite may merge into an existing alias.
+    pub async fn ensure_directory_copy_outside_source(
+        &self,
+        source_id: &str,
+        parent: &ObjectRef,
+        merge_into: Option<&ObjectRef>,
+    ) -> Result<(), BackendError> {
+        if source_id == SHARED_DRIVE_CATALOG_ROOT_ID {
+            return Err(BackendError::Unsupported {
+                operation: "copy the Shared drives catalog root into a Drive folder",
+            });
+        }
+        self.check_file_id(source_id)?;
+        for destination in std::iter::once(parent).chain(merge_into) {
+            let folder = self
+                .exact_folder(self.object_id(destination)?, destination, "copy")
+                .await?;
+            let root_id = folder.drive_id.as_deref().unwrap_or(ROOT_ALIAS);
+            let root = self.file_metadata(root_id, destination).await?;
+            self.check_folder(&root)?;
+            if root.drive_id != folder.drive_id {
+                return Err(invalid_data("Google Drive returned a different drive root"));
+            }
+            let expected_drive_id = folder.drive_id.clone();
+            let mut checked = HashSet::from([root.id]);
+            self.check_folder_ancestry(
+                folder,
+                source_id,
+                expected_drive_id.as_deref(),
+                destination,
+                &mut checked,
+                "copy",
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     /// Resolve a direct folder and a vacant name. The relay must still use a create-only
@@ -771,8 +831,15 @@ impl GoogleDriveAdapter {
             .await?;
         self.check_folder(&root)?;
         let mut checked = HashSet::from([root.id.clone()]);
-        self.check_folder_ancestry(target.clone(), shortcut, context, &mut checked, operation)
-            .await?;
+        self.check_folder_ancestry(
+            target.clone(),
+            &shortcut.id,
+            shortcut.drive_id.as_deref(),
+            context,
+            &mut checked,
+            operation,
+        )
+        .await?;
         let parent_id = single_parent(shortcut)?;
         let parent = if parent_id == root.id {
             root
@@ -780,8 +847,15 @@ impl GoogleDriveAdapter {
             self.move_metadata_for(parent_id, context, operation)
                 .await?
         };
-        self.check_folder_ancestry(parent, shortcut, context, &mut checked, operation)
-            .await?;
+        self.check_folder_ancestry(
+            parent,
+            &shortcut.id,
+            shortcut.drive_id.as_deref(),
+            context,
+            &mut checked,
+            operation,
+        )
+        .await?;
         Ok(())
     }
 
@@ -983,7 +1057,8 @@ impl GoogleDriveAdapter {
     async fn check_folder_ancestry(
         &self,
         start: DriveFile,
-        source: &DriveFile,
+        source_id: &str,
+        expected_drive_id: Option<&str>,
         context: &ObjectRef,
         checked: &mut HashSet<String>,
         operation: &'static str,
@@ -991,19 +1066,32 @@ impl GoogleDriveAdapter {
         let start_id = start.id.clone();
         let mut folder = start;
         let mut chain = HashSet::new();
+        let contained = || BackendError::Unsupported {
+            operation: Self::DIRECTORY_CONTAINMENT_OPERATION,
+        };
         loop {
-            if folder.mime_type != FOLDER_MIME_TYPE || folder.drive_id != source.drive_id {
+            if folder.mime_type != FOLDER_MIME_TYPE
+                || folder.drive_id.as_deref() != expected_drive_id
+            {
                 return Err(invalid_data(
                     "Google Drive parent is not a folder in the same drive",
                 ));
             }
+            if folder.id == source_id {
+                return Err(contained());
+            }
             if checked.contains(&folder.id) {
                 break;
             }
-            if folder.id == source.id || !chain.insert(folder.id.clone()) {
-                return Err(invalid_data("Google Drive move has a cyclic parent chain"));
+            if !chain.insert(folder.id.clone()) {
+                return Err(invalid_data(
+                    "Google Drive folder has a cyclic parent chain",
+                ));
             }
             let parent = single_parent(&folder)?;
+            if parent == source_id {
+                return Err(contained());
+            }
             if checked.contains(parent) {
                 break;
             }
@@ -1592,8 +1680,15 @@ impl BackendAdapter for GoogleDriveAdapter {
         }
         let mut checked = HashSet::from([root.id.clone()]);
         let old_id = if let Some(folder) = old_parent {
-            self.check_folder_ancestry(folder, &source, src, &mut checked, "move")
-                .await?
+            self.check_folder_ancestry(
+                folder,
+                &source.id,
+                source.drive_id.as_deref(),
+                src,
+                &mut checked,
+                "move",
+            )
+            .await?
         } else {
             root.id.clone()
         };
@@ -1603,8 +1698,15 @@ impl BackendAdapter for GoogleDriveAdapter {
             root.id
         } else {
             let folder = self.move_parent(&new.0, dst).await?;
-            self.check_folder_ancestry(folder, &source, dst, &mut checked, "move")
-                .await?
+            self.check_folder_ancestry(
+                folder,
+                &source.id,
+                source.drive_id.as_deref(),
+                dst,
+                &mut checked,
+                "move",
+            )
+            .await?
         };
         let requested = name.unwrap_or(&source.name);
         // Keep existing Drive names, including slashes, when moving or replaying.

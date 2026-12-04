@@ -845,6 +845,7 @@ struct DriveRelayFixture {
 }
 
 mod cross_drive_move;
+mod folder_copy;
 
 async fn register_loopback_drive(
     runtime: &AppRuntime,
@@ -1752,18 +1753,26 @@ async fn drive_request(
     method: &str,
     route: &str,
 ) -> (tokio::net::TcpStream, Vec<u8>) {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-    let mut socket = BufReader::new(listener.accept().await.unwrap().0);
-    let mut line = String::new();
-    socket.read_line(&mut line).await.unwrap();
-    let mut parts = line.split_whitespace();
-    assert_eq!(parts.next(), Some(method));
-    let target = parts.next().unwrap();
+    let (socket, actual_method, target, body) = read_drive_request(listener).await;
+    assert_eq!(actual_method, method);
     if route.contains('?') {
         assert_eq!(target, route);
     } else {
         assert_eq!(target.split('?').next(), Some(route));
     }
+    (socket, body)
+}
+
+async fn read_drive_request(
+    listener: &tokio::net::TcpListener,
+) -> (tokio::net::TcpStream, String, String, Vec<u8>) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+    let mut line = String::new();
+    socket.read_line(&mut line).await.unwrap();
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap().to_owned();
+    let target = parts.next().unwrap().to_owned();
     let mut length = 0;
     loop {
         line.clear();
@@ -1778,7 +1787,7 @@ async fn drive_request(
     }
     let mut body = vec![0; length];
     socket.read_exact(&mut body).await.unwrap();
-    (socket.into_inner(), body)
+    (socket.into_inner(), method, target, body)
 }
 
 async fn drive_reply(
