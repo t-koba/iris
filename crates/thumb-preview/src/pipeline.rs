@@ -26,6 +26,9 @@ const RAW_MIME_EXTENSION_HINTS: &[(&str, &str)] = &[
     ("image/x-sony-arw", "arw"),
     ("image/x-olympus-orf", "orf"),
     ("image/x-panasonic-rw2", "rw2"),
+    ("image/x-canon-cr3", "cr3"),
+    ("image/x-fuji-raf", "raf"),
+    ("image/x-sigma-x3f", "x3f"),
 ];
 
 /// Fetches thumbnails in order of preference:

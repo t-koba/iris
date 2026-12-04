@@ -1,6 +1,6 @@
 use super::*;
 #[cfg(any(feature = "raw-core", feature = "raw-full"))]
-use crate::test_fixtures::rw2_with_jpeg;
+use crate::test_fixtures::{cr3_with_jpeg, raf_with_jpeg, rw2_with_jpeg, x3f_with_jpeg};
 use crate::test_fixtures::{jpeg, object, temp_path, tiff_with_jpeg, MemoryBackend};
 use iris_core_domain::types::error::BackendError;
 use std::fs::File;
@@ -258,7 +258,7 @@ async fn generate_raw_thumbnail_via_structured_range_reads() {
 
 #[cfg(any(feature = "raw-core", feature = "raw-full"))]
 #[tokio::test]
-async fn extensionless_tiff_raw_mime_previews_obey_feature_gates() {
+async fn extensionless_raw_mime_previews_obey_feature_gates() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let preview = jpeg(96, 64);
     let tiff = tiff_with_jpeg(64, &preview);
@@ -268,6 +268,9 @@ async fn extensionless_tiff_raw_mime_previews_obey_feature_gates() {
         ("IMAGE/X-SONY-ARW; charset=binary", "arw", tiff),
         ("image/x-olympus-orf", "orf", tiff_with_jpeg(64, &preview)),
         ("image/x-panasonic-rw2", "rw2", rw2_with_jpeg(&preview)),
+        ("image/x-canon-cr3", "cr3", cr3_with_jpeg(&preview, false)),
+        ("image/x-fuji-raf", "raf", raf_with_jpeg(&preview)),
+        ("image/x-sigma-x3f", "x3f", x3f_with_jpeg(&preview)),
     ];
     let hint = ThumbnailHint {
         max_dimension: 128,
@@ -277,8 +280,13 @@ async fn extensionless_tiff_raw_mime_previews_obey_feature_gates() {
     for (mime, extension, bytes) in cases {
         let path = directory.path().join(format!("extensionless-{extension}"));
         std::fs::write(&path, &bytes).expect("write synthetic RAW");
-        let expected_supported = cfg!(feature = "raw-full") || matches!(extension, "arw" | "nef");
-        assert_eq!(raw::supports_raw_extension(extension), expected_supported);
+        let expected_supported =
+            cfg!(feature = "raw-full") || matches!(extension, "arw" | "cr3" | "nef");
+        assert_eq!(
+            raw::supports_raw_extension(extension),
+            expected_supported,
+            "feature gate for {extension}"
+        );
         let local_result = ThumbnailPipeline::generate_from_path(
             &path,
             &hint,
