@@ -227,7 +227,7 @@ impl GoogleDriveAdapter {
         let mut checked = HashSet::from([root.id.clone()]);
         self.check_folder_ancestry(target.clone(), shortcut, context, &mut checked, operation)
             .await?;
-        let parent_id = single_parent(&shortcut)?;
+        let parent_id = single_parent(shortcut)?;
         let parent = if parent_id == root.id {
             root
         } else {
