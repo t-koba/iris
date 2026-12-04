@@ -16,6 +16,7 @@ const AFTER: &[u8] = b"\xffnew!";
 const CHANGED: &[u8] = b"\x80edit";
 const RACED: &[u8] = b"race";
 const TRANSFER: Transfer = (JobId(1), 0);
+const PROBE_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 
 struct File {
     object: ObjectRef,
@@ -53,6 +54,12 @@ fn listed_object(object: &ObjectRef, is_dir: bool) -> ListedEntry {
 
 const TEST_SOURCE_DIR: &str = "folder:test-source";
 
+#[derive(Default)]
+struct PostEofIdentityProbe {
+    preflight_passed: bool,
+    entered: Arc<Notify>,
+}
+
 struct DriveState {
     source: File,
     target: File,
@@ -73,6 +80,7 @@ struct DriveState {
     source_read_length: Option<u64>,
     source_read_blocks: bool,
     source_read_notify: Arc<Notify>,
+    post_eof_identity_probe: Option<PostEofIdentityProbe>,
     mutate_target_after_source_read: bool,
     replace_source_after_target_write: bool,
     supports_delete: bool,
@@ -286,37 +294,51 @@ impl BackendAdapter for MemoryDrive {
     }
 
     async fn get_stable_id(&self, object: &ObjectRef) -> Result<StableId, BackendError> {
-        let drive = lock(&self.0);
-        if object.key.stable_id.0 == "root" {
-            return Ok(StableId("root".into()));
-        }
-        if drive.source_exists
-            && object.display_path == drive.source.object.display_path
-            && object.key.stable_id.0.starts_with("pending:")
-        {
-            return Ok(drive.source.object.key.stable_id.clone());
-        }
-        if drive.source_exists && object.key.stable_id == drive.source.object.key.stable_id {
-            return Ok(drive.source.object.key.stable_id.clone());
-        }
-        if object.key.stable_id == drive.target.object.key.stable_id {
-            return Ok(drive.target.object.key.stable_id.clone());
-        }
-        if let Some(file) = drive
-            .created_files
-            .iter()
-            .chain(&drive.source_children)
-            .find(|file| {
-                file.object.key.stable_id == object.key.stable_id
-                    || (object.key.stable_id.0.starts_with("pending:")
-                        && file.object.display_path == object.display_path)
-            })
-        {
-            return Ok(file.object.key.stable_id.clone());
-        }
-        Err(BackendError::NotFound {
-            object: object.clone(),
-        })
+        let blocked = {
+            let mut drive = lock(&self.0);
+            if object.key.stable_id.0 == "root" {
+                return Ok(StableId("root".into()));
+            }
+            let is_source =
+                drive.source_exists && object.key.stable_id == drive.source.object.key.stable_id;
+            if is_source
+                && drive
+                    .post_eof_identity_probe
+                    .as_mut()
+                    .is_some_and(|probe| std::mem::replace(&mut probe.preflight_passed, true))
+            {
+                // Only the second exact source ID call blocks; a retry can finish.
+                drive.post_eof_identity_probe.take().unwrap().entered
+            } else {
+                if is_source
+                    || (drive.source_exists
+                        && object.display_path == drive.source.object.display_path
+                        && object.key.stable_id.0.starts_with("pending:"))
+                {
+                    return Ok(drive.source.object.key.stable_id.clone());
+                }
+                if object.key.stable_id == drive.target.object.key.stable_id {
+                    return Ok(drive.target.object.key.stable_id.clone());
+                }
+                if let Some(file) = drive
+                    .created_files
+                    .iter()
+                    .chain(&drive.source_children)
+                    .find(|file| {
+                        file.object.key.stable_id == object.key.stable_id
+                            || (object.key.stable_id.0.starts_with("pending:")
+                                && file.object.display_path == object.display_path)
+                    })
+                {
+                    return Ok(file.object.key.stable_id.clone());
+                }
+                return Err(BackendError::NotFound {
+                    object: object.clone(),
+                });
+            }
+        };
+        blocked.notify_one();
+        std::future::pending().await
     }
 
     async fn write_from_reader(
@@ -695,6 +717,7 @@ impl Fixture {
             source_read_length: Some(AFTER.len() as u64),
             source_read_blocks: false,
             source_read_notify: Arc::new(Notify::new()),
+            post_eof_identity_probe: None,
             mutate_target_after_source_read: false,
             replace_source_after_target_write: false,
             supports_delete: true,
@@ -864,6 +887,13 @@ impl Fixture {
 
     fn source_id(&self) -> StableId {
         lock(&self.drive.0).source.object.key.stable_id.clone()
+    }
+
+    fn block_post_eof_source_identity(&self) -> Arc<Notify> {
+        let probe = PostEofIdentityProbe::default();
+        let entered = probe.entered.clone();
+        lock(&self.drive.0).post_eof_identity_probe = Some(probe);
+        entered
     }
 
     fn recovery(&self) -> Option<Recovery> {
@@ -1860,38 +1890,65 @@ async fn a_new_transfer_keeps_uncertain_recovery_when_target_matches_neither_sna
 }
 
 #[tokio::test]
-async fn canceled_new_capture_keeps_the_previous_uncertain_recovery() {
-    let fixture = Arc::new(Fixture::new());
+async fn cancel_at_post_eof_source_identity_keeps_previous_uncertain_recovery() {
+    let fixture = Fixture::new();
     lock(&fixture.drive.0).write_fault = WriteFault::AfterCommitUnreadable;
     assert!(fixture.overwrite().await.is_err());
-    let source_read_notify = {
-        let mut drive = lock(&fixture.drive.0);
-        drive.target_read_fault = None;
-        drive.source_read_blocks = true;
-        drive.source_read_notify.clone()
-    };
-    let control = Arc::new(TransferControl::default());
+    let previous = fixture.recovery().unwrap();
+    assert!(previous.uncertain);
+    lock(&fixture.drive.0).target_read_fault = None;
+    let entered = fixture.block_post_eof_source_identity();
+    let control = TransferControl::default();
     let evidence = DestinationWriteEvidence::default();
-    let task_fixture = Arc::clone(&fixture);
-    let task_control = Arc::clone(&control);
-    let task_evidence = evidence.clone();
-    let task = tokio::spawn(async move {
-        task_fixture
-            .overwrite_for_transfer((JobId(2), 0), &task_evidence, &task_control)
-            .await
-    });
+    let overwrite = fixture.overwrite_for_transfer((JobId(2), 0), &evidence, &control);
+    tokio::pin!(overwrite);
 
-    source_read_notify.notified().await;
+    tokio::select! {
+        result = &mut overwrite => panic!("overwrite returned before the probe blocked: {:?}", result.err()),
+        probe = tokio::time::timeout(PROBE_TIMEOUT, entered.notified()) =>
+            probe.expect("source identity probe did not block after EOF"),
+    }
     control.cancel();
-    assert!(task
+    let error = tokio::time::timeout(PROBE_TIMEOUT, &mut overwrite)
         .await
-        .unwrap()
-        .unwrap_err()
-        .contains("transfer canceled"));
+        .expect("cancellation did not interrupt the post-EOF identity probe")
+        .unwrap_err();
+    assert_eq!(error, "transfer canceled");
     assert_eq!(evidence.current(), TransferWriteOutcome::NoWrite);
-    assert!(fixture
-        .recovery()
-        .is_some_and(|recovery| recovery.uncertain && recovery.transfer == Some(TRANSFER)));
+    let retained = fixture.recovery().unwrap();
+    assert!(retained.uncertain && retained.transfer == Some(TRANSFER));
+    assert_eq!(retained.overwrite, previous.overwrite);
+    fixture.assert_target(&fixture.target, AFTER, 1);
+}
+
+#[tokio::test]
+async fn pause_restarts_post_eof_identity_without_recapturing_source_bytes() {
+    let fixture = Fixture::new();
+    let entered = fixture.block_post_eof_source_identity();
+    let control = TransferControl::default();
+    let evidence = DestinationWriteEvidence::default();
+    let overwrite = fixture.overwrite_with_control(&evidence, &control);
+    tokio::pin!(overwrite);
+
+    tokio::select! {
+        result = &mut overwrite => panic!("overwrite returned before the probe blocked: {:?}", result.err()),
+        probe = tokio::time::timeout(PROBE_TIMEOUT, entered.notified()) =>
+            probe.expect("source identity probe did not block after EOF"),
+    }
+    control.pause();
+    // Reopening the source now would produce a stream that never yields bytes.
+    lock(&fixture.drive.0).source_read_blocks = true;
+    tokio::select! {
+        biased;
+        result = &mut overwrite => panic!("overwrite returned while paused: {:?}", result.err()),
+        () = std::future::ready(()) => {}
+    }
+    fixture.assert_target(&fixture.target, BEFORE, 0);
+    control.resume();
+    tokio::time::timeout(PROBE_TIMEOUT, &mut overwrite)
+        .await
+        .expect("resume did not retry the post-EOF probe using the staged bytes")
+        .unwrap();
     fixture.assert_target(&fixture.target, AFTER, 1);
 }
 

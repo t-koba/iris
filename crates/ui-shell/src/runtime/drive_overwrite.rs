@@ -254,7 +254,6 @@ impl AppRuntime {
             let store = self.overwrite_store().await?;
             let (after, after_mtime) =
                 capture(&store, src.adapter.as_ref(), &source, false, control).await?;
-            wait_if_paused_or_canceled(control).await?;
             let (before, before_mtime) =
                 capture(&store, dst.adapter.as_ref(), target, true, control).await?;
             DriveOverwrite(Arc::new(Change {
@@ -474,7 +473,6 @@ impl AppRuntime {
             let store = self.overwrite_store().await?;
             let (after, after_mtime) =
                 capture(&store, src.adapter.as_ref(), &live_source, true, control).await?;
-            wait_if_paused_or_canceled(control).await?;
             let (before, before_mtime) =
                 capture(&store, dst.adapter.as_ref(), target, true, control).await?;
             DriveOverwrite(Arc::new(Change {
@@ -1074,10 +1072,10 @@ impl Reservation<'_> {
                 "A different Drive write still needs reconciliation",
             ));
         }
-        if let Some(control) = control {
-            wait_if_paused_or_canceled(control).await?;
-        }
-        let handle = replacement.read_handle().await.map_err(snapshot_error)?;
+        let handle = read_probe(control, || async {
+            replacement.read_handle().await.map_err(snapshot_error)
+        })
+        .await?;
         let uncertain = superseded.is_none()
             && saved
                 .as_ref()
@@ -1117,9 +1115,7 @@ impl Reservation<'_> {
                 })
             }
         }
-        if let Some(control) = control {
-            wait_if_paused_or_canceled(control).await?;
-        }
+        read_probe(control, || async { Ok(()) }).await?;
         // Install recovery ownership before the write, also covering a dropped future.
         lock(&self.state.recovery).insert(
             self.key.clone(),
@@ -1247,6 +1243,48 @@ fn is_drive(object: &ObjectRef) -> bool {
     object.key.backend_id.0.starts_with("google-drive:")
 }
 
+/// A pause drops this read attempt, leaving the caller's captured bytes intact.
+async fn read_until_paused<T>(
+    control: Option<&TransferControl>,
+    read: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<Option<T>, String> {
+    let Some(control) = control else {
+        return read.await.map(Some);
+    };
+    let cancel = control.cancel_token();
+    let mut pause = control.pause_receiver();
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err("transfer canceled".into()),
+        result = async {
+            pause.wait_for(|paused| !*paused).await.map_err(snapshot_error)?;
+            tokio::select! {
+                biased;
+                paused = pause.wait_for(|paused| *paused) => {
+                    paused.map_err(snapshot_error)?;
+                    Ok(None)
+                }
+                result = read => result.map(Some),
+            }
+        } => result,
+    }
+}
+
+/// Recreate only read-only, retryable probes on resume, never a backend write.
+async fn read_probe<T, F>(
+    control: Option<&TransferControl>,
+    mut probe: impl FnMut() -> F,
+) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    loop {
+        if let Some(result) = read_until_paused(control, probe()).await? {
+            return Ok(result);
+        }
+    }
+}
+
 async fn full_handle(
     backend: &dyn BackendAdapter,
     object: &ObjectRef,
@@ -1298,13 +1336,10 @@ async fn capture(
     require_binary_size: bool,
     control: &TransferControl,
 ) -> Result<(SnapshotLease, Option<SystemTime>), String> {
-    wait_if_paused_or_canceled(control).await?;
-    let cancel_token = control.cancel_token();
-    let (handle, metadata_size, mtime) = tokio::select! {
-        biased;
-        _ = cancel_token.cancelled() => return Err("transfer canceled".into()),
-        result = full_handle(backend, object, require_binary_size) => result?,
-    };
+    let (handle, metadata_size, mtime) = read_probe(Some(control), || async {
+        full_handle(backend, object, require_binary_size).await
+    })
+    .await?;
     let content_length = handle.content_length;
     let snapshot = capture_controlled(store, handle.stream, control).await?;
     if content_length.is_some_and(|size| size != snapshot.len())
@@ -1312,10 +1347,10 @@ async fn capture(
     {
         return Err("Drive overwrite stream did not match its declared size".into());
     }
-    if backend
-        .get_stable_id(object)
-        .await
-        .map_err(snapshot_error)?
+    if read_probe(Some(control), || async {
+        backend.get_stable_id(object).await.map_err(snapshot_error)
+    })
+    .await?
         != object.key.stable_id
     {
         return Err("Drive overwrite file identity changed during capture".into());
@@ -1332,38 +1367,28 @@ where
     R: tokio::io::AsyncRead + Unpin + Send,
 {
     const RELAY_CHUNK: usize = 64 * 1024;
-    let (writer, reader) = tokio::io::duplex(RELAY_CHUNK);
+    let (mut writer, reader) = tokio::io::duplex(RELAY_CHUNK);
     let capture = async { store.capture(reader).await.map_err(snapshot_error) };
-    let cancel_token = control.cancel_token();
     let relay = async move {
-        let mut writer = writer;
         let mut buffer = vec![0; RELAY_CHUNK];
         loop {
-            wait_if_paused_or_canceled(control).await?;
-            let read = tokio::select! {
-                biased;
-                _ = cancel_token.cancelled() => return Err("transfer canceled".to_string()),
-                result = source.read(&mut buffer) => result.map_err(|error| error.to_string())?,
-            };
+            let read = read_stream(&mut source, &mut buffer, Some(control)).await?;
             if read == 0 {
                 return Ok(());
             }
-            let mut offset = 0;
-            while offset < read {
-                let written = tokio::select! {
-                    biased;
-                    _ = cancel_token.cancelled() => return Err("transfer canceled".to_string()),
-                    result = writer.write(&buffer[offset..read]) => result.map_err(|error| error.to_string())?,
-                };
-                if written == 0 {
-                    return Err("Drive overwrite snapshot relay closed unexpectedly".into());
-                }
-                offset += written;
-            }
+            writer
+                .write_all(&buffer[..read])
+                .await
+                .map_err(snapshot_error)?;
         }
     };
-    let (snapshot, ()) = tokio::try_join!(capture, relay)?;
-    Ok(snapshot)
+    let cancel = control.cancel_token();
+    // The snapshot can still be flushing after the relay reaches EOF.
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err("transfer canceled".into()),
+        result = async { tokio::try_join!(capture, relay).map(|(snapshot, ())| snapshot) } => result,
+    }
 }
 
 async fn snapshots_equal(
@@ -1389,10 +1414,8 @@ async fn snapshots_equal(
         remaining -= count as u64;
     }
     let mut extra = [0; 1];
-    Ok(
-        read_for_compare(&mut first, &mut extra, control).await? == 0
-            && read_for_compare(&mut second, &mut extra, control).await? == 0,
-    )
+    Ok(read_stream(&mut first, &mut extra, control).await? == 0
+        && read_stream(&mut second, &mut extra, control).await? == 0)
 }
 
 #[derive(PartialEq, Eq)]
@@ -1402,7 +1425,7 @@ enum Match {
     Neither,
 }
 
-async fn read_for_compare<R>(
+async fn read_stream<R>(
     reader: &mut R,
     buffer: &mut [u8],
     control: Option<&TransferControl>,
@@ -1410,16 +1433,15 @@ async fn read_for_compare<R>(
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    if let Some(control) = control {
-        wait_if_paused_or_canceled(control).await?;
-        let cancel_token = control.cancel_token();
-        tokio::select! {
-            biased;
-            _ = cancel_token.cancelled() => Err("transfer canceled".into()),
-            result = reader.read(buffer) => result.map_err(snapshot_error),
+    loop {
+        // AsyncReadExt::read is cancellation safe; keep the reader at the same offset.
+        if let Some(count) = read_until_paused(control, async {
+            reader.read(buffer).await.map_err(snapshot_error)
+        })
+        .await?
+        {
+            return Ok(count);
         }
-    } else {
-        reader.read(buffer).await.map_err(snapshot_error)
     }
 }
 
@@ -1433,7 +1455,7 @@ where
 {
     let mut filled = 0;
     while filled < buffer.len() {
-        let count = read_for_compare(reader, &mut buffer[filled..], control).await?;
+        let count = read_stream(reader, &mut buffer[filled..], control).await?;
         if count == 0 {
             return Err(snapshot_error(std::io::Error::from(
                 std::io::ErrorKind::UnexpectedEof,
@@ -1451,16 +1473,7 @@ async fn compare(
     replacement: Option<&SnapshotLease>,
     control: Option<&TransferControl>,
 ) -> Result<Match, String> {
-    let (handle, size, _) = if let Some(control) = control {
-        let cancel_token = control.cancel_token();
-        tokio::select! {
-            biased;
-            _ = cancel_token.cancelled() => return Err("transfer canceled".into()),
-            result = full_handle(backend, target, true) => result?,
-        }
-    } else {
-        full_handle(backend, target, true).await?
-    };
+    let (handle, size, _) = read_probe(control, || full_handle(backend, target, true)).await?;
     let size = size.ok_or("Drive target size is unavailable")?;
     let mut remote = handle.stream;
     let mut expected = if expected.len() == size {
@@ -1479,14 +1492,14 @@ async fn compare(
         let n = remaining.min(chunk.len() as u64) as usize;
         if n > 0 {
             read_exact_for_compare(&mut remote, &mut chunk[..n], control).await?;
-        } else if read_for_compare(&mut remote, &mut chunk[..1], control).await? != 0 {
+        } else if read_stream(&mut remote, &mut chunk[..1], control).await? != 0 {
             return Err("Drive target stream is longer than its declared size".into());
         }
         for candidate in [&mut expected, &mut replacement] {
             if let Some(reader) = candidate {
                 if n == 0 {
                     // Verify the snapshot terminator even for an empty object.
-                    if read_for_compare(reader, &mut previous[..1], control).await? != 0 {
+                    if read_stream(reader, &mut previous[..1], control).await? != 0 {
                         return Err("Unexpected trailing Drive snapshot data".into());
                     }
                 } else {
