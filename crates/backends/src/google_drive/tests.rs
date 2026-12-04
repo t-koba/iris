@@ -32,7 +32,7 @@ use tokio::{
 const TOKEN: &str = "synthetic-drive-token";
 const FILES_PATH: &str = "/drive/v3/files";
 const PAGE_FIELDS: &str =
-    "nextPageToken,incompleteSearch,files(id,name,mimeType,size,modifiedTime,driveId)";
+    "nextPageToken,incompleteSearch,files(id,name,mimeType,size,modifiedTime,driveId,shortcutDetails(targetMimeType))";
 const ALL_DRIVES: (&str, &str) = ("supportsAllDrives", "true");
 const METADATA_QUERY: [(&str, &str); 2] = [("fields", FILE_FIELDS), ALL_DRIVES];
 const MEDIA_QUERY: [(&str, &str); 2] = [("alt", "media"), ALL_DRIVES];
@@ -86,6 +86,7 @@ async fn accept_request(
     let (socket, url, headers) = request(listener, "GET", expected_token).await;
     assert_target(&url, path, query);
     assert_eq!(headers.get("range").map(String::as_str), expected_range);
+    assert!(!headers.contains_key("x-goog-drive-resource-keys"));
     socket.into_inner()
 }
 
@@ -448,7 +449,7 @@ async fn gets_metadata_downloads_binary_and_exports_requested_mime() {
         assert_eq!(length, Some(6));
         assert_eq!(collect(stream).await, b"<svg/>");
     }, async {
-        let socket = accept(&listener, path, &[("fields", "id,name,mimeType,size,modifiedTime,driveId,capabilities(canDownload)"), ALL_DRIVES]).await;
+        let socket = accept(&listener, path, &[("fields", "id,name,mimeType,size,modifiedTime,driveId,trashed,capabilities(canDownload),shortcutDetails(targetId)"), ALL_DRIVES]).await;
         reply(socket, 200, br#"{"id":"one/%?#","name":"test.bin","mimeType":"application/octet-stream","size":"257","modifiedTime":"2026-01-01T00:00:00Z","driveId":"shared-1"}"#).await;
         let socket = accept(&listener, path, &MEDIA_QUERY).await;
         reply(socket, 200, &binary).await;
@@ -1340,12 +1341,6 @@ async fn adapter_rejects_unsupported_or_invalid_reads_before_requesting_media() 
         ),
         (
             "file-id",
-            "application/vnd.google-apps.shortcut",
-            Some((0, 1)),
-            "read unsupported Google Drive native file types",
-        ),
-        (
-            "file-id",
             DRAWING_MIME,
             Some((0, 1)),
             "range read Google Workspace exports",
@@ -1386,6 +1381,252 @@ async fn adapter_rejects_unsupported_or_invalid_reads_before_requesting_media() 
                 assert_eq!(error.to_string(), expected)
             }
             _ => panic!("wrong result for {mime}"),
+        }
+        no_connection(&listener);
+    }
+}
+
+const SHORTCUT_PATH: &str = "/drive/v3/files/alias-id";
+const SHORTCUT_TARGET_PATH: &str = "/drive/v3/files/target-id";
+
+fn shortcut() -> serde_json::Value {
+    serde_json::json!({
+        "id": "alias-id", "name": "Alias.bin", "mimeType": SHORTCUT_MIME_TYPE, "size": "999",
+        "shortcutDetails": {"targetId": "target-id"}
+    })
+}
+
+async fn shortcut_metadata(listener: &TcpListener, path: &str, payload: serde_json::Value) {
+    reply_json(accept(listener, path, &METADATA_QUERY).await, 200, payload).await;
+}
+
+#[tokio::test]
+async fn shortcut_listing_needs_only_the_page_request() {
+    use serde_json::json;
+    let (adapter, listener) = adapter_loopback().await;
+    let parent = object("parent-id", "folder");
+    let (page, ()) = bounded(
+        adapter.list_names(&parent, None),
+        children(
+            &listener,
+            "'parent-id' in parents and trashed = false",
+            None,
+            // Even if Drive supplies target IDs, listing does not follow them.
+            json!({"files": [
+                {"id": "plan-alias", "name": "Plan/Map", "mimeType": SHORTCUT_MIME_TYPE,
+                 "shortcutDetails": {"targetId": "plan-target", "targetMimeType": DRAWING_MIME}},
+                {"id": "folder-alias", "name": "Folder", "mimeType": SHORTCUT_MIME_TYPE,
+                 "shortcutDetails": {"targetId": "folder-target", "targetMimeType": FOLDER_MIME_TYPE}},
+                {"id": "broken-alias", "name": "Broken", "mimeType": SHORTCUT_MIME_TYPE},
+            ]}),
+        ),
+    )
+    .await;
+    no_connection(&listener);
+    let entries = page.unwrap().entries;
+    let expected = [
+        ("plan-alias", "Plan/Map.svg", "folder/Plan%2FMap.svg"),
+        ("folder-alias", "Folder", "folder/Folder"),
+        ("broken-alias", "Broken", "folder/Broken"),
+    ];
+    assert_eq!(entries.len(), expected.len());
+    for (entry, (id, name, path)) in entries.into_iter().zip(expected) {
+        let ListedEntry::WithMeta(row) = entry else {
+            panic!("expected shortcut row");
+        };
+        assert!(row.name.is_symlink);
+        assert!(!row.name.is_dir);
+        assert_eq!(row.name.name, name);
+        assert_eq!(row.name.object_ref.display_path, path);
+        assert_eq!(row.name.object_ref.key.stable_id.0, id);
+    }
+}
+
+#[tokio::test]
+async fn shortcut_stat_and_reads_use_current_target_but_trash_uses_the_alias() {
+    let (adapter, listener) = adapter_loopback().await;
+    let parent = object("parent-id", "folder");
+    bounded(
+        async {
+            let page = adapter.list_names(&parent, None).await.unwrap();
+            let [ListedEntry::WithMeta(row)] = page.entries.as_slice() else {
+                panic!("expected one shortcut row");
+            };
+            assert!(row.name.is_symlink);
+            assert!(!row.name.is_dir);
+            assert_eq!(row.name.name, "Alias.bin.svg");
+            assert_eq!(row.size, None);
+            let alias = &row.name.object_ref;
+            assert_eq!(alias.display_path, "folder/Alias.bin.svg");
+            assert_eq!(alias.key.stable_id.0, "alias-id");
+            let metadata = adapter.stat(alias).await.unwrap();
+            assert!(!metadata.is_dir);
+            assert_eq!(metadata.size, Some(6));
+            assert_eq!(metadata.content_type.as_deref(), Some(BINARY_MIME));
+            assert_eq!(
+                adapter.get_stable_id(alias).await.unwrap(),
+                alias.key.stable_id
+            );
+
+            for (range, expected) in [(None, &b"binary"[..]), (Some((2, Some(3))), &b"nar"[..])] {
+                let mut handle = adapter
+                    .read(
+                        alias,
+                        range.map(|(offset, length)| ByteRange { offset, length }),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(handle.content_length, Some(expected.len() as u64));
+                assert_eq!(handle.content_range.map(|r| (r.offset, r.length)), range);
+                let mut bytes = Vec::new();
+                handle.stream.read_to_end(&mut bytes).await.unwrap();
+                assert_eq!(bytes, expected);
+            }
+            assert!(!adapter.capabilities().can_rename);
+            assert!(matches!(
+                adapter
+                    .move_object(
+                        alias,
+                        &object("alias-id", "folder/Renamed.bin"),
+                        iris_core_domain::types::options::MoveOptions {
+                            on_conflict: ConflictResolution::Fail
+                        },
+                    )
+                    .await,
+                Err(BackendError::Unsupported { .. })
+            ));
+            adapter.delete(alias, DeleteMode::Trash).await.unwrap();
+        },
+        async {
+            // The listing hint is stale; stat and read must still see the binary target.
+            let mut listed = shortcut();
+            listed["shortcutDetails"] = serde_json::json!({"targetMimeType": DRAWING_MIME});
+            children(
+                &listener,
+                "'parent-id' in parents and trashed = false",
+                None,
+                serde_json::json!({"files": [listed]}),
+            )
+            .await;
+            let binary = serde_json::json!({
+                "id": "target-id", "mimeType": BINARY_MIME, "name": "Actual.bin", "size": "6"
+            });
+            for read in [None, Some(false), Some(true)] {
+                shortcut_metadata(&listener, SHORTCUT_PATH, shortcut()).await;
+                shortcut_metadata(&listener, SHORTCUT_TARGET_PATH, binary.clone()).await;
+                if let Some(ranged) = read {
+                    let mut socket = accept_request(
+                        &listener,
+                        SHORTCUT_TARGET_PATH,
+                        &MEDIA_QUERY,
+                        TOKEN,
+                        ranged.then_some("bytes=2-4"),
+                    )
+                    .await;
+                    if ranged {
+                        media_headers(
+                            &mut socket,
+                            206,
+                            "Content-Range: bytes 2-4/6\r\nContent-Length: 3\r\n",
+                        )
+                        .await;
+                        socket.write_all(b"nar").await.unwrap();
+                    } else {
+                        reply(socket, 200, b"binary").await;
+                    }
+                }
+            }
+            let (socket, url, headers) = request(&listener, "PATCH", TOKEN).await;
+            assert_target(&url, SHORTCUT_PATH, &WRITE_QUERY);
+            let socket = request_json(socket, &headers, serde_json::json!({"trashed": true})).await;
+            let mut response = shortcut();
+            response["trashed"] = true.into();
+            reply_json(socket, 200, response).await;
+        },
+    )
+    .await;
+    no_connection(&listener);
+}
+
+#[tokio::test]
+async fn shortcut_read_rejects_missing_or_invalid_target_ids_without_following_them() {
+    use serde_json::{json, Value};
+    let (adapter, listener) = adapter_loopback().await;
+    let alias = object("alias-id", "Alias.bin");
+    for target in [
+        Value::Null,
+        json!(""),
+        json!(".."),
+        json!("target\n"),
+        json!("root"),
+        json!("alias-id"),
+        json!(7),
+    ] {
+        let mut metadata = shortcut();
+        metadata["shortcutDetails"] = if target.is_null() {
+            Value::Null
+        } else {
+            json!({"targetId": target})
+        };
+        let (result, ()) = bounded(
+            adapter.read(&alias, None),
+            shortcut_metadata(&listener, SHORTCUT_PATH, metadata),
+        )
+        .await;
+        assert!(matches!(result, Err(BackendError::Internal(_))));
+        no_connection(&listener);
+    }
+}
+
+#[tokio::test]
+async fn shortcut_reads_fail_closed_on_inaccessible_or_invalid_current_targets() {
+    use serde_json::{json, Value};
+    let (adapter, listener) = adapter_loopback().await;
+    let alias = object("alias-id", "Alias.bin");
+    for (status, fields, expected) in [
+        (403, json!({}), "denied"),
+        (404, json!({}), "missing"),
+        (200, json!({"mimeType": FOLDER_MIME_TYPE}), "unsupported"),
+        (
+            200,
+            json!({"mimeType": SHORTCUT_MIME_TYPE, "shortcutDetails": {"targetId": "nested-id"}}),
+            "unsupported",
+        ),
+        (
+            200,
+            json!({"mimeType": "application/vnd.google-apps.form"}),
+            "unsupported",
+        ),
+        (200, json!({"mimeType": "not a MIME type"}), "unsupported"),
+        (200, json!({"mimeType": Value::Null}), "invalid"),
+        (200, json!({"id": "different-id"}), "invalid"),
+        (200, json!({"size": "-1"}), "invalid"),
+        (200, json!({"trashed": true}), "invalid"),
+        (
+            200,
+            json!({"capabilities": {"canDownload": false}}),
+            "denied",
+        ),
+    ] {
+        let mut target = json!({"id": "target-id", "name": "Target", "mimeType": BINARY_MIME});
+        target
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let (result, ()) = bounded(adapter.read(&alias, None), async {
+            shortcut_metadata(&listener, SHORTCUT_PATH, shortcut()).await;
+            let socket = accept(&listener, SHORTCUT_TARGET_PATH, &METADATA_QUERY).await;
+            reply_json(socket, status, target).await;
+        })
+        .await;
+        match (expected, result) {
+            ("denied", Err(BackendError::PermissionDenied { object, .. }))
+            | ("missing", Err(BackendError::NotFound { object })) => {
+                assert_eq!(object.key, alias.key)
+            }
+            ("unsupported", Err(BackendError::Unsupported { .. }))
+            | ("invalid", Err(BackendError::Internal(_))) => {}
+            _ => panic!("expected {expected}"),
         }
         no_connection(&listener);
     }
@@ -2055,6 +2296,7 @@ async fn refuses_stale_exact_targets_and_nonbinary_overwrite() {
         ("parents", serde_json::Value::Null),
         ("trashed", serde_json::json!(true)),
         ("mimeType", serde_json::json!(FOLDER)),
+        ("mimeType", serde_json::json!(SHORTCUT_MIME_TYPE)),
         (
             "mimeType",
             serde_json::json!("application/vnd.google-apps.document"),
@@ -2414,6 +2656,7 @@ async fn validates_binary_result_metadata_and_does_not_request_native_mime() {
     for (field, value) in [
         ("id", serde_json::json!("root")),
         ("mimeType", serde_json::json!(FOLDER)),
+        ("mimeType", serde_json::json!(SHORTCUT_MIME_TYPE)),
         (
             "mimeType",
             serde_json::json!("application/vnd.google-apps.document"),

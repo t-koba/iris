@@ -1,6 +1,7 @@
 use super::oauth::DriveScope;
 use super::{
     decimal, native_mime, validate_file_id, DriveClient, DriveError, DriveFile, FOLDER_MIME_TYPE,
+    SHORTCUT_MIME_TYPE,
 };
 use async_trait::async_trait;
 use chrono::DateTime;
@@ -176,6 +177,58 @@ impl GoogleDriveAdapter {
             ));
         }
         Ok(file)
+    }
+
+    // Resolve exactly one hop, only for content. Callers retain the alias ObjectRef.
+    async fn shortcut_target(
+        &self,
+        shortcut: &DriveFile,
+        alias: &ObjectRef,
+    ) -> Result<DriveFile, BackendError> {
+        let id = shortcut
+            .shortcut_details
+            .as_ref()
+            .and_then(|details| details.target_id.as_deref())
+            .filter(|id| {
+                actual_id(id) && !id.chars().any(char::is_whitespace) && *id != shortcut.id
+            })
+            .ok_or_else(|| invalid_data("Google Drive shortcut has no valid target ID"))?;
+        if shortcut.trashed {
+            return Err(invalid_data("Google Drive shortcut is trashed"));
+        }
+        // Request no resource keys. Drive must grant this account direct access to the target.
+        let target = self.file_metadata(id, alias).await?;
+        if target.trashed {
+            return Err(invalid_data("Google Drive shortcut target is trashed"));
+        }
+        let is_export = workspace_export(&target.mime_type).is_some();
+        if !is_export {
+            if !binary_mime(&target.mime_type) {
+                return Err(BackendError::Unsupported {
+                    operation: "read Google Drive shortcuts to targets other than files or supported Workspace documents",
+                });
+            }
+            if target
+                .size
+                .as_deref()
+                .is_some_and(|size| decimal(size).is_none())
+            {
+                return Err(invalid_data(
+                    "Google Drive shortcut target has an invalid size",
+                ));
+            }
+        }
+        let can_download = target
+            .capabilities
+            .as_ref()
+            .and_then(|caps| caps.can_download);
+        if can_download == Some(false) || (is_export && can_download.is_none()) {
+            return Err(BackendError::PermissionDenied {
+                object: alias.clone(),
+                operation: "read",
+            });
+        }
+        Ok(target)
     }
 
     async fn exact_parent_id(&self, id: &str) -> Result<String, BackendError> {
@@ -389,10 +442,11 @@ impl BackendAdapter for GoogleDriveAdapter {
             return self.list_catalog(dir, cursor).await;
         }
         let drive_id = self.listing_drive_id(id, dir).await?;
+        let drive_id = drive_id.as_deref();
         let query = children_query(id);
         let page = self
             .client
-            .list_files(Some(&query), cursor, drive_id.as_deref())
+            .list_files(Some(&query), cursor, drive_id)
             .await
             .map_err(|err| backend_error(err, dir, "list_names"))?;
         if page.incomplete_search {
@@ -403,17 +457,26 @@ impl BackendAdapter for GoogleDriveAdapter {
             .into_iter()
             .map(|mut file| {
                 if !actual_id(&file.id)
-                    || drive_id
-                        .as_deref()
-                        .is_some_and(|id| file.drive_id.as_deref() != Some(id))
+                    || drive_id.is_some_and(|id| file.drive_id.as_deref() != Some(id))
                 {
                     return Err(invalid_data(
                         "Google Drive listing contains an invalid file or drive ID",
                     ));
                 }
+                let is_shortcut = shortcut_mime(&file.mime_type);
                 let export = workspace_export(&file.mime_type);
-                let (size, mtime) = size_and_mtime(&file, export.is_some());
-                if let Some((_, suffix)) = export {
+                let (size, mtime) =
+                    content_metadata(&file, (!is_shortcut).then_some(&file), export.is_some());
+                // Drive's target MIME hint can be stale; use it only for the displayed suffix.
+                let display_export = if is_shortcut {
+                    file.shortcut_details
+                        .as_ref()
+                        .and_then(|details| details.target_mime_type.as_deref())
+                        .and_then(workspace_export)
+                } else {
+                    export
+                };
+                if let Some((_, suffix)) = display_export {
                     if !file
                         .name
                         .rsplit_once('.')
@@ -422,13 +485,11 @@ impl BackendAdapter for GoogleDriveAdapter {
                         file.name.push_str(suffix);
                     }
                 }
+                let mut name =
+                    self.child_entry(dir, file.id, file.name, file.mime_type == FOLDER_MIME_TYPE);
+                name.is_symlink = is_shortcut;
                 Ok(ListedEntry::WithMeta(EntryWithMeta {
-                    name: self.child_entry(
-                        dir,
-                        file.id,
-                        file.name,
-                        file.mime_type == FOLDER_MIME_TYPE,
-                    ),
+                    name,
                     size,
                     mtime,
                     ctime: None,
@@ -455,15 +516,30 @@ impl BackendAdapter for GoogleDriveAdapter {
             });
         }
         let file = self.file_metadata(id, object).await?;
-        let export = workspace_export(&file.mime_type);
-        let (size, mtime) = size_and_mtime(&file, export.is_some());
+        let is_shortcut = shortcut_mime(&file.mime_type);
+        // Stat still describes an existing alias when its content is unavailable.
+        let target = if is_shortcut {
+            self.shortcut_target(&file, object).await.ok()
+        } else {
+            None
+        };
+        let content = if is_shortcut {
+            target.as_ref()
+        } else {
+            Some(&file)
+        };
+        let export = content.and_then(|file| workspace_export(&file.mime_type));
+        let (size, mtime) = content_metadata(&file, content, export.is_some());
         Ok(MetadataResult {
             level: MetadataLevel::L1,
             is_dir: file.mime_type == FOLDER_MIME_TYPE,
             size,
             mtime,
             ctime: None,
-            content_type: Some(export.map_or(file.mime_type, |(mime, _)| mime.into())),
+            content_type: Some(match export {
+                Some((mime, _)) => mime.into(),
+                None => content.unwrap_or(&file).mime_type.clone(),
+            }),
             etag: None,
         })
     }
@@ -500,6 +576,11 @@ impl BackendAdapter for GoogleDriveAdapter {
     ) -> Result<ReadHandle, BackendError> {
         let id = self.object_id(object)?;
         let file = self.file_metadata(id, object).await?;
+        let file = if shortcut_mime(&file.mime_type) {
+            self.shortcut_target(&file, object).await?
+        } else {
+            file
+        };
         let mime_type = file.mime_type.trim();
         if mime_type.eq_ignore_ascii_case(FOLDER_MIME_TYPE) {
             return Err(BackendError::Unsupported {
@@ -813,12 +894,16 @@ fn matches_child(file: &DriveFile, parent: &str, name: &str) -> bool {
             .is_some_and(|parents| parents == [parent])
 }
 
+fn shortcut_mime(mime: &str) -> bool {
+    mime.trim().eq_ignore_ascii_case(SHORTCUT_MIME_TYPE)
+}
+
 fn binary_mime(mime: &str) -> bool {
     let mime = mime.trim();
     !native_mime(mime) && mime.parse::<mime_guess::Mime>().is_ok()
 }
 
-// The same format determines both the export request and the user-visible filename.
+// Map Workspace MIME types to their export MIME type and filename suffix.
 fn workspace_export(mime: &str) -> Option<(&'static str, &'static str)> {
     let mime = mime.trim();
     if mime.eq_ignore_ascii_case("application/vnd.google-apps.document") {
@@ -843,17 +928,21 @@ fn workspace_export(mime: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
-fn size_and_mtime(
-    file: &DriveFile,
+fn content_metadata(
+    alias: &DriveFile,
+    content: Option<&DriveFile>,
     is_export: bool,
 ) -> (Option<u64>, Option<std::time::SystemTime>) {
     // The native size does not describe the export and must not trigger ranged transfers.
     let size = if is_export {
         None
     } else {
-        file.size.as_deref().and_then(decimal)
+        content
+            .and_then(|file| file.size.as_deref())
+            .and_then(decimal)
     };
-    let mtime = file
+    let mtime = content
+        .unwrap_or(alias)
         .modified_time
         .as_deref()
         .and_then(|mtime| DateTime::parse_from_rfc3339(mtime).ok())

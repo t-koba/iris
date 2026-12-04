@@ -1157,42 +1157,78 @@ impl DriveRelayFixture {
 
 #[tokio::test]
 async fn workspace_export_copy_uses_the_paste_filename_and_exact_drive_id() {
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    copy_drive_export(false).await;
+}
+
+#[tokio::test]
+async fn shortcut_export_copy_uses_the_alias_filename_and_target_export() {
+    copy_drive_export(true).await;
+}
+
+async fn copy_drive_export(is_shortcut: bool) {
+    tokio::time::timeout(StdDuration::from_secs(5), async {
         const FILE: &str = "/drive/v3/files/drawing-id";
+        const ALIAS: &str = "/drive/v3/files/shortcut-id";
         const EXPORT: &str = "/drive/v3/files/drawing-id/export?mimeType=image%2Fsvg%2Bxml";
         const PAYLOAD: &[u8] = b"<svg/>";
         let drive = DriveRelayFixture::new().await;
-        let metadata = serde_json::json!({
+        let target = serde_json::json!({
             "id": "drawing-id", "name": "Floor plan", "mimeType": "application/vnd.google-apps.drawing",
             "size": "123456789", "capabilities": {"canDownload": true},
         });
-        let listing = serde_json::json!({"files": [&metadata]}).to_string();
+        let mut shortcut = serde_json::json!({
+            "id": "shortcut-id", "name": "Site%Plan/Map", "mimeType": "application/vnd.google-apps.shortcut",
+            "shortcutDetails": {"targetMimeType": "application/vnd.google-apps.drawing"},
+        });
+        let listing = serde_json::json!({"files": [if is_shortcut { &shortcut } else { &target }]}).to_string();
+        shortcut["shortcutDetails"] = serde_json::json!({"targetId": "drawing-id"});
+        let target = target.to_string();
+        let shortcut = shortcut.to_string();
         let guidance = drive.runtime.backend_error_guidance();
         let (entries, ()) = tokio::join!(
             drive.runtime.read_directory_entries(&drive.root, true, None, &guidance),
             drive.get(DRIVE_FILES, &listing),
         );
         let [entry] = entries.unwrap().try_into().expect("one Workspace entry");
-        assert_eq!(entry.name, "Floor plan.svg");
+        let (name, basename, id) = if is_shortcut {
+            ("Site%Plan/Map.svg", "Site%25Plan%2FMap.svg", "shortcut-id")
+        } else {
+            ("Floor plan.svg", "Floor plan.svg", "drawing-id")
+        };
+        assert_eq!(entry.name, name);
+        assert_eq!(entry.is_symlink, is_shortcut);
+        assert!(!entry.is_dir);
         let source = entry.object_ref;
-        assert_eq!(source.key.stable_id.0, "drawing-id");
+        assert_eq!(source.key.stable_id.0, id);
+        assert!(source.display_path.ends_with(basename));
         // Use the same destination basename as the Paste handler, from the listed ObjectRef.
         let destination = drive.runtime.transfer_destination_for_source(drive._temp.path(), &source).unwrap();
-        assert_eq!(destination, drive._temp.path().join("Floor plan.svg"));
+        assert_eq!(destination, drive._temp.path().join(basename));
         let item = PendingFileItem {
             source,
             destination_path: destination.to_string_lossy().into_owned(),
             installed_path: None,
             undoable: true,
         };
+        if is_shortcut {
+            assert!(drive.runtime.rename_object(&item.source, "Renamed", &guidance).await.is_err());
+            assert!(Arc::clone(&drive.runtime).apply_pending_item(
+                JobId(2), 0, item.clone(), true, ConflictResolution::Fail, 0,
+            ).await.is_err());
+            assert!(!destination.exists());
+        }
         let (result, ()) = tokio::join!(
             Arc::clone(&drive.runtime).apply_pending_item(
                 JobId(1), 0, item, false, ConflictResolution::Fail, 0,
             ),
             async {
-                let metadata = metadata.to_string();
-                drive.get(FILE, &metadata).await; // source stat for the transfer plan
-                drive.get(FILE, &metadata).await; // source read capability check
+                // Source stat for the plan, then current metadata for the read.
+                for _ in 0..2 {
+                    if is_shortcut {
+                        drive.get(ALIAS, &shortcut).await;
+                    }
+                    drive.get(FILE, &target).await;
+                }
                 let body = drive_exchange(&drive.listener, "GET", EXPORT, "", PAYLOAD).await;
                 assert!(body.is_empty());
             },

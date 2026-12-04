@@ -21,11 +21,14 @@ use std::{error::Error, fmt, io, pin::Pin, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 const FILES_URL: &str = "https://www.googleapis.com/drive/v3/files";
-const LIST_FIELDS: &str = "id,name,mimeType,size,modifiedTime,driveId";
-const FILE_FIELDS: &str = "id,name,mimeType,size,modifiedTime,driveId,capabilities(canDownload)";
+const LIST_FIELDS: &str =
+    "id,name,mimeType,size,modifiedTime,driveId,shortcutDetails(targetMimeType)";
+const FILE_FIELDS: &str =
+    "id,name,mimeType,size,modifiedTime,driveId,trashed,capabilities(canDownload),shortcutDetails(targetId)";
 const SUPPORTS_ALL_DRIVES: (&str, &str) = ("supportsAllDrives", "true");
 const WRITE_FIELDS: &str = "id,name,mimeType,size,parents,trashed";
 const FOLDER_MIME_TYPE: &str = "application/vnd.google-apps.folder";
+const SHORTCUT_MIME_TYPE: &str = "application/vnd.google-apps.shortcut";
 const NATIVE_MIME_PREFIX: &str = "application/vnd.google-apps.";
 // Drive's files.export API limits the full response body to 10 MB.
 const EXPORT_MAX_BYTES: u64 = 10_000_000;
@@ -86,9 +89,17 @@ pub struct DriveFile {
     pub modified_time: Option<String>,
     pub drive_id: Option<String>,
     capabilities: Option<DriveFileCapabilities>,
+    shortcut_details: Option<DriveShortcutDetails>,
     parents: Option<Vec<String>>,
     #[serde(default)]
     trashed: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DriveShortcutDetails {
+    target_id: Option<String>,
+    target_mime_type: Option<String>,
 }
 
 #[derive(Deserialize)]
