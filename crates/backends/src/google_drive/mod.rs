@@ -5,7 +5,7 @@
 
 mod adapter;
 pub mod oauth;
-pub use adapter::{GoogleDriveAdapter, SHARED_DRIVE_CATALOG_ROOT_ID};
+pub use adapter::{DriveMoveSource, GoogleDriveAdapter, SHARED_DRIVE_CATALOG_ROOT_ID};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -30,6 +30,8 @@ const MOVE_FIELDS: &str =
     "id,name,mimeType,parents,driveId,trashed,shortcutDetails(targetMimeType)";
 const MOVE_METADATA_FIELDS: &str =
     "id,name,mimeType,parents,driveId,trashed,shortcutDetails(targetMimeType,targetId)";
+const MOVE_SOURCE_FIELDS: &str =
+    "id,name,mimeType,parents,size,driveId,trashed,explicitlyTrashed,headRevisionId,version";
 const WRITE_FIELDS: &str = "id,name,mimeType,size,parents,trashed";
 const FOLDER_MIME_TYPE: &str = "application/vnd.google-apps.folder";
 const SHORTCUT_MIME_TYPE: &str = "application/vnd.google-apps.shortcut";
@@ -97,6 +99,22 @@ pub struct DriveFile {
     parents: Option<Vec<String>>,
     #[serde(default)]
     trashed: bool,
+}
+
+// Mutation evidence must contain explicit state. Unlike display metadata, it has no defaults.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MoveSourceMetadata {
+    id: String,
+    name: String,
+    mime_type: String,
+    parents: Option<Vec<String>>,
+    size: Option<String>,
+    drive_id: Option<String>,
+    head_revision_id: Option<String>,
+    version: String,
+    trashed: bool,
+    explicitly_trashed: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -416,35 +434,76 @@ impl DriveClient {
         name: Option<&str>,
         parents: Option<(&str, &str)>,
     ) -> Result<DriveFile, DriveError> {
-        let mut request = self
-            .http
-            .patch(self.file_url(file_id, false)?)
-            .query(&[("fields", MOVE_FIELDS), SUPPORTS_ALL_DRIVES]);
-        if let Some((old, new)) = parents {
-            request = request.query(&[("addParents", new), ("removeParents", old)]);
-        }
+        let (remove, add) = parents.map_or((None, None), |(old, new)| (Some(old), Some(new)));
         let body = name.map_or_else(
             || serde_json::json!({}),
             |name| serde_json::json!({"name": name}),
         );
+        self.update_file(file_id, MOVE_FIELDS, body, add, remove)
+            .await
+    }
+
+    async fn update_file<T: DeserializeOwned>(
+        &self,
+        id: &str,
+        fields: &str,
+        body: serde_json::Value,
+        add_parent: Option<&str>,
+        remove_parent: Option<&str>,
+    ) -> Result<T, DriveError> {
+        let mut request = self
+            .http
+            .patch(self.file_url(id, false)?)
+            .query(&[("fields", fields), SUPPORTS_ALL_DRIVES]);
+        if let Some(parent) = add_parent {
+            request = request.query(&[("addParents", parent)]);
+        }
+        if let Some(parent) = remove_parent {
+            request = request.query(&[("removeParents", parent)]);
+        }
         self.json(request.json(&body)).await
     }
 
     /// Moves one exact file ID to Drive's reversible trash; this never permanently deletes.
     pub async fn trash_file(&self, file_id: &str) -> Result<(), DriveError> {
-        let url = self.file_url(file_id, false)?;
         let file: DriveFile = self
-            .json(
-                self.http
-                    .patch(url)
-                    .query(&[("fields", WRITE_FIELDS), SUPPORTS_ALL_DRIVES])
-                    .json(&serde_json::json!({"trashed": true})),
+            .update_file(
+                file_id,
+                WRITE_FIELDS,
+                serde_json::json!({"trashed": true}),
+                None,
+                None,
             )
             .await?;
         if file.id != file_id || !file.trashed {
             return Err(DriveError::Client);
         }
         Ok(())
+    }
+
+    async fn move_source_metadata(&self, id: &str) -> Result<MoveSourceMetadata, DriveError> {
+        self.json(
+            self.http
+                .get(self.file_url(id, false)?)
+                .query(&[("fields", MOVE_SOURCE_FIELDS), SUPPORTS_ALL_DRIVES]),
+        )
+        .await
+    }
+
+    async fn set_move_source_trash(
+        &self,
+        id: &str,
+        trashed: bool,
+        add_parent: Option<&str>,
+    ) -> Result<MoveSourceMetadata, DriveError> {
+        self.update_file(
+            id,
+            MOVE_SOURCE_FIELDS,
+            serde_json::json!({"trashed": trashed}),
+            add_parent,
+            None,
+        )
+        .await
     }
 
     async fn write_metadata(&self, file_id: &str) -> Result<DriveFile, DriveError> {

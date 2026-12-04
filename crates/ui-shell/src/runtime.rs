@@ -1,6 +1,7 @@
 mod backend_lifecycle;
 mod directory;
 mod dnd;
+pub(crate) mod drive_local_move;
 pub(crate) mod drive_overwrite;
 mod fileops_dispatch;
 mod jobs_bridge;
@@ -514,20 +515,20 @@ async fn verify_and_delete_move(
 }
 
 // Verification is read-only and may be dropped; the subsequent irreversible delete is not.
-async fn verify_before_move_delete(
+async fn verify_before_move_delete<T>(
     control: &TransferControl,
-    verification: impl std::future::Future<Output = Result<(), String>>,
-) -> Result<(), String> {
+    verification: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
     let cancel_token = control.cancel_token();
-    tokio::select! {
+    let verified = tokio::select! {
         biased;
         () = cancel_token.cancelled() => return Err("transfer canceled".to_string()),
         result = verification => result?,
-    }
+    };
     if cancel_token.is_cancelled() {
         return Err("transfer canceled".to_string());
     }
-    Ok(())
+    Ok(verified)
 }
 
 fn relay_move_error(error: BackendError) -> String {
@@ -1032,7 +1033,7 @@ mod move_cancellation_tests {
             async move {
                 verify_before_move_delete(&control, async {
                     started_tx.send(()).unwrap();
-                    std::future::pending().await
+                    std::future::pending::<Result<(), String>>().await
                 })
                 .await
             }
@@ -1056,7 +1057,8 @@ mod move_cancellation_tests {
             Ok(())
         );
         assert_eq!(
-            verify_before_move_delete(&control, async { Err("mismatch".to_string()) }).await,
+            verify_before_move_delete(&control, async { Err::<(), _>("mismatch".to_string()) })
+                .await,
             Err("mismatch".to_string())
         );
         assert_eq!(

@@ -1,3 +1,4 @@
+use super::drive_local_move::DriveLocalMove;
 use super::transfer_verify::{require_exact_drive_creation, verify_object_copy};
 use super::*;
 use iris_backends::localfs::stable_id::get_stable_id_from_metadata;
@@ -38,19 +39,20 @@ impl Drop for TransferAdmission<'_> {
     }
 }
 
-struct TransferExecutionContext<'a> {
+pub(super) struct TransferExecutionContext<'a> {
     job_id: &'a JobId,
     task_index: usize,
     record_chunk_state: bool,
     is_move: bool,
     drive_target: Option<&'a ObjectRef>,
-    overwrites: &'a Mutex<Vec<crate::undo::UndoItem>>,
+    drive_local_retry: Option<&'a DriveLocalMove>,
+    pub(super) overwrites: &'a Mutex<Vec<crate::undo::UndoItem>>,
     created_drive_objects: Option<&'a Mutex<Vec<CreatedDriveObject>>>,
     drive_move_sources: Option<&'a Mutex<DriveMoveSources>>,
-    progress_tx: &'a watch::Sender<ProgressInfo>,
-    control: &'a TransferControl,
-    evidence: &'a DestinationWriteEvidence,
-    guidance: &'a BackendErrorGuidance,
+    pub(super) progress_tx: &'a watch::Sender<ProgressInfo>,
+    pub(super) control: &'a TransferControl,
+    pub(super) evidence: &'a DestinationWriteEvidence,
+    pub(super) guidance: &'a BackendErrorGuidance,
 }
 
 impl TransferExecutionContext<'_> {
@@ -453,7 +455,7 @@ impl AppRuntime {
         let execution = self.apply_pending_item_recording(
             job_id,
             task_index,
-            (item, None),
+            (item, None, None),
             is_move,
             resolution,
             base_bytes_completed,
@@ -466,7 +468,7 @@ impl AppRuntime {
         self: Arc<Self>,
         job_id: JobId,
         task_index: usize,
-        item: (PendingFileItem, Option<ObjectRef>),
+        item: (PendingFileItem, Option<ObjectRef>, Option<DriveLocalMove>),
         is_move: bool,
         resolution: ConflictResolution,
         base_bytes_completed: u64,
@@ -517,7 +519,7 @@ impl AppRuntime {
         self: Arc<Self>,
         job_id: JobId,
         task_index: usize,
-        item: (PendingFileItem, Option<ObjectRef>),
+        item: (PendingFileItem, Option<ObjectRef>, Option<DriveLocalMove>),
         is_move: bool,
         resolution: ConflictResolution,
         base_bytes_completed: u64,
@@ -525,7 +527,7 @@ impl AppRuntime {
         guidance: &BackendErrorGuidance,
         overwrites: &Mutex<Vec<crate::undo::UndoItem>>,
     ) -> Result<TransferItemOutcome, TransferFailure> {
-        let (item, drive_target) = item;
+        let (item, drive_target, drive_local_retry) = item;
         #[cfg(test)]
         tests::pause_admission(&job_id, tests::AdmissionStage::BeforeRegistration).await;
 
@@ -589,6 +591,7 @@ impl AppRuntime {
             record_chunk_state: true,
             is_move,
             drive_target: drive_target.as_ref(),
+            drive_local_retry: drive_local_retry.as_ref(),
             overwrites,
             created_drive_objects: None,
             drive_move_sources: None,
@@ -691,6 +694,9 @@ impl AppRuntime {
             }
 
             if is_move && is_google_drive_backend_id(&source.key.backend_id) {
+                if let Some(receipt) = context.drive_local_retry {
+                    return self.resume_drive_file_to_local(context, receipt).await;
+                }
                 return self
                     .transfer_drive_move(context, source, dst_path, resolution)
                     .await;
@@ -871,9 +877,9 @@ impl AppRuntime {
         let dst_backend = self.resolve_backend(destination);
         let src = self.source_object_ref(source, &resolved)?;
         if resolved.backend_id != dst_backend.backend_id {
-            return Err(context.guidance.format_backend(BackendError::Unsupported {
-                operation: "move Google Drive items across backends",
-            }));
+            return self
+                .transfer_drive_file_to_local(context, source, &resolved, destination, resolution)
+                .await;
         }
         context.require_move_method(&resolved, &dst_backend, true)?;
         let parent_path = destination
@@ -1014,6 +1020,7 @@ impl AppRuntime {
                 // Overwrite children must also be copies until every child is applied.
                 is_move: context.is_move && !is_drive_destination,
                 drive_target: None,
+                drive_local_retry: None,
                 overwrites: context.overwrites,
                 created_drive_objects: is_drive_destination.then_some(created_drive_objects),
                 drive_move_sources: move_sources.filter(|_| !source_is_link),

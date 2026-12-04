@@ -3,7 +3,7 @@ use iris_core_domain::types::error::BackendError;
 use iris_core_domain::types::metadata::MetadataLevel;
 use iris_core_domain::types::object::ObjectRef;
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tracing::debug;
 
 const VERIFY_HASH_BUFFER_SIZE: usize = 1024 * 1024;
@@ -73,17 +73,33 @@ pub async fn verify_strong(
     dst_backend: &dyn BackendAdapter,
     dst: &ObjectRef,
 ) -> Result<VerifyResult, BackendError> {
-    let src_hash = compute_hash(src_backend, src).await?;
-    let dst_hash = compute_hash(dst_backend, dst).await?;
+    Ok(
+        match verified_sha256(src_backend, src, dst_backend, dst).await? {
+            Ok(_) => VerifyResult::Match,
+            Err(reason) => VerifyResult::Mismatch { reason },
+        },
+    )
+}
 
+async fn verified_sha256(
+    src_backend: &dyn BackendAdapter,
+    src: &ObjectRef,
+    dst_backend: &dyn BackendAdapter,
+    dst: &ObjectRef,
+) -> Result<Result<[u8; 32], String>, BackendError> {
+    let src_hash = read_sha256(src_backend.read(src, None).await?.stream)
+        .await
+        .map_err(|error| BackendError::Internal(Box::new(error)))?;
+    let dst_hash = read_sha256(dst_backend.read(dst, None).await?.stream)
+        .await
+        .map_err(|error| BackendError::Internal(Box::new(error)))?;
     if src_hash != dst_hash {
-        return Ok(VerifyResult::Mismatch {
-            reason: format!("hash mismatch: src={}, dst={}", src_hash, dst_hash),
-        });
+        return Ok(Err(format!(
+            "hash mismatch: src={src_hash:02x?}, dst={dst_hash:02x?}"
+        )));
     }
-
     debug!("VerifyStrong passed for {:?}", dst.display_path);
-    Ok(VerifyResult::Match)
+    Ok(Ok(src_hash))
 }
 
 /// Whether VerifyLight must be followed by VerifyStrong.
@@ -116,6 +132,7 @@ pub fn should_escalate_to_strong(
 
 /// Runs VerifyLight and, when required or when it is inconclusive, VerifyStrong.
 ///
+/// Returns the shared digest when a full hash was required, or `None` for a light match.
 /// Returns `Ok(Err(reason))` when the copies differ, so callers keep the source.
 pub async fn verify_copy(
     src_backend: &dyn BackendAdapter,
@@ -124,7 +141,7 @@ pub async fn verify_copy(
     dst: &ObjectRef,
     user_requested_strong: bool,
     high_risk_path: bool,
-) -> Result<Result<(), String>, BackendError> {
+) -> Result<Result<Option<[u8; 32]>, String>, BackendError> {
     let light = verify_light(src_backend, src, dst_backend, dst).await?;
     let must_strong = should_escalate_to_strong(
         &src.key.backend_id.0,
@@ -143,38 +160,26 @@ pub async fn verify_copy(
         VerifyResult::Match => {}
     }
     if must_strong {
-        match verify_strong(src_backend, src, dst_backend, dst).await? {
-            VerifyResult::Match => {}
-            VerifyResult::Mismatch { reason } | VerifyResult::Inconclusive { reason } => {
-                return Ok(Err(format!("verify strong failed: {reason}")));
-            }
-        }
+        return Ok(verified_sha256(src_backend, src, dst_backend, dst)
+            .await?
+            .map(Some)
+            .map_err(|reason| format!("verify strong failed: {reason}")));
     }
-    Ok(Ok(()))
+    Ok(Ok(None))
 }
 
-async fn compute_hash(
-    backend: &dyn BackendAdapter,
-    object: &ObjectRef,
-) -> Result<String, BackendError> {
-    let handle = backend.read(object, None).await?;
-    let mut reader = handle.stream;
+/// Hash a full stream without buffering the file.
+pub async fn read_sha256(mut reader: impl AsyncRead + Unpin) -> std::io::Result<[u8; 32]> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; VERIFY_HASH_BUFFER_SIZE];
-
     loop {
-        let n = reader
-            .read(&mut buf)
-            .await
-            .map_err(|e| BackendError::Internal(Box::new(e)))?;
+        let n = reader.read(&mut buf).await?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
     }
-
-    let hash = hasher.finalize();
-    Ok(hash.iter().map(|byte| format!("{byte:02x}")).collect())
+    Ok(hasher.finalize().into())
 }
 
 #[cfg(test)]
@@ -404,7 +409,7 @@ mod tests {
         )
         .await
         .expect("verify should run");
-        assert_eq!(verdict, Ok(()));
+        assert_eq!(verdict, Ok(Some(Sha256::digest([]).into())));
     }
 
     #[tokio::test]

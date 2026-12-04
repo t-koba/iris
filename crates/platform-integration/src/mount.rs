@@ -107,6 +107,107 @@ pub fn list_mounted_volumes() -> Result<Vec<MountedVolume>, PlatformError> {
     }
 }
 
+/// Classify the containing mount, including mounts not shown in the sidebar.
+/// The caller supplies an absolute, canonical path. Unknown filesystems are not local proof.
+pub fn is_local_filesystem(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(table) = std::fs::read_to_string("/proc/mounts") else {
+            return false;
+        };
+        let candidates = table
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                fields.next()?;
+                let mount = PathBuf::from(unescape_proc_mount_path(fields.next()?));
+                let fs = fields.next()?;
+                path.starts_with(&mount)
+                    .then_some((mount, is_known_local_linux_filesystem(fs)))
+            })
+            .collect();
+        is_longest_mount_local(candidates)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(output) = command_output(&mut Command::new("mount"), "mount", LOCAL_COMMAND_TIMEOUT)
+        else {
+            return false;
+        };
+        let candidates = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                let (mount, _) = parse_macos_mount_line(line)?;
+                let (_, opts) = line.rsplit_once(" (")?;
+                let local = opts.split([',', ')']).any(|flag| flag.trim() == "local");
+                path.starts_with(&mount).then_some((mount, local))
+            })
+            .collect();
+        is_longest_mount_local(candidates)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumePathNameW};
+        let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut root = vec![0; 32768];
+        // Both arguments are NUL-terminated or bounded output buffers.
+        unsafe {
+            GetVolumePathNameW(path.as_ptr(), root.as_mut_ptr(), root.len() as u32) != 0
+                && matches!(GetDriveTypeW(root.as_ptr()), 2 | 3 | 6) // removable, fixed, RAM disk
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn is_longest_mount_local(candidates: Vec<(PathBuf, bool)>) -> bool {
+    let Some(longest) = candidates
+        .iter()
+        .map(|(mount, _)| mount.as_os_str().len())
+        .max()
+    else {
+        return false;
+    };
+    let mut matching = candidates
+        .iter()
+        .filter(|(mount, _)| mount.as_os_str().len() == longest);
+    let Some((_, local)) = matching.next() else {
+        return false;
+    };
+    *local && matching.all(|(_, local)| *local)
+}
+
+#[cfg(target_os = "linux")]
+fn is_known_local_linux_filesystem(fs: &str) -> bool {
+    matches!(
+        fs,
+        "btrfs"
+            | "exfat"
+            | "ext2"
+            | "ext3"
+            | "ext4"
+            | "f2fs"
+            | "fuseblk"
+            | "hfsplus"
+            | "jfs"
+            | "msdos"
+            | "ntfs3"
+            | "overlay"
+            | "ramfs"
+            | "reiserfs"
+            | "tmpfs"
+            | "udf"
+            | "vfat"
+            | "xfs"
+            | "zfs"
+    )
+}
+
 fn sort_mounted_volumes(volumes: &mut [MountedVolume]) {
     volumes.sort_by(|left, right| left.mount_path.cmp(&right.mount_path));
 }
@@ -908,6 +1009,34 @@ fn mount_network_share_windows(request: &NetworkMountRequest) -> Result<(), Plat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn drive_move_fails_closed_on_ambiguous_mounts() {
+        let root = PathBuf::from("/");
+        let mount = PathBuf::from("/mnt/share");
+        assert!(is_longest_mount_local(vec![
+            (root.clone(), true),
+            (mount.clone(), true),
+        ]));
+        assert!(!is_longest_mount_local(vec![
+            (root, true),
+            (mount.clone(), true),
+            (mount, false),
+        ]));
+        assert!(!is_longest_mount_local(Vec::new()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn drive_move_accepts_only_known_local_linux_filesystems() {
+        assert!(is_known_local_linux_filesystem("ext4"));
+        assert!(is_known_local_linux_filesystem("fuseblk"));
+        assert!(is_known_local_linux_filesystem("tmpfs"));
+        for remote_or_unknown in ["cifs", "nfs4", "fuse.sshfs", "fuse.rclone", "unknown"] {
+            assert!(!is_known_local_linux_filesystem(remote_or_unknown));
+        }
+    }
 
     #[test]
     fn gvfs_mount_names_map_to_network_volumes() {

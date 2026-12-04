@@ -33,7 +33,7 @@ pub fn get_stable_id_from_metadata(
     path: &Path,
     _metadata: &Metadata,
 ) -> Result<StableId, BackendError> {
-    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::{fs::OpenOptionsExt, io::AsHandle};
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
     };
@@ -43,7 +43,16 @@ pub fn get_stable_id_from_metadata(
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)
         .map_err(|error| BackendError::Internal(Box::new(error)))?;
-    let handle = winapi_util::Handle::from_file(file);
+    get_stable_id_from_handle(file.as_handle())
+}
+
+#[cfg(windows)]
+pub fn get_stable_id_from_handle(
+    handle: std::os::windows::io::BorrowedHandle<'_>,
+) -> Result<StableId, BackendError> {
+    use std::os::windows::io::AsRawHandle;
+    // The BorrowedHandle keeps the file handle valid throughout the query.
+    let handle = unsafe { winapi_util::HandleRef::from_raw_handle(handle.as_raw_handle()) };
     let information = winapi_util::file::information(&handle)
         .map_err(|error| BackendError::Internal(Box::new(error)))?;
     Ok(StableId(format!(

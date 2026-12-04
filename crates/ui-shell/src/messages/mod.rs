@@ -434,7 +434,7 @@ pub enum Message {
         Result<PendingItemResult, TransferFailure>,
     ),
 
-    DriveOverwritesCompleted(Vec<crate::undo::UndoItem>, Box<Message>),
+    DriveTransferReceiptsCompleted(Vec<crate::undo::UndoItem>, Box<Message>),
 
     ToggleHiddenFiles,
     PruneExpiredNotifications,

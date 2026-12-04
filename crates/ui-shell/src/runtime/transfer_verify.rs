@@ -143,7 +143,7 @@ pub(super) async fn verify_object_copy(
     dst_backend: &dyn BackendAdapter,
     dst: &ObjectRef,
     high_risk_path: bool,
-) -> Result<(), String> {
+) -> Result<Option<[u8; 32]>, String> {
     iris_transfer::verify::verify_copy(src_backend, src, dst_backend, dst, false, high_risk_path)
         .await
         .map_err(|error| error.to_string())?

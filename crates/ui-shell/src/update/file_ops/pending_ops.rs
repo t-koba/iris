@@ -146,6 +146,17 @@ pub fn process_pending_operation(state: &mut AppState) -> Task<Message> {
         let Some(index) = pending.next_index() else {
             return Task::none();
         };
+        // A retry owns an already verified install, not an ordinary name conflict.
+        if pending.drive_local_retries.contains_key(&index) {
+            let base_bytes = state
+                .jobs
+                .iter()
+                .find(|job| job.id == pending.job_id)
+                .map_or(0, |job| job.progress.bytes_completed);
+            let pending = state.pending_operation.as_mut().expect("current operation");
+            let _ = pending.take_next_index();
+            return dispatch_pending_item(pending, index, ConflictResolution::Fail, base_bytes);
+        }
         let item = pending.items[index].clone();
         let job_id = pending.job_id.clone();
         let failure_title = tr("file-operation-failed-title");
@@ -436,6 +447,7 @@ pub fn resolve_failed_items(state: &mut AppState, job_id: &JobId, retry: bool) -
     } else {
         for index in failed {
             pending.mark_skipped(index);
+            pending.drive_local_retries.remove(&index);
             app_runtime().skip_task(job_id, index);
         }
     }
@@ -563,6 +575,7 @@ fn dispatch_pending_item(
         (
             pending.items[task_index].clone(),
             pending.drive_targets.get(&task_index).cloned(),
+            pending.drive_local_retries.get(&task_index).cloned(),
         ),
         pending.is_move,
         resolution,
@@ -592,7 +605,7 @@ fn dispatch_pending_item(
             if overwrites.is_empty() {
                 completion
             } else {
-                Message::DriveOverwritesCompleted(overwrites, Box::new(completion))
+                Message::DriveTransferReceiptsCompleted(overwrites, Box::new(completion))
             }
         },
     )

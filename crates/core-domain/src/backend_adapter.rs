@@ -61,7 +61,7 @@ pub trait RangeWriteSession: Send + Sync {
 
 /// Common trait implemented by every storage backend.
 #[async_trait]
-pub trait BackendAdapter: Send + Sync {
+pub trait BackendAdapter: Send + Sync + std::any::Any {
     async fn connect(&self) -> Result<BackendSession, BackendError>;
 
     /// Encode a raw child name as used in this backend's display paths.

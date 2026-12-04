@@ -15,7 +15,7 @@ mod settings;
 mod sidebar;
 mod tabs;
 pub mod thumbnail;
-mod undo_ops;
+pub(crate) mod undo_ops;
 mod workspace;
 
 use crate::config::LayoutConfig;
@@ -196,7 +196,7 @@ fn dispatch(state: &mut AppState, message: Message) -> Task<Message> {
         | Message::UndoCompleted { .. }
         | Message::RedoCompleted { .. }
         | Message::RsyncBatchCompleted(..)
-        | Message::DriveOverwritesCompleted(..)
+        | Message::DriveTransferReceiptsCompleted(..)
         | Message::PendingItemCompleted(..)
         | Message::ConflictCheckCompleted(..)
         | Message::SetDeleteUseTrash(..)
@@ -1310,6 +1310,7 @@ mod tests {
                     normalized_path: None,
                     deletion_instance: None,
                     drive_overwrite: None,
+                    drive_local_move: None,
                     exact_move: None,
                 }],
             },
@@ -1336,6 +1337,7 @@ mod tests {
                     normalized_path: None,
                     deletion_instance: None,
                     drive_overwrite: None,
+                    drive_local_move: None,
                     exact_move: None,
                 }],
             },
@@ -1361,6 +1363,7 @@ mod tests {
                     normalized_path: None,
                     deletion_instance: None,
                     drive_overwrite: None,
+                    drive_local_move: None,
                     exact_move: None,
                 }],
             },
@@ -1498,6 +1501,7 @@ mod tests {
                 normalized_path: None,
                 deletion_instance: None,
                 drive_overwrite: None,
+                drive_local_move: None,
                 exact_move: None,
             }],
             performed_at: std::time::SystemTime::UNIX_EPOCH,
@@ -1529,6 +1533,7 @@ mod tests {
                 normalized_path: None,
                 deletion_instance: None,
                 drive_overwrite: None,
+                drive_local_move: None,
                 exact_move: None,
             }],
             performed_at: std::time::SystemTime::UNIX_EPOCH,
@@ -1557,6 +1562,7 @@ mod tests {
                 normalized_path: None,
                 deletion_instance: None,
                 drive_overwrite: None,
+                drive_local_move: None,
                 exact_move: None,
             }],
             performed_at: std::time::SystemTime::UNIX_EPOCH,
@@ -1591,6 +1597,7 @@ mod tests {
                 normalized_path: None,
                 deletion_instance: None,
                 drive_overwrite: None,
+                drive_local_move: None,
                 exact_move: None,
             }],
             performed_at: std::time::SystemTime::UNIX_EPOCH,
@@ -1625,6 +1632,7 @@ mod tests {
                 normalized_path: None,
                 deletion_instance: None,
                 drive_overwrite: None,
+                drive_local_move: None,
                 exact_move: None,
             }],
             performed_at: std::time::SystemTime::UNIX_EPOCH,
@@ -1663,6 +1671,7 @@ mod tests {
                     normalized_path: None,
                     deletion_instance: None,
                     drive_overwrite: None,
+                    drive_local_move: None,
                     exact_move: None,
                 })
                 .collect(),
@@ -1768,6 +1777,7 @@ mod tests {
                 normalized_path: None,
                 deletion_instance: None,
                 drive_overwrite: None,
+                drive_local_move: None,
                 exact_move: None,
             }],
             performed_at: std::time::SystemTime::UNIX_EPOCH,
@@ -1837,6 +1847,7 @@ mod tests {
                 normalized_path: None,
                 deletion_instance: None,
                 drive_overwrite: None,
+                drive_local_move: None,
                 exact_move: None,
             }],
             performed_at: std::time::SystemTime::UNIX_EPOCH,
@@ -1868,6 +1879,7 @@ mod tests {
                 normalized_path: None,
                 deletion_instance: None,
                 drive_overwrite: None,
+                drive_local_move: None,
                 exact_move: None,
             }],
             performed_at: std::time::SystemTime::UNIX_EPOCH,
@@ -1919,6 +1931,7 @@ mod tests {
                 normalized_path: None,
                 deletion_instance: None,
                 drive_overwrite: None,
+                drive_local_move: None,
                 exact_move: None,
             }],
             performed_at: std::time::SystemTime::UNIX_EPOCH,

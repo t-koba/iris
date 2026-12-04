@@ -3453,3 +3453,178 @@ mod moves {
         }
     }
 }
+
+const MOVE_SOURCE_PATH: &str = "/drive/v3/files/move-source";
+const MOVE_SOURCE_QUERY: [(&str, &str); 2] = [("fields", MOVE_SOURCE_FIELDS), ALL_DRIVES];
+
+fn move_source_metadata(version: u64, trashed: bool) -> serde_json::Value {
+    serde_json::json!({
+        "id":"move-source", "name":"binary", "parents":["folder"],
+        "mimeType":"application/octet-stream", "size":"4", "headRevisionId":"binary-revision",
+        "version":version.to_string(), "trashed":trashed, "explicitlyTrashed":trashed,
+    })
+}
+
+async fn move_source_get(listener: &TcpListener, body: &serde_json::Value) {
+    let socket = accept(listener, MOVE_SOURCE_PATH, &MOVE_SOURCE_QUERY).await;
+    reply(socket, 200, body.to_string().as_bytes()).await;
+}
+
+async fn move_source_list(listener: &TcpListener, file: &serde_json::Value) {
+    let socket = accept(
+        listener,
+        FILES_PATH,
+        &[
+            ("fields", PAGE_FIELDS),
+            ("pageSize", "1000"),
+            ALL_DRIVES,
+            (
+                "q",
+                "'folder' in parents and trashed = false and name = 'binary'",
+            ),
+        ],
+    )
+    .await;
+    reply(
+        socket,
+        200,
+        serde_json::json!({"files":[file]}).to_string().as_bytes(),
+    )
+    .await;
+}
+
+async fn move_source_patch(listener: &TcpListener, trashed: bool, add_parent: bool) -> TcpStream {
+    let (mut socket, url, headers) = request(listener, "PATCH", TOKEN).await;
+    let mut query = MOVE_SOURCE_QUERY.to_vec();
+    if add_parent {
+        query.push(("addParents", "folder"));
+    }
+    assert_target(&url, MOVE_SOURCE_PATH, &query);
+    let mut bytes = vec![0; headers["content-length"].parse().unwrap()];
+    socket.read_exact(&mut bytes).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        serde_json::json!({"trashed":trashed})
+    );
+    socket.into_inner()
+}
+
+#[tokio::test]
+async fn drive_move_source_rejects_native_mime_and_fresh_shortcut_listing() {
+    for (mime, listed_link) in [
+        (FOLDER_MIME_TYPE, false),
+        (SHORTCUT_MIME_TYPE, false),
+        ("application/vnd.google-apps.document", false),
+        ("application/octet-stream", true),
+    ] {
+        let (client, listener) = loopback(DriveLimits::default()).await;
+        let mut source = object("move-source", "binary");
+        source.parent_stable_id = Some(StableId("folder".into()));
+        let adapter = GoogleDriveAdapter::new(client, source.key.backend_id.clone());
+        let (result, ()) = bounded(adapter.capture_move_source(&source), async {
+            let mut metadata = move_source_metadata(1, false);
+            metadata["mimeType"] = mime.into();
+            move_source_get(&listener, &metadata).await;
+            if listed_link {
+                metadata["mimeType"] = SHORTCUT_MIME_TYPE.into();
+                move_source_list(&listener, &metadata).await;
+            }
+        })
+        .await;
+        assert!(matches!(result, Err(BackendError::Unsupported { .. })));
+    }
+}
+
+#[tokio::test]
+async fn drive_move_source_reconciles_lost_trash_response_and_restores_original_parent() {
+    let (client, listener) = loopback(DriveLimits::default()).await;
+    let mut source = object("move-source", "binary");
+    source.parent_stable_id = Some(StableId("folder".into()));
+    let adapter = GoogleDriveAdapter::new(client, source.key.backend_id.clone());
+    let active = move_source_metadata(1, false);
+    let mut trashed = move_source_metadata(2, true);
+    trashed["parents"] = serde_json::json!([]);
+    let ((), ()) = bounded(
+        async {
+            let mut receipt = adapter.capture_move_source(&source).await.unwrap();
+            adapter
+                .set_move_source_trashed(&mut receipt, true)
+                .await
+                .unwrap();
+            assert!(adapter
+                .set_move_source_trashed(&mut receipt, false)
+                .await
+                .is_err());
+            adapter
+                .set_move_source_trashed(&mut receipt, false)
+                .await
+                .unwrap();
+        },
+        async {
+            move_source_get(&listener, &active).await;
+            move_source_list(&listener, &active).await;
+            move_source_get(&listener, &active).await;
+            drop(move_source_patch(&listener, true, false).await);
+            move_source_get(&listener, &trashed).await;
+            move_source_get(&listener, &trashed).await;
+            let restored = move_source_metadata(3, false);
+            let mut wrong_parent = restored.clone();
+            wrong_parent["parents"] = serde_json::json!(["other-folder"]);
+            reply(
+                move_source_patch(&listener, false, true).await,
+                200,
+                wrong_parent.to_string().as_bytes(),
+            )
+            .await;
+            move_source_get(&listener, &wrong_parent).await;
+            // Only the exact original parent can settle the uncertainty on retry.
+            move_source_get(&listener, &restored).await;
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn drive_move_source_rejects_mismatched_trash_and_never_guesses_on_retry() {
+    let (client, listener) = loopback(DriveLimits::default()).await;
+    let mut source = object("move-source", "binary");
+    source.parent_stable_id = Some(StableId("folder".into()));
+    let adapter = GoogleDriveAdapter::new(client, source.key.backend_id.clone());
+    let active = move_source_metadata(1, false);
+    let ((), ()) = bounded(
+        async {
+            let mut receipt = adapter.capture_move_source(&source).await.unwrap();
+            assert!(adapter
+                .set_move_source_trashed(&mut receipt, true)
+                .await
+                .is_err());
+            assert!(adapter
+                .set_move_source_trashed(&mut receipt, true)
+                .await
+                .is_err());
+            assert!(adapter
+                .set_move_source_trashed(&mut receipt, false)
+                .await
+                .is_err());
+        },
+        async {
+            move_source_get(&listener, &active).await;
+            move_source_list(&listener, &active).await;
+            move_source_get(&listener, &active).await;
+            let mut mismatched = move_source_metadata(2, true);
+            mismatched["id"] = "unrelated".into();
+            reply(
+                move_source_patch(&listener, true, false).await,
+                200,
+                mismatched.to_string().as_bytes(),
+            )
+            .await;
+            move_source_get(&listener, &active).await;
+            move_source_get(&listener, &active).await;
+            let mut raced = move_source_metadata(2, true);
+            raced["headRevisionId"] = "different-revision".into();
+            move_source_get(&listener, &raced).await;
+        },
+    )
+    .await;
+}

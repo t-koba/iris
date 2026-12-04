@@ -919,10 +919,22 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                 }
             }
         }
-        Message::DriveOverwritesCompleted(items, completion) => {
+        Message::DriveTransferReceiptsCompleted(items, completion) => {
             // Record even when a later directory child failed or the enclosing job was canceled.
             for item in items {
-                let kind = if item
+                let kind = if let Some(receipt) = &item.drive_local_move {
+                    if let Message::PendingItemCompleted(job_id, index, generation, Err(_)) =
+                        completion.as_ref()
+                    {
+                        if let Some(pending) = state.pending_operation.as_mut().filter(|pending| {
+                            pending.job_id == *job_id
+                                && app_runtime().cancel_generation(job_id) == *generation
+                        }) {
+                            pending.drive_local_retries.insert(*index, receipt.clone());
+                        }
+                    }
+                    UndoOpKind::DriveLocalMove
+                } else if item
                     .drive_overwrite
                     .as_ref()
                     .is_some_and(crate::runtime::drive_overwrite::DriveOverwrite::is_move)
@@ -971,6 +983,7 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                     }
                     if let Some(pending) = &mut state.pending_operation {
                         pending.failure_titles.remove(&index);
+                        pending.drive_local_retries.remove(&index);
                         if !item_result.applied {
                             pending.mark_skipped(index);
                         } else if let Some(item) = pending.items.get_mut(index) {

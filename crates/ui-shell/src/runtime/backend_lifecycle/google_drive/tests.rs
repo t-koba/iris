@@ -989,6 +989,7 @@ impl DriveRelayFixture {
                         undoable: true,
                     },
                     None,
+                    None,
                 ),
                 is_move,
                 ConflictResolution::Overwrite,
@@ -1249,12 +1250,6 @@ async fn copy_drive_export(is_shortcut: bool) {
             installed_path: None,
             undoable: true,
         };
-        if is_shortcut {
-            assert!(Arc::clone(&drive.runtime).apply_pending_item(
-                JobId(2), 0, item.clone(), true, ConflictResolution::Fail, 0,
-            ).await.is_err());
-            assert!(!destination.exists());
-        }
         let (result, ()) = tokio::join!(
             Arc::clone(&drive.runtime).apply_pending_item(
                 JobId(1), 0, item, false, ConflictResolution::Fail, 0,
@@ -1988,4 +1983,368 @@ async fn pane_opens_a_folder_shortcut_by_alias_and_revalidates_an_empty_listing(
         );
         assert!(stale.is_err());
     }).await.unwrap();
+}
+
+const DRIVE_LOCAL_SOURCE: &str = "/drive/v3/files/download-id";
+
+impl DriveRelayFixture {
+    fn download_source(&self) -> PendingFileItem {
+        PendingFileItem {
+            source: ObjectRef {
+                key: ObjectKey {
+                    backend_id: BackendId(ID.into()),
+                    stable_id: StableId("download-id".into()),
+                },
+                parent_stable_id: Some(StableId("canonical-root".into())),
+                display_path: Path::new(&self.root)
+                    .join("source.bin")
+                    .to_string_lossy()
+                    .into_owned(),
+                local_path_is_lossy: false,
+            },
+            destination_path: self.download_path().to_string_lossy().into_owned(),
+            undoable: true,
+            installed_path: None,
+        }
+    }
+
+    fn download_path(&self) -> PathBuf {
+        self.source.with_file_name("download.bin")
+    }
+
+    async fn download_move(
+        &self,
+        item: PendingFileItem,
+    ) -> (
+        Result<TransferItemOutcome, TransferFailure>,
+        Vec<crate::undo::UndoItem>,
+    ) {
+        self.runtime
+            .clone()
+            .apply_pending_item_recording(
+                JobId(7801),
+                0,
+                (item, None, None),
+                true,
+                ConflictResolution::Fail,
+                0,
+            )
+            .await
+    }
+
+    async fn download_metadata(&self, version: u64, trashed: bool) {
+        self.get(
+            DRIVE_LOCAL_SOURCE,
+            &download_metadata(version, trashed).to_string(),
+        )
+        .await;
+    }
+
+    async fn serve_download_copy(&self) {
+        self.download_metadata(1, false).await;
+        self.get(
+            DRIVE_FILES,
+            &serde_json::json!({"files":[download_metadata(1, false)]}).to_string(),
+        )
+        .await;
+        for metadata_reads in [1, 2] {
+            for _ in 0..metadata_reads {
+                self.download_metadata(1, false).await;
+            }
+            let (socket, _) = drive_request(
+                &self.listener,
+                "GET",
+                &format!("{DRIVE_LOCAL_SOURCE}?alt=media&supportsAllDrives=true"),
+            )
+            .await;
+            drive_reply(socket, "200 OK", "", DRIVE_PAYLOAD).await;
+        }
+    }
+
+    async fn download_patch(&self, version: u64, trashed: bool) {
+        let body = drive_exchange(
+            &self.listener,
+            "PATCH",
+            DRIVE_LOCAL_SOURCE,
+            "",
+            download_metadata(version, trashed).to_string().as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"trashed":trashed})
+        );
+    }
+}
+
+fn download_metadata(version: u64, trashed: bool) -> serde_json::Value {
+    serde_json::json!({
+        "id":"download-id", "name":"source.bin", "mimeType":"application/octet-stream",
+        "parents":["canonical-root"], "version":version.to_string(), "headRevisionId":"revision-a",
+        "size":DRIVE_PAYLOAD.len().to_string(), "trashed":trashed, "explicitlyTrashed":trashed,
+    })
+}
+
+async fn bounded_download<T>(future: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(StdDuration::from_secs(8), future)
+        .await
+        .expect("Drive-to-local loopback timed out")
+}
+
+#[tokio::test]
+async fn drive_to_local_move_preserves_destination_on_racing_drive_trash() {
+    let f = DriveRelayFixture::new().await;
+    let ((result, receipts), ()) = bounded_download(async {
+        tokio::join!(f.download_move(f.download_source()), async {
+            f.serve_download_copy().await;
+            // Another client trashed it first. No PATCH or DELETE is authorized.
+            f.download_metadata(2, true).await;
+        })
+    })
+    .await;
+    assert!(result.is_err());
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(std::fs::read(f.download_path()).unwrap(), DRIVE_PAYLOAD);
+}
+
+#[tokio::test]
+async fn drive_to_local_move_checks_destination_identity_and_content_before_undo() {
+    let f = DriveRelayFixture::new().await;
+    let ((result, receipts), ()) = bounded_download(async {
+        tokio::join!(f.download_move(f.download_source()), async {
+            f.serve_download_copy().await;
+            f.download_metadata(1, false).await;
+            f.download_patch(2, true).await;
+        })
+    })
+    .await;
+    assert!(result.unwrap().applied);
+    let receipt = receipts[0].drive_local_move.as_ref().unwrap();
+    let path = f.download_path();
+    let guidance = f.runtime.backend_error_guidance();
+    let edited = vec![b'x'; DRIVE_PAYLOAD.len()];
+    std::fs::write(&path, &edited).unwrap();
+    assert!(
+        bounded_download(f.runtime.replay_drive_local_move(receipt, true, &guidance))
+            .await
+            .unwrap_err()
+            .contains("content changed")
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), edited);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, DRIVE_PAYLOAD).unwrap();
+    assert!(
+        bounded_download(f.runtime.replay_drive_local_move(receipt, true, &guidance))
+            .await
+            .unwrap_err()
+            .contains("identity changed")
+    );
+    assert_eq!(std::fs::read(path).unwrap(), DRIVE_PAYLOAD);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn drive_to_local_move_undo_redo_reuses_exact_os_trash_receipt() {
+    // Use an isolated Trash in a child process; avoid changing process-global env
+    // or placing synthetic files in a user's actual Trash during a test run.
+    const CHILD: &str = "IRIS_DRIVE_LOCAL_MOVE_TRASH_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let data = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["drive_to_local_move_undo_redo_reuses_exact_os_trash_receipt"])
+            .env(CHILD, "1")
+            .env("XDG_DATA_HOME", data.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let f = DriveRelayFixture::new().await;
+    let ((outcome, receipts), ()) = bounded_download(async {
+        tokio::join!(f.download_move(f.download_source()), async {
+            f.serve_download_copy().await;
+            f.download_metadata(1, false).await;
+            f.download_patch(2, true).await;
+        })
+    })
+    .await;
+    assert!(!outcome.unwrap().undoable); // No path-based fallback.
+    let receipt = receipts[0].drive_local_move.as_ref().unwrap();
+    let guidance = f.runtime.backend_error_guidance();
+    let replay = |undo| f.runtime.replay_drive_local_move(receipt, undo, &guidance);
+    for version in [2, 3] {
+        let (result, ()) = bounded_download(async {
+            tokio::join!(replay(true), async {
+                f.download_metadata(version, version == 2).await;
+                if version == 2 {
+                    f.download_patch(3, false).await;
+                }
+            })
+        })
+        .await;
+        result.unwrap();
+        assert!(!f.download_path().exists());
+    }
+    let destination = f.download_path();
+    let parent = destination.parent().unwrap();
+    let stage = std::fs::read_dir(parent)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with(".iris-drive-move-"))
+        })
+        .expect("retained Drive Move staging directory");
+    let staged = stage.join("file");
+    std::fs::write(&staged, b"conflicting staging entry").unwrap();
+    let (result, ()) =
+        bounded_download(async { tokio::join!(replay(false), f.download_metadata(3, false)) })
+            .await;
+    assert!(result.is_err());
+    assert_eq!(
+        std::fs::read(&staged).unwrap(),
+        b"conflicting staging entry"
+    );
+    std::fs::remove_file(&staged).unwrap();
+
+    std::fs::write(f.download_path(), b"occupied").unwrap();
+    assert!(bounded_download(replay(false))
+        .await
+        .unwrap_err()
+        .contains("occupied"));
+    assert_eq!(std::fs::read(f.download_path()).unwrap(), b"occupied");
+    std::fs::remove_file(f.download_path()).unwrap();
+    let (result, ()) = bounded_download(async {
+        tokio::join!(replay(false), async {
+            f.download_metadata(3, false).await;
+            f.download_metadata(3, false).await;
+            let (socket, _) = drive_request(&f.listener, "PATCH", DRIVE_LOCAL_SOURCE).await;
+            drop(socket); // Lost PATCH response. First reconciliation still sees old state.
+            f.download_metadata(3, false).await;
+        })
+    })
+    .await;
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(f.download_path()).unwrap(), DRIVE_PAYLOAD);
+    let (result, ()) =
+        bounded_download(async { tokio::join!(replay(false), f.download_metadata(4, true)) }).await;
+    result.unwrap(); // Retry observes the settled PATCH; does not restore/trash a second time.
+}
+
+#[tokio::test]
+async fn drive_to_local_move_retry_reconciles_without_second_install_or_journal_entry() {
+    let f = DriveRelayFixture::new().await;
+    let ((result, receipts), ()) = bounded_download(async {
+        tokio::join!(f.download_move(f.download_source()), async {
+            f.serve_download_copy().await;
+            f.download_metadata(1, false).await;
+            let (socket, _) = drive_request(&f.listener, "PATCH", DRIVE_LOCAL_SOURCE).await;
+            drop(socket);
+            f.download_metadata(1, false).await;
+        })
+    })
+    .await;
+    assert!(result.is_err());
+    let id = get_local_stable_id(&f.download_path()).unwrap();
+    let receipt = receipts[0].drive_local_move.clone().unwrap();
+    let ((result, receipts), ()) = bounded_download(async {
+        tokio::join!(
+            f.runtime.clone().apply_pending_item_recording(
+                JobId(7801),
+                0,
+                (f.download_source(), None, Some(receipt)),
+                true,
+                ConflictResolution::Fail,
+                0,
+            ),
+            f.download_metadata(2, true)
+        )
+    })
+    .await;
+    let outcome = result.unwrap();
+    assert!(outcome.applied);
+    assert_eq!(outcome.bytes_completed, 0); // Retry only reconciles Drive Trash.
+    assert!(receipts.is_empty());
+    assert_eq!(get_local_stable_id(&f.download_path()).unwrap(), id);
+}
+
+#[tokio::test]
+async fn drive_to_local_move_restores_source_when_destination_is_replaced_during_trash() {
+    let f = DriveRelayFixture::new().await;
+    let ((result, _), ()) = bounded_download(async {
+        tokio::join!(f.download_move(f.download_source()), async {
+            f.serve_download_copy().await;
+            f.download_metadata(1, false).await;
+            let (socket, body) = drive_request(&f.listener, "PATCH", DRIVE_LOCAL_SOURCE).await;
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                serde_json::json!({"trashed":true})
+            );
+            std::fs::rename(f.download_path(), f.download_path().with_extension("saved")).unwrap();
+            std::fs::write(f.download_path(), b"unrelated").unwrap();
+            drive_reply(
+                socket,
+                "200 OK",
+                "",
+                download_metadata(2, true).to_string().as_bytes(),
+            )
+            .await;
+            f.download_metadata(2, true).await;
+            f.download_patch(3, false).await;
+        })
+    })
+    .await;
+    assert!(result
+        .unwrap_err()
+        .message()
+        .contains("Google Drive source restored"));
+    assert_eq!(std::fs::read(f.download_path()).unwrap(), b"unrelated");
+    assert_eq!(
+        std::fs::read(f.download_path().with_extension("saved")).unwrap(),
+        DRIVE_PAYLOAD
+    );
+}
+
+#[tokio::test]
+async fn drive_to_local_move_rejects_shortcut_and_nonlocal_route_before_copy() {
+    let f = DriveRelayFixture::new().await;
+    let mut item = f.download_source();
+    let remote = BackendId("other-network:test".into());
+    let remote_path = f.runtime.register_remote_backend(
+        remote.clone(),
+        "Other network".into(),
+        StableId("root".into()),
+        VolumeKind::OtherNetwork,
+        Arc::new(LocalFsAdapter::new(
+            f.source.parent().unwrap().to_path_buf(),
+            remote,
+        )),
+    );
+    item.destination_path = Path::new(&remote_path.path)
+        .join("file")
+        .to_string_lossy()
+        .into_owned();
+    let (result, receipts) = bounded_download(f.download_move(item)).await;
+    assert!(result
+        .unwrap_err()
+        .message()
+        .contains("local filesystem destination"));
+    assert!(receipts.is_empty());
+    let ((result, receipts), ()) = bounded_download(async {
+        tokio::join!(f.download_move(f.download_source()), async {
+            let mut shortcut = download_metadata(1, false);
+            shortcut["mimeType"] = "application/vnd.google-apps.shortcut".into();
+            f.get(DRIVE_LOCAL_SOURCE, &shortcut.to_string()).await;
+        })
+    })
+    .await;
+    assert!(result.is_err());
+    assert!(!f.download_path().exists());
+    assert!(receipts.is_empty());
 }
