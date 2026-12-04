@@ -791,7 +791,15 @@ impl AppRuntime {
         let entries = if resolved.kind == VolumeKind::Local
             && !self.is_virtual_display_path(&dir.display_path)
         {
-            let mut read_dir = tokio::fs::read_dir(&dir.display_path)
+            // Objects created by LocalFsAdapter::mkdir have root-relative display paths;
+            // native listings carry absolute paths. Resolve either form before reading.
+            let display_path = Path::new(&dir.display_path);
+            let directory_path = if display_path.is_absolute() {
+                display_path.to_path_buf()
+            } else {
+                resolved.root_path.join(display_path)
+            };
+            let mut read_dir = tokio::fs::read_dir(&directory_path)
                 .await
                 .map_err(|error| error.to_string())?;
             let mut entries = Vec::new();
@@ -1139,6 +1147,29 @@ mod tests {
         assert_eq!(fs::read(&src_path).expect("read source"), b"source");
         assert_eq!(fs::read(&dst_path).expect("read destination"), b"existing");
     }
+    #[tokio::test]
+    async fn local_created_directory_listing_resolves_root_relative_display_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
+        let path = temp.path().join("created");
+        let resolved = runtime.resolve_backend(&path);
+        let object = runtime
+            .create_directory_if_missing(&resolved, &path, &runtime.backend_error_guidance())
+            .await
+            .unwrap()
+            .expect("directory created");
+        assert!(Path::new(&object.display_path).is_relative());
+        fs::write(path.join("child.txt"), b"child").unwrap();
+
+        let children = runtime
+            .list_directory_children(&object, &resolved)
+            .await
+            .unwrap();
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].name, "child.txt");
+        assert_eq!(fs::read(path.join("child.txt")).unwrap(), b"child");
+    }
+
     #[test]
     fn drive_separator_names_are_preserved_for_dnd_and_recursive_transfer() {
         use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef, StableId};
