@@ -42,6 +42,8 @@ enum ReadFault {
 struct DriveState {
     source: File,
     target: File,
+    created_files: Vec<File>,
+    next_created_id: u64,
     writes: usize,
     write_fault: WriteFault,
     target_read_fault: Option<ReadFault>,
@@ -118,6 +120,15 @@ impl BackendAdapter for MemoryDrive {
                 is_symlink: false,
                 is_inaccessible: false,
             }));
+            entries.extend(drive.created_files.iter().map(|file| {
+                ListedEntry::NameOnly(EntryNameOnly {
+                    object_ref: file.object.clone(),
+                    name: file.object.display_path.clone(),
+                    is_dir: false,
+                    is_symlink: false,
+                    is_inaccessible: false,
+                })
+            }));
         }
         Ok(ListPage {
             entries,
@@ -135,24 +146,33 @@ impl BackendAdapter for MemoryDrive {
         level: MetadataLevel,
     ) -> Result<MetadataResult, BackendError> {
         let drive = lock(&self.0);
+        let is_root = object.key.stable_id.0 == "root";
         let is_source =
             drive.source_exists && object.key.stable_id == drive.source.object.key.stable_id;
         let is_target = object.key.stable_id == drive.target.object.key.stable_id;
+        let created = drive
+            .created_files
+            .iter()
+            .find(|file| file.object.key.stable_id == object.key.stable_id);
         if is_source && drive.source_stat_unknown {
             return Err(BackendError::Network(NetworkErrorDetail {
                 message: "synthetic source identity probe timeout".into(),
                 is_timeout: true,
             }));
         }
-        if !is_source && !is_target {
+        if !is_root && !is_source && !is_target && created.is_none() {
             return Err(BackendError::NotFound {
                 object: object.clone(),
             });
         }
-        let size = if is_source {
+        let size = if is_root {
+            None
+        } else if is_source {
             drive.source_metadata_size
-        } else {
+        } else if is_target {
             Some(drive.target.bytes.len() as u64)
+        } else {
+            created.map(|file| file.bytes.len() as u64)
         };
         let content_type = if is_source {
             drive.source_content_type.clone()
@@ -161,7 +181,7 @@ impl BackendAdapter for MemoryDrive {
         };
         Ok(MetadataResult {
             level,
-            is_dir: false,
+            is_dir: is_root,
             size,
             mtime: None,
             ctime: None,
@@ -180,7 +200,11 @@ impl BackendAdapter for MemoryDrive {
         let is_source =
             drive.source_exists && object.key.stable_id == drive.source.object.key.stable_id;
         let is_target = object.key.stable_id == drive.target.object.key.stable_id;
-        if !is_source && !is_target {
+        let created_index = drive
+            .created_files
+            .iter()
+            .position(|file| file.object.key.stable_id == object.key.stable_id);
+        if !is_source && !is_target && created_index.is_none() {
             return Err(BackendError::NotFound {
                 object: object.clone(),
             });
@@ -212,8 +236,12 @@ impl BackendAdapter for MemoryDrive {
         }
         let mut bytes = if is_source {
             drive.source.bytes.clone()
-        } else {
+        } else if is_target {
             drive.target.bytes.clone()
+        } else {
+            drive.created_files[created_index.expect("created file index")]
+                .bytes
+                .clone()
         };
         let mut length = if is_source {
             drive.source_read_length
@@ -238,6 +266,9 @@ impl BackendAdapter for MemoryDrive {
 
     async fn get_stable_id(&self, object: &ObjectRef) -> Result<StableId, BackendError> {
         let drive = lock(&self.0);
+        if object.key.stable_id.0 == "root" {
+            return Ok(StableId("root".into()));
+        }
         if drive.source_exists
             && object.display_path == drive.source.object.display_path
             && object.key.stable_id.0.starts_with("pending:")
@@ -249,6 +280,13 @@ impl BackendAdapter for MemoryDrive {
         }
         if object.key.stable_id == drive.target.object.key.stable_id {
             return Ok(drive.target.object.key.stable_id.clone());
+        }
+        if let Some(file) = drive.created_files.iter().find(|file| {
+            file.object.key.stable_id == object.key.stable_id
+                || (object.key.stable_id.0.starts_with("pending:")
+                    && file.object.display_path == object.display_path)
+        }) {
+            return Ok(file.object.key.stable_id.clone());
         }
         Err(BackendError::NotFound {
             object: object.clone(),
@@ -304,6 +342,30 @@ impl BackendAdapter for MemoryDrive {
                     kind: OperationKind::Copy,
                 },
                 stable_id: Some(new_id),
+            });
+        }
+        if target.key.stable_id.0.starts_with("pending:") {
+            assert!(matches!(policy, ConflictResolution::Fail));
+            let mut drive = lock(&self.0);
+            drive.writes += 1;
+            drive.next_created_id += 1;
+            let object = ObjectRef {
+                key: ObjectKey {
+                    backend_id: target.key.backend_id.clone(),
+                    stable_id: StableId(format!("created-id-{}", drive.next_created_id)),
+                },
+                parent_stable_id: target.parent_stable_id.clone(),
+                display_path: target.display_path.clone(),
+                local_path_is_lossy: false,
+            };
+            let id = object.key.stable_id.clone();
+            drive.created_files.push(File { object, bytes });
+            return Ok(WriteOutcome {
+                ticket: OperationTicket {
+                    id: TicketId(drive.writes as u64),
+                    kind: OperationKind::Copy,
+                },
+                stable_id: Some(id),
             });
         }
         assert!(matches!(policy, ConflictResolution::Overwrite));
@@ -379,8 +441,25 @@ impl BackendAdapter for MemoryDrive {
     async fn delete(
         &self,
         object: &ObjectRef,
-        _: DeleteMode,
+        mode: DeleteMode,
     ) -> Result<OperationTicket, BackendError> {
+        if matches!(mode, DeleteMode::Trash) {
+            let mut drive = lock(&self.0);
+            if let Some(index) = drive
+                .created_files
+                .iter()
+                .position(|file| file.object.key.stable_id == object.key.stable_id)
+            {
+                drive.created_files.remove(index);
+                return Ok(OperationTicket {
+                    id: TicketId(999),
+                    kind: OperationKind::Delete,
+                });
+            }
+            return Err(BackendError::NotFound {
+                object: object.clone(),
+            });
+        }
         let (ticket, after_commit) = {
             let mut drive = lock(&self.0);
             if object.key.stable_id != drive.source.object.key.stable_id {
@@ -442,6 +521,7 @@ impl BackendAdapter for MemoryDrive {
     fn capabilities(&self) -> CapabilitySet {
         let supports = lock(&self.0).supports_delete;
         CapabilitySet {
+            can_trash: true,
             can_permanently_delete: supports,
             ..CapabilitySet::default()
         }
@@ -499,6 +579,8 @@ impl Fixture {
         let drive = Arc::new(MemoryDrive(Mutex::new(DriveState {
             source: source_file,
             target: target_file,
+            created_files: Vec::new(),
+            next_created_id: 0,
             writes: 0,
             write_fault: WriteFault::None,
             target_read_fault: None,
@@ -657,6 +739,67 @@ impl Fixture {
             .unwrap()
             .saved()
     }
+}
+
+#[tokio::test]
+async fn directory_move_rolls_back_new_drive_children_after_later_overwrite_failure() {
+    let fixture = Fixture::new();
+    let source = tempfile::tempdir().unwrap();
+    std::fs::write(source.path().join("a-new.bin"), b"new child").unwrap();
+    std::fs::write(source.path().join("b-overwrite.bin"), b"replacement").unwrap();
+    {
+        let mut drive = lock(&fixture.drive.0);
+        drive.target.object.display_path = "b-overwrite.bin".into();
+        drive.write_fault = WriteFault::BeforeCommit;
+    }
+    let job_id = JobId(9_101_000);
+    fixture
+        .runtime
+        .job_manager
+        .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
+    let source_path = source.path().to_string_lossy().into_owned();
+    let source_ref = ObjectRef {
+        key: ObjectKey {
+            backend_id: BackendId("local".into()),
+            stable_id: StableId(source_path.clone()),
+        },
+        parent_stable_id: None,
+        display_path: source_path,
+        local_path_is_lossy: false,
+    };
+    let destination = virtual_root_path(&fixture.target.key.backend_id);
+    let result = Arc::clone(&fixture.runtime)
+        .apply_pending_item(
+            job_id.clone(),
+            0,
+            PendingFileItem {
+                source: source_ref,
+                destination_path: destination.to_string_lossy().into_owned(),
+                installed_path: None,
+                undoable: false,
+            },
+            true,
+            ConflictResolution::Overwrite,
+            0,
+        )
+        .await;
+    assert!(result.is_err());
+    assert_eq!(
+        std::fs::read(source.path().join("a-new.bin")).unwrap(),
+        b"new child"
+    );
+    assert_eq!(
+        std::fs::read(source.path().join("b-overwrite.bin")).unwrap(),
+        b"replacement"
+    );
+    let drive = lock(&fixture.drive.0);
+    assert!(drive.created_files.is_empty());
+    assert_eq!(
+        drive.target.object.key.stable_id,
+        StableId("target-id".into())
+    );
+    assert_eq!(drive.target.bytes, BEFORE);
+    fixture.runtime.cancel_job(&job_id);
 }
 
 #[tokio::test]

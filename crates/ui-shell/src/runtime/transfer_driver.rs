@@ -43,6 +43,7 @@ struct TransferExecutionContext<'a> {
     is_move: bool,
     drive_target: Option<&'a ObjectRef>,
     overwrites: &'a Mutex<Vec<crate::undo::UndoItem>>,
+    created_drive_objects: &'a Mutex<Vec<CreatedDriveObject>>,
     progress_tx: &'a watch::Sender<ProgressInfo>,
     control: &'a TransferControl,
     evidence: &'a DestinationWriteEvidence,
@@ -112,6 +113,22 @@ impl DestinationWriteEvidence {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
+    }
+}
+
+struct CreatedDriveObject {
+    object: ObjectRef,
+    is_directory: bool,
+}
+
+fn with_rollback_error(error: String, failures: Vec<String>) -> String {
+    if failures.is_empty() {
+        error
+    } else {
+        format!(
+            "{error}; Drive rollback incomplete: {}",
+            failures.join("; ")
+        )
     }
 }
 
@@ -409,6 +426,7 @@ impl AppRuntime {
         let guidance = self.backend_error_guidance();
         async move {
             let overwrites = Mutex::new(Vec::new());
+            let created_drive_objects = Mutex::new(Vec::new());
             let result = self
                 .clone()
                 .apply_pending_item_inner(
@@ -421,6 +439,7 @@ impl AppRuntime {
                     dispatch_generation,
                     &guidance,
                     &overwrites,
+                    &created_drive_objects,
                 )
                 .await;
             // An admitted dispatch keeps its canceled control even after the job resumes.
@@ -452,6 +471,7 @@ impl AppRuntime {
         dispatch_generation: u64,
         guidance: &BackendErrorGuidance,
         overwrites: &Mutex<Vec<crate::undo::UndoItem>>,
+        created_drive_objects: &Mutex<Vec<CreatedDriveObject>>,
     ) -> Result<TransferItemOutcome, TransferFailure> {
         let (item, drive_target) = item;
         #[cfg(test)]
@@ -511,6 +531,7 @@ impl AppRuntime {
             is_move,
             drive_target: drive_target.as_ref(),
             overwrites,
+            created_drive_objects,
             progress_tx: &progress_tx,
             control,
             evidence: &evidence,
@@ -778,6 +799,7 @@ impl AppRuntime {
                 is_move: context.is_move,
                 drive_target: None,
                 overwrites: context.overwrites,
+                created_drive_objects: context.created_drive_objects,
                 progress_tx: context.progress_tx,
                 control,
                 evidence: context.evidence,
@@ -825,9 +847,28 @@ impl AppRuntime {
                 });
             }
 
+            let children = self.list_directory_children(source, &src_resolved).await?;
+            let is_drive_destination = dst_resolved.backend_id.0.starts_with("google-drive:");
+            let created_checkpoint = context
+                .created_drive_objects
+                .lock()
+                .expect("created Drive objects")
+                .len();
+            let overwrite_checkpoint = context.overwrites.lock().expect("overwrite receipts").len();
             let created = self
                 .create_directory_if_missing(&dst_resolved, destination, context.guidance)
                 .await?;
+            if created && is_drive_destination {
+                let object = self.object_ref_for_path(destination, &dst_resolved)?;
+                context
+                    .created_drive_objects
+                    .lock()
+                    .expect("created Drive objects")
+                    .push(CreatedDriveObject {
+                        object,
+                        is_directory: true,
+                    });
+            }
             // Only a directory this copy created takes the source's time; merging into an
             // existing directory leaves that directory's metadata to the file system.
             let source_mtime = match (created, self.source_object_ref(source, &src_resolved)) {
@@ -842,13 +883,40 @@ impl AppRuntime {
 
             let mut total_bytes = 0u64;
             let mut all_children_applied = true;
-            for child in self.list_directory_children(source, &src_resolved).await? {
-                child
-                    .object_ref
-                    .ensure_operable()
-                    .map_err(|error| error.to_string())?;
+            for child in children {
+                if let Err(error) = child.object_ref.ensure_operable() {
+                    let rollback = self
+                        .rollback_drive_directory(
+                            context,
+                            &dst_resolved,
+                            created_checkpoint,
+                            overwrite_checkpoint,
+                        )
+                        .await;
+                    return Err(with_rollback_error(error.to_string(), rollback));
+                }
                 let child_dst = destination.join(&child.name);
                 let child_dst_string = child_dst.to_string_lossy().to_string();
+                let existed_before = if is_drive_destination {
+                    match self.path_exists(&child_dst, context.guidance).await {
+                        Ok(exists) => exists,
+                        Err(error) => {
+                            let rollback = self
+                                .rollback_drive_directory(
+                                    context,
+                                    &dst_resolved,
+                                    created_checkpoint,
+                                    overwrite_checkpoint,
+                                )
+                                .await;
+                            return Err(with_rollback_error(error, rollback));
+                        }
+                    }
+                } else {
+                    true
+                };
+                let child_overwrite_checkpoint =
+                    context.overwrites.lock().expect("overwrite receipts").len();
                 let outcome = self
                     .transfer_path(
                         &child_context,
@@ -859,7 +927,66 @@ impl AppRuntime {
                             resolution: resolution.clone(),
                         },
                     )
-                    .await?;
+                    .await;
+                let outcome = match outcome {
+                    Ok(outcome) => outcome,
+                    Err(error) if is_drive_destination => {
+                        let rollback = self
+                            .rollback_drive_directory(
+                                context,
+                                &dst_resolved,
+                                created_checkpoint,
+                                overwrite_checkpoint,
+                            )
+                            .await;
+                        return Err(with_rollback_error(error, rollback));
+                    }
+                    Err(error) => return Err(error),
+                };
+                let has_overwrite_receipt =
+                    context.overwrites.lock().expect("overwrite receipts").len()
+                        > child_overwrite_checkpoint;
+                if is_drive_destination
+                    && !existed_before
+                    && !child.is_dir
+                    && !has_overwrite_receipt
+                {
+                    match self.object_ref_for_path(&child_dst, &dst_resolved) {
+                        Ok(object) if !object.key.stable_id.0.starts_with("pending:") => context
+                            .created_drive_objects
+                            .lock()
+                            .expect("created Drive objects")
+                            .push(CreatedDriveObject {
+                                object,
+                                is_directory: false,
+                            }),
+                        Ok(_) => {
+                            let rollback = self
+                                .rollback_drive_directory(
+                                    context,
+                                    &dst_resolved,
+                                    created_checkpoint,
+                                    overwrite_checkpoint,
+                                )
+                                .await;
+                            return Err(with_rollback_error(
+                                "exact Drive child identity unavailable for rollback".into(),
+                                rollback,
+                            ));
+                        }
+                        Err(error) => {
+                            let rollback = self
+                                .rollback_drive_directory(
+                                    context,
+                                    &dst_resolved,
+                                    created_checkpoint,
+                                    overwrite_checkpoint,
+                                )
+                                .await;
+                            return Err(with_rollback_error(error, rollback));
+                        }
+                    }
+                }
                 total_bytes += outcome.bytes_completed;
                 all_children_applied &= outcome.applied;
             }
@@ -873,7 +1000,10 @@ impl AppRuntime {
             if is_move {
                 let dst_ref = self.object_ref_for_path(destination, &dst_resolved)?;
                 verify_before_move_delete(control, async {
-                    if src_resolved.kind == VolumeKind::Local
+                    if is_drive_destination {
+                        // Each leaf transfer verifies its own postimage. Re-listing the source
+                        // tree is invalid after Drive Move-overwrites have deleted moved leaves.
+                    } else if src_resolved.kind == VolumeKind::Local
                         && dst_resolved.kind == VolumeKind::Local
                         && !self.is_virtual_display_path(&source.display_path)
                         && !self.is_virtual_display_path(destination.to_string_lossy().as_ref())
@@ -906,6 +1036,103 @@ impl AppRuntime {
                 undoable: created && all_children_applied,
             })
         })
+    }
+
+    async fn rollback_drive_directory(
+        &self,
+        context: &TransferExecutionContext<'_>,
+        destination: &ResolvedBackend,
+        created_checkpoint: usize,
+        overwrite_checkpoint: usize,
+    ) -> Vec<String> {
+        let receipts = context
+            .overwrites
+            .lock()
+            .expect("overwrite receipts")
+            .get(overwrite_checkpoint..)
+            .unwrap_or_default()
+            .to_vec();
+        let mut failed_receipts = Vec::new();
+        let mut failures = Vec::new();
+        for receipt in receipts.iter().rev() {
+            if let Err(error) = self.replay_drive_overwrite(receipt, true).await {
+                failures.push(format!("overwrite rollback failed: {error}"));
+                failed_receipts.push(receipt.clone());
+            }
+        }
+        {
+            let mut all = context.overwrites.lock().expect("overwrite receipts");
+            all.truncate(overwrite_checkpoint);
+            all.extend(failed_receipts.into_iter().rev());
+        }
+
+        let created = {
+            let mut all = context
+                .created_drive_objects
+                .lock()
+                .expect("created Drive objects");
+            let checkpoint = created_checkpoint.min(all.len());
+            all.split_off(checkpoint)
+        };
+        let mut failed_objects = Vec::new();
+        for is_directory in [false, true] {
+            for entry in created
+                .iter()
+                .rev()
+                .filter(|entry| entry.is_directory == is_directory)
+            {
+                if is_directory {
+                    match self
+                        .list_directory_children(&entry.object, destination)
+                        .await
+                    {
+                        Ok(children) if children.is_empty() => {}
+                        Ok(_) => {
+                            failures.push(format!(
+                                "created Drive directory was not empty during rollback: {}",
+                                entry.object.display_path
+                            ));
+                            failed_objects.push(CreatedDriveObject {
+                                object: entry.object.clone(),
+                                is_directory: true,
+                            });
+                            continue;
+                        }
+                        Err(error) => {
+                            failures.push(format!(
+                                "could not establish Drive directory emptiness: {error}"
+                            ));
+                            failed_objects.push(CreatedDriveObject {
+                                object: entry.object.clone(),
+                                is_directory: true,
+                            });
+                            continue;
+                        }
+                    }
+                }
+                if let Err(error) = destination
+                    .adapter
+                    .delete(&entry.object, DeleteMode::Trash)
+                    .await
+                {
+                    failures.push(format!("could not trash created Drive object: {error}"));
+                    failed_objects.push(CreatedDriveObject {
+                        object: entry.object.clone(),
+                        is_directory: entry.is_directory,
+                    });
+                }
+            }
+        }
+        if !failed_objects.is_empty() {
+            let mut all = context
+                .created_drive_objects
+                .lock()
+                .expect("created Drive objects");
+            let checkpoint = created_checkpoint.min(all.len());
+            all.truncate(checkpoint);
+            all.extend(failed_objects);
+        }
+        failures
     }
 
     async fn transfer_file(
