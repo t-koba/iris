@@ -348,29 +348,9 @@ impl AppRuntime {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
 
-        let matched = registered_backends
-            .iter()
-            .filter_map(|backend| {
-                let name;
-                let prefix = if is_shared_drive_backend_id(&backend.backend_id) {
-                    name = shared_drive_display_name(&backend.display_name);
-                    name.as_str()
-                } else {
-                    backend.display_name.as_str()
-                };
-                if input == prefix {
-                    Some((backend.backend_id.clone(), prefix.len()))
-                } else {
-                    input
-                        .strip_prefix(prefix)
-                        .filter(|rest| rest.starts_with('/'))
-                        .map(|_| (backend.backend_id.clone(), prefix.len()))
-                }
-            })
-            .max_by_key(|(_, prefix_len)| *prefix_len)?;
-
-        let relative = input[matched.1..].trim_start_matches('/');
-        Some(self.absolute_display_path(&matched.0, &normalize_relative_display_path(relative)))
+        let (backend_id, prefix_len) = matching_display_backend(&registered_backends, input)?;
+        let relative = input[prefix_len..].trim_start_matches('/');
+        Some(self.absolute_display_path(&backend_id, &normalize_relative_display_path(relative)))
     }
 
     pub(super) fn parse_virtual_path(&self, path: &Path) -> Option<(BackendId, String)> {
@@ -430,10 +410,84 @@ impl AppRuntime {
     }
 }
 
+fn matching_display_backend(
+    backends: &[RegisteredBackend],
+    input: &str,
+) -> Option<(BackendId, usize)> {
+    let mut best: Option<(BackendId, usize, bool)> = None;
+    for backend in backends {
+        let name;
+        let prefix = if is_shared_drive_backend_id(&backend.backend_id) {
+            name = shared_drive_display_name(&backend.display_name);
+            name.as_str()
+        } else {
+            backend.display_name.as_str()
+        };
+        if input != prefix
+            && !input
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            continue;
+        }
+        match &mut best {
+            Some((_, length, ambiguous)) if prefix.len() == *length => *ambiguous = true,
+            Some((id, length, ambiguous)) if prefix.len() > *length => {
+                *id = backend.backend_id.clone();
+                *length = prefix.len();
+                *ambiguous = false;
+            }
+            None => best = Some((backend.backend_id.clone(), prefix.len(), false)),
+            _ => {}
+        }
+    }
+    let (backend_id, length, ambiguous) = best?;
+    (!ambiguous).then_some((backend_id, length))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    fn named_backend(backend_id: &str, display_name: &str) -> RegisteredBackend {
+        let backend_id = BackendId(backend_id.to_owned());
+        RegisteredBackend {
+            root_path: virtual_root_path(&backend_id),
+            backend_id,
+            kind: VolumeKind::OtherNetwork,
+            root_stable_id: StableId("root".into()),
+            display_name: display_name.to_owned(),
+            drive_oauth: None,
+            drive_token_revoker: None,
+        }
+    }
+
+    #[test]
+    fn named_virtual_paths_fail_closed_when_best_prefix_is_ambiguous() {
+        let label = shared_drive_display_name("Team account");
+        let first = named_backend(
+            "google-drive-shared:0123456789abcdef0123456789abcdef",
+            "Team account",
+        );
+        let second = named_backend(
+            "google-drive-shared:fedcba9876543210fedcba9876543210",
+            "Team account",
+        );
+        assert_eq!(
+            matching_display_backend(&[first.clone(), second.clone()], &label),
+            None
+        );
+        assert_eq!(
+            matching_display_backend(&[first.clone()], &format!("{label}/Shared folder")),
+            Some((first.backend_id.clone(), label.len()))
+        );
+
+        assert_eq!(
+            matching_display_backend(&[first, second], &format!("{label}/Shared folder")),
+            None
+        );
+    }
 
     /// A file to drag and a destination folder on the same file system.
     fn drag_fixture() -> (tempfile::TempDir, ObjectRef, std::path::PathBuf) {
