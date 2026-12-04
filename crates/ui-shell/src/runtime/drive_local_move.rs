@@ -484,6 +484,10 @@ impl Change {
         state: &mut Replay,
         guidance: &BackendErrorGuidance,
     ) -> Result<(), String> {
+        state
+            .source
+            .check_revision_valid()
+            .map_err(|error| guidance.format_backend(error))?;
         let staged = self.stage.join("file");
         if !matches!(state.local, Local::Installed) {
             self.check_vacant().await?;
@@ -492,6 +496,10 @@ impl Change {
             drive
                 .set_move_source_trashed(&mut state.source, false)
                 .await
+                .map_err(|error| guidance.format_backend(error))?;
+            state
+                .source
+                .check_revision_valid()
                 .map_err(|error| guidance.format_backend(error))?;
             if let Local::Trashed(receipt) = &state.local {
                 if absent(&staged).await? {

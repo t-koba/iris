@@ -2062,12 +2062,23 @@ impl DriveRelayFixture {
     }
 
     async fn download_patch(&self, version: u64, trashed: bool) {
+        self.download_patch_response(trashed, &download_metadata(version, trashed))
+            .await;
+    }
+
+    async fn download_patch_response(&self, trashed: bool, response: &serde_json::Value) {
+        // Pin the whole query: compensation must never add or remove a parent.
+        let fields = "id,name,mimeType,parents,size,driveId,trashed,explicitlyTrashed,headRevisionId,version";
+        let route = format!(
+            "{DRIVE_LOCAL_SOURCE}?fields={}&supportsAllDrives=true",
+            fields.replace(',', "%2C")
+        );
         let body = drive_exchange(
             &self.listener,
             "PATCH",
-            DRIVE_LOCAL_SOURCE,
+            &route,
             "",
-            download_metadata(version, trashed).to_string().as_bytes(),
+            response.to_string().as_bytes(),
         )
         .await;
         assert_eq!(
@@ -2104,6 +2115,69 @@ async fn drive_to_local_move_preserves_destination_on_racing_drive_trash() {
     .await;
     assert!(result.is_err());
     assert_eq!(receipts.len(), 1);
+    assert_eq!(std::fs::read(f.download_path()).unwrap(), DRIVE_PAYLOAD);
+}
+
+#[tokio::test]
+async fn drive_to_local_move_compensates_trash_of_newer_revision() {
+    let f = DriveRelayFixture::new().await;
+    let mut newer = download_metadata(3, true);
+    newer["headRevisionId"] = serde_json::json!("revision-b");
+    newer["size"] = serde_json::json!((DRIVE_PAYLOAD.len() + 1).to_string());
+    let ((result, receipts), ()) = bounded_download(async {
+        tokio::join!(f.download_move(f.download_source()), async {
+            f.serve_download_copy().await;
+            f.download_metadata(1, false).await;
+            f.download_patch_response(true, &newer).await;
+            f.get(DRIVE_LOCAL_SOURCE, &newer.to_string()).await;
+            newer["version"] = serde_json::json!("4");
+            newer["trashed"] = serde_json::json!(false);
+            newer["explicitlyTrashed"] = serde_json::json!(false);
+            f.download_patch_response(false, &newer).await;
+        })
+    })
+    .await;
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(f.download_path()).unwrap(), DRIVE_PAYLOAD);
+    assert_eq!(receipts.len(), 1);
+    let receipt = receipts[0].drive_local_move.as_ref().unwrap();
+    let guidance = f.runtime.backend_error_guidance();
+    // There is no server response scripted for Redo: it must not even try Drive.
+    assert!(
+        bounded_download(f.runtime.replay_drive_local_move(receipt, false, &guidance))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn drive_to_local_move_does_not_reattach_newer_trashed_revision() {
+    let f = DriveRelayFixture::new().await;
+    let mut newer = download_metadata(3, true);
+    newer["headRevisionId"] = serde_json::json!("revision-b");
+    newer["size"] = serde_json::json!((DRIVE_PAYLOAD.len() + 1).to_string());
+    newer["parents"] = serde_json::json!([]);
+    let ((result, receipts), ()) = bounded_download(async {
+        tokio::join!(f.download_move(f.download_source()), async {
+            f.serve_download_copy().await;
+            f.download_metadata(1, false).await;
+            f.download_patch_response(true, &newer).await;
+            f.get(DRIVE_LOCAL_SOURCE, &newer.to_string()).await;
+        })
+    })
+    .await;
+    assert!(result.is_err());
+    let receipt = receipts[0].drive_local_move.as_ref().unwrap();
+    let guidance = f.runtime.backend_error_guidance();
+    let newer = newer.to_string();
+    let (undo, ()) = bounded_download(async {
+        tokio::join!(
+            f.runtime.replay_drive_local_move(receipt, true, &guidance),
+            f.get(DRIVE_LOCAL_SOURCE, &newer),
+        )
+    })
+    .await;
+    assert!(undo.is_err());
     assert_eq!(std::fs::read(f.download_path()).unwrap(), DRIVE_PAYLOAD);
 }
 
