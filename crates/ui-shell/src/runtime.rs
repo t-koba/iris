@@ -15,6 +15,7 @@ mod transfer_verify;
 
 use backend_lifecycle::google_drive::{DriveAccount, DriveSecretStore, DriveTokenRevoker};
 pub(crate) use fileops_dispatch::local_list_entry;
+pub use fileops_dispatch::CreatedFolder;
 pub use thumbnail_bridge::ThumbnailGenerationError;
 #[cfg(test)]
 pub(crate) use transfer_driver::tests::{
@@ -879,7 +880,7 @@ fn is_shared_drive_backend_id(id: &BackendId) -> bool {
     id.0.starts_with(SHARED_DRIVE_PREFIX)
 }
 
-fn is_google_drive_backend_id(id: &BackendId) -> bool {
+pub(crate) fn is_google_drive_backend_id(id: &BackendId) -> bool {
     id.0.starts_with(GOOGLE_DRIVE_PREFIX) || is_shared_drive_backend_id(id)
 }
 

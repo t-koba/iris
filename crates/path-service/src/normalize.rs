@@ -63,10 +63,15 @@ pub enum FileNameProblem {
 
 /// Checks a single file or folder name (not a path) before it is created or renamed to.
 pub fn file_name_problem(name: &str) -> Option<FileNameProblem> {
+    file_name_problem_with_slash(name, false)
+}
+
+/// Allows a slash only for callers that encode it as part of a virtual name.
+pub fn file_name_problem_with_slash(name: &str, allow_slash: bool) -> Option<FileNameProblem> {
     if name.trim().is_empty() {
         return Some(FileNameProblem::Empty);
     }
-    if name.contains(['/', '\\']) {
+    if name.contains('\\') || (!allow_slash && name.contains('/')) {
         return Some(FileNameProblem::PathSeparator);
     }
     if name == "." || name == ".." {

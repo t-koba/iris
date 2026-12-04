@@ -3,6 +3,12 @@ use iris_backends::localfs::adapter::metadata_result;
 use iris_backends::localfs::stable_id::get_stable_id_from_metadata;
 use iris_core_domain::types::list::ListEntry;
 
+#[derive(Clone, Debug)]
+pub enum CreatedFolder {
+    Path(PathBuf),
+    Drive(ObjectRef),
+}
+
 impl ResolvedBackend {
     pub(super) fn transfer_destination_path(
         &self,
@@ -73,35 +79,150 @@ impl AppRuntime {
         default_app::open_with_default_app(&local_path).map_err(|error| error.to_string())
     }
 
+    pub(crate) fn create_folder_name_error(
+        &self,
+        directory_path: &str,
+        name: &str,
+    ) -> Option<String> {
+        let allow_slash = self
+            .parse_virtual_display_path(directory_path)
+            .is_some_and(|(id, _)| {
+                is_google_drive_backend_id(&id)
+                    && self.resolve_backend(Path::new(directory_path)).backend_id == id
+            });
+        crate::format::folder_name_error(name, allow_slash)
+    }
+
     pub(crate) async fn create_folder(
         &self,
         directory_path: &str,
         name: &str,
         guidance: &BackendErrorGuidance,
-    ) -> Result<(), String> {
+    ) -> Result<CreatedFolder, String> {
         let parent_path = Path::new(directory_path);
         let resolved = self.resolve_backend(parent_path);
-        let created_path = parent_path.join(name);
-        if resolved.kind == VolumeKind::Local && !self.is_virtual_display_path(directory_path) {
-            tokio::fs::create_dir(&created_path)
+        let virtual_backend = self
+            .parse_virtual_display_path(directory_path)
+            .map(|(id, _)| id);
+        let allow_slash = virtual_backend.as_ref() == Some(&resolved.backend_id)
+            && is_google_drive_backend_id(&resolved.backend_id);
+        if let Some(error) = crate::format::folder_name_error(name, allow_slash) {
+            return Err(error);
+        }
+        let virtual_path = virtual_backend.is_some();
+        if virtual_path && virtual_backend.as_ref() != Some(&resolved.backend_id) {
+            return Err("Folder backend is no longer connected".into());
+        }
+        if resolved.kind == VolumeKind::Local && !virtual_path {
+            let path = parent_path.join(name);
+            tokio::fs::create_dir(&path)
                 .await
                 .map_err(|error| error.to_string())?;
-            let created_display_path = created_path.to_string_lossy();
-            self.clear_negative_path(&resolved.backend_id, &created_display_path);
+            self.clear_negative_path(&resolved.backend_id, &path.to_string_lossy());
             self.clear_negative_path(&resolved.backend_id, directory_path);
-            return Ok(());
+            return Ok(CreatedFolder::Path(path));
         }
 
-        let parent = self.object_ref_for_display_path(parent_path, true)?;
-        resolved
+        let parent = self.object_ref_for_path(parent_path, &resolved)?;
+        self.create_backend_folder(&resolved, &parent, directory_path, name, guidance)
+            .await
+    }
+
+    async fn create_backend_folder(
+        &self,
+        resolved: &ResolvedBackend,
+        parent: &ObjectRef,
+        directory_path: &str,
+        name: &str,
+        guidance: &BackendErrorGuidance,
+    ) -> Result<CreatedFolder, String> {
+        let mut created = resolved
             .adapter
-            .mkdir(&parent, name)
+            .mkdir(parent, name)
             .await
             .map_err(|error| guidance.format_backend(error))?;
-        let created_display_path = created_path.to_string_lossy();
-        self.clear_negative_path(&resolved.backend_id, &created_display_path);
+        let virtual_path = self.is_virtual_display_path(directory_path);
+        let path = if virtual_path {
+            self.absolute_display_path(&resolved.backend_id, &created.display_path)
+                .into()
+        } else {
+            resolved.root_path.join(&created.display_path)
+        };
+        self.clear_negative_path(&resolved.backend_id, &path.to_string_lossy());
         self.clear_negative_path(&resolved.backend_id, directory_path);
-        Ok(())
+        if virtual_path && is_google_drive_backend_id(&resolved.backend_id) {
+            self.remember_remote_destination_if_known(resolved, &created);
+            let _ = self
+                .catalog
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .invalidate_snapshots(&resolved.backend_id.0, [parent.key.stable_id.0.as_str()]);
+            created.display_path = path.to_string_lossy().into_owned();
+            return Ok(CreatedFolder::Drive(created));
+        }
+        Ok(CreatedFolder::Path(path))
+    }
+
+    pub(crate) async fn recreate_drive_folder(
+        &self,
+        previous: &ObjectRef,
+        guidance: &BackendErrorGuidance,
+    ) -> Result<CreatedFolder, String> {
+        let path = Path::new(&previous.display_path);
+        let parent_path = path.parent().ok_or("Missing Drive folder parent path")?;
+        let resolved = self.resolve_backend(parent_path);
+        let component = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("Missing Drive folder path component")?;
+        if resolved.backend_id != previous.key.backend_id
+            || !is_google_drive_backend_id(&resolved.backend_id)
+        {
+            return Err("Google Drive folder is no longer connected".into());
+        }
+        let parent = self.object_ref_for_path(parent_path, &resolved)?;
+        if previous.parent_stable_id.as_ref() != Some(&parent.key.stable_id) {
+            return Err("Google Drive folder parent has changed".into());
+        }
+        let name = resolved
+            .adapter
+            .decode_path_component(component)
+            .map_err(|error| guidance.format_backend(error))?;
+        if let Some(error) = crate::format::folder_name_error(&name, true) {
+            return Err(error);
+        }
+        self.create_backend_folder(
+            &resolved,
+            &parent,
+            &parent_path.to_string_lossy(),
+            &name,
+            guidance,
+        )
+        .await
+    }
+
+    pub(crate) async fn trash_empty_drive_folder(
+        &self,
+        folder: &ObjectRef,
+        guidance: &BackendErrorGuidance,
+    ) -> Result<(), String> {
+        if !is_google_drive_backend_id(&folder.key.backend_id) {
+            return Err("Not a Google Drive folder".into());
+        }
+        if !self
+            .list_directory_object(
+                folder,
+                true,
+                Some(1),
+                guidance,
+                remote_paths::EmptyListingCache::Bypass,
+            )
+            .await?
+            .is_empty()
+        {
+            return Err(format!("{} is not empty", folder.display_path));
+        }
+        self.delete_object(folder, true, guidance).await
     }
 
     pub(crate) async fn rename_object(
@@ -333,7 +454,12 @@ impl AppRuntime {
         let path = Path::new(&object.display_path);
         let resolved = self.resolve_backend(path);
         let object_ref = self.source_object_ref(object, &resolved)?;
-        if self.is_directory_object(object).await? && resolved.kind != VolumeKind::Local {
+        // Drive trashes a folder as one exact object; do not recurse into its children.
+        let drive_trash = is_google_drive_backend_id(&resolved.backend_id);
+        if !drive_trash
+            && self.is_directory_object(object).await?
+            && resolved.kind != VolumeKind::Local
+        {
             let mut cursor = None;
             loop {
                 let page = resolved
@@ -362,7 +488,7 @@ impl AppRuntime {
             .adapter
             .delete(
                 &object_ref,
-                if use_trash {
+                if use_trash || drive_trash {
                     DeleteMode::Trash
                 } else {
                     DeleteMode::Permanent

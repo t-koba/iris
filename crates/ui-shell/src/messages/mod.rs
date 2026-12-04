@@ -399,9 +399,8 @@ pub enum Message {
         failure_message: String,
     },
     CreateFolderCompleted {
-        path: PathBuf,
         failure_title: String,
-        result: Result<(), String>,
+        result: Result<crate::runtime::CreatedFolder, String>,
     },
     DeleteCompleted {
         trashed_items: Vec<crate::undo::UndoItem>,

@@ -1389,6 +1389,102 @@ async fn local_relay_move_overwrites_existing_drive_file_and_records_exact_move_
     .expect("loopback Drive Move overwrite completed");
 }
 
+#[tokio::test]
+async fn create_folder_with_slash_lists_one_encoded_component_and_undo_trashes_exact_id() {
+    use serde_json::json;
+
+    tokio::time::timeout(StdDuration::from_secs(10), async {
+        let drive = DriveRelayFixture::new().await;
+        let runtime = &drive.runtime;
+        let guidance = runtime.backend_error_guidance();
+        let name = "Sales/EMEA%";
+        let path = format!("{}/Sales%2FEMEA%25", drive.root);
+        let parent = drive.source.parent().unwrap().to_str().unwrap();
+        std::fs::create_dir(Path::new(parent).join("Sales")).unwrap();
+        assert!(runtime.create_folder(parent, name, &guidance).await.is_err());
+        assert!(!Path::new(parent).join(name).exists());
+        for invalid in ["", "  ", ".", "..", "a\\b", "a/\0b"] {
+            assert!(runtime.create_folder_name_error(&drive.root, invalid).is_some());
+        }
+        drive.seed_listing(None).await;
+        let backend = BackendId(ID.into());
+        let raw_path = format!("{}/{name}", drive.root);
+        for candidate in [&path, &raw_path] {
+            runtime.remember_negative_path(&backend, candidate, NegativeCacheKind::MissingPath);
+        }
+
+        let metadata = |id: &str, name: &str, trashed: bool| json!({
+            "id": id, "name": name, "mimeType": "application/vnd.google-apps.folder",
+            "parents": ["canonical-root"], "trashed": trashed,
+        });
+        let serve_create = async |id: &str| {
+            drive.get("/drive/v3/files/root", r#"{"id":"canonical-root","name":"My Drive","mimeType":"application/vnd.google-apps.folder"}"#).await;
+            drive.get(DRIVE_FILES, r#"{"files":[]}"#).await;
+            let body = drive_exchange(&drive.listener, "POST", DRIVE_FILES, "", metadata(id, name, false).to_string().as_bytes()).await;
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(), json!({
+                "name": name, "mimeType": "application/vnd.google-apps.folder", "parents": ["canonical-root"],
+            }));
+        };
+        let (created, ()) = tokio::join!(
+            runtime.create_folder(&drive.root, name, &guidance),
+            serve_create("slash-id"),
+        );
+        let CreatedFolder::Drive(created) = created.unwrap() else { panic!("missing Drive creation receipt") };
+        assert_eq!(created.display_path, path);
+        assert!(!runtime.negative_cache_contains(&backend, &path, NegativeCacheKind::MissingPath));
+        assert!(runtime.negative_cache_contains(&backend, &raw_path, NegativeCacheKind::MissingPath));
+        assert_eq!(created.key.stable_id.0, "slash-id");
+        assert!(!runtime.has_recent_complete_directory_snapshot(&ObjectKey {
+            backend_id: created.key.backend_id.clone(), stable_id: StableId("root".into()),
+        }));
+        // A concurrent Drive client can create a same-name sibling. A literal percent name is distinct, too.
+        let listing = json!({"files": [
+            metadata("slash-id", name, false),
+            metadata("sibling-id", name, false),
+            metadata("literal-id", "Sales%2FEMEA%", false),
+        ]}).to_string();
+        let (entries, ()) = tokio::join!(
+            runtime.read_directory_entries(&drive.root, true, None, &guidance),
+            drive.get(DRIVE_FILES, &listing),
+        );
+        let entries = entries.unwrap();
+        assert_eq!(entries.iter().filter(|entry| entry.name == name && entry.object_ref.display_path == path).count(), 2);
+        let literal = entries.iter().find(|entry| entry.object_ref.key.stable_id.0 == "literal-id").unwrap();
+        assert_eq!(literal.object_ref.display_path, format!("{}/Sales%252FEMEA%25", drive.root));
+
+        let nonempty = json!({"files": [DriveRelayFixture::file_metadata(0)]}).to_string();
+        let (undo, ()) = tokio::join!(
+            runtime.trash_empty_drive_folder(&created, &guidance),
+            drive.get(DRIVE_FILES, &nonempty),
+        );
+        assert!(undo.unwrap_err().contains("not empty"));
+        let serve_trash = async |id: &str| {
+            let body = drive_exchange(&drive.listener, "PATCH", &format!("/drive/v3/files/{id}"), "", metadata(id, name, true).to_string().as_bytes()).await;
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(), json!({"trashed": true}));
+        };
+        let (undo, ()) = tokio::join!(runtime.trash_empty_drive_folder(&created, &guidance), async {
+            drive.get(DRIVE_FILES, r#"{"files":[]}"#).await;
+            serve_trash("slash-id").await;
+        });
+        undo.unwrap();
+        let sibling = entries.into_iter().find(|entry| entry.object_ref.key.stable_id.0 == "sibling-id").unwrap();
+        let sibling = [sibling.object_ref];
+        let (deleted, ()) = tokio::join!(
+            runtime.delete_objects(&sibling, false, &guidance),
+            serve_trash("sibling-id"),
+        );
+        deleted.unwrap();
+
+        let (redone, ()) = tokio::join!(
+            runtime.recreate_drive_folder(&created, &guidance),
+            serve_create("redone-id"),
+        );
+        let CreatedFolder::Drive(redone) = redone.unwrap() else { panic!("missing Drive redo receipt") };
+        assert_eq!(redone.display_path, path);
+        assert_eq!(redone.key.stable_id.0, "redone-id");
+    }).await.expect("loopback folder operations completed");
+}
+
 async fn run_drive_create_move(response: RelayResponse) {
     tokio::time::timeout(StdDuration::from_secs(10), async {
         let drive = DriveRelayFixture::new().await;

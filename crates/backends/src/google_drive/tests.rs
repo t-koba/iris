@@ -2141,12 +2141,12 @@ async fn does_not_mutate_after_an_incomplete_ambiguous_or_cyclic_listing() {
 async fn creates_folder_with_metadata_only_and_checks_returned_identity() {
     let (adapter, listener) = adapter_loopback().await;
     let parent = object("parent-id", "display/parent");
-    let name = "new folder%";
+    let name = "new/folder%";
     for id in ["new-id", "root", "parent-id"] {
         let (result, ()) = bounded(adapter.mkdir(&parent, name), async {
             children(
                 &listener,
-                "'parent-id' in parents and trashed = false and name = 'new folder%'",
+                "'parent-id' in parents and trashed = false and name = 'new/folder%'",
                 None,
                 serde_json::json!({"files": []}),
             )
@@ -2166,7 +2166,7 @@ async fn creates_folder_with_metadata_only_and_checks_returned_identity() {
             let folder = result.unwrap();
             assert_eq!(folder.key.stable_id.0, id);
             assert_eq!(folder.parent_stable_id, Some(parent.key.stable_id.clone()));
-            assert_eq!(folder.display_path, "display/parent/new folder%25");
+            assert_eq!(folder.display_path, "display/parent/new%2Ffolder%25");
         } else {
             assert!(matches!(result, Err(BackendError::Internal(_))));
         }
@@ -2205,7 +2205,7 @@ async fn rejects_unknown_length_and_invalid_targets_without_network_or_reading()
         Some(Err(_))
     ));
     let parent = object("parent-id", "display parent");
-    for name in ["", ".", "..", "a/b", "x\0y"] {
+    for name in ["", ".", "..", "x/\0y"] {
         assert!(matches!(
             adapter.mkdir(&parent, name).now_or_never(),
             Some(Err(_))

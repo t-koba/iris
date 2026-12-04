@@ -35,13 +35,22 @@ pub fn truncate_with_ellipsis(input: &str, max_chars: usize) -> String {
 
 /// The message for a name that cannot be used for a file or folder, if any.
 pub fn file_name_error(name: &str) -> Option<String> {
+    iris_path_service::file_name_problem(name).map(name_problem_message)
+}
+
+pub(crate) fn folder_name_error(name: &str, allow_slash: bool) -> Option<String> {
+    iris_path_service::normalize::file_name_problem_with_slash(name, allow_slash)
+        .map(name_problem_message)
+}
+
+fn name_problem_message(problem: iris_path_service::FileNameProblem) -> String {
     use iris_path_service::FileNameProblem;
 
-    let key = match iris_path_service::file_name_problem(name)? {
+    let key = match problem {
         FileNameProblem::Empty => "rename-empty-error",
         FileNameProblem::PathSeparator => "rename-invalid-name-error",
         FileNameProblem::Reserved => "rename-reserved-name-error",
         FileNameProblem::InvalidCharacter => "rename-invalid-character-error",
     };
-    Some(crate::i18n::tr(key))
+    crate::i18n::tr(key)
 }

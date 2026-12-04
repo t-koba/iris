@@ -15,7 +15,7 @@ fn external_dnd_target(state: &AppState) -> Option<DndTarget> {
 }
 
 /// Re-reads the folder shown in `pane_index`, keeping the current listing on screen meanwhile.
-fn refresh_pane(state: &mut AppState, pane_index: usize) -> Task<Message> {
+pub(super) fn refresh_pane(state: &mut AppState, pane_index: usize) -> Task<Message> {
     let load_state = if state.pane(pane_index).entries.is_empty() {
         PaneLoadState::LoadingInitial
     } else {

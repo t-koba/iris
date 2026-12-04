@@ -100,7 +100,7 @@ fn view_with_dialog<'a>(
             ..
         } => dialogs::view_delete_dialog(target_names, *use_trash, *can_use_trash),
         DialogState::CreateFolder { input_value } => {
-            dialogs::view_create_folder_dialog(input_value)
+            dialogs::view_create_folder_dialog(input_value, &state.active_pane().current_path)
         }
         DialogState::Error { title, message } => dialogs::view_error_dialog(title, message),
         DialogState::Conflict {

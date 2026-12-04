@@ -110,6 +110,7 @@ delete-preview-more = { $items } / 他 { $count } 項目
 delete-permanent-warning = この操作は取り消せません。
 delete-trash-checkbox = ごみ箱に移動して削除（推奨）
 delete-trash-unavailable = この保存先はごみ箱削除に非対応のため、完全削除になります。
+delete-drive-trash-automatic = Google Drive の項目は Google Drive のゴミ箱に移動されます。
 create-folder-title = 新規フォルダ
 create-folder-name-label = フォルダ名:
 create-folder-placeholder = 新規フォルダ

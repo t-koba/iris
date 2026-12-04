@@ -5,15 +5,15 @@ use super::update;
 use crate::i18n::{capture_locale, tr, tr_with_locale, LocaleSnapshot};
 use crate::messages::{Message, PaneMessage, SidebarMessage};
 use crate::runtime::{
-    app_runtime, BackendErrorGuidance, TransferFailure, TransferWriteOutcome,
-    STALE_TRANSFER_DISPATCH,
+    app_runtime, is_google_drive_backend_id, BackendErrorGuidance, CreatedFolder, TransferFailure,
+    TransferWriteOutcome, STALE_TRANSFER_DISPATCH,
 };
 use crate::state::{
     AppState, BatchRenameDialogState, BatchRenameEntry, BatchRenameMode, BatchRenamePreviewItem,
     ClipboardContent, ContextMenuKind, ContextMenuState, DialogState, NotificationAction,
     NotificationSeverity,
 };
-use crate::undo::{UndoItem, UndoOpKind};
+use crate::undo::{UndoItem, UndoOpKind, UndoableOp};
 use chrono::{DateTime, Local};
 use fluent_bundle::FluentValue;
 use iced::Task;
@@ -405,15 +405,34 @@ fn batch_rename_failure_message(
 }
 
 fn create_folder_completion_task(
-    path: PathBuf,
-    operation: impl Future<Output = Result<(), String>> + Send + 'static,
+    operation: impl Future<Output = Result<CreatedFolder, String>> + Send + 'static,
 ) -> Task<Message> {
     let failure_title = tr("notification-create-folder-failed-title");
     Task::perform(operation, move |result| Message::CreateFolderCompleted {
-        path,
         failure_title,
         result,
     })
+}
+
+fn refresh_created_folder_parent(state: &mut AppState, path: &Path) -> Task<Message> {
+    let Some(parent) = path.parent() else {
+        return Task::none();
+    };
+    let panes = if state.dual_pane_enabled { 0..2 } else { 0..1 };
+    let mut tasks = Vec::new();
+    for pane in panes {
+        if Path::new(&state.pane(pane).current_path) == parent {
+            tasks.push(super::interactions::refresh_pane(state, pane));
+        }
+    }
+    Task::batch(tasks)
+}
+
+fn refresh_after_replay(state: &mut AppState, op: &UndoableOp) -> Task<Message> {
+    if let (UndoOpKind::CreateDriveFolder { .. }, [item]) = (&op.kind, op.items.as_slice()) {
+        return refresh_created_folder_parent(state, &item.destination_path);
+    }
+    update(state, Message::Refresh)
 }
 
 pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
@@ -459,10 +478,13 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             let names = state.pane(pi).selected_names();
             if !refs.is_empty() {
                 let can_use_trash = refs.iter().all(|r| r.key.backend_id.0.starts_with("local"));
+                let drive_trash = refs
+                    .iter()
+                    .all(|r| is_google_drive_backend_id(&r.key.backend_id));
                 state.active_dialog = Some(DialogState::DeleteConfirmation {
                     targets: refs,
                     target_names: names,
-                    use_trash: can_use_trash,
+                    use_trash: can_use_trash || drive_trash,
                     can_use_trash,
                 });
             }
@@ -654,66 +676,56 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             return Task::batch(tasks);
         }
         Message::PerformCreateFolder(name) => {
-            if crate::format::file_name_error(&name).is_some() {
+            let current_path = state.active_pane().current_path.clone();
+            if app_runtime()
+                .create_folder_name_error(&current_path, &name)
+                .is_some()
+            {
                 // The dialog shows the problem and keeps Create disabled.
                 return Task::none();
             }
-            let current_path = state.active_pane().current_path.clone();
-            let created_path = PathBuf::from(&current_path).join(&name);
             state.active_dialog = None;
             let guidance = app_runtime().backend_error_guidance();
-            return create_folder_completion_task(created_path, async move {
+            return create_folder_completion_task(async move {
                 app_runtime()
                     .create_folder(&current_path, &name, &guidance)
                     .await
             });
         }
         Message::CreateFolderCompleted {
-            path,
             failure_title,
             result,
-        } => {
-            if let Err(e) = result {
+        } => match result {
+            Ok(created) => {
+                let (kind, item) = created_folder_undo(created);
+                let refresh = refresh_created_folder_parent(state, &item.destination_path);
+                return Task::batch([record_undo_op_task(kind, vec![item]), refresh]);
+            }
+            Err(error) => {
                 state.add_notification(
                     NotificationSeverity::Error,
                     failure_title,
-                    e,
+                    error,
                     vec![NotificationAction::Dismiss],
                 );
-            } else {
-                return Task::batch([
-                    record_undo_op_task(
-                        UndoOpKind::CreateFolder,
-                        vec![UndoItem {
-                            source_path: path.clone(),
-                            destination_path: path,
-                            size: None,
-                            mtime: None,
-                            trashed_path: None,
-                            trash_id: None,
-                            normalized_path: None,
-                            deletion_instance: None,
-                            drive_overwrite: None,
-                        }],
-                    ),
-                    update(state, Message::Refresh),
-                ]);
+                return update(state, Message::Refresh);
             }
-            return update(state, Message::Refresh);
-        }
+        },
         Message::PerformDelete => {
-            let delete_info =
-                if let Some(DialogState::DeleteConfirmation {
-                    targets, use_trash, ..
-                }) = &state.active_dialog
-                {
-                    Some((targets.clone(), *use_trash))
-                } else {
-                    None
-                };
+            let delete_info = if let Some(DialogState::DeleteConfirmation {
+                targets,
+                use_trash,
+                can_use_trash,
+                ..
+            }) = &state.active_dialog
+            {
+                Some((targets.clone(), *use_trash, *can_use_trash))
+            } else {
+                None
+            };
 
             state.active_dialog = None;
-            if let Some((targets, use_trash)) = delete_info {
+            if let Some((targets, use_trash, can_use_trash)) = delete_info {
                 let failure_title = tr("notification-delete-failed-title");
                 state.active_pane_mut().clear_selection();
                 // Trash bypasses the adapter and flattens refs into paths for undo.
@@ -727,7 +739,7 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                         result: Err(error.to_string()),
                     });
                 }
-                if use_trash {
+                if use_trash && can_use_trash {
                     let paths = targets
                         .iter()
                         .map(|target| PathBuf::from(&target.display_path))
@@ -795,6 +807,7 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             failure_title,
             result,
         } => {
+            let refresh = refresh_after_replay(state, &op);
             match result {
                 Ok(()) => {
                     if let Some(redo_op) = redo_op {
@@ -829,7 +842,7 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                     );
                 }
             }
-            return update(state, Message::Refresh);
+            return refresh;
         }
         Message::RedoCompleted {
             op,
@@ -837,6 +850,7 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             failure_title,
             result,
         } => {
+            let refresh = refresh_after_replay(state, undo_op.as_ref().unwrap_or(&op));
             match result {
                 Ok(()) => {
                     if let Some(undo_op) = undo_op {
@@ -871,7 +885,7 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                     );
                 }
             }
-            return update(state, Message::Refresh);
+            return refresh;
         }
         Message::RsyncBatchCompleted(job_id, item_count, dispatch_generation, result) => {
             // A batch task dispatched before cancellation must not update the resumed job.
@@ -1088,7 +1102,9 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                 ..
             }) = &mut state.active_dialog
             {
-                *current = *can_use_trash && use_trash;
+                if *can_use_trash {
+                    *current = use_trash;
+                }
             }
         }
         Message::OpenItemContextMenu { pane: pi, index } => {
@@ -1287,7 +1303,7 @@ mod tests {
         let failure_body = expected_body.clone();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let task = create_folder_completion_task(PathBuf::from("/tmp/unused"), async move {
+        let task = create_folder_completion_task(async move {
             started_tx.send(()).expect("test receiver remains alive");
             release_rx.await.expect("test releases delayed backend");
             Err(failure_body)
@@ -1331,6 +1347,43 @@ mod tests {
             [NotificationAction::Dismiss]
         ));
         crate::i18n::initialize(None);
+    }
+
+    #[tokio::test]
+    async fn create_folder_completion_records_encoded_path_and_exact_drive_identity() {
+        use iced::futures::StreamExt;
+        use iris_core_domain::types::object::{BackendId, ObjectKey, StableId};
+
+        let path = "/__iris_remote__/google-drive:fixture/Sales%2FEMEA";
+        let key = ObjectKey {
+            backend_id: BackendId("google-drive:fixture".into()),
+            stable_id: StableId("created-id".into()),
+        };
+        let parent = Some(StableId("root".into()));
+        let created = CreatedFolder::Drive(ObjectRef {
+            key: key.clone(),
+            parent_stable_id: parent.clone(),
+            display_path: path.into(),
+            local_path_is_lossy: false,
+        });
+        // The user may have navigated away while mkdir was running; journal the completed path.
+        let mut state = AppState::default();
+        let task = handle(
+            &mut state,
+            Message::CreateFolderCompleted {
+                failure_title: String::new(),
+                result: Ok(created),
+            },
+        );
+        let mut stream = iced_runtime::task::into_stream(task).unwrap();
+        while let Some(action) = stream.next().await {
+            if let iced_runtime::Action::Output(message) = action {
+                let _ = handle(&mut state, message);
+            }
+        }
+        let op = state.undo_journal.peek_undo().unwrap();
+        assert_eq!(op.kind, UndoOpKind::CreateDriveFolder { key, parent });
+        assert_eq!(op.items[0].destination_path, Path::new(path));
     }
 
     #[test]

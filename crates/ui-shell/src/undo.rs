@@ -1,3 +1,4 @@
+use iris_core_domain::types::object::{ObjectKey, StableId};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -12,6 +13,10 @@ pub enum UndoOpKind {
     Move,
     Rename,
     CreateFolder,
+    CreateDriveFolder {
+        key: ObjectKey,
+        parent: Option<StableId>,
+    },
     TrashDelete,
 }
 

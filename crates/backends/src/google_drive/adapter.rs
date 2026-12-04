@@ -606,7 +606,7 @@ impl BackendAdapter for GoogleDriveAdapter {
         let component = dst.display_path.rsplit('/').next().unwrap_or_default();
         let name = self.decode_path_component(component)?;
         if existing_id.is_none() {
-            validate_name(&name)?;
+            validate_name(&name, false)?;
         }
         let parent_id = dst
             .parent_stable_id
@@ -641,7 +641,7 @@ impl BackendAdapter for GoogleDriveAdapter {
 
     async fn mkdir(&self, parent: &ObjectRef, name: &str) -> Result<ObjectRef, BackendError> {
         let id = self.object_id(parent)?;
-        validate_name(name)?;
+        validate_name(name, true)?;
         let exact_id = self.exact_parent_id(id).await?;
         let path_component = drive_path_component(name);
         let display_path = child_display_path(&parent.display_path, &path_component);
@@ -788,8 +788,11 @@ fn child_display_path(parent: &str, name: &str) -> String {
     }
 }
 
-fn validate_name(name: &str) -> Result<(), BackendError> {
-    if matches!(name, "" | "." | "..") || name.contains('/') || name.chars().any(char::is_control) {
+fn validate_name(name: &str, allow_slash: bool) -> Result<(), BackendError> {
+    if matches!(name, "" | "." | "..")
+        || (!allow_slash && name.contains('/'))
+        || name.chars().any(char::is_control)
+    {
         return Err(invalid_data("invalid Google Drive child name"));
     }
     Ok(())

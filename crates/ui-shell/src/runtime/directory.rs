@@ -566,7 +566,7 @@ impl AppRuntime {
         .await
     }
 
-    async fn list_directory_object(
+    pub(super) async fn list_directory_object(
         &self,
         object: &ObjectRef,
         show_hidden: bool,

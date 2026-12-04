@@ -1,7 +1,7 @@
 use super::file_ops::start_pending_file_operation_with_undo_action;
 use crate::i18n::tr;
 use crate::messages::Message;
-use crate::runtime::{app_runtime, BackendErrorGuidance};
+use crate::runtime::{app_runtime, BackendErrorGuidance, CreatedFolder};
 use crate::state::{AppState, PendingFileItem, PendingUndoAction};
 use crate::undo::{UndoItem, UndoOpKind, UndoableOp};
 use fluent_bundle::FluentArgs;
@@ -27,6 +27,99 @@ pub(crate) fn record_undo_op_task(kind: UndoOpKind, items: Vec<UndoItem>) -> Tas
     Task::perform(enrich_undo_items(kind.clone(), items), move |items| {
         Message::RecordUndoOp { kind, items }
     })
+}
+
+pub(super) fn created_folder_undo(created: CreatedFolder) -> (UndoOpKind, UndoItem) {
+    let (kind, path) = match created {
+        CreatedFolder::Path(path) => (UndoOpKind::CreateFolder, path),
+        CreatedFolder::Drive(folder) => (
+            UndoOpKind::CreateDriveFolder {
+                key: folder.key,
+                parent: folder.parent_stable_id,
+            },
+            PathBuf::from(folder.display_path),
+        ),
+    };
+    (
+        kind,
+        UndoItem {
+            source_path: path.clone(),
+            destination_path: path,
+            size: None,
+            mtime: None,
+            trashed_path: None,
+            trash_id: None,
+            normalized_path: None,
+            deletion_instance: None,
+            drive_overwrite: None,
+        },
+    )
+}
+
+fn replay_drive_folder(op: UndoableOp, undo: bool) -> Task<Message> {
+    let (UndoOpKind::CreateDriveFolder { key, parent }, [item]) = (&op.kind, op.items.as_slice())
+    else {
+        let error = "Missing created Drive folder".into();
+        return if undo {
+            undo_failure_task(op, error)
+        } else {
+            redo_failure_task(op, error)
+        };
+    };
+    let folder = ObjectRef {
+        key: key.clone(),
+        parent_stable_id: parent.clone(),
+        display_path: item.destination_path.to_string_lossy().into_owned(),
+        local_path_is_lossy: false,
+    };
+    let guidance = app_runtime().backend_error_guidance();
+    let failure_title = tr(if undo {
+        "notification-undo-failed-title"
+    } else {
+        "notification-redo-failed-title"
+    });
+    Task::perform(
+        async move {
+            if undo {
+                let result = app_runtime()
+                    .trash_empty_drive_folder(&folder, &guidance)
+                    .await;
+                Message::UndoCompleted {
+                    redo_op: result.is_ok().then(|| op.clone()),
+                    op,
+                    failure_title,
+                    result,
+                }
+            } else {
+                let result = app_runtime()
+                    .recreate_drive_folder(&folder, &guidance)
+                    .await;
+                match result {
+                    Ok(created) => {
+                        let (kind, item) = created_folder_undo(created);
+                        let next = UndoableOp {
+                            kind,
+                            items: vec![item],
+                            ..op.clone()
+                        };
+                        Message::RedoCompleted {
+                            op,
+                            undo_op: Some(next),
+                            failure_title,
+                            result: Ok(()),
+                        }
+                    }
+                    Err(error) => Message::RedoCompleted {
+                        op,
+                        undo_op: None,
+                        failure_title,
+                        result: Err(error),
+                    },
+                }
+            }
+        },
+        |message| message,
+    )
 }
 
 pub(crate) fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message> {
@@ -91,6 +184,7 @@ pub(crate) fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message
                 |message| message,
             )
         }
+        UndoOpKind::CreateDriveFolder { .. } => replay_drive_folder(op, true),
         UndoOpKind::CreateFolder => {
             if let Err(error) = validate_undo_op(&op, UndoValidationTarget::Destination) {
                 return undo_failure_task(op, error);
@@ -167,6 +261,7 @@ pub(crate) fn perform_redo(state: &mut AppState, op: UndoableOp) -> Task<Message
                 |message| message,
             )
         }
+        UndoOpKind::CreateDriveFolder { .. } => replay_drive_folder(op, false),
         UndoOpKind::CreateFolder => {
             let Some(item) = op.items.first().cloned() else {
                 return redo_failure_task(op, "nothing to redo".to_string());
@@ -278,7 +373,9 @@ async fn enrich_undo_items(kind: UndoOpKind, items: Vec<UndoItem>) -> Vec<UndoIt
 
 async fn enrich_undo_item_async(kind: UndoOpKind, mut item: UndoItem) -> UndoItem {
     let path = match kind {
-        UndoOpKind::DriveOverwrite | UndoOpKind::DriveMoveOverwrite => return item,
+        UndoOpKind::DriveOverwrite
+        | UndoOpKind::DriveMoveOverwrite
+        | UndoOpKind::CreateDriveFolder { .. } => return item,
         UndoOpKind::Copy | UndoOpKind::Move | UndoOpKind::Rename | UndoOpKind::CreateFolder => {
             &item.destination_path
         }
@@ -510,6 +607,7 @@ async fn create_folder_path(path: PathBuf, guidance: &BackendErrorGuidance) -> R
     app_runtime()
         .create_folder(&parent.to_string_lossy(), name, guidance)
         .await
+        .map(|_| ())
 }
 
 async fn delete_paths(
@@ -640,7 +738,9 @@ fn undo_operation_key(kind: &UndoOpKind) -> &'static str {
         UndoOpKind::Copy | UndoOpKind::DriveOverwrite => "undo-operation-copy",
         UndoOpKind::DriveMoveOverwrite | UndoOpKind::Move => "undo-operation-move",
         UndoOpKind::Rename => "undo-operation-rename",
-        UndoOpKind::CreateFolder => "undo-operation-create-folder",
+        UndoOpKind::CreateFolder | UndoOpKind::CreateDriveFolder { .. } => {
+            "undo-operation-create-folder"
+        }
         UndoOpKind::TrashDelete => "undo-operation-trash-delete",
     }
 }

@@ -110,6 +110,7 @@ delete-preview-more = { $items } / and { $count } more
 delete-permanent-warning = This operation cannot be undone.
 delete-trash-checkbox = Move to Trash (recommended)
 delete-trash-unavailable = This destination does not support Trash, so items will be deleted permanently.
+delete-drive-trash-automatic = Google Drive items will be moved to Google Drive Trash.
 create-folder-title = New Folder
 create-folder-name-label = Folder name:
 create-folder-placeholder = New Folder

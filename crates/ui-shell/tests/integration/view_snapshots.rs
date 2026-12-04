@@ -73,7 +73,10 @@ fn major_views_render_stable_snapshots() {
 
     let create_state = state_with_create_folder_dialog();
     if let Some(DialogState::CreateFolder { input_value }) = &create_state.active_dialog {
-        let _ = dialogs::view_create_folder_dialog(input_value);
+        let _ = dialogs::view_create_folder_dialog(
+            input_value,
+            &create_state.active_pane().current_path,
+        );
     }
     snapshot_view(
         "view__dialog_create_folder",

@@ -67,6 +67,8 @@ pub fn view_delete_dialog(
                 .on_toggle(Message::SetDeleteUseTrash)
                 .text_size(11),
         );
+    } else if use_trash {
+        content = content.push(text(tr("delete-drive-trash-automatic")).size(11));
     } else {
         content = content.push(text(tr("delete-trash-unavailable")).size(11));
     }
@@ -93,14 +95,17 @@ pub fn view_delete_dialog(
         .into()
 }
 
-pub fn view_create_folder_dialog(input_value: &str) -> Element<'_, Message> {
+pub fn view_create_folder_dialog<'a>(
+    input_value: &'a str,
+    directory: &str,
+) -> Element<'a, Message> {
     let mut content = column![].spacing(12).padding(theme::DIALOG_PADDING);
 
     content = content.push(text(tr("create-folder-title")).size(16));
     content = content.push(iced::widget::rule::horizontal(1));
     content = content.push(text(tr("create-folder-name-label")).size(12));
     let name_error = (!input_value.is_empty())
-        .then(|| crate::format::file_name_error(input_value))
+        .then(|| crate::runtime::app_runtime().create_folder_name_error(directory, input_value))
         .flatten();
     let create_enabled = !input_value.is_empty() && name_error.is_none();
     let create_message =
