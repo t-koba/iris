@@ -116,7 +116,7 @@ cargo build --release -p iris-ui-shell --no-default-features --features minimal
 |---|---|
 | `video` | FFmpeg による動画サムネイル（標準で有効） |
 | `pdf` | pdfium による PDF プレビュー（標準で有効） |
-| `raw-full` | すべての RAW 形式（標準で有効） |
+| `raw-full` | RAW の埋め込みプレビュー（ARW・CR2・CR3・DNG・NEF・ORF・RAF・RW2・X3F。標準で有効） |
 | `raw-core` / `minimal` | RAW は ARW・CR3・DNG・NEF のみ。`minimal` は動画・PDF も無効 |
 
 ## 保存先
