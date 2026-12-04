@@ -19,6 +19,14 @@ use tracing::debug;
 
 const JPEG_HEADER_PROBE_BYTES: u64 = 64 * 1024;
 const ENCODED_IMAGE_HEADER_PROBE_BYTES: u64 = 128 * 1024;
+const RAW_MIME_EXTENSION_HINTS: &[(&str, &str)] = &[
+    ("image/x-adobe-dng", "dng"),
+    ("image/x-canon-cr2", "cr2"),
+    ("image/x-nikon-nef", "nef"),
+    ("image/x-sony-arw", "arw"),
+    ("image/x-olympus-orf", "orf"),
+    ("image/x-panasonic-rw2", "rw2"),
+];
 
 /// Fetches thumbnails in order of preference:
 ///
@@ -47,11 +55,11 @@ fn raw_extension_hint(file_path: &Path, content_type: Option<&str>) -> Option<&'
     if file_path.extension().is_some() {
         return None;
     }
-    // Only the specific DNG MIME selects the existing TIFF parser; generic RAW MIME is ambiguous.
+    // Exact TIFF-based RAW MIME types select existing parsers; generic RAW MIME is ambiguous.
     let media_type = content_type?.split(';').next()?.trim();
-    media_type
-        .eq_ignore_ascii_case("image/x-adobe-dng")
-        .then_some("dng")
+    RAW_MIME_EXTENSION_HINTS
+        .iter()
+        .find_map(|(mime, extension)| media_type.eq_ignore_ascii_case(mime).then_some(*extension))
 }
 
 fn raw_support_error(file_path: &Path, extension_hint: Option<&str>) -> Option<BackendError> {

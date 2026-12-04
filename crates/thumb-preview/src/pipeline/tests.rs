@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(any(feature = "raw-core", feature = "raw-full"))]
+use crate::test_fixtures::rw2_with_jpeg;
 use crate::test_fixtures::{jpeg, object, temp_path, tiff_with_jpeg, MemoryBackend};
 use iris_core_domain::types::error::BackendError;
 use std::fs::File;
@@ -252,6 +254,80 @@ async fn generate_raw_thumbnail_via_structured_range_reads() {
         "too many RAW range reads: {}",
         reads.len()
     );
+}
+
+#[cfg(any(feature = "raw-core", feature = "raw-full"))]
+#[tokio::test]
+async fn extensionless_tiff_raw_mime_previews_obey_feature_gates() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let preview = jpeg(96, 64);
+    let tiff = tiff_with_jpeg(64, &preview);
+    let cases = [
+        ("image/x-canon-cr2", "cr2", tiff.clone()),
+        ("image/x-nikon-nef", "nef", tiff.clone()),
+        ("IMAGE/X-SONY-ARW; charset=binary", "arw", tiff),
+        ("image/x-olympus-orf", "orf", tiff_with_jpeg(64, &preview)),
+        ("image/x-panasonic-rw2", "rw2", rw2_with_jpeg(&preview)),
+    ];
+    let hint = ThumbnailHint {
+        max_dimension: 128,
+        preferred_formats: vec![iris_core_domain::types::thumbnail::ImageFormat::Jpeg],
+    };
+
+    for (mime, extension, bytes) in cases {
+        let path = directory.path().join(format!("extensionless-{extension}"));
+        std::fs::write(&path, &bytes).expect("write synthetic RAW");
+        let expected_supported = cfg!(feature = "raw-full") || matches!(extension, "arw" | "nef");
+        assert_eq!(raw::supports_raw_extension(extension), expected_supported);
+        let local_result = ThumbnailPipeline::generate_from_path(
+            &path,
+            &hint,
+            Some(mime),
+            &CancellationToken::new(),
+        );
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let backend = MemoryBackend {
+            bytes,
+            reads: reads.clone(),
+            content_type: Some(mime.to_string()),
+            ..MemoryBackend::default()
+        };
+        let remote_result = ThumbnailPipeline::generate(
+            &backend,
+            &object(&format!("extensionless-{extension}")),
+            &hint,
+            Some(mime),
+            &CancellationToken::new(),
+        )
+        .await;
+
+        if expected_supported {
+            let local_preview = local_result.expect("local extensionless RAW preview");
+            assert_eq!((local_preview.width, local_preview.height), (96, 64));
+            let remote_preview = remote_result.expect("remote extensionless RAW preview");
+            assert_eq!((remote_preview.width, remote_preview.height), (96, 64));
+            let reads = reads.lock().expect("lock reads");
+            assert!(!reads.is_empty(), "expected range reads for {mime}");
+            assert!(
+                reads.iter().all(Option::is_some),
+                "full read fallback used for {mime}"
+            );
+        } else {
+            assert!(matches!(
+                local_result,
+                Err(BackendError::Unsupported {
+                    operation: "raw extension unsupported"
+                })
+            ));
+            assert!(matches!(
+                remote_result,
+                Err(BackendError::Unsupported {
+                    operation: "raw extension unsupported"
+                })
+            ));
+            assert!(reads.lock().expect("lock reads").is_empty());
+        }
+    }
 }
 
 #[cfg(any(feature = "raw-core", feature = "raw-full"))]
