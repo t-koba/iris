@@ -105,7 +105,19 @@ impl GoogleDriveAdapter {
         name: String,
         is_dir: bool,
     ) -> EntryNameOnly {
-        let display_path = child_display_path(&parent.display_path, &name);
+        self.child_entry_with_component(parent, id, name, is_dir, None)
+    }
+
+    fn child_entry_with_component(
+        &self,
+        parent: &ObjectRef,
+        id: String,
+        name: String,
+        is_dir: bool,
+        path_component: Option<&str>,
+    ) -> EntryNameOnly {
+        let display_component = path_component.unwrap_or(&name);
+        let display_path = child_display_path(&parent.display_path, display_component);
         EntryNameOnly {
             object_ref: self.object_ref(id, Some(parent.key.stable_id.clone()), display_path),
             name,
@@ -214,10 +226,14 @@ impl GoogleDriveAdapter {
                         "Google Drive catalog contains an invalid drive ID",
                     ));
                 }
-                validate_name(&drive.name)?;
-                Ok(ListedEntry::NameOnly(
-                    self.child_entry(root, drive.id, drive.name, true),
-                ))
+                let path_component = drive_path_component(&drive.name);
+                Ok(ListedEntry::NameOnly(self.child_entry_with_component(
+                    root,
+                    drive.id,
+                    drive.name,
+                    true,
+                    Some(&path_component),
+                )))
             })
             .collect::<Result<_, _>>()?;
         Ok(ListPage {
@@ -709,6 +725,27 @@ fn q_literal(value: &str) -> String {
 
 fn children_query(parent: &str) -> String {
     format!("{} in parents and trashed = false", q_literal(parent))
+}
+
+fn drive_path_component(name: &str) -> String {
+    if name.is_empty() {
+        return "%EMPTY".into();
+    }
+    let dot_segment = matches!(name, "." | "..");
+    let mut component = String::with_capacity(name.len());
+    for character in name.chars() {
+        if matches!(character, '/' | '\\' | '%') || character.is_control() || dot_segment {
+            let mut encoded = [0; 4];
+            for byte in character.encode_utf8(&mut encoded).bytes() {
+                component.push('%');
+                component.push(char::from(b"0123456789ABCDEF"[(byte >> 4) as usize]));
+                component.push(char::from(b"0123456789ABCDEF"[(byte & 0x0F) as usize]));
+            }
+        } else {
+            component.push(character);
+        }
+    }
+    component
 }
 
 fn child_display_path(parent: &str, name: &str) -> String {

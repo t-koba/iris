@@ -687,10 +687,10 @@ async fn catalog_lists_nested_folders_in_the_drive_reported_by_exact_metadata() 
 }
 
 #[tokio::test]
-async fn catalog_rejects_names_that_cannot_be_represented_as_path_components() {
+async fn catalog_escapes_unsafe_drive_names_without_hiding_valid_siblings() {
     let (catalog, listener) = catalog_loopback().await;
     let root = catalog_object(SHARED_DRIVE_CATALOG_ROOT_ID, "");
-    let (result, ()) = bounded(catalog.list_names(&root, None), async {
+    let (page, ()) = bounded(catalog.list_names(&root, None), async {
         let socket = accept(
             &listener,
             "/drive/v3/drives",
@@ -703,12 +703,52 @@ async fn catalog_rejects_names_that_cannot_be_represented_as_path_components() {
         reply_json(
             socket,
             200,
-            serde_json::json!({"drives": [{"id": "shared-1", "name": "../Team"}]}),
+            serde_json::json!({"drives": [
+                {"id": "slash", "name": "Sales/EMEA"},
+                {"id": "backslash", "name": "Team\\Ops"},
+                {"id": "control", "name": "Team\nOps"},
+                {"id": "dot", "name": ".."},
+                {"id": "literal", "name": "%2F"},
+                {"id": "empty", "name": ""},
+                {"id": "valid", "name": "Projects"}
+            ]}),
         )
         .await;
     })
     .await;
-    assert!(matches!(result, Err(BackendError::Internal(_))));
+    let page = page.unwrap();
+    let paths = page
+        .entries
+        .iter()
+        .map(|entry| {
+            let entry = entry.name();
+            (
+                entry.name.as_str(),
+                entry.object_ref.display_path.as_str(),
+                entry.object_ref.key.stable_id.0.as_str(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        paths,
+        [
+            ("Sales/EMEA", "Sales%2FEMEA", "slash"),
+            ("Team\\Ops", "Team%5COps", "backslash"),
+            ("Team\nOps", "Team%0AOps", "control"),
+            ("..", "%2E%2E", "dot"),
+            ("%2F", "%252F", "literal"),
+            ("", "%EMPTY", "empty"),
+            ("Projects", "Projects", "valid"),
+        ]
+    );
+    assert_eq!(
+        paths
+            .iter()
+            .map(|(_, path, _)| *path)
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        paths.len()
+    );
     no_connection(&listener);
 }
 
