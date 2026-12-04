@@ -1,3 +1,4 @@
+use super::transfer_verify::require_exact_drive_creation;
 use super::*;
 
 /// Keeps a job's control reachable by Cancel for the entire admission and transfer.
@@ -43,7 +44,7 @@ struct TransferExecutionContext<'a> {
     is_move: bool,
     drive_target: Option<&'a ObjectRef>,
     overwrites: &'a Mutex<Vec<crate::undo::UndoItem>>,
-    created_drive_objects: &'a Mutex<Vec<CreatedDriveObject>>,
+    created_drive_objects: Option<&'a Mutex<Vec<CreatedDriveObject>>>,
     progress_tx: &'a watch::Sender<ProgressInfo>,
     control: &'a TransferControl,
     evidence: &'a DestinationWriteEvidence,
@@ -119,6 +120,24 @@ impl DestinationWriteEvidence {
 struct CreatedDriveObject {
     object: ObjectRef,
     is_directory: bool,
+}
+
+/// Verify emptiness freshly by exact ID. A cached listing cannot authorize trashing a folder.
+async fn drive_directory_is_empty(
+    adapter: &dyn BackendAdapter,
+    directory: &ObjectRef,
+) -> Result<bool, BackendError> {
+    let mut cursor = None;
+    loop {
+        let page = adapter.list_names(directory, cursor).await?;
+        if !page.entries.is_empty() {
+            return Ok(false);
+        }
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            return Ok(true);
+        }
+    }
 }
 
 fn with_rollback_error(error: String, failures: Vec<String>) -> String {
@@ -426,7 +445,6 @@ impl AppRuntime {
         let guidance = self.backend_error_guidance();
         async move {
             let overwrites = Mutex::new(Vec::new());
-            let created_drive_objects = Mutex::new(Vec::new());
             let result = self
                 .clone()
                 .apply_pending_item_inner(
@@ -439,7 +457,6 @@ impl AppRuntime {
                     dispatch_generation,
                     &guidance,
                     &overwrites,
-                    &created_drive_objects,
                 )
                 .await;
             // An admitted dispatch keeps its canceled control even after the job resumes.
@@ -471,7 +488,6 @@ impl AppRuntime {
         dispatch_generation: u64,
         guidance: &BackendErrorGuidance,
         overwrites: &Mutex<Vec<crate::undo::UndoItem>>,
-        created_drive_objects: &Mutex<Vec<CreatedDriveObject>>,
     ) -> Result<TransferItemOutcome, TransferFailure> {
         let (item, drive_target) = item;
         #[cfg(test)]
@@ -531,7 +547,7 @@ impl AppRuntime {
             is_move,
             drive_target: drive_target.as_ref(),
             overwrites,
-            created_drive_objects,
+            created_drive_objects: None,
             progress_tx: &progress_tx,
             control,
             evidence: &evidence,
@@ -792,19 +808,6 @@ impl AppRuntime {
     > {
         Box::pin(async move {
             let control = context.control;
-            let child_context = TransferExecutionContext {
-                job_id: context.job_id,
-                task_index: context.task_index,
-                record_chunk_state: false,
-                is_move: context.is_move,
-                drive_target: None,
-                overwrites: context.overwrites,
-                created_drive_objects: context.created_drive_objects,
-                progress_tx: context.progress_tx,
-                control,
-                evidence: context.evidence,
-                guidance: context.guidance,
-            };
             let TransferDirectoryRequest {
                 source,
                 destination,
@@ -849,19 +852,32 @@ impl AppRuntime {
 
             let children = self.list_directory_children(source, &src_resolved).await?;
             let is_drive_destination = dst_resolved.backend_id.0.starts_with("google-drive:");
-            let created_checkpoint = context
-                .created_drive_objects
+            let new_journal = Mutex::default();
+            let created_drive_objects = context.created_drive_objects.unwrap_or(&new_journal);
+            let child_context = TransferExecutionContext {
+                job_id: context.job_id,
+                task_index: context.task_index,
+                record_chunk_state: false,
+                is_move: context.is_move,
+                drive_target: None,
+                overwrites: context.overwrites,
+                created_drive_objects: is_drive_destination.then_some(created_drive_objects),
+                progress_tx: context.progress_tx,
+                control,
+                evidence: context.evidence,
+                guidance: context.guidance,
+            };
+            let created_checkpoint = created_drive_objects
                 .lock()
                 .expect("created Drive objects")
                 .len();
             let overwrite_checkpoint = context.overwrites.lock().expect("overwrite receipts").len();
-            let created = self
+            let new_directory = self
                 .create_directory_if_missing(&dst_resolved, destination, context.guidance)
                 .await?;
-            if created && is_drive_destination {
-                let object = self.object_ref_for_path(destination, &dst_resolved)?;
-                context
-                    .created_drive_objects
+            let created = new_directory.is_some();
+            if let Some(object) = new_directory.filter(|_| is_drive_destination) {
+                created_drive_objects
                     .lock()
                     .expect("created Drive objects")
                     .push(CreatedDriveObject {
@@ -884,39 +900,11 @@ impl AppRuntime {
             let mut total_bytes = 0u64;
             let mut all_children_applied = true;
             for child in children {
-                if let Err(error) = child.object_ref.ensure_operable() {
-                    let rollback = self
-                        .rollback_drive_directory(
-                            context,
-                            &dst_resolved,
-                            created_checkpoint,
-                            overwrite_checkpoint,
-                        )
-                        .await;
-                    return Err(with_rollback_error(error.to_string(), rollback));
-                }
                 let child_dst = destination.join(&child.name);
-                let child_dst_string = child_dst.to_string_lossy().to_string();
-                let existed_before = if is_drive_destination {
-                    match self.path_exists(&child_dst, context.guidance).await {
-                        Ok(exists) => exists,
-                        Err(error) => {
-                            let rollback = self
-                                .rollback_drive_directory(
-                                    context,
-                                    &dst_resolved,
-                                    created_checkpoint,
-                                    overwrite_checkpoint,
-                                )
-                                .await;
-                            return Err(with_rollback_error(error, rollback));
-                        }
-                    }
-                } else {
-                    true
-                };
-                let child_overwrite_checkpoint =
-                    context.overwrites.lock().expect("overwrite receipts").len();
+                let child_dst_string = child_dst.to_string_lossy();
+                #[cfg(test)]
+                tests::pause_admission(context.job_id, tests::AdmissionStage::BeforeDirectoryChild)
+                    .await;
                 let outcome = self
                     .transfer_path(
                         &child_context,
@@ -935,6 +923,7 @@ impl AppRuntime {
                             .rollback_drive_directory(
                                 context,
                                 &dst_resolved,
+                                created_drive_objects,
                                 created_checkpoint,
                                 overwrite_checkpoint,
                             )
@@ -943,50 +932,6 @@ impl AppRuntime {
                     }
                     Err(error) => return Err(error),
                 };
-                let has_overwrite_receipt =
-                    context.overwrites.lock().expect("overwrite receipts").len()
-                        > child_overwrite_checkpoint;
-                if is_drive_destination
-                    && !existed_before
-                    && !child.is_dir
-                    && !has_overwrite_receipt
-                {
-                    match self.object_ref_for_path(&child_dst, &dst_resolved) {
-                        Ok(object) if !object.key.stable_id.0.starts_with("pending:") => context
-                            .created_drive_objects
-                            .lock()
-                            .expect("created Drive objects")
-                            .push(CreatedDriveObject {
-                                object,
-                                is_directory: false,
-                            }),
-                        Ok(_) => {
-                            let rollback = self
-                                .rollback_drive_directory(
-                                    context,
-                                    &dst_resolved,
-                                    created_checkpoint,
-                                    overwrite_checkpoint,
-                                )
-                                .await;
-                            return Err(with_rollback_error(
-                                "exact Drive child identity unavailable for rollback".into(),
-                                rollback,
-                            ));
-                        }
-                        Err(error) => {
-                            let rollback = self
-                                .rollback_drive_directory(
-                                    context,
-                                    &dst_resolved,
-                                    created_checkpoint,
-                                    overwrite_checkpoint,
-                                )
-                                .await;
-                            return Err(with_rollback_error(error, rollback));
-                        }
-                    }
-                }
                 total_bytes += outcome.bytes_completed;
                 all_children_applied &= outcome.applied;
             }
@@ -1044,6 +989,7 @@ impl AppRuntime {
         &self,
         context: &TransferExecutionContext<'_>,
         destination: &ResolvedBackend,
+        created_drive_objects: &Mutex<Vec<CreatedDriveObject>>,
         created_checkpoint: usize,
         overwrite_checkpoint: usize,
     ) -> Vec<String> {
@@ -1069,10 +1015,7 @@ impl AppRuntime {
         }
 
         let created = {
-            let mut all = context
-                .created_drive_objects
-                .lock()
-                .expect("created Drive objects");
+            let mut all = created_drive_objects.lock().expect("created Drive objects");
             let checkpoint = created_checkpoint.min(all.len());
             all.split_off(checkpoint)
         };
@@ -1084,12 +1027,11 @@ impl AppRuntime {
                 .filter(|entry| entry.is_directory == is_directory)
             {
                 if is_directory {
-                    match self
-                        .list_directory_children(&entry.object, destination)
+                    match drive_directory_is_empty(destination.adapter.as_ref(), &entry.object)
                         .await
                     {
-                        Ok(children) if children.is_empty() => {}
-                        Ok(_) => {
+                        Ok(true) => {}
+                        Ok(false) => {
                             failures.push(format!(
                                 "created Drive directory was not empty during rollback: {}",
                                 entry.object.display_path
@@ -1126,10 +1068,7 @@ impl AppRuntime {
             }
         }
         if !failed_objects.is_empty() {
-            let mut all = context
-                .created_drive_objects
-                .lock()
-                .expect("created Drive objects");
+            let mut all = created_drive_objects.lock().expect("created Drive objects");
             let checkpoint = created_checkpoint.min(all.len());
             all.truncate(checkpoint);
             all.extend(failed_objects);
@@ -1171,6 +1110,14 @@ impl AppRuntime {
             ConflictResolution::Overwrite => ConflictResolution::Overwrite,
             _ => ConflictResolution::Fail,
         };
+
+        // Only a no-replace write can establish new file ownership. Use relay for these
+        // copies: it returns the write's exact ID rather than a server-side copy ticket.
+        let drive_creations = context.created_drive_objects.filter(|_| {
+            dst_resolved.backend_id.0.starts_with("google-drive:")
+                && !is_move
+                && matches!(relay_conflict, ConflictResolution::Fail)
+        });
 
         if is_move {
             match context.require_move_method(&src_resolved, &dst_resolved, same_backend)? {
@@ -1240,7 +1187,7 @@ impl AppRuntime {
                 }
                 MoveMethod::ClientRelayThenDelete => {}
             }
-        } else {
+        } else if drive_creations.is_none() {
             match select_copy_method(
                 &src_resolved.adapter.capabilities(),
                 &dst_resolved.adapter.capabilities(),
@@ -1322,8 +1269,19 @@ impl AppRuntime {
                 &dst_resolved,
                 &dst_ref,
             );
-        } else if result.destination.is_some() {
+        } else if result.destination.is_some() || drive_creations.is_some() {
             self.invalidate_transfer_path(dst, &dst_resolved, &dst_ref);
+        }
+        if let Some(created) = drive_creations {
+            let object =
+                require_exact_drive_creation(&dst_resolved, dst, result.destination.as_ref())?;
+            created
+                .lock()
+                .expect("created Drive objects")
+                .push(CreatedDriveObject {
+                    object: object.clone(),
+                    is_directory: false,
+                });
         }
         if let Some(destination) = &result.destination {
             self.remember_remote_destination_if_known(&dst_resolved, destination);
@@ -1640,6 +1598,7 @@ pub(crate) mod tests {
         BeforeRegistration,
         Preflight,
         AfterDestinationResolution,
+        BeforeDirectoryChild,
     }
 
     pub(crate) struct AdmissionHook {
@@ -1670,6 +1629,10 @@ pub(crate) mod tests {
     /// anything is installed. The caller waits for `entered`, cancels, then notifies `release`.
     pub(crate) fn install_post_resolution_pause(job_id: &JobId) -> Arc<AdmissionHook> {
         AdmissionHook::install(job_id, AdmissionStage::AfterDestinationResolution)
+    }
+
+    pub(crate) fn install_directory_child_pause(job_id: &JobId) -> Arc<AdmissionHook> {
+        AdmissionHook::install(job_id, AdmissionStage::BeforeDirectoryChild)
     }
 
     pub(crate) fn remove_pause_hook(job_id: &JobId) {

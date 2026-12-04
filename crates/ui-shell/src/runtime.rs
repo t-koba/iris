@@ -450,13 +450,13 @@ impl BackendErrorGuidance {
     }
 }
 
-/// Creates a local directory unless it exists; returns whether it was created.
+/// Creates a local directory unless it exists; returns the result of `mkdir`.
 async fn create_local_directory_if_missing(
     resolved: &ResolvedBackend,
     path: &Path,
-) -> Result<bool, String> {
+) -> Result<Option<ObjectRef>, String> {
     if tokio::fs::metadata(path).await.is_ok() {
-        return Ok(false);
+        return Ok(None);
     }
 
     let parent = path
@@ -484,8 +484,8 @@ async fn create_local_directory_if_missing(
         .adapter
         .mkdir(&parent_ref, name)
         .await
-        .map_err(|error| error.to_string())?;
-    Ok(true)
+        .map(Some)
+        .map_err(|error| error.to_string())
 }
 
 async fn verify_and_delete_move(

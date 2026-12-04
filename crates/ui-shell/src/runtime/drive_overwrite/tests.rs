@@ -27,6 +27,8 @@ enum WriteFault {
     #[default]
     None,
     BeforeCommit,
+    CreateFails,
+    CreateWithoutId,
     AfterCommit,
     AfterCommitUnreadable,
     BeforeCommitUnreadable,
@@ -39,10 +41,26 @@ enum ReadFault {
     Truncated,
 }
 
+fn listed_object(object: &ObjectRef, is_dir: bool) -> ListedEntry {
+    ListedEntry::NameOnly(EntryNameOnly {
+        object_ref: object.clone(),
+        name: object.display_path.rsplit('/').next().unwrap().into(),
+        is_dir,
+        is_symlink: false,
+        is_inaccessible: false,
+    })
+}
+
+const TEST_SOURCE_DIR: &str = "folder:test-source";
+
 struct DriveState {
     source: File,
     target: File,
     created_files: Vec<File>,
+    created_folder: Option<ObjectRef>,
+    source_directory: Option<ObjectRef>,
+    source_children: Vec<File>,
+    trashed_ids: Vec<StableId>,
     next_created_id: u64,
     writes: usize,
     write_fault: WriteFault,
@@ -103,33 +121,29 @@ impl BackendAdapter for MemoryDrive {
         assert!(cursor.is_none());
         let drive = lock(&self.0);
         let mut entries = Vec::new();
-        if Some(&parent.key.stable_id) == drive.target.object.parent_stable_id.as_ref() {
+        if parent.key.stable_id.0 == TEST_SOURCE_DIR {
+            entries.extend(
+                drive
+                    .source_children
+                    .iter()
+                    .map(|file| listed_object(&file.object, false)),
+            );
+        } else if Some(&parent.key.stable_id) == drive.target.object.parent_stable_id.as_ref() {
             if drive.source_exists && drive.source_at_original_path {
-                entries.push(ListedEntry::NameOnly(EntryNameOnly {
-                    object_ref: drive.source.object.clone(),
-                    name: drive.source.object.display_path.clone(),
-                    is_dir: false,
-                    is_symlink: false,
-                    is_inaccessible: false,
-                }));
+                entries.push(listed_object(&drive.source.object, false));
             }
-            entries.push(ListedEntry::NameOnly(EntryNameOnly {
-                object_ref: drive.target.object.clone(),
-                name: drive.target.object.display_path.clone(),
-                is_dir: false,
-                is_symlink: false,
-                is_inaccessible: false,
-            }));
-            entries.extend(drive.created_files.iter().map(|file| {
-                ListedEntry::NameOnly(EntryNameOnly {
-                    object_ref: file.object.clone(),
-                    name: file.object.display_path.clone(),
-                    is_dir: false,
-                    is_symlink: false,
-                    is_inaccessible: false,
-                })
-            }));
+            entries.push(listed_object(&drive.target.object, false));
+            for folder in drive.source_directory.iter().chain(&drive.created_folder) {
+                entries.push(listed_object(folder, true));
+            }
         }
+        entries.extend(
+            drive
+                .created_files
+                .iter()
+                .filter(|file| file.object.parent_stable_id.as_ref() == Some(&parent.key.stable_id))
+                .map(|file| listed_object(&file.object, false)),
+        );
         Ok(ListPage {
             entries,
             next_cursor: None,
@@ -146,13 +160,19 @@ impl BackendAdapter for MemoryDrive {
         level: MetadataLevel,
     ) -> Result<MetadataResult, BackendError> {
         let drive = lock(&self.0);
-        let is_root = object.key.stable_id.0 == "root";
+        let is_dir = object.key.stable_id.0 == "root"
+            || drive
+                .created_folder
+                .iter()
+                .chain(&drive.source_directory)
+                .any(|folder| folder.key == object.key);
         let is_source =
             drive.source_exists && object.key.stable_id == drive.source.object.key.stable_id;
         let is_target = object.key.stable_id == drive.target.object.key.stable_id;
         let created = drive
             .created_files
             .iter()
+            .chain(&drive.source_children)
             .find(|file| file.object.key.stable_id == object.key.stable_id);
         if is_source && drive.source_stat_unknown {
             return Err(BackendError::Network(NetworkErrorDetail {
@@ -160,12 +180,12 @@ impl BackendAdapter for MemoryDrive {
                 is_timeout: true,
             }));
         }
-        if !is_root && !is_source && !is_target && created.is_none() {
+        if !is_dir && !is_source && !is_target && created.is_none() {
             return Err(BackendError::NotFound {
                 object: object.clone(),
             });
         }
-        let size = if is_root {
+        let size = if is_dir {
             None
         } else if is_source {
             drive.source_metadata_size
@@ -181,7 +201,7 @@ impl BackendAdapter for MemoryDrive {
         };
         Ok(MetadataResult {
             level,
-            is_dir: is_root,
+            is_dir,
             size,
             mtime: None,
             ctime: None,
@@ -200,11 +220,13 @@ impl BackendAdapter for MemoryDrive {
         let is_source =
             drive.source_exists && object.key.stable_id == drive.source.object.key.stable_id;
         let is_target = object.key.stable_id == drive.target.object.key.stable_id;
-        let created_index = drive
+        let other = drive
             .created_files
             .iter()
-            .position(|file| file.object.key.stable_id == object.key.stable_id);
-        if !is_source && !is_target && created_index.is_none() {
+            .chain(&drive.source_children)
+            .find(|file| file.object.key.stable_id == object.key.stable_id)
+            .map(|file| file.bytes.clone());
+        if !is_source && !is_target && other.is_none() {
             return Err(BackendError::NotFound {
                 object: object.clone(),
             });
@@ -239,9 +261,7 @@ impl BackendAdapter for MemoryDrive {
         } else if is_target {
             drive.target.bytes.clone()
         } else {
-            drive.created_files[created_index.expect("created file index")]
-                .bytes
-                .clone()
+            other.expect("other file")
         };
         let mut length = if is_source {
             drive.source_read_length
@@ -281,11 +301,16 @@ impl BackendAdapter for MemoryDrive {
         if object.key.stable_id == drive.target.object.key.stable_id {
             return Ok(drive.target.object.key.stable_id.clone());
         }
-        if let Some(file) = drive.created_files.iter().find(|file| {
-            file.object.key.stable_id == object.key.stable_id
-                || (object.key.stable_id.0.starts_with("pending:")
-                    && file.object.display_path == object.display_path)
-        }) {
+        if let Some(file) = drive
+            .created_files
+            .iter()
+            .chain(&drive.source_children)
+            .find(|file| {
+                file.object.key.stable_id == object.key.stable_id
+                    || (object.key.stable_id.0.starts_with("pending:")
+                        && file.object.display_path == object.display_path)
+            })
+        {
             return Ok(file.object.key.stable_id.clone());
         }
         Err(BackendError::NotFound {
@@ -348,6 +373,12 @@ impl BackendAdapter for MemoryDrive {
             assert!(matches!(policy, ConflictResolution::Fail));
             let mut drive = lock(&self.0);
             drive.writes += 1;
+            if matches!(drive.write_fault, WriteFault::CreateFails) {
+                drive.write_fault = WriteFault::None;
+                return Err(BackendError::Internal(Box::new(std::io::Error::other(
+                    "synthetic create failure",
+                ))));
+            }
             drive.next_created_id += 1;
             let object = ObjectRef {
                 key: ObjectKey {
@@ -358,14 +389,15 @@ impl BackendAdapter for MemoryDrive {
                 display_path: target.display_path.clone(),
                 local_path_is_lossy: false,
             };
-            let id = object.key.stable_id.clone();
+            let id = (!matches!(drive.write_fault, WriteFault::CreateWithoutId))
+                .then(|| object.key.stable_id.clone());
             drive.created_files.push(File { object, bytes });
             return Ok(WriteOutcome {
                 ticket: OperationTicket {
                     id: TicketId(drive.writes as u64),
                     kind: OperationKind::Copy,
                 },
-                stable_id: Some(id),
+                stable_id: id,
             });
         }
         assert!(matches!(policy, ConflictResolution::Overwrite));
@@ -416,8 +448,22 @@ impl BackendAdapter for MemoryDrive {
         unreachable!("exact overwrite streams its snapshots")
     }
 
-    async fn mkdir(&self, _: &ObjectRef, _: &str) -> Result<ObjectRef, BackendError> {
-        unreachable!("exact overwrite does not create directories")
+    async fn mkdir(&self, parent: &ObjectRef, name: &str) -> Result<ObjectRef, BackendError> {
+        assert_eq!(parent.key.stable_id.0, "root");
+        let folder = ObjectRef {
+            key: ObjectKey {
+                stable_id: StableId("created-folder-id".into()),
+                ..parent.key.clone()
+            },
+            parent_stable_id: Some(parent.key.stable_id.clone()),
+            display_path: name.into(),
+            local_path_is_lossy: false,
+        };
+        assert!(lock(&self.0)
+            .created_folder
+            .replace(folder.clone())
+            .is_none());
+        Ok(folder)
     }
 
     async fn copy(
@@ -445,12 +491,24 @@ impl BackendAdapter for MemoryDrive {
     ) -> Result<OperationTicket, BackendError> {
         if matches!(mode, DeleteMode::Trash) {
             let mut drive = lock(&self.0);
+            drive.trashed_ids.push(object.key.stable_id.clone());
             if let Some(index) = drive
                 .created_files
                 .iter()
                 .position(|file| file.object.key.stable_id == object.key.stable_id)
             {
                 drive.created_files.remove(index);
+                return Ok(OperationTicket {
+                    id: TicketId(999),
+                    kind: OperationKind::Delete,
+                });
+            }
+            if drive
+                .created_folder
+                .as_ref()
+                .is_some_and(|folder| folder.key.stable_id == object.key.stable_id)
+            {
+                drive.created_folder = None;
                 return Ok(OperationTicket {
                     id: TicketId(999),
                     kind: OperationKind::Delete,
@@ -580,6 +638,10 @@ impl Fixture {
             source: source_file,
             target: target_file,
             created_files: Vec::new(),
+            created_folder: None,
+            source_directory: None,
+            source_children: Vec::new(),
+            trashed_ids: Vec::new(),
             next_created_id: 0,
             writes: 0,
             write_fault: WriteFault::None,
@@ -713,6 +775,36 @@ impl Fixture {
             .await
     }
 
+    fn ordered_source_directory(&self, children: &[(&str, &[u8])]) -> ObjectRef {
+        let root = virtual_root_path(&self.target.key.backend_id);
+        let mut directory = self.source.clone();
+        directory.key.stable_id = StableId(TEST_SOURCE_DIR.into());
+        directory.display_path = "test-source".into();
+        let mut drive = lock(&self.drive.0);
+        drive.source_directory = Some(directory.clone());
+        drive.source_children = children
+            .iter()
+            .enumerate()
+            .map(|(index, (name, bytes))| File {
+                object: ObjectRef {
+                    key: ObjectKey {
+                        stable_id: StableId(format!("test-child-{index}")),
+                        ..directory.key.clone()
+                    },
+                    parent_stable_id: Some(directory.key.stable_id.clone()),
+                    display_path: format!("test-source/{name}"),
+                    local_path_is_lossy: false,
+                },
+                bytes: bytes.to_vec(),
+            })
+            .collect();
+        directory.display_path = root
+            .join(&directory.display_path)
+            .to_string_lossy()
+            .into_owned();
+        directory
+    }
+
     fn assert_target(&self, expected: &ObjectRef, bytes: &[u8], writes: usize) {
         let drive = lock(&self.drive.0);
         assert_ref(&drive.target.object, expected);
@@ -744,9 +836,10 @@ impl Fixture {
 #[tokio::test]
 async fn directory_move_rolls_back_new_drive_children_after_later_overwrite_failure() {
     let fixture = Fixture::new();
-    let source = tempfile::tempdir().unwrap();
-    std::fs::write(source.path().join("a-new.bin"), b"new child").unwrap();
-    std::fs::write(source.path().join("b-overwrite.bin"), b"replacement").unwrap();
+    let source = fixture.ordered_source_directory(&[
+        ("a-new.bin", b"new child"),
+        ("b-overwrite.bin", b"replacement"),
+    ]);
     {
         let mut drive = lock(&fixture.drive.0);
         drive.target.object.display_path = "b-overwrite.bin".into();
@@ -757,23 +850,13 @@ async fn directory_move_rolls_back_new_drive_children_after_later_overwrite_fail
         .runtime
         .job_manager
         .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
-    let source_path = source.path().to_string_lossy().into_owned();
-    let source_ref = ObjectRef {
-        key: ObjectKey {
-            backend_id: BackendId("local".into()),
-            stable_id: StableId(source_path.clone()),
-        },
-        parent_stable_id: None,
-        display_path: source_path,
-        local_path_is_lossy: false,
-    };
     let destination = virtual_root_path(&fixture.target.key.backend_id);
     let result = Arc::clone(&fixture.runtime)
         .apply_pending_item(
             job_id.clone(),
             0,
             PendingFileItem {
-                source: source_ref,
+                source,
                 destination_path: destination.to_string_lossy().into_owned(),
                 installed_path: None,
                 undoable: false,
@@ -783,22 +866,187 @@ async fn directory_move_rolls_back_new_drive_children_after_later_overwrite_fail
             0,
         )
         .await;
-    assert!(result.is_err());
-    assert_eq!(
-        std::fs::read(source.path().join("a-new.bin")).unwrap(),
-        b"new child"
-    );
-    assert_eq!(
-        std::fs::read(source.path().join("b-overwrite.bin")).unwrap(),
-        b"replacement"
-    );
+    let error = result.unwrap_err();
     let drive = lock(&fixture.drive.0);
+    assert_eq!(drive.writes, 2, "both children tried to write: {error:?}");
+    assert_eq!(drive.source_children[0].bytes, b"new child");
+    assert_eq!(drive.source_children[1].bytes, b"replacement");
     assert!(drive.created_files.is_empty());
+    assert_eq!(drive.trashed_ids, [StableId("created-id-1".into())]);
     assert_eq!(
         drive.target.object.key.stable_id,
         StableId("target-id".into())
     );
     assert_eq!(drive.target.bytes, BEFORE);
+    fixture.runtime.cancel_job(&job_id);
+}
+
+#[tokio::test]
+async fn directory_copy_rolls_back_empty_created_drive_folder_by_exact_id() {
+    let fixture = Fixture::new();
+    let source = fixture.ordered_source_directory(&[("a-fail.bin", AFTER)]);
+    let destination = virtual_root_path(&fixture.target.key.backend_id).join("new-folder");
+    lock(&fixture.drive.0).write_fault = WriteFault::CreateFails;
+    let job_id = JobId(9_101_001);
+    fixture
+        .runtime
+        .job_manager
+        .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
+
+    let error = Arc::clone(&fixture.runtime)
+        .apply_pending_item(
+            job_id.clone(),
+            0,
+            PendingFileItem {
+                source,
+                destination_path: destination.to_string_lossy().into_owned(),
+                installed_path: None,
+                undoable: false,
+            },
+            false,
+            ConflictResolution::Skip,
+            0,
+        )
+        .await
+        .unwrap_err();
+
+    assert!(
+        error.message().contains("synthetic create failure"),
+        "{error:?}"
+    );
+    let drive = lock(&fixture.drive.0);
+    assert_eq!(drive.trashed_ids, [StableId("created-folder-id".into())]);
+    assert!(drive.created_folder.is_none());
+    assert!(drive.created_files.is_empty());
+    fixture.runtime.cancel_job(&job_id);
+}
+
+#[tokio::test]
+async fn directory_copy_does_not_trash_concurrent_skipped_child_after_later_failure() {
+    use crate::runtime::transfer_driver::tests::install_directory_child_pause;
+
+    let fixture = Fixture::new();
+    let root = virtual_root_path(&fixture.target.key.backend_id);
+    let destination = root.join("new-folder");
+    let source = fixture.ordered_source_directory(&[("a-raced.bin", AFTER), ("b-fail.bin", AFTER)]);
+    let mut raced = fixture.target.clone();
+    raced.key.stable_id = StableId("concurrent-id".into());
+    raced.display_path = "new-folder/a-raced.bin".into();
+    raced.parent_stable_id = Some(StableId("created-folder-id".into()));
+    let raced_path = root.join(&raced.display_path);
+    lock(&fixture.drive.0).write_fault = WriteFault::CreateFails;
+    let guidance = fixture.runtime.backend_error_guidance();
+    fixture
+        .runtime
+        .ensure_transfer_destination_listing(root.to_str().unwrap(), &guidance)
+        .await
+        .unwrap();
+    // The child is necessarily absent before its parent is created.
+    fixture.runtime.remember_negative_path(
+        &raced.key.backend_id,
+        raced_path.to_str().unwrap(),
+        crate::runtime::NegativeCacheKind::MissingPath,
+    );
+    let job_id = JobId(9_101_002);
+    fixture
+        .runtime
+        .job_manager
+        .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
+    let pause = install_directory_child_pause(&job_id);
+    let mut transfer = tokio::spawn(Arc::clone(&fixture.runtime).apply_pending_item(
+        job_id.clone(),
+        0,
+        PendingFileItem {
+            source,
+            destination_path: destination.to_string_lossy().into_owned(),
+            installed_path: None,
+            undoable: false,
+        },
+        false,
+        ConflictResolution::Skip,
+        0,
+    ));
+    tokio::select! {
+        () = pause.entered.notified() => {}
+        result = &mut transfer => panic!("transfer did not reach its first child: {result:?}"),
+    }
+    assert!(!fixture
+        .runtime
+        .path_exists(&raced_path, &guidance)
+        .await
+        .unwrap());
+    lock(&fixture.drive.0).created_files.push(File {
+        object: raced.clone(),
+        bytes: RACED.to_vec(),
+    });
+    // Publish the new listing entry and invalidate the negative cache before Skip checks it.
+    fixture
+        .runtime
+        .ensure_transfer_destination_listing(destination.to_str().unwrap(), &guidance)
+        .await
+        .unwrap();
+    fixture
+        .runtime
+        .clear_negative_path(&raced.key.backend_id, raced_path.to_str().unwrap());
+    pause.release.notify_one();
+    let error = transfer.await.unwrap().unwrap_err();
+    assert!(
+        error.message().contains("synthetic create failure"),
+        "{error:?}"
+    );
+    assert!(
+        error
+            .message()
+            .contains("created Drive directory was not empty during rollback"),
+        "{error:?}"
+    );
+    let drive = lock(&fixture.drive.0);
+    assert_eq!(drive.writes, 1, "only the later sibling tried to write");
+    assert!(
+        drive.trashed_ids.is_empty(),
+        "Trashed IDs: {:?}",
+        drive.trashed_ids
+    );
+    assert_eq!(drive.created_files.len(), 1);
+    assert_ref(&drive.created_files[0].object, &raced);
+    assert_eq!(drive.created_files[0].bytes, RACED);
+    fixture.runtime.cancel_job(&job_id);
+}
+
+#[tokio::test]
+async fn directory_copy_reports_an_unidentified_create_without_trashing_it() {
+    let fixture = Fixture::new();
+    let source = fixture.ordered_source_directory(&[("unidentified.bin", AFTER)]);
+    let destination = virtual_root_path(&fixture.target.key.backend_id);
+    lock(&fixture.drive.0).write_fault = WriteFault::CreateWithoutId;
+    let job_id = JobId(9_101_003);
+    fixture
+        .runtime
+        .job_manager
+        .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
+    let error = Arc::clone(&fixture.runtime)
+        .apply_pending_item(
+            job_id.clone(),
+            0,
+            PendingFileItem {
+                source,
+                destination_path: destination.to_string_lossy().into_owned(),
+                installed_path: None,
+                undoable: false,
+            },
+            false,
+            ConflictResolution::Overwrite,
+            0,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.message().contains("no exact ID returned"),
+        "{error:?}"
+    );
+    let drive = lock(&fixture.drive.0);
+    assert_eq!(drive.created_files.len(), 1);
+    assert!(drive.trashed_ids.is_empty());
     fixture.runtime.cancel_job(&job_id);
 }
 

@@ -1,16 +1,16 @@
 use super::*;
 
 impl AppRuntime {
-    /// Creates the destination directory of a copy unless it exists; returns whether it was
-    /// created (only then does the copy own its metadata).
+    /// Creates the destination directory of a copy unless it exists; returns the exact object
+    /// from `mkdir` so callers can track ownership without resolving the name again.
     pub(super) async fn create_directory_if_missing(
         &self,
         resolved: &ResolvedBackend,
         path: &Path,
         guidance: &BackendErrorGuidance,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<ObjectRef>, String> {
         if self.path_exists(path, guidance).await? {
-            return Ok(false);
+            return Ok(None);
         }
 
         if resolved.kind == VolumeKind::Local
@@ -32,8 +32,11 @@ impl AppRuntime {
             .mkdir(&parent_ref, name)
             .await
             .map_err(|error| error.to_string())?;
+        if resolved.backend_id.0.starts_with("google-drive:") {
+            require_exact_drive_creation(resolved, path, Some(&created))?;
+        }
         self.remember_remote_object(&created, &created.display_path);
-        Ok(true)
+        Ok(Some(created))
     }
 
     pub(super) async fn verify_directory_copy(
@@ -103,6 +106,30 @@ impl AppRuntime {
 
         Ok(())
     }
+}
+
+/// Accept only a create receipt for an exact object on this Drive, never a path-derived ID.
+pub(super) fn require_exact_drive_creation<'a>(
+    resolved: &ResolvedBackend,
+    path: &Path,
+    created: Option<&'a ObjectRef>,
+) -> Result<&'a ObjectRef, String> {
+    created
+        .filter(|object| {
+            let id = &object.key.stable_id;
+            object.key.backend_id == resolved.backend_id
+                && id != &resolved.root_stable_id
+                && object.parent_stable_id.as_ref() != Some(id)
+                && id.0 != "root"
+                && !id.0.is_empty()
+                && !id.0.starts_with("pending:")
+        })
+        .ok_or_else(|| {
+            format!(
+                "Could not establish rollback ownership for created Drive object {}: no exact ID returned",
+                path.display()
+            )
+        })
 }
 
 /// Runs VerifyLight and escalates to VerifyStrong when required or inconclusive.
