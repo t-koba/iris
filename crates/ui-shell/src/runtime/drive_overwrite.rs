@@ -133,20 +133,41 @@ impl AppRuntime {
         let src = self.resolve_backend(source_path);
         let source = self.source_object_ref(source, &src)?;
         let reservation = self.drive_overwrites.reserve(target)?;
-        let mut saved = reservation.saved();
+        let saved = reservation.saved();
         let owner_changed = saved
             .as_ref()
             .is_some_and(|saved| saved.transfer.as_ref() != Some(&transfer));
-        if owner_changed {
-            if saved.as_ref().is_some_and(|saved| saved.uncertain) {
-                return Err(recovery_error(
-                    "A prior Drive overwrite belongs to a different transfer",
-                ));
+        let superseded = if owner_changed {
+            if let Some(saved) = saved.as_ref().filter(|saved| saved.uncertain) {
+                if !same_target(&saved.overwrite.0.target, target) {
+                    return Err(recovery_error(
+                        "The previous Drive overwrite target identity changed",
+                    ));
+                }
+                match compare(
+                    dst.adapter.as_ref(),
+                    target,
+                    &saved.overwrite.0.before,
+                    Some(&saved.overwrite.0.after),
+                    Some(control),
+                )
+                .await?
+                {
+                    Match::Expected | Match::Replacement => Some(saved.clone()),
+                    Match::Neither => {
+                        return Err(recovery_error(
+                            "The previous Drive overwrite target matches neither retained snapshot",
+                        ));
+                    }
+                }
+            } else {
+                lock(&self.drive_overwrites.recovery).remove(&reservation.key);
+                None
             }
-            lock(&self.drive_overwrites.recovery).remove(&reservation.key);
-            saved = None;
-        }
-        let overwrite = if let Some(saved) = &saved {
+        } else {
+            None
+        };
+        let overwrite = if let Some(saved) = saved.as_ref().filter(|_| !owner_changed) {
             if saved.undo
                 || saved.transfer.is_none()
                 || saved.overwrite.0.source.key != source.key
@@ -179,6 +200,7 @@ impl AppRuntime {
                 &overwrite,
                 false,
                 Some(transfer),
+                superseded.as_ref(),
                 ApplyContext {
                     progress,
                     control: Some(control),
@@ -247,6 +269,7 @@ impl AppRuntime {
                 overwrite,
                 undo,
                 None,
+                None,
                 ApplyContext {
                     progress: &progress,
                     control: None,
@@ -298,6 +321,7 @@ impl Reservation<'_> {
         overwrite: &DriveOverwrite,
         undo: bool,
         transfer: Option<Transfer>,
+        superseded: Option<&Recovery>,
         context: ApplyContext<'_>,
     ) -> Result<u64, String> {
         let ApplyContext {
@@ -312,7 +336,18 @@ impl Reservation<'_> {
             (&change.before, &change.after, change.after_mtime)
         };
         let saved = self.saved();
-        if saved
+        if let Some(superseded) = superseded {
+            if !saved.as_ref().is_some_and(|saved| {
+                saved.overwrite == superseded.overwrite
+                    && saved.undo == superseded.undo
+                    && saved.transfer == superseded.transfer
+                    && saved.uncertain == superseded.uncertain
+            }) {
+                return Err(recovery_error(
+                    "The previous Drive recovery changed before replacement",
+                ));
+            }
+        } else if saved
             .as_ref()
             .is_some_and(|saved| saved.overwrite != *overwrite || saved.undo != undo)
         {
@@ -324,7 +359,7 @@ impl Reservation<'_> {
             wait_if_paused_or_canceled(control).await?;
         }
         let handle = replacement.read_handle().await.map_err(snapshot_error)?;
-        let uncertain = saved.as_ref().is_some_and(|saved| saved.uncertain);
+        let uncertain = superseded.is_none() && saved.as_ref().is_some_and(|saved| saved.uncertain);
         match compare(
             backend,
             &change.target,

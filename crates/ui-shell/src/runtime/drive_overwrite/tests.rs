@@ -28,6 +28,7 @@ enum WriteFault {
     BeforeCommit,
     AfterCommit,
     AfterCommitUnreadable,
+    BeforeCommitUnreadable,
     AfterCommitReadBlocks,
 }
 
@@ -201,11 +202,14 @@ impl BackendAdapter for MemoryDrive {
         drive.writes += 1;
         assert_ref(target, &drive.target.object);
         let fault = std::mem::take(&mut drive.write_fault);
-        if !matches!(fault, WriteFault::BeforeCommit) {
+        if !matches!(
+            fault,
+            WriteFault::BeforeCommit | WriteFault::BeforeCommitUnreadable
+        ) {
             drive.target.bytes = bytes;
         }
         match fault {
-            WriteFault::AfterCommitUnreadable => {
+            WriteFault::AfterCommitUnreadable | WriteFault::BeforeCommitUnreadable => {
                 drive.target_read_fault = Some(ReadFault::Truncated);
             }
             WriteFault::AfterCommitReadBlocks => drive.target_read_blocks = true,
@@ -529,38 +533,109 @@ async fn a_committed_write_with_a_lost_acknowledgement_is_applied_once() {
 }
 
 #[tokio::test]
-async fn a_new_transfer_cannot_reuse_ambiguous_bytes_from_an_older_job() {
+async fn a_new_transfer_reconciles_an_abandoned_write_and_captures_current_source() {
+    for (fault, before) in [
+        (WriteFault::BeforeCommitUnreadable, BEFORE),
+        (WriteFault::AfterCommitUnreadable, AFTER),
+    ] {
+        let fixture = Fixture::new();
+        lock(&fixture.drive.0).write_fault = fault;
+        let first_evidence = DestinationWriteEvidence::default();
+        assert!(fixture
+            .overwrite_with_evidence(&first_evidence)
+            .await
+            .is_err());
+        assert_eq!(
+            first_evidence.current(),
+            TransferWriteOutcome::MayHaveWritten
+        );
+        assert!(fixture
+            .recovery()
+            .is_some_and(|recovery| recovery.uncertain));
+
+        {
+            let mut drive = lock(&fixture.drive.0);
+            drive.source.bytes = CHANGED.to_vec();
+            drive.target_read_fault = None;
+        }
+        let second_evidence = DestinationWriteEvidence::default();
+        let (bytes, item) = fixture
+            .overwrite_for_transfer((JobId(2), 0), &second_evidence, &TransferControl::default())
+            .await
+            .unwrap();
+
+        assert_eq!(bytes, CHANGED.len() as u64);
+        assert_eq!(
+            item.drive_overwrite.as_ref().unwrap().0.before.len(),
+            before.len() as u64
+        );
+        assert_eq!(
+            second_evidence.current(),
+            TransferWriteOutcome::MayHaveWritten
+        );
+        assert!(fixture.recovery().is_none());
+        fixture.assert_target(&fixture.target, CHANGED, 2);
+    }
+}
+
+#[tokio::test]
+async fn a_new_transfer_keeps_uncertain_recovery_when_target_matches_neither_snapshot() {
     let fixture = Fixture::new();
     lock(&fixture.drive.0).write_fault = WriteFault::AfterCommitUnreadable;
-    let first_evidence = DestinationWriteEvidence::default();
-    assert!(fixture
-        .overwrite_with_evidence(&first_evidence)
-        .await
-        .is_err());
-    assert_eq!(
-        first_evidence.current(),
-        TransferWriteOutcome::MayHaveWritten
-    );
-    assert!(fixture
-        .recovery()
-        .is_some_and(|recovery| recovery.uncertain));
-
+    assert!(fixture.overwrite().await.is_err());
     {
         let mut drive = lock(&fixture.drive.0);
-        drive.source.bytes = CHANGED.to_vec();
+        drive.target.bytes = CHANGED.to_vec();
         drive.target_read_fault = None;
+        drive.source.bytes = b"new payload".to_vec();
     }
-    let second_evidence = DestinationWriteEvidence::default();
+    let evidence = DestinationWriteEvidence::default();
     let error = fixture
-        .overwrite_for_transfer((JobId(2), 0), &second_evidence, &TransferControl::default())
+        .overwrite_for_transfer((JobId(2), 0), &evidence, &TransferControl::default())
         .await
         .unwrap_err();
 
-    assert!(error.contains("different transfer"));
-    assert_eq!(second_evidence.current(), TransferWriteOutcome::NoWrite);
+    assert!(error.contains("neither retained snapshot"));
+    assert_eq!(evidence.current(), TransferWriteOutcome::NoWrite);
     assert!(fixture
         .recovery()
         .is_some_and(|recovery| recovery.uncertain));
+    fixture.assert_target(&fixture.target, CHANGED, 1);
+}
+
+#[tokio::test]
+async fn canceled_new_capture_keeps_the_previous_uncertain_recovery() {
+    let fixture = Arc::new(Fixture::new());
+    lock(&fixture.drive.0).write_fault = WriteFault::AfterCommitUnreadable;
+    assert!(fixture.overwrite().await.is_err());
+    let source_read_notify = {
+        let mut drive = lock(&fixture.drive.0);
+        drive.target_read_fault = None;
+        drive.source_read_blocks = true;
+        drive.source_read_notify.clone()
+    };
+    let control = Arc::new(TransferControl::default());
+    let evidence = DestinationWriteEvidence::default();
+    let task_fixture = Arc::clone(&fixture);
+    let task_control = Arc::clone(&control);
+    let task_evidence = evidence.clone();
+    let task = tokio::spawn(async move {
+        task_fixture
+            .overwrite_for_transfer((JobId(2), 0), &task_evidence, &task_control)
+            .await
+    });
+
+    source_read_notify.notified().await;
+    control.cancel();
+    assert!(task
+        .await
+        .unwrap()
+        .unwrap_err()
+        .contains("transfer canceled"));
+    assert_eq!(evidence.current(), TransferWriteOutcome::NoWrite);
+    assert!(fixture
+        .recovery()
+        .is_some_and(|recovery| recovery.uncertain && recovery.transfer == Some(TRANSFER)));
     fixture.assert_target(&fixture.target, AFTER, 1);
 }
 
