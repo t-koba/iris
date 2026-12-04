@@ -298,18 +298,7 @@ fn cloud_backends_subscription() -> Subscription<Message> {
                 let _watch_handle = iris_subscription_manager::watch_cloud_backends(sender);
 
                 while receiver.recv().await.is_some() {
-                    let items = app_runtime()
-                        .restore_cloud_backends()
-                        .await
-                        .into_iter()
-                        .map(|location| crate::state::SidebarItem {
-                            name: location.name,
-                            path: location.path,
-                            badge: "Cl".to_string(),
-                            badge_color: [0.2, 0.6, 0.85, 1.0],
-                            ejectable: false,
-                        })
-                        .collect();
+                    let items = app_runtime().restore_cloud_backends().await;
                     if output
                         .send(DirectoryMessage::CloudBackendsLoaded(items).into())
                         .await

@@ -2,7 +2,10 @@ use super::helpers::navigate_pane_to_path;
 use super::helpers::navigate_to_path;
 use crate::i18n::{capture_locale, tr, tr_with, tr_with_locale};
 use crate::messages::{ConnectionMessage, Message};
-use crate::runtime::{app_runtime, CloudSidebarLocation, SmbNativeConnectRequest};
+use crate::runtime::{
+    app_runtime, is_shared_drive_root, shared_drive_display_name, shared_drive_root_for_account,
+    CloudSidebarLocation, SmbNativeConnectRequest,
+};
 use crate::state::{
     parse_smb_port_input, AppState, CloudConnectFormState, CloudProvider, DialogState,
     DriveAuthorizationAttempt, NetworkConnectFormState, NetworkProtocol, NotificationAction,
@@ -236,11 +239,18 @@ pub fn handle(state: &mut AppState, message: ConnectionMessage) -> Task<Message>
                 );
                 return Task::none();
             }
+            let primary = Path::new(&path);
+            let shared = shared_drive_root_for_account(primary);
+            let paths = std::iter::once(primary)
+                .chain(shared.as_deref())
+                .collect::<Vec<_>>();
             for group in &mut state.sidebar_groups {
-                group.items.retain(|item| item.path != path);
+                group
+                    .items
+                    .retain(|item| !paths.contains(&Path::new(&item.path)));
             }
             Task::batch([
-                leave_disconnected_root(state, Path::new(&path)),
+                leave_disconnected_roots(state, &paths),
                 Task::done(Message::SaveLayoutConfig),
             ])
         }
@@ -263,7 +273,7 @@ pub fn handle(state: &mut AppState, message: ConnectionMessage) -> Task<Message>
             for group in &mut state.sidebar_groups {
                 group.items.retain(|item| item.path != path);
             }
-            leave_disconnected_root(state, Path::new(&path))
+            leave_disconnected_roots(state, &[Path::new(&path)])
         }
         ConnectionMessage::UnmountVolumeCompleted {
             result: Err(message),
@@ -283,14 +293,17 @@ pub fn handle(state: &mut AppState, message: ConnectionMessage) -> Task<Message>
 
 /// Moves every tab that shows the disconnected root to the home folder; active tabs reload now,
 /// the others when they are next shown.
-fn leave_disconnected_root(state: &mut AppState, mount_path: &Path) -> Task<Message> {
+fn leave_disconnected_roots(state: &mut AppState, paths: &[&Path]) -> Task<Message> {
     let fallback = dirs_next::home_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("/"))
         .to_string_lossy()
         .into_owned();
     let mut active_panes = Vec::new();
     for (pane_idx, is_active, tab) in state.all_tabs_mut() {
-        if !Path::new(&tab.current_path).starts_with(mount_path) {
+        if !paths
+            .iter()
+            .any(|path| Path::new(&tab.current_path).starts_with(path))
+        {
             continue;
         }
         if is_active {
@@ -636,8 +649,9 @@ pub fn perform_connect_cloud(state: &mut AppState) -> Task<Message> {
         return Task::none();
     };
     let display_name = form.display_name.clone();
-    let completed = |result: Result<CloudSidebarLocation, String>| {
-        ConnectionMessage::ConnectCloudCompleted(result.map(cloud_sidebar_item)).into()
+    let completed = |result| ConnectionMessage::ConnectCloudCompleted(result).into();
+    let single = move |result: Result<CloudSidebarLocation, String>| {
+        completed(result.map(|item| vec![item]))
     };
     match form.provider {
         CloudProvider::S3 => {
@@ -671,7 +685,7 @@ pub fn perform_connect_cloud(state: &mut AppState) -> Task<Message> {
                         .connect_pcloud_account(display_name, callback_url, guidance)
                         .await
                 },
-                completed,
+                single,
             )
         }
         CloudProvider::GoogleDrive if cloud_form_visible => {
@@ -691,7 +705,7 @@ pub fn perform_connect_cloud(state: &mut AppState) -> Task<Message> {
                         .connect_webdav_account(display_name, base_url, secret, guidance)
                         .await
                 },
-                completed,
+                single,
             )
         }
     }
@@ -735,7 +749,6 @@ fn perform_connect_drive(
             app_runtime()
                 .connect_google_drive_account(display_name, client_id, scope, tokens)
                 .await
-                .map(cloud_sidebar_item)
                 .map_err(|_| "connections-drive-connect-failed")
         },
     )
@@ -748,7 +761,7 @@ fn drive_connect_task<T: Send + 'static, P>(
     persist: impl FnOnce(T) -> P + Send + 'static,
 ) -> Task<Message>
 where
-    P: Future<Output = Result<SidebarItem, &'static str>> + Send + 'static,
+    P: Future<Output = Result<Vec<CloudSidebarLocation>, &'static str>> + Send + 'static,
 {
     Task::run(
         iced::stream::channel(1, async move |mut events| {
@@ -799,15 +812,15 @@ fn drive_connect_completed(
     state: &mut AppState,
     id: &Arc<()>,
     persistence_approved: bool,
-    result: Result<SidebarItem, &'static str>,
+    result: Result<Vec<CloudSidebarLocation>, &'static str>,
 ) -> Task<Message> {
     let active = active_drive_attempt(state, id).is_some();
     match result {
-        Ok(item) if active => return connect_cloud_completed(state, Ok(item)),
-        Ok(item) => {
+        Ok(locations) if active => return connect_cloud_completed(state, Ok(locations)),
+        Ok(locations) => {
             // Persistence was already approved. Show the saved connection without interrupting
             // the user's current dialog or navigation.
-            add_item_to_group(state, SidebarGroupKind::Cloud, item);
+            add_cloud_locations(state, locations);
         }
         Err(key) if active => {
             if let Some(form) = active_cloud_form_mut(&mut state.active_dialog) {
@@ -847,13 +860,14 @@ pub fn connect_network_completed(
 
 pub fn connect_cloud_completed(
     state: &mut AppState,
-    result: Result<SidebarItem, String>,
+    result: Result<Vec<CloudSidebarLocation>, String>,
 ) -> Task<Message> {
     match result {
-        Ok(item) => {
-            add_item_to_group(state, SidebarGroupKind::Cloud, item.clone());
+        Ok(locations) => {
+            let primary = locations.first().map(|item| item.path.clone());
+            add_cloud_locations(state, locations);
             state.active_dialog = None;
-            navigate_to_path(state, item.path)
+            primary.map_or_else(Task::none, |path| navigate_to_path(state, path))
         }
         Err(message) => {
             if let Some(form) = active_cloud_form_mut(&mut state.active_dialog) {
@@ -884,8 +898,15 @@ pub fn sync_mounted_volume_group(state: &mut AppState, volumes: Vec<MountedVolum
         .collect();
 }
 
-pub fn cloud_backends_loaded(state: &mut AppState, items: Vec<SidebarItem>) {
-    group_of_kind(state, SidebarGroupKind::Cloud).items = items;
+pub fn cloud_backends_loaded(state: &mut AppState, locations: Vec<CloudSidebarLocation>) {
+    group_of_kind(state, SidebarGroupKind::Cloud).items =
+        locations.into_iter().map(cloud_sidebar_item).collect();
+}
+
+fn add_cloud_locations(state: &mut AppState, locations: Vec<CloudSidebarLocation>) {
+    for item in locations.into_iter().map(cloud_sidebar_item) {
+        add_item_to_group(state, SidebarGroupKind::Cloud, item);
+    }
 }
 
 pub fn add_item_to_group(state: &mut AppState, kind: SidebarGroupKind, item: SidebarItem) {
@@ -995,7 +1016,11 @@ fn to_mount_protocol(
 
 fn cloud_sidebar_item(location: CloudSidebarLocation) -> SidebarItem {
     SidebarItem {
-        name: location.name,
+        name: if is_shared_drive_root(Path::new(&location.path)) {
+            shared_drive_display_name(&location.name)
+        } else {
+            location.name
+        },
         path: location.path,
         badge: "Cl".to_string(),
         badge_color: [0.2, 0.6, 0.85, 1.0],
@@ -1251,23 +1276,47 @@ mod tests {
         );
         assert!(active_drive_attempt(&state, &id).unwrap().is_finishing());
         set_cloud_provider(&mut state, CloudProvider::S3);
-        let location = CloudSidebarLocation {
+        let path = "/__iris_remote__/google-drive:0123456789abcdef0123456789abcdef".to_owned();
+        let shared_path = "/__iris_remote__/google-drive-shared:0123456789abcdef0123456789abcdef";
+        let locations = [path.as_str(), shared_path].map(|path| CloudSidebarLocation {
             name: "Test Drive".into(),
-            path: "/__iris_remote__/google-drive:example".into(),
-        };
+            path: path.into(),
+        });
         let _ = handle(
             &mut state,
             ConnectionMessage::DriveConnectCompleted {
                 id,
                 persistence_approved: true,
-                result: Ok(cloud_sidebar_item(location)),
+                result: Ok(locations.to_vec()),
             },
         );
         assert_eq!(drive_form(&state).provider, CloudProvider::S3);
+        let items = &group_of_kind(&mut state, SidebarGroupKind::Cloud).items;
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].name, "Test Drive");
+        assert_eq!(items[1].path, shared_path);
+        assert_eq!(items[1].name, shared_drive_display_name("Test Drive"));
+        assert!(!items[1].ejectable);
+        let favorite = items[1].clone();
+        cloud_backends_loaded(&mut state, locations.to_vec());
         assert_eq!(
-            group_of_kind(&mut state, SidebarGroupKind::Cloud).items[0].name,
-            "Test Drive"
+            group_of_kind(&mut state, SidebarGroupKind::Cloud)
+                .items
+                .len(),
+            2
         );
+        add_item_to_group(&mut state, SidebarGroupKind::Favorites, favorite);
+        let _ = handle(
+            &mut state,
+            ConnectionMessage::DisconnectCloudAccountCompleted {
+                path,
+                result: Ok(()),
+                failure_title: String::new(),
+            },
+        );
+        for kind in [SidebarGroupKind::Cloud, SidebarGroupKind::Favorites] {
+            assert!(group_of_kind(&mut state, kind).items.is_empty());
+        }
     }
 
     #[test]

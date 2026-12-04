@@ -1,6 +1,6 @@
 use crate::i18n::tr;
 use crate::messages::{DirectoryMessage, Message};
-use crate::runtime::{app_runtime, CloudSidebarLocation};
+use crate::runtime::app_runtime;
 use crate::state::{AppState, SidebarGroup, SidebarGroupKind, SidebarItem};
 use crate::update::helpers::navigate_to_target;
 use iced::Task;
@@ -27,14 +27,7 @@ pub fn init() -> (AppState, Task<Message>) {
         DirectoryMessage::RestoredJobsLoaded(jobs).into()
     });
     let restore_cloud_task = Task::perform(
-        async move {
-            app_runtime()
-                .restore_cloud_backends()
-                .await
-                .into_iter()
-                .map(cloud_sidebar_item)
-                .collect::<Vec<_>>()
-        },
+        async move { app_runtime().restore_cloud_backends().await },
         |items| DirectoryMessage::CloudBackendsLoaded(items).into(),
     );
     let system_theme_task = iced::system::theme().map(Message::SystemThemeChanged);
@@ -135,14 +128,4 @@ fn init_sidebar_groups() -> Vec<SidebarGroup> {
 
 fn color_to_array(color: iced::Color) -> [f32; 4] {
     [color.r, color.g, color.b, color.a]
-}
-
-fn cloud_sidebar_item(location: CloudSidebarLocation) -> SidebarItem {
-    SidebarItem {
-        name: location.name,
-        path: location.path,
-        badge: "Cl".to_string(),
-        badge_color: [0.2, 0.6, 0.85, 1.0],
-        ejectable: false,
-    }
 }

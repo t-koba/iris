@@ -191,16 +191,26 @@ impl AppRuntime {
 
     pub async fn restore_cloud_backends(&self) -> Vec<CloudSidebarLocation> {
         let _accounts = self.cloud_accounts_lock.lock().await;
-        let configs = self.load_cloud_accounts().unwrap_or_default();
+        let mut configs = self.load_cloud_accounts().unwrap_or_default();
+        // The catalog namespace is reserved for views derived from a saved account.
+        configs.retain(|config| !cloud_account_backend_id(config).starts_with(SHARED_DRIVE_PREFIX));
         let configured_backend_ids = configs
             .iter()
-            .map(cloud_account_backend_id)
-            .map(str::to_string)
+            .flat_map(|config| {
+                let shared = match config {
+                    CloudAccountConfig::GoogleDrive(account) => {
+                        account.configured_shared_backend_id()
+                    }
+                    _ => None,
+                };
+                std::iter::once(cloud_account_backend_id(config).to_owned())
+                    .chain(shared.map(|id| id.0))
+            })
             .collect::<HashSet<_>>();
         let mut locations = Vec::new();
         for config in configs {
-            if let Ok(location) = self.register_cloud_account(config, false).await {
-                locations.push(location);
+            if let Ok(account_locations) = self.register_cloud_account(config, false).await {
+                locations.extend(account_locations);
             }
         }
         let stale_cloud_roots = self
@@ -213,7 +223,7 @@ impl AppRuntime {
             .map(|backend| backend.root_path.clone())
             .collect::<Vec<_>>();
         for root_path in stale_cloud_roots {
-            self.unregister_mount(&root_path);
+            self.unregister_cloud_root(&root_path);
         }
         locations
     }
@@ -226,7 +236,7 @@ impl AppRuntime {
         endpoint_url: Option<String>,
         custom_endpoint_conditional_writes_confirmed: bool,
         prefix: Option<String>,
-    ) -> Result<CloudSidebarLocation, String> {
+    ) -> Result<Vec<CloudSidebarLocation>, String> {
         let backend_id = BackendId(format!(
             "s3:{}",
             short_config_hash(&[
@@ -245,10 +255,10 @@ impl AppRuntime {
             custom_endpoint_conditional_writes_confirmed,
             prefix,
         };
-        let location = self.register_cloud_account(config.clone(), true).await?;
+        let locations = self.register_cloud_account(config.clone(), true).await?;
         self.mutate_cloud_accounts(move |runtime| {
             runtime.publish_cloud_accounts(runtime.stage_cloud_account_replacement(config)?)?;
-            Ok(location)
+            Ok(locations)
         })
         .await
     }
@@ -335,7 +345,9 @@ impl AppRuntime {
         path: &Path,
         delete_secret: impl FnOnce(&CloudAccountConfig) -> Result<(), String>,
     ) -> Result<bool, String> {
-        let Some(backend_id) = cloud_backend_id_for_root(path) else {
+        let Some(backend_id) =
+            cloud_backend_id_for_root(path).filter(|id| !is_shared_drive_backend_id(id))
+        else {
             return Ok(false);
         };
         let _accounts = self.lock_cloud_accounts()?;
@@ -368,12 +380,25 @@ impl AppRuntime {
                 )),
             };
         }
-        self.unregister_mount(path);
-        self.known_remote_paths
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(&backend_id);
+        self.unregister_cloud_account_roots(path);
         Ok(true)
+    }
+
+    fn unregister_cloud_account_roots(&self, path: &Path) {
+        self.unregister_cloud_root(path);
+        if let Some(shared) = shared_drive_root_for_account(path) {
+            self.unregister_cloud_root(&shared);
+        }
+    }
+
+    fn unregister_cloud_root(&self, path: &Path) {
+        self.unregister_mount(path);
+        if let Some(id) = cloud_backend_id_for_root(path) {
+            self.known_remote_paths
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&id);
+        }
     }
 
     pub fn begin_pcloud_authorization(
@@ -577,7 +602,7 @@ impl AppRuntime {
         &self,
         config: CloudAccountConfig,
         verify_s3: bool,
-    ) -> Result<CloudSidebarLocation, String> {
+    ) -> Result<Vec<CloudSidebarLocation>, String> {
         match config {
             CloudAccountConfig::GoogleDrive(account) => self
                 .restore_google_drive_account(account)
@@ -606,13 +631,13 @@ impl AppRuntime {
                 if verify_s3 {
                     adapter.connect().await.map_err(|error| error.to_string())?;
                 }
-                Ok(self.register_remote_backend(
+                Ok(vec![self.register_remote_backend(
                     backend_id,
                     display_name,
                     StableId(prefix.unwrap_or_default()),
                     VolumeKind::OtherNetwork,
                     adapter,
-                ))
+                )])
             }
             CloudAccountConfig::WebDav {
                 backend_id,
@@ -620,14 +645,17 @@ impl AppRuntime {
                 base_url,
             } => {
                 let backend_id = BackendId(backend_id);
-                Ok(
-                    self.restore_webdav_account(backend_id, display_name, &base_url, |id, base| {
+                Ok(vec![self.restore_webdav_account(
+                    backend_id,
+                    display_name,
+                    &base_url,
+                    |id, base| {
                         let load = webdav_credential_loader(&id, |id| {
                             CredentialManager::new().load_webdav_secret(id)
                         });
                         WebDavAdapter::with_credential_loader(id, base, load)
-                    }),
-                )
+                    },
+                )])
             }
             CloudAccountConfig::PCloud {
                 backend_id,
@@ -644,7 +672,11 @@ impl AppRuntime {
                     StdDuration::from_secs(transfer_idle_timeout_secs),
                 )
                 .map_err(str::to_owned)?;
-                Ok(self.register_pcloud_backend(backend_id, display_name, adapter))
+                Ok(vec![self.register_pcloud_backend(
+                    backend_id,
+                    display_name,
+                    adapter,
+                )])
             }
         }
     }

@@ -1,3 +1,4 @@
+use super::oauth::DriveScope;
 use super::{
     decimal, native_mime, validate_file_id, DriveClient, DriveError, DriveFile, FOLDER_MIME_TYPE,
 };
@@ -22,17 +23,25 @@ use std::{
     collections::HashSet,
     io,
     pin::Pin,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
 };
 use tokio::io::AsyncRead;
 use tokio_util::io::StreamReader;
 
 const ROOT_ALIAS: &str = "root";
+const SHARED_DRIVES_NAME: &str = "Shared Drives";
+
+/// Stable ID of the virtual Shared Drives catalog, not a Google Drive file ID.
+pub const SHARED_DRIVE_CATALOG_ROOT_ID: &str = "virtual:shared-drives";
 
 /// Browsing, L1 metadata, binary transfers, Workspace exports, and folder creation for Drive.
 /// Object references use Drive file IDs; `root` also addresses My Drive's root.
 pub struct GoogleDriveAdapter {
-    client: DriveClient,
+    client: Arc<DriveClient>,
+    shared_drives: bool,
     backend_id: BackendId,
     ticket_counter: AtomicU64,
 }
@@ -40,10 +49,36 @@ pub struct GoogleDriveAdapter {
 impl GoogleDriveAdapter {
     pub fn new(client: DriveClient, backend_id: BackendId) -> Self {
         Self {
-            client,
+            client: Arc::new(client),
+            shared_drives: false,
             backend_id,
             ticket_counter: AtomicU64::new(1),
         }
+    }
+
+    /// Creates a separate catalog view using this adapter's client and token provider.
+    /// The caller supplies a separate backend ID and the scope actually granted to the provider.
+    pub fn shared_drive_catalog(
+        &self,
+        backend_id: BackendId,
+        granted_scope: DriveScope,
+    ) -> Result<Self, BackendError> {
+        if granted_scope != DriveScope::FullDrive {
+            return Err(BackendError::Unsupported {
+                operation: "browse Shared Drives without full Drive scope",
+            });
+        }
+        if backend_id == self.backend_id {
+            return Err(invalid_data(
+                "Shared Drive view requires a distinct backend ID",
+            ));
+        }
+        Ok(Self {
+            client: Arc::clone(&self.client),
+            shared_drives: true,
+            backend_id,
+            ticket_counter: AtomicU64::new(1),
+        })
     }
 
     fn object_ref(
@@ -63,6 +98,23 @@ impl GoogleDriveAdapter {
         }
     }
 
+    fn child_entry(
+        &self,
+        parent: &ObjectRef,
+        id: String,
+        name: String,
+        is_dir: bool,
+    ) -> EntryNameOnly {
+        let display_path = child_display_path(&parent.display_path, &name);
+        EntryNameOnly {
+            object_ref: self.object_ref(id, Some(parent.key.stable_id.clone()), display_path),
+            name,
+            is_dir,
+            is_symlink: false,
+            is_inaccessible: false,
+        }
+    }
+
     fn check_backend(&self, object: &ObjectRef) -> Result<(), BackendError> {
         if object.key.backend_id != self.backend_id {
             return Err(BackendError::Internal(Box::new(io::Error::new(
@@ -73,20 +125,33 @@ impl GoogleDriveAdapter {
         Ok(())
     }
 
-    fn file_id<'a>(&self, object: &'a ObjectRef) -> Result<&'a str, BackendError> {
+    fn object_id<'a>(&self, object: &'a ObjectRef) -> Result<&'a str, BackendError> {
         self.check_backend(object)?;
         let id = &object.key.stable_id.0;
-        validate_file_id(id).map_err(|err| BackendError::Internal(Box::new(err)))?;
+        if id != SHARED_DRIVE_CATALOG_ROOT_ID || !self.shared_drives {
+            self.check_file_id(id)?;
+        }
         Ok(id)
     }
 
-    async fn file_metadata(&self, object: &ObjectRef) -> Result<DriveFile, BackendError> {
-        let id = self.file_id(object)?;
+    fn check_file_id(&self, id: &str) -> Result<(), BackendError> {
+        if id == SHARED_DRIVE_CATALOG_ROOT_ID || (self.shared_drives && id == ROOT_ALIAS) {
+            return Err(invalid_data("invalid file ID for this Google Drive view"));
+        }
+        validate_file_id(id).map_err(|err| BackendError::Internal(Box::new(err)))
+    }
+
+    async fn file_metadata(
+        &self,
+        id: &str,
+        context: &ObjectRef,
+    ) -> Result<DriveFile, BackendError> {
+        self.check_file_id(id)?;
         let file = self
             .client
             .metadata(id)
             .await
-            .map_err(|err| backend_error(err, object, "metadata"))?;
+            .map_err(|err| backend_error(err, context, "metadata"))?;
         if id == ROOT_ALIAS {
             if file.mime_type != FOLDER_MIME_TYPE || !actual_id(&file.id) {
                 return Err(invalid_data(
@@ -102,13 +167,63 @@ impl GoogleDriveAdapter {
     }
 
     async fn exact_parent_id(&self, id: &str) -> Result<String, BackendError> {
-        validate_file_id(id).map_err(|err| BackendError::Internal(Box::new(err)))?;
+        self.check_file_id(id)?;
         if id == ROOT_ALIAS {
             // Drive reports the canonical ID (not "root") in a child's parents.
             let root = self.object_ref(ROOT_ALIAS.into(), None, String::new());
-            return Ok(self.file_metadata(&root).await?.id);
+            return Ok(self.file_metadata(id, &root).await?.id);
         }
         Ok(id.to_owned())
+    }
+
+    async fn listing_drive_id(
+        &self,
+        folder_id: &str,
+        context: &ObjectRef,
+    ) -> Result<Option<String>, BackendError> {
+        if !self.shared_drives {
+            return Ok(None);
+        }
+        let folder = self.file_metadata(folder_id, context).await?;
+        if folder.mime_type != FOLDER_MIME_TYPE {
+            return Err(invalid_data("Google Drive listing target is not a folder"));
+        }
+        let drive_id = folder
+            .drive_id
+            .filter(|id| actual_id(id))
+            .ok_or_else(|| invalid_data("Google Drive folder has no valid Shared Drive ID"))?;
+        Ok(Some(drive_id))
+    }
+
+    async fn list_catalog(
+        &self,
+        root: &ObjectRef,
+        cursor: Option<&str>,
+    ) -> Result<ListPage, BackendError> {
+        let page = self
+            .client
+            .list_drives(cursor)
+            .await
+            .map_err(|err| backend_error(err, root, "list_names"))?;
+        let entries = page
+            .drives
+            .into_iter()
+            .map(|drive| {
+                if !actual_id(&drive.id) {
+                    return Err(invalid_data(
+                        "Google Drive catalog contains an invalid drive ID",
+                    ));
+                }
+                validate_name(&drive.name)?;
+                Ok(ListedEntry::NameOnly(
+                    self.child_entry(root, drive.id, drive.name, true),
+                ))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(ListPage {
+            entries,
+            next_cursor: list_cursor(page.next_page_token),
+        })
     }
 
     // Drive permits duplicate names and does not offer a conditional create by name.
@@ -118,6 +233,7 @@ impl GoogleDriveAdapter {
         context: &ObjectRef,
         parent: &str,
         name: &str,
+        drive_id: Option<&str>,
     ) -> Result<Option<String>, BackendError> {
         let query = format!("{} and name = {}", children_query(parent), q_literal(name));
         let mut tokens = HashSet::new();
@@ -126,14 +242,18 @@ impl GoogleDriveAdapter {
         loop {
             let page = self
                 .client
-                .list_files(Some(&query), token.as_deref())
+                .list_files(Some(&query), token.as_deref(), drive_id)
                 .await
                 .map_err(|err| backend_error(err, context, "list_names"))?;
             if page.incomplete_search {
                 return Err(invalid_data("Google Drive returned an incomplete listing"));
             }
             for file in page.files {
-                if !actual_id(&file.id) || file.id == parent || file.name != name {
+                if !actual_id(&file.id)
+                    || file.id == parent
+                    || file.name != name
+                    || drive_id.is_some_and(|id| file.drive_id.as_deref() != Some(id))
+                {
                     return Err(invalid_data(
                         "Google Drive returned an invalid child listing",
                     ));
@@ -162,6 +282,9 @@ impl GoogleDriveAdapter {
         existing_id: Option<&'a str>,
         policy: ConflictResolution,
     ) -> Result<(String, Option<&'a str>), BackendError> {
+        let conflict = || BackendError::Conflict {
+            object: dst.clone(),
+        };
         if let Some(id) = existing_id {
             let file = self
                 .client
@@ -176,15 +299,25 @@ impl GoogleDriveAdapter {
             if matches!(policy, ConflictResolution::Overwrite) && binary_mime(&file.mime_type) {
                 return Ok((name.to_owned(), Some(id)));
             }
-        } else if self.named_child(dst, parent, name).await?.is_none() {
+            if !matches!(policy, ConflictResolution::Rename) {
+                return Err(conflict());
+            }
+        }
+
+        let drive_id = self.listing_drive_id(parent, dst).await?;
+        let drive_id = drive_id.as_deref();
+        if existing_id.is_none()
+            && self
+                .named_child(dst, parent, name, drive_id)
+                .await?
+                .is_none()
+        {
             return Ok((name.to_owned(), None));
         }
 
         if !matches!(policy, ConflictResolution::Rename) {
             // Fail and Skip report a conflict, as do overwrites without a verified binary ID.
-            return Err(BackendError::Conflict {
-                object: dst.clone(),
-            });
+            return Err(conflict());
         }
         let (base, extension) = name
             .rsplit_once('.')
@@ -192,24 +325,31 @@ impl GoogleDriveAdapter {
             .map_or((name, ""), |(base, _)| (base, &name[base.len()..]));
         for number in 1..=u32::MAX {
             let candidate = format!("{base} ({number}){extension}");
-            if self.named_child(dst, parent, &candidate).await?.is_none() {
+            if self
+                .named_child(dst, parent, &candidate, drive_id)
+                .await?
+                .is_none()
+            {
                 return Ok((candidate, None));
             }
         }
-        Err(BackendError::Conflict {
-            object: dst.clone(),
-        })
+        Err(conflict())
     }
 }
 
 #[async_trait]
 impl BackendAdapter for GoogleDriveAdapter {
     async fn connect(&self) -> Result<BackendSession, BackendError> {
-        let root = self.object_ref(ROOT_ALIAS.into(), None, String::new());
-        self.file_metadata(&root).await?;
+        let display_name = if self.shared_drives {
+            SHARED_DRIVES_NAME
+        } else {
+            let root = self.object_ref(ROOT_ALIAS.into(), None, String::new());
+            self.file_metadata(ROOT_ALIAS, &root).await?;
+            "Google Drive"
+        };
         Ok(BackendSession {
             backend_id: self.backend_id.clone(),
-            display_name: "Google Drive".into(),
+            display_name: display_name.into(),
         })
     }
 
@@ -218,27 +358,32 @@ impl BackendAdapter for GoogleDriveAdapter {
         dir: &ObjectRef,
         cursor: Option<ListCursor>,
     ) -> Result<ListPage, BackendError> {
-        let id = self.file_id(dir)?;
+        let id = self.object_id(dir)?;
+        let cursor = cursor.as_ref().map(|cursor| cursor.0.as_str());
+        if id == SHARED_DRIVE_CATALOG_ROOT_ID {
+            return self.list_catalog(dir, cursor).await;
+        }
+        let drive_id = self.listing_drive_id(id, dir).await?;
         let query = children_query(id);
         let page = self
             .client
-            .list_files(
-                Some(&query),
-                cursor.as_ref().map(|cursor| cursor.0.as_str()),
-            )
+            .list_files(Some(&query), cursor, drive_id.as_deref())
             .await
             .map_err(|err| backend_error(err, dir, "list_names"))?;
         if page.incomplete_search {
             return Err(invalid_data("Google Drive returned an incomplete listing"));
         }
-        let parent_path = &dir.display_path;
         let entries = page
             .files
             .into_iter()
             .map(|mut file| {
-                if !actual_id(&file.id) {
+                if !actual_id(&file.id)
+                    || drive_id
+                        .as_deref()
+                        .is_some_and(|id| file.drive_id.as_deref() != Some(id))
+                {
                     return Err(invalid_data(
-                        "Google Drive listing contains an invalid file ID",
+                        "Google Drive listing contains an invalid file or drive ID",
                     ));
                 }
                 let export = workspace_export(&file.mime_type);
@@ -252,19 +397,13 @@ impl BackendAdapter for GoogleDriveAdapter {
                         file.name.push_str(suffix);
                     }
                 }
-                let display_path = child_display_path(parent_path, &file.name);
                 Ok(ListedEntry::WithMeta(EntryWithMeta {
-                    name: EntryNameOnly {
-                        object_ref: self.object_ref(
-                            file.id,
-                            Some(dir.key.stable_id.clone()),
-                            display_path,
-                        ),
-                        name: file.name,
-                        is_dir: file.mime_type == FOLDER_MIME_TYPE,
-                        is_symlink: false,
-                        is_inaccessible: false,
-                    },
+                    name: self.child_entry(
+                        dir,
+                        file.id,
+                        file.name,
+                        file.mime_type == FOLDER_MIME_TYPE,
+                    ),
                     size,
                     mtime,
                     ctime: None,
@@ -273,15 +412,24 @@ impl BackendAdapter for GoogleDriveAdapter {
             .collect::<Result<_, _>>()?;
         Ok(ListPage {
             entries,
-            next_cursor: page
-                .next_page_token
-                .filter(|token| !token.is_empty())
-                .map(ListCursor),
+            next_cursor: list_cursor(page.next_page_token),
         })
     }
 
     async fn stat(&self, object: &ObjectRef) -> Result<MetadataResult, BackendError> {
-        let file = self.file_metadata(object).await?;
+        let id = self.object_id(object)?;
+        if id == SHARED_DRIVE_CATALOG_ROOT_ID {
+            return Ok(MetadataResult {
+                level: MetadataLevel::L1,
+                is_dir: true,
+                size: None,
+                mtime: None,
+                ctime: None,
+                content_type: Some(FOLDER_MIME_TYPE.into()),
+                etag: None,
+            });
+        }
+        let file = self.file_metadata(id, object).await?;
         let export = workspace_export(&file.mime_type);
         let (size, mtime) = size_and_mtime(&file, export.is_some());
         Ok(MetadataResult {
@@ -304,8 +452,9 @@ impl BackendAdapter for GoogleDriveAdapter {
     }
 
     async fn get_stable_id(&self, object: &ObjectRef) -> Result<StableId, BackendError> {
-        if self.file_id(object)? == ROOT_ALIAS {
-            return Ok(StableId(self.file_metadata(object).await?.id));
+        let id = self.object_id(object)?;
+        if id == ROOT_ALIAS {
+            return Ok(StableId(self.file_metadata(id, object).await?.id));
         }
         Ok(object.key.stable_id.clone())
     }
@@ -324,7 +473,8 @@ impl BackendAdapter for GoogleDriveAdapter {
         object: &ObjectRef,
         range: Option<ByteRange>,
     ) -> Result<ReadHandle, BackendError> {
-        let file = self.file_metadata(object).await?;
+        let id = self.object_id(object)?;
+        let file = self.file_metadata(id, object).await?;
         let mime_type = file.mime_type.trim();
         if mime_type.eq_ignore_ascii_case(FOLDER_MIME_TYPE) {
             return Err(BackendError::Unsupported {
@@ -462,11 +612,15 @@ impl BackendAdapter for GoogleDriveAdapter {
     }
 
     async fn mkdir(&self, parent: &ObjectRef, name: &str) -> Result<ObjectRef, BackendError> {
-        let id = self.file_id(parent)?;
+        let id = self.object_id(parent)?;
         validate_name(name)?;
         let exact_id = self.exact_parent_id(id).await?;
         let display_path = child_display_path(&parent.display_path, name);
-        if let Some(occupied_id) = self.named_child(parent, &exact_id, name).await? {
+        let drive_id = self.listing_drive_id(&exact_id, parent).await?;
+        if let Some(occupied_id) = self
+            .named_child(parent, &exact_id, name, drive_id.as_deref())
+            .await?
+        {
             return Err(BackendError::Conflict {
                 object: self.object_ref(
                     occupied_id,
@@ -513,9 +667,16 @@ impl BackendAdapter for GoogleDriveAdapter {
         object: &ObjectRef,
         mode: DeleteMode,
     ) -> Result<OperationTicket, BackendError> {
-        let file_id = self.file_id(object)?;
+        let file_id = self.object_id(object)?;
         match mode {
-            DeleteMode::Trash if file_id == ROOT_ALIAS => {
+            DeleteMode::Trash
+                if matches!(file_id, ROOT_ALIAS | SHARED_DRIVE_CATALOG_ROOT_ID)
+                    || (self.shared_drives
+                        && object
+                            .parent_stable_id
+                            .as_ref()
+                            .is_some_and(|parent| parent.0 == SHARED_DRIVE_CATALOG_ROOT_ID)) =>
+            {
                 return Err(BackendError::Unsupported {
                     operation: "trash Drive root",
                 });
@@ -536,6 +697,10 @@ impl BackendAdapter for GoogleDriveAdapter {
             kind: OperationKind::Delete,
         })
     }
+}
+
+fn list_cursor(token: Option<String>) -> Option<ListCursor> {
+    token.filter(|token| !token.is_empty()).map(ListCursor)
 }
 
 fn q_literal(value: &str) -> String {
@@ -562,7 +727,7 @@ fn validate_name(name: &str) -> Result<(), BackendError> {
 }
 
 fn actual_id(id: &str) -> bool {
-    id != ROOT_ALIAS && validate_file_id(id).is_ok()
+    !matches!(id, ROOT_ALIAS | SHARED_DRIVE_CATALOG_ROOT_ID) && validate_file_id(id).is_ok()
 }
 
 fn matches_child(file: &DriveFile, parent: &str, name: &str) -> bool {

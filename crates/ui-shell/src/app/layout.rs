@@ -448,7 +448,9 @@ fn view_context_menu<'a>(state: &AppState, menu: &'a ContextMenuState) -> Elemen
                     true,
                 ));
             }
-            if let Some(account) = cloud_account {
+            if let Some(account) = cloud_account.filter(|item| {
+                !crate::runtime::is_shared_drive_root(std::path::Path::new(&item.path))
+            }) {
                 content = content.push(context_menu_action(
                     "\u{E8FB}",
                     tr("connections-disconnect-account"),

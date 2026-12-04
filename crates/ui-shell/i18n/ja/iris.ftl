@@ -443,6 +443,7 @@ connections-drive-client-id-note = Google Cloud Console で Google OAuth クラ�
 connections-drive-file-note = 既定の権限 (drive.file) では、Iris が作成したファイルやフォルダー、または Google のファイル選択画面で Iris 用に選択したファイルにアクセスできます。Iris は Drive ファイルのアップロードとフォルダー作成に対応していますが、選択画面はまだ備えていないため、既存のファイルが表示されない場合があります。
 connections-drive-full-choice = ドライブ内のすべてのファイルへのアクセスを許可 (drive)
 connections-drive-full-warning = 注意: drive 権限を許可すると、Iris は Google ドライブ内のすべてのファイルを表示、編集、作成、削除できる権限を得ます。Iris ではまだ利用できない操作もあります。より広いアクセスが必要な場合に限り、有効にしてください。
+connections-drive-shared-location = { $account } — 共有ドライブ
 connections-drive-authorize = ブラウザーで認証
 connections-drive-cancel-auth = 認証をキャンセル
 connections-drive-authorizing = Google の認証を待っています。ブラウザーで続けるか、キャンセルしてやり直してください。

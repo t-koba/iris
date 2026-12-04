@@ -447,6 +447,7 @@ connections-drive-client-id-note = In Google Cloud Console, create a Google OAut
 connections-drive-file-note = By default (drive.file), Iris can access files and folders it creates or that you select for Iris with Google’s file picker. Iris supports Drive file uploads and folder creation but does not yet include that picker, so existing files may not appear.
 connections-drive-full-choice = Allow access to all Drive files (drive)
 connections-drive-full-warning = Warning: The drive scope grants Iris permission to view, edit, create, and delete any Google Drive file. Some of these operations are not yet available in Iris. Leave this off unless you need broader access.
+connections-drive-shared-location = { $account } — Shared drives
 connections-drive-authorize = Authorize in Browser
 connections-drive-cancel-auth = Cancel Authorization
 connections-drive-authorizing = Waiting for Google authorization. Continue in your browser or cancel to try again.

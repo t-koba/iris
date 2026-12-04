@@ -1,11 +1,11 @@
 //! Google Drive API v3 transport and adapter, with a separate desktop OAuth helper.
 //! The client takes a fixed access token or asks a caller-supplied provider for one on each
-//! request. It does not manage token refresh. It uses Drive's default listing corpus and does
-//! not send shared-drive options or resource keys.
+//! request. It does not manage token refresh or send resource keys. File listing uses Drive's
+//! default corpus unless a Shared Drive is selected.
 
 mod adapter;
 pub mod oauth;
-pub use adapter::GoogleDriveAdapter;
+pub use adapter::{GoogleDriveAdapter, SHARED_DRIVE_CATALOG_ROOT_ID};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -21,8 +21,9 @@ use std::{error::Error, fmt, io, pin::Pin, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 const FILES_URL: &str = "https://www.googleapis.com/drive/v3/files";
-const LIST_FIELDS: &str = "id,name,mimeType,size,modifiedTime";
-const FILE_FIELDS: &str = "id,name,mimeType,size,modifiedTime,capabilities(canDownload)";
+const LIST_FIELDS: &str = "id,name,mimeType,size,modifiedTime,driveId";
+const FILE_FIELDS: &str = "id,name,mimeType,size,modifiedTime,driveId,capabilities(canDownload)";
+const SUPPORTS_ALL_DRIVES: (&str, &str) = ("supportsAllDrives", "true");
 const WRITE_FIELDS: &str = "id,name,mimeType,size,parents,trashed";
 const FOLDER_MIME_TYPE: &str = "application/vnd.google-apps.folder";
 const NATIVE_MIME_PREFIX: &str = "application/vnd.google-apps.";
@@ -32,7 +33,9 @@ const UPLOAD_PATH: &str = "/upload/drive/v3/files";
 // Drive requires each non-final chunk to be a multiple of 256 KiB.
 const UPLOAD_CHUNK_UNIT: usize = 256 * 1024;
 // Drive API v3 accepts at most 1000 files per page; request the maximum to reduce round trips.
-const DRIVE_API_MAX_PAGE_SIZE: u16 = 1000;
+const MAX_FILES_PAGE_SIZE: u16 = 1000;
+// Drive API v3 accepts at most 100 Shared Drives per page.
+const MAX_DRIVES_PAGE_SIZE: u16 = 100;
 
 /// Limits for requests to Drive.
 #[derive(Clone, Copy)]
@@ -59,6 +62,20 @@ impl Default for DriveLimits {
 }
 
 #[derive(Deserialize)]
+pub struct Drive {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DrivePage {
+    #[serde(default)]
+    pub drives: Vec<Drive>,
+    pub next_page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DriveFile {
     pub id: String,
@@ -67,6 +84,7 @@ pub struct DriveFile {
     /// The API represents this byte count as a decimal string and can omit it.
     pub size: Option<String>,
     pub modified_time: Option<String>,
+    pub drive_id: Option<String>,
     capabilities: Option<DriveFileCapabilities>,
     parents: Option<Vec<String>>,
     #[serde(default)]
@@ -297,33 +315,64 @@ impl DriveClient {
         })
     }
 
-    /// Returns one page. Pass the preceding page's token with the same query until no token
-    /// is returned, even if a page is empty. `query` is a Drive `q` expression, not a URL fragment:
-    /// the caller escapes Drive literals; this method applies URL encoding.
-    pub async fn list_files(
-        &self,
-        query: Option<&str>,
-        page_token: Option<&str>,
-    ) -> Result<DriveFilePage, DriveError> {
-        let fields = format!("nextPageToken,incompleteSearch,files({LIST_FIELDS})");
+    /// Returns one page of Shared Drives. Pass the preceding page's token until no token is returned.
+    pub async fn list_drives(&self, page_token: Option<&str>) -> Result<DrivePage, DriveError> {
+        let url = self
+            .files_url
+            .join("drives")
+            .map_err(|_| DriveError::Client)?;
         let mut request = self
             .http
-            .get(self.files_url.clone())
-            .query(&[("fields", fields)])
-            .query(&[("pageSize", DRIVE_API_MAX_PAGE_SIZE)]);
-        if let Some(query) = query {
-            request = request.query(&[("q", query)]);
-        }
+            .get(url)
+            .query(&[("fields", "nextPageToken,drives(id,name)")])
+            .query(&[("pageSize", MAX_DRIVES_PAGE_SIZE)]);
         if let Some(token) = page_token {
             request = request.query(&[("pageToken", token)]);
         }
         self.json(request).await
     }
 
+    /// Returns one page from the selected Shared Drive or the default corpus. Pass the preceding
+    /// page's token with the same query and drive ID until no token is returned, even if a page
+    /// is empty. `query` is a Drive `q` expression: the caller escapes Drive literals; this
+    /// method applies URL encoding.
+    pub async fn list_files(
+        &self,
+        query: Option<&str>,
+        page_token: Option<&str>,
+        drive_id: Option<&str>,
+    ) -> Result<DriveFilePage, DriveError> {
+        let fields = format!("nextPageToken,incompleteSearch,files({LIST_FIELDS})");
+        let mut request = self
+            .http
+            .get(self.files_url.clone())
+            .query(&[("fields", fields)])
+            .query(&[("pageSize", MAX_FILES_PAGE_SIZE)])
+            .query(&[SUPPORTS_ALL_DRIVES]);
+        if let Some(query) = query {
+            request = request.query(&[("q", query)]);
+        }
+        if let Some(token) = page_token {
+            request = request.query(&[("pageToken", token)]);
+        }
+        if let Some(id) = drive_id {
+            request = request.query(&[
+                ("corpora", "drive"),
+                ("driveId", id),
+                ("includeItemsFromAllDrives", "true"),
+            ]);
+        }
+        self.json(request).await
+    }
+
     pub async fn metadata(&self, file_id: &str) -> Result<DriveFile, DriveError> {
         let url = self.file_url(file_id, false)?;
-        self.json(self.http.get(url).query(&[("fields", FILE_FIELDS)]))
-            .await
+        self.json(
+            self.http
+                .get(url)
+                .query(&[("fields", FILE_FIELDS), SUPPORTS_ALL_DRIVES]),
+        )
+        .await
     }
 
     /// Moves one exact file ID to Drive's reversible trash; this never permanently deletes.
@@ -333,7 +382,7 @@ impl DriveClient {
             .json(
                 self.http
                     .patch(url)
-                    .query(&[("fields", WRITE_FIELDS)])
+                    .query(&[("fields", WRITE_FIELDS), SUPPORTS_ALL_DRIVES])
                     .json(&serde_json::json!({"trashed": true})),
             )
             .await?;
@@ -345,15 +394,19 @@ impl DriveClient {
 
     async fn write_metadata(&self, file_id: &str) -> Result<DriveFile, DriveError> {
         let url = self.file_url(file_id, false)?;
-        self.json(self.http.get(url).query(&[("fields", WRITE_FIELDS)]))
-            .await
+        self.json(
+            self.http
+                .get(url)
+                .query(&[("fields", WRITE_FIELDS), SUPPORTS_ALL_DRIVES]),
+        )
+        .await
     }
 
     async fn create_folder(&self, parent: &str, name: &str) -> Result<DriveFile, DriveError> {
         self.json(
             self.http
                 .post(self.files_url.clone())
-                .query(&[("fields", WRITE_FIELDS)])
+                .query(&[("fields", WRITE_FIELDS), SUPPORTS_ALL_DRIVES])
                 .json(
                     &serde_json::json!({"name": name, "parents": [parent], "mimeType": FOLDER_MIME_TYPE}),
                 ),
@@ -396,7 +449,11 @@ impl DriveClient {
             .send(
                 self.http
                     .request(method, url.clone())
-                    .query(&[("uploadType", "resumable"), ("fields", WRITE_FIELDS)])
+                    .query(&[
+                        ("uploadType", "resumable"),
+                        ("fields", WRITE_FIELDS),
+                        SUPPORTS_ALL_DRIVES,
+                    ])
                     .header("X-Upload-Content-Type", mime.as_ref())
                     .header("X-Upload-Content-Length", length)
                     .json(&metadata),
@@ -541,7 +598,7 @@ impl DriveClient {
         Ok(self
             .http
             .get(self.file_url(file_id, false)?)
-            .query(&[("alt", "media")]))
+            .query(&[("alt", "media"), SUPPORTS_ALL_DRIVES]))
     }
 
     /// Streams a full Workspace export in the requested MIME type with its length, if known.

@@ -705,7 +705,7 @@ impl AppRuntime {
             let mut resolution = resolution;
             if matches!(resolution, ConflictResolution::Overwrite) {
                 let dst = self.resolve_backend(&final_dst);
-                if dst.backend_id.0.starts_with("google-drive:")
+                if is_google_drive_backend_id(&dst.backend_id)
                     && !self.is_directory_object(source).await?
                 {
                     let target = self.object_ref_for_path(&final_dst, &dst)?;
@@ -892,7 +892,7 @@ impl AppRuntime {
             }
 
             let children = self.list_directory_children(source, &src_resolved).await?;
-            let is_drive_destination = dst_resolved.backend_id.0.starts_with("google-drive:");
+            let is_drive_destination = is_google_drive_backend_id(&dst_resolved.backend_id);
             // Only the root Move owns the shared source journal. Nested directory calls
             // reuse the parent journal and must not consume an empty local one.
             let is_root_drive_move =
@@ -1473,7 +1473,7 @@ impl AppRuntime {
         // Only a no-replace write can establish new file ownership. Use relay for these
         // copies: it returns the write's exact ID rather than a server-side copy ticket.
         let drive_creations = context.created_drive_objects.filter(|_| {
-            dst_resolved.backend_id.0.starts_with("google-drive:")
+            is_google_drive_backend_id(&dst_resolved.backend_id)
                 && !is_move
                 && matches!(relay_conflict, ConflictResolution::Fail)
         });

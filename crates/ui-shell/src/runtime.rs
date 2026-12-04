@@ -863,10 +863,47 @@ fn cloud_account_backend_id(config: &CloudAccountConfig) -> &str {
     }
 }
 
+const GOOGLE_DRIVE_PREFIX: &str = "google-drive:";
+const SHARED_DRIVE_PREFIX: &str = "google-drive-shared:";
+
+fn drive_account_suffix(id: &str) -> Option<&str> {
+    id.strip_prefix(GOOGLE_DRIVE_PREFIX)
+        .filter(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+fn shared_drive_backend_id(account_id: &str) -> Option<BackendId> {
+    drive_account_suffix(account_id).map(|id| BackendId(format!("{SHARED_DRIVE_PREFIX}{id}")))
+}
+
+fn is_shared_drive_backend_id(id: &BackendId) -> bool {
+    id.0.starts_with(SHARED_DRIVE_PREFIX)
+}
+
+fn is_google_drive_backend_id(id: &BackendId) -> bool {
+    id.0.starts_with(GOOGLE_DRIVE_PREFIX) || is_shared_drive_backend_id(id)
+}
+
 fn is_cloud_backend_id(backend_id: &BackendId) -> bool {
-    matches!(
-        backend_id.0.split_once(':'),
-        Some(("s3" | "pcloud" | "webdav" | "google-drive", _))
+    is_google_drive_backend_id(backend_id)
+        || matches!(
+            backend_id.0.split_once(':'),
+            Some(("s3" | "pcloud" | "webdav", _))
+        )
+}
+
+pub(crate) fn shared_drive_root_for_account(path: &Path) -> Option<PathBuf> {
+    let account_id = cloud_backend_id_for_root(path)?;
+    shared_drive_backend_id(&account_id.0).map(|id| virtual_root_path(&id))
+}
+
+pub(crate) fn is_shared_drive_root(path: &Path) -> bool {
+    cloud_backend_id_for_root(path).is_some_and(|id| is_shared_drive_backend_id(&id))
+}
+
+pub(crate) fn shared_drive_display_name(account: &str) -> String {
+    crate::i18n::tr_with(
+        "connections-drive-shared-location",
+        &[("account", account.into())],
     )
 }
 

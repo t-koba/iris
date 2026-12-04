@@ -7,9 +7,10 @@ use iris_core_domain::{
         list::ListedEntry,
         metadata::MetadataLevel,
         object::{BackendId, ObjectKey, ObjectRef, StableId},
-        options::ConflictResolution,
+        options::{ConflictResolution, DeleteMode},
     },
 };
+use oauth::DriveScope;
 use std::{
     collections::HashMap,
     future::Future,
@@ -31,7 +32,11 @@ use tokio::{
 const TOKEN: &str = "synthetic-drive-token";
 const FILES_PATH: &str = "/drive/v3/files";
 const PAGE_FIELDS: &str =
-    "nextPageToken,incompleteSearch,files(id,name,mimeType,size,modifiedTime)";
+    "nextPageToken,incompleteSearch,files(id,name,mimeType,size,modifiedTime,driveId)";
+const ALL_DRIVES: (&str, &str) = ("supportsAllDrives", "true");
+const METADATA_QUERY: [(&str, &str); 2] = [("fields", FILE_FIELDS), ALL_DRIVES];
+const MEDIA_QUERY: [(&str, &str); 2] = [("alt", "media"), ALL_DRIVES];
+const WRITE_QUERY: [(&str, &str); 2] = [("fields", WRITE_FIELDS), ALL_DRIVES];
 
 async fn loopback(limits: DriveLimits) -> (DriveClient, TcpListener) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -194,11 +199,11 @@ async fn gets_rotated_tokens_for_successive_requests() {
     bounded(
         async {
             for _ in 0..2 {
-                client.list_files(None, None).await.unwrap();
+                client.list_files(None, None, None).await.unwrap();
             }
         },
         async {
-            let query = [("fields", PAGE_FIELDS), ("pageSize", "1000")];
+            let query = [("fields", PAGE_FIELDS), ("pageSize", "1000"), ALL_DRIVES];
             for token in [TOKEN, ROTATED] {
                 let socket = accept_request(&listener, FILES_PATH, &query, token, None).await;
                 reply(socket, 200, br#"{"files":[]}"#).await;
@@ -209,7 +214,7 @@ async fn gets_rotated_tokens_for_successive_requests() {
 }
 
 async fn list_auth_error(client: &DriveClient, listener: &TcpListener) -> DriveError {
-    let error = timeout(Duration::from_secs(5), client.list_files(None, None))
+    let error = timeout(Duration::from_secs(5), client.list_files(None, None, None))
         .await
         .expect("expected a token error before sending the request")
         .err()
@@ -317,21 +322,106 @@ async fn lists_pages_and_url_encodes_query_and_cursor() {
     let query = r"trashed = false and name = 'café & a+b\'s \\ sample'";
     let cursor = "next+/=&%";
     bounded(async {
-        let first = client.list_files(Some(query), None).await.unwrap();
+        let first = client.list_files(Some(query), None, None).await.unwrap();
         assert!(first.files.is_empty());
         assert_eq!(first.next_page_token.as_deref(), Some(cursor));
-        let last = client.list_files(Some(query), first.next_page_token.as_deref()).await.unwrap();
+        let last = client.list_files(Some(query), first.next_page_token.as_deref(), None).await.unwrap();
         assert!(last.next_page_token.is_none());
         assert!(last.incomplete_search);
         assert_eq!(last.files.len(), 1);
         assert_eq!(last.files[0].id, "folder-1");
         assert!(last.files[0].size.is_none());
+        assert!(last.files[0].drive_id.is_none());
     }, async {
-        let socket = accept(&listener, FILES_PATH, &[("fields", PAGE_FIELDS), ("pageSize", "1000"), ("q", query)]).await;
+        let socket = accept(&listener, FILES_PATH, &[("fields", PAGE_FIELDS), ("pageSize", "1000"), ALL_DRIVES, ("q", query)]).await;
         reply(socket, 200, br#"{"nextPageToken":"next+/=&%","files":[]}"#).await;
-        let socket = accept(&listener, FILES_PATH, &[("fields", PAGE_FIELDS), ("pageSize", "1000"), ("q", query), ("pageToken", cursor)]).await;
+        let socket = accept(&listener, FILES_PATH, &[("fields", PAGE_FIELDS), ("pageSize", "1000"), ALL_DRIVES, ("q", query), ("pageToken", cursor)]).await;
         reply(socket, 200, br#"{"incompleteSearch":true,"files":[{"id":"folder-1","name":"sample","mimeType":"application/vnd.google-apps.folder"}]}"#).await;
     }).await;
+}
+
+#[tokio::test]
+async fn adapter_discovers_exact_shared_drives_across_pages_with_the_same_token_provider() {
+    const ROTATED: &str = "catalog-rotated-fixture";
+    let (client, listener) =
+        provider_loopback(&[Ok(TOKEN), Ok(ROTATED), Ok(ROTATED), Ok(ROTATED)]).await;
+    let my = GoogleDriveAdapter::new(client, object("root", "").key.backend_id);
+    let root = catalog_object(SHARED_DRIVE_CATALOG_ROOT_ID, "");
+    let catalog = my
+        .shared_drive_catalog(root.key.backend_id.clone(), DriveScope::FullDrive)
+        .unwrap();
+    let cursor = "next+/=&%";
+    let params = [
+        ("fields", "nextPageToken,drives(id,name)"),
+        ("pageSize", "100"),
+        ("pageToken", cursor),
+    ];
+    bounded(
+        async {
+            my.list_names(&object("root", ""), None).await.unwrap();
+            let first = catalog.list_names(&root, None).await.unwrap();
+            assert!(first.entries.is_empty());
+            assert_eq!(first.next_cursor.as_ref().unwrap().0, cursor);
+            let last = catalog.list_names(&root, first.next_cursor).await.unwrap();
+            assert!(last.next_cursor.is_none());
+            assert_eq!(last.entries.len(), 2);
+            for (entry, id) in last.entries.iter().zip(["shared-1", "shared/+?&=%"]) {
+                let entry = entry.name();
+                assert!(entry.is_dir);
+                assert_eq!(entry.name, "Team files");
+                assert_eq!(entry.object_ref.display_path, "Team files");
+                assert_eq!(entry.object_ref.key.backend_id, root.key.backend_id);
+                assert_eq!(entry.object_ref.key.stable_id.0, id);
+                assert_eq!(entry.object_ref.parent_stable_id.as_ref(), Some(&root.key.stable_id));
+            }
+            assert!(matches!(catalog.list_names(&root, None).await, Err(BackendError::Internal(_))));
+        },
+        async {
+            children(&listener, "'root' in parents and trashed = false", None, serde_json::json!({})).await;
+            let path = "/drive/v3/drives";
+            let socket = accept_request(&listener, path, &params[..2], ROTATED, None).await;
+            reply(socket, 200, br#"{"nextPageToken":"next+/=&%"}"#).await;
+            let socket = accept_request(&listener, path, &params, ROTATED, None).await;
+            reply(socket, 200, br#"{"drives":[{"id":"shared-1","name":"Team files"},{"id":"shared/+?&=%","name":"Team files"}]}"#).await;
+            let socket = accept_request(&listener, path, &params[..2], ROTATED, None).await;
+            reply_json(socket, 200, serde_json::json!({"drives": [{"id": SHARED_DRIVE_CATALOG_ROOT_ID, "name": "Not a real drive"}]})).await;
+        },
+    ).await;
+}
+
+#[tokio::test]
+async fn lists_files_in_the_exact_selected_shared_drive() {
+    let (client, listener) = loopback(DriveLimits::default()).await;
+    let id = "shared/+?&=%";
+    let query = "trashed = false";
+    let cursor = "next+/=&%";
+    let (page, ()) = bounded(
+        client.list_files(Some(query), Some(cursor), Some(id)),
+        async {
+            let socket = accept(
+                &listener,
+                FILES_PATH,
+                &[
+                    ("fields", PAGE_FIELDS),
+                    ("pageSize", "1000"),
+                    ALL_DRIVES,
+                    ("q", query),
+                    ("pageToken", cursor),
+                    ("corpora", "drive"),
+                    ("driveId", id),
+                    ("includeItemsFromAllDrives", "true"),
+                ],
+            )
+            .await;
+            reply(socket, 200, br#"{"files":[{"id":"file-1","name":"sample","mimeType":"text/plain","driveId":"shared/+?&=%"}]}"#).await;
+        },
+    )
+    .await;
+    let page = page.unwrap();
+    let [file] = page.files.as_slice() else {
+        panic!("expected one Shared Drive file");
+    };
+    assert_eq!(file.drive_id.as_deref(), Some(id));
 }
 
 #[tokio::test]
@@ -350,6 +440,7 @@ async fn gets_metadata_downloads_binary_and_exports_requested_mime() {
         assert_eq!((&*file.id, &*file.name, &*file.mime_type), ("one/%?#", "test.bin", "application/octet-stream"));
         assert_eq!(file.size.as_deref(), Some("257"));
         assert_eq!(file.modified_time.as_deref(), Some("2026-01-01T00:00:00Z"));
+        assert_eq!(file.drive_id.as_deref(), Some("shared-1"));
         let (stream, length) = client.download(id).await.unwrap();
         assert_eq!(length, Some(binary.len() as u64));
         assert_eq!(collect(stream).await, binary);
@@ -357,9 +448,9 @@ async fn gets_metadata_downloads_binary_and_exports_requested_mime() {
         assert_eq!(length, Some(6));
         assert_eq!(collect(stream).await, b"<svg/>");
     }, async {
-        let socket = accept(&listener, path, &[("fields", "id,name,mimeType,size,modifiedTime,capabilities(canDownload)")]).await;
-        reply(socket, 200, br#"{"id":"one/%?#","name":"test.bin","mimeType":"application/octet-stream","size":"257","modifiedTime":"2026-01-01T00:00:00Z"}"#).await;
-        let socket = accept(&listener, path, &[("alt", "media")]).await;
+        let socket = accept(&listener, path, &[("fields", "id,name,mimeType,size,modifiedTime,driveId,capabilities(canDownload)"), ALL_DRIVES]).await;
+        reply(socket, 200, br#"{"id":"one/%?#","name":"test.bin","mimeType":"application/octet-stream","size":"257","modifiedTime":"2026-01-01T00:00:00Z","driveId":"shared-1"}"#).await;
+        let socket = accept(&listener, path, &MEDIA_QUERY).await;
         reply(socket, 200, &binary).await;
         let socket = accept(&listener, &format!("{path}/export"), &[("mimeType", export_mime)]).await;
         reply(socket, 200, b"<svg/>").await;
@@ -370,18 +461,18 @@ async fn gets_metadata_downloads_binary_and_exports_requested_mime() {
 async fn sanitizes_api_errors_and_refuses_same_origin_redirects() {
     let (client, listener) = loopback(DriveLimits::default()).await;
     bounded(async {
-        let error = client.list_files(None, None).await.err().expect("expected a status error");
+        let error = client.list_files(None, None, None).await.err().expect("expected a status error");
         assert_eq!(error, DriveError::Status(StatusCode::FORBIDDEN));
         assert_eq!(error.to_string(), "Google Drive returned HTTP 403");
         assert!(matches!(client.metadata("test").await, Err(DriveError::InvalidJson)));
         let error = client.download("test").await.err().expect("expected a redirect error");
         assert_eq!(error, DriveError::Status(StatusCode::FOUND));
     }, async {
-        let socket = accept(&listener, FILES_PATH, &[("fields", PAGE_FIELDS), ("pageSize", "1000")]).await;
+        let socket = accept(&listener, FILES_PATH, &[("fields", PAGE_FIELDS), ("pageSize", "1000"), ALL_DRIVES]).await;
         reply(socket, 403, br#"{"error":{"code":403,"message":"fixture-only detail"}}"#).await;
-        let socket = accept(&listener, "/drive/v3/files/test", &[("fields", FILE_FIELDS)]).await;
+        let socket = accept(&listener, "/drive/v3/files/test", &METADATA_QUERY).await;
         reply(socket, 200, b"not JSON").await;
-        let mut socket = accept(&listener, "/drive/v3/files/test", &[("alt", "media")]).await;
+        let mut socket = accept(&listener, "/drive/v3/files/test", &MEDIA_QUERY).await;
         socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: /redirect-target\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await.unwrap();
     }).await;
 }
@@ -399,8 +490,8 @@ async fn caps_declared_and_chunked_json_bodies() {
         // Both chunks fit individually, but the cumulative body does not.
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{    \r\n4\r\n   }\r\n0\r\n\r\n",
     ] {
-        let (result, ()) = bounded(client.list_files(None, None), async {
-            let mut socket = accept(&listener, FILES_PATH, &[("fields", PAGE_FIELDS), ("pageSize", "1000")]).await;
+        let (result, ()) = bounded(client.list_files(None, None, None), async {
+            let mut socket = accept(&listener, FILES_PATH, &[("fields", PAGE_FIELDS), ("pageSize", "1000"), ALL_DRIVES]).await;
             socket.write_all(response).await.unwrap();
         }).await;
         assert!(matches!(result, Err(DriveError::JsonTooLarge)));
@@ -416,7 +507,7 @@ async fn media_yields_before_completion_and_reports_read_idle_timeout() {
     })
     .await;
     let (response, _socket) = bounded(client.download("test"), async {
-        let mut socket = accept(&listener, "/drive/v3/files/test", &[("alt", "media")]).await;
+        let mut socket = accept(&listener, "/drive/v3/files/test", &MEDIA_QUERY).await;
         socket
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na")
             .await
@@ -459,6 +550,263 @@ async fn adapter_loopback() -> (GoogleDriveAdapter, TcpListener) {
     (adapter, listener)
 }
 
+fn catalog_object(id: &str, path: &str) -> ObjectRef {
+    let mut object = object(id, path);
+    object.key.backend_id = BackendId("fixture-catalog".into());
+    object
+}
+
+async fn catalog_loopback() -> (GoogleDriveAdapter, TcpListener) {
+    let (my, listener) = adapter_loopback().await;
+    let id = catalog_object(SHARED_DRIVE_CATALOG_ROOT_ID, "")
+        .key
+        .backend_id;
+    (
+        my.shared_drive_catalog(id, DriveScope::FullDrive).unwrap(),
+        listener,
+    )
+}
+
+#[tokio::test]
+async fn catalog_requires_full_scope_and_its_virtual_root_never_mutates() {
+    let (client, listener) = provider_loopback(&[]).await;
+    let my_backend_id = object("root", "").key.backend_id;
+    let my = GoogleDriveAdapter::new(client, my_backend_id.clone());
+    let root = catalog_object(SHARED_DRIVE_CATALOG_ROOT_ID, "");
+    let backend_id = root.key.backend_id.clone();
+    assert!(matches!(
+        my.shared_drive_catalog(backend_id.clone(), DriveScope::File),
+        Err(BackendError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        my.shared_drive_catalog(my_backend_id, DriveScope::FullDrive),
+        Err(BackendError::Internal(_))
+    ));
+    let catalog = my
+        .shared_drive_catalog(backend_id.clone(), DriveScope::FullDrive)
+        .unwrap();
+    async {
+        let session = catalog.connect().await.unwrap();
+        assert_eq!(session.backend_id, backend_id);
+        assert_eq!(session.display_name, "Shared Drives");
+        let meta = catalog
+            .get_metadata(&root, MetadataLevel::L1)
+            .await
+            .unwrap();
+        assert!(meta.is_dir);
+        assert_eq!(meta.level, MetadataLevel::L1);
+        assert_eq!(meta.content_type.as_deref(), Some(FOLDER));
+        assert_eq!(
+            catalog.get_stable_id(&root).await.unwrap(),
+            root.key.stable_id
+        );
+        assert!(catalog.mkdir(&root, "new").await.is_err());
+        let mut dst = catalog_object("pending:new", "sample.bin");
+        dst.parent_stable_id = Some(root.key.stable_id.clone());
+        assert!(catalog
+            .write_object(&dst, Vec::new(), ConflictResolution::Fail)
+            .await
+            .is_err());
+        dst.key.stable_id = root.key.stable_id.clone();
+        dst.parent_stable_id = Some(StableId("real-folder".into()));
+        assert!(catalog
+            .write_object(&dst, Vec::new(), ConflictResolution::Overwrite)
+            .await
+            .is_err());
+        for mode in [DeleteMode::Trash, DeleteMode::Permanent] {
+            assert!(matches!(
+                catalog.delete(&root, mode).await,
+                Err(BackendError::Unsupported { .. })
+            ));
+        }
+        let mut drive_root = catalog_object("shared-1", "Team files");
+        drive_root.parent_stable_id = Some(root.key.stable_id.clone());
+        assert!(matches!(
+            catalog.delete(&drive_root, DeleteMode::Trash).await,
+            Err(BackendError::Unsupported { .. })
+        ));
+    }
+    .now_or_never()
+    .expect("virtual root must complete without network I/O");
+    no_connection(&listener);
+}
+
+#[tokio::test]
+async fn catalog_lists_nested_folders_in_the_drive_reported_by_exact_metadata() {
+    use serde_json::json;
+    let (catalog, listener) = catalog_loopback().await;
+    let dir = catalog_object("shared-1", "Team files");
+    let (result, ()) = bounded(
+        async {
+            let page = catalog.list_names(&dir, None).await.unwrap();
+            let folder = &page.entries[0].name().object_ref;
+            assert_eq!(folder.key.stable_id.0, "parent-id");
+            catalog.list_names(folder, None).await.unwrap()
+        },
+        async {
+            for (id, child) in [
+                (
+                    "shared-1",
+                    file_in_drive("parent-id", "subfolder", FOLDER, "shared-1", "shared-1"),
+                ),
+                (
+                    "parent-id",
+                    file_in_drive(
+                        "child-id",
+                        "sample.bin",
+                        BINARY_MIME,
+                        "parent-id",
+                        "shared-1",
+                    ),
+                ),
+            ] {
+                serve_folder_metadata(
+                    &listener,
+                    id,
+                    json!({"id": id, "name": "folder", "mimeType": FOLDER, "driveId": "shared-1"}),
+                )
+                .await;
+                children_in_corpus(
+                    &listener,
+                    &format!("'{id}' in parents and trashed = false"),
+                    None,
+                    Some("shared-1"),
+                    json!({"files": [child]}),
+                )
+                .await;
+            }
+        },
+    )
+    .await;
+    let entry = result.entries[0].name();
+    assert_eq!(entry.object_ref.key.stable_id.0, "child-id");
+    assert_eq!(
+        entry.object_ref.display_path,
+        "Team files/subfolder/sample.bin"
+    );
+}
+
+#[tokio::test]
+async fn catalog_rejects_names_that_cannot_be_represented_as_path_components() {
+    let (catalog, listener) = catalog_loopback().await;
+    let root = catalog_object(SHARED_DRIVE_CATALOG_ROOT_ID, "");
+    let (result, ()) = bounded(catalog.list_names(&root, None), async {
+        let socket = accept(
+            &listener,
+            "/drive/v3/drives",
+            &[
+                ("fields", "nextPageToken,drives(id,name)"),
+                ("pageSize", "100"),
+            ],
+        )
+        .await;
+        reply_json(
+            socket,
+            200,
+            serde_json::json!({"drives": [{"id": "shared-1", "name": "../Team"}]}),
+        )
+        .await;
+    })
+    .await;
+    assert!(matches!(result, Err(BackendError::Internal(_))));
+    no_connection(&listener);
+}
+
+#[tokio::test]
+async fn catalog_rejects_children_reported_for_another_drive() {
+    let (catalog, listener) = catalog_loopback().await;
+    let dir = catalog_object("parent-id", "folder");
+    let (result, ()) = bounded(catalog.list_names(&dir, None), async {
+        serve_folder_metadata(
+            &listener,
+            "parent-id",
+            serde_json::json!({
+                "id": "parent-id",
+                "name": "folder",
+                "mimeType": FOLDER,
+                "driveId": "selected-drive"
+            }),
+        )
+        .await;
+        children_in_corpus(
+            &listener,
+            "'parent-id' in parents and trashed = false",
+            None,
+            Some("selected-drive"),
+            serde_json::json!({
+                "files": [{
+                    "id": "child-id",
+                    "name": "wrong drive",
+                    "mimeType": BINARY_MIME,
+                    "driveId": "other-drive"
+                }]
+            }),
+        )
+        .await;
+    })
+    .await;
+    assert!(matches!(result, Err(BackendError::Internal(_))));
+    no_connection(&listener);
+}
+
+#[tokio::test]
+async fn catalog_fails_closed_when_folder_metadata_does_not_establish_a_drive() {
+    use serde_json::json;
+    let (catalog, listener) = catalog_loopback().await;
+    let dir = catalog_object("parent-id", "folder");
+    for (id, mime, drive_id) in [
+        ("parent-id", FOLDER, None),
+        ("parent-id", FOLDER, Some("..")),
+        ("other-id", FOLDER, Some("shared-1")),
+        ("parent-id", BINARY_MIME, Some("shared-1")),
+    ] {
+        let mut meta = json!({"id": id, "name": "folder", "mimeType": mime});
+        if let Some(drive_id) = drive_id {
+            meta["driveId"] = json!(drive_id);
+        }
+        let (result, ()) = bounded(
+            catalog.list_names(&dir, None),
+            serve_folder_metadata(&listener, "parent-id", meta),
+        )
+        .await;
+        assert!(matches!(result, Err(BackendError::Internal(_))));
+        no_connection(&listener);
+    }
+}
+
+#[tokio::test]
+async fn catalog_checks_complete_name_conflicts_in_the_selected_drive() {
+    use serde_json::json;
+    let (catalog, listener) = catalog_loopback().await;
+    let dir = catalog_object("parent-id", "folder");
+    let mut dst = catalog_object("pending:new", "folder/sample.bin");
+    dst.parent_stable_id = Some(dir.key.stable_id.clone());
+    let drive_id = "exact/+?&=%";
+    bounded(
+        async {
+            let result = catalog.write_object(&dst, Vec::new(), ConflictResolution::Overwrite).await;
+            assert!(matches!(result, Err(BackendError::Conflict { object }) if object.key == dst.key));
+            let result = catalog.mkdir(&dir, "sample.bin").await;
+            assert!(matches!(result, Err(BackendError::Conflict { object }) if object.key.stable_id.0 == "existing-id"));
+        },
+        async {
+            let meta = json!({"id": "parent-id", "name": "folder", "mimeType": FOLDER, "driveId": drive_id});
+            for _ in 0..2 {
+                serve_folder_metadata(&listener, "parent-id", meta.clone()).await;
+                children_in_corpus(&listener, STANDARD_Q, None, Some(drive_id), json!({"nextPageToken": "next"})).await;
+                let existing = file_in_drive("existing-id", "sample.bin", BINARY_MIME, "parent-id", drive_id);
+                children_in_corpus(&listener, STANDARD_Q, Some("next"), Some(drive_id), json!({"files": [existing]})).await;
+            }
+        },
+    ).await;
+    no_connection(&listener);
+}
+
+async fn serve_folder_metadata(listener: &TcpListener, id: &str, metadata: serde_json::Value) {
+    let socket = accept(listener, &format!("{FILES_PATH}/{id}"), &METADATA_QUERY).await;
+    reply_json(socket, 200, metadata).await;
+}
+
 #[tokio::test]
 async fn adapter_validates_my_drive_root_and_resolves_its_alias() {
     let (adapter, listener) = adapter_loopback().await;
@@ -480,7 +828,7 @@ async fn adapter_validates_my_drive_root_and_resolves_its_alias() {
             let not_folder = br#"{"id":"drive-root-id","name":"My Drive","mimeType":"application/octet-stream"}"#;
             let no_id = br#"{"id":"","name":"My Drive","mimeType":"application/vnd.google-apps.folder"}"#;
             for body in [valid.as_slice(), valid, not_folder, no_id] {
-                let socket = accept(&listener, "/drive/v3/files/root", &[("fields", FILE_FIELDS)]).await;
+                let socket = accept(&listener, "/drive/v3/files/root", &METADATA_QUERY).await;
                 reply(socket, 200, body).await;
             }
         },
@@ -518,8 +866,8 @@ async fn adapter_lists_escaped_parent_pages_using_drive_ids_not_names() {
             }
         },
         async {
-            let query = [("fields", PAGE_FIELDS), ("pageSize", "1000"), ("q", q), ("pageToken", cursor)];
-            let socket = accept(&listener, FILES_PATH, &query[..3]).await;
+            let query = [("fields", PAGE_FIELDS), ("pageSize", "1000"), ALL_DRIVES, ("q", q), ("pageToken", cursor)];
+            let socket = accept(&listener, FILES_PATH, &query[..4]).await;
             reply(socket, 200, br#"{"files":[],"nextPageToken":"next+/=&%"}"#).await;
             let socket = accept(&listener, FILES_PATH, &query).await;
             reply(socket, 200, br#"{"files":[{"id":"file-id","name":"same name","mimeType":"application/octet-stream","size":"42"},{"id":"folder-id","name":"same name","mimeType":"application/vnd.google-apps.folder"}]}"#).await;
@@ -547,9 +895,9 @@ async fn adapter_returns_only_l1_metadata_with_optional_fields() {
             assert_eq!(folder.mtime, None);
         },
         async {
-            let socket = accept(&listener, "/drive/v3/files/object%2F%25%3F", &[("fields", FILE_FIELDS)]).await;
+            let socket = accept(&listener, "/drive/v3/files/object%2F%25%3F", &METADATA_QUERY).await;
             reply(socket, 200, br#"{"id":"object/%?","name":"photo","mimeType":"image/jpeg","size":"123","modifiedTime":"1970-01-01T01:00:01.250+01:00"}"#).await;
-            let socket = accept(&listener, "/drive/v3/files/folder-id", &[("fields", FILE_FIELDS)]).await;
+            let socket = accept(&listener, "/drive/v3/files/folder-id", &METADATA_QUERY).await;
             reply(socket, 200, br#"{"id":"folder-id","name":"folder","mimeType":"application/vnd.google-apps.folder"}"#).await;
         },
     ).await;
@@ -560,7 +908,7 @@ async fn adapter_rejects_incomplete_search_even_with_entries_and_a_cursor() {
     let (adapter, listener) = adapter_loopback().await;
     let root = object("root", "");
     let (result, ()) = bounded(adapter.list_names(&root, None), async {
-        let query = [("fields", PAGE_FIELDS), ("pageSize", "1000"), ("q", "'root' in parents and trashed = false")];
+        let query = [("fields", PAGE_FIELDS), ("pageSize", "1000"), ALL_DRIVES, ("q", "'root' in parents and trashed = false")];
         let socket = accept(&listener, FILES_PATH, &query).await;
         reply(socket, 200, br#"{"incompleteSearch":true,"nextPageToken":"next","files":[{"id":"file-id","name":"file","mimeType":"text/plain"}]}"#).await;
     }).await;
@@ -604,12 +952,7 @@ async fn adapter_maps_errors_without_server_details() {
         },
         async {
             for status in statuses {
-                let socket = accept(
-                    &listener,
-                    "/drive/v3/files/file-id",
-                    &[("fields", FILE_FIELDS)],
-                )
-                .await;
+                let socket = accept(&listener, "/drive/v3/files/file-id", &METADATA_QUERY).await;
                 reply(socket, status, b"fixture-only detail").await;
             }
             let socket = accept_media(&listener, None).await;
@@ -623,14 +966,14 @@ const MEDIA_PATH: &str = "/drive/v3/files/file-id";
 const BINARY_MIME: &str = "application/octet-stream";
 
 async fn serve_read_metadata(listener: &TcpListener, id: &str, mime: &str) {
-    let socket = accept(listener, MEDIA_PATH, &[("fields", FILE_FIELDS)]).await;
+    let socket = accept(listener, MEDIA_PATH, &METADATA_QUERY).await;
     let body = serde_json::json!({"id": id, "name": "test.bin", "mimeType": mime, "size": "5"});
     reply(socket, 200, body.to_string().as_bytes()).await;
 }
 
 async fn accept_media(listener: &TcpListener, range: Option<&str>) -> TcpStream {
     serve_read_metadata(listener, "file-id", BINARY_MIME).await;
-    accept_request(listener, MEDIA_PATH, &[("alt", "media")], TOKEN, range).await
+    accept_request(listener, MEDIA_PATH, &MEDIA_QUERY, TOKEN, range).await
 }
 
 async fn media_headers(socket: &mut TcpStream, status: u16, headers: &str) {
@@ -704,7 +1047,7 @@ async fn trashes_only_the_exact_id_without_enabling_permanent_delete() {
         adapter.delete(&target, iris_core_domain::types::options::DeleteMode::Trash),
         async {
             let (socket, url, headers) = request(&listener, "PATCH", TOKEN).await;
-            assert_target(&url, "/drive/v3/files/file-id", &[("fields", WRITE_FIELDS)]);
+            assert_target(&url, "/drive/v3/files/file-id", &WRITE_QUERY);
             let socket = request_json(socket, &headers, serde_json::json!({"trashed": true})).await;
             let mut response = file("file-id", "sample.bin", BINARY_MIME, "parent");
             response["trashed"] = serde_json::json!(true);
@@ -807,14 +1150,8 @@ async fn download_range_rejects_incomplete_ranges() {
         let (result, _socket) = bounded(
             client.download_range("file-id", ByteRange { offset: 2, length }),
             async {
-                let mut socket = accept_request(
-                    &listener,
-                    MEDIA_PATH,
-                    &[("alt", "media")],
-                    TOKEN,
-                    Some(request),
-                )
-                .await;
+                let mut socket =
+                    accept_request(&listener, MEDIA_PATH, &MEDIA_QUERY, TOKEN, Some(request)).await;
                 let headers = format!("Content-Range: {content_range}\r\nContent-Length: 2\r\n");
                 media_headers(&mut socket, 206, &headers).await;
                 socket // The read must fail on headers alone.
@@ -997,7 +1334,7 @@ async fn accept_drawing_export(listener: &TcpListener) -> TcpStream {
         "capabilities": {"canDownload": true}
     });
     reply_json(
-        accept(listener, MEDIA_PATH, &[("fields", FILE_FIELDS)]).await,
+        accept(listener, MEDIA_PATH, &METADATA_QUERY).await,
         200,
         metadata,
     )
@@ -1105,7 +1442,7 @@ async fn workspace_listing_and_exports_share_format_and_exact_drive_id() {
                 file["capabilities"] = serde_json::json!({"canDownload": true});
                 let path = format!("{FILES_PATH}/{}", id.replace('%', "%25"));
                 for _ in 0..2 {
-                    let socket = accept(&listener, &path, &[("fields", FILE_FIELDS)]).await;
+                    let socket = accept(&listener, &path, &METADATA_QUERY).await;
                     reply_json(socket, 200, file.clone()).await;
                 }
                 let socket = accept(
@@ -1137,7 +1474,7 @@ async fn workspace_export_requires_explicit_download_permission_and_maps_http_er
             metadata["capabilities"] = capabilities;
         }
         let (result, ()) = bounded(adapter.read(&target, None), async {
-            let socket = accept(&listener, MEDIA_PATH, &[("fields", FILE_FIELDS)]).await;
+            let socket = accept(&listener, MEDIA_PATH, &METADATA_QUERY).await;
             reply_json(socket, 200, metadata).await;
         })
         .await;
@@ -1277,9 +1614,31 @@ async fn children(
     token: Option<&str>,
     page: serde_json::Value,
 ) {
-    let mut params = vec![("fields", PAGE_FIELDS), ("pageSize", "1000"), ("q", query)];
+    children_in_corpus(listener, query, token, None, page).await;
+}
+
+async fn children_in_corpus(
+    listener: &TcpListener,
+    query: &str,
+    token: Option<&str>,
+    drive_id: Option<&str>,
+    page: serde_json::Value,
+) {
+    let mut params = vec![
+        ("fields", PAGE_FIELDS),
+        ("pageSize", "1000"),
+        ALL_DRIVES,
+        ("q", query),
+    ];
     if let Some(token) = token {
         params.push(("pageToken", token));
+    }
+    if let Some(id) = drive_id {
+        params.extend([
+            ("corpora", "drive"),
+            ("driveId", id),
+            ("includeItemsFromAllDrives", "true"),
+        ]);
     }
     let socket = accept(listener, FILES_PATH, &params).await;
     reply_json(socket, 200, page).await;
@@ -1287,6 +1646,18 @@ async fn children(
 
 fn file(id: &str, name: &str, mime: &str, parent: &str) -> serde_json::Value {
     serde_json::json!({"id": id, "name": name, "mimeType": mime, "parents": [parent]})
+}
+
+fn file_in_drive(
+    id: &str,
+    name: &str,
+    mime: &str,
+    parent: &str,
+    drive_id: &str,
+) -> serde_json::Value {
+    let mut file = file(id, name, mime, parent);
+    file["driveId"] = serde_json::json!(drive_id);
+    file
 }
 
 async fn reply_json(socket: TcpStream, status: u16, value: serde_json::Value) {
@@ -1325,7 +1696,11 @@ async fn initiation(
     assert_target(
         &url,
         &path,
-        &[("uploadType", "resumable"), ("fields", WRITE_FIELDS)],
+        &[
+            ("uploadType", "resumable"),
+            ("fields", WRITE_FIELDS),
+            ALL_DRIVES,
+        ],
     );
     assert_eq!(headers["x-upload-content-type"], mime);
     assert_eq!(headers["x-upload-content-length"], len.to_string());
@@ -1517,24 +1892,14 @@ async fn overwrites_only_verified_binary_id_including_root_alias() {
     let (result, ()) = bounded(
         adapter.write_object(&dst, Vec::new(), ConflictResolution::Overwrite),
         async {
-            let socket = accept(
-                &listener,
-                "/drive/v3/files/root",
-                &[("fields", FILE_FIELDS)],
-            )
-            .await;
+            let socket = accept(&listener, "/drive/v3/files/root", &METADATA_QUERY).await;
             reply_json(
                 socket,
                 200,
                 file("canonical-root", "My Drive", FOLDER, "unused"),
             )
             .await;
-            let socket = accept(
-                &listener,
-                &format!("{FILES_PATH}/{encoded}"),
-                &[("fields", WRITE_FIELDS)],
-            )
-            .await;
+            let socket = accept(&listener, &format!("{FILES_PATH}/{encoded}"), &WRITE_QUERY).await;
             let mut metadata = file(
                 "file/%?",
                 "sample.unmapped-iris-type",
@@ -1584,7 +1949,7 @@ async fn refuses_stale_exact_targets_and_nonbinary_overwrite() {
         let (result, ()) = bounded(
             adapter.write_object(&dst, vec![], ConflictResolution::Overwrite),
             async {
-                let socket = accept(&listener, MEDIA_PATH, &[("fields", WRITE_FIELDS)]).await;
+                let socket = accept(&listener, MEDIA_PATH, &WRITE_QUERY).await;
                 reply_json(socket, 200, metadata).await;
             },
         )
@@ -1671,7 +2036,7 @@ async fn creates_folder_with_metadata_only_and_checks_returned_identity() {
             )
             .await;
             let (socket, url, headers) = request(&listener, "POST", TOKEN).await;
-            assert_target(&url, FILES_PATH, &[("fields", WRITE_FIELDS)]);
+            assert_target(&url, FILES_PATH, &WRITE_QUERY);
             let socket = request_json(
                 socket,
                 &headers,

@@ -1240,7 +1240,7 @@ fn recovery_error(error: &str) -> String {
 }
 
 fn is_drive(object: &ObjectRef) -> bool {
-    object.key.backend_id.0.starts_with("google-drive:")
+    is_google_drive_backend_id(&object.key.backend_id)
 }
 
 /// A pause drops this read attempt, leaving the caller's captured bytes intact.

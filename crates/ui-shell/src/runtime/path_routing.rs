@@ -351,7 +351,13 @@ impl AppRuntime {
         let matched = registered_backends
             .iter()
             .filter_map(|backend| {
-                let prefix = backend.display_name.as_str();
+                let name;
+                let prefix = if is_shared_drive_backend_id(&backend.backend_id) {
+                    name = shared_drive_display_name(&backend.display_name);
+                    name.as_str()
+                } else {
+                    backend.display_name.as_str()
+                };
                 if input == prefix {
                     Some((backend.backend_id.clone(), prefix.len()))
                 } else {

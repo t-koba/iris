@@ -163,7 +163,7 @@ impl AppRuntime {
             source: source.clone(),
             destination_path: destination_path.to_string(),
             drive_target: destination_ref
-                .filter(|object| object.key.backend_id.0.starts_with("google-drive:")),
+                .filter(|object| is_google_drive_backend_id(&object.key.backend_id)),
             source_size: source_meta.size.unwrap_or(0),
             destination_size: destination.size.unwrap_or(0),
             source_mtime: source_meta.mtime,

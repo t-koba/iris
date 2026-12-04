@@ -5,6 +5,7 @@ use tokio::sync::Notify;
 
 const CLIENT: &str = "test-public-id.apps.googleusercontent.com";
 const ID: &str = "google-drive:0123456789abcdef0123456789abcdef";
+const SHARED_ID: &str = "google-drive-shared:0123456789abcdef0123456789abcdef";
 const ACCESS: &str = "test-access";
 const REFRESH: &str = "test-refresh";
 const ROTATED: &str = "test-rotated";
@@ -114,19 +115,14 @@ fn seed_secret(store: &FakeStore, grant: &str) {
         .insert(ID.into(), (REFRESH.into(), grant.into()));
 }
 
-fn seed_account(runtime: &AppRuntime) {
+fn save_accounts(runtime: &AppRuntime, configs: &[CloudAccountConfig]) {
     runtime
-        .publish_cloud_accounts(
-            runtime
-                .stage_cloud_accounts(&[CloudAccountConfig::GoogleDrive(DriveAccount {
-                    backend_id: ID.into(),
-                    display_name: "Drive".into(),
-                    client_id: CLIENT.into(),
-                    scope_uri: SCOPE.as_str().into(),
-                })])
-                .unwrap(),
-        )
+        .publish_cloud_accounts(runtime.stage_cloud_accounts(configs).unwrap())
         .unwrap();
+}
+
+fn seed_account(runtime: &AppRuntime) {
+    save_accounts(runtime, &[CloudAccountConfig::GoogleDrive(test_account())]);
 }
 
 fn provider(runtime: &AppRuntime, refresher: FakeRefresh) -> DriveTokenProvider<FakeRefresh> {
@@ -153,15 +149,10 @@ fn register_provider(runtime: &AppRuntime, provider: &DriveTokenProvider<FakeRef
     let backend_id = BackendId(ID.into());
     let client =
         DriveClient::with_token_provider(provider.clone(), DriveLimits::default()).unwrap();
-    let adapter = Arc::new(GoogleDriveAdapter::new(client, backend_id.clone()));
+    let adapter = GoogleDriveAdapter::new(client, backend_id.clone());
     let root = virtual_root_path(&backend_id);
-    runtime.register_google_drive_backend(
-        test_account(),
-        backend_id,
-        SCOPE,
-        adapter,
-        provider.revoker(),
-    );
+    let backends = DriveBackends::new(adapter, provider.revoker(), None, SCOPE).unwrap();
+    runtime.register_google_drive_backends(test_account(), backend_id, SCOPE, backends);
     root
 }
 
@@ -331,12 +322,21 @@ async fn connect(
     runtime: &Arc<AppRuntime>,
     tokens: OAuthTokens,
     validate: impl AsyncFnOnce(&GoogleDriveAdapter) -> Result<(), String>,
-) -> Result<CloudSidebarLocation, String> {
+) -> Result<Vec<CloudSidebarLocation>, String> {
+    connect_with_scope(runtime, SCOPE, tokens, validate).await
+}
+
+async fn connect_with_scope(
+    runtime: &Arc<AppRuntime>,
+    scope: DriveScope,
+    tokens: OAuthTokens,
+    validate: impl AsyncFnOnce(&GoogleDriveAdapter) -> Result<(), String>,
+) -> Result<Vec<CloudSidebarLocation>, String> {
     runtime
         .connect_google_drive_with(
             "Drive".into(),
             CLIENT.into(),
-            SCOPE,
+            scope,
             tokens,
             FakeRefresh {
                 replies: Mutex::default(),
@@ -349,6 +349,138 @@ async fn connect(
 
 fn disconnect(runtime: &AppRuntime, root: &Path) -> Result<(), String> {
     runtime.disconnect_cloud_account(root, "not saved".into(), &runtime.backend_error_guidance())
+}
+
+#[tokio::test]
+async fn connect_and_restore_only_register_shared_drives_for_the_full_grant() {
+    for (scope, count) in [(DriveScope::File, 1), (DriveScope::FullDrive, 2)] {
+        let (_temp, runtime, store) = test_runtime();
+        let locations = connect_with_scope(
+            &runtime,
+            scope,
+            fake_tokens(Some(REFRESH), scope),
+            async |_| Ok(()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(locations.len(), count);
+        let my_path = Path::new(&locations[0].path);
+        let my = runtime.resolve_backend(my_path);
+        let suffix = my.backend_id.0.strip_prefix("google-drive:").unwrap();
+        let shared_id = BackendId(format!("google-drive-shared:{suffix}"));
+        let shared_path = virtual_root_path(&shared_id);
+        assert_eq!(my_path, virtual_root_path(&my.backend_id));
+        assert_eq!(my.root_stable_id.0, "root");
+        assert_eq!(runtime.load_cloud_accounts().unwrap().len(), 1);
+        assert_eq!(
+            store.load(&my.backend_id.0).unwrap().into_parts().1,
+            scope.as_str()
+        );
+        assert!(store.load(&shared_id.0).is_err());
+        let shared = if scope == DriveScope::FullDrive {
+            assert_eq!(Path::new(&locations[1].path), shared_path);
+            let shared = runtime.resolve_backend(&shared_path);
+            assert_eq!(shared.backend_id, shared_id);
+            assert_ne!(shared.backend_id, my.backend_id);
+            assert_eq!(shared.root_stable_id.0, SHARED_DRIVE_CATALOG_ROOT_ID);
+            let revoker = |id: &BackendId| {
+                runtime
+                    .registered_backends
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|entry| entry.backend_id == *id)
+                    .unwrap()
+                    .drive_token_revoker
+                    .clone()
+                    .unwrap()
+            };
+            assert!(revoker(&my.backend_id).same_provider(&revoker(&shared_id)));
+            Some(shared)
+        } else {
+            assert!(runtime.registry.lock().unwrap().get(&shared_id).is_none());
+            None
+        };
+        let restored = runtime.restore_cloud_backends().await;
+        assert_eq!(restored.len(), count);
+        assert_eq!(restored[0].path, locations[0].path);
+        assert!(Arc::ptr_eq(
+            &my.adapter,
+            &runtime.resolve_backend(my_path).adapter
+        ));
+        if let Some(shared) = shared {
+            assert_eq!(restored[1].path, locations[1].path);
+            assert!(Arc::ptr_eq(
+                &shared.adapter,
+                &runtime.resolve_backend(&shared_path).adapter
+            ));
+            assert_eq!(disconnect(&runtime, &shared_path), Err("not saved".into()));
+            let runtime_for_disconnect = Arc::clone(&runtime);
+            let my_root = my_path.to_path_buf();
+            tokio::task::spawn_blocking(move || disconnect(&runtime_for_disconnect, &my_root))
+                .await
+                .unwrap()
+                .unwrap();
+            for (path, backend) in [(my_path, my), (&shared_path, shared)] {
+                assert!(runtime
+                    .registry
+                    .lock()
+                    .unwrap()
+                    .get(&backend.backend_id)
+                    .is_none());
+                let root = runtime.object_ref_for_path(path, &backend).unwrap();
+                // Retained adapters must both reject listing before dispatching a request.
+                assert!(matches!(
+                    backend.adapter.list_names(&root, None).await,
+                    Err(BackendError::Auth(_))
+                ));
+            }
+            assert!(runtime.restore_cloud_backends().await.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn restore_removes_shared_drives_after_config_removal_or_grant_failure() {
+    let (_temp, runtime, store) = test_runtime();
+    let full = DriveScope::FullDrive;
+    let account = DriveAccount {
+        scope_uri: full.as_str().into(),
+        ..test_account()
+    };
+    let shared_id = BackendId(SHARED_ID.into());
+    for (configs, expected) in [
+        (vec![CloudAccountConfig::GoogleDrive(test_account())], 1),
+        (
+            vec![CloudAccountConfig::GoogleDrive(DriveAccount {
+                scope_uri: "invalid".into(),
+                ..account.clone()
+            })],
+            0,
+        ),
+        (vec![], 0),
+    ] {
+        let full_config = [CloudAccountConfig::GoogleDrive(account.clone())];
+        save_accounts(&runtime, &full_config);
+        seed_secret(&store, full.as_str());
+        assert_eq!(
+            runtime.restore_cloud_backends().await[1].path,
+            virtual_root_path(&shared_id).to_str().unwrap()
+        );
+        // Changing only the stored grant also suppresses an unverified catalog, while My Drive
+        // remains available for account management and will reject requests.
+        seed_secret(&store, SCOPE.as_str());
+        assert_eq!(runtime.restore_cloud_backends().await.len(), 1);
+        assert!(runtime.registry.lock().unwrap().get(&shared_id).is_none());
+        seed_secret(&store, full.as_str());
+        assert_eq!(runtime.restore_cloud_backends().await.len(), 2);
+
+        save_accounts(&runtime, &configs);
+        assert_eq!(runtime.restore_cloud_backends().await.len(), expected);
+        let registry = runtime.registry.lock().unwrap();
+        assert!(registry.get(&shared_id).is_none());
+        assert_eq!(registry.get(&BackendId(ID.into())).is_some(), expected == 1);
+    }
 }
 
 #[tokio::test]
@@ -483,9 +615,9 @@ async fn connect_persists_only_public_settings_and_disconnect_deletes_its_secret
     )
     .await
     .unwrap();
-    let root = PathBuf::from(one.path);
+    let root = PathBuf::from(&one[0].path);
     let id = cloud_backend_id_for_root(&root).unwrap();
-    assert_ne!(root, Path::new(&two.path));
+    assert_ne!(root, Path::new(&two[0].path));
     assert_eq!(runtime.resolve_backend(&root).backend_id, id);
     let public: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&runtime.cloud_accounts_path).unwrap()).unwrap();
@@ -515,7 +647,7 @@ async fn connect_persists_only_public_settings_and_disconnect_deletes_its_secret
         assert_ne!(runtime.resolve_backend(&root).backend_id, id);
         let configs = runtime.load_cloud_accounts().unwrap();
         assert_eq!(configs.len(), 1);
-        let remaining = cloud_backend_id_for_root(Path::new(&two.path)).unwrap();
+        let remaining = cloud_backend_id_for_root(Path::new(&two[0].path)).unwrap();
         assert_eq!(cloud_account_backend_id(&configs[0]), remaining.0);
         assert!(store.load(&remaining.0).is_ok());
     })
@@ -802,7 +934,7 @@ impl DriveRelayFixture {
                 assert!(drive_exchange(
                     &self.listener,
                     "GET",
-                    "/drive/v3/files/uploaded-id?alt=media",
+                    "/drive/v3/files/uploaded-id?alt=media&supportsAllDrives=true",
                     "Content-Type: application/octet-stream\r\n",
                     media
                 )
@@ -856,7 +988,7 @@ impl DriveRelayFixture {
             let (socket, _) = drive_request(
                 &self.listener,
                 "GET",
-                "/drive/v3/files/uploaded-id?alt=media",
+                "/drive/v3/files/uploaded-id?alt=media&supportsAllDrives=true",
             )
             .await;
             // The verifier requested the exact ID and still has no media bytes to compare.
@@ -889,7 +1021,7 @@ impl DriveRelayFixture {
             assert!(drive_exchange(
                 &self.listener,
                 "GET",
-                "/drive/v3/files/uploaded-id?alt=media",
+                "/drive/v3/files/uploaded-id?alt=media&supportsAllDrives=true",
                 "Content-Type: application/octet-stream\r\n",
                 current,
             )
@@ -922,7 +1054,7 @@ impl DriveRelayFixture {
             assert!(drive_exchange(
                 &self.listener,
                 "GET",
-                "/drive/v3/files/uploaded-id?alt=media",
+                "/drive/v3/files/uploaded-id?alt=media&supportsAllDrives=true",
                 "Content-Type: application/octet-stream\r\n",
                 replacement,
             )

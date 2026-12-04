@@ -32,7 +32,7 @@ impl AppRuntime {
             .mkdir(&parent_ref, name)
             .await
             .map_err(|error| error.to_string())?;
-        if resolved.backend_id.0.starts_with("google-drive:") {
+        if is_google_drive_backend_id(&resolved.backend_id) {
             require_exact_drive_creation(resolved, path, Some(&created))?;
         }
         self.remember_remote_object(&created, &created.display_path);

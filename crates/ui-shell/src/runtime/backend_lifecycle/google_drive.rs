@@ -6,6 +6,7 @@ use iris_auth::credential_manager::GoogleDriveSecret;
 use iris_backends::google_drive::oauth::{DriveOAuth, DriveScope, OAuthError, OAuthTokens};
 use iris_backends::google_drive::{
     AccessTokenProvider, DriveClient, DriveError, DriveLimits, GoogleDriveAdapter,
+    SHARED_DRIVE_CATALOG_ROOT_ID,
 };
 
 const ACCESS_TOKEN_REFRESH_SKEW: StdDuration = StdDuration::from_secs(30);
@@ -278,14 +279,50 @@ impl<R: DriveRefresh> AccessTokenProvider for DriveTokenProvider<R> {
 
 impl DriveAccount {
     fn id(&self) -> Result<BackendId, DriveError> {
-        let valid = self
-            .backend_id
-            .strip_prefix("google-drive:")
-            .is_some_and(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()));
-        valid
-            .then(|| BackendId(self.backend_id.clone()))
+        drive_account_suffix(&self.backend_id)
+            .map(|_| BackendId(self.backend_id.clone()))
             .ok_or(DriveError::Client)
     }
+
+    pub(super) fn configured_shared_backend_id(&self) -> Option<BackendId> {
+        let grant = DriveScope::from_uri(&self.scope_uri)?;
+        granted_shared_backend_id(&self.id().ok()?, grant)
+    }
+}
+
+struct DriveBackends {
+    my_drive: Arc<dyn BackendAdapter>,
+    shared: Option<(BackendId, Arc<dyn BackendAdapter>)>,
+    revoker: DriveTokenRevoker,
+}
+
+impl DriveBackends {
+    fn new(
+        my_drive: GoogleDriveAdapter,
+        revoker: DriveTokenRevoker,
+        shared_id: Option<BackendId>,
+        grant: DriveScope,
+    ) -> Result<Self, DriveError> {
+        let shared = shared_id
+            .map(|id| {
+                my_drive
+                    .shared_drive_catalog(id.clone(), grant)
+                    .map(|adapter| (id, Arc::new(adapter) as Arc<dyn BackendAdapter>))
+                    .map_err(|_| DriveError::Client)
+            })
+            .transpose()?;
+        Ok(Self {
+            my_drive: Arc::new(my_drive),
+            shared,
+            revoker,
+        })
+    }
+}
+
+fn granted_shared_backend_id(backend_id: &BackendId, grant: DriveScope) -> Option<BackendId> {
+    (grant == DriveScope::FullDrive)
+        .then(|| shared_drive_backend_id(&backend_id.0))
+        .flatten()
 }
 
 impl AppRuntime {
@@ -297,7 +334,7 @@ impl AppRuntime {
         client_id: String,
         selected_scope: DriveScope,
         tokens: OAuthTokens,
-    ) -> Result<CloudSidebarLocation, String> {
+    ) -> Result<Vec<CloudSidebarLocation>, String> {
         let refresher =
             DriveOAuth::new(&client_id).map_err(|error| oauth_error(error).to_string())?;
         self.connect_google_drive_with(
@@ -325,7 +362,7 @@ impl AppRuntime {
         tokens: OAuthTokens,
         refresher: impl DriveRefresh,
         validate: impl AsyncFnOnce(&GoogleDriveAdapter) -> Result<(), String>,
-    ) -> Result<CloudSidebarLocation, String> {
+    ) -> Result<Vec<CloudSidebarLocation>, String> {
         if tokens.scope != selected_scope {
             return Err("Google Drive grant does not match the selected scope".into());
         }
@@ -337,7 +374,10 @@ impl AppRuntime {
             .map_err(|error| error.to_string())?;
         let mut id = [0; 16];
         getrandom::fill(&mut id).map_err(|_| "could not generate a Google Drive account ID")?;
-        let backend_id = BackendId(format!("google-drive:{:032x}", u128::from_be_bytes(id)));
+        let backend_id = BackendId(format!(
+            "{GOOGLE_DRIVE_PREFIX}{:032x}",
+            u128::from_be_bytes(id)
+        ));
         let account = DriveAccount {
             backend_id: backend_id.0.clone(),
             display_name,
@@ -354,6 +394,13 @@ impl AppRuntime {
         let (adapter, revoker) = self
             .google_drive_adapter(backend_id.clone(), selected_scope, refresher, Some(access))
             .map_err(|error| error.to_string())?;
+        let backends = DriveBackends::new(
+            adapter,
+            revoker,
+            granted_shared_backend_id(&backend_id, selected_scope),
+            selected_scope,
+        )
+        .map_err(|error| error.to_string())?;
         let secret = GoogleDriveSecret::new(refresh_token, account.scope_uri.clone());
 
         self.mutate_cloud_accounts(move |runtime| {
@@ -385,12 +432,11 @@ impl AppRuntime {
                     Err(cleanup_error) => Err(format!("{error}; {cleanup_error}")),
                 };
             }
-            Ok(runtime.register_google_drive_backend(
+            Ok(runtime.register_google_drive_backends(
                 account,
                 backend_id,
                 selected_scope,
-                Arc::new(adapter),
-                revoker,
+                backends,
             ))
         })
         .await
@@ -399,17 +445,17 @@ impl AppRuntime {
     pub(super) async fn restore_google_drive_account(
         &self,
         account: DriveAccount,
-    ) -> Result<CloudSidebarLocation, DriveError> {
+    ) -> Result<Vec<CloudSidebarLocation>, DriveError> {
         let backend_id = account.id()?;
-        let result = self
+        match self
             .build_restored_google_drive(&account, &backend_id)
-            .await;
-        match result {
-            Ok((adapter, grant, revoker)) => Ok(
-                self.register_google_drive_backend(account, backend_id, grant, adapter, revoker)
-            ),
+            .await
+        {
+            Ok((backends, grant)) => {
+                Ok(self.register_google_drive_backends(account, backend_id, grant, backends))
+            }
             Err(error) => {
-                self.unregister_mount(&virtual_root_path(&backend_id));
+                self.unregister_cloud_account_roots(&virtual_root_path(&backend_id));
                 Err(error)
             }
         }
@@ -419,47 +465,78 @@ impl AppRuntime {
         &self,
         account: &DriveAccount,
         backend_id: &BackendId,
-    ) -> Result<(Arc<dyn BackendAdapter>, DriveScope, DriveTokenRevoker), DriveError> {
-        let configured =
-            DriveScope::from_uri(&account.scope_uri).ok_or(DriveError::TokenUnavailable)?;
+    ) -> Result<(DriveBackends, DriveScope), DriveError> {
+        let grant = DriveScope::from_uri(&account.scope_uri).ok_or(DriveError::TokenUnavailable)?;
         let store = Arc::clone(&self.drive_secrets);
         let id = backend_id.0.clone();
         let saved_grant_matches =
-            tokio::task::spawn_blocking(move || load_secret(store.as_ref(), &id, configured))
+            tokio::task::spawn_blocking(move || load_secret(store.as_ref(), &id, grant).is_ok())
                 .await
-                .ok()
-                .and_then(Result::ok)
-                .is_some_and(|(_, _, grant)| grant == configured);
-        // Keep a configured account visible when its credential is missing or stale so it
-        // can be disconnected or reconnected. Reuse the provider only when both its grant
-        // and token invalidation handle still match the account.
-        let grant = configured;
-        if saved_grant_matches {
-            let backends = self
-                .registered_backends
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if let Some(existing) = backends.iter().find(|entry| {
-                entry.backend_id == *backend_id
-                    && entry.drive_oauth.as_ref().is_some_and(|(client, scope)| {
-                        *client == account.client_id && *scope == configured
-                    })
-            }) {
-                if let (Some(revoker), Some(adapter)) = (
-                    existing.drive_token_revoker.clone(),
-                    self.registry
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .get(backend_id),
-                ) {
-                    return Ok((adapter, grant, revoker));
-                }
+                .unwrap_or(false);
+        // Keep My Drive visible when the credential is missing or stale so the account can
+        // still be disconnected. Only an established full grant gets a Shared Drives view.
+        let shared_id = if saved_grant_matches {
+            let shared_id = granted_shared_backend_id(backend_id, grant);
+            if let Some(backends) =
+                self.reusable_drive_backends(account, backend_id, grant, shared_id.as_ref())
+            {
+                return Ok((backends, grant));
             }
-        }
+            shared_id
+        } else {
+            None
+        };
         let refresher = DriveOAuth::new(&account.client_id).map_err(oauth_error)?;
         let (adapter, revoker) =
             self.google_drive_adapter(backend_id.clone(), grant, refresher, None)?;
-        Ok((Arc::new(adapter), grant, revoker))
+        Ok((
+            DriveBackends::new(adapter, revoker, shared_id, grant)?,
+            grant,
+        ))
+    }
+
+    fn reusable_drive_backends(
+        &self,
+        account: &DriveAccount,
+        backend_id: &BackendId,
+        grant: DriveScope,
+        shared_id: Option<&BackendId>,
+    ) -> Option<DriveBackends> {
+        let backends = self
+            .registered_backends
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let existing = backends.iter().find(|entry| {
+            entry.backend_id == *backend_id
+                && entry
+                    .drive_oauth
+                    .as_ref()
+                    .is_some_and(|(client, scope)| *client == account.client_id && *scope == grant)
+        })?;
+        let revoker = existing.drive_token_revoker.clone()?;
+        let registry = self
+            .registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let my_drive = registry.get(backend_id)?;
+        let shared = if let Some(id) = shared_id {
+            // Reuse the pair together; never mix adapters from different token lifetimes.
+            backends.iter().find(|entry| {
+                entry.backend_id == *id
+                    && entry
+                        .drive_token_revoker
+                        .as_ref()
+                        .is_some_and(|other| other.same_provider(&revoker))
+            })?;
+            Some((id.clone(), registry.get(id)?))
+        } else {
+            None
+        };
+        Some(DriveBackends {
+            my_drive,
+            shared,
+            revoker,
+        })
     }
 
     fn google_drive_adapter(
@@ -483,26 +560,50 @@ impl AppRuntime {
             .map(|client| (GoogleDriveAdapter::new(client, backend_id), revoker))
     }
 
-    fn register_google_drive_backend(
+    fn register_google_drive_backends(
         &self,
         account: DriveAccount,
         backend_id: BackendId,
         grant: DriveScope,
-        adapter: Arc<dyn BackendAdapter>,
-        revoker: DriveTokenRevoker,
-    ) -> CloudSidebarLocation {
-        self.register_remote_backend_entry(
+        backends: DriveBackends,
+    ) -> Vec<CloudSidebarLocation> {
+        let DriveBackends {
+            my_drive,
+            shared,
+            revoker,
+        } = backends;
+        let location = self.register_remote_backend_entry(
             RegisteredBackend {
                 root_path: virtual_root_path(&backend_id),
                 backend_id,
-                display_name: account.display_name,
+                display_name: account.display_name.clone(),
                 kind: VolumeKind::OtherNetwork,
                 root_stable_id: StableId("root".into()),
                 drive_oauth: Some((account.client_id, grant)),
-                drive_token_revoker: Some(revoker),
+                drive_token_revoker: Some(revoker.clone()),
             },
-            adapter,
-        )
+            my_drive,
+        );
+        if let Some((id, adapter)) = shared {
+            let shared = self.register_remote_backend_entry(
+                RegisteredBackend {
+                    root_path: virtual_root_path(&id),
+                    backend_id: id,
+                    display_name: account.display_name,
+                    kind: VolumeKind::OtherNetwork,
+                    root_stable_id: StableId(SHARED_DRIVE_CATALOG_ROOT_ID.into()),
+                    drive_oauth: None, // Only My Drive is the saved account.
+                    drive_token_revoker: Some(revoker),
+                },
+                adapter,
+            );
+            vec![location, shared]
+        } else {
+            if let Some(path) = shared_drive_root_for_account(Path::new(&location.path)) {
+                self.unregister_cloud_root(&path);
+            }
+            vec![location]
+        }
     }
 
     pub(super) fn delete_google_drive_secret(&self, backend_id: &str) -> Result<(), String> {

@@ -4,7 +4,7 @@ pub use pane::{EntryMetadataUpdate, PaneMessage};
 
 use crate::config::{LayoutConfig, LocaleChoice, ThemeChoice};
 use crate::input::dnd::DndTarget;
-use crate::runtime::{ConflictMetadata, TransferFailure};
+use crate::runtime::{CloudSidebarLocation, ConflictMetadata, TransferFailure};
 use crate::state::{
     BatchRenameMode, CacheEncryptionPolicy, CloudProvider, NetworkProtocol, PreviewData,
     PreviewPosition, ResizeTarget, SettingsSection, SidebarItem, ThumbnailCacheKey, WebDavInput,
@@ -68,7 +68,7 @@ pub enum DirectoryMessage {
         error: String,
     },
     MountedVolumesChanged(Vec<MountedVolume>),
-    CloudBackendsLoaded(Vec<SidebarItem>),
+    CloudBackendsLoaded(Vec<CloudSidebarLocation>),
     RestoredJobsLoaded(Vec<RestoredJob>),
 }
 
@@ -148,7 +148,7 @@ pub enum ConnectionMessage {
     DriveConnectCompleted {
         id: Arc<()>,
         persistence_approved: bool,
-        result: Result<SidebarItem, &'static str>,
+        result: Result<Vec<CloudSidebarLocation>, &'static str>,
     },
     CloudWebDavBaseUrlChanged(WebDavInput),
     CloudWebDavUsernameChanged(WebDavInput),
@@ -160,7 +160,7 @@ pub enum ConnectionMessage {
     PerformConnectNetwork,
     PerformConnectCloud,
     ConnectNetworkCompleted(Result<SidebarItem, String>),
-    ConnectCloudCompleted(Result<SidebarItem, String>),
+    ConnectCloudCompleted(Result<Vec<CloudSidebarLocation>, String>),
     DisconnectCloudAccount(String),
     DisconnectCloudAccountCompleted {
         path: String,
