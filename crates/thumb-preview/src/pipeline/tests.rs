@@ -35,6 +35,13 @@ fn classify_all_fr032_raw_extensions() {
 }
 
 #[test]
+fn classify_nrw_as_raw_but_reject_unsupported_embedded_preview() {
+    let file_type = classify_for_local_path(Path::new("/tmp/sample.nrw"), None);
+    assert!(matches!(file_type, Some(MediaFormat::Raw)));
+    assert!(!raw::supports_raw_extension("nrw"));
+}
+
+#[test]
 fn classify_all_modern_image_extensions() {
     let extensions = [
         "avif", "heic", "heif", "hif", "jp2", "j2k", "j2c", "jpc", "jpf", "jpx", "jpm", "jxr",

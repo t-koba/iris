@@ -119,6 +119,8 @@ cargo build --release -p iris-ui-shell --no-default-features --features minimal
 | `raw-full` | RAW の埋め込みプレビュー（ARW・CR2・CR3・DNG・NEF・ORF・RAF・RW2・X3F。標準で有効） |
 | `raw-core` / `minimal` | RAW は ARW・CR3・DNG・NEF のみ。`minimal` は動画・PDF も無効 |
 
+Nikon NRW は RAW として認識しますが、埋め込みプレビュー抽出には未対応です。
+
 ## 保存先
 
 | 内容 | 場所 |
