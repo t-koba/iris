@@ -43,6 +43,28 @@ fn ensure_not_cancelled(cancel_token: &CancellationToken) -> Result<(), BackendE
     }
 }
 
+fn raw_support_error(file_path: &Path) -> Option<BackendError> {
+    if !raw::supports_any_raw_thumbnails() {
+        return Some(BackendError::Unsupported {
+            operation: "raw thumbnail generation without raw feature",
+        });
+    }
+    let Some(extension) = file_path
+        .extension()
+        .and_then(|extension| extension.to_str())
+    else {
+        return Some(BackendError::Unsupported {
+            operation: "raw extension unsupported",
+        });
+    };
+    if !raw::supports_raw_extension(extension) {
+        return Some(BackendError::Unsupported {
+            operation: "raw extension unsupported",
+        });
+    }
+    None
+}
+
 impl ThumbnailPipeline {
     #[tracing::instrument(
         skip(backend, hint, cancel_token),
@@ -163,6 +185,9 @@ impl ThumbnailPipeline {
                 decode_in_memory(full_data, hint, cancel_token).await
             }
             Some(MediaFormat::Raw) => {
+                if let Some(error) = raw_support_error(Path::new(&object.display_path)) {
+                    return Err(error);
+                }
                 if let Some(result) = raw::extract_raw_thumbnail_from_backend(
                     backend,
                     object,
@@ -216,11 +241,6 @@ impl ThumbnailPipeline {
     ) -> Result<ThumbnailResult, BackendError> {
         ensure_not_cancelled(cancel_token)?;
         let file_type = classify_for_local_path(file_path, content_type);
-        let ext = file_path
-            .extension()
-            .and_then(|value| value.to_str())
-            .map(str::to_ascii_lowercase);
-
         match file_type {
             Some(MediaFormat::Jpeg) => local_thumbnail_result(
                 jpeg::extract_jpeg_thumbnail_from_path(file_path, hint.max_dimension),
@@ -233,14 +253,8 @@ impl ThumbnailPipeline {
                 cancel_token,
             ),
             Some(MediaFormat::Raw) => {
-                if !raw::supports_any_raw_thumbnails()
-                    || ext
-                        .as_deref()
-                        .is_some_and(|extension| !raw::supports_raw_extension(extension))
-                {
-                    return Err(BackendError::Unsupported {
-                        operation: "raw thumbnail generation without raw feature",
-                    });
+                if let Some(error) = raw_support_error(file_path) {
+                    return Err(error);
                 }
 
                 let result =

@@ -41,6 +41,38 @@ fn classify_nrw_as_raw_but_reject_unsupported_embedded_preview() {
     assert!(!raw::supports_raw_extension("nrw"));
 }
 
+fn expected_raw_support_error() -> &'static str {
+    if raw::supports_any_raw_thumbnails() {
+        "raw extension unsupported"
+    } else {
+        "raw thumbnail generation without raw feature"
+    }
+}
+
+#[test]
+fn local_unsupported_raw_inputs_report_feature_or_extension_error() {
+    let hint = ThumbnailHint {
+        max_dimension: 128,
+        preferred_formats: vec![iris_core_domain::types::thumbnail::ImageFormat::Jpeg],
+    };
+    for (path, content_type) in [
+        ("/tmp/sample.nrw", None),
+        ("/tmp/extensionless", Some("image/x-adobe-dng")),
+    ] {
+        let result = ThumbnailPipeline::generate_from_path(
+            Path::new(path),
+            &hint,
+            content_type,
+            &CancellationToken::new(),
+        );
+        assert!(matches!(
+            result,
+            Err(BackendError::Unsupported { operation })
+                if operation == expected_raw_support_error()
+        ));
+    }
+}
+
 #[test]
 fn classify_all_modern_image_extensions() {
     let extensions = [
@@ -220,6 +252,35 @@ async fn generate_raw_thumbnail_via_structured_range_reads() {
         "too many RAW range reads: {}",
         reads.len()
     );
+}
+
+#[tokio::test]
+async fn generate_unsupported_remote_raw_extension_fails_before_io() {
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let backend = MemoryBackend {
+        bytes: jpeg(96, 64),
+        reads: reads.clone(),
+        ..MemoryBackend::default()
+    };
+    let hint = ThumbnailHint {
+        max_dimension: 128,
+        preferred_formats: vec![iris_core_domain::types::thumbnail::ImageFormat::Jpeg],
+    };
+
+    let result = ThumbnailPipeline::generate(
+        &backend,
+        &object("unsupported.nrw"),
+        &hint,
+        None,
+        &CancellationToken::new(),
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(BackendError::Unsupported { operation })
+            if operation == expected_raw_support_error()
+    ));
+    assert!(reads.lock().expect("lock reads").is_empty());
 }
 
 #[tokio::test]
