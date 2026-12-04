@@ -12,6 +12,7 @@ fn bench_raw_cr3_decode(c: &mut Criterion) {
         b.iter(|| {
             std::hint::black_box(iris_thumb_preview::raw::extract_raw_thumbnail(
                 &path,
+                None,
                 256,
                 &tokio_util::sync::CancellationToken::new(),
             ))

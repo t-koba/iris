@@ -76,7 +76,7 @@ fn smoke_raw(work: &Path) -> Result<(), String> {
     let path = work.join(format!("iris-prototype-raw-{}.dng", std::process::id()));
     std::fs::write(&path, &tiff).map_err(|e| format!("raw write failed: {e}"))?;
     let result =
-        iris_thumb_preview::raw::extract_raw_thumbnail(&path, 256, &CancellationToken::new());
+        iris_thumb_preview::raw::extract_raw_thumbnail(&path, None, 256, &CancellationToken::new());
     let _ = std::fs::remove_file(&path);
     let thumbnail = result.ok_or_else(|| "raw thumbnail extraction failed".to_string())?;
     if (thumbnail.width, thumbnail.height) != (48, 32) {

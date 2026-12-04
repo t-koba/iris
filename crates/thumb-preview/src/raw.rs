@@ -138,15 +138,17 @@ pub(crate) struct StructuredRawMetadata {
 /// Returns `None` when there is no embedded preview (the UI shows a fallback icon).
 ///
 /// The container structure is parsed directly; there is no brute-force JPEG marker scan.
+/// `extension_hint` is used only when the path has no extension; an explicit path extension wins.
 pub fn extract_raw_thumbnail(
     file_path: &Path,
+    extension_hint: Option<&str>,
     max_dimension: u32,
     cancel_token: &CancellationToken,
 ) -> Option<ThumbnailResult> {
     if cancel_token.is_cancelled() {
         return None;
     }
-    let ext = supported_raw_extension(file_path)?;
+    let ext = supported_raw_extension(file_path, extension_hint)?;
 
     let source = SourceFile::open(file_path)?;
     let candidate = match ext.as_str() {
@@ -180,15 +182,17 @@ pub fn extract_raw_thumbnail(
 }
 
 /// Same as above over backend range reads: candidates come from parsing the structure
-/// and only the selected JPEG range is fetched.
+/// and only the selected JPEG range is fetched. `extension_hint` is used only when the
+/// display path has no extension; an explicit path extension wins.
 pub async fn extract_raw_thumbnail_from_backend(
     backend: &dyn BackendAdapter,
     object: &ObjectRef,
+    extension_hint: Option<&str>,
     max_dimension: u32,
     cancel_token: &CancellationToken,
 ) -> Result<Option<ThumbnailResult>, BackendError> {
     ensure_not_cancelled(cancel_token)?;
-    let Some(ext) = supported_raw_extension(Path::new(&object.display_path)) else {
+    let Some(ext) = supported_raw_extension(Path::new(&object.display_path), extension_hint) else {
         return Ok(None);
     };
     if !backend.capabilities().can_range_read {
@@ -285,7 +289,7 @@ pub(crate) fn x3f_header_metadata(
 }
 
 pub fn extract_raw_metadata(file_path: &Path) -> Option<RawMetadata> {
-    let ext = supported_raw_extension(file_path)?;
+    let ext = supported_raw_extension(file_path, None)?;
     let source = SourceFile::open(file_path)?;
 
     let mut structured = match ext.as_str() {
@@ -314,8 +318,12 @@ pub fn extract_raw_metadata(file_path: &Path) -> Option<RawMetadata> {
     })
 }
 
-fn supported_raw_extension(file_path: &Path) -> Option<String> {
-    let ext = file_path.extension()?.to_str()?.to_ascii_lowercase();
+fn supported_raw_extension(file_path: &Path, extension_hint: Option<&str>) -> Option<String> {
+    let ext = match file_path.extension() {
+        Some(extension) => extension.to_str()?,
+        None => extension_hint?,
+    }
+    .to_ascii_lowercase();
     if !supports_raw_extension(&ext) {
         debug!("unsupported RAW extension: {}", ext);
         return None;

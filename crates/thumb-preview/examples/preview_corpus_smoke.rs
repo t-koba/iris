@@ -550,7 +550,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let start = Instant::now();
     let cr3_thumb = check(
         "CR3",
-        raw::extract_raw_thumbnail(&cr3, MAX_DIMENSION, &CancellationToken::new()),
+        raw::extract_raw_thumbnail(&cr3, None, MAX_DIMENSION, &CancellationToken::new()),
         start,
         true,
     );
@@ -652,7 +652,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             expected_pixels: None,
         },
         config,
-        || raw::extract_raw_thumbnail(&cr3, MAX_DIMENSION, &CancellationToken::new()),
+        || raw::extract_raw_thumbnail(&cr3, None, MAX_DIMENSION, &CancellationToken::new()),
     )?;
     let video_report = latency_report(
         &MeasurementSpec {

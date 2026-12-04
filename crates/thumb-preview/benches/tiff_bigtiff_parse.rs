@@ -16,6 +16,7 @@ fn bench_tiff_bigtiff_parse(c: &mut Criterion) {
         b.iter(|| {
             std::hint::black_box(iris_thumb_preview::raw::extract_raw_thumbnail(
                 &tiff_path,
+                None,
                 256,
                 &tokio_util::sync::CancellationToken::new(),
             ))
@@ -25,6 +26,7 @@ fn bench_tiff_bigtiff_parse(c: &mut Criterion) {
         b.iter(|| {
             std::hint::black_box(iris_thumb_preview::raw::extract_raw_thumbnail(
                 &bigtiff_path,
+                None,
                 256,
                 &tokio_util::sync::CancellationToken::new(),
             ))

@@ -56,8 +56,8 @@ fn local_unsupported_raw_inputs_report_feature_or_extension_error() {
         preferred_formats: vec![iris_core_domain::types::thumbnail::ImageFormat::Jpeg],
     };
     for (path, content_type) in [
-        ("/tmp/sample.nrw", None),
-        ("/tmp/extensionless", Some("image/x-adobe-dng")),
+        ("/tmp/sample.nrw", Some("image/x-adobe-dng")),
+        ("/tmp/extensionless", Some("image/x-raw")),
     ] {
         let result = ThumbnailPipeline::generate_from_path(
             Path::new(path),
@@ -254,6 +254,57 @@ async fn generate_raw_thumbnail_via_structured_range_reads() {
     );
 }
 
+#[cfg(any(feature = "raw-core", feature = "raw-full"))]
+#[test]
+fn generate_extensionless_dng_preview_from_mime() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path().join("extensionless-dng");
+    std::fs::write(&path, tiff_with_jpeg(64, &jpeg(96, 64))).expect("write synthetic DNG");
+    let hint = ThumbnailHint {
+        max_dimension: 128,
+        preferred_formats: vec![iris_core_domain::types::thumbnail::ImageFormat::Jpeg],
+    };
+
+    let result = ThumbnailPipeline::generate_from_path(
+        &path,
+        &hint,
+        Some("image/x-adobe-dng"),
+        &CancellationToken::new(),
+    )
+    .expect("generate DNG preview from MIME subtype");
+    assert_eq!((result.width, result.height), (96, 64));
+}
+
+#[cfg(any(feature = "raw-core", feature = "raw-full"))]
+#[tokio::test]
+async fn generate_extensionless_remote_dng_preview_from_mime_ranges() {
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let backend = MemoryBackend {
+        bytes: tiff_with_jpeg(64, &jpeg(96, 64)),
+        reads: reads.clone(),
+        content_type: Some("image/x-adobe-dng".to_string()),
+        ..MemoryBackend::default()
+    };
+    let hint = ThumbnailHint {
+        max_dimension: 128,
+        preferred_formats: vec![iris_core_domain::types::thumbnail::ImageFormat::Jpeg],
+    };
+
+    let result = ThumbnailPipeline::generate(
+        &backend,
+        &object("extensionless-dng"),
+        &hint,
+        Some("image/x-adobe-dng"),
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("generate remote DNG preview from MIME subtype");
+    assert_eq!((result.width, result.height), (96, 64));
+    let reads = reads.lock().expect("lock reads");
+    assert!(!reads.is_empty(), "expected range reads");
+    assert!(reads.iter().all(Option::is_some), "full read fallback used");
+}
+
 #[tokio::test]
 async fn generate_unsupported_remote_raw_extension_fails_before_io() {
     let reads = Arc::new(Mutex::new(Vec::new()));
@@ -271,7 +322,7 @@ async fn generate_unsupported_remote_raw_extension_fails_before_io() {
         &backend,
         &object("unsupported.nrw"),
         &hint,
-        None,
+        Some("image/x-adobe-dng"),
         &CancellationToken::new(),
     )
     .await;

@@ -43,16 +43,28 @@ fn ensure_not_cancelled(cancel_token: &CancellationToken) -> Result<(), BackendE
     }
 }
 
-fn raw_support_error(file_path: &Path) -> Option<BackendError> {
+fn raw_extension_hint(file_path: &Path, content_type: Option<&str>) -> Option<&'static str> {
+    if file_path.extension().is_some() {
+        return None;
+    }
+    // Only the specific DNG MIME selects the existing TIFF parser; generic RAW MIME is ambiguous.
+    let media_type = content_type?.split(';').next()?.trim();
+    media_type
+        .eq_ignore_ascii_case("image/x-adobe-dng")
+        .then_some("dng")
+}
+
+fn raw_support_error(file_path: &Path, extension_hint: Option<&str>) -> Option<BackendError> {
     if !raw::supports_any_raw_thumbnails() {
         return Some(BackendError::Unsupported {
             operation: "raw thumbnail generation without raw feature",
         });
     }
-    let Some(extension) = file_path
-        .extension()
-        .and_then(|extension| extension.to_str())
-    else {
+    let extension = match file_path.extension() {
+        Some(extension) => extension.to_str(),
+        None => extension_hint,
+    };
+    let Some(extension) = extension else {
         return Some(BackendError::Unsupported {
             operation: "raw extension unsupported",
         });
@@ -185,12 +197,15 @@ impl ThumbnailPipeline {
                 decode_in_memory(full_data, hint, cancel_token).await
             }
             Some(MediaFormat::Raw) => {
-                if let Some(error) = raw_support_error(Path::new(&object.display_path)) {
+                let file_path = Path::new(&object.display_path);
+                let extension_hint = raw_extension_hint(file_path, content_type);
+                if let Some(error) = raw_support_error(file_path, extension_hint) {
                     return Err(error);
                 }
                 if let Some(result) = raw::extract_raw_thumbnail_from_backend(
                     backend,
                     object,
+                    extension_hint,
                     hint.max_dimension,
                     cancel_token,
                 )
@@ -253,12 +268,17 @@ impl ThumbnailPipeline {
                 cancel_token,
             ),
             Some(MediaFormat::Raw) => {
-                if let Some(error) = raw_support_error(file_path) {
+                let extension_hint = raw_extension_hint(file_path, content_type);
+                if let Some(error) = raw_support_error(file_path, extension_hint) {
                     return Err(error);
                 }
 
-                let result =
-                    raw::extract_raw_thumbnail(file_path, hint.max_dimension, cancel_token);
+                let result = raw::extract_raw_thumbnail(
+                    file_path,
+                    extension_hint,
+                    hint.max_dimension,
+                    cancel_token,
+                );
                 if let Some(thumbnail) = result {
                     return Ok(thumbnail);
                 }
