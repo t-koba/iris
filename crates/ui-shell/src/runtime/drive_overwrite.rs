@@ -324,7 +324,7 @@ impl AppRuntime {
                     normalized_path: None,
                     deletion_instance: None,
                     drive_overwrite: Some(overwrite),
-                    drive_local_move: None,
+                    drive_transfer_move: None,
                     exact_move: None,
                 },
             )
@@ -1015,7 +1015,7 @@ fn drive_move_undo_item(
         normalized_path: None,
         deletion_instance: None,
         drive_overwrite: Some(overwrite),
-        drive_local_move: None,
+        drive_transfer_move: None,
         exact_move: None,
     }
 }

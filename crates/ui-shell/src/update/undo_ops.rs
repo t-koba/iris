@@ -52,7 +52,7 @@ pub(super) fn created_folder_undo(created: CreatedFolder) -> (UndoOpKind, UndoIt
             normalized_path: None,
             deletion_instance: None,
             drive_overwrite: None,
-            drive_local_move: None,
+            drive_transfer_move: None,
             exact_move: None,
         },
     )
@@ -124,13 +124,13 @@ fn replay_drive_folder(op: UndoableOp, undo: bool) -> Task<Message> {
     )
 }
 
-fn replay_drive_local_move(op: UndoableOp, undo: bool) -> Task<Message> {
+fn replay_drive_transfer_move(op: UndoableOp, undo: bool) -> Task<Message> {
     let receipt = match op.items.as_slice() {
-        [item] => item.drive_local_move.clone(),
+        [item] => item.drive_transfer_move.clone(),
         _ => None,
     };
     let Some(receipt) = receipt else {
-        let error = "Missing exact Drive-to-local Move receipt".into();
+        let error = "Missing exact Google Drive transfer Move receipt".into();
         return if undo {
             undo_failure_task(op, error)
         } else {
@@ -146,7 +146,7 @@ fn replay_drive_local_move(op: UndoableOp, undo: bool) -> Task<Message> {
     Task::perform(
         async move {
             let result = app_runtime()
-                .replay_drive_local_move(&receipt, undo, &guidance)
+                .replay_drive_transfer_move(&receipt, undo, &guidance)
                 .await;
             if undo {
                 Message::UndoCompleted {
@@ -173,7 +173,7 @@ pub(crate) fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message
         UndoOpKind::DriveOverwrite | UndoOpKind::DriveMoveOverwrite => {
             replay_drive_overwrite(op, true)
         }
-        UndoOpKind::DriveLocalMove => replay_drive_local_move(op, true),
+        UndoOpKind::DriveTransferMove => replay_drive_transfer_move(op, true),
         UndoOpKind::Move => {
             if let Err(error) = validate_undo_op(&op, UndoValidationTarget::Destination) {
                 return undo_failure_task(op, error);
@@ -275,7 +275,7 @@ pub(crate) fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message
 
 pub(crate) fn perform_redo(state: &mut AppState, op: UndoableOp) -> Task<Message> {
     match op.kind {
-        UndoOpKind::DriveLocalMove => replay_drive_local_move(op, false),
+        UndoOpKind::DriveTransferMove => replay_drive_transfer_move(op, false),
         UndoOpKind::DriveOverwrite | UndoOpKind::DriveMoveOverwrite => {
             replay_drive_overwrite(op, false)
         }
@@ -427,7 +427,7 @@ async fn enrich_undo_item_async(kind: UndoOpKind, mut item: UndoItem) -> UndoIte
         UndoOpKind::DriveOverwrite
         | UndoOpKind::DriveMoveOverwrite
         | UndoOpKind::DriveMove
-        | UndoOpKind::DriveLocalMove
+        | UndoOpKind::DriveTransferMove
         | UndoOpKind::CreateDriveFolder { .. } => return item,
         UndoOpKind::Copy | UndoOpKind::Move | UndoOpKind::Rename | UndoOpKind::CreateFolder => {
             &item.destination_path
@@ -784,7 +784,7 @@ pub(crate) async fn trash_paths_for_undo(paths: Vec<PathBuf>) -> Result<Vec<Undo
             normalized_path: receipt.normalized_path,
             deletion_instance: receipt.deletion_instance,
             drive_overwrite: None,
-            drive_local_move: None,
+            drive_transfer_move: None,
             exact_move: None,
         })
         .collect();
@@ -810,7 +810,7 @@ fn undo_operation_key(kind: &UndoOpKind) -> &'static str {
     match kind {
         UndoOpKind::Copy | UndoOpKind::DriveOverwrite => "undo-operation-copy",
         UndoOpKind::DriveMove
-        | UndoOpKind::DriveLocalMove
+        | UndoOpKind::DriveTransferMove
         | UndoOpKind::DriveMoveOverwrite
         | UndoOpKind::Move => "undo-operation-move",
         UndoOpKind::Rename => "undo-operation-rename",
@@ -852,7 +852,7 @@ mod tests {
             normalized_path: None,
             deletion_instance: None,
             drive_overwrite: None,
-            drive_local_move: None,
+            drive_transfer_move: None,
             exact_move: None,
         }
     }
@@ -872,7 +872,7 @@ mod tests {
                 normalized_path: Some(PathBuf::from("backend").join(name)),
                 deletion_instance: Some(format!("instance-{name}")),
                 drive_overwrite: None,
-                drive_local_move: None,
+                drive_transfer_move: None,
                 exact_move: None,
             })
             .collect();
@@ -974,7 +974,7 @@ mod tests {
                 normalized_path: None,
                 deletion_instance: None,
                 drive_overwrite: None,
-                drive_local_move: None,
+                drive_transfer_move: None,
                 exact_move: None,
             }],
         )

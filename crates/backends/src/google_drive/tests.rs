@@ -3471,6 +3471,11 @@ async fn move_source_get(listener: &TcpListener, body: &serde_json::Value) {
 }
 
 async fn move_source_list(listener: &TcpListener, file: &serde_json::Value) {
+    move_source_named_list(listener, file, "binary").await;
+}
+
+async fn move_source_named_list(listener: &TcpListener, file: &serde_json::Value, name: &str) {
+    let query = format!("'folder' in parents and trashed = false and name = '{name}'");
     let socket = accept(
         listener,
         FILES_PATH,
@@ -3478,10 +3483,7 @@ async fn move_source_list(listener: &TcpListener, file: &serde_json::Value) {
             ("fields", PAGE_FIELDS),
             ("pageSize", "1000"),
             ALL_DRIVES,
-            (
-                "q",
-                "'folder' in parents and trashed = false and name = 'binary'",
-            ),
+            ("q", &query),
         ],
     )
     .await;
@@ -3491,6 +3493,16 @@ async fn move_source_list(listener: &TcpListener, file: &serde_json::Value) {
         serde_json::json!({"files":[file]}).to_string().as_bytes(),
     )
     .await;
+}
+
+async fn move_source_parent_get(listener: &TcpListener, body: &serde_json::Value) {
+    let socket = accept(
+        listener,
+        "/drive/v3/files/folder",
+        &[("fields", FILE_FIELDS), ALL_DRIVES],
+    )
+    .await;
+    reply(socket, 200, body.to_string().as_bytes()).await;
 }
 
 async fn move_source_patch(listener: &TcpListener, trashed: bool, add_parent: bool) -> TcpStream {
@@ -3582,6 +3594,51 @@ async fn drive_move_source_reconciles_lost_trash_response_and_restores_original_
         },
     )
     .await;
+}
+
+#[tokio::test]
+async fn drive_cross_move_recovery_does_not_restore_into_conflicting_name() {
+    let (client, listener) = loopback(DriveLimits::default()).await;
+    let mut source = object("move-source", "binary");
+    source.parent_stable_id = Some(StableId("folder".into()));
+    let adapter = GoogleDriveAdapter::new(client, source.key.backend_id.clone());
+    let active = move_source_metadata(1, false);
+    let mut changed_trashed = move_source_metadata(2, true);
+    changed_trashed["headRevisionId"] = "changed-revision".into();
+    changed_trashed["name"] = "changed-name".into();
+    let occupant = serde_json::json!({
+        "id":"occupant", "name":"changed-name", "mimeType":"application/octet-stream",
+        "parents":["folder"],
+    });
+    let folder = serde_json::json!({
+        "id":"folder", "name":"parent", "mimeType":FOLDER_MIME_TYPE,
+        "parents":["root"],
+    });
+    let (result, ()) = bounded(
+        async {
+            let mut receipt = adapter.capture_move_source(&source).await.unwrap();
+            adapter
+                .set_cross_drive_move_trashed(&mut receipt, true)
+                .await
+        },
+        async {
+            move_source_get(&listener, &active).await;
+            move_source_list(&listener, &active).await;
+            move_source_get(&listener, &active).await;
+            reply(
+                move_source_patch(&listener, true, false).await,
+                200,
+                changed_trashed.to_string().as_bytes(),
+            )
+            .await;
+            move_source_get(&listener, &changed_trashed).await;
+            move_source_parent_get(&listener, &folder).await;
+            move_source_named_list(&listener, &occupant, "changed-name").await;
+        },
+    )
+    .await;
+    assert!(result.is_err());
+    no_connection(&listener);
 }
 
 #[tokio::test]

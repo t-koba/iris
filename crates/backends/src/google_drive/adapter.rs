@@ -86,6 +86,22 @@ impl DriveMoveSource {
         Ok(())
     }
 
+    pub fn object(&self) -> &ObjectRef {
+        &self.object
+    }
+
+    pub fn may_need_restore(&self) -> bool {
+        self.trashed
+            || matches!(
+                self.pending,
+                Some(
+                    MoveTrashIntent::Trash
+                        | MoveTrashIntent::UnverifiedTrash
+                        | MoveTrashIntent::Recover(_)
+                )
+            )
+    }
+
     fn same_id(&self, file: &MoveSourceMetadata) -> bool {
         file.id == self.object.key.stable_id.0
     }
@@ -152,7 +168,7 @@ impl GoogleDriveAdapter {
     ) -> Result<DriveMoveSource, BackendError> {
         let id = self.object_id(object)?;
         let unsupported = || BackendError::Unsupported {
-            operation: "move anything but a direct Google Drive binary file to local storage",
+            operation: "move anything but a directly listed Google Drive binary file",
         };
         if !move_id(id) {
             return Err(unsupported());
@@ -189,6 +205,7 @@ impl GoogleDriveAdapter {
             q_literal(&file.name)
         );
         let mut cursor = None;
+        let mut tokens = HashSet::new();
         loop {
             let page = self
                 .client
@@ -219,8 +236,12 @@ impl GoogleDriveAdapter {
                 break;
             }
             cursor = page.next_page_token.filter(|token| !token.is_empty());
-            if cursor.is_none() {
-                return Err(invalid_data("Google Drive Move source no longer listed"));
+            match &cursor {
+                None => return Err(invalid_data("Google Drive Move source no longer listed")),
+                Some(token) if !tokens.insert(token.clone()) => {
+                    return Err(invalid_data("Google Drive repeated a listing page token"));
+                }
+                Some(_) => (),
             }
         }
         Ok(DriveMoveSource {
@@ -245,6 +266,73 @@ impl GoogleDriveAdapter {
         })
     }
 
+    /// Resolve a direct folder and a vacant name. The relay must still use a create-only
+    /// write so neither this observation nor a stale UI conflict can authorize replacement.
+    pub async fn prepare_move_destination(
+        &self,
+        parent: &ObjectRef,
+        component: &str,
+        policy: ConflictResolution,
+    ) -> Result<ObjectRef, BackendError> {
+        let id = self.object_id(parent)?;
+        let name = self.decode_path_component(component)?;
+        validate_name(&name, false)?;
+        let folder = self.file_metadata(id, parent).await?;
+        self.check_folder(&folder)?;
+        if !move_id(&folder.id) {
+            return Err(invalid_data(
+                "Google Drive Move requires a direct destination folder",
+            ));
+        }
+        let (name, _) = self
+            .upload_target(parent, &folder, &name, None, policy)
+            .await?;
+        Ok(self.object_ref(
+            "pending:move".into(),
+            Some(StableId(folder.id)),
+            child_display_path(&parent.display_path, &drive_path_component(&name)),
+        ))
+    }
+
+    /// Read stored bytes by exact ID, never following a shortcut or exporting a native file.
+    pub async fn read_move_file(&self, object: &ObjectRef) -> Result<ReadHandle, BackendError> {
+        let id = self.object_id(object)?;
+        if !move_id(id) {
+            return Err(invalid_data("Google Drive Move requires an exact file ID"));
+        }
+        let (body, length) = self
+            .client
+            .download(id)
+            .await
+            .map_err(|error| backend_error(error, object, "read"))?;
+        Ok(media_handle(body, length, None))
+    }
+
+    /// Confirm the captured active revision and an unambiguous name in its exact parent.
+    pub async fn check_active_move_source(
+        &self,
+        source: &mut DriveMoveSource,
+    ) -> Result<(), BackendError> {
+        self.check_backend(&source.object)?;
+        let child = self
+            .named_child(
+                &source.object,
+                &source.parent,
+                &source.name,
+                source.drive.as_deref(),
+            )
+            .await?;
+        let file = self.move_source_metadata(source).await?;
+        source.observe(&file)?;
+        if source.trashed || source.pending.is_some() || child.as_deref() != Some(file.id.as_str())
+        {
+            return Err(invalid_data(
+                "Google Drive Move file is not the only active entry at its destination",
+            ));
+        }
+        Ok(())
+    }
+
     async fn move_source_metadata(
         &self,
         source: &DriveMoveSource,
@@ -261,12 +349,16 @@ impl GoogleDriveAdapter {
         source: &mut DriveMoveSource,
         file: &MoveSourceMetadata,
         floor: u64,
+        check_restore_name: bool,
     ) -> Result<(), BackendError> {
         let uncertain = || invalid_data("Google Drive Move source changed; restore not confirmed");
         let version = decimal(&file.version)
             .filter(|&v| v >= floor)
             .ok_or_else(uncertain)?;
-        if !source.same_id(file) || file.trashed != file.explicitly_trashed {
+        if !source.same_id(file)
+            || file.trashed != file.explicitly_trashed
+            || file.drive_id != source.drive
+        {
             return Err(uncertain());
         }
         if !file.trashed {
@@ -285,6 +377,43 @@ impl GoogleDriveAdapter {
         };
         if !can_recover || !source.original_parent(file) {
             return Err(uncertain());
+        }
+        if check_restore_name {
+            let parent = self.file_metadata(&source.parent, &source.object).await?;
+            self.check_folder(&parent)?;
+            if parent.drive_id != source.drive {
+                return Err(uncertain());
+            }
+            if self
+                .named_child(
+                    &source.object,
+                    &source.parent,
+                    &file.name,
+                    source.drive.as_deref(),
+                )
+                .await?
+                .is_some()
+            {
+                return Err(BackendError::Conflict {
+                    object: source.object.clone(),
+                });
+            }
+            // The name check is not atomic with PATCH. Refuse if the exact trashed
+            // revision or parent changed while checking the destination slot.
+            let fresh = self.move_source_metadata(source).await?;
+            if !source.same_id(&fresh)
+                || fresh.name != file.name
+                || fresh.mime_type != file.mime_type
+                || fresh.drive_id != file.drive_id
+                || fresh.parents != file.parents
+                || fresh.size != file.size
+                || fresh.head_revision_id != file.head_revision_id
+                || fresh.version != file.version
+                || fresh.trashed != file.trashed
+                || fresh.explicitly_trashed != file.explicitly_trashed
+            {
+                return Err(uncertain());
+            }
         }
         // No atomic revision precondition is available. Compensate only after
         // a fresh GET proves explicit Trash in the original parent, and never
@@ -312,9 +441,10 @@ impl GoogleDriveAdapter {
         file: &MoveSourceMetadata,
         floor: u64,
         trashed: bool,
+        check_restore_name: bool,
     ) -> Result<(), BackendError> {
         let restore = self
-            .restore_invalidated_move_source(source, file, floor)
+            .restore_invalidated_move_source(source, file, floor, check_restore_name)
             .await;
         if trashed {
             return Err(invalid_data(if restore.is_ok() {
@@ -333,6 +463,24 @@ impl GoogleDriveAdapter {
         source: &mut DriveMoveSource,
         trashed: bool,
     ) -> Result<(), BackendError> {
+        self.set_move_trash(source, trashed, false).await
+    }
+
+    /// As for Drive-to-local, but never restore into a conflicting name or an unavailable folder.
+    pub async fn set_cross_drive_move_trashed(
+        &self,
+        source: &mut DriveMoveSource,
+        trashed: bool,
+    ) -> Result<(), BackendError> {
+        self.set_move_trash(source, trashed, true).await
+    }
+
+    async fn set_move_trash(
+        &self,
+        source: &mut DriveMoveSource,
+        trashed: bool,
+        check_restore_name: bool,
+    ) -> Result<(), BackendError> {
         if trashed && source.pending.is_none() {
             source.check_revision_valid()?;
         }
@@ -340,7 +488,13 @@ impl GoogleDriveAdapter {
         let observed = source.observe(&before);
         if let Some(floor) = source.invalidated_at {
             return self
-                .reconcile_invalidated_move_source(source, &before, floor, trashed)
+                .reconcile_invalidated_move_source(
+                    source,
+                    &before,
+                    floor,
+                    trashed,
+                    check_restore_name,
+                )
                 .await;
         }
         observed?;
@@ -351,6 +505,35 @@ impl GoogleDriveAdapter {
         }
         if source.trashed == trashed {
             return Ok(());
+        }
+        if !trashed && check_restore_name {
+            let parent = self.file_metadata(&source.parent, &source.object).await?;
+            self.check_folder(&parent)?;
+            if parent.drive_id != source.drive {
+                return Err(invalid_data("Google Drive Move original folder changed"));
+            }
+            if self
+                .named_child(
+                    &source.object,
+                    &source.parent,
+                    &source.name,
+                    source.drive.as_deref(),
+                )
+                .await?
+                .is_some()
+            {
+                return Err(BackendError::Conflict {
+                    object: source.object.clone(),
+                });
+            }
+            // Recheck the trashed ID after the folder/name preflight, just before PATCH.
+            let fresh = self.move_source_metadata(source).await?;
+            source.observe(&fresh)?;
+            if fresh.parents != before.parents {
+                return Err(invalid_data(
+                    "Google Drive Move parent changed before restore",
+                ));
+            }
         }
         // Only ordinary Undo of the verified revision may reattach a missing parent.
         let add_parent =
@@ -388,7 +571,13 @@ impl GoogleDriveAdapter {
             let observed = source.observe(&file);
             if let Some(floor) = source.invalidated_at {
                 return self
-                    .reconcile_invalidated_move_source(source, &file, floor, trashed)
+                    .reconcile_invalidated_move_source(
+                        source,
+                        &file,
+                        floor,
+                        trashed,
+                        check_restore_name,
+                    )
                     .await;
             }
             if error.is_some()
@@ -1175,21 +1364,7 @@ impl BackendAdapter for GoogleDriveAdapter {
             let (body, content_length) = self.client.download(&file.id).await.map_err(map_error)?;
             (body, content_length, None)
         };
-        let body = body.map_err(|error| {
-            let kind = match error {
-                DriveError::Timeout => io::ErrorKind::TimedOut,
-                DriveError::InvalidMediaResponse | DriveError::ExportTooLarge => {
-                    io::ErrorKind::InvalidData
-                }
-                _ => io::ErrorKind::Other,
-            };
-            io::Error::new(kind, error)
-        });
-        Ok(ReadHandle {
-            stream: Box::pin(StreamReader::new(body)),
-            content_length,
-            content_range,
-        })
+        Ok(media_handle(body, content_length, content_range))
     }
 
     async fn write_object(
@@ -1703,6 +1878,28 @@ fn split_extension(name: &str) -> (&str, &str) {
     name.rsplit_once('.')
         .filter(|(base, _)| !base.is_empty())
         .map_or((name, ""), |(base, _)| (base, &name[base.len()..]))
+}
+
+fn media_handle(
+    body: super::DriveStream,
+    content_length: Option<u64>,
+    content_range: Option<ByteRange>,
+) -> ReadHandle {
+    let body = body.map_err(|error| {
+        let kind = match error {
+            DriveError::Timeout => io::ErrorKind::TimedOut,
+            DriveError::InvalidMediaResponse | DriveError::ExportTooLarge => {
+                io::ErrorKind::InvalidData
+            }
+            _ => io::ErrorKind::Other,
+        };
+        io::Error::new(kind, error)
+    });
+    ReadHandle {
+        stream: Box::pin(StreamReader::new(body)),
+        content_length,
+        content_range,
+    }
 }
 
 // files.update interprets parent parameters as comma-separated lists.

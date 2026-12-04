@@ -1,8 +1,8 @@
 //! Copy, verify, then reversible exact-ID Drive Trash; never a path-based Move.
+use super::drive_transfer_move::{drive_adapter as adapter, DriveTransferMove};
 use super::transfer_driver::TransferExecutionContext;
 use super::transfer_verify::verify_object_copy;
 use super::*;
-use crate::undo::UndoItem;
 use crate::update::undo_ops::{
     restore_trash_receipts, trash_paths_for_undo, trash_receipts_for_undo,
 };
@@ -59,11 +59,6 @@ enum Local {
     Trashed(TrashReceipt),
 }
 
-fn adapter(adapter: &dyn BackendAdapter) -> Result<&GoogleDriveAdapter, String> {
-    (adapter as &dyn std::any::Any)
-        .downcast_ref::<GoogleDriveAdapter>()
-        .ok_or_else(|| "Google Drive Move backend is unavailable".into())
-}
 fn fs_error(error: std::io::Error) -> String {
     error.to_string()
 }
@@ -279,14 +274,11 @@ impl AppRuntime {
                 initial_pending: true,
             }),
         }));
-        // Record even on ambiguous Trash or a late job Cancel; never persist a path-based Undo.
-        let mut item = UndoItem::installed(PathBuf::from(&source.display_path), destination, None);
-        item.drive_local_move = Some(receipt.clone());
-        context
-            .overwrites
-            .lock()
-            .expect("Drive transfer receipts")
-            .push(item);
+        context.record_drive_transfer_move(
+            PathBuf::from(&source.display_path),
+            destination,
+            DriveTransferMove::Local(receipt.clone()),
+        );
         receipt
             .0
             .finish_initial(context, drive, result.bytes_transferred)
@@ -306,15 +298,7 @@ impl AppRuntime {
             .await
     }
 
-    fn drive_move_backend(&self, backend: &BackendId) -> Result<Arc<dyn BackendAdapter>, String> {
-        self.registry
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(backend)
-            .ok_or_else(|| "Google Drive Move source backend is disconnected".into())
-    }
-
-    pub(crate) async fn replay_drive_local_move(
+    pub(super) async fn replay_drive_local_move(
         &self,
         receipt: &DriveLocalMove,
         undo: bool,

@@ -12,7 +12,7 @@ pub enum UndoOpKind {
     DriveMoveOverwrite,
     Move,
     DriveMove,
-    DriveLocalMove,
+    DriveTransferMove,
     Rename,
     CreateFolder,
     CreateDriveFolder {
@@ -35,7 +35,7 @@ pub struct UndoItem {
     /// Nonce binding the undo entry to one specific system Trash deletion.
     pub deletion_instance: Option<String>,
     pub(crate) exact_move: Option<Box<iris_core_domain::types::operation::ExactMove>>,
-    pub(crate) drive_local_move: Option<crate::runtime::drive_local_move::DriveLocalMove>,
+    pub(crate) drive_transfer_move: Option<crate::runtime::drive_transfer_move::DriveTransferMove>,
     pub(crate) drive_overwrite: Option<crate::runtime::drive_overwrite::DriveOverwrite>,
 }
 
@@ -65,7 +65,7 @@ impl UndoItem {
             normalized_path: None,
             deletion_instance: None,
             drive_overwrite: None,
-            drive_local_move: None,
+            drive_transfer_move: None,
         }
     }
 }
@@ -217,7 +217,7 @@ mod tests {
                 normalized_path: None,
                 deletion_instance: None,
                 drive_overwrite: None,
-                drive_local_move: None,
+                drive_transfer_move: None,
                 exact_move: None,
             }],
             performed_at: SystemTime::UNIX_EPOCH,

@@ -844,29 +844,39 @@ struct DriveRelayFixture {
     destination: String,
 }
 
+mod cross_drive_move;
+
+async fn register_loopback_drive(
+    runtime: &AppRuntime,
+    id: &str,
+) -> (tokio::net::TcpListener, String) {
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let backend_id = BackendId(id.into());
+    let client = DriveClient::with_loopback(
+        ACCESS,
+        DriveLimits::default(),
+        listener.local_addr().unwrap(),
+    )
+    .unwrap();
+    let location = runtime.register_remote_backend(
+        backend_id.clone(),
+        "Loopback Drive".into(),
+        StableId("root".into()),
+        VolumeKind::OtherNetwork,
+        Arc::new(GoogleDriveAdapter::new(client, backend_id)),
+    );
+    (listener, location.path)
+}
+
 impl DriveRelayFixture {
     async fn new() -> Self {
         let (temp, runtime, _store) = test_runtime();
-        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap();
-        let backend_id = BackendId(ID.into());
-        let client = DriveClient::with_loopback(
-            ACCESS,
-            DriveLimits::default(),
-            listener.local_addr().unwrap(),
-        )
-        .unwrap();
-        let location = runtime.register_remote_backend(
-            backend_id.clone(),
-            "Loopback Drive".into(),
-            StableId("root".into()),
-            VolumeKind::OtherNetwork,
-            Arc::new(GoogleDriveAdapter::new(client, backend_id)),
-        );
+        let (listener, root) = register_loopback_drive(&runtime, ID).await;
         let source = temp.path().join("source.bin");
         std::fs::write(&source, DRIVE_PAYLOAD).unwrap();
-        let destination = Path::new(&location.path)
+        let destination = Path::new(&root)
             .join("target.bin")
             .to_string_lossy()
             .into_owned();
@@ -874,7 +884,7 @@ impl DriveRelayFixture {
             _temp: temp,
             runtime,
             listener,
-            root: location.path,
+            root,
             source,
             destination,
         }
@@ -2099,7 +2109,7 @@ fn download_metadata(version: u64, trashed: bool) -> serde_json::Value {
 async fn bounded_download<T>(future: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(StdDuration::from_secs(8), future)
         .await
-        .expect("Drive-to-local loopback timed out")
+        .expect("Drive Move loopback timed out")
 }
 
 #[tokio::test]
@@ -2140,14 +2150,15 @@ async fn drive_to_local_move_compensates_trash_of_newer_revision() {
     assert!(result.is_err());
     assert_eq!(std::fs::read(f.download_path()).unwrap(), DRIVE_PAYLOAD);
     assert_eq!(receipts.len(), 1);
-    let receipt = receipts[0].drive_local_move.as_ref().unwrap();
+    let receipt = receipts[0].drive_transfer_move.as_ref().unwrap();
     let guidance = f.runtime.backend_error_guidance();
     // There is no server response scripted for Redo: it must not even try Drive.
-    assert!(
-        bounded_download(f.runtime.replay_drive_local_move(receipt, false, &guidance))
-            .await
-            .is_err()
-    );
+    assert!(bounded_download(
+        f.runtime
+            .replay_drive_transfer_move(receipt, false, &guidance)
+    )
+    .await
+    .is_err());
 }
 
 #[tokio::test]
@@ -2167,12 +2178,13 @@ async fn drive_to_local_move_does_not_reattach_newer_trashed_revision() {
     })
     .await;
     assert!(result.is_err());
-    let receipt = receipts[0].drive_local_move.as_ref().unwrap();
+    let receipt = receipts[0].drive_transfer_move.as_ref().unwrap();
     let guidance = f.runtime.backend_error_guidance();
     let newer = newer.to_string();
     let (undo, ()) = bounded_download(async {
         tokio::join!(
-            f.runtime.replay_drive_local_move(receipt, true, &guidance),
+            f.runtime
+                .replay_drive_transfer_move(receipt, true, &guidance),
             f.get(DRIVE_LOCAL_SOURCE, &newer),
         )
     })
@@ -2193,26 +2205,28 @@ async fn drive_to_local_move_checks_destination_identity_and_content_before_undo
     })
     .await;
     assert!(result.unwrap().applied);
-    let receipt = receipts[0].drive_local_move.as_ref().unwrap();
+    let receipt = receipts[0].drive_transfer_move.as_ref().unwrap();
     let path = f.download_path();
     let guidance = f.runtime.backend_error_guidance();
     let edited = vec![b'x'; DRIVE_PAYLOAD.len()];
     std::fs::write(&path, &edited).unwrap();
-    assert!(
-        bounded_download(f.runtime.replay_drive_local_move(receipt, true, &guidance))
-            .await
-            .unwrap_err()
-            .contains("content changed")
-    );
+    assert!(bounded_download(
+        f.runtime
+            .replay_drive_transfer_move(receipt, true, &guidance)
+    )
+    .await
+    .unwrap_err()
+    .contains("content changed"));
     assert_eq!(std::fs::read(&path).unwrap(), edited);
     std::fs::remove_file(&path).unwrap();
     std::fs::write(&path, DRIVE_PAYLOAD).unwrap();
-    assert!(
-        bounded_download(f.runtime.replay_drive_local_move(receipt, true, &guidance))
-            .await
-            .unwrap_err()
-            .contains("identity changed")
-    );
+    assert!(bounded_download(
+        f.runtime
+            .replay_drive_transfer_move(receipt, true, &guidance)
+    )
+    .await
+    .unwrap_err()
+    .contains("identity changed"));
     assert_eq!(std::fs::read(path).unwrap(), DRIVE_PAYLOAD);
 }
 
@@ -2232,7 +2246,11 @@ async fn drive_to_local_move_retries_exact_fake_trash_receipt_after_conflicts() 
     })
     .await;
     assert!(outcome.unwrap().applied);
-    let receipt = receipts[0].drive_local_move.as_ref().unwrap();
+    let Some(crate::runtime::drive_transfer_move::DriveTransferMove::Local(receipt)) =
+        &receipts[0].drive_transfer_move
+    else {
+        panic!("expected a Drive-to-local receipt");
+    };
     let destination = f.download_path();
     let id = get_local_stable_id(&destination).unwrap();
     let guidance = f.runtime.backend_error_guidance();
@@ -2359,9 +2377,12 @@ async fn drive_to_local_move_undo_redo_reuses_exact_os_trash_receipt() {
     })
     .await;
     assert!(!outcome.unwrap().undoable); // No path-based fallback.
-    let receipt = receipts[0].drive_local_move.as_ref().unwrap();
+    let receipt = receipts[0].drive_transfer_move.as_ref().unwrap();
     let guidance = f.runtime.backend_error_guidance();
-    let replay = |undo| f.runtime.replay_drive_local_move(receipt, undo, &guidance);
+    let replay = |undo| {
+        f.runtime
+            .replay_drive_transfer_move(receipt, undo, &guidance)
+    };
     for version in [2, 3] {
         let (result, ()) = bounded_download(async {
             tokio::join!(replay(true), async {
@@ -2437,7 +2458,7 @@ async fn drive_to_local_move_retry_reconciles_without_second_install_or_journal_
     .await;
     assert!(result.is_err());
     let id = get_local_stable_id(&f.download_path()).unwrap();
-    let receipt = receipts[0].drive_local_move.clone().unwrap();
+    let receipt = receipts[0].drive_transfer_move.clone().unwrap();
     let ((result, receipts), ()) = bounded_download(async {
         tokio::join!(
             f.runtime.clone().apply_pending_item_recording(

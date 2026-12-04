@@ -1,8 +1,9 @@
 mod backend_lifecycle;
 mod directory;
 mod dnd;
-pub(crate) mod drive_local_move;
+mod drive_local_move;
 pub(crate) mod drive_overwrite;
+pub(crate) mod drive_transfer_move;
 mod fileops_dispatch;
 mod jobs_bridge;
 mod map_tiles;

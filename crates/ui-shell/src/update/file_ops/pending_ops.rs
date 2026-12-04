@@ -147,7 +147,7 @@ pub fn process_pending_operation(state: &mut AppState) -> Task<Message> {
             return Task::none();
         };
         // A retry owns an already verified install, not an ordinary name conflict.
-        if pending.drive_local_retries.contains_key(&index) {
+        if pending.drive_move_retries.contains_key(&index) {
             let base_bytes = state
                 .jobs
                 .iter()
@@ -447,7 +447,7 @@ pub fn resolve_failed_items(state: &mut AppState, job_id: &JobId, retry: bool) -
     } else {
         for index in failed {
             pending.mark_skipped(index);
-            pending.drive_local_retries.remove(&index);
+            pending.drive_move_retries.remove(&index);
             app_runtime().skip_task(job_id, index);
         }
     }
@@ -575,7 +575,7 @@ fn dispatch_pending_item(
         (
             pending.items[task_index].clone(),
             pending.drive_targets.get(&task_index).cloned(),
-            pending.drive_local_retries.get(&task_index).cloned(),
+            pending.drive_move_retries.get(&task_index).cloned(),
         ),
         pending.is_move,
         resolution,

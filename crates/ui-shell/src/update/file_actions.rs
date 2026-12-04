@@ -922,7 +922,7 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
         Message::DriveTransferReceiptsCompleted(items, completion) => {
             // Record even when a later directory child failed or the enclosing job was canceled.
             for item in items {
-                let kind = if let Some(receipt) = &item.drive_local_move {
+                let kind = if let Some(receipt) = &item.drive_transfer_move {
                     if let Message::PendingItemCompleted(job_id, index, generation, Err(_)) =
                         completion.as_ref()
                     {
@@ -930,10 +930,10 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                             pending.job_id == *job_id
                                 && app_runtime().cancel_generation(job_id) == *generation
                         }) {
-                            pending.drive_local_retries.insert(*index, receipt.clone());
+                            pending.drive_move_retries.insert(*index, receipt.clone());
                         }
                     }
-                    UndoOpKind::DriveLocalMove
+                    UndoOpKind::DriveTransferMove
                 } else if item
                     .drive_overwrite
                     .as_ref()
@@ -983,7 +983,7 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                     }
                     if let Some(pending) = &mut state.pending_operation {
                         pending.failure_titles.remove(&index);
-                        pending.drive_local_retries.remove(&index);
+                        pending.drive_move_retries.remove(&index);
                         if !item_result.applied {
                             pending.mark_skipped(index);
                         } else if let Some(item) = pending.items.get_mut(index) {

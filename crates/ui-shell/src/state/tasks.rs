@@ -217,9 +217,9 @@ pub struct PendingFileOperation {
     pub(crate) exact_moves: HashMap<usize, Box<iris_core_domain::types::operation::ExactMove>>,
     /// Exact Drive IDs shown in a conflict, kept across in-session retries.
     pub(crate) drive_targets: HashMap<usize, ObjectRef>,
-    /// Verified local copies with an unfinished Drive Trash, never persisted by pathname.
-    pub(crate) drive_local_retries:
-        HashMap<usize, crate::runtime::drive_local_move::DriveLocalMove>,
+    /// Verified copies with an unfinished Drive Trash, never persisted by pathname.
+    pub(crate) drive_move_retries:
+        HashMap<usize, crate::runtime::drive_transfer_move::DriveTransferMove>,
 }
 
 impl PendingFileOperation {
@@ -248,7 +248,7 @@ impl PendingFileOperation {
             failure_titles: HashMap::new(),
             exact_moves: HashMap::new(),
             drive_targets: HashMap::new(),
-            drive_local_retries: HashMap::new(),
+            drive_move_retries: HashMap::new(),
         }
     }
 
