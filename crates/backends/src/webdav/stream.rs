@@ -24,6 +24,7 @@ pub(super) async fn read(
     mut request: RequestBuilder,
     object: &ObjectRef,
     range: Option<ByteRange>,
+    expected_etag: Option<&str>,
 ) -> Result<ReadHandle, BackendError> {
     let requested = range
         .map(|range| {
@@ -49,6 +50,16 @@ pub(super) async fn read(
     }
     let response = request.send().await.map_err(transport_error)?;
     let status = response.status();
+    if expected_etag.is_some_and(|expected| {
+        response
+            .headers()
+            .get(header::ETAG)
+            .is_some_and(|actual| actual.as_bytes() != expected.as_bytes())
+    }) {
+        return Err(invalid_data(
+            "WebDAV response entity tag changed during conditional read",
+        ));
+    }
     let mut length = response.content_length();
     let content_range = match requested {
         Some((start, end)) if status == StatusCode::PARTIAL_CONTENT => {

@@ -80,6 +80,18 @@ pub trait BackendAdapter: Send + Sync {
         range: Option<ByteRange>,
     ) -> Result<ReadHandle, BackendError>;
 
+    /// Read a full object only if its strong entity tag still matches. Backends that
+    /// cannot bind the response to this representation fail closed.
+    async fn read_with_etag(
+        &self,
+        _object: &ObjectRef,
+        _etag: &str,
+    ) -> Result<ReadHandle, BackendError> {
+        Err(BackendError::Unsupported {
+            operation: "conditional full-object read",
+        })
+    }
+
     /// Writes the destination side of a client relay copy.
     async fn write_object(
         &self,

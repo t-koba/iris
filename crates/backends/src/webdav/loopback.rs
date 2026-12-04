@@ -147,12 +147,27 @@ pub(crate) async fn bounded<A, B>(
 }
 
 pub(crate) async fn response(socket: &mut Socket, status: u16, headers: &str, body: &[u8]) {
-    let response = format!(
-        "HTTP/1.1 {status} Test\r\nConnection: close\r\n{headers}Content-Length: {}\r\n\r\n",
-        body.len()
-    );
-    socket.write_all(response.as_bytes()).await.unwrap();
-    socket.write_all(body).await.unwrap();
+    if headers
+        .lines()
+        .any(|header| header.eq_ignore_ascii_case("Transfer-Encoding: chunked"))
+    {
+        let response = format!("HTTP/1.1 {status} Test\r\nConnection: close\r\n{headers}\r\n");
+        socket.write_all(response.as_bytes()).await.unwrap();
+        for chunk in body.chunks(4) {
+            let size = format!("{:X}\r\n", chunk.len());
+            socket.write_all(size.as_bytes()).await.unwrap();
+            socket.write_all(chunk).await.unwrap();
+            socket.write_all(b"\r\n").await.unwrap();
+        }
+        socket.write_all(b"0\r\n\r\n").await.unwrap();
+    } else {
+        let response = format!(
+            "HTTP/1.1 {status} Test\r\nConnection: close\r\n{headers}Content-Length: {}\r\n\r\n",
+            body.len()
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+        socket.write_all(body).await.unwrap();
+    }
     socket.shutdown().await.unwrap();
 }
 

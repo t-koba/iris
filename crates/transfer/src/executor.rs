@@ -16,6 +16,7 @@ use iris_core_domain::types::read_handle::ReadHandle;
 use iris_core_domain::types::transfer::JobId;
 use iris_jobstore::writer_task::JobStore;
 use std::future::Future;
+use std::mem::MaybeUninit;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -50,6 +51,7 @@ struct ProgressReader {
     wait_for_resume: Option<PauseFuture>,
 }
 
+const PROGRESS_READER_READ_BYTES: usize = 64 * 1024;
 const PROGRESS_NOTIFY_INTERVAL_SLOW: u64 = 64 * 1024;
 const PROGRESS_NOTIFY_INTERVAL_DEFAULT: u64 = 256 * 1024;
 const PROGRESS_NOTIFY_INTERVAL_FAST: u64 = 1024 * 1024;
@@ -159,59 +161,75 @@ impl AsyncRead for ProgressReader {
             }
         }
 
-        let filled_before = buf.filled().len();
-
-        match this.inner.as_mut().poll_read(cx, buf) {
-            Poll::Ready(Ok(())) => {
-                let bytes_just_read = (buf.filled().len() - filled_before) as u64;
-                let Some(next_bytes_read) = this.bytes_read.checked_add(bytes_just_read) else {
-                    return Poll::Ready(Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "source byte count overflow",
-                    )));
-                };
-                if this
-                    .bytes_total
-                    .is_some_and(|total| next_bytes_read > total)
-                {
-                    return Poll::Ready(Err(std::io::Error::new(
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let bytes_just_read = if let Some(total) = this.bytes_total {
+            let remaining = total.saturating_sub(this.bytes_read);
+            if remaining == 0 {
+                let mut probe = [0_u8; 1];
+                let mut probe_buf = ReadBuf::new(&mut probe);
+                return match this.inner.as_mut().poll_read(cx, &mut probe_buf) {
+                    Poll::Ready(Ok(())) if probe_buf.filled().is_empty() => Poll::Ready(Ok(())),
+                    Poll::Ready(Ok(())) => Poll::Ready(Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         "source stream exceeded its advertised length",
-                    )));
-                }
-                if bytes_just_read == 0
-                    && this
-                        .bytes_total
-                        .is_some_and(|total| next_bytes_read < total)
-                {
-                    return Poll::Ready(Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "source stream ended before its advertised length",
-                    )));
-                }
-                if bytes_just_read > 0 {
-                    this.bytes_read = next_bytes_read;
-                    let now = Instant::now();
-                    let delta = this.bytes_read - this.bytes_last_notified;
-                    let is_eof = this
-                        .bytes_total
-                        .is_some_and(|total| this.bytes_read >= total);
-                    let interval = this.notify_interval_bytes(now);
-                    let elapsed = now.saturating_duration_since(this.last_notify_at);
-                    if delta >= interval || elapsed >= PROGRESS_NOTIFY_MIN_ELAPSED || is_eof {
-                        this.bytes_last_notified = this.bytes_read;
-                        this.last_notify_at = now;
-                        let _ = this.progress_tx.send(ProgressInfo::single_file(
-                            this.bytes_read,
-                            this.bytes_total,
-                            false,
-                        ));
-                    }
-                }
-                Poll::Ready(Ok(()))
+                    ))),
+                    other => other,
+                };
             }
-            other => other,
+            let mut scratch = [MaybeUninit::uninit(); PROGRESS_READER_READ_BYTES];
+            let limit = remaining
+                .min(buf.remaining() as u64)
+                .min(scratch.len() as u64) as usize;
+            let mut source_buf = ReadBuf::uninit(&mut scratch[..limit]);
+            match this.inner.as_mut().poll_read(cx, &mut source_buf) {
+                Poll::Ready(Ok(())) => {
+                    let bytes = source_buf.filled();
+                    if bytes.is_empty() {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "source stream ended before its advertised length",
+                        )));
+                    }
+                    buf.put_slice(bytes);
+                    bytes.len() as u64
+                }
+                other => return other,
+            }
+        } else {
+            let filled_before = buf.filled().len();
+            match this.inner.as_mut().poll_read(cx, buf) {
+                Poll::Ready(Ok(())) => (buf.filled().len() - filled_before) as u64,
+                other => return other,
+            }
+        };
+        let Some(next_bytes_read) = this.bytes_read.checked_add(bytes_just_read) else {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "source byte count overflow",
+            )));
+        };
+        this.bytes_read = next_bytes_read;
+        if bytes_just_read > 0 {
+            let now = Instant::now();
+            let delta = this.bytes_read - this.bytes_last_notified;
+            let is_eof = this
+                .bytes_total
+                .is_some_and(|total| this.bytes_read >= total);
+            let interval = this.notify_interval_bytes(now);
+            let elapsed = now.saturating_duration_since(this.last_notify_at);
+            if delta >= interval || elapsed >= PROGRESS_NOTIFY_MIN_ELAPSED || is_eof {
+                this.bytes_last_notified = this.bytes_read;
+                this.last_notify_at = now;
+                let _ = this.progress_tx.send(ProgressInfo::single_file(
+                    this.bytes_read,
+                    this.bytes_total,
+                    false,
+                ));
+            }
         }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -316,7 +334,8 @@ pub async fn client_relay_copy(
     options: CopyRelayOptions<'_>,
 ) -> Result<TransferResult, BackendError> {
     let src_capabilities = src_backend.capabilities();
-    // Range reads need the size up front; otherwise the stat only feeds the mtime and is optional.
+    // Range sources require stat metadata; a non-range source may use size only when a
+    // strong ETag can bind the subsequent full read to the same representation.
     let src_metadata = match src_backend.stat(src).await {
         Ok(metadata) => Some(metadata),
         Err(error) if src_capabilities.can_range_read => return Err(error),
@@ -329,9 +348,7 @@ pub async fn client_relay_copy(
         dst,
         progress_tx,
         options,
-        src_metadata
-            .as_ref()
-            .filter(|_| src_capabilities.can_range_read),
+        src_metadata.as_ref(),
     )
     .await?;
     if let Some(mtime) = src_metadata.and_then(|metadata| metadata.mtime) {
@@ -408,6 +425,17 @@ async fn preserve_destination_mtime(
     }
 }
 
+fn is_strong_etag(etag: &str) -> bool {
+    etag.strip_prefix('"')
+        .and_then(|tag| tag.strip_suffix('"'))
+        .is_some_and(|tag| {
+            !tag.is_empty()
+                && tag
+                    .bytes()
+                    .all(|byte| byte == 0x21 || (byte >= 0x23 && byte != 0x7f))
+        })
+}
+
 async fn relay_copy_data(
     src_backend: &dyn BackendAdapter,
     src: &ObjectRef,
@@ -415,14 +443,19 @@ async fn relay_copy_data(
     dst: &ObjectRef,
     progress_tx: &watch::Sender<ProgressInfo>,
     options: CopyRelayOptions<'_>,
-    range_metadata: Option<&MetadataResult>,
+    source_metadata: Option<&MetadataResult>,
 ) -> Result<TransferResult, BackendError> {
     let control = options.control.cloned().unwrap_or_default();
     let retry_policy = options.retry_policy.cloned().unwrap_or_default();
     let src_capabilities = src_backend.capabilities();
     let dst_capabilities = dst_backend.capabilities();
-    let range_total_bytes =
-        range_metadata.and_then(|metadata| (!metadata.is_dir).then_some(metadata.size).flatten());
+    let range_total_bytes = src_capabilities
+        .can_range_read
+        .then(|| {
+            source_metadata
+                .and_then(|metadata| (!metadata.is_dir).then_some(metadata.size).flatten())
+        })
+        .flatten();
     if let (Some(context), Some(part_size), Some(total_len)) = (
         options.resumable,
         dst_backend.multipart_part_size(),
@@ -441,7 +474,7 @@ async fn relay_copy_data(
                 on_conflict: options.on_conflict,
                 total_len,
                 part_size,
-                source_identity: range_metadata.and_then(source_resume_identity),
+                source_identity: source_metadata.and_then(source_resume_identity),
                 requested_in_flight: max_in_flight,
                 job_store: Arc::clone(&context.job_store),
                 job_id: context.job_id.clone(),
@@ -465,7 +498,7 @@ async fn relay_copy_data(
                 Arc::clone(&context.job_store),
                 context.job_id.clone(),
                 context.entry_index,
-                range_metadata.and_then(|metadata| metadata.etag.clone()),
+                source_metadata.and_then(|metadata| metadata.etag.clone()),
             )
         })
     };
@@ -486,7 +519,7 @@ async fn relay_copy_data(
                 dst,
                 on_conflict: options.on_conflict,
                 total_len: total_bytes,
-                source_identity: range_metadata.and_then(source_resume_identity),
+                source_identity: source_metadata.and_then(source_resume_identity),
                 requested_in_flight: max_in_flight,
                 recorder,
                 progress_tx,
@@ -497,8 +530,25 @@ async fn relay_copy_data(
             .await?;
             return Ok(finish_file(progress_tx, total_bytes));
         } else {
-            let src_handle = src_backend.read(src, None).await?;
-            let total_bytes = match (range_total_bytes, src_handle.content_length) {
+            let conditional_size = source_metadata.and_then(|metadata| {
+                let size = (!metadata.is_dir).then_some(metadata.size).flatten()?;
+                let etag = metadata.etag.as_deref()?;
+                is_strong_etag(etag).then_some((size, etag))
+            });
+            let (src_handle, validated_size) = if let Some((size, etag)) = conditional_size {
+                match src_backend.read_with_etag(src, etag).await {
+                    Ok(handle) => (handle, Some(size)),
+                    Err(BackendError::Unsupported { .. }) => {
+                        (src_backend.read(src, None).await?, None)
+                    }
+                    Err(error) => return Err(error),
+                }
+            } else {
+                (src_backend.read(src, None).await?, None)
+            };
+            let expected =
+                validated_size.or_else(|| src_handle.content_length.and(range_total_bytes));
+            let total_bytes = match (expected, src_handle.content_length) {
                 (Some(expected), Some(actual)) if expected != actual => {
                     return Err(BackendError::Internal(Box::new(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -844,6 +894,91 @@ mod tests {
             .await
             .expect("read copied file");
         assert_eq!(copied, b"relay-copy-regression");
+    }
+
+    #[tokio::test]
+    async fn conditional_headerless_relay_uses_validated_size_and_rejects_mismatches() {
+        async fn transfer(
+            body: &[u8],
+            advertised: u64,
+        ) -> (
+            MockBackend,
+            MockBackend,
+            Result<TransferResult, BackendError>,
+        ) {
+            let mut source = MockBackend::new("webdav-source", false);
+            source.range_read_supported = false;
+            source.read_without_content_length = true;
+            source.metadata_size_override = Some(advertised);
+            source.put("photo.bin", body);
+            let mut destination = MockBackend::new("google-drive-destination", false);
+            destination.require_content_length = true;
+            let source_ref = make_ref("webdav-source", "photo.bin");
+            let destination_ref = make_ref("google-drive-destination", "photo.bin");
+            let (progress, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+            let result = client_relay_copy(
+                &source,
+                &source_ref,
+                &destination,
+                &destination_ref,
+                &progress,
+                CopyRelayOptions::default(),
+            )
+            .await;
+            (source, destination, result)
+        }
+
+        let (source, destination, result) = transfer(b"exact!", 6).await;
+        assert_eq!(result.unwrap().bytes_transferred, 6);
+        assert_eq!(
+            destination.get("photo.bin").as_deref(),
+            Some(b"exact!".as_slice())
+        );
+        assert_eq!(
+            source.conditional_reads.lock().unwrap().as_slice(),
+            ["\"etag-6\""]
+        );
+        assert_eq!(
+            destination.write_lengths.lock().unwrap().as_slice(),
+            [Some(6)]
+        );
+
+        for body in [b"short".as_slice(), b"too-long".as_slice()] {
+            let (source, destination, result) = transfer(body, 6).await;
+            assert!(
+                result.is_err(),
+                "body length mismatch must reject the upload"
+            );
+            assert_eq!(source.conditional_reads.lock().unwrap().len(), 1);
+            assert!(destination.get("photo.bin").is_none());
+            assert_eq!(destination.stream_write_count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn headerless_relay_does_not_guess_size_without_a_strong_etag() {
+        let mut source = MockBackend::new("webdav-source", false);
+        source.range_read_supported = false;
+        source.read_without_content_length = true;
+        source.metadata_has_size = false;
+        source.metadata_has_etag = false;
+        source.put("photo.bin", b"unknown");
+        let mut destination = MockBackend::new("google-drive-destination", false);
+        destination.require_content_length = true;
+        let (progress, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+        let result = client_relay_copy(
+            &source,
+            &make_ref("webdav-source", "photo.bin"),
+            &destination,
+            &make_ref("google-drive-destination", "photo.bin"),
+            &progress,
+            CopyRelayOptions::default(),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(source.conditional_reads.lock().unwrap().is_empty());
+        assert_eq!(destination.write_lengths.lock().unwrap().as_slice(), [None]);
+        assert!(destination.get("photo.bin").is_none());
     }
 
     #[tokio::test]
@@ -1307,6 +1442,8 @@ mod tests {
         files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
         deleted: Arc<Mutex<Vec<String>>>,
         read_ranges: Arc<Mutex<Vec<Option<ByteRange>>>>,
+        conditional_reads: Arc<Mutex<Vec<String>>>,
+        write_lengths: Arc<Mutex<Vec<Option<u64>>>>,
         on_second_range: Option<Box<dyn Fn() -> Result<(), BackendError> + Send + Sync>>,
         on_third_range: Option<Box<dyn Fn() -> Result<(), BackendError> + Send + Sync>>,
         stream_writes: Arc<Mutex<u32>>,
@@ -1315,6 +1452,12 @@ mod tests {
         short_reads_remaining: Arc<AtomicU32>,
         range_write_failures_remaining: Arc<AtomicU32>,
         range_write_supported: bool,
+        range_read_supported: bool,
+        read_without_content_length: bool,
+        metadata_size_override: Option<u64>,
+        metadata_has_size: bool,
+        metadata_has_etag: bool,
+        require_content_length: bool,
         generated_source: Option<(String, u64)>,
         source_bytes_read: Arc<AtomicU64>,
         stream_write_gate: Option<Arc<StreamWriteGate>>,
@@ -1341,6 +1484,8 @@ mod tests {
                 files: Arc::new(Mutex::new(HashMap::new())),
                 deleted: Arc::new(Mutex::new(Vec::new())),
                 read_ranges: Arc::new(Mutex::new(Vec::new())),
+                conditional_reads: Arc::new(Mutex::new(Vec::new())),
+                write_lengths: Arc::new(Mutex::new(Vec::new())),
                 on_second_range: None,
                 on_third_range: None,
                 stream_writes: Arc::new(Mutex::new(0)),
@@ -1349,6 +1494,12 @@ mod tests {
                 short_reads_remaining: Arc::new(AtomicU32::new(0)),
                 range_write_failures_remaining: Arc::new(AtomicU32::new(0)),
                 range_write_supported: true,
+                range_read_supported: true,
+                read_without_content_length: false,
+                metadata_size_override: None,
+                metadata_has_size: true,
+                metadata_has_etag: true,
+                require_content_length: false,
                 generated_source: None,
                 source_bytes_read: Arc::new(AtomicU64::new(0)),
                 stream_write_gate: None,
@@ -1622,9 +1773,30 @@ mod tests {
             }
             Ok(ReadHandle {
                 stream: Box::pin(Cursor::new(payload)),
-                content_length: Some(len),
+                content_length: (!self.read_without_content_length || range.is_some())
+                    .then_some(len),
                 content_range: range,
             })
+        }
+
+        async fn read_with_etag(
+            &self,
+            object: &ObjectRef,
+            etag: &str,
+        ) -> Result<ReadHandle, BackendError> {
+            let metadata = self.get_metadata(object, MetadataLevel::L1).await?;
+            if metadata.etag.as_deref() != Some(etag) {
+                return Err(BackendError::Conflict {
+                    object: object.clone(),
+                });
+            }
+            self.conditional_reads
+                .lock()
+                .expect("conditional_reads lock")
+                .push(etag.to_owned());
+            let mut handle = self.read(object, None).await?;
+            handle.content_length = None;
+            Ok(handle)
         }
 
         async fn write_object(
@@ -1652,9 +1824,18 @@ mod tests {
             &self,
             dst: &ObjectRef,
             mut reader: Pin<Box<dyn AsyncRead + Send>>,
-            _content_length: Option<u64>,
+            content_length: Option<u64>,
             on_conflict: ConflictResolution,
         ) -> Result<WriteOutcome, BackendError> {
+            self.write_lengths
+                .lock()
+                .expect("write_lengths lock")
+                .push(content_length);
+            if self.require_content_length && content_length.is_none() {
+                return Err(BackendError::Unsupported {
+                    operation: "write requires content length",
+                });
+            }
             if self.expect_overwrite {
                 assert!(matches!(on_conflict, ConflictResolution::Overwrite));
             }
@@ -1983,11 +2164,15 @@ mod tests {
             Ok(MetadataResult {
                 level,
                 is_dir: false,
-                size: Some(len),
+                size: self
+                    .metadata_has_size
+                    .then_some(self.metadata_size_override.unwrap_or(len)),
                 mtime: None,
                 ctime: None,
                 content_type: None,
-                etag: Some(format!("etag-{}", len)),
+                etag: self
+                    .metadata_has_etag
+                    .then(|| format!("\"etag-{}\"", self.metadata_size_override.unwrap_or(len))),
             })
         }
 
@@ -2001,7 +2186,7 @@ mod tests {
 
         fn capabilities(&self) -> CapabilitySet {
             CapabilitySet {
-                can_range_read: true,
+                can_range_read: self.range_read_supported,
                 can_range_write: self.range_write_supported,
                 can_rename: true,
                 can_provide_progress: true,

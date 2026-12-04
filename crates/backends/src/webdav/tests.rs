@@ -315,6 +315,57 @@ async fn connects_lists_and_stats_with_depth_checked_metadata_and_exact_paths() 
 }
 
 #[tokio::test]
+async fn conditional_full_read_pins_strong_etag_and_accepts_chunked_body() {
+    let f = Fixture::new(WebDavLimits::default(), false).await;
+    let object = f.dav.object("photo.bin").unwrap();
+    let (result, request) = bounded(f.dav.read_with_etag(&object, "\"synthetic\""), async {
+        let (mut socket, request) = f.accept("GET /dav%20root/photo.bin").await;
+        response(
+            &mut socket,
+            200,
+            "Transfer-Encoding: chunked\r\nETag: \"synthetic\"\r\n",
+            b"photo bytes",
+        )
+        .await;
+        request
+    })
+    .await;
+    assert_eq!(request.header("if-match"), Some("\"synthetic\""));
+    let mut handle = result.unwrap();
+    assert_eq!(handle.content_length, None);
+    let mut bytes = Vec::new();
+    handle.stream.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes, b"photo bytes");
+
+    let (stale, request) = bounded(f.dav.read_with_etag(&object, "\"stale\""), async {
+        let (mut socket, request) = f.accept("GET /dav%20root/photo.bin").await;
+        assert_eq!(request.header("if-match"), Some("\"stale\""));
+        response(&mut socket, 412, "", b"").await;
+        request
+    })
+    .await;
+    assert!(stale.is_err());
+    assert_eq!(request.header("if-match"), Some("\"stale\""));
+
+    let (mismatch, _) = bounded(f.dav.read_with_etag(&object, "\"synthetic\""), async {
+        let (mut socket, _) = f.accept("GET /dav%20root/photo.bin").await;
+        response(
+            &mut socket,
+            200,
+            "Transfer-Encoding: chunked\r\nETag: \"replacement\"\r\n",
+            b"other bytes",
+        )
+        .await;
+    })
+    .await;
+    assert!(
+        mismatch.is_err(),
+        "a mismatching response ETag must fail closed"
+    );
+    f.server.assert_idle().await;
+}
+
+#[tokio::test]
 async fn reads_full_and_partial_content_without_falling_back_or_accepting_wrong_bytes() {
     let f = Fixture::new(WebDavLimits::default(), false).await;
     assert!(!f.dav.capabilities().can_range_read);

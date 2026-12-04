@@ -596,7 +596,34 @@ impl BackendAdapter for WebDavAdapter {
     ) -> Result<ReadHandle, BackendError> {
         let path = self.object_path(object)?;
         let request = self.request("GET", &path).await?;
-        stream::read(self, request, object, range).await
+        stream::read(self, request, object, range, None).await
+    }
+
+    async fn read_with_etag(
+        &self,
+        object: &ObjectRef,
+        etag: &str,
+    ) -> Result<ReadHandle, BackendError> {
+        let valid = etag
+            .strip_prefix('"')
+            .and_then(|tag| tag.strip_suffix('"'))
+            .is_some_and(|tag| {
+                !tag.is_empty()
+                    && tag
+                        .bytes()
+                        .all(|byte| byte == 0x21 || (byte >= 0x23 && byte != 0x7f))
+            });
+        if !valid {
+            return Err(invalid_input(
+                "conditional WebDAV reads require a strong entity tag",
+            ));
+        }
+        let path = self.object_path(object)?;
+        let request = self
+            .request("GET", &path)
+            .await?
+            .header(header::IF_MATCH, etag);
+        stream::read(self, request, object, None, Some(etag)).await
     }
 
     async fn write_object(
