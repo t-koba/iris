@@ -689,9 +689,18 @@ impl AppRuntime {
             .await?
         {
             // A failed/ambiguous prior Redo may have deleted the source before
-            // losing its acknowledgement. Accept completion only with retained
-            // Move recovery and the exact post-move destination state.
+            // losing its acknowledgement. A missing path alone does not prove
+            // that an ID-addressed source was deleted rather than moved elsewhere.
             if saved.is_some() {
+                match src.adapter.stat(&expected_source).await {
+                    Err(error) if is_not_found(&error) => {}
+                    Ok(_) => {
+                        return Err(recovery_error(
+                            "Drive move source identity still exists outside its original path",
+                        ));
+                    }
+                    Err(error) => return Err(recovery_error(&error.to_string())),
+                }
                 match compare(dst.adapter.as_ref(), target, &overwrite.0.after, None, None).await? {
                     Match::Expected => {
                         lock(&self.drive_overwrites.recovery).remove(&reservation.key);

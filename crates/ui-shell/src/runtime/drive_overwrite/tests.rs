@@ -56,6 +56,8 @@ struct DriveState {
     replace_source_after_target_write: bool,
     supports_delete: bool,
     source_exists: bool,
+    source_at_original_path: bool,
+    source_stat_unknown: bool,
     delete_fault: bool,
     delete_after_commit_error: bool,
     delete_after_commit_wait: bool,
@@ -100,7 +102,7 @@ impl BackendAdapter for MemoryDrive {
         let drive = lock(&self.0);
         let mut entries = Vec::new();
         if Some(&parent.key.stable_id) == drive.target.object.parent_stable_id.as_ref() {
-            if drive.source_exists {
+            if drive.source_exists && drive.source_at_original_path {
                 entries.push(ListedEntry::NameOnly(EntryNameOnly {
                     object_ref: drive.source.object.clone(),
                     name: drive.source.object.display_path.clone(),
@@ -136,6 +138,12 @@ impl BackendAdapter for MemoryDrive {
         let is_source =
             drive.source_exists && object.key.stable_id == drive.source.object.key.stable_id;
         let is_target = object.key.stable_id == drive.target.object.key.stable_id;
+        if is_source && drive.source_stat_unknown {
+            return Err(BackendError::Network(NetworkErrorDetail {
+                message: "synthetic source identity probe timeout".into(),
+                is_timeout: true,
+            }));
+        }
         if !is_source && !is_target {
             return Err(BackendError::NotFound {
                 object: object.clone(),
@@ -286,6 +294,7 @@ impl BackendAdapter for MemoryDrive {
             drive.source.object.key.stable_id = new_id.clone();
             drive.source.bytes = bytes.clone();
             drive.source_exists = true;
+            drive.source_at_original_path = true;
             drive.source_metadata_size = Some(bytes.len() as u64);
             drive.source_read_length = Some(bytes.len() as u64);
             drive.source_content_type = "application/octet-stream".into();
@@ -414,6 +423,7 @@ impl BackendAdapter for MemoryDrive {
                 None
             };
             drive.source_exists = false;
+            drive.source_at_original_path = false;
             (ticket, after_commit)
         };
         if let Some((wait, started, continue_delete)) = after_commit {
@@ -503,6 +513,8 @@ impl Fixture {
             replace_source_after_target_write: false,
             supports_delete: true,
             source_exists: true,
+            source_at_original_path: true,
+            source_stat_unknown: false,
             delete_fault: false,
             delete_after_commit_error: false,
             delete_after_commit_wait: false,
@@ -1295,6 +1307,52 @@ async fn drive_move_reconciles_a_lost_delete_acknowledgement() {
 }
 
 #[tokio::test]
+async fn redo_recovery_does_not_treat_a_source_moved_elsewhere_as_deleted() {
+    let f = Fixture::new();
+    let (_, item) = f.drive_move().await.unwrap();
+    f.replay(&item, true).await.unwrap();
+    lock(&f.drive.0).delete_fault = true;
+    assert!(f.replay(&item, false).await.is_err());
+    assert!(f
+        .recovery()
+        .is_some_and(|saved| saved.is_move && !saved.undo));
+    {
+        let mut drive = lock(&f.drive.0);
+        drive.source_at_original_path = false;
+    }
+
+    let error = f.replay(&item, false).await.unwrap_err();
+
+    assert!(error.contains("still exists outside"), "{error}");
+    assert!(f
+        .recovery()
+        .is_some_and(|saved| saved.is_move && !saved.undo));
+    f.assert_target(&f.target, AFTER, 4);
+    f.assert_source(true, AFTER);
+}
+
+#[tokio::test]
+async fn redo_recovery_keeps_uncertain_source_identity_probe() {
+    let f = Fixture::new();
+    let (_, item) = f.drive_move().await.unwrap();
+    f.replay(&item, true).await.unwrap();
+    lock(&f.drive.0).delete_fault = true;
+    assert!(f.replay(&item, false).await.is_err());
+    {
+        let mut drive = lock(&f.drive.0);
+        drive.source_at_original_path = false;
+        drive.source_stat_unknown = true;
+    }
+
+    assert!(f.replay(&item, false).await.is_err());
+    assert!(f
+        .recovery()
+        .is_some_and(|saved| saved.is_move && !saved.undo));
+    f.assert_target(&f.target, AFTER, 4);
+    f.assert_source(true, AFTER);
+}
+
+#[tokio::test]
 async fn move_undo_refuses_a_replacement_at_the_source_path_before_mutating_target() {
     let f = Fixture::new();
     let (_, item) = f.drive_move().await.unwrap();
@@ -1303,6 +1361,7 @@ async fn move_undo_refuses_a_replacement_at_the_source_path_before_mutating_targ
         drive.source.object.key.stable_id = StableId("replacement-source-id".into());
         drive.source.bytes = RACED.to_vec();
         drive.source_exists = true;
+        drive.source_at_original_path = true;
     }
 
     let error = f.replay(&item, true).await.unwrap_err();
