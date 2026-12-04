@@ -97,12 +97,12 @@ pub fn perform_dnd_drop(state: &mut AppState) -> Task<Message> {
             continue;
         }
 
-        items.push(PendingFileItem {
-            source: entry.object_ref.clone(),
-            destination_path: target_dir.join(&entry.name).to_string_lossy().to_string(),
-            installed_path: None,
-            undoable: true,
-        });
+        let destination =
+            match app_runtime().transfer_destination_for_source(&target_dir, &entry.object_ref) {
+                Ok(path) => path,
+                Err(error) => return Task::done(Message::OpenObjectCompleted(Err(error))),
+            };
+        items.push(pending_transfer_item(entry.object_ref, destination));
     }
 
     if skipped > 0 {
@@ -144,8 +144,6 @@ pub fn perform_external_drop(
     let mut failed = 0usize;
 
     for source_path in source_paths {
-        let file_name = file_name_from_path(&source_path.to_string_lossy());
-
         let is_dir = source_path.is_dir();
         if is_pointless_drop(&source_path, is_dir, &target_dir, is_move) {
             skipped += 1;
@@ -160,12 +158,15 @@ pub fn perform_external_drop(
             }
         };
 
-        items.push(PendingFileItem {
-            source,
-            destination_path: target_dir.join(file_name).to_string_lossy().to_string(),
-            installed_path: None,
-            undoable: true,
-        });
+        let destination = match app_runtime().transfer_destination_for_source(&target_dir, &source)
+        {
+            Ok(path) => path,
+            Err(_) => {
+                failed += 1;
+                continue;
+            }
+        };
+        items.push(pending_transfer_item(source, destination));
     }
 
     if skipped > 0 {

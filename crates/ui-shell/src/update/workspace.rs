@@ -343,19 +343,10 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                 return Task::none();
             }
 
-            let destination_dir = PathBuf::from(destination_path);
-            let items: Vec<PendingFileItem> = sources
-                .iter()
-                .map(|source| PendingFileItem {
-                    source: source.clone(),
-                    destination_path: destination_dir
-                        .join(file_name_from_path(&source.display_path))
-                        .to_string_lossy()
-                        .to_string(),
-                    installed_path: None,
-                    undoable: true,
-                })
-                .collect();
+            let items = match pending_transfer_items(sources, Path::new(destination_path)) {
+                Ok(items) => items,
+                Err(error) => return Task::done(Message::OpenObjectCompleted(Err(error))),
+            };
             return start_pending_file_operation(state, items, is_move);
         }
         Message::SaveLayoutConfig => {

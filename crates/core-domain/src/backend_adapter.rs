@@ -62,6 +62,16 @@ pub trait RangeWriteSession: Send + Sync {
 pub trait BackendAdapter: Send + Sync {
     async fn connect(&self) -> Result<BackendSession, BackendError>;
 
+    /// Encode a raw child name as used in this backend's display paths.
+    fn encode_path_component(&self, name: &str) -> String {
+        name.to_owned()
+    }
+
+    /// Recover the raw child name from a display-path component.
+    fn decode_path_component(&self, component: &str) -> Result<String, BackendError> {
+        Ok(component.to_owned())
+    }
+
     /// Name listing (stage A). Size and timestamps are resolved lazily via stat/get_metadata.
     /// A `None` cursor starts from the beginning.
     async fn list_names(

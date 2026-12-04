@@ -36,11 +36,26 @@ pub fn next_job_id(state: &AppState) -> JobId {
     JobId(next)
 }
 
-pub fn file_name_from_path(path: &str) -> String {
-    Path::new(path.trim_end_matches(['/', '\\']))
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "unknown".to_string())
+fn pending_transfer_item(source: ObjectRef, destination: PathBuf) -> PendingFileItem {
+    PendingFileItem {
+        source,
+        destination_path: destination.to_string_lossy().into_owned(),
+        installed_path: None,
+        undoable: true,
+    }
+}
+
+pub(super) fn pending_transfer_items(
+    sources: Vec<ObjectRef>,
+    directory: &Path,
+) -> Result<Vec<PendingFileItem>, String> {
+    sources
+        .into_iter()
+        .map(|source| {
+            let destination = app_runtime().transfer_destination_for_source(directory, &source)?;
+            Ok(pending_transfer_item(source, destination))
+        })
+        .collect()
 }
 
 pub fn update_job_speed(job: &mut JobDisplayInfo) {

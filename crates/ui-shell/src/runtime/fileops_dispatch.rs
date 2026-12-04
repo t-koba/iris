@@ -3,7 +3,71 @@ use iris_backends::localfs::adapter::metadata_result;
 use iris_backends::localfs::stable_id::get_stable_id_from_metadata;
 use iris_core_domain::types::list::ListEntry;
 
+impl ResolvedBackend {
+    pub(super) fn transfer_destination_path(
+        &self,
+        directory: &Path,
+        name: &str,
+    ) -> Result<PathBuf, String> {
+        let component = self.adapter.encode_path_component(name);
+        // Drive virtual components are not native paths (e.g. a colon is just data).
+        if is_google_drive_backend_id(&self.backend_id) {
+            return Ok(PathBuf::from(join_display_path(
+                &directory.to_string_lossy(),
+                &component,
+            )));
+        }
+        if Path::new(&component).file_name() != Some(std::ffi::OsStr::new(&component)) {
+            return Err(format!(
+                "Name cannot be used as a destination component: {name:?}"
+            ));
+        }
+        Ok(directory.join(component))
+    }
+}
+
 impl AppRuntime {
+    pub(crate) fn transfer_destination_for_source(
+        &self,
+        directory: &Path,
+        source: &ObjectRef,
+    ) -> Result<PathBuf, String> {
+        let resolved = self.resolve_backend(directory);
+        let drive_source = is_google_drive_backend_id(&source.key.backend_id);
+        let path = &source.display_path;
+        // Preserve the existing native-path basename behavior for non-Drive transfers.
+        let path = if drive_source || is_google_drive_backend_id(&resolved.backend_id) {
+            path.as_str()
+        } else {
+            path.trim_end_matches(['/', '\\'])
+        };
+        let component = Path::new(path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                format!(
+                    "Transfer source has no valid final component: {}",
+                    source.display_path
+                )
+            })?;
+        if drive_source && !is_google_drive_backend_id(&resolved.backend_id) {
+            // Keep the listed safe basename when downloading to a native path.
+            return resolved.transfer_destination_path(directory, component);
+        }
+        let source_name = self
+            .registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&source.key.backend_id)
+            .map(|adapter| adapter.decode_path_component(component));
+        let name = match source_name {
+            Some(name) => name.map_err(|error| error.to_string())?,
+            None if drive_source => return Err("Google Drive source is no longer connected".into()),
+            None => component.to_owned(),
+        };
+        resolved.transfer_destination_path(directory, &name)
+    }
+
     pub async fn open_object(&self, object: &ObjectRef) -> Result<(), String> {
         let local_path = self.materialize_object_for_open(object).await?;
         default_app::open_with_default_app(&local_path).map_err(|error| error.to_string())
@@ -438,9 +502,37 @@ impl AppRuntime {
                 requested_dst.display()
             )),
             ConflictResolution::Rename => {
+                let resolved = self.resolve_backend(requested_dst);
+                let drive_name = if is_google_drive_backend_id(&resolved.backend_id) {
+                    let component = requested_dst
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .ok_or("Google Drive destination has no final component")?;
+                    Some(
+                        resolved
+                            .adapter
+                            .decode_path_component(component)
+                            .map_err(|error| error.to_string())?,
+                    )
+                } else {
+                    None
+                };
                 let mut index = 1u64;
                 loop {
-                    let candidate = numbered_sibling_path(requested_dst, index);
+                    let candidate = if let Some(name) = &drive_name {
+                        let (stem, extension) = name
+                            .rsplit_once('.')
+                            .filter(|(stem, _)| !stem.is_empty())
+                            .map_or((name.as_str(), ""), |(stem, _)| (stem, &name[stem.len()..]));
+                        resolved.transfer_destination_path(
+                            requested_dst
+                                .parent()
+                                .ok_or("Google Drive destination has no parent")?,
+                            &format!("{stem} ({index}){extension}"),
+                        )?
+                    } else {
+                        numbered_sibling_path(requested_dst, index)
+                    };
                     if !self.destination_entry_exists(&candidate, guidance).await? {
                         return Ok(candidate);
                     }
@@ -813,5 +905,58 @@ mod tests {
         assert!(error.contains("destination already exists"));
         assert_eq!(fs::read(&src_path).expect("read source"), b"source");
         assert_eq!(fs::read(&dst_path).expect("read destination"), b"existing");
+    }
+    #[test]
+    fn drive_separator_names_are_preserved_for_dnd_and_recursive_transfer() {
+        use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef, StableId};
+
+        let runtime = app_runtime();
+        let temp = tempfile::tempdir().unwrap();
+        let local_dir = temp.path();
+        let drive_backend = BackendId("google-drive:0123456789abcdef0123456789abcdef".to_string());
+        let drive_display =
+            "/__iris_remote__/google-drive:0123456789abcdef0123456789abcdef/Folder/Sales%2FEMEA"
+                .to_string();
+        let drive_ref = ObjectRef {
+            local_path_is_lossy: false,
+            key: ObjectKey {
+                backend_id: drive_backend.clone(),
+                stable_id: StableId("slash-id".to_string()),
+            },
+            parent_stable_id: Some(StableId("folder-id".to_string())),
+            display_path: drive_display.clone(),
+        };
+        // DnD top-level entries and recursive directory children share the same
+        // ListEntry shape: raw Drive name plus an encoded safe display component.
+        let dnd_entry = ListEntry::new(drive_ref.clone(), "Sales/EMEA".to_string(), false);
+        let child_entry = ListEntry::new(drive_ref.clone(), "Sales/EMEA".to_string(), false);
+        for source in [&dnd_entry.object_ref, &child_entry.object_ref] {
+            let destination = runtime
+                .transfer_destination_for_source(local_dir, source)
+                .expect("Drive slash name must keep its safe display component");
+            assert_eq!(destination, local_dir.join("Sales%2FEMEA"));
+        }
+        // Deriving a native destination from the raw separator name must stay rejected.
+        assert!(runtime
+            .resolve_backend(local_dir)
+            .transfer_destination_path(local_dir, "Sales/EMEA")
+            .is_err());
+        // A missing final component must fail closed instead of falling back to "unknown".
+        let missing = ObjectRef {
+            local_path_is_lossy: false,
+            key: ObjectKey {
+                backend_id: drive_backend,
+                stable_id: StableId("slash-id".to_string()),
+            },
+            parent_stable_id: None,
+            display_path: String::new(),
+        };
+        let error = runtime
+            .transfer_destination_for_source(local_dir, &missing)
+            .expect_err("missing source component must fail closed");
+        assert!(
+            error.contains("no valid final component"),
+            "unexpected error: {error}"
+        );
     }
 }

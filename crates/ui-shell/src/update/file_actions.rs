@@ -11,7 +11,7 @@ use crate::runtime::{
 use crate::state::{
     AppState, BatchRenameDialogState, BatchRenameEntry, BatchRenameMode, BatchRenamePreviewItem,
     ClipboardContent, ContextMenuKind, ContextMenuState, DialogState, NotificationAction,
-    NotificationSeverity, PendingFileItem,
+    NotificationSeverity,
 };
 use crate::undo::{UndoItem, UndoOpKind};
 use chrono::{DateTime, Local};
@@ -439,19 +439,11 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                     ClipboardContent::Cut(refs) => (refs.clone(), true),
                 };
                 if !refs.is_empty() {
-                    let destination_dir = PathBuf::from(&state.active_pane().current_path);
-                    let items: Vec<PendingFileItem> = refs
-                        .iter()
-                        .map(|source| PendingFileItem {
-                            source: source.clone(),
-                            destination_path: destination_dir
-                                .join(file_name_from_path(&source.display_path))
-                                .to_string_lossy()
-                                .to_string(),
-                            installed_path: None,
-                            undoable: true,
-                        })
-                        .collect();
+                    let directory = Path::new(&state.active_pane().current_path);
+                    let items = match pending_transfer_items(refs, directory) {
+                        Ok(items) => items,
+                        Err(error) => return Task::done(Message::OpenObjectCompleted(Err(error))),
+                    };
                     let task = start_pending_file_operation(state, items, is_move);
 
                     if is_move {

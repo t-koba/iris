@@ -1177,8 +1177,7 @@ async fn workspace_export_copy_uses_the_paste_filename_and_exact_drive_id() {
         let source = entry.object_ref;
         assert_eq!(source.key.stable_id.0, "drawing-id");
         // Use the same destination basename as the Paste handler, from the listed ObjectRef.
-        let filename = crate::update::file_ops::file_name_from_path(&source.display_path);
-        let destination = drive._temp.path().join(filename);
+        let destination = drive.runtime.transfer_destination_for_source(drive._temp.path(), &source).unwrap();
         assert_eq!(destination, drive._temp.path().join("Floor plan.svg"));
         let item = PendingFileItem {
             source,
@@ -1205,6 +1204,132 @@ async fn workspace_export_copy_uses_the_paste_filename_and_exact_drive_id() {
     })
     .await
     .expect("loopback Workspace copy completed");
+}
+
+#[tokio::test]
+async fn directory_copy_does_not_alias_a_slash_named_drive_child() {
+    tokio::time::timeout(StdDuration::from_secs(5), async {
+        let drive = DriveRelayFixture::new().await;
+        let source_dir = drive._temp.path().join("Folder");
+        std::fs::create_dir(&source_dir).unwrap();
+        let local_file = source_dir.join("Sales%2FEMEA");
+        std::fs::write(&local_file, DRIVE_PAYLOAD).unwrap();
+
+        let directory = Path::new(&drive.root).join("Folder");
+        let slash_path = directory.join("Sales%2FEMEA");
+        let percent_path = directory.join("Sales%252FEMEA");
+        let folder = serde_json::json!({
+            "id": "folder-id", "name": "Folder", "mimeType": "application/vnd.google-apps.folder",
+        });
+        let slash = serde_json::json!({
+            "id": "slash-id", "name": "Sales/EMEA", "mimeType": "application/octet-stream",
+            "parents": ["folder-id"], "size": "1",
+        });
+        let mut percent = DriveRelayFixture::file_metadata(DRIVE_PAYLOAD.len());
+        percent["name"] = serde_json::json!("Sales%2FEMEA");
+        percent["parents"] = serde_json::json!(["folder-id"]);
+        let guidance = drive.runtime.backend_error_guidance();
+        let list = |path: String, files: serde_json::Value| {
+            let drive = &drive;
+            let guidance = &guidance;
+            async move {
+                let listing = serde_json::json!({"files": files}).to_string();
+                let (entries, ()) = tokio::join!(
+                    drive
+                        .runtime
+                        .read_directory_entries(&path, true, None, guidance),
+                    drive.get(DRIVE_FILES, &listing),
+                );
+                entries.unwrap()
+            }
+        };
+        list(drive.root.clone(), serde_json::json!([&folder])).await;
+        let directory_string = directory.to_string_lossy().into_owned();
+        let [slash_entry] = list(directory_string.clone(), serde_json::json!([&slash]))
+            .await
+            .try_into()
+            .expect("one Drive child");
+
+        let runtime = &drive.runtime;
+        let file = runtime.object_ref_for_drop_path(&local_file).unwrap();
+        assert_eq!(
+            runtime
+                .transfer_destination_for_source(&directory, &file)
+                .unwrap(),
+            percent_path
+        );
+        assert_eq!(
+            runtime
+                .transfer_destination_for_source(&directory, &slash_entry.object_ref)
+                .unwrap(),
+            slash_path
+        );
+        assert_eq!(
+            runtime
+                .transfer_destination_for_source(drive._temp.path(), &file)
+                .unwrap(),
+            drive._temp.path().join("Sales%2FEMEA"),
+        );
+        assert_eq!(
+            runtime
+                .transfer_destination_for_source(drive._temp.path(), &slash_entry.object_ref)
+                .unwrap(),
+            drive._temp.path().join("Sales%2FEMEA"),
+        );
+        let lookup = |path: &Path| runtime.object_ref_for_display_path(path, false).unwrap();
+        assert_eq!(lookup(&slash_path).key.stable_id.0, "slash-id");
+        assert!(lookup(&percent_path)
+            .key
+            .stable_id
+            .0
+            .starts_with("pending:"));
+
+        let mut source = runtime.object_ref_for_drop_path(&source_dir).unwrap();
+        source.display_path = source_dir.to_string_lossy().into_owned();
+        let item = PendingFileItem {
+            source,
+            destination_path: directory_string.clone(),
+            installed_path: None,
+            undoable: true,
+        };
+        let (result, ()) = tokio::join!(
+            Arc::clone(runtime).apply_pending_item(
+                JobId(9_001_004),
+                0,
+                item,
+                false,
+                ConflictResolution::Overwrite,
+                0
+            ),
+            async {
+                let folder = folder.to_string();
+                for _ in 0..2 {
+                    drive.get("/drive/v3/files/folder-id", &folder).await;
+                }
+                drive.get(DRIVE_FILES, r#"{"files":[]}"#).await;
+                let session = format!("{DRIVE_UPLOAD}?upload_id=synthetic");
+                let location = format!(
+                    "Location: http://{}{session}\r\n",
+                    drive.listener.local_addr().unwrap()
+                );
+                let body =
+                    drive_exchange(&drive.listener, "POST", DRIVE_UPLOAD, &location, b"").await;
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                    serde_json::json!({"name": "Sales%2FEMEA", "parents": ["folder-id"]})
+                );
+                let (socket, bytes) = drive_request(&drive.listener, "PUT", &session).await;
+                assert_eq!(bytes, DRIVE_PAYLOAD);
+                drive_reply(socket, "200 OK", "", percent.to_string().as_bytes()).await;
+            },
+        );
+        assert!(result.unwrap().applied);
+        list(directory_string, serde_json::json!([slash, percent])).await;
+        assert_eq!(lookup(&slash_path).key.stable_id.0, "slash-id");
+        assert_eq!(lookup(&percent_path).key.stable_id.0, "uploaded-id");
+    })
+    .await
+    .expect("loopback folder copy completed");
 }
 
 #[tokio::test]

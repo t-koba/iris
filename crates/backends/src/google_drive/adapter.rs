@@ -301,14 +301,13 @@ impl GoogleDriveAdapter {
         let conflict = || BackendError::Conflict {
             object: dst.clone(),
         };
-        let mut name = name.to_owned();
         if let Some(id) = existing_id {
             let file = self
                 .client
                 .write_metadata(id)
                 .await
                 .map_err(|err| backend_error(err, dst, "write"))?;
-            if !matches_child_path_component(&file, parent, &name) || file.id != id {
+            if !matches_child(&file, parent, name) || file.id != id {
                 return Err(invalid_data(
                     "Google Drive upload target no longer matches its identity",
                 ));
@@ -319,14 +318,13 @@ impl GoogleDriveAdapter {
             if !matches!(policy, ConflictResolution::Rename) {
                 return Err(conflict());
             }
-            name = file.name;
         }
 
         let drive_id = self.listing_drive_id(parent, dst).await?;
         let drive_id = drive_id.as_deref();
         if existing_id.is_none()
             && self
-                .named_child(dst, parent, &name, drive_id)
+                .named_child(dst, parent, name, drive_id)
                 .await?
                 .is_none()
         {
@@ -340,7 +338,7 @@ impl GoogleDriveAdapter {
         let (base, extension) = name
             .rsplit_once('.')
             .filter(|(base, _)| !base.is_empty())
-            .map_or((name.as_str(), ""), |(base, _)| (base, &name[base.len()..]));
+            .map_or((name, ""), |(base, _)| (base, &name[base.len()..]));
         for number in 1..=u32::MAX {
             let candidate = format!("{base} ({number}){extension}");
             if self
@@ -357,6 +355,15 @@ impl GoogleDriveAdapter {
 
 #[async_trait]
 impl BackendAdapter for GoogleDriveAdapter {
+    fn encode_path_component(&self, name: &str) -> String {
+        drive_path_component(name)
+    }
+
+    fn decode_path_component(&self, component: &str) -> Result<String, BackendError> {
+        decode_drive_path_component(component)
+            .ok_or_else(|| invalid_data("invalid Google Drive path component"))
+    }
+
     async fn connect(&self) -> Result<BackendSession, BackendError> {
         let display_name = if self.shared_drives {
             SHARED_DRIVES_NAME
@@ -597,7 +604,7 @@ impl BackendAdapter for GoogleDriveAdapter {
         // Only the final component is a name; neither the display parent path nor the
         // pending ID can address a Drive object. Listed targets use escaped components.
         let component = dst.display_path.rsplit('/').next().unwrap_or_default();
-        let name = component.to_owned();
+        let name = self.decode_path_component(component)?;
         if existing_id.is_none() {
             validate_name(&name)?;
         }
@@ -754,6 +761,25 @@ fn drive_path_component(name: &str) -> String {
     component
 }
 
+fn decode_drive_path_component(component: &str) -> Option<String> {
+    if component == "%EMPTY" {
+        return Some(String::new());
+    }
+    let mut decoded = Vec::with_capacity(component.len());
+    let mut bytes = component.bytes();
+    while let Some(byte) = bytes.next() {
+        decoded.push(if byte == b'%' {
+            let hex = [bytes.next()?, bytes.next()?];
+            u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?
+        } else {
+            byte
+        });
+    }
+    let name = String::from_utf8(decoded).ok()?;
+    // Reject alternate spellings as well as raw separators and dot segments.
+    (drive_path_component(&name) == component).then_some(name)
+}
+
 fn child_display_path(parent: &str, name: &str) -> String {
     if parent.is_empty() {
         name.to_owned()
@@ -771,10 +797,6 @@ fn validate_name(name: &str) -> Result<(), BackendError> {
 
 fn actual_id(id: &str) -> bool {
     !matches!(id, ROOT_ALIAS | SHARED_DRIVE_CATALOG_ROOT_ID) && validate_file_id(id).is_ok()
-}
-
-fn matches_child_path_component(file: &DriveFile, parent: &str, component: &str) -> bool {
-    drive_path_component(&file.name) == component && matches_child(file, parent, &file.name)
 }
 
 fn matches_child(file: &DriveFile, parent: &str, name: &str) -> bool {
@@ -882,5 +904,50 @@ fn backend_error(error: DriveError, object: &ObjectRef, operation: &'static str)
         }
         // DriveError never retains server bodies, request URLs or Authorization headers.
         _ => BackendError::Internal(Box::new(error)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_drive_path_component, drive_path_component};
+    use std::collections::HashSet;
+
+    #[test]
+    fn drive_path_components_round_trip_without_collisions() {
+        let mut components = HashSet::new();
+        for name in [
+            "Sales/EMEA",
+            "Sales%2FEMEA",
+            "Sales%252FEMEA",
+            "Sales%2fEMEA",
+            "",
+            "%EMPTY",
+            ".",
+            "..",
+            "%2E",
+            ".hello",
+            "report.pdf",
+            "Ops\\Tokyo",
+            "Ops%5CTokyo",
+            "日本語🗺",
+            "line\n",
+            "line%0A",
+            "\u{0085}",
+            "%C2%85",
+            "\0",
+        ] {
+            let component = drive_path_component(name);
+            assert_eq!(
+                decode_drive_path_component(&component).as_deref(),
+                Some(name)
+            );
+            assert!(components.insert(component));
+        }
+        for invalid in [
+            "", ".", "..", "/", "\\", "\n", "%", "%0", "%ZZ", "%FF", "%2f", "%41", "%2Ex",
+            "%EMPTYx",
+        ] {
+            assert_eq!(decode_drive_path_component(invalid), None, "{invalid:?}");
+        }
     }
 }

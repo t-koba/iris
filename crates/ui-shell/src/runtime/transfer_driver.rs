@@ -961,22 +961,29 @@ impl AppRuntime {
             let mut total_bytes = 0u64;
             let mut all_children_applied = true;
             for child in children {
-                let child_dst = destination.join(&child.name);
-                let child_dst_string = child_dst.to_string_lossy();
-                #[cfg(test)]
-                tests::pause_admission(context.job_id, tests::AdmissionStage::BeforeDirectoryChild)
-                    .await;
-                let outcome = self
-                    .transfer_path(
-                        &child_context,
-                        TransferPathRequest {
-                            source: &child.object_ref,
-                            destination: &child_dst_string,
-                            is_move: false,
-                            resolution: resolution.clone(),
-                        },
-                    )
-                    .await;
+                let outcome =
+                    match self.transfer_destination_for_source(destination, &child.object_ref) {
+                        Ok(child_dst) => {
+                            let child_dst_string = child_dst.to_string_lossy();
+                            #[cfg(test)]
+                            tests::pause_admission(
+                                context.job_id,
+                                tests::AdmissionStage::BeforeDirectoryChild,
+                            )
+                            .await;
+                            self.transfer_path(
+                                &child_context,
+                                TransferPathRequest {
+                                    source: &child.object_ref,
+                                    destination: &child_dst_string,
+                                    is_move: false,
+                                    resolution: resolution.clone(),
+                                },
+                            )
+                            .await
+                        }
+                        Err(error) => Err(error),
+                    };
                 let outcome = match outcome {
                     Ok(outcome) => outcome,
                     Err(error) if is_drive_destination => {

@@ -1832,7 +1832,8 @@ async fn creates_binary_with_exact_parent_and_streams_multiple_chunks() {
     let adapter = GoogleDriveAdapter::new(client, BackendId("fixture-drive".into()));
     let name = "l'été\\100%+ photo.jpg";
     let parent = "id'\\p";
-    let dst = pending(parent, &format!("not-an-id/nested/{name}"));
+    let component = adapter.encode_path_component(name);
+    let dst = pending(parent, &format!("not-an-id/nested/{component}"));
     let query = r"'id\'\\p' in parents and trashed = false and name = 'l\'été\\100%+ photo.jpg'";
     let len = 2 * UPLOAD_CHUNK_UNIT + 3;
     let mime = "image/jpeg";
@@ -1923,10 +1924,18 @@ async fn creates_binary_with_exact_parent_and_streams_multiple_chunks() {
 }
 
 #[tokio::test]
-async fn creates_zero_byte_file_with_drive_empty_range() {
+async fn creates_zero_byte_file_with_literal_percent_escape_in_its_name() {
     let (adapter, listener) = adapter_loopback().await;
-    let dst = pending("parent-id", "empty.dat");
-    let query = "'parent-id' in parents and trashed = false and name = 'empty.dat'";
+    // The slash spelling decodes before create validation; it cannot create the percent name.
+    let slash = pending("parent-id", "Sales%2FEMEA");
+    assert!(adapter
+        .write_object(&slash, Vec::new(), ConflictResolution::Fail)
+        .await
+        .is_err());
+    no_connection(&listener);
+
+    let dst = pending("parent-id", "Sales%252FEMEA");
+    let query = "'parent-id' in parents and trashed = false and name = 'Sales%2FEMEA'";
     let (result, ()) = bounded(
         adapter.write_object(&dst, Vec::new(), ConflictResolution::Fail),
         async {
@@ -1936,12 +1945,12 @@ async fn creates_zero_byte_file_with_drive_empty_range() {
                 None,
                 BINARY_MIME,
                 0,
-                serde_json::json!({"name": "empty.dat", "parents": ["parent-id"]}),
+                serde_json::json!({"name": "Sales%2FEMEA", "parents": ["parent-id"]}),
             )
             .await;
             start_session(socket, &listener, UPLOAD_PATH).await;
             let socket = chunk(&listener, UPLOAD_PATH, BINARY_MIME, Some("bytes */0"), &[]).await;
-            let mut metadata = file("new-empty", "empty.dat", BINARY_MIME, "parent-id");
+            let mut metadata = file("new-empty", "Sales%2FEMEA", BINARY_MIME, "parent-id");
             metadata["size"] = serde_json::json!("0");
             reply_json(socket, 201, metadata).await;
         },
@@ -1994,44 +2003,44 @@ async fn overwrites_only_verified_binary_id_including_root_alias() {
 }
 
 #[tokio::test]
-async fn overwrites_a_slash_named_drive_file_by_its_exact_id() {
+async fn overwrites_escaped_drive_names_only_when_the_exact_id_has_the_expected_raw_name() {
     let (adapter, listener) = adapter_loopback().await;
-    let dst = destination("slash-file-id", "parent-id", "Sales%2FEMEA");
-    let mut metadata = file("slash-file-id", "Sales/EMEA", BINARY_MIME, "parent-id");
-    metadata["size"] = serde_json::json!("0");
-    let (result, ()) = bounded(
-        adapter.write_object(&dst, Vec::new(), ConflictResolution::Overwrite),
-        async {
-            let socket = accept(
-                &listener,
-                &format!("{FILES_PATH}/slash-file-id"),
-                &WRITE_QUERY,
-            )
-            .await;
-            reply_json(socket, 200, metadata.clone()).await;
-            let socket = initiation(
-                &listener,
-                Some("slash-file-id"),
-                BINARY_MIME,
-                0,
-                serde_json::json!({}),
-            )
-            .await;
-            start_session(socket, &listener, &format!("{UPLOAD_PATH}/slash-file-id")).await;
-            let socket = chunk(
-                &listener,
-                &format!("{UPLOAD_PATH}/slash-file-id"),
-                BINARY_MIME,
-                Some("bytes */0"),
-                b"",
-            )
-            .await;
-            reply_json(socket, 200, metadata).await;
-        },
-    )
-    .await;
-    assert!(result.is_ok());
-    no_connection(&listener);
+    for (id, component, name, other_name) in [
+        ("slash-id", "Sales%2FEMEA", "Sales/EMEA", "Sales%2FEMEA"),
+        ("percent-id", "Sales%252FEMEA", "Sales%2FEMEA", "Sales/EMEA"),
+    ] {
+        let dst = destination(id, "parent-id", component);
+        let route = format!("{FILES_PATH}/{id}");
+        let (result, ()) = bounded(
+            adapter.write_object(&dst, Vec::new(), ConflictResolution::Overwrite),
+            async {
+                let socket = accept(&listener, &route, &WRITE_QUERY).await;
+                reply_json(socket, 200, file(id, other_name, BINARY_MIME, "parent-id")).await;
+            },
+        )
+        .await;
+        assert!(result.is_err());
+        no_connection(&listener);
+
+        let (result, ()) = bounded(
+            adapter.write_object(&dst, Vec::new(), ConflictResolution::Overwrite),
+            async {
+                let mut metadata = file(id, name, BINARY_MIME, "parent-id");
+                metadata["size"] = serde_json::json!("0");
+                let socket = accept(&listener, &route, &WRITE_QUERY).await;
+                reply_json(socket, 200, metadata.clone()).await;
+                let socket =
+                    initiation(&listener, Some(id), BINARY_MIME, 0, serde_json::json!({})).await;
+                let path = format!("{UPLOAD_PATH}/{id}");
+                start_session(socket, &listener, &path).await;
+                let socket = chunk(&listener, &path, BINARY_MIME, Some("bytes */0"), b"").await;
+                reply_json(socket, 200, metadata).await;
+            },
+        )
+        .await;
+        assert!(result.is_ok());
+        no_connection(&listener);
+    }
 }
 
 #[tokio::test]

@@ -27,9 +27,13 @@ impl AppRuntime {
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| format!("{} has no final component", path.display()))?;
+        let name = resolved
+            .adapter
+            .decode_path_component(name)
+            .map_err(|error| error.to_string())?;
         let created = resolved
             .adapter
-            .mkdir(&parent_ref, name)
+            .mkdir(&parent_ref, &name)
             .await
             .map_err(|error| error.to_string())?;
         if is_google_drive_backend_id(&resolved.backend_id) {

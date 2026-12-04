@@ -27,8 +27,8 @@ use crate::messages::{
 use crate::runtime::app_runtime;
 use crate::state::{
     AppState, DialogState, JobDisplayInfo, ListColumnKind, NotificationSeverity, PaneLoadState,
-    PendingFileItem, PendingFileOperation, PendingUndoAction, PreviewPosition, ResizeState,
-    ResizeTarget, SidebarGroup, SidebarItem,
+    PendingFileOperation, PendingUndoAction, PreviewPosition, ResizeState, ResizeTarget,
+    SidebarGroup, SidebarItem,
 };
 use file_ops::*;
 use helpers::*;
@@ -40,7 +40,7 @@ use iris_core_domain::types::options::ConflictResolution;
 use iris_core_domain::types::progress::ProgressInfo;
 use iris_core_domain::types::transfer::JobState;
 use preview::{clear_preview_state, refresh_preview_for_selection};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 use thumbnail::*;
 
@@ -262,7 +262,9 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use crate::state::{PendingFileOperation, PendingUndoAction, ThumbnailCacheKey};
+    use crate::state::{
+        PendingFileItem, PendingFileOperation, PendingUndoAction, ThumbnailCacheKey,
+    };
     use crate::undo::{UndoItem, UndoOpKind, UndoableOp};
 
     #[test]
