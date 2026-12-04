@@ -315,6 +315,54 @@ async fn connects_lists_and_stats_with_depth_checked_metadata_and_exact_paths() 
 }
 
 #[tokio::test]
+async fn empty_strong_etag_from_stat_pins_chunked_conditional_read() {
+    let f = Fixture::new(WebDavLimits::default(), false).await;
+    let object = f.dav.object("photo.bin").unwrap();
+    let properties = FILE_PROPS.replace("&quot;synthetic&quot;", "&quot;&quot;");
+    let document = xml(&resource("/dav%20root/photo.bin", &properties));
+    let (metadata, _, _) = f
+        .round(
+            f.dav.stat(&object),
+            "PROPFIND /dav%20root/photo.bin",
+            207,
+            "",
+            document.as_bytes(),
+        )
+        .await;
+    let metadata = metadata.unwrap();
+    assert_eq!(metadata.size, Some(5));
+    assert_eq!(metadata.etag.as_deref(), Some("\"\""));
+
+    let (result, request) = bounded(
+        f.dav
+            .read_with_etag(&object, metadata.etag.as_deref().unwrap()),
+        async {
+            let (mut socket, request) = f.accept("GET /dav%20root/photo.bin").await;
+            response(
+                &mut socket,
+                200,
+                "Transfer-Encoding: chunked\r\nETag: \"\"\r\n",
+                b"hello",
+            )
+            .await;
+            request
+        },
+    )
+    .await;
+    assert_eq!(request.header("if-match"), Some("\"\""));
+    let mut handle = result.expect("an empty opaque tag is a valid strong ETag");
+    assert_eq!(handle.content_length, None);
+    let mut body = Vec::new();
+    handle.stream.read_to_end(&mut body).await.unwrap();
+    assert_eq!(body, b"hello");
+
+    for invalid in ["W/\"weak\"", "unquoted", "\"unterminated"] {
+        assert!(f.dav.read_with_etag(&object, invalid).await.is_err());
+    }
+    f.server.assert_idle().await;
+}
+
+#[tokio::test]
 async fn conditional_full_read_pins_strong_etag_and_accepts_chunked_body() {
     let f = Fixture::new(WebDavLimits::default(), false).await;
     let object = f.dav.object("photo.bin").unwrap();

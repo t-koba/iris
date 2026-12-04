@@ -24,6 +24,38 @@ pub struct MetadataResult {
     pub etag: Option<String>,
 }
 
+/// Checks the HTTP entity-tag syntax, including syntactically valid weak tags.
+pub fn is_valid_http_etag(etag: &str) -> bool {
+    let tag = etag.strip_prefix("W/").unwrap_or(etag);
+    tag.strip_prefix('"')
+        .and_then(|tag| tag.strip_suffix('"'))
+        .is_some_and(|tag| {
+            tag.bytes()
+                .all(|byte| byte == 0x21 || (byte >= 0x23 && byte != 0x7f))
+        })
+}
+
+/// Checks for a syntactically valid strong HTTP entity tag.
+pub fn is_strong_http_etag(etag: &str) -> bool {
+    !etag.starts_with("W/") && is_valid_http_etag(etag)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_strong_http_etag, is_valid_http_etag};
+
+    #[test]
+    fn http_etag_syntax_accepts_empty_opaque_tag_and_distinguishes_weak_tags() {
+        assert!(is_valid_http_etag("\"\""));
+        assert!(is_valid_http_etag("W/\"\""));
+        assert!(is_strong_http_etag("\"\""));
+        assert!(!is_strong_http_etag("W/\"\""));
+        for invalid in ["", "unquoted", "\"unterminated", "W/", "\"bad\"tag\""] {
+            assert!(!is_valid_http_etag(invalid), "accepted {invalid:?}");
+        }
+    }
+}
+
 /// Media metadata used by filter/index pipelines.
 ///
 /// This is intentionally typed and compact. Display-oriented EXIF rows can

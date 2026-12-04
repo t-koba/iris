@@ -1,7 +1,7 @@
 use super::{decimal, invalid_data, status_error, DavPath, WebDavAdapter};
 use iris_core_domain::types::{
     error::BackendError,
-    metadata::{MetadataLevel, MetadataResult},
+    metadata::{is_valid_http_etag, MetadataLevel, MetadataResult},
     object::ObjectRef,
 };
 use reqwest::StatusCode;
@@ -150,14 +150,7 @@ fn metadata(
                 "getcontenttype" => set_once(&mut meta.content_type, field.value()?.to_owned())?,
                 "getetag" => {
                     let value = field.value()?;
-                    let quoted = value.strip_prefix("W/").unwrap_or(value);
-                    let valid = quoted
-                        .strip_prefix('"')
-                        .and_then(|tag| tag.strip_suffix('"'))
-                        .is_some_and(|tag| {
-                            tag.bytes().all(|b| b == 0x21 || (b >= 0x23 && b != 0x7f))
-                        });
-                    if !valid {
+                    if !is_valid_http_etag(value) {
                         return Err(invalid_data("invalid DAV:getetag"));
                     }
                     set_once(&mut meta.etag, value.to_owned())?;

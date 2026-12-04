@@ -17,7 +17,7 @@ use iris_core_domain::types::{
     capability::CapabilitySet,
     error::{AuthErrorDetail, BackendError, NetworkErrorDetail},
     list::{EntryNameOnly, EntryWithMeta, ListCursor, ListPage, ListedEntry},
-    metadata::{MetadataLevel, MetadataResult},
+    metadata::{is_strong_http_etag, MetadataLevel, MetadataResult},
     object::{BackendId, ObjectKey, ObjectRef, StableId},
     operation::{OperationKind, OperationTicket, TicketId, WriteOutcome},
     options::{ConflictResolution, CopyOptions, DeleteMode, MoveOptions},
@@ -604,16 +604,7 @@ impl BackendAdapter for WebDavAdapter {
         object: &ObjectRef,
         etag: &str,
     ) -> Result<ReadHandle, BackendError> {
-        let valid = etag
-            .strip_prefix('"')
-            .and_then(|tag| tag.strip_suffix('"'))
-            .is_some_and(|tag| {
-                !tag.is_empty()
-                    && tag
-                        .bytes()
-                        .all(|byte| byte == 0x21 || (byte >= 0x23 && byte != 0x7f))
-            });
-        if !valid {
+        if !is_strong_http_etag(etag) {
             return Err(invalid_input(
                 "conditional WebDAV reads require a strong entity tag",
             ));

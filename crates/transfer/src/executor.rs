@@ -8,7 +8,7 @@ use crate::method_selector::recommended_workers_for_backend;
 use crate::verify::verify_copy;
 use iris_core_domain::backend_adapter::BackendAdapter;
 use iris_core_domain::types::error::BackendError;
-use iris_core_domain::types::metadata::MetadataResult;
+use iris_core_domain::types::metadata::{is_strong_http_etag, MetadataResult};
 use iris_core_domain::types::object::ObjectRef;
 use iris_core_domain::types::options::ConflictResolution;
 use iris_core_domain::types::progress::ProgressInfo;
@@ -425,17 +425,6 @@ async fn preserve_destination_mtime(
     }
 }
 
-fn is_strong_etag(etag: &str) -> bool {
-    etag.strip_prefix('"')
-        .and_then(|tag| tag.strip_suffix('"'))
-        .is_some_and(|tag| {
-            !tag.is_empty()
-                && tag
-                    .bytes()
-                    .all(|byte| byte == 0x21 || (byte >= 0x23 && byte != 0x7f))
-        })
-}
-
 async fn relay_copy_data(
     src_backend: &dyn BackendAdapter,
     src: &ObjectRef,
@@ -533,7 +522,7 @@ async fn relay_copy_data(
             let conditional_size = source_metadata.and_then(|metadata| {
                 let size = (!metadata.is_dir).then_some(metadata.size).flatten()?;
                 let etag = metadata.etag.as_deref()?;
-                is_strong_etag(etag).then_some((size, etag))
+                is_strong_http_etag(etag).then_some((size, etag))
             });
             let (src_handle, validated_size) = if let Some((size, etag)) = conditional_size {
                 match src_backend.read_with_etag(src, etag).await {
@@ -901,6 +890,7 @@ mod tests {
         async fn transfer(
             body: &[u8],
             advertised: u64,
+            etag_override: Option<&str>,
         ) -> (
             MockBackend,
             MockBackend,
@@ -910,6 +900,7 @@ mod tests {
             source.range_read_supported = false;
             source.read_without_content_length = true;
             source.metadata_size_override = Some(advertised);
+            source.metadata_etag_override = etag_override.map(str::to_owned);
             source.put("photo.bin", body);
             let mut destination = MockBackend::new("google-drive-destination", false);
             destination.require_content_length = true;
@@ -928,7 +919,7 @@ mod tests {
             (source, destination, result)
         }
 
-        let (source, destination, result) = transfer(b"exact!", 6).await;
+        let (source, destination, result) = transfer(b"exact!", 6, None).await;
         assert_eq!(result.unwrap().bytes_transferred, 6);
         assert_eq!(
             destination.get("photo.bin").as_deref(),
@@ -943,8 +934,23 @@ mod tests {
             [Some(6)]
         );
 
+        let (source, destination, result) = transfer(b"empty!", 6, Some("\"\"")).await;
+        assert_eq!(result.unwrap().bytes_transferred, 6);
+        assert_eq!(
+            destination.get("photo.bin").as_deref(),
+            Some(b"empty!".as_slice())
+        );
+        assert_eq!(
+            source.conditional_reads.lock().unwrap().as_slice(),
+            ["\"\""]
+        );
+        assert_eq!(
+            destination.write_lengths.lock().unwrap().as_slice(),
+            [Some(6)]
+        );
+
         for body in [b"short".as_slice(), b"too-long".as_slice()] {
-            let (source, destination, result) = transfer(body, 6).await;
+            let (source, destination, result) = transfer(body, 6, None).await;
             assert!(
                 result.is_err(),
                 "body length mismatch must reject the upload"
@@ -979,6 +985,31 @@ mod tests {
         assert!(source.conditional_reads.lock().unwrap().is_empty());
         assert_eq!(destination.write_lengths.lock().unwrap().as_slice(), [None]);
         assert!(destination.get("photo.bin").is_none());
+    }
+
+    #[tokio::test]
+    async fn headerless_relay_does_not_reuse_size_from_a_weak_etag() {
+        let mut source = MockBackend::new("webdav-source", false);
+        source.range_read_supported = false;
+        source.read_without_content_length = true;
+        source.metadata_etag_override = Some("W/\"weak\"".into());
+        source.put("photo.bin", b"unknown");
+        let mut destination = MockBackend::new("google-drive-destination", false);
+        destination.require_content_length = true;
+        let (progress, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+        let result = client_relay_copy(
+            &source,
+            &make_ref("webdav-source", "photo.bin"),
+            &destination,
+            &make_ref("google-drive-destination", "photo.bin"),
+            &progress,
+            CopyRelayOptions::default(),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(source.conditional_reads.lock().unwrap().is_empty());
+        assert_eq!(destination.write_lengths.lock().unwrap().as_slice(), [None]);
+        assert_eq!(destination.stream_write_count(), 0);
     }
 
     #[tokio::test]
@@ -1457,6 +1488,7 @@ mod tests {
         metadata_size_override: Option<u64>,
         metadata_has_size: bool,
         metadata_has_etag: bool,
+        metadata_etag_override: Option<String>,
         require_content_length: bool,
         generated_source: Option<(String, u64)>,
         source_bytes_read: Arc<AtomicU64>,
@@ -1499,6 +1531,7 @@ mod tests {
                 metadata_size_override: None,
                 metadata_has_size: true,
                 metadata_has_etag: true,
+                metadata_etag_override: None,
                 require_content_length: false,
                 generated_source: None,
                 source_bytes_read: Arc::new(AtomicU64::new(0)),
@@ -2170,9 +2203,11 @@ mod tests {
                 mtime: None,
                 ctime: None,
                 content_type: None,
-                etag: self
-                    .metadata_has_etag
-                    .then(|| format!("\"etag-{}\"", self.metadata_size_override.unwrap_or(len))),
+                etag: self.metadata_has_etag.then(|| {
+                    self.metadata_etag_override.clone().unwrap_or_else(|| {
+                        format!("\"etag-{}\"", self.metadata_size_override.unwrap_or(len))
+                    })
+                }),
             })
         }
 
