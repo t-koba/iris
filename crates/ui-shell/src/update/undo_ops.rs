@@ -83,7 +83,7 @@ fn replay_drive_folder(op: UndoableOp, undo: bool) -> Task<Message> {
         async move {
             if undo {
                 let result = app_runtime()
-                    .trash_empty_drive_folder(&folder, &guidance)
+                    .undo_created_drive_folder(&folder, &guidance)
                     .await;
                 Message::UndoCompleted {
                     redo_op: result.is_ok().then(|| op.clone()),

@@ -201,7 +201,7 @@ impl AppRuntime {
         .await
     }
 
-    pub(crate) async fn trash_empty_drive_folder(
+    pub(crate) async fn undo_created_drive_folder(
         &self,
         folder: &ObjectRef,
         guidance: &BackendErrorGuidance,
@@ -222,7 +222,12 @@ impl AppRuntime {
         {
             return Err(format!("{} is not empty", folder.display_path));
         }
-        self.delete_object(folder, true, guidance).await
+        // Iris's Drive Trash request is not conditional on this listing. A child
+        // can arrive after it, so never turn an empty probe into a parent Trash.
+        Err(format!(
+            "{} was empty in the latest listing, but Iris cannot safely Trash it because the request is not conditional on that listing; the folder was preserved",
+            folder.display_path
+        ))
     }
 
     pub(crate) async fn rename_object(

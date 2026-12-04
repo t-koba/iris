@@ -1474,7 +1474,7 @@ async fn local_relay_move_overwrites_existing_drive_file_and_records_exact_move_
 }
 
 #[tokio::test]
-async fn create_folder_with_slash_lists_one_encoded_component_and_undo_trashes_exact_id() {
+async fn create_folder_with_slash_keeps_identity_and_undo_preserves_folder() {
     use serde_json::json;
 
     tokio::time::timeout(StdDuration::from_secs(10), async {
@@ -1538,7 +1538,7 @@ async fn create_folder_with_slash_lists_one_encoded_component_and_undo_trashes_e
 
         let nonempty = json!({"files": [DriveRelayFixture::file_metadata(0)]}).to_string();
         let (undo, ()) = tokio::join!(
-            runtime.trash_empty_drive_folder(&created, &guidance),
+            runtime.undo_created_drive_folder(&created, &guidance),
             async {
                 drive.get("/drive/v3/files/slash-id", &metadata("slash-id", name, false).to_string()).await;
                 drive.get(DRIVE_FILES, &nonempty).await;
@@ -1549,12 +1549,11 @@ async fn create_folder_with_slash_lists_one_encoded_component_and_undo_trashes_e
             let body = drive_exchange(&drive.listener, "PATCH", &format!("/drive/v3/files/{id}"), "", metadata(id, name, true).to_string().as_bytes()).await;
             assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(), json!({"trashed": true}));
         };
-        let (undo, ()) = tokio::join!(runtime.trash_empty_drive_folder(&created, &guidance), async {
+        let (undo, ()) = tokio::join!(runtime.undo_created_drive_folder(&created, &guidance), async {
             drive.get("/drive/v3/files/slash-id", &metadata("slash-id", name, false).to_string()).await;
             drive.get(DRIVE_FILES, r#"{"files":[]}"#).await;
-            serve_trash("slash-id").await;
         });
-        undo.unwrap();
+        assert!(undo.unwrap_err().contains("the folder was preserved"));
         let sibling = entries.into_iter().find(|entry| entry.object_ref.key.stable_id.0 == "sibling-id").unwrap();
         let sibling = [sibling.object_ref];
         let (deleted, ()) = tokio::join!(
@@ -1571,6 +1570,87 @@ async fn create_folder_with_slash_lists_one_encoded_component_and_undo_trashes_e
         assert_eq!(redone.display_path, path);
         assert_eq!(redone.key.stable_id.0, "redone-id");
     }).await.expect("loopback folder operations completed");
+}
+
+#[tokio::test]
+async fn undo_drive_folder_does_not_trash_a_child_added_after_the_empty_probe() {
+    use serde_json::json;
+    use tokio::io::AsyncWriteExt;
+
+    let drive = DriveRelayFixture::new().await;
+    let folder = ObjectRef {
+        key: ObjectKey {
+            backend_id: BackendId(ID.into()),
+            stable_id: StableId("folder-id".into()),
+        },
+        parent_stable_id: Some(StableId("canonical-root".into())),
+        display_path: format!("{}/folder", drive.root),
+        local_path_is_lossy: false,
+    };
+    let metadata = json!({
+        "id": "folder-id", "name": "folder", "mimeType": "application/vnd.google-apps.folder",
+        "parents": ["canonical-root"], "trashed": false,
+    });
+    let runtime = Arc::clone(&drive.runtime);
+    let guidance = runtime.backend_error_guidance();
+    let mut undo =
+        tokio::spawn(async move { runtime.undo_created_drive_folder(&folder, &guidance).await });
+
+    let scenario = tokio::time::timeout(StdDuration::from_secs(2), async {
+        drive
+            .get("/drive/v3/files/folder-id", &metadata.to_string())
+            .await;
+        let (mut socket, body) = drive_request(&drive.listener, "GET", DRIVE_FILES).await;
+        assert!(body.is_empty());
+        let mut server_children = Vec::new();
+        let empty_snapshot = json!({"files": server_children.clone()}).to_string();
+        assert!(server_children.is_empty());
+        let (partial, remainder) = empty_snapshot.as_bytes().split_at(br#"{"files":"#.len());
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            empty_snapshot.len()
+        );
+        socket.write_all(headers.as_bytes()).await.unwrap();
+        socket.write_all(partial).await.unwrap();
+        // The query snapshot is empty; a separate client adds this child before
+        // the stale empty response lets Undo attempt its next operation.
+        server_children.push(json!({
+            "id": "late-child", "name": "late", "mimeType": "application/octet-stream"
+        }));
+        socket.write_all(remainder).await.unwrap();
+        drop(socket);
+
+        let (result, attempted_trash) = tokio::select! {
+            result = &mut undo => (result.expect("undo task panicked"), false),
+            (socket, request_body) = drive_request(
+                &drive.listener,
+                "PATCH",
+                "/drive/v3/files/folder-id",
+            ) => {
+                assert_eq!(request_body, br#"{"trashed":true}"#);
+                drop(socket);
+                (Err("unexpected Trash request".to_owned()), true)
+            }
+        };
+        (result, attempted_trash, server_children.len())
+    })
+    .await;
+    let (result, attempted_trash, concurrent_child_count) = match scenario {
+        Ok(result) => result,
+        Err(_) => {
+            undo.abort();
+            panic!("Undo did not finish after the empty Drive listing");
+        }
+    };
+    if attempted_trash {
+        undo.abort();
+    }
+    assert_eq!(concurrent_child_count, 1);
+    assert!(
+        !attempted_trash,
+        "Undo must not Trash a folder after its empty probe"
+    );
+    assert!(result.unwrap_err().contains("the folder was preserved"));
 }
 
 async fn run_drive_create_move(response: RelayResponse) {
