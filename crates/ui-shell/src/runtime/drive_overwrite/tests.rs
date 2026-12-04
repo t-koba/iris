@@ -3,7 +3,10 @@ use crate::undo::{UndoJournal, UndoOpKind, UndoableOp};
 use iris_core_domain::types::capability::CapabilitySet;
 use iris_core_domain::types::error::NetworkErrorDetail;
 use iris_core_domain::types::list::{EntryNameOnly, ListCursor, ListPage, ListedEntry};
-use iris_core_domain::types::operation::{OperationKind, OperationTicket, TicketId, WriteOutcome};
+use iris_core_domain::types::operation::{
+    ExactMove, MoveEndpoint, OperationKind, OperationTicket, TicketId, WriteOutcome,
+};
+use iris_core_domain::types::options::ExactMoveOptions;
 use iris_core_domain::types::session::BackendSession;
 use std::io::Cursor;
 use std::pin::Pin;
@@ -92,6 +95,7 @@ struct DriveState {
     delete_after_commit_wait: bool,
     delete_after_commit_started: Arc<Notify>,
     delete_after_commit_continue: Arc<Notify>,
+    remove_empty_directory_calls: usize,
     source_id_seq: u64,
 }
 
@@ -623,8 +627,85 @@ impl BackendAdapter for MemoryDrive {
         Ok(ticket)
     }
 
+    async fn move_with_identity(
+        &self,
+        src: &ObjectRef,
+        dst: &ObjectRef,
+        options: ExactMoveOptions<'_>,
+    ) -> Result<Option<ExactMove>, BackendError> {
+        let mut drive = lock(&self.0);
+        let Some(folder) = drive.source_directory.as_ref() else {
+            return Err(BackendError::NotFound {
+                object: src.clone(),
+            });
+        };
+        if folder.key != src.key
+            || options
+                .expected_name
+                .is_some_and(|name| name != src.display_path.rsplit('/').next().unwrap_or_default())
+        {
+            return Err(BackendError::Conflict {
+                object: src.clone(),
+            });
+        }
+        let old_name = src
+            .display_path
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        let new_name = options.name.unwrap_or(&old_name).to_owned();
+        if src.parent_stable_id == dst.parent_stable_id && old_name == new_name {
+            return Ok(None);
+        }
+        if !matches!(options.on_conflict, ConflictResolution::Fail) {
+            return Err(BackendError::Unsupported {
+                operation: "synthetic exact move conflict policy",
+            });
+        }
+        let old_prefix = format!("{}/", src.display_path.trim_end_matches('/'));
+        let new_prefix = format!("{}/", dst.display_path.trim_end_matches('/'));
+        for child in &mut drive.source_children {
+            if let Some(suffix) = child.object.display_path.strip_prefix(&old_prefix) {
+                child.object.display_path = format!("{new_prefix}{suffix}");
+            }
+        }
+        if let Some(mut child) = drive.late_source_child.take() {
+            if let Some(suffix) = child.object.display_path.strip_prefix(&old_prefix) {
+                child.object.display_path = format!("{new_prefix}{suffix}");
+            }
+            drive.source_children.push(child);
+        }
+        let moved_path = virtual_root_path(&src.key.backend_id)
+            .join(&dst.display_path)
+            .to_string_lossy()
+            .into_owned();
+        let folder = drive
+            .source_directory
+            .as_mut()
+            .expect("folder checked above");
+        folder.display_path = moved_path;
+        folder.parent_stable_id = dst.parent_stable_id.clone();
+        let after = ObjectRef {
+            parent_stable_id: dst.parent_stable_id.clone(),
+            display_path: dst.display_path.clone(),
+            ..src.clone()
+        };
+        Ok(Some(ExactMove {
+            before: MoveEndpoint {
+                object: src.clone(),
+                name: old_name,
+            },
+            after: MoveEndpoint {
+                object: after,
+                name: new_name,
+            },
+        }))
+    }
+
     async fn remove_empty_directory(&self, object: &ObjectRef) -> Result<bool, BackendError> {
         let mut drive = lock(&self.0);
+        drive.remove_empty_directory_calls += 1;
         assert_eq!(object.key.stable_id.0, TEST_SOURCE_DIR);
         assert!(drive.source_children.is_empty());
         if let Some(child) = drive.late_source_child.take() {
@@ -729,6 +810,7 @@ impl Fixture {
             delete_after_commit_wait: false,
             delete_after_commit_started: Arc::new(Notify::new()),
             delete_after_commit_continue: Arc::new(Notify::new()),
+            remove_empty_directory_calls: 0,
             source_id_seq: 0,
         })));
         runtime.register_remote_backend(
@@ -906,7 +988,7 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn directory_move_rolls_back_new_drive_children_after_later_overwrite_failure() {
+async fn directory_copy_rolls_back_new_drive_children_after_later_overwrite_failure() {
     let fixture = Fixture::new();
     let source = fixture.ordered_source_directory(&[
         ("a-new.bin", b"new child"),
@@ -933,7 +1015,7 @@ async fn directory_move_rolls_back_new_drive_children_after_later_overwrite_fail
                 installed_path: None,
                 undoable: false,
             },
-            true,
+            false,
             ConflictResolution::Overwrite,
             0,
         )
@@ -1316,7 +1398,7 @@ async fn directory_move_refreshes_an_empty_source_before_removing_it() {
 }
 
 #[tokio::test]
-async fn directory_move_remote_cleanup_never_uses_recursive_delete() {
+async fn directory_move_uses_exact_identity_without_recursive_delete() {
     for race in [true, false] {
         let fixture = Fixture::new();
         let source = fixture.ordered_source_directory(&[if race {
@@ -1324,11 +1406,8 @@ async fn directory_move_remote_cleanup_never_uses_recursive_delete() {
         } else {
             ("copied.bin", AFTER)
         }]);
-        let source_backend = source.key.backend_id.clone();
-        let source_id = source.key.stable_id.clone();
-        let source_path = source.display_path.clone();
         if race {
-            // Keep the new child invisible to every listing until the delete arrives.
+            // A concurrent child must move with its parent, not be erased by cleanup.
             let mut drive = lock(&fixture.drive.0);
             drive.late_source_child = drive.source_children.pop();
         }
@@ -1338,7 +1417,7 @@ async fn directory_move_remote_cleanup_never_uses_recursive_delete() {
             .runtime
             .job_manager
             .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
-        let error = Arc::clone(&fixture.runtime)
+        let outcome = Arc::clone(&fixture.runtime)
             .apply_pending_item(
                 job_id.clone(),
                 0,
@@ -1353,42 +1432,39 @@ async fn directory_move_remote_cleanup_never_uses_recursive_delete() {
                 0,
             )
             .await
-            .expect_err("a retained source directory makes the Move incomplete");
+            .expect("Google Drive moves the folder by exact identity");
 
-        assert!(
-            error.message().contains("Drive Move incomplete"),
-            "{error:?}"
+        assert!(outcome.applied);
+        assert_eq!(
+            outcome.installed_path.as_deref(),
+            Some(destination.to_string_lossy().as_ref())
         );
         let drive = lock(&fixture.drive.0);
-        assert!(drive.source_directory.is_some());
-        assert!(drive.created_folder.is_some());
+        let moved = drive
+            .source_directory
+            .as_ref()
+            .expect("folder is preserved");
+        assert_eq!(moved.display_path, destination.to_string_lossy());
+        assert_eq!(moved.key.stable_id.0, TEST_SOURCE_DIR);
+        assert_eq!(moved.parent_stable_id, Some(StableId("root".into())));
+        assert!(drive.created_folder.is_none());
+        assert!(drive.created_files.is_empty());
         assert!(drive.trashed_ids.is_empty());
-        if race {
-            assert!(error.message().contains("source directory not empty"));
-            assert!(!fixture.runtime.negative_cache_contains(
-                &source_backend,
-                &source_path,
-                crate::runtime::NegativeCacheKind::EmptyDirectory(source_id),
-            ));
-            let [late] = drive.source_children.as_slice() else {
-                panic!("the concurrent child must survive cleanup");
-            };
-            assert_eq!(late.object.display_path, "test-source/late.bin");
-            assert_eq!(late.bytes, RACED);
-        } else {
-            assert!(error
-                .message()
-                .contains("could not safely remove source directory"));
-            assert!(
-                drive.source_children.is_empty(),
-                "verified file was removed"
-            );
-            let [copied] = drive.created_files.as_slice() else {
-                panic!("the verified destination file must survive cleanup");
-            };
-            assert_eq!(copied.object.display_path, "new-folder/copied.bin");
-            assert_eq!(copied.bytes, AFTER);
-        }
+        assert_eq!(drive.remove_empty_directory_calls, 0);
+        assert!(drive.late_source_child.is_none());
+        let [child] = drive.source_children.as_slice() else {
+            panic!("the original or concurrent child must remain under the moved folder");
+        };
+        assert_eq!(
+            child.object.display_path,
+            if race {
+                "new-folder/late.bin"
+            } else {
+                "new-folder/copied.bin"
+            }
+        );
+        assert_eq!(child.bytes, if race { RACED } else { AFTER });
+        fixture.runtime.cancel_job(&job_id);
     }
 }
 
