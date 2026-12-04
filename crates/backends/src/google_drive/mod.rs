@@ -26,6 +26,8 @@ const LIST_FIELDS: &str =
 const FILE_FIELDS: &str =
     "id,name,mimeType,size,modifiedTime,driveId,trashed,capabilities(canDownload),shortcutDetails(targetId)";
 const SUPPORTS_ALL_DRIVES: (&str, &str) = ("supportsAllDrives", "true");
+const MOVE_FIELDS: &str =
+    "id,name,mimeType,parents,driveId,trashed,shortcutDetails(targetMimeType)";
 const WRITE_FIELDS: &str = "id,name,mimeType,size,parents,trashed";
 const FOLDER_MIME_TYPE: &str = "application/vnd.google-apps.folder";
 const SHORTCUT_MIME_TYPE: &str = "application/vnd.google-apps.shortcut";
@@ -353,7 +355,18 @@ impl DriveClient {
         page_token: Option<&str>,
         drive_id: Option<&str>,
     ) -> Result<DriveFilePage, DriveError> {
-        let fields = format!("nextPageToken,incompleteSearch,files({LIST_FIELDS})");
+        self.list_files_with_fields(query, page_token, drive_id, LIST_FIELDS)
+            .await
+    }
+
+    async fn list_files_with_fields(
+        &self,
+        query: Option<&str>,
+        page_token: Option<&str>,
+        drive_id: Option<&str>,
+        file_fields: &str,
+    ) -> Result<DriveFilePage, DriveError> {
+        let fields = format!("nextPageToken,incompleteSearch,files({file_fields})");
         let mut request = self
             .http
             .get(self.files_url.clone())
@@ -384,6 +397,35 @@ impl DriveClient {
                 .query(&[("fields", FILE_FIELDS), SUPPORTS_ALL_DRIVES]),
         )
         .await
+    }
+
+    async fn move_metadata(&self, file_id: &str) -> Result<DriveFile, DriveError> {
+        self.json(
+            self.http
+                .get(self.file_url(file_id, false)?)
+                .query(&[("fields", MOVE_FIELDS), SUPPORTS_ALL_DRIVES]),
+        )
+        .await
+    }
+
+    async fn update_location(
+        &self,
+        file_id: &str,
+        name: Option<&str>,
+        parents: Option<(&str, &str)>,
+    ) -> Result<DriveFile, DriveError> {
+        let mut request = self
+            .http
+            .patch(self.file_url(file_id, false)?)
+            .query(&[("fields", MOVE_FIELDS), SUPPORTS_ALL_DRIVES]);
+        if let Some((old, new)) = parents {
+            request = request.query(&[("addParents", new), ("removeParents", old)]);
+        }
+        let body = name.map_or_else(
+            || serde_json::json!({}),
+            |name| serde_json::json!({"name": name}),
+        );
+        self.json(request.json(&body)).await
     }
 
     /// Moves one exact file ID to Drive's reversible trash; this never permanently deletes.

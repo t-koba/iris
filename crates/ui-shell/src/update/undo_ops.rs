@@ -52,6 +52,7 @@ pub(super) fn created_folder_undo(created: CreatedFolder) -> (UndoOpKind, UndoIt
             normalized_path: None,
             deletion_instance: None,
             drive_overwrite: None,
+            exact_move: None,
         },
     )
 }
@@ -170,7 +171,7 @@ pub(crate) fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message
                 },
             )
         }
-        UndoOpKind::Rename => {
+        UndoOpKind::DriveMove | UndoOpKind::Rename => {
             if let Err(error) = validate_undo_op(&op, UndoValidationTarget::Destination) {
                 return undo_failure_task(op, error);
             }
@@ -247,7 +248,7 @@ pub(crate) fn perform_redo(state: &mut AppState, op: UndoableOp) -> Task<Message
                 Some(PendingUndoAction::RecordOp(op)),
             )
         }
-        UndoOpKind::Rename => {
+        UndoOpKind::DriveMove | UndoOpKind::Rename => {
             if let Err(error) = validate_undo_op(&op, UndoValidationTarget::Source) {
                 return redo_failure_task(op, error);
             }
@@ -372,9 +373,13 @@ async fn enrich_undo_items(kind: UndoOpKind, items: Vec<UndoItem>) -> Vec<UndoIt
 }
 
 async fn enrich_undo_item_async(kind: UndoOpKind, mut item: UndoItem) -> UndoItem {
+    if item.exact_move.is_some() {
+        return item;
+    }
     let path = match kind {
         UndoOpKind::DriveOverwrite
         | UndoOpKind::DriveMoveOverwrite
+        | UndoOpKind::DriveMove
         | UndoOpKind::CreateDriveFolder { .. } => return item,
         UndoOpKind::Copy | UndoOpKind::Move | UndoOpKind::Rename | UndoOpKind::CreateFolder => {
             &item.destination_path
@@ -402,6 +407,12 @@ pub(crate) fn undo_requires_remote_confirmation(op: &UndoableOp) -> bool {
 
 fn validate_undo_op(op: &UndoableOp, target: UndoValidationTarget) -> Result<(), String> {
     for item in &op.items {
+        if item.exact_move.is_some() {
+            continue;
+        }
+        if op.kind == UndoOpKind::DriveMove {
+            return Err("Google Drive move has no exact receipt".into());
+        }
         let path = match target {
             UndoValidationTarget::Source => &item.source_path,
             UndoValidationTarget::Destination => &item.destination_path,
@@ -496,6 +507,7 @@ async fn rename_path(
     app_runtime()
         .rename_object(&target, new_name, guidance)
         .await
+        .map(|_| ())
 }
 
 #[derive(Clone, Copy)]
@@ -524,7 +536,18 @@ async fn replay_rename(
             RenameDirection::Undo => (&item.destination_path, &item.source_path),
             RenameDirection::Redo => (&item.source_path, &item.destination_path),
         };
-        if let Err(failure) = rename_path(from.clone(), to.clone(), guidance).await {
+        let result = if let Some(receipt) = &item.exact_move {
+            let (from, to) = match direction {
+                RenameDirection::Undo => (&receipt.after, &receipt.before),
+                RenameDirection::Redo => (&receipt.before, &receipt.after),
+            };
+            app_runtime()
+                .replay_exact_drive_move(from, to, guidance)
+                .await
+        } else {
+            rename_path(from.clone(), to.clone(), guidance).await
+        };
+        if let Err(failure) = result {
             error = Some(failure);
             break;
         }
@@ -713,6 +736,7 @@ pub(crate) async fn trash_paths_for_undo(paths: Vec<PathBuf>) -> Result<Vec<Undo
             normalized_path: receipt.normalized_path,
             deletion_instance: receipt.deletion_instance,
             drive_overwrite: None,
+            exact_move: None,
         })
         .collect();
     Ok(items)
@@ -736,7 +760,9 @@ fn undo_redo_success_message(key: &str, op: &UndoableOp) -> String {
 fn undo_operation_key(kind: &UndoOpKind) -> &'static str {
     match kind {
         UndoOpKind::Copy | UndoOpKind::DriveOverwrite => "undo-operation-copy",
-        UndoOpKind::DriveMoveOverwrite | UndoOpKind::Move => "undo-operation-move",
+        UndoOpKind::DriveMove | UndoOpKind::DriveMoveOverwrite | UndoOpKind::Move => {
+            "undo-operation-move"
+        }
         UndoOpKind::Rename => "undo-operation-rename",
         UndoOpKind::CreateFolder | UndoOpKind::CreateDriveFolder { .. } => {
             "undo-operation-create-folder"
@@ -776,6 +802,7 @@ mod tests {
             normalized_path: None,
             deletion_instance: None,
             drive_overwrite: None,
+            exact_move: None,
         }
     }
 
@@ -794,6 +821,7 @@ mod tests {
                 normalized_path: Some(PathBuf::from("backend").join(name)),
                 deletion_instance: Some(format!("instance-{name}")),
                 drive_overwrite: None,
+                exact_move: None,
             })
             .collect();
         let op = UndoableOp {
@@ -894,6 +922,7 @@ mod tests {
                 normalized_path: None,
                 deletion_instance: None,
                 drive_overwrite: None,
+                exact_move: None,
             }],
         )
         .await;

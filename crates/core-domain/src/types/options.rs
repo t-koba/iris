@@ -19,6 +19,13 @@ pub struct MoveOptions {
     pub on_conflict: ConflictResolution,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ExactMoveOptions<'a> {
+    pub expected_name: Option<&'a str>,
+    pub name: Option<&'a str>,
+    pub on_conflict: ConflictResolution,
+}
+
 #[derive(Clone, Debug)]
 pub enum DeleteMode {
     Trash,

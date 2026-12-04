@@ -1482,19 +1482,7 @@ async fn shortcut_stat_and_reads_use_current_target_but_trash_uses_the_alias() {
                 handle.stream.read_to_end(&mut bytes).await.unwrap();
                 assert_eq!(bytes, expected);
             }
-            assert!(!adapter.capabilities().can_rename);
-            assert!(matches!(
-                adapter
-                    .move_object(
-                        alias,
-                        &object("alias-id", "folder/Renamed.bin"),
-                        iris_core_domain::types::options::MoveOptions {
-                            on_conflict: ConflictResolution::Fail
-                        },
-                    )
-                    .await,
-                Err(BackendError::Unsupported { .. })
-            ));
+            assert!(adapter.capabilities().can_rename);
             adapter.delete(alias, DeleteMode::Trash).await.unwrap();
         },
         async {
@@ -2698,5 +2686,268 @@ async fn validates_binary_result_metadata_and_does_not_request_native_mime() {
         .await;
         assert!(matches!(result, Err(BackendError::Internal(_))));
         no_connection(&listener);
+    }
+}
+
+mod moves {
+    use super::*;
+    use iris_core_domain::types::options::{ExactMoveOptions, MoveOptions};
+    use serde_json::{json, Value};
+
+    const META: [(&str, &str); 2] = [("fields", MOVE_FIELDS), ALL_DRIVES];
+    const SRC: &str = "/drive/v3/files/source-id";
+
+    async fn metadata(listener: &TcpListener, id: &str, response: Value) {
+        let socket = accept(listener, &format!("{FILES_PATH}/{id}"), &META).await;
+        reply_json(socket, 200, response).await;
+    }
+
+    async fn listing(
+        listener: &TcpListener,
+        parent: &str,
+        drive: Option<&str>,
+        token: Option<&str>,
+        body: Value,
+    ) {
+        let fields = format!("nextPageToken,incompleteSearch,files({MOVE_FIELDS})");
+        let q = format!("'{parent}' in parents and trashed = false");
+        let mut query = vec![
+            ("fields", fields.as_str()),
+            ("pageSize", "1000"),
+            ALL_DRIVES,
+            ("q", &q),
+        ];
+        if let Some(token) = token {
+            query.push(("pageToken", token));
+        }
+        if let Some(drive) = drive {
+            query.extend([
+                ("corpora", "drive"),
+                ("driveId", drive),
+                ("includeItemsFromAllDrives", "true"),
+            ]);
+        }
+        reply_json(accept(listener, FILES_PATH, &query).await, 200, body).await;
+    }
+
+    #[tokio::test]
+    async fn renames_exact_shortcut_and_requires_exact_patch_response() {
+        for invalid in [None, Some("id"), Some("parents"), Some("wrong-parent")] {
+            let (adapter, listener) = adapter_loopback().await;
+            let mut src = destination("source-id", "root", "Original");
+            src.display_path = "Original.docx".into();
+            let dst = adapter
+                .rename_destination(&src, "100% new")
+                .unwrap()
+                .unwrap();
+            assert_eq!(dst.key, src.key);
+            assert_eq!(dst.display_path, "100%25 new");
+            assert!(adapter.rename_destination(&src, "not/a/rename").is_err());
+            let (result, ()) = bounded(adapter.move_with_identity(&src, &dst, ExactMoveOptions {
+                name: Some("100% new"),
+                on_conflict: ConflictResolution::Fail,
+                ..ExactMoveOptions::default()
+            }), async {
+                let mut alias = file("source-id", "Original", SHORTCUT_MIME_TYPE, "canonical-root");
+                alias["shortcutDetails"] = json!({
+                    "targetId": "never-touch-this-id",
+                    "targetMimeType": "application/vnd.google-apps.document"
+                });
+                metadata(&listener, "source-id", alias.clone()).await;
+                metadata(&listener, "root", json!({"id": "canonical-root", "name": "My Drive", "mimeType": FOLDER_MIME_TYPE})).await;
+                listing(&listener, "canonical-root", None, None, json!({"files": [alias, file("same-name-other-id", "Original", BINARY_MIME, "canonical-root")]})).await;
+                let (sock, url, headers) = request(&listener, "PATCH", TOKEN).await;
+                assert_target(&url, SRC, &META);
+                let sock = request_json(sock, &headers, json!({"name": "100% new"})).await;
+                let mut moved = file("source-id", "100% new", SHORTCUT_MIME_TYPE, "canonical-root");
+                moved["shortcutDetails"] = json!({
+                    "targetId": "never-touch-this-id",
+                    "targetMimeType": "application/vnd.google-apps.spreadsheet"
+                });
+                match invalid {
+                    Some("id") => moved["id"] = json!("same-name-other-id"),
+                    Some("parents") => moved["parents"] = json!(["canonical-root", "other"]),
+                    Some("wrong-parent") => moved["parents"] = json!(["other"]),
+                    _ => {}
+                }
+                reply_json(sock, 200, moved).await;
+            }).await;
+            assert_eq!(result.is_ok(), invalid.is_none());
+            if invalid.is_none() {
+                let receipt = result.unwrap().unwrap();
+                assert_eq!(receipt.after.object.key, src.key);
+                assert_eq!(receipt.after.name, "100% new");
+                assert_eq!(receipt.after.object.display_path, "100%25 new.xlsx");
+            }
+            no_connection(&listener);
+        }
+    }
+
+    #[tokio::test]
+    async fn moves_preserve_existing_slash_names_but_never_auto_rename_them() {
+        for rename_conflict in [false, true] {
+            let (adapter, listener) = adapter_loopback().await;
+            let src = destination("source-id", "root", "Sales%2FEMEA");
+            let dst = ObjectRef {
+                parent_stable_id: Some(StableId("destination-id".into())),
+                display_path: "Destination/Sales%2FEMEA".into(),
+                ..src.clone()
+            };
+            let (result, ()) = bounded(
+                adapter.move_with_identity(
+                    &src,
+                    &dst,
+                    ExactMoveOptions {
+                        on_conflict: if rename_conflict {
+                            ConflictResolution::Rename
+                        } else {
+                            ConflictResolution::Fail
+                        },
+                        ..ExactMoveOptions::default()
+                    },
+                ),
+                async {
+                    metadata(
+                        &listener,
+                        "source-id",
+                        file("source-id", "Sales/EMEA", BINARY_MIME, "canonical-root"),
+                    )
+                    .await;
+                    metadata(
+                        &listener,
+                        "root",
+                        json!({"id": "canonical-root", "name": "My Drive", "mimeType": FOLDER_MIME_TYPE}),
+                    )
+                    .await;
+                    metadata(
+                        &listener,
+                        "destination-id",
+                        file("destination-id", "Destination", FOLDER_MIME_TYPE, "canonical-root"),
+                    )
+                    .await;
+                    let siblings = if rename_conflict {
+                        json!({"files": [file("occupied-id", "Sales/EMEA", BINARY_MIME, "destination-id")]})
+                    } else {
+                        json!({"files": []})
+                    };
+                    listing(&listener, "destination-id", None, None, siblings).await;
+                    if !rename_conflict {
+                        let (sock, url, headers) = request(&listener, "PATCH", TOKEN).await;
+                        assert_target(
+                            &url,
+                            SRC,
+                            &[
+                                META[0],
+                                META[1],
+                                ("addParents", "destination-id"),
+                                ("removeParents", "canonical-root"),
+                            ],
+                        );
+                        let sock = request_json(sock, &headers, json!({})).await;
+                        reply_json(
+                            sock,
+                            200,
+                            file("source-id", "Sales/EMEA", BINARY_MIME, "destination-id"),
+                        )
+                        .await;
+                    }
+                },
+            )
+            .await;
+            if rename_conflict {
+                assert!(result.is_err());
+            } else {
+                let receipt = result.unwrap().unwrap();
+                assert_eq!(receipt.after.name, "Sales/EMEA");
+                assert_eq!(
+                    receipt.after.object.display_path,
+                    "Destination/Sales%2FEMEA"
+                );
+            }
+            no_connection(&listener);
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_drive_move_checks_destination_and_uses_a_parent_only_patch() {
+        for (source_mime, folder_drive, folder_mime, success) in [
+            (FOLDER_MIME_TYPE, "team", FOLDER_MIME_TYPE, true),
+            (BINARY_MIME, "team", FOLDER_MIME_TYPE, true),
+            (FOLDER_MIME_TYPE, "other-team", FOLDER_MIME_TYPE, false),
+            (FOLDER_MIME_TYPE, "team", SHORTCUT_MIME_TYPE, false),
+        ] {
+            let (adapter, listener) = adapter_loopback().await;
+            let adapter = adapter
+                .shared_drive_catalog(BackendId("fixture-catalog".into()), DriveScope::FullDrive)
+                .unwrap();
+            let mut src = catalog_object("source-id", "Team/Folder");
+            src.parent_stable_id = Some(StableId("team".into()));
+            let mut dst = catalog_object("ignored-leaf", "Team/Destination/Folder");
+            dst.parent_stable_id = Some(StableId("destination-id".into()));
+            let (result, ()) = bounded(adapter.move_with_identity(&src, &dst, ExactMoveOptions::default()), async {
+                metadata(&listener, "source-id", file_in_drive("source-id", "Folder", source_mime, "team", "team")).await;
+                metadata(&listener, "team", json!({"id": "team", "name": "Team", "mimeType": FOLDER_MIME_TYPE, "driveId": "team"})).await;
+                metadata(&listener, "destination-id", file_in_drive("destination-id", "Destination", folder_mime, "team", folder_drive)).await;
+                if success {
+                    listing(&listener, "destination-id", Some("team"), None, json!({"files": []})).await;
+                    let (sock, url, headers) = request(&listener, "PATCH", TOKEN).await;
+                    assert_target(&url, SRC, &[META[0], META[1], ("addParents", "destination-id"), ("removeParents", "team")]);
+                    let sock = request_json(sock, &headers, json!({})).await;
+                    reply_json(sock, 200, file_in_drive("source-id", "Folder", source_mime, "destination-id", "team")).await;
+                }
+            }).await;
+            if success {
+                let receipt = result.unwrap().unwrap();
+                assert_eq!(receipt.after.object.key, src.key);
+                assert_eq!(receipt.after.object.parent_stable_id, dst.parent_stable_id);
+                assert_eq!(receipt.after.object.display_path, dst.display_path);
+            } else {
+                assert!(result.is_err());
+            }
+            no_connection(&listener);
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_incomplete_ambiguous_and_overwrite_conflicts_before_writing() {
+        for case in [
+            "incomplete",
+            "duplicate",
+            "overwrite",
+            "stale-parent",
+            "other-backend",
+        ] {
+            let (adapter, listener) = adapter_loopback().await;
+            let src = destination("source-id", "root", "Original");
+            let mut dst = adapter
+                .rename_destination(&src, "Occupied")
+                .unwrap()
+                .unwrap();
+            if case == "other-backend" {
+                dst.key.backend_id = BackendId("other".into());
+            }
+            let policy = if case == "overwrite" {
+                ConflictResolution::Overwrite
+            } else {
+                ConflictResolution::Rename
+            };
+            let (result, ()) = bounded(adapter.move_object(&src, &dst, MoveOptions { on_conflict: policy }), async {
+                if case == "other-backend" { return; }
+                let parent = if case == "stale-parent" { "moved-away" } else { "canonical-root" };
+                metadata(&listener, "source-id", file("source-id", "Original", BINARY_MIME, parent)).await;
+                metadata(&listener, "root", json!({"id": "canonical-root", "name": "My Drive", "mimeType": FOLDER_MIME_TYPE})).await;
+                if case == "stale-parent" { return; }
+                let first = file("existing", "Occupied", BINARY_MIME, parent);
+                listing(&listener, parent, None, None, json!({"files": [first], "nextPageToken": "next"})).await;
+                let page = match case {
+                    "incomplete" => json!({"incompleteSearch": true}),
+                    "duplicate" => json!({"files": [file("another", "Occupied", BINARY_MIME, parent)]}),
+                    _ => json!({"files": []}),
+                };
+                listing(&listener, parent, None, Some("next"), page).await;
+            }).await;
+            assert!(result.is_err(), "accepted {case}");
+            no_connection(&listener);
+        }
     }
 }

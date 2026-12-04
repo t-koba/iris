@@ -1211,7 +1211,6 @@ async fn copy_drive_export(is_shortcut: bool) {
             undoable: true,
         };
         if is_shortcut {
-            assert!(drive.runtime.rename_object(&item.source, "Renamed", &guidance).await.is_err());
             assert!(Arc::clone(&drive.runtime).apply_pending_item(
                 JobId(2), 0, item.clone(), true, ConflictResolution::Fail, 0,
             ).await.is_err());
@@ -1657,4 +1656,124 @@ async fn drive_reply(
     );
     socket.write_all(headers.as_bytes()).await.unwrap();
     socket.write_all(response).await.unwrap();
+}
+
+#[tokio::test]
+async fn exact_drive_rename_move_and_replay_preserve_the_alias_id_and_encoded_name() {
+    use serde_json::{json, Value};
+    const ALIAS: &str = "/drive/v3/files/alias-id";
+    const ROOT: &str = "/drive/v3/files/root";
+    const DEST: &str = "/drive/v3/files/folder-id";
+    const FOLDER: &str = "application/vnd.google-apps.folder";
+    let drive = DriveRelayFixture::new().await;
+    let guidance = drive.runtime.backend_error_guidance();
+    let root = json!({"id":"canonical-root", "name":"My Drive", "mimeType": FOLDER});
+    let folder = json!({"id":"folder-id", "name":"Destination", "mimeType": FOLDER, "parents":["canonical-root"]});
+    let alias = |name: &str, parent: &str| {
+        json!({
+            "id":"alias-id", "name": name, "mimeType":"application/vnd.google-apps.shortcut",
+            "parents":[parent], "shortcutDetails": {"targetId":"never-read", "targetMimeType":"application/vnd.google-apps.drawing"},
+        })
+    };
+    let listener = &drive.listener;
+    let patch = |body: Value, response: Value| async move {
+        let got = drive_exchange(
+            listener,
+            "PATCH",
+            ALIAS,
+            "",
+            response.to_string().as_bytes(),
+        )
+        .await;
+        assert_eq!(serde_json::from_slice::<Value>(&got).unwrap(), body);
+    };
+    tokio::time::timeout(StdDuration::from_secs(5), async {
+        let (listed, ()) = tokio::join!(
+            drive.runtime.read_directory_entries(&drive.root, true, None, &guidance),
+            async { drive.get(DRIVE_FILES, &json!({"files":[alias("Old/Name", "canonical-root"), folder]}).to_string()).await },
+        );
+        let listed = listed.unwrap();
+        let source = &listed.iter().find(|entry| entry.is_symlink).unwrap().object_ref;
+        assert!(source.display_path.ends_with("Old%2FName.svg"));
+        let (renamed, ()) = tokio::join!(drive.runtime.rename_object(source, "100% new", &guidance), async {
+            drive.get(ALIAS, &alias("Old/Name", "canonical-root").to_string()).await;
+            drive.get(ROOT, &root.to_string()).await;
+            drive.get(DRIVE_FILES, &json!({"files":[alias("Old/Name", "canonical-root"), folder]}).to_string()).await;
+            patch(json!({"name":"100% new"}), alias("100% new", "canonical-root")).await;
+        });
+        let renamed = renamed.unwrap().unwrap();
+        assert_eq!(renamed.after.object.key, source.key);
+        assert!(renamed.after.object.display_path.ends_with("100%25 new.svg"));
+        assert_eq!(renamed.before.name, "Old/Name");
+        assert_eq!(renamed.after.name, "100% new");
+        let (refreshed, ()) = tokio::join!(
+            drive.runtime.read_directory_entries(&drive.root, true, None, &guidance),
+            async { drive.get(DRIVE_FILES, &json!({"files":[alias("100% new", "canonical-root"), folder]}).to_string()).await },
+        );
+        assert!(refreshed.unwrap().iter().any(|entry| {
+            entry.object_ref.key == renamed.after.object.key
+                && entry.object_ref.parent_stable_id == renamed.after.object.parent_stable_id
+                && entry.object_ref.display_path == renamed.after.object.display_path
+        }));
+        let parent = Path::new(&drive.root).join("Destination");
+        let destination = drive.runtime.transfer_destination_for_source(&parent, &renamed.after.object).unwrap();
+        let item = PendingFileItem {
+            source: renamed.after.object.clone(), destination_path: destination.to_string_lossy().into_owned(),
+            installed_path: None, undoable: true,
+        };
+        let (blocked, ()) = tokio::join!(
+            Arc::clone(&drive.runtime).apply_pending_item(JobId(20), 0, item.clone(), true, ConflictResolution::Overwrite, 0),
+            async {
+                drive.get(ALIAS, &alias("100% new", "canonical-root").to_string()).await;
+                drive.get(ROOT, &root.to_string()).await;
+                drive.get(DEST, &folder.to_string()).await;
+                drive.get(DRIVE_FILES, &json!({"files":[{"id":"occupied", "name":"100% new.svg", "mimeType":"text/plain", "parents":["folder-id"]}]}).to_string()).await;
+            }
+        );
+        assert!(blocked.is_err());
+        let (outcome, ()) = tokio::join!(
+            Arc::clone(&drive.runtime).apply_pending_item(JobId(21), 0, item, true, ConflictResolution::Fail, 0),
+            async {
+                drive.get(ALIAS, &alias("100% new", "canonical-root").to_string()).await;
+                drive.get(ROOT, &root.to_string()).await;
+                drive.get(DEST, &folder.to_string()).await;
+                drive.get(DRIVE_FILES, "{\"files\":[]}").await;
+                patch(json!({}), alias("100% new", "folder-id")).await;
+            }
+        );
+        let outcome = outcome.unwrap();
+        assert!(outcome.applied && outcome.undoable);
+        let receipt = outcome.exact_move.unwrap();
+        assert_eq!(receipt.after.object.key, source.key);
+        assert_eq!(receipt.after.object.parent_stable_id, Some(StableId("folder-id".into())));
+        assert_eq!(outcome.installed_path.as_deref(), destination.to_str());
+        for (from, to, previous, next) in [
+            (&receipt.after, &receipt.before, "folder-id", "canonical-root"),
+            (&receipt.before, &receipt.after, "canonical-root", "folder-id"),
+        ] {
+            let (result, ()) = tokio::join!(drive.runtime.replay_exact_drive_move(from, to, &guidance), async {
+                drive.get(ALIAS, &alias("100% new", previous).to_string()).await;
+                drive.get(ROOT, &root.to_string()).await;
+                drive.get(DEST, &folder.to_string()).await;
+                drive.get(DRIVE_FILES, "{\"files\":[]}").await;
+                patch(json!({}), alias("100% new", next)).await;
+            });
+            result.unwrap();
+        }
+        // The file is still in the moved-to folder: a stale rename Undo must stop before PATCH.
+        let (result, ()) = tokio::join!(drive.runtime.replay_exact_drive_move(&renamed.after, &renamed.before, &guidance), async {
+            drive.get(ALIAS, &alias("100% new", "folder-id").to_string()).await;
+            drive.get(ROOT, &root.to_string()).await;
+        });
+        assert!(result.is_err());
+        // After the file is back under its original parent, replay restores the raw
+        // name, including the slash, not its encoded or export-suffixed display name.
+        let (result, ()) = tokio::join!(drive.runtime.replay_exact_drive_move(&renamed.after, &renamed.before, &guidance), async {
+            drive.get(ALIAS, &alias("100% new", "canonical-root").to_string()).await;
+            drive.get(ROOT, &root.to_string()).await;
+            drive.get(DRIVE_FILES, &json!({"files":[alias("100% new", "canonical-root"), folder]}).to_string()).await;
+            patch(json!({"name":"Old/Name"}), alias("Old/Name", "canonical-root")).await;
+        });
+        result.unwrap();
+    }).await.unwrap();
 }

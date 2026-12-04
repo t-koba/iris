@@ -351,17 +351,11 @@ async fn run_batch_rename(
             .rename_object(&operation.target, &operation.new_name, &guidance)
             .await
         {
-            Ok(()) => items.push(UndoItem {
-                source_path: operation.original_path,
-                destination_path: operation.renamed_path,
-                size: None,
-                mtime: None,
-                trashed_path: None,
-                trash_id: None,
-                normalized_path: None,
-                deletion_instance: None,
-                drive_overwrite: None,
-            }),
+            Ok(receipt) => items.push(UndoItem::installed(
+                operation.original_path,
+                operation.renamed_path,
+                receipt,
+            )),
             Err(error) => failures.push(format!(
                 "{}: {error}",
                 operation
@@ -623,31 +617,22 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             failure_title,
             result,
         } => {
-            if let Err(e) = result {
-                state.add_notification(
+            match result {
+                Err(e) => state.add_notification(
                     NotificationSeverity::Error,
                     failure_title,
                     e,
                     vec![NotificationAction::Dismiss],
-                );
-            } else {
-                return Task::batch([
-                    record_undo_op_task(
-                        UndoOpKind::Rename,
-                        vec![UndoItem {
-                            source_path: original_path,
-                            destination_path: renamed_path,
-                            size: None,
-                            mtime: None,
-                            trashed_path: None,
-                            trash_id: None,
-                            normalized_path: None,
-                            deletion_instance: None,
-                            drive_overwrite: None,
-                        }],
-                    ),
-                    update(state, Message::Refresh),
-                ]);
+                ),
+                Ok(receipt) => {
+                    return Task::batch([
+                        record_undo_op_task(
+                            UndoOpKind::Rename,
+                            vec![UndoItem::installed(original_path, renamed_path, receipt)],
+                        ),
+                        update(state, Message::Refresh),
+                    ])
+                }
             }
             return update(state, Message::Refresh);
         }
@@ -991,6 +976,9 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                         } else if let Some(item) = pending.items.get_mut(index) {
                             item.installed_path = item_result.installed_path.clone();
                             item.undoable = item_result.undoable;
+                            if let Some(receipt) = item_result.exact_move {
+                                pending.exact_moves.insert(index, receipt);
+                            }
                         }
                         pending.in_flight = pending.in_flight.saturating_sub(1);
                     }

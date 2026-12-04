@@ -10,8 +10,10 @@ use crate::types::list::{ListCursor, ListPage};
 use crate::types::metadata::{MetadataLevel, MetadataResult};
 use crate::types::multipart::{MultipartPart, MultipartUploadSession};
 use crate::types::object::{ObjectRef, StableId};
-use crate::types::operation::{OperationTicket, WriteOutcome};
-use crate::types::options::{ConflictResolution, CopyOptions, DeleteMode, MoveOptions};
+use crate::types::operation::{ExactMove, OperationTicket, WriteOutcome};
+use crate::types::options::{
+    ConflictResolution, CopyOptions, DeleteMode, ExactMoveOptions, MoveOptions,
+};
 use crate::types::progress::ByteRange;
 use crate::types::read_handle::ReadHandle;
 use crate::types::session::BackendSession;
@@ -296,7 +298,7 @@ pub trait BackendAdapter: Send + Sync {
         Ok(None)
     }
 
-    /// For path-addressed objects, construct the exact sibling key before a rename.
+    /// Construct the requested sibling destination without resolving its name.
     /// `None` leaves destination resolution to the caller.
     fn rename_destination(
         &self,
@@ -318,6 +320,20 @@ pub trait BackendAdapter: Send + Sync {
         dst: &ObjectRef,
         options: MoveOptions,
     ) -> Result<OperationTicket, BackendError>;
+
+    /// Relocate the exact source ID into the destination's exact parent. `name: None`
+    /// keeps the backend name. `expected_name` pins that name during undo/redo.
+    /// Returns `None` when the operation is a no-op or explicitly skips a conflict.
+    async fn move_with_identity(
+        &self,
+        _src: &ObjectRef,
+        _dst: &ObjectRef,
+        _options: ExactMoveOptions<'_>,
+    ) -> Result<Option<ExactMove>, BackendError> {
+        Err(BackendError::Unsupported {
+            operation: "move with identity",
+        })
+    }
 
     async fn delete(
         &self,

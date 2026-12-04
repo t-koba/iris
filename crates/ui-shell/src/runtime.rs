@@ -49,7 +49,10 @@ use iris_core_domain::types::error::BackendError;
 use iris_core_domain::types::metadata::MetadataLevel;
 use iris_core_domain::types::metadata::MetadataResult;
 use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef, StableId};
-use iris_core_domain::types::options::{ConflictResolution, CopyOptions, DeleteMode, MoveOptions};
+use iris_core_domain::types::operation::{ExactMove, MoveEndpoint};
+use iris_core_domain::types::options::{
+    ConflictResolution, CopyOptions, DeleteMode, ExactMoveOptions, MoveOptions,
+};
 use iris_core_domain::types::progress::ByteRange;
 use iris_core_domain::types::progress::ProgressInfo;
 use iris_core_domain::types::thumbnail::{
@@ -106,6 +109,7 @@ pub struct TransferItemOutcome {
     /// The authoritative installed path for an applied completion, including when it equals
     /// the requested destination. `None` means no install path is known.
     pub installed_path: Option<String>,
+    pub(crate) exact_move: Option<Box<ExactMove>>,
     /// Whether Iris owns the installed item well enough to put it in the Undo journal. A
     /// folder merged into a pre-existing destination is applied but not owned as a whole.
     pub undoable: bool,

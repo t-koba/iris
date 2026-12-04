@@ -1,4 +1,4 @@
-use crate::types::object::StableId;
+use crate::types::object::{ObjectRef, StableId};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TicketId(pub u64);
@@ -33,3 +33,37 @@ pub enum OperationKind {
     Move,
     Delete,
 }
+
+/// Verified endpoints of a synchronous, stable-ID-preserving move. The backend name can
+/// differ from the displayed basename (for example, an export extension).
+#[derive(Clone, Debug)]
+pub struct ExactMove {
+    pub before: MoveEndpoint,
+    pub after: MoveEndpoint,
+}
+
+#[derive(Clone, Debug)]
+pub struct MoveEndpoint {
+    pub object: ObjectRef,
+    pub name: String,
+}
+
+impl PartialEq for MoveEndpoint {
+    fn eq(&self, other: &Self) -> bool {
+        self.object.key == other.object.key
+            && self.object.parent_stable_id == other.object.parent_stable_id
+            && self.object.display_path == other.object.display_path
+            && self.object.local_path_is_lossy == other.object.local_path_is_lossy
+            && self.name == other.name
+    }
+}
+
+impl Eq for MoveEndpoint {}
+
+impl PartialEq for ExactMove {
+    fn eq(&self, other: &Self) -> bool {
+        self.before == other.before && self.after == other.after
+    }
+}
+
+impl Eq for ExactMove {}

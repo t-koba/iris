@@ -651,6 +651,7 @@ mod tests {
             applied: true,
             installed_path: None,
             undoable: true,
+            exact_move: None,
         })
     }
 
@@ -1309,6 +1310,7 @@ mod tests {
                     normalized_path: None,
                     deletion_instance: None,
                     drive_overwrite: None,
+                    exact_move: None,
                 }],
             },
         );
@@ -1334,6 +1336,7 @@ mod tests {
                     normalized_path: None,
                     deletion_instance: None,
                     drive_overwrite: None,
+                    exact_move: None,
                 }],
             },
         );
@@ -1358,6 +1361,7 @@ mod tests {
                     normalized_path: None,
                     deletion_instance: None,
                     drive_overwrite: None,
+                    exact_move: None,
                 }],
             },
         );
@@ -1386,6 +1390,99 @@ mod tests {
         assert!(!state.undo_journal.can_undo());
     }
 
+    #[tokio::test]
+    async fn exact_drive_completions_journal_verified_paths_and_parents() {
+        use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef, StableId};
+        use iris_core_domain::types::operation::{ExactMove, MoveEndpoint};
+
+        for is_move in [false, true] {
+            let mut state = AppState::default();
+            let endpoint = |parent: &str, path: &str, name: &str| MoveEndpoint {
+                object: ObjectRef {
+                    key: ObjectKey {
+                        backend_id: BackendId("google-drive:journal-test".into()),
+                        stable_id: StableId("selected-id".into()),
+                    },
+                    parent_stable_id: Some(StableId(parent.into())),
+                    display_path: path.into(),
+                    local_path_is_lossy: false,
+                },
+                name: name.into(),
+            };
+            let receipt = Box::new(ExactMove {
+                before: endpoint("parent", "/before/Old%2FName.svg", "Old/Name"),
+                after: endpoint(
+                    if is_move { "other" } else { "parent" },
+                    "/after/New%25Name.svg",
+                    "New%Name",
+                ),
+            });
+            let completion = if is_move {
+                let job_id = JobId(802_443);
+                let mut pending = PendingFileOperation::new(
+                    job_id.clone(),
+                    vec![PendingFileItem {
+                        source: receipt.before.object.clone(),
+                        destination_path: "/requested".into(),
+                        installed_path: None,
+                        undoable: true,
+                    }],
+                    true,
+                    Some(PendingUndoAction::RecordTransfer),
+                    1,
+                );
+                pending.current_index = 1;
+                pending.in_flight = 1;
+                pending.persisted = true;
+                state.pending_operation = Some(pending);
+                let generation = app_runtime().cancel_generation(&job_id);
+                Message::PendingItemCompleted(
+                    job_id,
+                    0,
+                    generation,
+                    Ok(crate::messages::PendingItemResult {
+                        bytes_completed: 0,
+                        files_completed: 1,
+                        applied: true,
+                        installed_path: Some(receipt.after.object.display_path.clone()),
+                        undoable: true,
+                        exact_move: Some(receipt.clone()),
+                    }),
+                )
+            } else {
+                Message::RenameCompleted {
+                    original_path: PathBuf::from("/old"),
+                    renamed_path: PathBuf::from("/requested"),
+                    failure_title: String::new(),
+                    result: Ok(Some(receipt.clone())),
+                }
+            };
+            let task = update(&mut state, completion);
+            drain_completion_tasks(task, &mut state).await;
+            let op = state.undo_journal.peek_undo().unwrap();
+            assert_eq!(
+                op.kind,
+                if is_move {
+                    UndoOpKind::DriveMove
+                } else {
+                    UndoOpKind::Rename
+                }
+            );
+            let [item] = op.items.as_slice() else {
+                panic!("expected one undo item");
+            };
+            assert_eq!(item.exact_move.as_ref(), Some(&receipt));
+            assert_eq!(
+                item.source_path,
+                PathBuf::from(&receipt.before.object.display_path)
+            );
+            assert_eq!(
+                item.destination_path,
+                PathBuf::from(&receipt.after.object.display_path)
+            );
+        }
+    }
+
     #[test]
     fn remote_copy_undo_requires_confirmation_without_popping_stack() {
         let mut state = AppState::default();
@@ -1401,6 +1498,7 @@ mod tests {
                 normalized_path: None,
                 deletion_instance: None,
                 drive_overwrite: None,
+                exact_move: None,
             }],
             performed_at: std::time::SystemTime::UNIX_EPOCH,
         };
@@ -1431,6 +1529,7 @@ mod tests {
                 normalized_path: None,
                 deletion_instance: None,
                 drive_overwrite: None,
+                exact_move: None,
             }],
             performed_at: std::time::SystemTime::UNIX_EPOCH,
         };
@@ -1458,6 +1557,7 @@ mod tests {
                 normalized_path: None,
                 deletion_instance: None,
                 drive_overwrite: None,
+                exact_move: None,
             }],
             performed_at: std::time::SystemTime::UNIX_EPOCH,
         };
@@ -1491,6 +1591,7 @@ mod tests {
                 normalized_path: None,
                 deletion_instance: None,
                 drive_overwrite: None,
+                exact_move: None,
             }],
             performed_at: std::time::SystemTime::UNIX_EPOCH,
         };
@@ -1524,6 +1625,7 @@ mod tests {
                 normalized_path: None,
                 deletion_instance: None,
                 drive_overwrite: None,
+                exact_move: None,
             }],
             performed_at: std::time::SystemTime::UNIX_EPOCH,
         };
@@ -1561,6 +1663,7 @@ mod tests {
                     normalized_path: None,
                     deletion_instance: None,
                     drive_overwrite: None,
+                    exact_move: None,
                 })
                 .collect(),
             performed_at: std::time::SystemTime::UNIX_EPOCH,
@@ -1589,6 +1692,7 @@ mod tests {
                     applied: true,
                     installed_path: Some("/dst/0 (2)".to_string()),
                     undoable: true,
+                    exact_move: None,
                 }),
             ),
         );
@@ -1604,6 +1708,7 @@ mod tests {
                     applied: second_applied,
                     installed_path: second_applied.then(|| "/dst/1 (2)".to_string()),
                     undoable: second_undoable,
+                    exact_move: None,
                 }),
             ),
         );
@@ -1663,6 +1768,7 @@ mod tests {
                 normalized_path: None,
                 deletion_instance: None,
                 drive_overwrite: None,
+                exact_move: None,
             }],
             performed_at: std::time::SystemTime::UNIX_EPOCH,
         };
@@ -1707,6 +1813,7 @@ mod tests {
                     applied: true,
                     installed_path: Some(installed_path.to_string()),
                     undoable: true,
+                    exact_move: None,
                 }),
             ),
         );
@@ -1730,6 +1837,7 @@ mod tests {
                 normalized_path: None,
                 deletion_instance: None,
                 drive_overwrite: None,
+                exact_move: None,
             }],
             performed_at: std::time::SystemTime::UNIX_EPOCH,
         };
@@ -1760,6 +1868,7 @@ mod tests {
                 normalized_path: None,
                 deletion_instance: None,
                 drive_overwrite: None,
+                exact_move: None,
             }],
             performed_at: std::time::SystemTime::UNIX_EPOCH,
         };
@@ -1810,6 +1919,7 @@ mod tests {
                 normalized_path: None,
                 deletion_instance: None,
                 drive_overwrite: None,
+                exact_move: None,
             }],
             performed_at: std::time::SystemTime::UNIX_EPOCH,
         }
@@ -2197,6 +2307,7 @@ mod tests {
                     applied: true,
                     installed_path: Some("/dst/0".into()),
                     undoable: true,
+                    exact_move: None,
                 }),
             ),
         );
@@ -2237,6 +2348,7 @@ mod tests {
                     applied: true,
                     installed_path: Some("/dst/0".into()),
                     undoable: true,
+                    exact_move: None,
                 }),
             ),
         );
@@ -3403,6 +3515,7 @@ mod tests {
                     applied: true,
                     installed_path: None,
                     undoable: false,
+                    exact_move: None,
                 }),
             ),
         );

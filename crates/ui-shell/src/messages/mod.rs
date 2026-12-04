@@ -40,6 +40,7 @@ pub struct PendingItemResult {
     /// The authoritative installed path for an applied item, including when it equals the
     /// requested destination. `None` means no install path is known.
     pub installed_path: Option<String>,
+    pub(crate) exact_move: Option<Box<iris_core_domain::types::operation::ExactMove>>,
     /// Whether the applied item may enter the Undo journal as a whole.
     pub undoable: bool,
 }
@@ -390,7 +391,7 @@ pub enum Message {
         original_path: PathBuf,
         renamed_path: PathBuf,
         failure_title: String,
-        result: Result<(), String>,
+        result: Result<Option<Box<iris_core_domain::types::operation::ExactMove>>, String>,
     },
     BatchRenameCompleted {
         items: Vec<UndoItem>,

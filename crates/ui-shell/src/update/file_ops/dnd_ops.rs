@@ -144,6 +144,15 @@ pub fn perform_external_drop(
     let mut failed = 0usize;
 
     for source_path in source_paths {
+        // External drags carry only paths, not the identity of a selected Drive item.
+        if is_move
+            && crate::runtime::is_google_drive_backend_id(
+                &app_runtime().backend_id_for_path(&source_path),
+            )
+        {
+            failed += 1;
+            continue;
+        }
         let is_dir = source_path.is_dir();
         if is_pointless_drop(&source_path, is_dir, &target_dir, is_move) {
             skipped += 1;

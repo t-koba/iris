@@ -230,7 +230,7 @@ impl AppRuntime {
         target: &ObjectRef,
         new_name: &str,
         guidance: &BackendErrorGuidance,
-    ) -> Result<(), String> {
+    ) -> Result<Option<Box<ExactMove>>, String> {
         target
             .ensure_operable()
             .map_err(|error| error.to_string())?;
@@ -262,7 +262,7 @@ impl AppRuntime {
                 &target.display_path,
                 &new_path.to_string_lossy(),
             );
-            return Ok(());
+            return Ok(None);
         }
 
         if !resolved.adapter.capabilities().can_rename {
@@ -278,6 +278,22 @@ impl AppRuntime {
             Some(dst) => (dst, true),
             None => (self.object_ref_for_display_path(&new_path, false)?, false),
         };
+        if is_google_drive_backend_id(&resolved.backend_id) {
+            return self
+                .apply_exact_drive_move(
+                    &resolved,
+                    &src,
+                    &dst,
+                    ExactMoveOptions {
+                        name: Some(new_name),
+                        ..ExactMoveOptions::default()
+                    },
+                    guidance,
+                )
+                .await?
+                .map(Some)
+                .ok_or_else(|| "Google Drive name is unchanged".into());
+        }
         resolved
             .adapter
             .move_object(
@@ -315,6 +331,59 @@ impl AppRuntime {
                 &new_display_path,
             );
         }
+        Ok(None)
+    }
+
+    pub(super) async fn apply_exact_drive_move(
+        &self,
+        resolved: &ResolvedBackend,
+        src: &ObjectRef,
+        dst: &ObjectRef,
+        options: ExactMoveOptions<'_>,
+        guidance: &BackendErrorGuidance,
+    ) -> Result<Option<Box<ExactMove>>, String> {
+        let result = resolved.adapter.move_with_identity(src, dst, options).await;
+        let Some(mut receipt) = result.map_err(|error| guidance.format_backend(error))? else {
+            return Ok(None);
+        };
+        self.reconcile_remote_mutation(
+            resolved,
+            &receipt.before.object,
+            Some(&receipt.after.object),
+            true,
+        );
+        for endpoint in [&mut receipt.before, &mut receipt.after] {
+            endpoint.object.display_path =
+                self.absolute_display_path(&resolved.backend_id, &endpoint.object.display_path);
+        }
+        Ok(Some(Box::new(receipt)))
+    }
+
+    pub(crate) async fn replay_exact_drive_move(
+        &self,
+        from: &MoveEndpoint,
+        to: &MoveEndpoint,
+        guidance: &BackendErrorGuidance,
+    ) -> Result<(), String> {
+        let resolved = self.resolve_backend(Path::new(&from.object.display_path));
+        if !is_google_drive_backend_id(&resolved.backend_id) || from.object.key != to.object.key {
+            return Err("Google Drive move no longer has a connected, exact identity".into());
+        }
+        let src = self.source_object_ref(&from.object, &resolved)?;
+        let dst = self.source_object_ref(&to.object, &resolved)?;
+        self.apply_exact_drive_move(
+            &resolved,
+            &src,
+            &dst,
+            ExactMoveOptions {
+                expected_name: Some(&from.name),
+                name: Some(&to.name),
+                on_conflict: ConflictResolution::Fail,
+            },
+            guidance,
+        )
+        .await?
+        .ok_or("Google Drive move did not change the object")?;
         Ok(())
     }
 

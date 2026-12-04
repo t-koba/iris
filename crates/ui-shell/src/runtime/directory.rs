@@ -466,7 +466,7 @@ impl AppRuntime {
             .await
     }
 
-    async fn resolve_remote_directory_path(
+    pub(super) async fn resolve_remote_directory_path(
         &self,
         path: &str,
         guidance: &BackendErrorGuidance,

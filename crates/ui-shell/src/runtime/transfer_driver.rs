@@ -537,9 +537,16 @@ impl AppRuntime {
         #[cfg(test)]
         tests::pause_admission(&job_id, tests::AdmissionStage::Preflight).await;
 
-        let preflight = self
-            .ensure_safe_transfer_destination(&item.source, Path::new(&item.destination_path))
-            .await;
+        // Drive's native move validates folder ancestry by exact IDs and never stats
+        // a shortcut target. Other transfers still use their normal preflight.
+        let preflight = if is_move && is_google_drive_backend_id(&item.source.key.backend_id) {
+            item.source
+                .ensure_operable()
+                .map_err(|error| error.to_string())
+        } else {
+            self.ensure_safe_transfer_destination(&item.source, Path::new(&item.destination_path))
+                .await
+        };
         // Cancellation wins even if preflight also failed. Never look up (or recreate) a
         // control after the await: Cancel may have removed it, but this item still owns it.
         if control.cancel_token().is_cancelled()
@@ -626,7 +633,8 @@ impl AppRuntime {
                         task_index,
                         TaskState::Completed,
                         None,
-                        if outcome.undoable {
+                        // Native Drive Undo needs the in-session receipt, not a persisted path.
+                        if outcome.undoable && outcome.exact_move.is_none() {
                             outcome.installed_path.as_deref()
                         } else {
                             None
@@ -682,6 +690,12 @@ impl AppRuntime {
                 self.update_task_state(job_id, task_index, TaskState::Running, None);
             }
 
+            if is_move && is_google_drive_backend_id(&source.key.backend_id) {
+                return self
+                    .transfer_drive_move(context, source, dst_path, resolution)
+                    .await;
+            }
+
             if matches!(resolution, ConflictResolution::Skip)
                 && self
                     .destination_entry_exists(dst_path, context.guidance)
@@ -693,6 +707,7 @@ impl AppRuntime {
                     applied: false,
                     installed_path: None,
                     undoable: false,
+                    exact_move: None,
                 });
             }
 
@@ -738,6 +753,7 @@ impl AppRuntime {
                                 applied: true,
                                 installed_path,
                                 undoable: false,
+                                exact_move: None,
                             });
                         } else {
                             let (bytes_completed, undo) = self
@@ -763,6 +779,7 @@ impl AppRuntime {
                                 applied: true,
                                 installed_path,
                                 undoable: false,
+                                exact_move: None,
                             });
                         }
                     }
@@ -786,6 +803,7 @@ impl AppRuntime {
                         applied: true,
                         installed_path,
                         undoable: true,
+                        exact_move: None,
                     });
                 }
                 SymlinkTransfer::LinksToAncestor => {
@@ -795,6 +813,7 @@ impl AppRuntime {
                         applied: false,
                         installed_path: None,
                         undoable: false,
+                        exact_move: None,
                     });
                 }
                 SymlinkTransfer::NotHandled => {}
@@ -835,8 +854,82 @@ impl AppRuntime {
                     applied: true,
                     installed_path,
                     undoable: true,
+                    exact_move: None,
                 }
             })
+        })
+    }
+
+    async fn transfer_drive_move(
+        &self,
+        context: &TransferExecutionContext<'_>,
+        source: &ObjectRef,
+        destination: &Path,
+        resolution: ConflictResolution,
+    ) -> Result<TransferItemOutcome, String> {
+        let resolved = self.resolve_backend(Path::new(&source.display_path));
+        let dst_backend = self.resolve_backend(destination);
+        let src = self.source_object_ref(source, &resolved)?;
+        if resolved.backend_id != dst_backend.backend_id {
+            return Err(context.guidance.format_backend(BackendError::Unsupported {
+                operation: "move Google Drive items across backends",
+            }));
+        }
+        context.require_move_method(&resolved, &dst_backend, true)?;
+        let parent_path = destination
+            .parent()
+            .ok_or("Google Drive move has no destination parent")?;
+        let parent = self
+            .resolve_remote_directory_path(&parent_path.to_string_lossy(), context.guidance, false)
+            .await?;
+        let relative = self.relative_display_path(destination, &resolved)?;
+        if relative.is_empty() {
+            return Err("cannot move an item onto the Google Drive root".into());
+        }
+        let basename = |path: &str| path.rsplit('/').next().unwrap_or_default().to_owned();
+        let component = basename(&relative);
+        let name = if component == basename(&src.display_path) {
+            None
+        } else {
+            Some(
+                resolved
+                    .adapter
+                    .decode_path_component(&component)
+                    .map_err(|error| context.guidance.format_backend(error))?,
+            )
+        };
+        let dst = ObjectRef {
+            parent_stable_id: Some(parent.key.stable_id),
+            display_path: relative,
+            ..src.clone()
+        };
+        wait_if_paused_or_canceled(context.control).await?;
+        context.evidence.may_have_written();
+        let exact_move = self
+            .apply_exact_drive_move(
+                &resolved,
+                &src,
+                &dst,
+                ExactMoveOptions {
+                    name: name.as_deref(),
+                    on_conflict: resolution,
+                    expected_name: None,
+                },
+                context.guidance,
+            )
+            .await?;
+        let installed_path = exact_move
+            .as_ref()
+            .map(|receipt| receipt.after.object.display_path.clone());
+        if installed_path.is_some() {
+            context.evidence.applied(installed_path.clone());
+        }
+        Ok(TransferItemOutcome {
+            bytes_completed: 0,
+            applied: exact_move.is_some(),
+            undoable: exact_move.is_some(),
+            installed_path,
+            exact_move,
         })
     }
 
@@ -888,6 +981,7 @@ impl AppRuntime {
                     applied: true,
                     installed_path: None,
                     undoable: true,
+                    exact_move: None,
                 });
             }
 
@@ -1076,6 +1170,7 @@ impl AppRuntime {
                 // A merged folder is not owned as a whole: Undo would delete the user's
                 // pre-existing children along with the transferred ones.
                 undoable: created && all_children_applied && source_removed,
+                exact_move: None,
             })
         })
     }

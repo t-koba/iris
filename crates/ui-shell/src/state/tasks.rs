@@ -213,6 +213,8 @@ pub struct PendingFileOperation {
     pub skipped: BTreeSet<usize>,
     /// Launch-locale notification titles for active conflict checks and item transfers.
     pub failure_titles: HashMap<usize, String>,
+    /// Exact native moves confirmed in this session, indexed by task.
+    pub(crate) exact_moves: HashMap<usize, Box<iris_core_domain::types::operation::ExactMove>>,
     /// Exact Drive IDs shown in a conflict, kept across in-session retries.
     pub(crate) drive_targets: HashMap<usize, ObjectRef>,
 }
@@ -241,6 +243,7 @@ impl PendingFileOperation {
             persisted: false,
             skipped: BTreeSet::new(),
             failure_titles: HashMap::new(),
+            exact_moves: HashMap::new(),
             drive_targets: HashMap::new(),
         }
     }
@@ -250,11 +253,11 @@ impl PendingFileOperation {
     }
 
     /// Requested items that actually changed a destination, in their original order.
-    pub fn applied_items(&self) -> impl Iterator<Item = &PendingFileItem> {
+    pub fn applied_items(&self) -> impl Iterator<Item = (usize, &PendingFileItem)> {
         self.items
             .iter()
             .enumerate()
-            .filter_map(|(index, item)| (!self.skipped.contains(&index)).then_some(item))
+            .filter_map(|(index, item)| (!self.skipped.contains(&index)).then_some((index, item)))
     }
 
     /// The item to start next: a retried one first, then the next new one.

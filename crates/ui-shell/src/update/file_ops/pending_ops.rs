@@ -220,6 +220,7 @@ pub fn process_pending_operation(state: &mut AppState) -> Task<Message> {
                         // batch item's installed path from the proven branch state, where
                         // neither Rename nor Skip can change the requested destination.
                         undoable: false,
+                        exact_move: None,
                     }),
                     // Sentinel meaning "fall back to the normal path".
                     _ => Ok(PendingItemResult {
@@ -228,6 +229,7 @@ pub fn process_pending_operation(state: &mut AppState) -> Task<Message> {
                         applied: true,
                         installed_path: None,
                         undoable: false,
+                        exact_move: None,
                     }),
                 }
             },
@@ -337,27 +339,25 @@ fn finish_pending_operation(state: &mut AppState) -> Task<Message> {
             } else {
                 UndoOpKind::Copy
             };
-            let undo_items = pending
-                .applied_items()
-                .filter(|item| item.undoable)
-                .filter_map(|item| {
-                    // An installed path is the proof that the target belongs to this
-                    // operation; the requested destination alone is not ownership.
-                    let installed = item.installed_path.as_deref()?;
-                    Some(UndoItem {
-                        source_path: PathBuf::from(&item.source.display_path),
-                        destination_path: PathBuf::from(installed),
-                        size: None,
-                        mtime: None,
-                        trashed_path: None,
-                        trash_id: None,
-                        normalized_path: None,
-                        deletion_instance: None,
-                        drive_overwrite: None,
-                    })
-                })
-                .collect();
+            let mut undo_items = Vec::new();
+            let mut drive_items = Vec::new();
+            for (index, item) in pending.applied_items().filter(|(_, item)| item.undoable) {
+                if let Some(installed) = item.installed_path.as_deref() {
+                    let receipt = pending.exact_moves.get(&index).cloned();
+                    let items = if receipt.is_some() {
+                        &mut drive_items
+                    } else {
+                        &mut undo_items
+                    };
+                    items.push(UndoItem::installed(
+                        PathBuf::from(&item.source.display_path),
+                        PathBuf::from(installed),
+                        receipt,
+                    ));
+                }
+            }
             completion_tasks.push(record_undo_op_task(undo_kind, undo_items));
+            completion_tasks.push(record_undo_op_task(UndoOpKind::DriveMove, drive_items));
         }
         Some(PendingUndoAction::RecordOp(op)) => {
             // Redo installed the file at its (possibly numbered) destination.
@@ -578,6 +578,7 @@ fn dispatch_pending_item(
                 applied: outcome.applied,
                 installed_path: outcome.installed_path,
                 undoable: outcome.undoable,
+                exact_move: outcome.exact_move,
             });
             (result, overwrites)
         },

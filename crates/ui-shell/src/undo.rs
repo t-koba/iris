@@ -11,6 +11,7 @@ pub enum UndoOpKind {
     DriveOverwrite,
     DriveMoveOverwrite,
     Move,
+    DriveMove,
     Rename,
     CreateFolder,
     CreateDriveFolder {
@@ -32,7 +33,38 @@ pub struct UndoItem {
     pub normalized_path: Option<PathBuf>,
     /// Nonce binding the undo entry to one specific system Trash deletion.
     pub deletion_instance: Option<String>,
+    pub(crate) exact_move: Option<Box<iris_core_domain::types::operation::ExactMove>>,
     pub(crate) drive_overwrite: Option<crate::runtime::drive_overwrite::DriveOverwrite>,
+}
+
+impl UndoItem {
+    pub(crate) fn installed(
+        source_path: PathBuf,
+        destination_path: PathBuf,
+        exact_move: Option<Box<iris_core_domain::types::operation::ExactMove>>,
+    ) -> Self {
+        let (source_path, destination_path) =
+            exact_move
+                .as_ref()
+                .map_or((source_path, destination_path), |receipt| {
+                    (
+                        PathBuf::from(&receipt.before.object.display_path),
+                        PathBuf::from(&receipt.after.object.display_path),
+                    )
+                });
+        Self {
+            source_path,
+            destination_path,
+            exact_move,
+            size: None,
+            mtime: None,
+            trashed_path: None,
+            trash_id: None,
+            normalized_path: None,
+            deletion_instance: None,
+            drive_overwrite: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,6 +214,7 @@ mod tests {
                 normalized_path: None,
                 deletion_instance: None,
                 drive_overwrite: None,
+                exact_move: None,
             }],
             performed_at: SystemTime::UNIX_EPOCH,
         }
