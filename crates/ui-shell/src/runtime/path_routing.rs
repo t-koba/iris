@@ -1,5 +1,17 @@
 use super::*;
 
+pub(super) enum NamedPathResolution {
+    NoMatch,
+    Matched(String),
+    Ambiguous,
+}
+
+enum DisplayBackendMatch {
+    NoMatch,
+    Unique(BackendId, usize),
+    Ambiguous,
+}
+
 impl AppRuntime {
     pub(super) fn register_volume_backend(&self, volume: &MountedVolume) -> Option<BackendId> {
         let backend_id = match volume.kind {
@@ -342,15 +354,21 @@ impl AppRuntime {
         self.parse_virtual_path(Path::new(path))
     }
 
-    pub(super) fn resolve_display_named_virtual_path(&self, input: &str) -> Option<String> {
+    pub(super) fn resolve_display_named_virtual_path(&self, input: &str) -> NamedPathResolution {
         let registered_backends = self
             .registered_backends
             .lock()
             .unwrap_or_else(|error| error.into_inner());
 
-        let (backend_id, prefix_len) = matching_display_backend(&registered_backends, input)?;
+        let (backend_id, prefix_len) = match matching_display_backend(&registered_backends, input) {
+            DisplayBackendMatch::NoMatch => return NamedPathResolution::NoMatch,
+            DisplayBackendMatch::Ambiguous => return NamedPathResolution::Ambiguous,
+            DisplayBackendMatch::Unique(backend_id, prefix_len) => (backend_id, prefix_len),
+        };
         let relative = input[prefix_len..].trim_start_matches('/');
-        Some(self.absolute_display_path(&backend_id, &normalize_relative_display_path(relative)))
+        NamedPathResolution::Matched(
+            self.absolute_display_path(&backend_id, &normalize_relative_display_path(relative)),
+        )
     }
 
     pub(super) fn parse_virtual_path(&self, path: &Path) -> Option<(BackendId, String)> {
@@ -410,10 +428,7 @@ impl AppRuntime {
     }
 }
 
-fn matching_display_backend(
-    backends: &[RegisteredBackend],
-    input: &str,
-) -> Option<(BackendId, usize)> {
+fn matching_display_backend(backends: &[RegisteredBackend], input: &str) -> DisplayBackendMatch {
     let mut best: Option<(BackendId, usize, bool)> = None;
     for backend in backends {
         let name;
@@ -441,8 +456,14 @@ fn matching_display_backend(
             _ => {}
         }
     }
-    let (backend_id, length, ambiguous) = best?;
-    (!ambiguous).then_some((backend_id, length))
+    let Some((backend_id, length, ambiguous)) = best else {
+        return DisplayBackendMatch::NoMatch;
+    };
+    if ambiguous {
+        DisplayBackendMatch::Ambiguous
+    } else {
+        DisplayBackendMatch::Unique(backend_id, length)
+    }
 }
 
 #[cfg(test)]
@@ -474,22 +495,26 @@ mod tests {
             "google-drive-shared:fedcba9876543210fedcba9876543210",
             "Team account",
         );
-        assert_eq!(
+        assert!(matches!(
             matching_display_backend(&[first.clone(), second.clone()], &label),
-            None
-        );
-        assert_eq!(
+            DisplayBackendMatch::Ambiguous
+        ));
+        assert!(matches!(
             matching_display_backend(
                 std::slice::from_ref(&first),
                 &format!("{label}/Shared folder")
             ),
-            Some((first.backend_id.clone(), label.len()))
-        );
+            DisplayBackendMatch::Unique(id, length) if id == first.backend_id && length == label.len()
+        ));
 
-        assert_eq!(
+        assert!(matches!(
             matching_display_backend(&[first, second], &format!("{label}/Shared folder")),
-            None
-        );
+            DisplayBackendMatch::Ambiguous
+        ));
+        assert!(matches!(
+            matching_display_backend(&[], &label),
+            DisplayBackendMatch::NoMatch
+        ));
     }
 
     /// A file to drag and a destination folder on the same file system.

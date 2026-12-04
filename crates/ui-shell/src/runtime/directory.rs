@@ -230,8 +230,10 @@ impl AppRuntime {
             }
         }
 
-        if let Some(virtual_path) = self.resolve_display_named_virtual_path(trimmed) {
-            return Some(virtual_path);
+        match self.resolve_display_named_virtual_path(trimmed) {
+            super::path_routing::NamedPathResolution::Matched(path) => return Some(path),
+            super::path_routing::NamedPathResolution::Ambiguous => return None,
+            super::path_routing::NamedPathResolution::NoMatch => {}
         }
 
         if let Some((backend_id, current_relative)) = self.parse_virtual_display_path(current_path)

@@ -332,9 +332,19 @@ async fn connect_with_scope(
     tokens: OAuthTokens,
     validate: impl AsyncFnOnce(&GoogleDriveAdapter) -> Result<(), String>,
 ) -> Result<Vec<CloudSidebarLocation>, String> {
+    connect_named_with_scope(runtime, "Drive", scope, tokens, validate).await
+}
+
+async fn connect_named_with_scope(
+    runtime: &Arc<AppRuntime>,
+    display_name: &str,
+    scope: DriveScope,
+    tokens: OAuthTokens,
+    validate: impl AsyncFnOnce(&GoogleDriveAdapter) -> Result<(), String>,
+) -> Result<Vec<CloudSidebarLocation>, String> {
     runtime
         .connect_google_drive_with(
-            "Drive".into(),
+            display_name.into(),
             CLIENT.into(),
             scope,
             tokens,
@@ -349,6 +359,49 @@ async fn connect_with_scope(
 
 fn disconnect(runtime: &AppRuntime, root: &Path) -> Result<(), String> {
     runtime.disconnect_cloud_account(root, "not saved".into(), &runtime.backend_error_guidance())
+}
+
+#[tokio::test]
+async fn ambiguous_shared_drive_label_does_not_fall_back_to_current_backend() {
+    let (_temp, runtime, _) = test_runtime();
+    let scope = DriveScope::FullDrive;
+    let first = connect_named_with_scope(
+        &runtime,
+        "Team account",
+        scope,
+        fake_tokens(Some(REFRESH), scope),
+        async |_| Ok(()),
+    )
+    .await
+    .unwrap();
+    let label = crate::runtime::shared_drive_display_name("Team account");
+    assert_eq!(
+        runtime.resolve_navigation_input(&label, &first[0].path),
+        Some(first[1].path.clone())
+    );
+
+    connect_named_with_scope(
+        &runtime,
+        "Team account",
+        scope,
+        fake_tokens(Some(REFRESH), scope),
+        async |_| Ok(()),
+    )
+    .await
+    .unwrap();
+    let other = connect_named_with_scope(
+        &runtime,
+        "Other account",
+        scope,
+        fake_tokens(Some(REFRESH), scope),
+        async |_| Ok(()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        runtime.resolve_navigation_input(&label, &other[0].path),
+        None
+    );
 }
 
 #[tokio::test]
