@@ -24,6 +24,7 @@ use iris_core_domain::types::progress::ByteRange;
 use iris_core_domain::types::read_handle::ReadHandle;
 use iris_core_domain::types::session::BackendSession;
 use reqwest::StatusCode;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     io,
@@ -183,28 +184,79 @@ impl GoogleDriveAdapter {
         Ok(file)
     }
 
-    // Resolve exactly one hop, only for content. Callers retain the alias ObjectRef.
+    // Resolve exactly one hop. Callers retain the alias ObjectRef.
     async fn shortcut_target(
         &self,
         shortcut: &DriveFile,
         alias: &ObjectRef,
     ) -> Result<DriveFile, BackendError> {
-        let id = shortcut
-            .shortcut_details
-            .as_ref()
-            .and_then(|details| details.target_id.as_deref())
-            .filter(|id| {
-                actual_id(id) && !id.chars().any(char::is_whitespace) && *id != shortcut.id
-            })
-            .ok_or_else(|| invalid_data("Google Drive shortcut has no valid target ID"))?;
-        if shortcut.trashed {
-            return Err(invalid_data("Google Drive shortcut is trashed"));
-        }
         // Request no resource keys. Drive must grant this account direct access to the target.
-        let target = self.file_metadata(id, alias).await?;
+        let target = self
+            .file_metadata(shortcut_target_id(shortcut)?, alias)
+            .await?;
         if target.trashed {
             return Err(invalid_data("Google Drive shortcut target is trashed"));
         }
+        Ok(target)
+    }
+
+    async fn folder_target(
+        &self,
+        shortcut: &DriveFile,
+        target: &DriveFile,
+        context: &ObjectRef,
+        operation: &'static str,
+    ) -> Result<(), BackendError> {
+        if shortcut.drive_id != target.drive_id {
+            return Err(invalid_data("Google Drive folder shortcut crosses drives"));
+        }
+        self.check_folder(target)?;
+        if shortcut_target_id(shortcut)? != target.id {
+            return Err(invalid_data("Google Drive folder shortcut target changed"));
+        }
+        if shortcut.drive_id.is_some() {
+            return Ok(());
+        }
+
+        // My Drive files have no driveId. Prove both logical routes reach the same
+        // canonical root; absence of a driveId alone also describes shared folders.
+        let root = self
+            .move_metadata_for(ROOT_ALIAS, context, operation)
+            .await?;
+        self.check_folder(&root)?;
+        let mut checked = HashSet::from([root.id.clone()]);
+        self.check_folder_ancestry(target.clone(), shortcut, context, &mut checked, operation)
+            .await?;
+        let parent_id = single_parent(&shortcut)?;
+        let parent = if parent_id == root.id {
+            root
+        } else {
+            self.move_metadata_for(parent_id, context, operation)
+                .await?
+        };
+        self.check_folder_ancestry(parent, shortcut, context, &mut checked, operation)
+            .await?;
+        Ok(())
+    }
+
+    fn check_folder(&self, folder: &DriveFile) -> Result<(), BackendError> {
+        if folder.trashed || folder.mime_type != FOLDER_MIME_TYPE {
+            return Err(invalid_data("Google Drive object is not an active folder"));
+        }
+        match (self.shared_drives, folder.drive_id.as_deref()) {
+            (false, None) => Ok(()),
+            (true, Some(id)) if actual_id(id) => Ok(()),
+            _ => Err(invalid_data(
+                "Google Drive folder belongs to another drive view",
+            )),
+        }
+    }
+
+    fn check_shortcut_content(
+        &self,
+        target: &DriveFile,
+        alias: &ObjectRef,
+    ) -> Result<(), BackendError> {
         let is_export = workspace_export(&target.mime_type).is_some();
         if !is_export {
             if !binary_mime(&target.mime_type) {
@@ -232,36 +284,26 @@ impl GoogleDriveAdapter {
                 operation: "read",
             });
         }
-        Ok(target)
+        Ok(())
     }
 
-    async fn exact_parent_id(&self, id: &str) -> Result<String, BackendError> {
-        self.check_file_id(id)?;
-        if id == ROOT_ALIAS {
-            // Drive reports the canonical ID (not "root") in a child's parents.
-            let root = self.object_ref(ROOT_ALIAS.into(), None, String::new());
-            return Ok(self.file_metadata(id, &root).await?.id);
-        }
-        Ok(id.to_owned())
-    }
-
-    async fn listing_drive_id(
+    // A logical parent may be a shortcut. Never send its ID as a Drive parent.
+    async fn exact_folder(
         &self,
-        folder_id: &str,
+        id: &str,
         context: &ObjectRef,
-    ) -> Result<Option<String>, BackendError> {
-        if !self.shared_drives {
-            return Ok(None);
+        operation: &'static str,
+    ) -> Result<DriveFile, BackendError> {
+        let file = self.file_metadata(id, context).await?;
+        if shortcut_mime(&file.mime_type) {
+            let target = self.shortcut_target(&file, context).await?;
+            self.folder_target(&file, &target, context, operation)
+                .await?;
+            Ok(target)
+        } else {
+            self.check_folder(&file)?;
+            Ok(file)
         }
-        let folder = self.file_metadata(folder_id, context).await?;
-        if folder.mime_type != FOLDER_MIME_TYPE {
-            return Err(invalid_data("Google Drive listing target is not a folder"));
-        }
-        let drive_id = folder
-            .drive_id
-            .filter(|id| actual_id(id))
-            .ok_or_else(|| invalid_data("Google Drive folder has no valid Shared Drive ID"))?;
-        Ok(Some(drive_id))
     }
 
     async fn list_catalog(
@@ -352,43 +394,77 @@ impl GoogleDriveAdapter {
         id: &str,
         context: &ObjectRef,
     ) -> Result<DriveFile, BackendError> {
+        self.move_metadata_for(id, context, "move").await
+    }
+
+    async fn move_metadata_for(
+        &self,
+        id: &str,
+        context: &ObjectRef,
+        operation: &'static str,
+    ) -> Result<DriveFile, BackendError> {
         self.check_file_id(id)?;
         let file = self
             .client
             .move_metadata(id)
             .await
-            .map_err(|err| backend_error(err, context, "move"))?;
+            .map_err(|err| backend_error(err, context, operation))?;
         if !move_id(&file.id) || (id != ROOT_ALIAS && file.id != id) || file.trashed {
             return Err(invalid_data("Google Drive returned invalid move metadata"));
         }
         Ok(file)
     }
 
-    // Missing driveId alone does not establish My Drive membership: a folder might
-    // be shared from another user's My Drive. The exact walk also checks for cycles.
-    async fn check_move_parent(
+    async fn move_parent(
         &self,
-        start: &str,
+        logical_id: &str,
+        context: &ObjectRef,
+    ) -> Result<DriveFile, BackendError> {
+        let file = self.move_metadata(logical_id, context).await?;
+        if shortcut_mime(&file.mime_type) {
+            let target = self
+                .move_metadata(shortcut_target_id(&file)?, context)
+                .await?;
+            self.folder_target(&file, &target, context, "move").await?;
+            Ok(target)
+        } else {
+            Ok(file)
+        }
+    }
+
+    // Walk single-parent folder ancestry to a verified root or common ancestor.
+    // Missing driveId alone does not establish My Drive membership; the walk also checks cycles.
+    async fn check_folder_ancestry(
+        &self,
+        start: DriveFile,
         source: &DriveFile,
         context: &ObjectRef,
         checked: &mut HashSet<String>,
-    ) -> Result<(), BackendError> {
-        let mut id = start.to_owned();
+        operation: &'static str,
+    ) -> Result<String, BackendError> {
+        let start_id = start.id.clone();
+        let mut folder = start;
         let mut chain = HashSet::new();
-        while !checked.contains(&id) {
-            if id == source.id || !chain.insert(id.clone()) {
-                return Err(invalid_data("Google Drive move has a cyclic parent chain"));
-            }
-            let folder = self.move_metadata(&id, context).await?;
+        loop {
             if folder.mime_type != FOLDER_MIME_TYPE || folder.drive_id != source.drive_id {
                 return Err(invalid_data(
-                    "Google Drive move parent is not a folder in the same drive",
+                    "Google Drive parent is not a folder in the same drive",
                 ));
             }
-            id = single_parent(&folder)?.to_owned();
+            if checked.contains(&folder.id) {
+                break;
+            }
+            if folder.id == source.id || !chain.insert(folder.id.clone()) {
+                return Err(invalid_data("Google Drive move has a cyclic parent chain"));
+            }
+            let parent = single_parent(&folder)?;
+            if checked.contains(parent) {
+                break;
+            }
+            folder = self.move_metadata_for(parent, context, operation).await?;
         }
         checked.extend(chain);
-        Ok(())
+        Ok(start_id)
     }
 
     async fn move_siblings(
@@ -446,7 +522,7 @@ impl GoogleDriveAdapter {
     async fn upload_target<'a>(
         &self,
         dst: &'a ObjectRef,
-        parent: &str,
+        folder: &DriveFile,
         name: &str,
         existing_id: Option<&'a str>,
         policy: ConflictResolution,
@@ -454,6 +530,7 @@ impl GoogleDriveAdapter {
         let conflict = || BackendError::Conflict {
             object: dst.clone(),
         };
+        let parent = folder.id.as_str();
         if let Some(id) = existing_id {
             let file = self
                 .client
@@ -473,8 +550,7 @@ impl GoogleDriveAdapter {
             }
         }
 
-        let drive_id = self.listing_drive_id(parent, dst).await?;
-        let drive_id = drive_id.as_deref();
+        let drive_id = folder.drive_id.as_deref();
         if existing_id.is_none()
             && self
                 .named_child(dst, parent, name, drive_id)
@@ -534,51 +610,70 @@ impl BackendAdapter for GoogleDriveAdapter {
         cursor: Option<ListCursor>,
     ) -> Result<ListPage, BackendError> {
         let id = self.object_id(dir)?;
-        let cursor = cursor.as_ref().map(|cursor| cursor.0.as_str());
         if id == SHARED_DRIVE_CATALOG_ROOT_ID {
-            return self.list_catalog(dir, cursor).await;
+            let raw = cursor.as_ref().map(|cursor| cursor.0.as_str());
+            return self.list_catalog(dir, raw).await;
         }
-        let drive_id = self.listing_drive_id(id, dir).await?;
-        let drive_id = drive_id.as_deref();
-        let query = children_query(id);
+        if let Some(cursor) = cursor {
+            let bound = decode_drive_cursor(&cursor.0)?;
+            if bound.logical != id {
+                return Err(invalid_data(
+                    "Google Drive listing cursor does not match folder",
+                ));
+            }
+            // Resolve the current target before any page request so a retargeted
+            // shortcut fails closed without sending the stale page token.
+            let (physical, drive) = if id == ROOT_ALIAS {
+                if bound.physical != ROOT_ALIAS || bound.drive.is_some() {
+                    return Err(invalid_data(
+                        "Google Drive listing cursor does not match folder",
+                    ));
+                }
+                (ROOT_ALIAS.to_owned(), None)
+            } else {
+                let folder = self.exact_folder(id, dir, "list_names").await?;
+                if folder.id != bound.physical || folder.drive_id != bound.drive {
+                    return Err(invalid_data("Google Drive folder changed during listing"));
+                }
+                (folder.id, folder.drive_id)
+            };
+            let query = children_query(&physical);
+            let page = self
+                .client
+                .list_files(Some(&query), Some(&bound.token), drive.as_deref())
+                .await
+                .map_err(|err| backend_error(err, dir, "list_names"))?;
+            if page.incomplete_search {
+                return Err(invalid_data("Google Drive returned an incomplete listing"));
+            }
+            let drive_id = drive.as_deref();
+            let entries = map_drive_children(self, dir, page.files, drive_id)?;
+            return Ok(ListPage {
+                entries,
+                next_cursor: encode_drive_cursor(id, &physical, drive_id, page.next_page_token)?,
+            });
+        }
+        // The My Drive root alias is always a folder and files.list accepts it directly.
+        let (physical, drive) = if id == ROOT_ALIAS {
+            (ROOT_ALIAS.to_owned(), None)
+        } else {
+            let folder = self.exact_folder(id, dir, "list_names").await?;
+            (folder.id, folder.drive_id)
+        };
+        let query = children_query(&physical);
         let page = self
             .client
-            .list_files(Some(&query), cursor, drive_id)
+            .list_files(Some(&query), None, drive.as_deref())
             .await
             .map_err(|err| backend_error(err, dir, "list_names"))?;
         if page.incomplete_search {
             return Err(invalid_data("Google Drive returned an incomplete listing"));
         }
-        let entries = page
-            .files
-            .into_iter()
-            .map(|mut file| {
-                if !actual_id(&file.id)
-                    || drive_id.is_some_and(|id| file.drive_id.as_deref() != Some(id))
-                {
-                    return Err(invalid_data(
-                        "Google Drive listing contains an invalid file or drive ID",
-                    ));
-                }
-                let is_shortcut = shortcut_mime(&file.mime_type);
-                let export = workspace_export(&file.mime_type);
-                let (size, mtime) =
-                    content_metadata(&file, (!is_shortcut).then_some(&file), export.is_some());
-                file.name = listed_name(&file, &file.name).into_owned();
-                let mut name =
-                    self.child_entry(dir, file.id, file.name, file.mime_type == FOLDER_MIME_TYPE);
-                name.is_symlink = is_shortcut;
-                Ok(ListedEntry::WithMeta(EntryWithMeta {
-                    name,
-                    size,
-                    mtime,
-                    ctime: None,
-                }))
-            })
-            .collect::<Result<_, _>>()?;
+        let drive_id = drive.as_deref();
+        let entries = map_drive_children(self, dir, page.files, drive_id)?;
         Ok(ListPage {
             entries,
-            next_cursor: list_cursor(page.next_page_token),
+            next_cursor: encode_drive_cursor(id, &physical, drive_id, page.next_page_token)?,
         })
     }
 
@@ -599,7 +694,19 @@ impl BackendAdapter for GoogleDriveAdapter {
         let is_shortcut = shortcut_mime(&file.mime_type);
         // Stat still describes an existing alias when its content is unavailable.
         let target = if is_shortcut {
-            self.shortcut_target(&file, object).await.ok()
+            match self.shortcut_target(&file, object).await {
+                Ok(target) => {
+                    let valid = if target.mime_type == FOLDER_MIME_TYPE {
+                        self.folder_target(&file, &target, object, "stat")
+                            .await
+                            .is_ok()
+                    } else {
+                        self.check_shortcut_content(&target, object).is_ok()
+                    };
+                    valid.then_some(target)
+                }
+                Err(_) => None,
+            }
         } else {
             None
         };
@@ -612,7 +719,7 @@ impl BackendAdapter for GoogleDriveAdapter {
         let (size, mtime) = content_metadata(&file, content, export.is_some());
         Ok(MetadataResult {
             level: MetadataLevel::L1,
-            is_dir: file.mime_type == FOLDER_MIME_TYPE,
+            is_dir: content.is_some_and(|file| file.mime_type == FOLDER_MIME_TYPE),
             size,
             mtime,
             ctime: None,
@@ -658,7 +765,9 @@ impl BackendAdapter for GoogleDriveAdapter {
         let id = self.object_id(object)?;
         let file = self.file_metadata(id, object).await?;
         let file = if shortcut_mime(&file.mime_type) {
-            self.shortcut_target(&file, object).await?
+            let target = self.shortcut_target(&file, object).await?;
+            self.check_shortcut_content(&target, object)?;
+            target
         } else {
             file
         };
@@ -774,16 +883,17 @@ impl BackendAdapter for GoogleDriveAdapter {
             .parent_stable_id
             .as_ref()
             .ok_or_else(|| invalid_data("Google Drive upload requires an exact parent ID"))?;
-        let parent = self.exact_parent_id(&parent_id.0).await?;
+        let folder = self.exact_folder(&parent_id.0, dst, "write").await?;
+        let parent = folder.id.as_str();
         let (name, existing_id) = self
-            .upload_target(dst, &parent, &name, existing_id, on_conflict)
+            .upload_target(dst, &folder, &name, existing_id, on_conflict)
             .await?;
         let file = self
             .client
-            .upload(&parent, &name, existing_id, reader, length)
+            .upload(parent, &name, existing_id, reader, length)
             .await
             .map_err(|err| backend_error(err, dst, "write"))?;
-        if !matches_child(&file, &parent, &name)
+        if !matches_child(&file, parent, &name)
             || existing_id.is_some_and(|id| file.id != id)
             || !binary_mime(&file.mime_type)
             || file.size.as_deref().and_then(decimal) != Some(length)
@@ -804,12 +914,12 @@ impl BackendAdapter for GoogleDriveAdapter {
     async fn mkdir(&self, parent: &ObjectRef, name: &str) -> Result<ObjectRef, BackendError> {
         let id = self.object_id(parent)?;
         validate_name(name, true)?;
-        let exact_id = self.exact_parent_id(id).await?;
+        let folder = self.exact_folder(id, parent, "mkdir").await?;
+        let exact_id = folder.id.as_str();
         let path_component = drive_path_component(name);
         let display_path = child_display_path(&parent.display_path, &path_component);
-        let drive_id = self.listing_drive_id(&exact_id, parent).await?;
         if let Some(occupied_id) = self
-            .named_child(parent, &exact_id, name, drive_id.as_deref())
+            .named_child(parent, exact_id, name, folder.drive_id.as_deref())
             .await?
         {
             return Err(BackendError::Conflict {
@@ -822,10 +932,10 @@ impl BackendAdapter for GoogleDriveAdapter {
         }
         let file = self
             .client
-            .create_folder(&exact_id, name)
+            .create_folder(exact_id, name)
             .await
             .map_err(|err| backend_error(err, parent, "mkdir"))?;
-        if !matches_child(&file, &exact_id, name) || file.mime_type != FOLDER_MIME_TYPE {
+        if !matches_child(&file, exact_id, name) || file.mime_type != FOLDER_MIME_TYPE {
             return Err(invalid_data(
                 "Google Drive returned invalid folder metadata",
             ));
@@ -934,24 +1044,36 @@ impl BackendAdapter for GoogleDriveAdapter {
         if root.mime_type != FOLDER_MIME_TYPE || root.drive_id != source.drive_id || root.id == id {
             return Err(invalid_data("Google Drive move has an invalid drive root"));
         }
-        let canonical = |parent: &StableId| {
-            if parent.0 == ROOT_ALIAS {
-                root.id.clone()
-            } else {
-                parent.0.clone()
-            }
+        let is_root = |id: &StableId| id.0 == ROOT_ALIAS || id.0 == root.id;
+        let old_parent = if is_root(old) {
+            None
+        } else {
+            Some(self.move_parent(&old.0, src).await?)
         };
-        let (old_id, new_id) = (canonical(old), canonical(new));
+        let old_id = old_parent
+            .as_ref()
+            .map_or(root.id.as_str(), |folder| folder.id.as_str());
         if single_parent(&source)? != old_id {
             return Err(invalid_data(
                 "Google Drive move source is not under its expected parent",
             ));
         }
-        let mut checked = HashSet::from([root.id]);
-        self.check_move_parent(&old_id, &source, src, &mut checked)
-            .await?;
-        self.check_move_parent(&new_id, &source, dst, &mut checked)
-            .await?;
+        let mut checked = HashSet::from([root.id.clone()]);
+        let old_id = if let Some(folder) = old_parent {
+            self.check_folder_ancestry(folder, &source, src, &mut checked, "move")
+                .await?
+        } else {
+            root.id.clone()
+        };
+        let new_id = if old == new {
+            old_id.clone()
+        } else if is_root(new) {
+            root.id
+        } else {
+            let folder = self.move_parent(&new.0, dst).await?;
+            self.check_folder_ancestry(folder, &source, dst, &mut checked, "move")
+                .await?
+        };
         let requested = name.unwrap_or(&source.name);
         // Keep existing Drive names, including slashes, when moving or replaying.
         if name.is_some() && expected_name.is_none() && requested != source.name {
@@ -1078,6 +1200,92 @@ fn list_cursor(token: Option<String>) -> Option<ListCursor> {
     token.filter(|token| !token.is_empty()).map(ListCursor)
 }
 
+/// Opaque pagination cursor for Drive file listings. It binds the logical folder ID
+/// seen by the caller to the resolved physical folder and drive so a retargeted
+/// shortcut cannot reuse a stale page token. The catalog cursor stays a raw token.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DriveFileCursor {
+    #[serde(rename = "l")]
+    logical: String,
+    #[serde(rename = "p")]
+    physical: String,
+    #[serde(rename = "d", default, skip_serializing_if = "Option::is_none")]
+    drive: Option<String>,
+    #[serde(rename = "t")]
+    token: String,
+}
+
+fn encode_drive_cursor(
+    logical: &str,
+    physical: &str,
+    drive: Option<&str>,
+    token: Option<String>,
+) -> Result<Option<ListCursor>, BackendError> {
+    let Some(token) = token.filter(|token| !token.is_empty()) else {
+        return Ok(None);
+    };
+    let cursor = DriveFileCursor {
+        logical: logical.to_owned(),
+        physical: physical.to_owned(),
+        drive: drive.map(str::to_owned),
+        token,
+    };
+    serde_json::to_string(&cursor)
+        .map(ListCursor)
+        .map(Some)
+        .map_err(|_| invalid_data("could not encode Google Drive listing cursor"))
+}
+
+fn decode_drive_cursor(cursor: &str) -> Result<DriveFileCursor, BackendError> {
+    let bound: DriveFileCursor =
+        serde_json::from_str(cursor).map_err(|_| invalid_data("invalid Drive listing cursor"))?;
+    if bound.token.is_empty()
+        || !(bound.logical == ROOT_ALIAS || actual_id(&bound.logical))
+        || !(bound.physical == ROOT_ALIAS || actual_id(&bound.physical))
+        || bound
+            .drive
+            .as_deref()
+            .is_some_and(|drive| !actual_id(drive))
+    {
+        return Err(invalid_data("invalid Drive listing cursor"));
+    }
+    Ok(bound)
+}
+
+fn map_drive_children(
+    adapter: &GoogleDriveAdapter,
+    dir: &ObjectRef,
+    files: Vec<DriveFile>,
+    drive_id: Option<&str>,
+) -> Result<Vec<ListedEntry>, BackendError> {
+    files
+        .into_iter()
+        .map(|mut file| {
+            if !actual_id(&file.id)
+                || drive_id.is_some_and(|id| file.drive_id.as_deref() != Some(id))
+            {
+                return Err(invalid_data(
+                    "Google Drive listing contains an invalid file or drive ID",
+                ));
+            }
+            let is_shortcut = shortcut_mime(&file.mime_type);
+            let export = workspace_export(&file.mime_type);
+            let (size, mtime) =
+                content_metadata(&file, (!is_shortcut).then_some(&file), export.is_some());
+            file.name = listed_name(&file, &file.name).into_owned();
+            let is_dir = display_mime(&file) == Some(FOLDER_MIME_TYPE);
+            let mut name = adapter.child_entry(dir, file.id, file.name, is_dir);
+            name.is_symlink = is_shortcut;
+            Ok(ListedEntry::WithMeta(EntryWithMeta {
+                name,
+                size,
+                mtime,
+                ctime: None,
+            }))
+        })
+        .collect()
+}
+
 fn q_literal(value: &str) -> String {
     format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
 }
@@ -1152,16 +1360,31 @@ fn single_parent(file: &DriveFile) -> Result<&str, BackendError> {
     }
 }
 
-fn listed_name<'a>(file: &DriveFile, name: &'a str) -> std::borrow::Cow<'a, str> {
-    // A shortcut's target MIME hint is for presentation only; never follow it for a move.
-    let mime = if shortcut_mime(&file.mime_type) {
+fn shortcut_target_id(shortcut: &DriveFile) -> Result<&str, BackendError> {
+    if shortcut.trashed {
+        return Err(invalid_data("Google Drive shortcut is trashed"));
+    }
+    shortcut
+        .shortcut_details
+        .as_ref()
+        .and_then(|details| details.target_id.as_deref())
+        .filter(|id| actual_id(id) && !id.chars().any(char::is_whitespace) && *id != shortcut.id)
+        .ok_or_else(|| invalid_data("Google Drive shortcut has no valid target ID"))
+}
+
+fn display_mime(file: &DriveFile) -> Option<&str> {
+    // A shortcut's target MIME hint is for presentation only.
+    if shortcut_mime(&file.mime_type) {
         file.shortcut_details
             .as_ref()
             .and_then(|details| details.target_mime_type.as_deref())
     } else {
-        Some(file.mime_type.as_str())
-    };
-    if let Some((_, suffix)) = mime.and_then(workspace_export) {
+        Some(&file.mime_type)
+    }
+}
+
+fn listed_name<'a>(file: &DriveFile, name: &'a str) -> std::borrow::Cow<'a, str> {
+    if let Some((_, suffix)) = display_mime(file).and_then(workspace_export) {
         if !name
             .rsplit_once('.')
             .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(&suffix[1..]))

@@ -723,8 +723,8 @@ fn load_pane_directory(
                 let path = target.display_path();
                 let (cached_entries, recent_complete_snapshot) = match &target {
                     DirectoryTarget::Object(object) => (
-                        runtime.cached_entries_for_key(&object.key, show_hidden),
-                        runtime.has_recent_complete_directory_snapshot(&object.key),
+                        runtime.cached_entries_for_object(object, show_hidden),
+                        runtime.has_recent_complete_directory_snapshot_for_object(object),
                     ),
                     DirectoryTarget::Path(path) => {
                         (runtime.cached_directory_entries(path, show_hidden), false)

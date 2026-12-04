@@ -24,10 +24,12 @@ const FILES_URL: &str = "https://www.googleapis.com/drive/v3/files";
 const LIST_FIELDS: &str =
     "id,name,mimeType,size,modifiedTime,driveId,shortcutDetails(targetMimeType)";
 const FILE_FIELDS: &str =
-    "id,name,mimeType,size,modifiedTime,driveId,trashed,capabilities(canDownload),shortcutDetails(targetId)";
+    "id,name,mimeType,parents,size,modifiedTime,driveId,trashed,capabilities(canDownload),shortcutDetails(targetId)";
 const SUPPORTS_ALL_DRIVES: (&str, &str) = ("supportsAllDrives", "true");
 const MOVE_FIELDS: &str =
     "id,name,mimeType,parents,driveId,trashed,shortcutDetails(targetMimeType)";
+const MOVE_METADATA_FIELDS: &str =
+    "id,name,mimeType,parents,driveId,trashed,shortcutDetails(targetMimeType,targetId)";
 const WRITE_FIELDS: &str = "id,name,mimeType,size,parents,trashed";
 const FOLDER_MIME_TYPE: &str = "application/vnd.google-apps.folder";
 const SHORTCUT_MIME_TYPE: &str = "application/vnd.google-apps.shortcut";
@@ -80,7 +82,7 @@ pub struct DrivePage {
     pub next_page_token: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DriveFile {
     pub id: String,
@@ -97,14 +99,14 @@ pub struct DriveFile {
     trashed: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DriveShortcutDetails {
     target_id: Option<String>,
     target_mime_type: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DriveFileCapabilities {
     can_download: Option<bool>,
@@ -403,7 +405,7 @@ impl DriveClient {
         self.json(
             self.http
                 .get(self.file_url(file_id, false)?)
-                .query(&[("fields", MOVE_FIELDS), SUPPORTS_ALL_DRIVES]),
+                .query(&[("fields", MOVE_METADATA_FIELDS), SUPPORTS_ALL_DRIVES]),
         )
         .await
     }

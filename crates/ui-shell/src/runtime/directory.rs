@@ -5,6 +5,10 @@ use tokio::task::JoinSet;
 
 const STAT_OBJECT_CONCURRENCY: usize = 16;
 
+fn drive_child_path_prefix(path: &str) -> String {
+    format!("{}/", path.trim_end_matches('/'))
+}
+
 /// `/Users/me` -> `/`, `Users`, `me`; `C:\\Users` -> `C:`, `Users` (the drive and its root are
 /// one crumb).
 impl AppRuntime {
@@ -32,6 +36,15 @@ impl AppRuntime {
         key: &ObjectKey,
         show_hidden: bool,
     ) -> Vec<iris_core_domain::types::list::ListEntry> {
+        self.cached_entries_for_key_with_prefix(key, show_hidden, None)
+    }
+
+    fn cached_entries_for_key_with_prefix(
+        &self,
+        key: &ObjectKey,
+        show_hidden: bool,
+        path_prefix: Option<&str>,
+    ) -> Vec<iris_core_domain::types::list::ListEntry> {
         let ObjectKey {
             backend_id,
             stable_id: dir_stable_id,
@@ -47,6 +60,7 @@ impl AppRuntime {
         cached
             .into_iter()
             .filter(|entry| show_hidden || !entry.name.starts_with('.'))
+            .filter(|entry| path_prefix.is_none_or(|prefix| entry.display_path.starts_with(prefix)))
             .map(|entry| iris_core_domain::types::list::ListEntry {
                 object_ref: ObjectRef {
                     local_path_is_lossy: entry.local_path_is_lossy,
@@ -556,14 +570,15 @@ impl AppRuntime {
         limit: Option<usize>,
         guidance: &BackendErrorGuidance,
     ) -> Result<Vec<iris_core_domain::types::list::ListEntry>, String> {
-        self.list_directory_object(
-            object,
-            show_hidden,
-            limit,
-            guidance,
-            EmptyListingCache::Allow,
-        )
-        .await
+        // A folder-shortcut snapshot cannot establish that the alias still opens;
+        // ordinary Drive folders keep the empty-hint fast path.
+        let empty_cache = if self.drive_directory_needs_revalidation(object) {
+            EmptyListingCache::Bypass
+        } else {
+            EmptyListingCache::Allow
+        };
+        self.list_directory_object(object, show_hidden, limit, guidance, empty_cache)
+            .await
     }
 
     pub(super) async fn list_directory_object(
@@ -985,6 +1000,86 @@ impl AppRuntime {
                 .snapshot_at
                 .elapsed()
                 .is_ok_and(|age| age <= DIRECTORY_SNAPSHOT_FAST_PATH_TTL)
+    }
+
+    /// A Drive folder shortcut is identified by its exact parent snapshot row
+    /// (`is_symlink && is_dir`). Unknown routes revalidate rather than trust a snapshot.
+    pub(crate) fn drive_directory_needs_revalidation(&self, object: &ObjectRef) -> bool {
+        if !is_google_drive_backend_id(&object.key.backend_id) {
+            return false;
+        }
+        let Some(parent) = object.parent_stable_id.as_ref() else {
+            return false;
+        };
+        let entries = self
+            .catalog
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get_snapshot_entries(&object.key.backend_id.0, &parent.0)
+            .ok()
+            .flatten();
+        let Some(entries) = entries else {
+            return true;
+        };
+        entries
+            .iter()
+            .find(|entry| {
+                entry.stable_id == object.key.stable_id.0
+                    && entry.display_path == object.display_path
+            })
+            .is_none_or(|entry| entry.is_symlink && entry.is_dir)
+    }
+
+    /// A physical Drive folder keeps one snapshot per stable ID, but that folder can
+    /// appear under several logical paths through different shortcut aliases. Only
+    /// rows stored under the current logical prefix may be reused.
+    fn drive_snapshot_prefix_matches(&self, object: &ObjectRef) -> bool {
+        let prefix = drive_child_path_prefix(&object.display_path);
+        self.catalog
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get_snapshot_entries(&object.key.backend_id.0, &object.key.stable_id.0)
+            .ok()
+            .flatten()
+            .is_some_and(|entries| {
+                entries
+                    .iter()
+                    .all(|entry| entry.display_path.starts_with(&prefix))
+            })
+    }
+
+    /// Narrow Drive fast path: ordinary folders reuse a recent snapshot only when
+    /// its rows still live under the current logical path, while folder shortcuts
+    /// always revalidate so a retargeted or trashed target cannot hide behind cache.
+    pub(crate) fn has_recent_complete_directory_snapshot_for_object(
+        &self,
+        object: &ObjectRef,
+    ) -> bool {
+        if !self.has_recent_complete_directory_snapshot(&object.key) {
+            return false;
+        }
+        if !is_google_drive_backend_id(&object.key.backend_id) {
+            return true;
+        }
+        if self.drive_directory_needs_revalidation(object) {
+            return false;
+        }
+        self.drive_snapshot_prefix_matches(object)
+    }
+
+    /// Narrow Drive head cache: never show a shortcut's stale target contents, and
+    /// never show rows stored under a different logical prefix for a physical folder.
+    pub(crate) fn cached_entries_for_object(
+        &self,
+        object: &ObjectRef,
+        show_hidden: bool,
+    ) -> Vec<iris_core_domain::types::list::ListEntry> {
+        let is_drive = is_google_drive_backend_id(&object.key.backend_id);
+        if is_drive && self.drive_directory_needs_revalidation(object) {
+            return Vec::new();
+        }
+        let prefix = is_drive.then(|| drive_child_path_prefix(&object.display_path));
+        self.cached_entries_for_key_with_prefix(&object.key, show_hidden, prefix.as_deref())
     }
 
     pub(super) fn rebind_local_display_path_prefix(
@@ -1451,6 +1546,294 @@ mod tests {
             .upsert_snapshot(&snapshot)
             .expect("age snapshot");
         assert!(!runtime.has_recent_complete_directory_snapshot(&key));
+    }
+
+    #[test]
+    fn drive_ordinary_snapshot_fast_path_reuses_matching_prefix() {
+        use iris_catalog::repository::CachedDirectoryEntry;
+
+        let runtime = AppRuntime::initialize();
+        let backend_id = BackendId("google-drive:test".to_string());
+        let folder = StableId("folder-id".to_string());
+        let empty = StableId("empty-id".to_string());
+        let parent_row = |stable_id: &str, path: &str, name: &str| CachedDirectoryEntry {
+            local_path_is_lossy: false,
+            stable_id: stable_id.to_string(),
+            display_path: path.to_string(),
+            name: name.to_string(),
+            is_dir: true,
+            metadata_level: MetadataLevel::L1,
+            size: None,
+            mtime: None,
+            ctime: None,
+            is_symlink: false,
+            symlink_target: None,
+            is_inaccessible: false,
+        };
+        let root_rows = [
+            parent_row("folder-id", "/Drive/Folder", "Folder"),
+            parent_row("empty-id", "/Drive/Empty", "Empty"),
+        ];
+        let generation = runtime
+            .catalog
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .begin_snapshot_generation(&backend_id.0, "root")
+            .expect("begin root snapshot");
+        runtime
+            .catalog
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .append_snapshot_entries(&backend_id.0, "root", generation, &root_rows)
+            .expect("append root folders");
+        runtime
+            .catalog
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .complete_snapshot_generation(&backend_id.0, "root", generation)
+            .expect("complete root snapshot");
+        let folder_object = ObjectRef {
+            key: ObjectKey {
+                backend_id: backend_id.clone(),
+                stable_id: folder.clone(),
+            },
+            parent_stable_id: Some(StableId("root".to_string())),
+            display_path: "/Drive/Folder".to_string(),
+            local_path_is_lossy: false,
+        };
+        let child = CachedDirectoryEntry {
+            local_path_is_lossy: false,
+            stable_id: "child-id".to_string(),
+            display_path: "/Drive/Folder/Child.txt".to_string(),
+            name: "Child.txt".to_string(),
+            is_dir: false,
+            metadata_level: MetadataLevel::L1,
+            size: Some(1),
+            mtime: None,
+            ctime: None,
+            is_symlink: false,
+            symlink_target: None,
+            is_inaccessible: false,
+        };
+        let generation = runtime
+            .catalog
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .begin_snapshot_generation(&backend_id.0, &folder.0)
+            .expect("begin folder snapshot");
+        runtime
+            .catalog
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .append_snapshot_entries(&backend_id.0, &folder.0, generation, &[child])
+            .expect("append folder child");
+        runtime
+            .catalog
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .complete_snapshot_generation(&backend_id.0, &folder.0, generation)
+            .expect("complete folder snapshot");
+        assert!(!runtime.drive_directory_needs_revalidation(&folder_object));
+        assert!(runtime.has_recent_complete_directory_snapshot_for_object(&folder_object));
+        let cached = runtime.cached_entries_for_object(&folder_object, true);
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].name, "Child.txt");
+
+        // An ordinary empty folder keeps the fast path: no rows to mismatch and no
+        // alias to force revalidation.
+        let empty_object = ObjectRef {
+            key: ObjectKey {
+                backend_id: backend_id.clone(),
+                stable_id: empty.clone(),
+            },
+            parent_stable_id: Some(StableId("root".to_string())),
+            display_path: "/Drive/Empty".to_string(),
+            local_path_is_lossy: false,
+        };
+        let generation = runtime
+            .catalog
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .begin_snapshot_generation(&backend_id.0, &empty.0)
+            .expect("begin empty snapshot");
+        runtime
+            .catalog
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .complete_snapshot_generation(&backend_id.0, &empty.0, generation)
+            .expect("complete empty snapshot");
+        assert!(!runtime.drive_directory_needs_revalidation(&empty_object));
+        assert!(runtime.has_recent_complete_directory_snapshot_for_object(&empty_object));
+        assert!(runtime
+            .cached_entries_for_object(&empty_object, true)
+            .is_empty());
+    }
+
+    #[test]
+    fn drive_shortcut_alias_bypasses_stale_snapshot_and_prefix_mismatch_revalidates() {
+        use iris_catalog::repository::CachedDirectoryEntry;
+
+        let runtime = AppRuntime::initialize();
+        let backend_id = BackendId("google-drive:test".to_string());
+        // The parent snapshot holds the exact alias row (`is_symlink && is_dir`).
+        let alias_row = CachedDirectoryEntry {
+            local_path_is_lossy: false,
+            stable_id: "alias-id".to_string(),
+            display_path: "/Drive/Alias".to_string(),
+            name: "Alias".to_string(),
+            is_dir: true,
+            metadata_level: MetadataLevel::L1,
+            size: None,
+            mtime: None,
+            ctime: None,
+            is_symlink: true,
+            symlink_target: None,
+            is_inaccessible: false,
+        };
+        let physical_row = CachedDirectoryEntry {
+            local_path_is_lossy: false,
+            stable_id: "physical-id".to_string(),
+            display_path: "/Drive/Folder".to_string(),
+            name: "Folder".to_string(),
+            is_dir: true,
+            metadata_level: MetadataLevel::L1,
+            size: None,
+            mtime: None,
+            ctime: None,
+            is_symlink: false,
+            symlink_target: None,
+            is_inaccessible: false,
+        };
+        let generation = runtime
+            .catalog
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .begin_snapshot_generation(&backend_id.0, "root")
+            .expect("begin parent snapshot");
+        runtime
+            .catalog
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .append_snapshot_entries(
+                &backend_id.0,
+                "root",
+                generation,
+                &[alias_row, physical_row],
+            )
+            .expect("append parent rows");
+        runtime
+            .catalog
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .complete_snapshot_generation(&backend_id.0, "root", generation)
+            .expect("complete parent snapshot");
+        // The alias target contents are stale as soon as the shortcut retargets.
+        let stale_child = CachedDirectoryEntry {
+            local_path_is_lossy: false,
+            stable_id: "child-id".to_string(),
+            display_path: "/Drive/Alias/Child.txt".to_string(),
+            name: "Child.txt".to_string(),
+            is_dir: false,
+            metadata_level: MetadataLevel::L1,
+            size: Some(1),
+            mtime: None,
+            ctime: None,
+            is_symlink: false,
+            symlink_target: None,
+            is_inaccessible: false,
+        };
+        let generation = runtime
+            .catalog
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .begin_snapshot_generation(&backend_id.0, "alias-id")
+            .expect("begin alias snapshot");
+        runtime
+            .catalog
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .append_snapshot_entries(&backend_id.0, "alias-id", generation, &[stale_child])
+            .expect("append stale child");
+        runtime
+            .catalog
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .complete_snapshot_generation(&backend_id.0, "alias-id", generation)
+            .expect("complete alias snapshot");
+        let alias_object = ObjectRef {
+            key: ObjectKey {
+                backend_id: backend_id.clone(),
+                stable_id: StableId("alias-id".to_string()),
+            },
+            parent_stable_id: Some(StableId("root".to_string())),
+            display_path: "/Drive/Alias".to_string(),
+            local_path_is_lossy: false,
+        };
+        assert!(runtime.drive_directory_needs_revalidation(&alias_object));
+        assert!(!runtime.has_recent_complete_directory_snapshot_for_object(&alias_object));
+        assert!(runtime
+            .cached_entries_for_object(&alias_object, true)
+            .is_empty());
+
+        // A physical folder reached through another alias must not reuse rows stored
+        // under a different logical prefix.
+        let mismatched_child = CachedDirectoryEntry {
+            local_path_is_lossy: false,
+            stable_id: "other-child".to_string(),
+            display_path: "/Drive/Other/Child.txt".to_string(),
+            name: "Child.txt".to_string(),
+            is_dir: false,
+            metadata_level: MetadataLevel::L1,
+            size: Some(1),
+            mtime: None,
+            ctime: None,
+            is_symlink: false,
+            symlink_target: None,
+            is_inaccessible: false,
+        };
+        let generation = runtime
+            .catalog
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .begin_snapshot_generation(&backend_id.0, "physical-id")
+            .expect("begin physical snapshot");
+        runtime
+            .catalog
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .append_snapshot_entries(
+                &backend_id.0,
+                "physical-id",
+                generation,
+                &[mismatched_child],
+            )
+            .expect("append mismatched child");
+        runtime
+            .catalog
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .complete_snapshot_generation(&backend_id.0, "physical-id", generation)
+            .expect("complete physical snapshot");
+        let physical_object = ObjectRef {
+            key: ObjectKey {
+                backend_id: backend_id.clone(),
+                stable_id: StableId("physical-id".to_string()),
+            },
+            parent_stable_id: Some(StableId("root".to_string())),
+            display_path: "/Drive/Folder".to_string(),
+            local_path_is_lossy: false,
+        };
+        assert!(!runtime.drive_directory_needs_revalidation(&physical_object));
+        assert!(!runtime.has_recent_complete_directory_snapshot_for_object(&physical_object));
+        assert!(runtime
+            .cached_entries_for_object(&physical_object, true)
+            .is_empty());
+        assert!(!runtime
+            .known_remote_paths
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&backend_id)
+            .is_some_and(|paths| paths.paths().any(|path| path == "/Drive/Other/Child.txt")));
     }
 
     #[test]

@@ -449,7 +449,7 @@ async fn gets_metadata_downloads_binary_and_exports_requested_mime() {
         assert_eq!(length, Some(6));
         assert_eq!(collect(stream).await, b"<svg/>");
     }, async {
-        let socket = accept(&listener, path, &[("fields", "id,name,mimeType,size,modifiedTime,driveId,trashed,capabilities(canDownload),shortcutDetails(targetId)"), ALL_DRIVES]).await;
+        let socket = accept(&listener, path, &[("fields", "id,name,mimeType,parents,size,modifiedTime,driveId,trashed,capabilities(canDownload),shortcutDetails(targetId)"), ALL_DRIVES]).await;
         reply(socket, 200, br#"{"id":"one/%?#","name":"test.bin","mimeType":"application/octet-stream","size":"257","modifiedTime":"2026-01-01T00:00:00Z","driveId":"shared-1"}"#).await;
         let socket = accept(&listener, path, &MEDIA_QUERY).await;
         reply(socket, 200, &binary).await;
@@ -848,6 +848,16 @@ async fn serve_folder_metadata(listener: &TcpListener, id: &str, metadata: serde
     reply_json(socket, 200, metadata).await;
 }
 
+async fn ordinary_folder(listener: &TcpListener, id: &str) {
+    let mut url = Url::parse("http://localhost/drive/v3/files").unwrap();
+    url.path_segments_mut().unwrap().push(id);
+    shortcut_metadata(listener, url.path(), folder_metadata(id)).await;
+}
+
+fn folder_metadata(id: &str) -> serde_json::Value {
+    serde_json::json!({"id": id, "name": "Physical folder", "mimeType": FOLDER, "trashed": false})
+}
+
 #[tokio::test]
 async fn adapter_validates_my_drive_root_and_resolves_its_alias() {
     let (adapter, listener) = adapter_loopback().await;
@@ -886,7 +896,11 @@ async fn adapter_lists_escaped_parent_pages_using_drive_ids_not_names() {
         async {
             let first = adapter.list_names(&dir, None).await.unwrap();
             assert!(first.entries.is_empty());
-            assert_eq!(first.next_cursor.as_ref().unwrap().0, cursor);
+            let bound = first.next_cursor.as_ref().unwrap().0.clone();
+            let decoded: serde_json::Value = serde_json::from_str(&bound).unwrap();
+            assert_eq!(decoded["t"], cursor);
+            assert_eq!(decoded["l"], dir.key.stable_id.0);
+            assert_eq!(decoded["p"], dir.key.stable_id.0);
             let last = adapter.list_names(&dir, first.next_cursor).await.unwrap();
             assert!(last.next_cursor.is_none());
             let [
@@ -934,8 +948,10 @@ async fn adapter_lists_escaped_parent_pages_using_drive_ids_not_names() {
         },
         async {
             let query = [("fields", PAGE_FIELDS), ("pageSize", "1000"), ALL_DRIVES, ("q", q), ("pageToken", cursor)];
+            ordinary_folder(&listener, &dir.key.stable_id.0).await;
             let socket = accept(&listener, FILES_PATH, &query[..4]).await;
             reply(socket, 200, br#"{"files":[],"nextPageToken":"next+/=&%"}"#).await;
+            ordinary_folder(&listener, &dir.key.stable_id.0).await;
             let socket = accept(&listener, FILES_PATH, &query).await;
             reply(socket, 200, br#"{"files":[{"id":"file-id","name":"Sales/EMEA","mimeType":"application/octet-stream","size":"42"},{"id":"folder-id","name":"Sales%2FEMEA","mimeType":"application/vnd.google-apps.folder"},{"id":"normal-id","name":"Projects","mimeType":"application/octet-stream","size":"7"}]}"#).await;
         },
@@ -1400,13 +1416,25 @@ async fn shortcut_metadata(listener: &TcpListener, path: &str, payload: serde_js
     reply_json(accept(listener, path, &METADATA_QUERY).await, 200, payload).await;
 }
 
+async fn parent_metadata(listener: &TcpListener, id: &str, payload: serde_json::Value) {
+    let socket = accept(
+        listener,
+        &format!("{FILES_PATH}/{id}"),
+        &[("fields", MOVE_METADATA_FIELDS), ALL_DRIVES],
+    )
+    .await;
+    reply_json(socket, 200, payload).await;
+}
+
 #[tokio::test]
-async fn shortcut_listing_needs_only_the_page_request() {
+async fn shortcut_siblings_use_only_listing_hints() {
     use serde_json::json;
     let (adapter, listener) = adapter_loopback().await;
     let parent = object("parent-id", "folder");
     let (page, ()) = bounded(
         adapter.list_names(&parent, None),
+        async {
+        ordinary_folder(&listener, "parent-id").await;
         children(
             &listener,
             "'parent-id' in parents and trashed = false",
@@ -1419,7 +1447,8 @@ async fn shortcut_listing_needs_only_the_page_request() {
                  "shortcutDetails": {"targetId": "folder-target", "targetMimeType": FOLDER_MIME_TYPE}},
                 {"id": "broken-alias", "name": "Broken", "mimeType": SHORTCUT_MIME_TYPE},
             ]}),
-        ),
+        ).await;
+        },
     )
     .await;
     no_connection(&listener);
@@ -1435,10 +1464,327 @@ async fn shortcut_listing_needs_only_the_page_request() {
             panic!("expected shortcut row");
         };
         assert!(row.name.is_symlink);
-        assert!(!row.name.is_dir);
+        assert_eq!(row.name.is_dir, id == "folder-alias");
         assert_eq!(row.name.name, name);
         assert_eq!(row.name.object_ref.display_path, path);
         assert_eq!(row.name.object_ref.key.stable_id.0, id);
+    }
+}
+
+#[tokio::test]
+async fn folder_shortcut_browsing_uses_the_physical_folder_and_keeps_logical_children() {
+    use serde_json::json;
+    for drive in [None, Some("team")] {
+        let (adapter, listener, alias) = if drive.is_some() {
+            let (adapter, listener) = catalog_loopback().await;
+            (
+                adapter,
+                listener,
+                catalog_object("alias-id", "Team/Alias%2FDocs"),
+            )
+        } else {
+            let (adapter, listener) = adapter_loopback().await;
+            (
+                adapter,
+                listener,
+                object("alias-id", "My Drive/Alias%2FDocs"),
+            )
+        };
+        let (page, ()) = bounded(
+            async {
+                let stat = adapter.stat(&alias).await.unwrap();
+                assert!(stat.is_dir);
+                assert_eq!(stat.content_type.as_deref(), Some(FOLDER));
+                assert_eq!(
+                    adapter.get_stable_id(&alias).await.unwrap(),
+                    alias.key.stable_id
+                );
+                adapter.list_names(&alias, None).await.unwrap()
+            },
+            async {
+                // Metadata has no MIME hint: only the current target controls stat and navigation.
+                let mut shortcut = shortcut();
+                let mut folder = folder_metadata("target-id");
+                let mut child = file("child-id", "Child/Name", BINARY_MIME, "target-id");
+                for file in [&mut shortcut, &mut folder, &mut child] {
+                    file["driveId"] = json!(drive);
+                }
+                if drive.is_none() {
+                    shortcut["parents"] = json!(["canonical-root"]);
+                    folder["parents"] = json!(["canonical-root"]);
+                }
+                for _ in 0..2 {
+                    shortcut_metadata(&listener, SHORTCUT_PATH, shortcut.clone()).await;
+                    shortcut_metadata(&listener, SHORTCUT_TARGET_PATH, folder.clone()).await;
+                    if drive.is_none() {
+                        parent_metadata(
+                            &listener,
+                            "root",
+                            json!({"id": "canonical-root", "name": "My Drive", "mimeType": FOLDER}),
+                        )
+                        .await;
+                    }
+                }
+                children_in_corpus(
+                    &listener,
+                    "'target-id' in parents and trashed = false",
+                    None,
+                    drive,
+                    json!({"files": [child]}),
+                )
+                .await;
+            },
+        )
+        .await;
+        let child = &page.entries[0].name().object_ref;
+        assert_eq!(child.key.stable_id.0, "child-id");
+        assert_eq!(child.parent_stable_id.as_ref(), Some(&alias.key.stable_id));
+        assert_eq!(
+            child.display_path,
+            format!("{}/Child%2FName", alias.display_path)
+        );
+        no_connection(&listener);
+    }
+}
+
+#[tokio::test]
+async fn folder_shortcut_rejects_my_drive_routes_outside_the_same_canonical_root() {
+    use serde_json::json;
+    for foreign_route in ["target", "shortcut"] {
+        let (adapter, listener) = adapter_loopback().await;
+        let alias = object("alias-id", "Alias");
+        let alias_parent = if foreign_route == "shortcut" {
+            "foreign-root"
+        } else {
+            "canonical-root"
+        };
+        let target_parent = if foreign_route == "target" {
+            "foreign-root"
+        } else {
+            "canonical-root"
+        };
+        let shortcut = json!({
+            "id": "alias-id", "name": "Alias", "mimeType": SHORTCUT_MIME_TYPE,
+            "parents": [alias_parent],
+            "shortcutDetails": {"targetId": "target-id", "targetMimeType": FOLDER}
+        });
+        let target = json!({
+            "id": "target-id", "name": "Shared folder", "mimeType": FOLDER,
+            "parents": [target_parent]
+        });
+        let (result, ()) = bounded(adapter.list_names(&alias, None), async {
+            shortcut_metadata(&listener, SHORTCUT_PATH, shortcut.clone()).await;
+            shortcut_metadata(&listener, SHORTCUT_TARGET_PATH, target.clone()).await;
+            parent_metadata(
+                &listener,
+                "root",
+                json!({"id": "canonical-root", "name": "My Drive", "mimeType": FOLDER}),
+            )
+            .await;
+            parent_metadata(&listener, "foreign-root", folder_metadata("foreign-root")).await;
+        })
+        .await;
+        assert!(
+            matches!(result, Err(BackendError::Internal(_))),
+            "{foreign_route}"
+        );
+        no_connection(&listener);
+    }
+}
+
+#[tokio::test]
+async fn folder_shortcut_rejects_cyclic_my_drive_parent_chains() {
+    use serde_json::json;
+    let (adapter, listener) = adapter_loopback().await;
+    let alias = object("alias-id", "Alias");
+    let shortcut = json!({
+        "id": "alias-id", "name": "Alias", "mimeType": SHORTCUT_MIME_TYPE,
+        "parents": ["canonical-root"],
+        "shortcutDetails": {"targetId": "target-id", "targetMimeType": FOLDER}
+    });
+    let target = json!({
+        "id": "target-id", "name": "Shared folder", "mimeType": FOLDER,
+        "parents": ["ancestor-id"]
+    });
+    let (result, ()) = bounded(adapter.list_names(&alias, None), async {
+        shortcut_metadata(&listener, SHORTCUT_PATH, shortcut).await;
+        shortcut_metadata(&listener, SHORTCUT_TARGET_PATH, target.clone()).await;
+        parent_metadata(
+            &listener,
+            "root",
+            json!({"id": "canonical-root", "name": "My Drive", "mimeType": FOLDER}),
+        )
+        .await;
+        parent_metadata(
+            &listener,
+            "ancestor-id",
+            json!({
+                "id": "ancestor-id", "name": "Ancestor", "mimeType": FOLDER,
+                "parents": ["target-id"]
+            }),
+        )
+        .await;
+        parent_metadata(&listener, "target-id", target).await;
+    })
+    .await;
+    assert!(matches!(result, Err(BackendError::Internal(_))));
+    no_connection(&listener);
+}
+
+#[tokio::test]
+async fn folder_shortcut_pagination_rejects_retarget_without_second_list() {
+    use serde_json::json;
+    let (adapter, listener) = adapter_loopback().await;
+    let alias = object("alias-id", "Alias");
+    let first_shortcut = json!({
+        "id": "alias-id", "name": "Alias", "mimeType": SHORTCUT_MIME_TYPE,
+        "parents": ["canonical-root"],
+        "shortcutDetails": {"targetId": "target-id", "targetMimeType": FOLDER}
+    });
+    let first_target = json!({
+        "id": "target-id", "name": "Physical", "mimeType": FOLDER,
+        "parents": ["canonical-root"]
+    });
+    let (first, ()) = bounded(adapter.list_names(&alias, None), async {
+        shortcut_metadata(&listener, SHORTCUT_PATH, first_shortcut.clone()).await;
+        shortcut_metadata(&listener, SHORTCUT_TARGET_PATH, first_target.clone()).await;
+        parent_metadata(
+            &listener,
+            "root",
+            json!({"id": "canonical-root", "name": "My Drive", "mimeType": FOLDER}),
+        )
+        .await;
+        children(
+            &listener,
+            "'target-id' in parents and trashed = false",
+            None,
+            json!({
+                "files": [{"id": "child-id", "name": "Child", "mimeType": BINARY_MIME}],
+                "nextPageToken": "page-2"
+            }),
+        )
+        .await;
+    })
+    .await;
+    let first = first.unwrap();
+    assert_eq!(first.entries.len(), 1);
+    let cursor = first.next_cursor.unwrap();
+    let decoded: serde_json::Value = serde_json::from_str(&cursor.0).unwrap();
+    assert_eq!(decoded["l"], "alias-id");
+    assert_eq!(decoded["p"], "target-id");
+    assert_eq!(decoded["t"], "page-2");
+    // The alias retargets between pages. Continuation must fail closed after fresh
+    // resolution and must not send the stale page token as a second list request.
+    let retargeted_shortcut = json!({
+        "id": "alias-id", "name": "Alias", "mimeType": SHORTCUT_MIME_TYPE,
+        "parents": ["canonical-root"],
+        "shortcutDetails": {"targetId": "other-id", "targetMimeType": FOLDER}
+    });
+    let retargeted_target = json!({
+        "id": "other-id", "name": "Other", "mimeType": FOLDER,
+        "parents": ["canonical-root"]
+    });
+    let (second, ()) = bounded(adapter.list_names(&alias, Some(cursor)), async {
+        shortcut_metadata(&listener, SHORTCUT_PATH, retargeted_shortcut.clone()).await;
+        shortcut_metadata(
+            &listener,
+            "/drive/v3/files/other-id",
+            retargeted_target.clone(),
+        )
+        .await;
+        parent_metadata(
+            &listener,
+            "root",
+            json!({"id": "canonical-root", "name": "My Drive", "mimeType": FOLDER}),
+        )
+        .await;
+    })
+    .await;
+    assert!(matches!(second, Err(BackendError::Internal(_))));
+    no_connection(&listener);
+}
+
+#[tokio::test]
+async fn folder_shortcut_navigation_and_stat_reject_unverified_targets() {
+    use serde_json::json;
+    for case in [
+        "wrong-alias",
+        "trashed-alias",
+        "missing-target-id",
+        "403",
+        "404",
+        "wrong-target",
+        "trashed-target",
+        "nested",
+        "stale-hint",
+        "cross-drive",
+        "other-team",
+        "incomplete",
+    ] {
+        let shared = case == "other-team";
+        let (adapter, listener, alias) = if shared {
+            let (adapter, listener) = catalog_loopback().await;
+            (adapter, listener, catalog_object("alias-id", "Team/Alias"))
+        } else {
+            let (adapter, listener) = adapter_loopback().await;
+            (adapter, listener, object("alias-id", "Alias"))
+        };
+        let mut shortcut = shortcut();
+        shortcut["shortcutDetails"]["targetMimeType"] = json!(FOLDER);
+        if shared {
+            shortcut["driveId"] = json!("team");
+        } else {
+            shortcut["parents"] = json!(["canonical-root"]);
+        }
+        let mut folder = folder_metadata("target-id");
+        folder["parents"] = json!(["canonical-root"]);
+        match case {
+            "wrong-alias" => shortcut["id"] = json!("different-alias"),
+            "trashed-alias" => shortcut["trashed"] = json!(true),
+            "missing-target-id" => shortcut["shortcutDetails"]["targetId"] = json!(null),
+            "wrong-target" => folder["id"] = json!("different-target"),
+            "trashed-target" => folder["trashed"] = json!(true),
+            "nested" => {
+                folder["mimeType"] = json!(SHORTCUT_MIME_TYPE);
+                folder["shortcutDetails"] = json!({"targetId": "never-follow"});
+            }
+            "stale-hint" => folder["mimeType"] = json!(BINARY_MIME),
+            "cross-drive" | "other-team" => folder["driveId"] = json!("different-team"),
+            _ => {}
+        }
+        bounded(async {
+            assert!(adapter.list_names(&alias, None).await.is_err(), "{case}");
+            let meta = adapter.stat(&alias).await;
+            if case == "wrong-alias" {
+                assert!(meta.is_err());
+            } else {
+                assert_eq!(meta.unwrap().is_dir, case == "incomplete", "{case}");
+            }
+        }, async {
+            for navigation in [true, false] {
+                shortcut_metadata(&listener, SHORTCUT_PATH, shortcut.clone()).await;
+                match case {
+                    "wrong-alias" | "trashed-alias" | "missing-target-id" => continue,
+                    "403" | "404" => {
+                        let socket = accept(&listener, SHORTCUT_TARGET_PATH, &METADATA_QUERY).await;
+                        reply_json(socket, case.parse().unwrap(), json!({})).await;
+                    }
+                    _ => shortcut_metadata(&listener, SHORTCUT_TARGET_PATH, folder.clone()).await,
+                }
+                if case == "incomplete" {
+                    parent_metadata(
+                        &listener,
+                        "root",
+                        json!({"id": "canonical-root", "name": "My Drive", "mimeType": FOLDER}),
+                    )
+                    .await;
+                }
+                if navigation && case == "incomplete" {
+                    children(&listener, "'target-id' in parents and trashed = false", None, json!({"incompleteSearch": true, "files": [file("partial-id", "Partial", BINARY_MIME, "target-id")]})).await;
+                }
+            }
+        }).await;
+        no_connection(&listener);
     }
 }
 
@@ -1486,6 +1832,7 @@ async fn shortcut_stat_and_reads_use_current_target_but_trash_uses_the_alias() {
             adapter.delete(alias, DeleteMode::Trash).await.unwrap();
         },
         async {
+            ordinary_folder(&listener, "parent-id").await;
             // The listing hint is stale; stat and read must still see the binary target.
             let mut listed = shortcut();
             listed["shortcutDetails"] = serde_json::json!({"targetMimeType": DRAWING_MIME});
@@ -1723,6 +2070,7 @@ async fn workspace_listing_and_exports_share_format_and_exact_drive_id() {
             }
         },
         async {
+            ordinary_folder(&listener, "parent-id").await;
             let files: Vec<_> = cases.iter().map(|(id, name, mime, _, _)| {
             serde_json::json!({"id": id, "name": name, "mimeType": mime, "size": "123456789"})
         }).collect();
@@ -2086,6 +2434,7 @@ async fn creates_binary_with_exact_parent_and_streams_multiple_chunks() {
                 writer.shutdown().await.unwrap();
             };
             let server = async {
+                ordinary_folder(&listener, parent).await;
                 children(
                     &listener,
                     query,
@@ -2153,6 +2502,61 @@ async fn creates_binary_with_exact_parent_and_streams_multiple_chunks() {
 }
 
 #[tokio::test]
+async fn uploads_to_folder_shortcut_parent_using_the_exact_target_folder_id() {
+    let (adapter, listener) = adapter_loopback().await;
+    let mut alias = shortcut();
+    alias["shortcutDetails"]["targetId"] = "target-id".into();
+    alias["shortcutDetails"]["targetMimeType"] = FOLDER.into();
+    alias["parents"] = serde_json::json!(["canonical-root"]);
+    let mut target = folder_metadata("target-id");
+    target["parents"] = serde_json::json!(["canonical-root"]);
+    let dst = pending("alias-id", "Alias/new.bin");
+    let (result, ()) = bounded(
+        adapter.write_object(&dst, vec![7], ConflictResolution::Fail),
+        async {
+            shortcut_metadata(&listener, SHORTCUT_PATH, alias.clone()).await;
+            shortcut_metadata(&listener, SHORTCUT_TARGET_PATH, target.clone()).await;
+            parent_metadata(
+                &listener,
+                "root",
+                serde_json::json!({"id": "canonical-root", "name": "My Drive", "mimeType": FOLDER}),
+            )
+            .await;
+            children(
+                &listener,
+                "'target-id' in parents and trashed = false and name = 'new.bin'",
+                None,
+                serde_json::json!({"files": []}),
+            )
+            .await;
+            let socket = initiation(
+                &listener,
+                None,
+                BINARY_MIME,
+                1,
+                serde_json::json!({"name": "new.bin", "parents": ["target-id"]}),
+            )
+            .await;
+            start_session(socket, &listener, UPLOAD_PATH).await;
+            let socket = chunk(
+                &listener,
+                UPLOAD_PATH,
+                BINARY_MIME,
+                Some("bytes 0-0/1"),
+                &[7],
+            )
+            .await;
+            let mut created = file("new-id", "new.bin", BINARY_MIME, "target-id");
+            created["size"] = serde_json::json!("1");
+            reply_json(socket, 201, created).await;
+        },
+    )
+    .await;
+    assert!(result.is_ok());
+    no_connection(&listener);
+}
+
+#[tokio::test]
 async fn creates_zero_byte_file_with_literal_percent_escape_in_its_name() {
     let (adapter, listener) = adapter_loopback().await;
     // The slash spelling decodes before create validation; it cannot create the percent name.
@@ -2168,6 +2572,7 @@ async fn creates_zero_byte_file_with_literal_percent_escape_in_its_name() {
     let (result, ()) = bounded(
         adapter.write_object(&dst, Vec::new(), ConflictResolution::Fail),
         async {
+            ordinary_folder(&listener, "parent-id").await;
             children(&listener, query, None, serde_json::json!({"files": []})).await;
             let socket = initiation(
                 &listener,
@@ -2243,6 +2648,7 @@ async fn overwrites_escaped_drive_names_only_when_the_exact_id_has_the_expected_
         let (result, ()) = bounded(
             adapter.write_object(&dst, Vec::new(), ConflictResolution::Overwrite),
             async {
+                ordinary_folder(&listener, "parent-id").await;
                 let socket = accept(&listener, &route, &WRITE_QUERY).await;
                 reply_json(socket, 200, file(id, other_name, BINARY_MIME, "parent-id")).await;
             },
@@ -2254,6 +2660,7 @@ async fn overwrites_escaped_drive_names_only_when_the_exact_id_has_the_expected_
         let (result, ()) = bounded(
             adapter.write_object(&dst, Vec::new(), ConflictResolution::Overwrite),
             async {
+                ordinary_folder(&listener, "parent-id").await;
                 let mut metadata = file(id, name, BINARY_MIME, "parent-id");
                 metadata["size"] = serde_json::json!("0");
                 let socket = accept(&listener, &route, &WRITE_QUERY).await;
@@ -2295,6 +2702,7 @@ async fn refuses_stale_exact_targets_and_nonbinary_overwrite() {
         let (result, ()) = bounded(
             adapter.write_object(&dst, vec![], ConflictResolution::Overwrite),
             async {
+                ordinary_folder(&listener, "parent-id").await;
                 let socket = accept(&listener, MEDIA_PATH, &WRITE_QUERY).await;
                 reply_json(socket, 200, metadata).await;
             },
@@ -2321,6 +2729,7 @@ async fn pending_conflicts_never_replace_by_name_and_rename_uses_a_free_candidat
         ConflictResolution::Overwrite,
     ] {
         let (result, ()) = bounded(adapter.write_object(&dst, Vec::new(), policy), async {
+            ordinary_folder(&listener, "parent-id").await;
             children(
                 &listener,
                 STANDARD_Q,
@@ -2334,6 +2743,7 @@ async fn pending_conflicts_never_replace_by_name_and_rename_uses_a_free_candidat
         no_connection(&listener);
     }
     let (result, ()) = bounded(adapter.write_object(&dst, vec![7], ConflictResolution::Rename), async {
+        ordinary_folder(&listener, "parent-id").await;
         children(&listener, STANDARD_Q, None, serde_json::json!({"files": [occupied]})).await;
         children(&listener, "'parent-id' in parents and trashed = false and name = 'sample (1).bin'", None,
             serde_json::json!({"files": [file("other", "sample (1).bin", FOLDER, "parent-id")]})).await;
@@ -2359,6 +2769,7 @@ async fn does_not_mutate_after_an_incomplete_ambiguous_or_cyclic_listing() {
         serde_json::json!({"nextPageToken": "next"}),
     ] {
         let (result, ()) = bounded(adapter.write_object(&dst, Vec::new(), ConflictResolution::Rename), async {
+            ordinary_folder(&listener, "parent-id").await;
             children(&listener, STANDARD_Q, None, serde_json::json!({"files": [file("first", "sample.bin", BINARY_MIME, "parent-id")], "nextPageToken": "next"})).await;
             children(&listener, STANDARD_Q, Some("next"), second_page).await;
         }).await;
@@ -2368,12 +2779,25 @@ async fn does_not_mutate_after_an_incomplete_ambiguous_or_cyclic_listing() {
 }
 
 #[tokio::test]
-async fn creates_folder_with_metadata_only_and_checks_returned_identity() {
+async fn creates_folder_under_shortcut_and_checks_returned_identity() {
     let (adapter, listener) = adapter_loopback().await;
-    let parent = object("parent-id", "display/parent");
+    let parent = object("alias-id", "display/parent");
     let name = "new/folder%";
     for id in ["new-id", "root", "parent-id"] {
         let (result, ()) = bounded(adapter.mkdir(&parent, name), async {
+            let mut alias = shortcut();
+            alias["shortcutDetails"]["targetId"] = "parent-id".into();
+            alias["parents"] = serde_json::json!(["canonical-root"]);
+            let mut target = folder_metadata("parent-id");
+            target["parents"] = serde_json::json!(["canonical-root"]);
+            shortcut_metadata(&listener, SHORTCUT_PATH, alias.clone()).await;
+            shortcut_metadata(&listener, "/drive/v3/files/parent-id", target.clone()).await;
+            parent_metadata(
+                &listener,
+                "root",
+                serde_json::json!({"id": "canonical-root", "name": "My Drive", "mimeType": FOLDER}),
+            )
+            .await;
             children(
                 &listener,
                 "'parent-id' in parents and trashed = false and name = 'new/folder%'",
@@ -2656,6 +3080,7 @@ async fn validates_binary_result_metadata_and_does_not_request_native_mime() {
         let (result, ()) = bounded(
             adapter.write_object(&dst, vec![1], ConflictResolution::Fail),
             async {
+                ordinary_folder(&listener, "parent-id").await;
                 children(
                     &listener,
                     "'parent-id' in parents and trashed = false and name = 'sample.gdoc'",
@@ -2698,7 +3123,12 @@ mod moves {
     const SRC: &str = "/drive/v3/files/source-id";
 
     async fn metadata(listener: &TcpListener, id: &str, response: Value) {
-        let socket = accept(listener, &format!("{FILES_PATH}/{id}"), &META).await;
+        let socket = accept(
+            listener,
+            &format!("{FILES_PATH}/{id}"),
+            &[("fields", MOVE_METADATA_FIELDS), ALL_DRIVES],
+        )
+        .await;
         reply_json(socket, 200, response).await;
     }
 
@@ -2781,6 +3211,78 @@ mod moves {
             }
             no_connection(&listener);
         }
+    }
+
+    #[tokio::test]
+    async fn moves_a_child_from_a_folder_shortcut_using_its_physical_parent_id() {
+        let (adapter, listener) = adapter_loopback().await;
+        let src = destination("source-id", "alias-id", "Alias/File.bin");
+        let dst = ObjectRef {
+            parent_stable_id: Some(StableId("root".into())),
+            display_path: "File.bin".into(),
+            ..src.clone()
+        };
+        let (result, ()) = bounded(
+            adapter.move_with_identity(&src, &dst, ExactMoveOptions::default()),
+            async {
+                metadata(
+                    &listener,
+                    "source-id",
+                    file("source-id", "File.bin", BINARY_MIME, "target-id"),
+                )
+                .await;
+                metadata(
+                    &listener,
+                    "root",
+                    json!({"id": "canonical-root", "name": "My Drive", "mimeType": FOLDER_MIME_TYPE}),
+                )
+                .await;
+                let mut alias = file("alias-id", "Alias", SHORTCUT_MIME_TYPE, "canonical-root");
+                alias["shortcutDetails"] = json!({
+                    "targetId": "target-id",
+                    "targetMimeType": FOLDER_MIME_TYPE
+                });
+                metadata(&listener, "alias-id", alias.clone()).await;
+                let target = file("target-id", "Target", FOLDER_MIME_TYPE, "canonical-root");
+                metadata(&listener, "target-id", target.clone()).await;
+                metadata(
+                    &listener,
+                    "root",
+                    json!({"id": "canonical-root", "name": "My Drive", "mimeType": FOLDER_MIME_TYPE}),
+                )
+                .await;
+                listing(&listener, "canonical-root", None, None, json!({"files": []})).await;
+                let (socket, url, headers) = request(&listener, "PATCH", TOKEN).await;
+                assert_target(
+                    &url,
+                    SRC,
+                    &[
+                        META[0],
+                        META[1],
+                        ("addParents", "canonical-root"),
+                        ("removeParents", "target-id"),
+                    ],
+                );
+                let socket = request_json(socket, &headers, json!({})).await;
+                reply_json(
+                    socket,
+                    200,
+                    file("source-id", "File.bin", BINARY_MIME, "canonical-root"),
+                )
+                .await;
+            },
+        )
+        .await;
+        let receipt = result.unwrap().unwrap();
+        assert_eq!(
+            receipt.before.object.parent_stable_id,
+            Some(StableId("alias-id".into()))
+        );
+        assert_eq!(
+            receipt.after.object.parent_stable_id,
+            Some(StableId("root".into()))
+        );
+        no_connection(&listener);
     }
 
     #[tokio::test]

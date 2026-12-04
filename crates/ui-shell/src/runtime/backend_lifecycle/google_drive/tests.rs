@@ -920,6 +920,45 @@ impl DriveRelayFixture {
         );
     }
 
+    async fn get_folder_shortcut(&self, shortcut: &serde_json::Value, target: &serde_json::Value) {
+        let mut shortcut = shortcut.clone();
+        let mut target = target.clone();
+        let my_drive = shortcut["driveId"].is_null() && target["driveId"].is_null();
+        if my_drive {
+            if shortcut.get("parents").is_none() {
+                shortcut["parents"] = serde_json::json!(["canonical-root"]);
+            }
+            if target.get("parents").is_none() {
+                target["parents"] = serde_json::json!(["canonical-root"]);
+            }
+        }
+        let needs_ancestry = my_drive
+            && shortcut["mimeType"] == "application/vnd.google-apps.shortcut"
+            && target["mimeType"] == "application/vnd.google-apps.folder"
+            && shortcut["shortcutDetails"]["targetId"] == target["id"]
+            && !shortcut["trashed"].as_bool().unwrap_or(false)
+            && !target["trashed"].as_bool().unwrap_or(false);
+        let reads = 1;
+        for _ in 0..reads {
+            for file in [&shortcut, &target] {
+                let id = file["id"].as_str().unwrap();
+                self.get(&format!("{DRIVE_FILES}/{id}"), &file.to_string())
+                    .await;
+            }
+        }
+        if needs_ancestry {
+            self.get(
+                &format!("{DRIVE_FILES}/root"),
+                &serde_json::json!({
+                    "id": "canonical-root", "name": "My Drive",
+                    "mimeType": "application/vnd.google-apps.folder"
+                })
+                .to_string(),
+            )
+            .await;
+        }
+    }
+
     async fn transfer(
         &self,
         job: u64,
@@ -1242,7 +1281,7 @@ async fn copy_drive_export(is_shortcut: bool) {
 }
 
 #[tokio::test]
-async fn directory_copy_does_not_alias_a_slash_named_drive_child() {
+async fn directory_copy_into_a_folder_shortcut_preserves_escaped_child_names() {
     tokio::time::timeout(StdDuration::from_secs(5), async {
         let drive = DriveRelayFixture::new().await;
         let source_dir = drive._temp.path().join("Folder");
@@ -1256,6 +1295,10 @@ async fn directory_copy_does_not_alias_a_slash_named_drive_child() {
         let folder = serde_json::json!({
             "id": "folder-id", "name": "Folder", "mimeType": "application/vnd.google-apps.folder",
         });
+        let shortcut = serde_json::json!({
+            "id": "folder-alias", "name": "Folder", "mimeType": "application/vnd.google-apps.shortcut",
+            "shortcutDetails": {"targetId": "folder-id", "targetMimeType": "application/vnd.google-apps.folder"}
+        });
         let slash = serde_json::json!({
             "id": "slash-id", "name": "Sales/EMEA", "mimeType": "application/octet-stream",
             "parents": ["folder-id"], "size": "1",
@@ -1267,18 +1310,25 @@ async fn directory_copy_does_not_alias_a_slash_named_drive_child() {
         let list = |path: String, files: serde_json::Value| {
             let drive = &drive;
             let guidance = &guidance;
+            let shortcut = &shortcut;
+            let folder = &folder;
             async move {
                 let listing = serde_json::json!({"files": files}).to_string();
                 let (entries, ()) = tokio::join!(
                     drive
                         .runtime
                         .read_directory_entries(&path, true, None, guidance),
-                    drive.get(DRIVE_FILES, &listing),
+                    async {
+                        if path != drive.root {
+                            drive.get_folder_shortcut(shortcut, folder).await;
+                        }
+                        drive.get(DRIVE_FILES, &listing).await;
+                    },
                 );
                 entries.unwrap()
             }
         };
-        list(drive.root.clone(), serde_json::json!([&folder])).await;
+        list(drive.root.clone(), serde_json::json!([&shortcut])).await;
         let directory_string = directory.to_string_lossy().into_owned();
         let [slash_entry] = list(directory_string.clone(), serde_json::json!([&slash]))
             .await
@@ -1337,9 +1387,8 @@ async fn directory_copy_does_not_alias_a_slash_named_drive_child() {
                 0
             ),
             async {
-                let folder = folder.to_string();
-                for _ in 0..2 {
-                    drive.get("/drive/v3/files/folder-id", &folder).await;
+                for _ in 0..3 {
+                    drive.get_folder_shortcut(&shortcut, &folder).await;
                 }
                 drive.get(DRIVE_FILES, r#"{"files":[]}"#).await;
                 let session = format!("{DRIVE_UPLOAD}?upload_id=synthetic");
@@ -1490,7 +1539,10 @@ async fn create_folder_with_slash_lists_one_encoded_component_and_undo_trashes_e
         let nonempty = json!({"files": [DriveRelayFixture::file_metadata(0)]}).to_string();
         let (undo, ()) = tokio::join!(
             runtime.trash_empty_drive_folder(&created, &guidance),
-            drive.get(DRIVE_FILES, &nonempty),
+            async {
+                drive.get("/drive/v3/files/slash-id", &metadata("slash-id", name, false).to_string()).await;
+                drive.get(DRIVE_FILES, &nonempty).await;
+            },
         );
         assert!(undo.unwrap_err().contains("not empty"));
         let serve_trash = async |id: &str| {
@@ -1498,6 +1550,7 @@ async fn create_folder_with_slash_lists_one_encoded_component_and_undo_trashes_e
             assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(), json!({"trashed": true}));
         };
         let (undo, ()) = tokio::join!(runtime.trash_empty_drive_folder(&created, &guidance), async {
+            drive.get("/drive/v3/files/slash-id", &metadata("slash-id", name, false).to_string()).await;
             drive.get(DRIVE_FILES, r#"{"files":[]}"#).await;
             serve_trash("slash-id").await;
         });
@@ -1663,12 +1716,12 @@ async fn exact_drive_rename_move_and_replay_preserve_the_alias_id_and_encoded_na
     use serde_json::{json, Value};
     const ALIAS: &str = "/drive/v3/files/alias-id";
     const ROOT: &str = "/drive/v3/files/root";
-    const DEST: &str = "/drive/v3/files/folder-id";
     const FOLDER: &str = "application/vnd.google-apps.folder";
     let drive = DriveRelayFixture::new().await;
     let guidance = drive.runtime.backend_error_guidance();
     let root = json!({"id":"canonical-root", "name":"My Drive", "mimeType": FOLDER});
     let folder = json!({"id":"folder-id", "name":"Destination", "mimeType": FOLDER, "parents":["canonical-root"]});
+    let destination_shortcut = json!({"id":"folder-alias", "name":"Destination", "mimeType":"application/vnd.google-apps.shortcut", "parents":["canonical-root"], "shortcutDetails":{"targetId":"folder-id", "targetMimeType":FOLDER}});
     let alias = |name: &str, parent: &str| {
         json!({
             "id":"alias-id", "name": name, "mimeType":"application/vnd.google-apps.shortcut",
@@ -1676,21 +1729,36 @@ async fn exact_drive_rename_move_and_replay_preserve_the_alias_id_and_encoded_na
         })
     };
     let listener = &drive.listener;
-    let patch = |body: Value, response: Value| async move {
-        let got = drive_exchange(
-            listener,
-            "PATCH",
-            ALIAS,
-            "",
-            response.to_string().as_bytes(),
-        )
-        .await;
-        assert_eq!(serde_json::from_slice::<Value>(&got).unwrap(), body);
+    let patch = |body: Value, response: Value, old_parent: Option<&str>| {
+        let mut url = reqwest::Url::parse(&format!("http://localhost{ALIAS}")).unwrap();
+        url.query_pairs_mut()
+            .append_pair(
+                "fields",
+                "id,name,mimeType,parents,driveId,trashed,shortcutDetails(targetMimeType)",
+            )
+            .append_pair("supportsAllDrives", "true");
+        if let Some(old_parent) = old_parent {
+            url.query_pairs_mut()
+                .append_pair("addParents", response["parents"][0].as_str().unwrap())
+                .append_pair("removeParents", old_parent);
+        }
+        async move {
+            let route = format!("{ALIAS}?{}", url.query().unwrap());
+            let got = drive_exchange(
+                listener,
+                "PATCH",
+                &route,
+                "",
+                response.to_string().as_bytes(),
+            )
+            .await;
+            assert_eq!(serde_json::from_slice::<Value>(&got).unwrap(), body);
+        }
     };
     tokio::time::timeout(StdDuration::from_secs(5), async {
         let (listed, ()) = tokio::join!(
             drive.runtime.read_directory_entries(&drive.root, true, None, &guidance),
-            async { drive.get(DRIVE_FILES, &json!({"files":[alias("Old/Name", "canonical-root"), folder]}).to_string()).await },
+            async { drive.get(DRIVE_FILES, &json!({"files":[alias("Old/Name", "canonical-root"), destination_shortcut]}).to_string()).await },
         );
         let listed = listed.unwrap();
         let source = &listed.iter().find(|entry| entry.is_symlink).unwrap().object_ref;
@@ -1698,8 +1766,8 @@ async fn exact_drive_rename_move_and_replay_preserve_the_alias_id_and_encoded_na
         let (renamed, ()) = tokio::join!(drive.runtime.rename_object(source, "100% new", &guidance), async {
             drive.get(ALIAS, &alias("Old/Name", "canonical-root").to_string()).await;
             drive.get(ROOT, &root.to_string()).await;
-            drive.get(DRIVE_FILES, &json!({"files":[alias("Old/Name", "canonical-root"), folder]}).to_string()).await;
-            patch(json!({"name":"100% new"}), alias("100% new", "canonical-root")).await;
+            drive.get(DRIVE_FILES, &json!({"files":[alias("Old/Name", "canonical-root"), destination_shortcut]}).to_string()).await;
+            patch(json!({"name":"100% new"}), alias("100% new", "canonical-root"), None).await;
         });
         let renamed = renamed.unwrap().unwrap();
         assert_eq!(renamed.after.object.key, source.key);
@@ -1708,7 +1776,7 @@ async fn exact_drive_rename_move_and_replay_preserve_the_alias_id_and_encoded_na
         assert_eq!(renamed.after.name, "100% new");
         let (refreshed, ()) = tokio::join!(
             drive.runtime.read_directory_entries(&drive.root, true, None, &guidance),
-            async { drive.get(DRIVE_FILES, &json!({"files":[alias("100% new", "canonical-root"), folder]}).to_string()).await },
+            async { drive.get(DRIVE_FILES, &json!({"files":[alias("100% new", "canonical-root"), destination_shortcut]}).to_string()).await },
         );
         assert!(refreshed.unwrap().iter().any(|entry| {
             entry.object_ref.key == renamed.after.object.key
@@ -1726,7 +1794,7 @@ async fn exact_drive_rename_move_and_replay_preserve_the_alias_id_and_encoded_na
             async {
                 drive.get(ALIAS, &alias("100% new", "canonical-root").to_string()).await;
                 drive.get(ROOT, &root.to_string()).await;
-                drive.get(DEST, &folder.to_string()).await;
+                drive.get_folder_shortcut(&destination_shortcut, &folder).await;
                 drive.get(DRIVE_FILES, &json!({"files":[{"id":"occupied", "name":"100% new.svg", "mimeType":"text/plain", "parents":["folder-id"]}]}).to_string()).await;
             }
         );
@@ -1736,16 +1804,16 @@ async fn exact_drive_rename_move_and_replay_preserve_the_alias_id_and_encoded_na
             async {
                 drive.get(ALIAS, &alias("100% new", "canonical-root").to_string()).await;
                 drive.get(ROOT, &root.to_string()).await;
-                drive.get(DEST, &folder.to_string()).await;
+                drive.get_folder_shortcut(&destination_shortcut, &folder).await;
                 drive.get(DRIVE_FILES, "{\"files\":[]}").await;
-                patch(json!({}), alias("100% new", "folder-id")).await;
+                patch(json!({}), alias("100% new", "folder-id"), Some("canonical-root")).await;
             }
         );
         let outcome = outcome.unwrap();
         assert!(outcome.applied && outcome.undoable);
         let receipt = outcome.exact_move.unwrap();
         assert_eq!(receipt.after.object.key, source.key);
-        assert_eq!(receipt.after.object.parent_stable_id, Some(StableId("folder-id".into())));
+        assert_eq!(receipt.after.object.parent_stable_id, Some(StableId("folder-alias".into())));
         assert_eq!(outcome.installed_path.as_deref(), destination.to_str());
         for (from, to, previous, next) in [
             (&receipt.after, &receipt.before, "folder-id", "canonical-root"),
@@ -1754,9 +1822,9 @@ async fn exact_drive_rename_move_and_replay_preserve_the_alias_id_and_encoded_na
             let (result, ()) = tokio::join!(drive.runtime.replay_exact_drive_move(from, to, &guidance), async {
                 drive.get(ALIAS, &alias("100% new", previous).to_string()).await;
                 drive.get(ROOT, &root.to_string()).await;
-                drive.get(DEST, &folder.to_string()).await;
+                drive.get_folder_shortcut(&destination_shortcut, &folder).await;
                 drive.get(DRIVE_FILES, "{\"files\":[]}").await;
-                patch(json!({}), alias("100% new", next)).await;
+                patch(json!({}), alias("100% new", next), Some(previous)).await;
             });
             result.unwrap();
         }
@@ -1771,9 +1839,73 @@ async fn exact_drive_rename_move_and_replay_preserve_the_alias_id_and_encoded_na
         let (result, ()) = tokio::join!(drive.runtime.replay_exact_drive_move(&renamed.after, &renamed.before, &guidance), async {
             drive.get(ALIAS, &alias("100% new", "canonical-root").to_string()).await;
             drive.get(ROOT, &root.to_string()).await;
-            drive.get(DRIVE_FILES, &json!({"files":[alias("100% new", "canonical-root"), folder]}).to_string()).await;
-            patch(json!({"name":"Old/Name"}), alias("Old/Name", "canonical-root")).await;
+            drive.get(DRIVE_FILES, &json!({"files":[alias("100% new", "canonical-root"), destination_shortcut]}).to_string()).await;
+            patch(json!({"name":"Old/Name"}), alias("Old/Name", "canonical-root"), None).await;
         });
         result.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn pane_opens_a_folder_shortcut_by_alias_and_revalidates_an_empty_listing() {
+    use crate::messages::{Message, PaneMessage};
+    use crate::state::{AppState, DirectoryTarget};
+    use serde_json::json;
+    tokio::time::timeout(StdDuration::from_secs(5), async {
+        const FOLDER: &str = "application/vnd.google-apps.folder";
+        let drive = DriveRelayFixture::new().await;
+        let runtime = &drive.runtime;
+        let guidance = runtime.backend_error_guidance();
+        let mut alias = json!({
+            "id":"shortcut-id", "name":"Team/Docs", "mimeType":"application/vnd.google-apps.shortcut",
+            "shortcutDetails": {"targetMimeType": FOLDER},
+        });
+        let listing = json!({"files": [&alias]}).to_string();
+        alias["shortcutDetails"] = json!({"targetId": "physical-id"});
+        let mut folder = json!({"id":"physical-id", "name":"Different name", "mimeType": FOLDER});
+        let (listed, ()) = tokio::join!(
+            runtime.read_directory_entries(&drive.root, true, None, &guidance),
+            drive.get(DRIVE_FILES, &listing),
+        );
+        let [entry] = listed.unwrap().try_into().expect("one shortcut row");
+        assert!(entry.is_dir && entry.is_symlink);
+        let object = entry.object_ref.clone();
+        assert_eq!(object.key.stable_id.0, "shortcut-id");
+        assert_eq!(object.display_path, format!("{}/Team%2FDocs", drive.root));
+        let mut state = AppState::default();
+        state.pane_mut(0).replace_entries(vec![entry]);
+        let _task = crate::update::update(&mut state, Message::Pane(0, PaneMessage::NavigateTo(0)));
+        let DirectoryTarget::Object(target) = state.pane(0).directory_target() else {
+            panic!("opening a Drive folder must use its exact object reference");
+        };
+        assert_eq!(target.key, object.key);
+        assert_eq!(target.display_path, object.display_path);
+        assert_eq!(target.parent_stable_id, object.parent_stable_id);
+        let (children, ()) = tokio::join!(
+            runtime.read_directory_object(&target, true, None, &guidance),
+            async {
+                drive.get_folder_shortcut(&alias, &folder).await;
+                drive.get(DRIVE_FILES, r#"{"files": [{"id":"child-id","name":"Example.txt","mimeType":"text/plain"}]}"#).await;
+            },
+        );
+        let [child] = children.unwrap().try_into().expect("one target child");
+        assert_eq!(child.object_ref.key.stable_id.0, "child-id");
+        assert_eq!(child.object_ref.parent_stable_id.as_ref(), Some(&target.key.stable_id));
+        assert_eq!(child.object_ref.display_path, format!("{}/Example.txt", target.display_path));
+        let (empty, ()) = tokio::join!(
+            runtime.read_directory_object(&target, true, None, &guidance),
+            async {
+                drive.get_folder_shortcut(&alias, &folder).await;
+                drive.get(DRIVE_FILES, r#"{"files":[]}"#).await;
+            },
+        );
+        assert!(empty.unwrap().is_empty());
+        // Reopening with a recent empty snapshot must still check the now-trashed target.
+        folder["trashed"] = json!(true);
+        let (stale, ()) = tokio::join!(
+            runtime.read_directory_object(&target, true, None, &guidance),
+            drive.get_folder_shortcut(&alias, &folder),
+        );
+        assert!(stale.is_err());
     }).await.unwrap();
 }
