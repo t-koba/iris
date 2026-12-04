@@ -882,7 +882,7 @@ async fn directory_move_rolls_back_new_drive_children_after_later_overwrite_fail
 }
 
 #[tokio::test]
-async fn directory_copy_rolls_back_empty_created_drive_folder_by_exact_id() {
+async fn directory_copy_preserves_empty_created_drive_folder_during_rollback() {
     let fixture = Fixture::new();
     let source = fixture.ordered_source_directory(&[("a-fail.bin", AFTER)]);
     let destination = virtual_root_path(&fixture.target.key.backend_id).join("new-folder");
@@ -914,10 +914,89 @@ async fn directory_copy_rolls_back_empty_created_drive_folder_by_exact_id() {
         error.message().contains("synthetic create failure"),
         "{error:?}"
     );
+    assert!(
+        error
+            .message()
+            .contains("cannot safely trash created Drive directory"),
+        "{error:?}"
+    );
     let drive = lock(&fixture.drive.0);
-    assert_eq!(drive.trashed_ids, [StableId("created-folder-id".into())]);
-    assert!(drive.created_folder.is_none());
+    assert!(drive.trashed_ids.is_empty());
+    assert!(drive.created_folder.is_some());
     assert!(drive.created_files.is_empty());
+    fixture.runtime.cancel_job(&job_id);
+}
+
+#[tokio::test]
+async fn directory_copy_preserves_late_child_added_after_empty_rollback_probe() {
+    use crate::runtime::transfer_driver::tests::{
+        install_directory_child_pause, install_drive_folder_rollback_pause,
+    };
+
+    let fixture = Fixture::new();
+    let source = fixture.ordered_source_directory(&[("a-owned.bin", AFTER), ("b-gone.bin", AFTER)]);
+    let destination = virtual_root_path(&fixture.target.key.backend_id).join("new-folder");
+    let job_id = JobId(9_101_011);
+    fixture
+        .runtime
+        .job_manager
+        .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
+    let child_pause = install_directory_child_pause(&job_id);
+    let mut transfer = tokio::spawn(Arc::clone(&fixture.runtime).apply_pending_item(
+        job_id.clone(),
+        0,
+        PendingFileItem {
+            source,
+            destination_path: destination.to_string_lossy().into_owned(),
+            installed_path: None,
+            undoable: false,
+        },
+        false,
+        ConflictResolution::Fail,
+        0,
+    ));
+    tokio::select! {
+        () = child_pause.entered.notified() => {}
+        result = &mut transfer => panic!("transfer did not reach its first child: {result:?}"),
+    }
+
+    let rollback_pause = {
+        let mut drive = lock(&fixture.drive.0);
+        drive.source_children.remove(1);
+        install_drive_folder_rollback_pause(&job_id)
+    };
+    child_pause.release.notify_one();
+    tokio::select! {
+        () = rollback_pause.entered.notified() => {}
+        result = &mut transfer => panic!("transfer did not reach Drive folder rollback: {result:?}"),
+    }
+
+    let late_child = {
+        let mut late = fixture.target.clone();
+        late.key.stable_id = StableId("late-child-id".into());
+        late.display_path = "new-folder/late.bin".into();
+        late.parent_stable_id = Some(StableId("created-folder-id".into()));
+        lock(&fixture.drive.0).created_files.push(File {
+            object: late.clone(),
+            bytes: RACED.to_vec(),
+        });
+        late
+    };
+    rollback_pause.release.notify_one();
+    let error = transfer.await.unwrap().unwrap_err();
+
+    assert!(
+        error
+            .message()
+            .contains("cannot safely trash created Drive directory"),
+        "{error:?}"
+    );
+    let drive = lock(&fixture.drive.0);
+    assert_eq!(drive.trashed_ids, [StableId("created-id-1".into())]);
+    assert!(drive.created_folder.is_some());
+    assert_eq!(drive.created_files.len(), 1);
+    assert_ref(&drive.created_files[0].object, &late_child);
+    assert_eq!(drive.created_files[0].bytes, RACED);
     fixture.runtime.cancel_job(&job_id);
 }
 

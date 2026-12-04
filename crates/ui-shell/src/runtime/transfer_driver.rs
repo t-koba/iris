@@ -1370,30 +1370,38 @@ impl AppRuntime {
                 .filter(|entry| entry.is_directory == is_directory)
             {
                 if is_directory {
-                    match directory_is_empty(destination.adapter.as_ref(), &entry.object).await {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            failures.push(format!(
-                                "created Drive directory was not empty during rollback: {}",
-                                entry.object.display_path
-                            ));
-                            failed_objects.push(CreatedDriveObject {
-                                object: entry.object.clone(),
-                                is_directory: true,
-                            });
-                            continue;
-                        }
-                        Err(error) => {
-                            failures.push(format!(
-                                "could not establish Drive directory emptiness: {error}"
-                            ));
-                            failed_objects.push(CreatedDriveObject {
-                                object: entry.object.clone(),
-                                is_directory: true,
-                            });
-                            continue;
-                        }
+                    let empty =
+                        directory_is_empty(destination.adapter.as_ref(), &entry.object).await;
+                    if matches!(empty, Ok(true)) {
+                        #[cfg(test)]
+                        tests::pause_admission(
+                            context.job_id,
+                            tests::AdmissionStage::BeforeDriveFolderRollbackTrash,
+                        )
+                        .await;
                     }
+                    let failure = match empty {
+                        // Drive Trash recursively affects descendants, and its current adapter
+                        // has no conditional empty-only operation. An empty listing is not a
+                        // safe authorization to trash the folder after a concurrent create.
+                        Ok(true) => format!(
+                            "cannot safely trash created Drive directory without an atomic empty-only operation: {}",
+                            entry.object.display_path
+                        ),
+                        Ok(false) => format!(
+                            "created Drive directory was not empty during rollback: {}",
+                            entry.object.display_path
+                        ),
+                        Err(error) => {
+                            format!("could not establish Drive directory emptiness: {error}")
+                        }
+                    };
+                    failures.push(failure);
+                    failed_objects.push(CreatedDriveObject {
+                        object: entry.object.clone(),
+                        is_directory: true,
+                    });
+                    continue;
                 }
                 if let Err(error) = destination
                     .adapter
@@ -1941,6 +1949,7 @@ pub(crate) mod tests {
         AfterDestinationResolution,
         BeforeDirectoryChild,
         BeforeDriveMoveCleanup,
+        BeforeDriveFolderRollbackTrash,
     }
 
     pub(crate) struct AdmissionHook {
@@ -1979,6 +1988,10 @@ pub(crate) mod tests {
 
     pub(crate) fn install_drive_move_cleanup_pause(job_id: &JobId) -> Arc<AdmissionHook> {
         AdmissionHook::install(job_id, AdmissionStage::BeforeDriveMoveCleanup)
+    }
+
+    pub(crate) fn install_drive_folder_rollback_pause(job_id: &JobId) -> Arc<AdmissionHook> {
+        AdmissionHook::install(job_id, AdmissionStage::BeforeDriveFolderRollbackTrash)
     }
 
     pub(crate) fn remove_pause_hook(job_id: &JobId) {
