@@ -244,7 +244,7 @@ pub(crate) async fn copy_chunked_to_multipart(
             .await?
     };
 
-    let remote_parts = match retry_backend_operation(
+    let remote_parts = match retry_interruptible_probe(
         &retry.policy,
         retry.pause_rx.clone(),
         retry.cancel_token.clone(),
@@ -260,17 +260,23 @@ pub(crate) async fn copy_chunked_to_multipart(
             // through to a fresh upload with the requested conflict policy;
             // an unverifiable destination fails closed
             // with the original error so a move never deletes the source.
-            match verified_destination_match(src_backend, &src, dst_backend, dst, total_len).await {
+            match verified_destination_match(src_backend, &src, dst_backend, dst, total_len, &retry)
+                .await
+            {
                 Ok(true) => {
+                    wait_for_resume_or_cancel(retry.pause_rx.clone(), retry.cancel_token.clone())
+                        .await?;
                     job_store
                         .remove_multipart_upload(&job_id, entry_index)
                         .map_err(jobstore_error_to_backend_error)?;
                     return Ok(());
                 }
                 Ok(false) => {}
+                Err(_) if retry.cancel_token.is_cancelled() => return transfer_canceled(),
                 Err(_) => return Err(list_error),
             }
 
+            wait_for_resume_or_cancel(retry.pause_rx.clone(), retry.cancel_token.clone()).await?;
             job_store
                 .remove_multipart_upload(&job_id, entry_index)
                 .map_err(jobstore_error_to_backend_error)?;
@@ -284,6 +290,7 @@ pub(crate) async fn copy_chunked_to_multipart(
             .await?;
             Vec::new()
         }
+        Err(_) if retry.cancel_token.is_cancelled() => return transfer_canceled(),
         Err(error) => return Err(error),
     };
 
@@ -392,19 +399,45 @@ pub(crate) async fn copy_chunked_to_multipart(
         // this upload is gone or is durably aborted. A live upload plus a
         // matching pre-existing destination is not evidence our completion
         // succeeded, and must not be forgotten from the journal.
-        if !destination_holds_source_bytes(src_backend, &src, dst_backend, dst, total_len).await {
+        let destination_matches = match verified_destination_match(
+            src_backend,
+            &src,
+            dst_backend,
+            dst,
+            total_len,
+            &retry,
+        )
+        .await
+        {
+            Ok(matches) => matches,
+            Err(_) if retry.cancel_token.is_cancelled() => return transfer_canceled(),
+            Err(_) => false,
+        };
+        if retry.cancel_token.is_cancelled() {
+            return transfer_canceled();
+        }
+        if !destination_matches {
             return Err(error);
         }
-        match dst_backend.list_multipart_parts(&session).await {
+        match retry_interruptible_probe(
+            &retry.policy,
+            retry.pause_rx.clone(),
+            retry.cancel_token.clone(),
+            || dst_backend.list_multipart_parts(&session),
+        )
+        .await
+        {
             Err(BackendError::NotFound { .. }) => {}
             Ok(_) => match abort_multipart_session(dst_backend, &session, &retry).await {
                 Ok(()) => {}
-                Err(abort_error) if retry.cancel_token.is_cancelled() => return Err(abort_error),
+                Err(_) if retry.cancel_token.is_cancelled() => return transfer_canceled(),
                 Err(_) => return Err(error),
             },
+            Err(_) if retry.cancel_token.is_cancelled() => return transfer_canceled(),
             Err(_) => return Err(error),
         }
     }
+    wait_for_resume_or_cancel(retry.pause_rx.clone(), retry.cancel_token.clone()).await?;
     job_store
         .remove_multipart_upload(&job_id, entry_index)
         .map_err(jobstore_error_to_backend_error)?;
@@ -490,6 +523,20 @@ async fn verified_destination_match(
     dst_backend: &dyn BackendAdapter,
     dst: &ObjectRef,
     total_len: u64,
+    retry: &ChunkRetryControls,
+) -> Result<bool, BackendError> {
+    interruptible_probe(retry.pause_rx.clone(), retry.cancel_token.clone(), || {
+        verified_destination_match_inner(src_backend, src, dst_backend, dst, total_len)
+    })
+    .await
+}
+
+async fn verified_destination_match_inner(
+    src_backend: &dyn BackendAdapter,
+    src: &ObjectRef,
+    dst_backend: &dyn BackendAdapter,
+    dst: &ObjectRef,
+    total_len: u64,
 ) -> Result<bool, BackendError> {
     // A size mismatch already proves the destination is not our data.
     let size_matches = dst_backend
@@ -509,19 +556,6 @@ async fn verified_destination_match(
         Ok(VerifyResult::Mismatch { .. } | VerifyResult::Inconclusive { .. }) => Ok(false),
         Err(error) => Err(error),
     }
-}
-
-async fn destination_holds_source_bytes(
-    src_backend: &dyn BackendAdapter,
-    src: &ObjectRef,
-    dst_backend: &dyn BackendAdapter,
-    dst: &ObjectRef,
-    total_len: u64,
-) -> bool {
-    matches!(
-        verified_destination_match(src_backend, src, dst_backend, dst, total_len).await,
-        Ok(true)
-    )
 }
 
 fn persist_multipart_session(
@@ -1123,6 +1157,68 @@ where
     }
 }
 
+async fn interruptible_probe<T, Operation, OperationFuture>(
+    mut pause_rx: watch::Receiver<bool>,
+    cancel_token: CancellationToken,
+    mut operation: Operation,
+) -> Result<T, BackendError>
+where
+    Operation: FnMut() -> OperationFuture,
+    OperationFuture: Future<Output = Result<T, BackendError>>,
+{
+    loop {
+        wait_for_resume_or_cancel(pause_rx.clone(), cancel_token.clone()).await?;
+        {
+            let operation_future = operation();
+            tokio::pin!(operation_future);
+            loop {
+                tokio::select! {
+                    result = &mut operation_future => return result,
+                    () = cancel_token.cancelled() => return transfer_canceled(),
+                    changed = pause_rx.changed() => {
+                        changed.map_err(|_| {
+                            BackendError::Internal(Box::new(std::io::Error::new(
+                                std::io::ErrorKind::BrokenPipe,
+                                "pause control channel closed",
+                            )))
+                        })?;
+                        if *pause_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn retry_interruptible_probe<T, Operation, OperationFuture>(
+    policy: &RetryPolicy,
+    pause_rx: watch::Receiver<bool>,
+    cancel_token: CancellationToken,
+    mut operation: Operation,
+) -> Result<T, BackendError>
+where
+    Operation: FnMut() -> OperationFuture,
+    OperationFuture: Future<Output = Result<T, BackendError>>,
+{
+    let mut attempt = 0;
+    loop {
+        match interruptible_probe(pause_rx.clone(), cancel_token.clone(), &mut operation).await {
+            Ok(value) => return Ok(value),
+            Err(error) if policy.should_retry(attempt, &error) => {
+                let delay = policy.delay_for_attempt(attempt);
+                attempt += 1;
+                tokio::select! {
+                    () = sleep(delay) => {}
+                    () = cancel_token.cancelled() => return transfer_canceled(),
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn stream_read_error_to_backend_error(object: &ObjectRef, error: std::io::Error) -> BackendError {
     let backend_kind = object
         .key
@@ -1198,6 +1294,7 @@ async fn request_budget(count: usize) -> Result<tokio::sync::OwnedSemaphorePermi
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
 
     #[test]
     fn plan_chunked_transfer_splits_tail_range() {
@@ -1214,6 +1311,76 @@ mod tests {
 
         let capped = plan_chunked_transfer(10, 4, CHUNKED_RANGE_MAX_IN_FLIGHT + 1);
         assert_eq!(capped.max_in_flight, CHUNKED_RANGE_MAX_IN_FLIGHT);
+    }
+
+    #[tokio::test]
+    async fn interruptible_probe_drops_and_restarts_after_pause() {
+        struct DropSignal(Arc<tokio::sync::Notify>);
+
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+
+        let (pause_tx, pause_rx) = watch::channel(false);
+        let cancel_token = CancellationToken::new();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let attempts = Arc::new(AtomicU32::new(0));
+        let operation = {
+            let (started, dropped, release, attempts) = (
+                Arc::clone(&started),
+                Arc::clone(&dropped),
+                Arc::clone(&release),
+                Arc::clone(&attempts),
+            );
+            move || {
+                let (started, dropped, release) = (
+                    Arc::clone(&started),
+                    Arc::clone(&dropped),
+                    Arc::clone(&release),
+                );
+                let attempt = attempts.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    let _drop_signal = DropSignal(dropped);
+                    started.notify_one();
+                    release.notified().await;
+                    Ok(attempt)
+                }
+            }
+        };
+        let probe = interruptible_probe(pause_rx, cancel_token, operation);
+        tokio::pin!(probe);
+        tokio::select! {
+            () = started.notified() => {}
+            result = &mut probe => panic!("probe ended before being paused: {result:?}"),
+        }
+
+        pause_tx.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                () = dropped.notified() => {},
+                result = &mut probe => panic!("probe ended instead of pausing: {result:?}"),
+            }
+        })
+        .await
+        .expect("pause did not drop the in-flight probe");
+        tokio::select! {
+            biased;
+            result = &mut probe => panic!("paused probe completed before resume: {result:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+
+        release.notify_one();
+        pause_tx.send_replace(false);
+        let result = tokio::time::timeout(Duration::from_secs(2), &mut probe)
+            .await
+            .expect("probe did not resume")
+            .expect("probe should complete after resume");
+        assert_eq!(result, 1, "pause restarts the read-only probe");
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]

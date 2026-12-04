@@ -1501,6 +1501,8 @@ mod tests {
         multipart_abort_calls: Arc<AtomicU32>,
         multipart_abort_failures_remaining: Arc<AtomicU32>,
         multipart_list_failures_remaining: Arc<AtomicU32>,
+        multipart_list_calls: AtomicU32,
+        multipart_list_gate_at: Option<(u32, Arc<VerificationReadGate>)>,
         multipart_complete_failures_remaining: Arc<AtomicU32>,
         multipart_interrupt_after_abort: Arc<AtomicU32>,
         multipart_interrupt_after_completion: bool,
@@ -1544,6 +1546,8 @@ mod tests {
                 multipart_abort_calls: Arc::new(AtomicU32::new(0)),
                 multipart_abort_failures_remaining: Arc::new(AtomicU32::new(0)),
                 multipart_list_failures_remaining: Arc::new(AtomicU32::new(0)),
+                multipart_list_calls: AtomicU32::new(0),
+                multipart_list_gate_at: None,
                 multipart_complete_failures_remaining: Arc::new(AtomicU32::new(0)),
                 multipart_interrupt_after_abort: Arc::new(AtomicU32::new(0)),
                 multipart_interrupt_after_completion: false,
@@ -1979,6 +1983,13 @@ mod tests {
             &self,
             session: &MultipartUploadSession,
         ) -> Result<Vec<MultipartPart>, BackendError> {
+            let call = self.multipart_list_calls.fetch_add(1, Ordering::Relaxed);
+            if let Some((gate_call, gate)) = &self.multipart_list_gate_at {
+                if call == *gate_call {
+                    gate.started.notify_one();
+                    gate.release.notified().await;
+                }
+            }
             if consume_failure(&self.multipart_list_failures_remaining) {
                 return Err(injected_network_error("multipart list"));
             }
@@ -3735,6 +3746,131 @@ mod tests {
             let result = run_list_copy(&src, &dst, &store, &job_id).await;
             assert!(result.is_err(), "unverifiable destination must not succeed");
             assert!(store.load_multipart_upload(&job_id, 0).unwrap().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_during_multipart_recovery_probes_keeps_the_journal() {
+        use iris_jobstore::repository::PersistedMultipartUpload;
+
+        let no_retries = RetryPolicy {
+            max_retries: 0,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            backoff_factor: 2.0,
+        };
+        for scenario in [
+            "missing-session verification",
+            "completion verification",
+            "completion list",
+        ] {
+            let source = MockBackend::new("s3:source", false);
+            source.put("source.bin", b"abc");
+            let mut destination = MockBackend::new("s3-multipart:destination", false);
+            destination.put("destination.bin", b"abc");
+            let directory = tempdir().unwrap();
+            let store = Arc::new(JobStore::open(&directory.path().join("jobs.sqlite3")).unwrap());
+            let job_id = JobId(match scenario {
+                "missing-session verification" => 94,
+                "completion verification" => 95,
+                _ => 96,
+            });
+            store
+                .save_job(&PersistedJob {
+                    id: job_id.clone(),
+                    state: JobState::Running,
+                    created_at: "2026-07-10T00:00:00Z".into(),
+                    updated_at: "2026-07-10T00:00:00Z".into(),
+                    description: "cancellable multipart recovery probe".into(),
+                    tasks: Vec::new(),
+                })
+                .unwrap();
+            let destination_ref = make_ref("s3-multipart:destination", "destination.bin");
+            let session = if scenario == "missing-session verification" {
+                MultipartUploadSession {
+                    upload_id: "missing-upload".into(),
+                    destination: destination_ref.clone(),
+                }
+            } else {
+                destination
+                    .create_multipart_upload(&destination_ref, ConflictResolution::Overwrite)
+                    .await
+                    .unwrap()
+            };
+            store
+                .save_multipart_upload(&PersistedMultipartUpload {
+                    job_id: job_id.clone(),
+                    entry_index: 0,
+                    destination_backend: "s3-multipart:destination".into(),
+                    destination_path: "destination.bin".into(),
+                    source_identity: Some("source-etag".into()),
+                    upload_id: session.upload_id.clone(),
+                    total_len: 3,
+                    part_size: 2,
+                    cleanup_pending: false,
+                })
+                .unwrap();
+            if scenario != "missing-session verification" {
+                destination.fail_next_completes(1);
+            }
+
+            let gate = Arc::new(VerificationReadGate {
+                started: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+                cancel_on_finish: None,
+            });
+            if scenario == "completion list" {
+                destination.multipart_list_gate_at = Some((1, Arc::clone(&gate)));
+            } else {
+                destination.verification_read_gate = Some(Arc::clone(&gate));
+            }
+            let control = TransferControl::new();
+            let (progress_tx, _progress_rx) =
+                watch::channel(ProgressInfo::single_file(0, Some(3), false));
+            let transfer = copy_chunked_to_multipart(MultipartCopyRequest {
+                src_backend: &source,
+                src: make_ref("s3:source", "source.bin"),
+                dst_backend: &destination,
+                dst: &destination_ref,
+                on_conflict: ConflictResolution::Overwrite,
+                total_len: 3,
+                part_size: 2,
+                source_identity: Some("source-etag".into()),
+                requested_in_flight: 1,
+                job_store: Arc::clone(&store),
+                job_id: job_id.clone(),
+                entry_index: 0,
+                progress_tx: &progress_tx,
+                retry: ChunkRetryControls {
+                    policy: no_retries.clone(),
+                    pause_rx: control.pause_receiver(),
+                    cancel_token: control.cancel_token(),
+                },
+            });
+            tokio::pin!(transfer);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::select! {
+                    () = gate.started.notified() => {},
+                    result = &mut transfer => panic!("{scenario} transfer ended before probe: {result:?}"),
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{scenario} recovery probe did not start"));
+            control.cancel();
+            let error = tokio::time::timeout(Duration::from_secs(2), &mut transfer)
+                .await
+                .expect("canceled recovery probe did not stop")
+                .expect_err("cancellation must not report success");
+            assert!(
+                matches!(&error, BackendError::Internal(error) if error.to_string() == "transfer canceled"),
+                "expected cancellation, got {error:?}"
+            );
+            assert!(store.load_multipart_upload(&job_id, 0).unwrap().is_some());
+            assert_eq!(source.deleted_paths(), Vec::<String>::new());
+            assert_eq!(destination.get("destination.bin"), Some(b"abc".to_vec()));
+            if scenario != "missing-session verification" {
+                assert!(destination.list_multipart_parts(&session).await.is_ok());
+            }
         }
     }
 
