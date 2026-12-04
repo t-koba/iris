@@ -126,6 +126,64 @@ fn classify_drive_media_mime_types_without_extensions() {
     }
 }
 
+#[cfg(feature = "pdf")]
+#[tokio::test]
+async fn remote_pdf_downloads_if_ranges_or_size_are_unavailable() {
+    let bytes = b"not a PDF";
+    for (disable_range_reads, source_size) in [(true, Some(bytes.len() as u64)), (false, None)] {
+        let backend = Arc::new(MemoryBackend {
+            bytes: bytes.to_vec(),
+            disable_range_reads,
+            ..MemoryBackend::default()
+        });
+        let result = ThumbnailPipeline::generate(
+            backend.clone(),
+            &object("sample.pdf"),
+            source_size,
+            &ThumbnailHint {
+                max_dimension: 32,
+                preferred_formats: vec![ImageFormat::Jpeg],
+            },
+            None,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(result.is_err()); // The mock PDF is deliberately invalid.
+        assert!(matches!(backend.reads.lock().unwrap().as_slice(), [None]));
+        assert_eq!(
+            backend
+                .bytes_read
+                .load(std::sync::atomic::Ordering::Relaxed),
+            backend.bytes.len()
+        );
+    }
+}
+
+#[cfg(all(feature = "pdf", not(target_os = "macos")))]
+#[tokio::test]
+async fn remote_pdf_with_no_thumbnail_does_not_fall_back_to_full_download() {
+    let backend = Arc::new(MemoryBackend {
+        bytes: b"not a PDF".to_vec(),
+        ..MemoryBackend::default()
+    });
+    let result = ThumbnailPipeline::generate(
+        backend.clone(),
+        &object("sample.pdf"),
+        Some(backend.bytes.len() as u64),
+        &ThumbnailHint {
+            max_dimension: 32,
+            preferred_formats: vec![ImageFormat::Jpeg],
+        },
+        None,
+        &CancellationToken::new(),
+    )
+    .await;
+    assert!(
+        matches!(result, Err(BackendError::Internal(error)) if error.to_string() == "pdf thumbnail generation failed")
+    );
+    assert!(backend.reads.lock().unwrap().iter().all(Option::is_some));
+}
+
 #[tokio::test]
 async fn generate_does_not_redownload_a_complete_short_remote_probe() {
     let image = image::DynamicImage::new_rgba8(1, 1);
@@ -151,8 +209,9 @@ async fn generate_does_not_redownload_a_complete_short_remote_probe() {
     };
 
     let result = ThumbnailPipeline::generate(
-        &backend,
+        Arc::new(backend),
         &object,
+        None,
         &hint,
         Some("image/png"),
         &CancellationToken::new(),
@@ -195,8 +254,9 @@ async fn generate_requests_only_the_tail_after_a_large_remote_probe() {
     };
 
     let result = ThumbnailPipeline::generate(
-        &backend,
+        Arc::new(backend),
         &object,
+        None,
         &hint,
         Some("image/bmp"),
         &CancellationToken::new(),
@@ -236,8 +296,9 @@ async fn generate_raw_thumbnail_via_structured_range_reads() {
     };
 
     let result = ThumbnailPipeline::generate(
-        &backend,
+        Arc::new(backend),
         &object,
+        None,
         &hint,
         Some("image/x-adobe-dng"),
         &CancellationToken::new(),
@@ -301,8 +362,9 @@ async fn extensionless_raw_mime_previews_obey_feature_gates() {
             ..MemoryBackend::default()
         };
         let remote_result = ThumbnailPipeline::generate(
-            &backend,
+            Arc::new(backend),
             &object(&format!("extensionless-{extension}")),
+            None,
             &hint,
             Some(mime),
             &CancellationToken::new(),
@@ -375,8 +437,9 @@ async fn generate_extensionless_remote_dng_preview_from_mime_ranges() {
     };
 
     let result = ThumbnailPipeline::generate(
-        &backend,
+        Arc::new(backend),
         &object("extensionless-dng"),
+        None,
         &hint,
         Some("image/x-adobe-dng"),
         &CancellationToken::new(),
@@ -403,8 +466,9 @@ async fn generate_unsupported_remote_raw_extension_fails_before_io() {
     };
 
     let result = ThumbnailPipeline::generate(
-        &backend,
+        Arc::new(backend),
         &object("unsupported.nrw"),
+        None,
         &hint,
         Some("image/x-adobe-dng"),
         &CancellationToken::new(),
@@ -434,8 +498,9 @@ async fn generate_raw_without_embedded_preview_returns_unsupported() {
     };
 
     let result = ThumbnailPipeline::generate(
-        &backend,
+        Arc::new(backend),
         &object,
+        None,
         &hint,
         Some("image/x-adobe-dng"),
         &CancellationToken::new(),

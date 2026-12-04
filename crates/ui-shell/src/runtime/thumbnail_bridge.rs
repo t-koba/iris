@@ -150,8 +150,9 @@ impl AppRuntime {
                 .source_object_ref(object, &resolved)
                 .map_err(ThumbnailGenerationError::Failed)?;
             ThumbnailPipeline::generate(
-                resolved.adapter.as_ref(),
+                resolved.adapter,
                 &object_ref,
+                source_metadata.as_ref().and_then(|metadata| metadata.size),
                 hint,
                 content_type,
                 cancel_token,

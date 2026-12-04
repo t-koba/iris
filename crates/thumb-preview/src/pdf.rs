@@ -221,8 +221,12 @@ mod platform {
 }
 
 #[cfg(all(feature = "pdf", not(target_os = "macos")))]
+pub(crate) use platform::render_first_page_from_source;
+
+#[cfg(all(feature = "pdf", not(target_os = "macos")))]
 mod platform {
     use super::*;
+    use crate::io::binary_reader::{RemoteRangeReader, RemoteWindowSource};
     use pdfium_render::prelude::*;
     use std::io::Cursor;
     use std::path::PathBuf;
@@ -338,6 +342,25 @@ mod platform {
 
     pub fn render_first_page(file_path: &Path, max_dimension: u32) -> Option<ThumbnailResult> {
         let document = pdfium()?.load_pdf_from_file(file_path, None).ok()?;
+        render_document_first_page(&document, file_path, max_dimension)
+    }
+
+    pub(crate) fn render_first_page_from_source(
+        source: &RemoteWindowSource<'_>,
+        file_path: &Path,
+        max_dimension: u32,
+    ) -> Option<ThumbnailResult> {
+        let document = pdfium()?
+            .load_pdf_from_reader(RemoteRangeReader::new(source), None)
+            .ok()?;
+        render_document_first_page(&document, file_path, max_dimension)
+    }
+
+    fn render_document_first_page(
+        document: &PdfDocument<'_>,
+        file_path: &Path,
+        max_dimension: u32,
+    ) -> Option<ThumbnailResult> {
         let page = document.pages().get(0).ok()?;
 
         let width = page.width().value;
@@ -389,6 +412,84 @@ mod platform {
     mod tests {
         use super::{canonicalized_library_matches, pdfium_dirs};
         use std::path::{Path, PathBuf};
+
+        #[tokio::test]
+        async fn remote_pdfium_renders_without_downloading_unused_data_and_reports_range_errors() {
+            use crate::pipeline::ThumbnailPipeline;
+            use crate::test_fixtures::{object, MemoryBackend};
+            use iris_core_domain::types::{error::BackendError, thumbnail::ThumbnailHint};
+            use std::io::Write;
+            use std::sync::{atomic::Ordering, Arc};
+            use tokio_util::sync::CancellationToken;
+
+            if super::pdfium().is_none() {
+                eprintln!("skipping native remote PDF assertions: PDFium library not available");
+                return;
+            }
+
+            let mut pdf = b"%PDF-1.4\n".to_vec();
+            let mut offsets = Vec::new();
+            for (index, object) in [
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Resources << >> >>",
+            ]
+            .iter()
+            .enumerate()
+            {
+                offsets.push(pdf.len());
+                writeln!(pdf, "{} 0 obj\n{object}\nendobj", index + 1).unwrap();
+            }
+            // A large unreferenced stream separates the first page from the cross-reference table.
+            offsets.push(pdf.len());
+            let padding = 2 * 1024 * 1024;
+            writeln!(pdf, "4 0 obj\n<< /Length {padding} >>\nstream").unwrap();
+            pdf.resize(pdf.len() + padding, b' ');
+            pdf.extend_from_slice(b"\nendstream\nendobj\n");
+            let xref = pdf.len();
+            pdf.extend_from_slice(b"xref\n0 5\n0000000000 65535 f \n");
+            for offset in offsets {
+                writeln!(pdf, "{offset:010} 00000 n ").unwrap();
+            }
+            writeln!(
+                pdf,
+                "trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF"
+            )
+            .unwrap();
+
+            for range_read_error in [None, Some("injected range failure")] {
+                let backend = Arc::new(MemoryBackend {
+                    bytes: pdf.clone(),
+                    range_read_error,
+                    ..MemoryBackend::default()
+                });
+                let result = ThumbnailPipeline::generate(
+                    backend.clone(),
+                    &object("sample.pdf"),
+                    Some(pdf.len() as u64),
+                    &ThumbnailHint {
+                        max_dimension: 64,
+                        preferred_formats: vec![super::ImageFormat::Jpeg],
+                    },
+                    None,
+                    &CancellationToken::new(),
+                )
+                .await;
+                if let Some(expected) = range_read_error {
+                    assert!(matches!(result, Err(BackendError::Internal(error))
+                        if error.to_string().contains(expected)));
+                } else {
+                    let thumbnail = result.expect("render first remote PDF page");
+                    assert_eq!((thumbnail.width, thumbnail.height), (64, 32));
+                    assert!(backend.bytes_read.load(Ordering::Relaxed) < pdf.len());
+                }
+                let reads = backend.reads.lock().unwrap();
+                assert!(!reads.is_empty());
+                assert!(reads.iter().all(|range| range
+                    .as_ref()
+                    .is_some_and(|range| range.length.is_some_and(|len| len <= 256 * 1024))));
+            }
+        }
 
         #[test]
         fn search_order_prefers_executable_then_install_prefix_then_working_directory() {

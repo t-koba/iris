@@ -12,6 +12,7 @@ use iris_core_domain::types::thumbnail::{
 };
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 use tempfile::NamedTempFile;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
@@ -93,10 +94,16 @@ impl ThumbnailPipeline {
         skip(backend, hint, cancel_token),
         fields(path = %object.display_path, max_dimension = hint.max_dimension)
     )]
-    /// Tries each pipeline stage in order through the backend adapter.
+    /// Tries each pipeline stage in order through the backend adapter. `source_size` is the
+    /// known object size, if available, for decoders that seek through remote ranges.
     pub async fn generate(
-        backend: &dyn BackendAdapter,
+        backend: Arc<dyn BackendAdapter>,
         object: &ObjectRef,
+        #[cfg_attr(
+            any(not(feature = "pdf"), target_os = "macos"),
+            allow(unused_variables)
+        )]
+        source_size: Option<u64>,
         hint: &ThumbnailHint,
         content_type: Option<&str>,
         cancel_token: &CancellationToken,
@@ -115,7 +122,7 @@ impl ThumbnailPipeline {
 
         let file_type = classify_for_local_path(Path::new(&object.display_path), content_type);
         let input_context = ImageInputContext {
-            backend,
+            backend: backend.as_ref(),
             object,
             hint,
             content_type,
@@ -125,8 +132,14 @@ impl ThumbnailPipeline {
         match file_type {
             Some(MediaFormat::Jpeg) => {
                 // Read only the head for EXIF thumbnail extraction.
-                let header_data =
-                    read_partial(backend, object, 0, JPEG_HEADER_PROBE_BYTES, cancel_token).await?;
+                let header_data = read_partial(
+                    backend.as_ref(),
+                    object,
+                    0,
+                    JPEG_HEADER_PROBE_BYTES,
+                    cancel_token,
+                )
+                .await?;
                 if let Some(result) =
                     jpeg::extract_embedded_jpeg_thumbnail(&header_data, hint.max_dimension)
                 {
@@ -165,7 +178,7 @@ impl ThumbnailPipeline {
             }
             Some(MediaFormat::Image | MediaFormat::ModernImage) => {
                 let header_data = read_partial(
-                    backend,
+                    backend.as_ref(),
                     object,
                     0,
                     ENCODED_IMAGE_HEADER_PROBE_BYTES,
@@ -214,7 +227,7 @@ impl ThumbnailPipeline {
                     return Err(error);
                 }
                 if let Some(result) = raw::extract_raw_thumbnail_from_backend(
-                    backend,
+                    backend.as_ref(),
                     object,
                     extension_hint,
                     hint.max_dimension,
@@ -229,8 +242,19 @@ impl ThumbnailPipeline {
                 })
             }
             Some(MediaFormat::Pdf) => {
+                #[cfg(all(feature = "pdf", not(target_os = "macos")))]
+                if let Some(len) = source_size.filter(|_| backend.capabilities().can_range_read) {
+                    return generate_pdf_from_remote(
+                        backend,
+                        object,
+                        len,
+                        hint.max_dimension,
+                        cancel_token,
+                    )
+                    .await;
+                }
                 generate_from_downloaded_temp_path(
-                    backend,
+                    backend.as_ref(),
                     object,
                     hint,
                     content_type,
@@ -245,7 +269,7 @@ impl ThumbnailPipeline {
                     });
                 }
                 generate_from_downloaded_temp_path(
-                    backend,
+                    backend.as_ref(),
                     object,
                     hint,
                     content_type,
@@ -507,6 +531,45 @@ async fn stream_to_temp_file(
     }
 
     Ok(temp_file)
+}
+
+#[cfg(all(feature = "pdf", not(target_os = "macos")))]
+async fn generate_pdf_from_remote(
+    backend: Arc<dyn BackendAdapter>,
+    object: &ObjectRef,
+    len: u64,
+    max_dimension: u32,
+    cancel_token: &CancellationToken,
+) -> Result<ThumbnailResult, BackendError> {
+    use crate::io::binary_reader::RemoteWindowSource;
+
+    let object = object.clone();
+    let cancel_token = cancel_token.clone();
+    let runtime_handle = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        ensure_not_cancelled(&cancel_token)?;
+        let source = RemoteWindowSource::new(
+            backend.as_ref(),
+            &object,
+            len,
+            runtime_handle,
+            Some(cancel_token.clone()),
+        );
+        let thumbnail = pdf::render_first_page_from_source(
+            &source,
+            Path::new(&object.display_path),
+            max_dimension,
+        );
+        // PDFium reports callback failures as parse/render failures, and may recover from some
+        // of them. Always check the recorded I/O result, even when rendering produced a page.
+        if let Some(error) = source.take_error() {
+            return Err(error);
+        }
+        ensure_not_cancelled(&cancel_token)?;
+        local_thumbnail_result(thumbnail, "pdf thumbnail generation failed", &cancel_token)
+    })
+    .await
+    .map_err(|error| BackendError::Internal(Box::new(io::Error::other(error.to_string()))))?
 }
 
 async fn generate_from_downloaded_temp_path(

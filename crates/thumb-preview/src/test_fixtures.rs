@@ -278,6 +278,10 @@ pub struct MemoryBackend {
     /// Override the response length (including an unknown length) independently of its bytes.
     pub content_length: Option<Option<u64>>,
     pub bytes_read: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub disable_range_reads: bool,
+    pub range_read_error: Option<&'static str>,
+    /// Cancel a range request from within the backend, then simulate pending I/O.
+    pub cancel_range_read: Option<tokio_util::sync::CancellationToken>,
 }
 
 use iris_core_domain::backend_adapter::BackendAdapter;
@@ -330,6 +334,20 @@ impl BackendAdapter for MemoryBackend {
         range: Option<ByteRange>,
     ) -> Result<ReadHandle, BackendError> {
         self.reads.lock().expect("lock reads").push(range.clone());
+        if range.is_some() {
+            if self.disable_range_reads {
+                return unsupported("range reads");
+            }
+            if let Some(error) = self.range_read_error {
+                return unsupported(error);
+            }
+            if let Some(token) = &self.cancel_range_read {
+                token.cancel();
+                // Bound the wait so a cancellation regression fails rather than hanging.
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                return unsupported("pending range read was not canceled");
+            }
+        }
         let len = self.bytes.len();
         let (start, end) = match &range {
             Some(range) => {
@@ -415,7 +433,7 @@ impl BackendAdapter for MemoryBackend {
 
     fn capabilities(&self) -> CapabilitySet {
         CapabilitySet {
-            can_range_read: true,
+            can_range_read: !self.disable_range_reads,
             ..CapabilitySet::default()
         }
     }

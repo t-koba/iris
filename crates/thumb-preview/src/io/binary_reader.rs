@@ -130,7 +130,10 @@ impl<'a> RemoteWindowSource<'a> {
     }
 
     pub fn read(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
-        let result = self.read_unrecorded(offset, len);
+        self.record_error(self.read_unrecorded(offset, len))
+    }
+
+    fn record_error<T>(&self, result: io::Result<T>) -> io::Result<T> {
         if let Err(error) = &result {
             let mut slot = self
                 .first_error
@@ -147,7 +150,7 @@ impl<'a> RemoteWindowSource<'a> {
         if len == 0 {
             return Ok(Vec::new());
         }
-        let end = offset
+        offset
             .checked_add(len as u64)
             .filter(|end| *end <= self.len)
             .ok_or_else(|| {
@@ -163,17 +166,23 @@ impl<'a> RemoteWindowSource<'a> {
             return self.fetch(offset, len);
         }
 
-        let mut data = Vec::with_capacity(len);
-        let mut cursor = offset;
-        while cursor < end {
-            let window_start = cursor - cursor % WINDOW_BYTES as u64;
-            let window = self.window(window_start)?;
-            let slice_start = (cursor - window_start) as usize;
-            let slice_end = ((end - window_start) as usize).min(window.len());
-            data.extend_from_slice(&window[slice_start..slice_end]);
-            cursor = window_start + slice_end as u64;
-        }
+        let mut data = vec![0; len];
+        self.read_windowed(offset, &mut data)?;
         Ok(data)
+    }
+
+    // Callers bound the buffer to the bytes available from `offset`.
+    fn read_windowed(&self, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
+        while !buf.is_empty() {
+            ensure_not_cancelled(self.cancel_token.as_ref(), &self.object.display_path)?;
+            let start = (offset % WINDOW_BYTES as u64) as usize;
+            let window = self.window(offset - start as u64)?;
+            let count = buf.len().min(window.len() - start);
+            buf[..count].copy_from_slice(&window[start..start + count]);
+            buf = &mut buf[count..];
+            offset += count as u64;
+        }
+        Ok(())
     }
 
     fn window(&self, start: u64) -> io::Result<Arc<[u8]>> {
@@ -185,7 +194,7 @@ impl<'a> RemoteWindowSource<'a> {
         if let Some(bytes) = cached {
             return Ok(bytes);
         }
-        let len = ((start + WINDOW_BYTES as u64).min(self.len) - start) as usize;
+        let len = (self.len - start).min(WINDOW_BYTES as u64) as usize;
         let bytes = Arc::<[u8]>::from(self.fetch(start, len)?);
         self.cache
             .lock()
@@ -196,8 +205,7 @@ impl<'a> RemoteWindowSource<'a> {
 
     fn fetch(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
         let path = &self.object.display_path;
-        self.runtime_handle.block_on(async {
-            ensure_not_cancelled(self.cancel_token.as_ref(), path)?;
+        let fetch = async {
             let mut reader = self
                 .backend
                 .read(
@@ -228,6 +236,17 @@ impl<'a> RemoteWindowSource<'a> {
                 buf.extend_from_slice(&chunk[..bytes_read]);
             }
             Ok(buf)
+        };
+        self.runtime_handle.block_on(async {
+            if let Some(token) = &self.cancel_token {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => Err(cancellation_error(path)),
+                    result = fetch => result,
+                }
+            } else {
+                fetch.await
+            }
         })
     }
 }
@@ -242,12 +261,16 @@ impl BlockingBinaryReader for RemoteWindowSource<'_> {
     }
 }
 
+fn cancellation_error(path: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Interrupted,
+        format!("remote range read canceled for {path}"),
+    )
+}
+
 fn ensure_not_cancelled(cancel_token: Option<&CancellationToken>, path: &str) -> io::Result<()> {
     if cancel_token.is_some_and(CancellationToken::is_cancelled) {
-        Err(io::Error::new(
-            io::ErrorKind::Interrupted,
-            format!("remote range read canceled for {path}"),
-        ))
+        Err(cancellation_error(path))
     } else {
         Ok(())
     }
@@ -273,11 +296,15 @@ impl Read for RemoteRangeReader<'_, '_> {
         if buf.is_empty() || self.position >= self.source.len {
             return Ok(0);
         }
-        let available = ((self.source.len - self.position) as usize).min(buf.len());
-        let bytes = self.source.read(self.position, available)?;
-        buf[..bytes.len()].copy_from_slice(&bytes);
-        self.position += bytes.len() as u64;
-        Ok(bytes.len())
+        let available = (self.source.len - self.position).min(buf.len() as u64) as usize;
+        // PDFium's callback issues a single Read, not read_exact. Fill the requested buffer
+        // across windows rather than returning a short read or issuing one oversized request.
+        self.source.record_error(
+            self.source
+                .read_windowed(self.position, &mut buf[..available]),
+        )?;
+        self.position += available as u64;
+        Ok(available)
     }
 }
 
@@ -298,5 +325,78 @@ impl Seek for RemoteRangeReader<'_, '_> {
             )
         })?;
         Ok(self.position)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_fixtures::{object, MemoryBackend};
+
+    #[tokio::test]
+    async fn remote_reader_fills_large_reads_using_bounded_windows() {
+        let mut backend = MemoryBackend {
+            bytes: vec![0; 4 * WINDOW_BYTES],
+            ..MemoryBackend::default()
+        };
+        backend.bytes[WINDOW_BYTES..2 * WINDOW_BYTES].fill(1);
+        backend.bytes[2 * WINDOW_BYTES..3 * WINDOW_BYTES].fill(2);
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            let object = object("sample.pdf");
+            let source = RemoteWindowSource::new(
+                &backend,
+                &object,
+                backend.bytes.len() as u64,
+                runtime,
+                None,
+            );
+            let mut reader = RemoteRangeReader::new(&source);
+            let mut buf = vec![0; WINDOW_BYTES + 1];
+            reader.seek(SeekFrom::Start(WINDOW_BYTES as u64)).unwrap();
+            assert_eq!(reader.read(&mut buf).unwrap(), buf.len());
+            assert!(buf[..WINDOW_BYTES].iter().all(|&byte| byte == 1));
+            assert_eq!(buf[WINDOW_BYTES], 2);
+            let reads = backend.reads.lock().unwrap();
+            assert_eq!(reads.len(), 2);
+            for (i, range) in reads.iter().enumerate() {
+                let range = range.as_ref().expect("expected bounded range");
+                assert_eq!(range.offset, ((i + 1) * WINDOW_BYTES) as u64);
+                assert_eq!(range.length, Some(WINDOW_BYTES as u64));
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_reader_records_backend_failures_and_pending_read_cancellation() {
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            let object = object("sample.pdf");
+            for (kind, message) in [
+                (io::ErrorKind::Other, "injected range error"),
+                (io::ErrorKind::Interrupted, "remote range read canceled"),
+            ] {
+                let token = CancellationToken::new();
+                let backend = MemoryBackend {
+                    range_read_error: (kind == io::ErrorKind::Other).then_some(message),
+                    cancel_range_read: (kind == io::ErrorKind::Interrupted).then(|| token.clone()),
+                    ..MemoryBackend::default()
+                };
+                let source =
+                    RemoteWindowSource::new(&backend, &object, 1, runtime.clone(), Some(token));
+                let error = RemoteRangeReader::new(&source).read(&mut [0]).unwrap_err();
+                assert_eq!(error.kind(), kind);
+                assert!(error.to_string().contains(message));
+                assert!(
+                    matches!(source.take_error(), Some(BackendError::Internal(recorded))
+                    if recorded.downcast_ref::<io::Error>().unwrap().kind() == kind
+                        && recorded.to_string() == error.to_string())
+                );
+            }
+        })
+        .await
+        .unwrap();
     }
 }
