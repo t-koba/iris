@@ -69,6 +69,22 @@ fn classify_jpeg_xr_vendor_mime_as_image() {
     ));
 }
 
+#[test]
+fn classify_drive_media_mime_types_without_extensions() {
+    for (content_type, expected) in [
+        ("image/jpeg", MediaFormat::Jpeg),
+        ("image/x-adobe-dng", MediaFormat::Raw),
+        ("video/mp4", MediaFormat::Video),
+        ("application/pdf", MediaFormat::Pdf),
+    ] {
+        assert_eq!(
+            classify_for_local_path(Path::new("/tmp/drive-object"), Some(content_type)),
+            Some(expected),
+            "unexpected classification for {content_type}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn generate_does_not_redownload_a_complete_short_remote_probe() {
     let image = image::DynamicImage::new_rgba8(1, 1);
