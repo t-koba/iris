@@ -243,15 +243,32 @@ impl ThumbnailPipeline {
             }
             Some(MediaFormat::Pdf) => {
                 #[cfg(all(feature = "pdf", not(target_os = "macos")))]
-                if let Some(len) = source_size.filter(|_| backend.capabilities().can_range_read) {
-                    return generate_pdf_from_remote(
-                        backend,
+                if backend.capabilities().can_range_read {
+                    // Catalog metadata can be several minutes old. A stale size becomes
+                    // RemoteRangeReader's EOF, so validate it before seeking through a PDF.
+                    let current_size = match current_pdf_range_size(
+                        backend.as_ref(),
                         object,
-                        len,
-                        hint.max_dimension,
-                        cancel_token,
+                        source_size,
                     )
-                    .await;
+                    .await
+                    {
+                        Ok(size) => size,
+                        Err(error) => {
+                            debug!(%error, "could not refresh PDF size; using full-download fallback");
+                            None
+                        }
+                    };
+                    if let Some(len) = current_size {
+                        return generate_pdf_from_remote(
+                            backend,
+                            object,
+                            len,
+                            hint.max_dimension,
+                            cancel_token,
+                        )
+                        .await;
+                    }
                 }
                 generate_from_downloaded_temp_path(
                     backend.as_ref(),
@@ -531,6 +548,20 @@ async fn stream_to_temp_file(
     }
 
     Ok(temp_file)
+}
+
+#[cfg(all(feature = "pdf", not(target_os = "macos")))]
+async fn current_pdf_range_size(
+    backend: &dyn BackendAdapter,
+    object: &ObjectRef,
+    cached_size: Option<u64>,
+) -> Result<Option<u64>, BackendError> {
+    // Without any known size the existing full-download path is already the safe fallback.
+    // A known size may be stale, so never use it as a fallback if current metadata omits size.
+    if cached_size.is_none() {
+        return Ok(None);
+    }
+    Ok(backend.stat(object).await?.size)
 }
 
 #[cfg(all(feature = "pdf", not(target_os = "macos")))]

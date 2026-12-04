@@ -1,9 +1,11 @@
 use super::*;
+use crate::io::binary_reader::{RemoteRangeReader, RemoteWindowSource};
 #[cfg(any(feature = "raw-core", feature = "raw-full"))]
 use crate::test_fixtures::{cr3_with_jpeg, raf_with_jpeg, rw2_with_jpeg, x3f_with_jpeg};
 use crate::test_fixtures::{jpeg, object, temp_path, tiff_with_jpeg, MemoryBackend};
 use iris_core_domain::types::error::BackendError;
 use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio_util::sync::CancellationToken;
@@ -156,6 +158,45 @@ async fn remote_pdf_downloads_if_ranges_or_size_are_unavailable() {
                 .load(std::sync::atomic::Ordering::Relaxed),
             backend.bytes.len()
         );
+    }
+}
+
+#[cfg(all(feature = "pdf", not(target_os = "macos")))]
+#[tokio::test]
+async fn remote_pdf_range_reader_uses_current_size_after_replacement() {
+    let runtime = tokio::runtime::Handle::current();
+    let object = object("sample.pdf");
+
+    // The catalog size is too small after growth, and too large after shrinkage.
+    for (cached_size, current_bytes, offset) in
+        [(4, b"%PDF-new".to_vec(), 4), (8, b"%PDF".to_vec(), 3)]
+    {
+        let backend = Arc::new(MemoryBackend {
+            bytes: current_bytes.clone(),
+            ..MemoryBackend::default()
+        });
+        let current_size = current_pdf_range_size(backend.as_ref(), &object, Some(cached_size))
+            .await
+            .expect("refresh source size")
+            .expect("current size");
+        assert_eq!(current_size, current_bytes.len() as u64);
+
+        let backend = Arc::clone(&backend);
+        let object = object.clone();
+        let runtime = runtime.clone();
+        let expected = current_bytes[offset as usize];
+        tokio::task::spawn_blocking(move || {
+            let source =
+                RemoteWindowSource::new(backend.as_ref(), &object, current_size, runtime, None);
+            let mut reader = RemoteRangeReader::new(&source);
+            reader.seek(SeekFrom::Start(offset)).unwrap();
+            let mut byte = [0];
+            reader.read_exact(&mut byte).unwrap();
+            assert_eq!(byte[0], expected);
+            assert!(source.take_error().is_none());
+        })
+        .await
+        .unwrap();
     }
 }
 
