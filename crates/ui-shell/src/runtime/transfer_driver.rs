@@ -1022,7 +1022,9 @@ impl AppRuntime {
                     Ok(())
                 })
                 .await?;
-                self.delete_object(source, false, context.guidance).await?;
+                if all_children_applied {
+                    self.delete_object(source, false, context.guidance).await?;
+                }
             }
 
             Ok(TransferItemOutcome {

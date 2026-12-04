@@ -803,6 +803,56 @@ async fn directory_move_rolls_back_new_drive_children_after_later_overwrite_fail
 }
 
 #[tokio::test]
+async fn directory_move_skip_preserves_source_directory_and_existing_drive_child() {
+    let fixture = Fixture::new();
+    let source = tempfile::tempdir().unwrap();
+    let source_file = source.path().join("target.bin");
+    std::fs::write(&source_file, b"source bytes").unwrap();
+    let job_id = JobId(9_101_001);
+    fixture
+        .runtime
+        .job_manager
+        .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
+    let source_path = source.path().to_string_lossy().into_owned();
+    let source_ref = ObjectRef {
+        key: ObjectKey {
+            backend_id: BackendId("local".into()),
+            stable_id: StableId(source_path.clone()),
+        },
+        parent_stable_id: None,
+        display_path: source_path,
+        local_path_is_lossy: false,
+    };
+    let destination = virtual_root_path(&fixture.target.key.backend_id);
+    let outcome = Arc::clone(&fixture.runtime)
+        .apply_pending_item(
+            job_id.clone(),
+            0,
+            PendingFileItem {
+                source: source_ref,
+                destination_path: destination.to_string_lossy().into_owned(),
+                installed_path: None,
+                undoable: false,
+            },
+            true,
+            ConflictResolution::Skip,
+            0,
+        )
+        .await
+        .expect("a skipped child is a successful partial operation");
+    assert!(!outcome.applied);
+    assert_eq!(std::fs::read(&source_file).unwrap(), b"source bytes");
+    assert!(source.path().is_dir());
+    let drive = lock(&fixture.drive.0);
+    assert_eq!(
+        drive.target.object.key.stable_id,
+        StableId("target-id".into())
+    );
+    assert_eq!(drive.target.bytes, BEFORE);
+    fixture.runtime.cancel_job(&job_id);
+}
+
+#[tokio::test]
 async fn exact_overwrite_undo_and_redo_keep_the_target_identity() {
     let f = Fixture::new();
     let (bytes, item) = f.overwrite().await.unwrap();
