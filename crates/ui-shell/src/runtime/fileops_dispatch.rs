@@ -618,13 +618,23 @@ impl AppRuntime {
                 .map_err(|error| error.to_string());
         }
         let object_ref = self.source_object_ref(object, &resolved)?;
-        if is_google_drive_backend_id(&resolved.backend_id) {
-            if let Some((is_dir, is_symlink)) = self.snapshot_entry_kind(object) {
-                if is_dir && is_symlink {
-                    return Err(GoogleDriveAdapter::FOLDER_SHORTCUT_COPY_ERROR.into());
-                }
-                return Ok(is_dir);
+        let is_drive = is_google_drive_backend_id(&resolved.backend_id);
+        if resolved.backend_id.0.starts_with("s3:") {
+            // S3 common prefixes are virtual directories; HEAD on their marker key is not
+            // authoritative and may fail even when the prefix contains objects.
+            return Ok(object_ref.key.stable_id == resolved.root_stable_id
+                || object_ref.key.stable_id.0.ends_with('/')
+                || object_ref.display_path.ends_with('/'));
+        }
+        if let Some((is_dir, is_symlink)) = self.snapshot_entry_kind(object) {
+            if is_drive && is_dir && is_symlink {
+                return Err(GoogleDriveAdapter::FOLDER_SHORTCUT_COPY_ERROR.into());
             }
+            // A complete parent listing is the exact type for SMB entries, whose IDs and
+            // paths carry no directory marker. Never recurse through a remote directory link.
+            return Ok(is_dir && (is_drive || !is_symlink));
+        }
+        if is_drive {
             return drive_adapter(resolved.adapter.as_ref())?
                 .is_directory_copy_source(&object_ref)
                 .await
@@ -633,8 +643,17 @@ impl AppRuntime {
         if object_ref.key.stable_id == resolved.root_stable_id {
             return Ok(true);
         }
-        Ok(object_ref.key.stable_id.0.starts_with("folder:")
-            || object_ref.display_path.ends_with('/'))
+        // pCloud encodes folders in the stable ID. Other backends (including SMB) must
+        // establish type from metadata when no exact parent snapshot is available.
+        if object_ref.key.stable_id.0.starts_with("folder:") {
+            return Ok(true);
+        }
+        resolved
+            .adapter
+            .stat(&object_ref)
+            .await
+            .map(|metadata| metadata.is_dir)
+            .map_err(|error| error.to_string())
     }
 
     pub(super) async fn materialize_object_for_open(

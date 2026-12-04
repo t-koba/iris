@@ -2094,8 +2094,8 @@ pub(crate) mod tests {
     use super::*;
     use iris_core_domain::types::{
         capability::CapabilitySet,
-        list::{ListCursor, ListPage},
-        operation::OperationTicket,
+        list::{EntryNameOnly, ListCursor, ListPage, ListedEntry},
+        operation::{OperationKind, OperationTicket, TicketId},
         read_handle::ReadHandle,
         session::BackendSession,
     };
@@ -2502,26 +2502,84 @@ pub(crate) mod tests {
 
     const READ_ONLY_BYTES: &[u8] = b"\x00\xff\x80\x01";
 
-    struct ReadOnlySource;
+    #[derive(Default)]
+    struct SyntheticSource {
+        deleted: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+        stat_calls: Arc<std::sync::atomic::AtomicUsize>,
+        can_permanently_delete: bool,
+    }
+
+    impl SyntheticSource {
+        fn with_permanent_delete() -> Self {
+            Self {
+                can_permanently_delete: true,
+                ..Self::default()
+            }
+        }
+
+        fn listed_entry(
+            dir: &ObjectRef,
+            stable_id: &str,
+            display_path: &str,
+            name: &str,
+            is_dir: bool,
+        ) -> ListedEntry {
+            ListedEntry::NameOnly(EntryNameOnly {
+                object_ref: ObjectRef {
+                    local_path_is_lossy: false,
+                    key: ObjectKey {
+                        backend_id: dir.key.backend_id.clone(),
+                        stable_id: StableId(stable_id.into()),
+                    },
+                    parent_stable_id: Some(dir.key.stable_id.clone()),
+                    display_path: display_path.into(),
+                },
+                name: name.into(),
+                is_dir,
+                is_symlink: false,
+                is_inaccessible: false,
+            })
+        }
+    }
 
     #[async_trait::async_trait]
-    impl BackendAdapter for ReadOnlySource {
+    impl BackendAdapter for SyntheticSource {
         async fn connect(&self) -> Result<BackendSession, BackendError> {
             unreachable!("synthetic backend is registered directly")
         }
 
         async fn list_names(
             &self,
-            _: &ObjectRef,
+            dir: &ObjectRef,
             _: Option<ListCursor>,
         ) -> Result<ListPage, BackendError> {
+            let deleted = self.deleted.lock().unwrap();
+            let entries = match dir.key.stable_id.0.as_str() {
+                "smb-root" if !deleted.contains("photos") => {
+                    vec![Self::listed_entry(dir, "photos", "photos", "photos", true)]
+                }
+                "photos"
+                    if !deleted.contains("photos") && !deleted.contains("photos/nested.bin") =>
+                {
+                    vec![Self::listed_entry(
+                        dir,
+                        "photos/nested.bin",
+                        "photos/nested.bin",
+                        "nested.bin",
+                        false,
+                    )]
+                }
+                _ => Vec::new(),
+            };
             Ok(ListPage {
-                entries: Vec::new(),
+                entries,
                 next_cursor: None,
             })
         }
 
         async fn stat(&self, object: &ObjectRef) -> Result<MetadataResult, BackendError> {
+            self.stat_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.get_metadata(object, MetadataLevel::L1).await
         }
 
@@ -2571,9 +2629,17 @@ pub(crate) mod tests {
 
         async fn delete(
             &self,
-            _: &ObjectRef,
+            object: &ObjectRef,
             _: DeleteMode,
         ) -> Result<OperationTicket, BackendError> {
+            let stable_id = &object.key.stable_id.0;
+            if matches!(stable_id.as_str(), "photos" | "photos/nested.bin") {
+                self.deleted.lock().unwrap().insert(stable_id.clone());
+                return Ok(OperationTicket {
+                    id: TicketId(1),
+                    kind: OperationKind::Delete,
+                });
+            }
             Err(BackendError::Unsupported {
                 operation: "delete",
             })
@@ -2584,7 +2650,8 @@ pub(crate) mod tests {
             object: &ObjectRef,
             level: MetadataLevel,
         ) -> Result<MetadataResult, BackendError> {
-            let is_dir = object.key.stable_id.0.starts_with("folder:");
+            let is_dir = matches!(object.key.stable_id.0.as_str(), "smb-root" | "photos")
+                || object.key.stable_id.0.starts_with("folder:");
             Ok(MetadataResult {
                 level,
                 is_dir,
@@ -2601,7 +2668,10 @@ pub(crate) mod tests {
         }
 
         fn capabilities(&self) -> CapabilitySet {
-            CapabilitySet::default()
+            CapabilitySet {
+                can_permanently_delete: self.can_permanently_delete,
+                ..CapabilitySet::default()
+            }
         }
     }
 
@@ -2616,7 +2686,7 @@ pub(crate) mod tests {
             .registry
             .lock()
             .unwrap()
-            .register(backend_id.clone(), Arc::new(ReadOnlySource));
+            .register(backend_id.clone(), Arc::new(SyntheticSource::default()));
         runtime
             .registered_backends
             .lock()
@@ -2676,6 +2746,146 @@ pub(crate) mod tests {
             .await
             .expect("copy does not require source deletion");
         assert_eq!(std::fs::read(&file).unwrap(), READ_ONLY_BYTES);
+    }
+
+    #[tokio::test]
+    async fn smb_directories_without_path_markers_copy_move_and_delete_recursively() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
+        let backend_id = BackendId("smb:synthetic".into());
+        let source = Arc::new(SyntheticSource::with_permanent_delete());
+        let deleted = Arc::clone(&source.deleted);
+        let stat_calls = Arc::clone(&source.stat_calls);
+        let location = runtime.register_remote_backend(
+            backend_id.clone(),
+            "Synthetic SMB".into(),
+            StableId("smb-root".into()),
+            VolumeKind::OtherNetwork,
+            source,
+        );
+        let guidance = runtime.backend_error_guidance();
+        let entries = runtime
+            .read_directory_entries(&location.path, true, None, &guidance)
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        let photos = entries[0].object_ref.clone();
+        assert_eq!(photos.key.stable_id.0, "photos");
+        assert_eq!(photos.display_path.rsplit('/').next(), Some("photos"));
+
+        // The exact parent listing is authoritative even though the entry's ID and path
+        // contain no folder marker. A restored reference without that snapshot uses stat.
+        stat_calls.store(0, std::sync::atomic::Ordering::SeqCst);
+        assert!(runtime.is_directory_object(&photos).await.unwrap());
+        assert_eq!(
+            stat_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "listed SMB type should come from the exact parent snapshot"
+        );
+        let restored = ObjectRef {
+            parent_stable_id: None,
+            ..photos.clone()
+        };
+        assert!(runtime.is_directory_object(&restored).await.unwrap());
+        assert_eq!(stat_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let copied = temp.path().join("copied");
+        Arc::clone(&runtime)
+            .apply_pending_item(
+                JobId(9_100_001),
+                0,
+                PendingFileItem {
+                    source: photos.clone(),
+                    destination_path: copied.to_string_lossy().into_owned(),
+                    installed_path: None,
+                    undoable: true,
+                },
+                false,
+                ConflictResolution::Overwrite,
+                0,
+            )
+            .await
+            .expect("SMB directory copy should recurse");
+        assert_eq!(
+            std::fs::read(copied.join("nested.bin")).unwrap(),
+            READ_ONLY_BYTES
+        );
+
+        let moved = temp.path().join("moved");
+        Arc::clone(&runtime)
+            .apply_pending_item(
+                JobId(9_100_002),
+                0,
+                PendingFileItem {
+                    source: photos,
+                    destination_path: moved.to_string_lossy().into_owned(),
+                    installed_path: None,
+                    undoable: true,
+                },
+                true,
+                ConflictResolution::Overwrite,
+                0,
+            )
+            .await
+            .expect("SMB directory move should copy and recursively delete");
+        assert_eq!(
+            std::fs::read(moved.join("nested.bin")).unwrap(),
+            READ_ONLY_BYTES
+        );
+        let deleted = deleted.lock().unwrap();
+        assert!(deleted.contains("photos/nested.bin"));
+        assert!(deleted.contains("photos"));
+    }
+
+    #[tokio::test]
+    async fn s3_root_and_common_prefix_classify_without_stat_or_parent_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
+        let backend_id = BackendId("s3:synthetic".into());
+        let source = Arc::new(SyntheticSource::default());
+        let stat_calls = Arc::clone(&source.stat_calls);
+        let location = runtime.register_remote_backend(
+            backend_id.clone(),
+            "Synthetic S3".into(),
+            StableId("s3-root".into()),
+            VolumeKind::OtherNetwork,
+            source,
+        );
+        let root = ObjectRef {
+            local_path_is_lossy: false,
+            key: ObjectKey {
+                backend_id: backend_id.clone(),
+                stable_id: StableId("s3-root".into()),
+            },
+            parent_stable_id: None,
+            display_path: location.path.clone(),
+        };
+        let photos = ObjectRef {
+            local_path_is_lossy: false,
+            key: ObjectKey {
+                backend_id: backend_id.clone(),
+                stable_id: StableId("photos/".into()),
+            },
+            parent_stable_id: Some(StableId("s3-root".into())),
+            display_path: format!("{}/photos/", location.path.trim_end_matches('/')),
+        };
+        let file = ObjectRef {
+            key: ObjectKey {
+                stable_id: StableId("photo.jpg".into()),
+                ..photos.key.clone()
+            },
+            parent_stable_id: Some(StableId("s3-root".into())),
+            display_path: format!("{}/photo.jpg", location.path.trim_end_matches('/')),
+            ..photos.clone()
+        };
+        assert!(runtime.is_directory_object(&root).await.unwrap());
+        assert!(runtime.is_directory_object(&photos).await.unwrap());
+        assert!(!runtime.is_directory_object(&file).await.unwrap());
+        assert_eq!(
+            stat_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "S3 roots and virtual prefixes must not issue HEAD requests"
+        );
     }
 
     async fn assert_rejected_without_writes(source: &Path, destination: &Path) {
