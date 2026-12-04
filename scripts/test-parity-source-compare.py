@@ -203,7 +203,7 @@ class ParitySourceCompareTests(unittest.TestCase):
         pair = m.paired_records(baseline, candidate, 'J2K')[0]
         self.assertEqual(pair['round_deltas_ns'], [5, -5, 5, -5, 5, -5, 5, -5])
         self.assertEqual(pair['balanced_delta_sums_ns'], [0, 0, 0, 0])
-        # Pooled medians can diverge from the drift-free mean; the pooled delta
+        # Pooled medians can diverge from the order-balanced mean; the pooled delta
         # is reported only and must not decide the gate on its own.
         self.assertEqual(pair['candidate_minus_baseline_ns'],
                          candidate['timings'][0]['timing']['median']

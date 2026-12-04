@@ -617,8 +617,8 @@ class ReleaseParityTests(unittest.TestCase):
         self.save("linux", resummarize(legacy))
         self.assert_rejected()
 
-    def test_accepts_zero_slowdown_under_monotone_drift(self):
-        """Monotone runner drift cancels in opposite-order balanced sums."""
+    def test_cancels_shared_constant_slope_drift(self):
+        """Opposite-order pairs cancel a shared constant-slope timing profile."""
         baseline_medians = [100, 115, 120, 135, 140, 155, 160, 175]
         candidate_medians = [105, 110, 125, 130, 145, 150, 165, 170]
         baseline_deltas = deltas_for_round_medians(baseline_medians, 100)
@@ -647,10 +647,10 @@ class ReleaseParityTests(unittest.TestCase):
         self.assertEqual(pair["balanced_delta_sums_ns"], [20, 20, 20, 16])
         self.save("linux", report)
         result = self.assert_rejected()
-        self.assertIn("paired candidate slowdown", result.stderr)
+        self.assertIn("paired parity estimate", result.stderr)
 
     def test_pooled_median_alone_does_not_gate(self):
-        """A large pooled median delta with small drift-free effect passes."""
+        """A large pooled median delta with a small order-balanced effect passes."""
         baseline_medians = [100] * m.ROUNDS
         candidate_medians = [130, 70, 130, 70, 130, 70, 130, 130]
         baseline_deltas = [0] * m.SAMPLES_PER_SIDE
@@ -668,8 +668,8 @@ class ReleaseParityTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
-    def test_accepts_curved_drift_residual_with_zero_variance(self):
-        """Curved monotone drift leaves a 5ns residual; sub-2% noise passes."""
+    def test_accepts_curved_drift_residual_below_the_effect_floor(self):
+        """This particular curved profile leaves only a 5ns residual below the floor."""
         baseline_medians = [1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000]
         candidate_medians = [1498, 1512, 3478, 3532, 5458, 5552, 7438, 7572]
         baseline_deltas = deltas_for_round_medians(baseline_medians, 1000)
@@ -684,6 +684,27 @@ class ReleaseParityTests(unittest.TestCase):
         self.save("linux", report)
         result = self.gate()
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_curved_shared_profile_can_trip_gate_above_effect_floor(self):
+        """Curved shared drift can exceed the floor with no assigned treatment effect."""
+        # B/C,C/B rounds from a monotone shared timing profile. Opposite order
+        # leaves the same curvature residual in every pair: (400-50)/2 = 175ns.
+        baseline_medians = [1000, 1550, 1600, 2150, 2200, 2750, 2800, 3350]
+        candidate_medians = [1400, 1500, 2000, 2100, 2600, 2700, 3200, 3300]
+        baseline_deltas = deltas_for_round_medians(baseline_medians, 1000)
+        candidate_deltas = deltas_for_round_medians(candidate_medians, 1000)
+        report = make_report("linux", baseline_median=1000, candidate_median=1000,
+                             baseline_deltas=baseline_deltas,
+                             candidate_deltas=candidate_deltas)
+        pair = report["paired_latency"][0]
+        self.assertEqual(pair["round_deltas_ns"],
+                         [400, -50, 400, -50, 400, -50, 400, -50])
+        self.assertEqual(pair["balanced_delta_sums_ns"], [350, 350, 350, 350])
+        self.save("linux", report)
+        result = self.assert_rejected()
+        self.assertIn("paired parity estimate", result.stderr)
+        self.assertIn("effect 175.000ns", result.stderr)
+        self.assertIn("zero variance", result.stderr)
 
     def test_accepts_sub_two_percent_zero_variance_shift(self):
         """Uniform 100->101ns (1ns, 1%) has zero variance but passes as noise."""
@@ -707,7 +728,7 @@ class ReleaseParityTests(unittest.TestCase):
         self.assertEqual(pair["balanced_delta_sums_ns"], [20] * 4)
         self.save("linux", report)
         result = self.assert_rejected()
-        self.assertIn("paired candidate slowdown", result.stderr)
+        self.assertIn("paired parity estimate", result.stderr)
 
     def test_rejects_tampered_min_relative_effect_policy(self):
         """A policy with changed min_relative_effect is rejected."""

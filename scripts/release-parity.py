@@ -3,16 +3,19 @@
 
 Consumes three bounded reports from scripts/parity_source_compare.py, one per
 platform, and verifies source/revision/harness binding, strict identity, the
-declared (B/C, C/B) x4 round alternation, recomputed statistics from 24
-chronological samples per side with eight block medians, and a drift-invariant
-magnitude-aware t test over four balanced round-pair sums. A candidate fails
-only when the mean of the four drift-free estimates is positive, exceeds 2%
-of the baseline median, with
-t = effect/(sd/2) at or above the Bonferroni-calibrated df=3 threshold;
-magnitude matters and monotone runner drift cancels in each opposite-order
-pair sum; sub-2% shifts are treated as runner noise. The pooled median delta
-is reported, not used as a gate. This
-verifier makes no parity claim of its own, runs no builds and writes nothing.
+declared (B/C, C/B) x4 round alternation, and recomputed statistics from 24
+chronological samples per side with eight block medians. The gate averages four
+order-balanced estimates (each opposite-order pair contributes (d0+d1)/2) and
+applies a magnitude-aware t threshold. That schedule cancels a shared
+timing-drift component when its increments across the two reversed-order
+rounds are approximately equal (as with a locally linear profile under
+symmetric timing), not arbitrary monotone or curved drift; curvature can leave
+a systematic residual above the configured 2% floor.
+The floor is a policy threshold, not a measured bound on runner noise, and a
+failure means only that the configured estimate and t criteria were met, not
+that the candidate caused a slowdown. The pooled median delta is reported for
+audit, not gated. This verifier makes no parity claim of its own, runs no builds
+and writes nothing.
 """
 
 import argparse
@@ -346,14 +349,16 @@ def check_pairs(pairs, maps, section_name, policy, label):
         estimates = [value / 2.0 for value in balanced]
         mean = effect
         if all(estimate == mean for estimate in estimates):
-            raise ValueError(f"{label}: {section_name} {operation} paired candidate slowdown: "
-                             f"effect {effect:.3f}ns with zero variance across 4 estimates")
+            raise ValueError(
+                f"{label}: {section_name} {operation} paired parity estimate meets the "
+                f"effect floor with zero variance across 4 estimates: effect {effect:.3f}ns")
         variance = sum((estimate - mean) ** 2 for estimate in estimates) / 3.0
         deviation = math.sqrt(variance)
         statistic = effect / (deviation / 2.0)
         require(statistic < t_critical,
-                f"{label}: {section_name} {operation} paired candidate slowdown: "
-                f"effect {effect:.3f}ns t {statistic:.3f} >= {t_critical:.3f}")
+                f"{label}: {section_name} {operation} paired parity estimate meets the "
+                f"effect and t thresholds: effect {effect:.3f}ns "
+                f"t {statistic:.3f} >= {t_critical:.3f}")
 
 
 def validate_report(report, path, platform, expected, harness_digest, build_script_digest,

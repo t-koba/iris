@@ -4,19 +4,21 @@
 Builds detached worktrees for two exact source revisions and runs the pinned
 corpus smoke and the shared JPEG 2000 smoke alternately in eight rounds
 ((B/C, C/B) repeated four times). Each side contributes three chronological
-samples per block, pooled into 24 samples per operation. Every adjacent round
-pair uses opposite order, so a constant within-pair drift cancels in the paired
-round sums. Each timing record keeps its 24 chronological samples for audit and
+samples per block, pooled into 24 samples per operation. Opposite-order round
+pairs cancel a shared timing-drift component only when its increments across
+the two reversed-order rounds are approximately equal (as with a locally linear
+profile under symmetric timing); they do not remove arbitrary monotone or curved
+drift. Each timing record keeps its 24 chronological samples for audit and
 pooled median reporting plus eight block medians (round_medians_ns), one per
 round; paired records carry round-by-round candidate-minus-baseline deltas
-(round_deltas_ns) and four drift-free balanced sums (balanced_delta_sums_ns
-= [d0+d1, d2+d3, d4+d5, d6+d7]). The verifier averages the four drift-free
-estimates and applies a magnitude-aware t test, so a consistent slowdown is
-detectable while unchanged paths are not failed by monotone runner drift.
-Every round repeats full correctness/output validation. This script writes a
-bounded JSON report, never uploads bytes, changes release policy or asserts
-parity. Baseline dependencies may need network; run with CARGO_NET_OFFLINE=1
-only when both dependency sets are already cached.
+(round_deltas_ns) and four order-balanced sums (balanced_delta_sums_ns
+= [d0+d1, d2+d3, d4+d5, d6+d7]). The verifier averages the four estimates and
+applies the configured magnitude/t criteria; curvature can leave a systematic
+residual and cause a false slowdown report. Every round repeats full
+correctness/output validation. This script writes a bounded JSON report, never
+uploads bytes, changes release policy or asserts parity. Baseline dependencies
+may need network; run with CARGO_NET_OFFLINE=1 only when both dependency sets
+are already cached.
 """
 
 import argparse
