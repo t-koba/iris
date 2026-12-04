@@ -1,7 +1,8 @@
 use crate::chunked::{
-    copy_chunked_to_multipart, copy_chunked_with_range_writes, should_use_chunked_range_write,
-    transfer_canceled, ChunkRetryControls, ChunkStateRecorder, ChunkedRangeWriteRequest,
-    MultipartCopyRequest, CHUNKED_RANGE_DEFAULT_IN_FLIGHT, CHUNKED_RANGE_MIN_BYTES,
+    copy_chunked_to_multipart, copy_chunked_with_range_writes, reconcile_multipart_before_stream,
+    should_use_chunked_range_write, transfer_canceled, ChunkRetryControls, ChunkStateRecorder,
+    ChunkedRangeWriteRequest, MultipartCopyRequest, CHUNKED_RANGE_DEFAULT_IN_FLIGHT,
+    CHUNKED_RANGE_MIN_BYTES,
 };
 use crate::error_handler::RetryPolicy;
 use crate::method_selector::recommended_workers_for_backend;
@@ -436,6 +437,11 @@ async fn relay_copy_data(
 ) -> Result<TransferResult, BackendError> {
     let control = options.control.cloned().unwrap_or_default();
     let retry_policy = options.retry_policy.cloned().unwrap_or_default();
+    let retry_controls = || ChunkRetryControls {
+        policy: retry_policy.clone(),
+        pause_rx: control.pause_receiver(),
+        cancel_token: control.cancel_token(),
+    };
     let src_capabilities = src_backend.capabilities();
     let dst_capabilities = dst_backend.capabilities();
     let range_total_bytes = src_capabilities
@@ -469,88 +475,87 @@ async fn relay_copy_data(
                 job_id: context.job_id.clone(),
                 entry_index: context.entry_index,
                 progress_tx,
-                retry: ChunkRetryControls {
-                    policy: retry_policy,
-                    pause_rx: control.pause_receiver(),
-                    cancel_token: control.cancel_token(),
-                },
+                retry: retry_controls(),
             })
             .await?;
             return Ok(finish_file(progress_tx, total_len));
         }
     }
-    let chunked_in_flight =
-        || recommended_workers_for_backend(&src.key.backend_id.0, CHUNKED_RANGE_DEFAULT_IN_FLIGHT);
-    let new_recorder = || {
-        options.resumable.map(|context| {
+    if should_use_chunked_range_write(
+        range_total_bytes,
+        src_capabilities.can_range_read,
+        dst_capabilities.can_range_write,
+    ) {
+        let total_bytes = range_total_bytes.expect("chunked range write copy requires known size");
+        let max_in_flight =
+            recommended_workers_for_backend(&src.key.backend_id.0, CHUNKED_RANGE_DEFAULT_IN_FLIGHT);
+        let recorder = options.resumable.map(|context| {
             ChunkStateRecorder::new(
                 Arc::clone(&context.job_store),
                 context.job_id.clone(),
                 context.entry_index,
                 source_metadata.and_then(|metadata| metadata.etag.clone()),
             )
+        });
+        copy_chunked_with_range_writes(ChunkedRangeWriteRequest {
+            src_backend,
+            src: src.clone(),
+            dst_backend,
+            dst,
+            on_conflict: options.on_conflict,
+            total_len: total_bytes,
+            source_identity: source_metadata.and_then(source_resume_identity),
+            requested_in_flight: max_in_flight,
+            recorder,
+            progress_tx,
+            pause_rx: control.pause_receiver(),
+            cancel_token: control.cancel_token(),
+            retry_policy,
         })
+        .await?;
+        return Ok(finish_file(progress_tx, total_bytes));
+    }
+    if let Some(context) = options.resumable {
+        reconcile_multipart_before_stream(
+            dst_backend,
+            dst,
+            &context.job_store,
+            &context.job_id,
+            context.entry_index,
+            &retry_controls(),
+        )
+        .await?;
+    }
+    let conditional_size = source_metadata.and_then(|metadata| {
+        let size = (!metadata.is_dir).then_some(metadata.size).flatten()?;
+        let etag = metadata.etag.as_deref()?;
+        is_strong_http_etag(etag).then_some((size, etag))
+    });
+    let (src_handle, validated_size) = if let Some((size, etag)) = conditional_size {
+        match src_backend.read_with_etag(src, etag).await {
+            Ok(handle) => (handle, Some(size)),
+            Err(BackendError::Unsupported { .. }) => (src_backend.read(src, None).await?, None),
+            Err(error) => return Err(error),
+        }
+    } else {
+        (src_backend.read(src, None).await?, None)
     };
-    let (source_reader, total_bytes): (Pin<Box<dyn AsyncRead + Send>>, Option<u64>) =
-        if should_use_chunked_range_write(
-            range_total_bytes,
-            src_capabilities.can_range_read,
-            dst_capabilities.can_range_write,
-        ) {
-            let total_bytes =
-                range_total_bytes.expect("chunked range write copy requires known size");
-            let max_in_flight = chunked_in_flight();
-            let recorder = new_recorder();
-            copy_chunked_with_range_writes(ChunkedRangeWriteRequest {
-                src_backend,
-                src: src.clone(),
-                dst_backend,
-                dst,
-                on_conflict: options.on_conflict,
-                total_len: total_bytes,
-                source_identity: source_metadata.and_then(source_resume_identity),
-                requested_in_flight: max_in_flight,
-                recorder,
-                progress_tx,
-                pause_rx: control.pause_receiver(),
-                cancel_token: control.cancel_token(),
-                retry_policy: retry_policy.clone(),
-            })
-            .await?;
-            return Ok(finish_file(progress_tx, total_bytes));
-        } else {
-            let conditional_size = source_metadata.and_then(|metadata| {
-                let size = (!metadata.is_dir).then_some(metadata.size).flatten()?;
-                let etag = metadata.etag.as_deref()?;
-                is_strong_http_etag(etag).then_some((size, etag))
-            });
-            let (src_handle, validated_size) = if let Some((size, etag)) = conditional_size {
-                match src_backend.read_with_etag(src, etag).await {
-                    Ok(handle) => (handle, Some(size)),
-                    Err(BackendError::Unsupported { .. }) => {
-                        (src_backend.read(src, None).await?, None)
-                    }
-                    Err(error) => return Err(error),
-                }
-            } else {
-                (src_backend.read(src, None).await?, None)
-            };
-            let expected =
-                validated_size.or_else(|| src_handle.content_length.and(range_total_bytes));
-            let total_bytes = match (expected, src_handle.content_length) {
-                (Some(expected), Some(actual)) if expected != actual => {
-                    return Err(BackendError::Internal(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "source size changed between metadata and read",
-                    ))));
-                }
-                (Some(expected), _) => Some(expected),
-                (None, actual) => actual,
-            };
-            (src_handle.stream, total_bytes)
-        };
+    let expected = validated_size.or_else(|| src_handle.content_length.and(range_total_bytes));
+    let total_bytes = match (expected, src_handle.content_length) {
+        (Some(expected), Some(actual)) if expected != actual => {
+            return Err(BackendError::Internal(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "source size changed between metadata and read",
+            ))));
+        }
+        (Some(expected), _) => Some(expected),
+        (None, actual) => actual,
+    };
+    if control.cancel_token.is_cancelled() {
+        return transfer_canceled();
+    }
     write_relay_stream(
-        source_reader,
+        src_handle.stream,
         total_bytes,
         dst_backend,
         dst,
@@ -728,7 +733,9 @@ mod tests {
     use std::io::Cursor;
 
     use iris_core_domain::types::transfer::{JobState, TaskId, TaskKind, TaskState};
-    use iris_jobstore::repository::{PersistedChunkState, PersistedJob, PersistedTask};
+    use iris_jobstore::repository::{
+        PersistedChunkState, PersistedJob, PersistedMultipartUpload, PersistedTask,
+    };
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
@@ -4170,8 +4177,6 @@ mod tests {
 
     impl StaleMultipartFixture {
         async fn new(job_id: JobId) -> Self {
-            use iris_jobstore::repository::PersistedMultipartUpload;
-
             let source = MockBackend::new("s3:source", false);
             source.put("source.bin", b"new");
             let destination = MockBackend::new("s3-multipart:destination", false);
@@ -4222,6 +4227,42 @@ mod tests {
             }
         }
 
+        fn journaled_upload(&self) -> Option<PersistedMultipartUpload> {
+            self.store.load_multipart_upload(&self.job_id, 0).unwrap()
+        }
+
+        async fn stream_copy(
+            &self,
+            dst: &ObjectRef,
+            entry_index: u64,
+            control: Option<&TransferControl>,
+        ) -> Result<(), BackendError> {
+            let (progress_tx, _progress_rx) =
+                watch::channel(ProgressInfo::single_file(0, Some(3), false));
+            client_relay_copy(
+                &self.source,
+                &make_ref("s3:source", "source.bin"),
+                &self.destination,
+                dst,
+                &progress_tx,
+                CopyRelayOptions {
+                    on_conflict: ConflictResolution::Overwrite,
+                    control,
+                    resumable: Some(&ResumableTransferContext {
+                        job_store: Arc::clone(&self.store),
+                        job_id: self.job_id.clone(),
+                        entry_index,
+                    }),
+                    retry_policy: Some(&RetryPolicy {
+                        max_retries: 0,
+                        ..RetryPolicy::default()
+                    }),
+                },
+            )
+            .await
+            .map(|_| ())
+        }
+
         async fn copy(
             &self,
             max_retries: u32,
@@ -4262,6 +4303,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stream_fallback_retires_stale_multipart_before_writing() {
+        let fixture = StaleMultipartFixture::new(JobId(93)).await;
+        let dst = make_ref("s3-multipart:destination", "destination.bin");
+        fixture.destination.put("destination.bin", b"old");
+        fixture.destination.fail_next_aborts(1);
+
+        assert!(matches!(
+            fixture.stream_copy(&dst, 0, None).await,
+            Err(BackendError::Network(_))
+        ));
+        assert_eq!(fixture.destination.abort_call_count(), 1);
+        assert!(fixture.destination.write_lengths.lock().unwrap().is_empty());
+        assert_eq!(
+            fixture.destination.get("destination.bin"),
+            Some(b"old".to_vec())
+        );
+        assert_eq!(
+            fixture.journaled_upload().unwrap().upload_id,
+            fixture.stale.upload_id
+        );
+
+        fixture.stream_copy(&dst, 0, None).await.unwrap();
+        assert_eq!(fixture.destination.abort_call_count(), 2);
+        assert_eq!(fixture.destination.created_multipart_uploads(), 1);
+        assert_eq!(fixture.destination.stream_write_count(), 1);
+        assert_eq!(
+            fixture.destination.get("destination.bin"),
+            Some(b"new".to_vec())
+        );
+        assert!(fixture.journaled_upload().is_none());
+    }
+
+    #[tokio::test]
+    async fn stream_fallback_checks_exact_entry_and_destination_binding() {
+        let fixture = StaleMultipartFixture::new(JobId(93)).await;
+        let other_path = make_ref("s3-multipart:destination", "other.bin");
+        let other_backend = make_ref("s3-multipart:other", "destination.bin");
+        for dst in [&other_path, &other_backend] {
+            assert!(matches!(
+                fixture.stream_copy(dst, 0, None).await,
+                Err(BackendError::Conflict { .. })
+            ));
+        }
+        assert!(fixture.destination.write_lengths.lock().unwrap().is_empty());
+
+        fixture.stream_copy(&other_path, 1, None).await.unwrap();
+        assert_eq!(fixture.destination.get("other.bin"), Some(b"new".to_vec()));
+        assert_eq!(fixture.destination.abort_call_count(), 0);
+        assert_eq!(
+            fixture.journaled_upload().unwrap().upload_id,
+            fixture.stale.upload_id
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_fallback_does_not_overwrite_a_pending_multipart_conflict() {
+        let fixture = StaleMultipartFixture::new(JobId(93)).await;
+        let dst = make_ref("s3-multipart:destination", "destination.bin");
+        fixture.destination.put("destination.bin", b"old");
+        let mut upload = fixture.journaled_upload().unwrap();
+        upload.cleanup_pending = true;
+        fixture.store.save_multipart_upload(&upload).unwrap();
+        fixture.destination.fail_next_aborts(1);
+
+        assert!(matches!(
+            fixture.stream_copy(&dst, 0, None).await,
+            Err(BackendError::Conflict { .. })
+        ));
+        assert_eq!(
+            fixture.journaled_upload().unwrap().upload_id,
+            fixture.stale.upload_id
+        );
+
+        assert!(matches!(
+            fixture.stream_copy(&dst, 0, None).await,
+            Err(BackendError::Conflict { .. })
+        ));
+        assert_eq!(fixture.destination.abort_call_count(), 2);
+        assert!(fixture.journaled_upload().is_none());
+        assert!(fixture.destination.write_lengths.lock().unwrap().is_empty());
+        assert_eq!(
+            fixture.destination.get("destination.bin"),
+            Some(b"old".to_vec())
+        );
+    }
+
+    #[tokio::test]
     async fn stale_multipart_session_stays_journaled_until_abort_succeeds() {
         let fixture = StaleMultipartFixture::new(JobId(93)).await;
         fixture.destination.fail_next_aborts(1);
@@ -4275,12 +4403,7 @@ mod tests {
         assert_eq!(fixture.destination.abort_call_count(), 1);
         assert!(fixture.source.read_ranges().is_empty());
         assert_eq!(
-            fixture
-                .store
-                .load_multipart_upload(&fixture.job_id, 0)
-                .unwrap()
-                .unwrap()
-                .upload_id,
+            fixture.journaled_upload().unwrap().upload_id,
             fixture.stale.upload_id
         );
         assert_eq!(
@@ -4300,12 +4423,7 @@ mod tests {
             .await
             .expect("simulate remote abort succeeding before a crash");
         assert_eq!(
-            fixture
-                .store
-                .load_multipart_upload(&fixture.job_id, 0)
-                .unwrap()
-                .unwrap()
-                .upload_id,
+            fixture.journaled_upload().unwrap().upload_id,
             fixture.stale.upload_id,
             "the old upload ID remains durable until cleanup is observed"
         );
@@ -4325,11 +4443,7 @@ mod tests {
             .lock()
             .unwrap()
             .is_empty());
-        assert!(fixture
-            .store
-            .load_multipart_upload(&fixture.job_id, 0)
-            .unwrap()
-            .is_none());
+        assert!(fixture.journaled_upload().is_none());
     }
 
     #[tokio::test]
@@ -4348,71 +4462,73 @@ mod tests {
             fixture.destination.get("destination.bin"),
             Some(b"new".to_vec())
         );
-        assert!(fixture
-            .store
-            .load_multipart_upload(&fixture.job_id, 0)
-            .unwrap()
-            .is_none());
+        assert!(fixture.journaled_upload().is_none());
     }
 
     #[tokio::test]
     async fn cancellation_interrupts_stale_multipart_abort_without_replacement() {
-        let fixture = StaleMultipartFixture::new(JobId(95)).await;
-        fixture
-            .destination
-            .multipart_interrupt_after_abort
-            .store(1, Ordering::Relaxed);
-        let cancel_token = tokio_util::sync::CancellationToken::new();
-        let transfer = fixture.copy(1, cancel_token.clone());
-        tokio::pin!(transfer);
-        tokio::select! {
-            result = &mut transfer => panic!("expected the stalled abort, got {result:?}"),
-            _ = tokio::time::timeout(
-                Duration::from_secs(5),
-                fixture.destination.multipart_interrupted.notified(),
-            ) => {},
-        }
-        cancel_token.cancel();
-
-        assert!(matches!(
-            transfer.await,
-            Err(BackendError::Internal(error)) if error.to_string() == "transfer canceled"
-        ));
-        assert_eq!(fixture.destination.abort_call_count(), 1);
-        assert_eq!(fixture.destination.created_multipart_uploads(), 1);
-        assert!(fixture.source.read_ranges().is_empty());
-        assert!(fixture
-            .destination
-            .multipart_uploads
-            .lock()
-            .unwrap()
-            .is_empty());
-        assert_eq!(
+        for stream_fallback in [false, true] {
+            let fixture = StaleMultipartFixture::new(JobId(95)).await;
+            let dst = make_ref("s3-multipart:destination", "destination.bin");
             fixture
-                .store
-                .load_multipart_upload(&fixture.job_id, 0)
-                .unwrap()
-                .unwrap()
-                .upload_id,
-            fixture.stale.upload_id,
-            "canceling must retain the cleanup handle"
-        );
+                .destination
+                .multipart_interrupt_after_abort
+                .store(1, Ordering::Relaxed);
+            let control = TransferControl::new();
+            let transfer = async {
+                if stream_fallback {
+                    fixture.stream_copy(&dst, 0, Some(&control)).await
+                } else {
+                    fixture.copy(1, control.cancel_token()).await
+                }
+            };
+            tokio::pin!(transfer);
+            tokio::select! {
+                result = &mut transfer => panic!("expected the stalled abort, got {result:?}"),
+                result = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    fixture.destination.multipart_interrupted.notified(),
+                ) => result.expect("abort did not reach its interruption point"),
+            }
+            control.cancel();
 
-        fixture
-            .copy(0, tokio_util::sync::CancellationToken::new())
-            .await
+            assert!(matches!(
+                transfer.await,
+                Err(BackendError::Internal(error)) if error.to_string() == "transfer canceled"
+            ));
+            assert_eq!(fixture.destination.abort_call_count(), 1);
+            assert_eq!(fixture.destination.created_multipart_uploads(), 1);
+            assert!(fixture.source.read_ranges().is_empty());
+            assert!(fixture.destination.write_lengths.lock().unwrap().is_empty());
+            assert!(fixture
+                .destination
+                .multipart_uploads
+                .lock()
+                .unwrap()
+                .is_empty());
+            assert_eq!(
+                fixture.journaled_upload().unwrap().upload_id,
+                fixture.stale.upload_id,
+                "canceling must retain the cleanup handle"
+            );
+
+            if stream_fallback {
+                fixture.stream_copy(&dst, 0, None).await
+            } else {
+                fixture.copy(0, CancellationToken::new()).await
+            }
             .expect("the resumed retry resolves the already-aborted upload as NotFound");
-        assert_eq!(fixture.destination.abort_call_count(), 2);
-        assert_eq!(fixture.destination.created_multipart_uploads(), 2);
-        assert_eq!(
-            fixture.destination.get("destination.bin"),
-            Some(b"new".to_vec())
-        );
-        assert!(fixture
-            .store
-            .load_multipart_upload(&fixture.job_id, 0)
-            .unwrap()
-            .is_none());
+            assert_eq!(fixture.destination.abort_call_count(), 2);
+            assert_eq!(
+                fixture.destination.created_multipart_uploads(),
+                if stream_fallback { 1 } else { 2 }
+            );
+            assert_eq!(
+                fixture.destination.get("destination.bin"),
+                Some(b"new".to_vec())
+            );
+            assert!(fixture.journaled_upload().is_none());
+        }
     }
 
     #[tokio::test]

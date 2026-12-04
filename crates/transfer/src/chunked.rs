@@ -196,39 +196,11 @@ pub(crate) async fn copy_chunked_to_multipart(
         source_identity: source_identity.clone(),
     };
 
-    let persisted = job_store
-        .load_multipart_upload(&job_id, entry_index)
-        .map_err(jobstore_error_to_backend_error)?;
-    if let Some(upload) = persisted.as_ref().filter(|upload| upload.cleanup_pending) {
-        // A known competing object must never enter lost-response recovery,
-        // even when the upload has disappeared and the destination size matches.
-        if upload.destination_backend == dst.key.backend_id.0 {
-            cleanup_conflicted_multipart(
-                dst_backend,
-                &journal,
-                &multipart_session_from_persisted(upload),
-                &retry,
-            )
+    let persisted =
+        load_bound_multipart_upload(dst_backend, dst, &job_store, &job_id, entry_index, &retry)
             .await?;
-        }
-        return Err(BackendError::Conflict {
-            object: dst.clone(),
-        });
-    }
-    if let Some(upload) = &persisted {
-        // The journal stores the multipart adapter's canonical destination key.
-        // Never resume a session for a different exact target under any policy.
-        if upload.destination_backend != dst.key.backend_id.0
-            || upload.destination_path != dst_backend.get_stable_id(dst).await?.0
-        {
-            return Err(BackendError::Conflict {
-                object: dst.clone(),
-            });
-        }
-    }
     let persisted_is_valid = persisted.as_ref().is_some_and(|upload| {
-        upload.destination_backend == dst.key.backend_id.0
-            && source_identity.is_some()
+        source_identity.is_some()
             && upload.source_identity == source_identity
             && upload.total_len == total_len
             && upload.part_size == part_size
@@ -237,8 +209,8 @@ pub(crate) async fn copy_chunked_to_multipart(
     let mut session = if persisted_is_valid {
         multipart_session_from_persisted(persisted.as_ref().expect("validated upload exists"))
     } else {
-        if let Some(stale) = persisted.as_ref().map(multipart_session_from_persisted) {
-            retire_stale_multipart_session(dst_backend, &journal, &stale, &retry).await?;
+        if let Some(stale) = &persisted {
+            retire_stale_multipart_session(dst_backend, &job_store, stale, &retry).await?;
         }
         create_and_persist_multipart_session(dst_backend, dst, &on_conflict, &journal, &retry)
             .await?
@@ -391,7 +363,15 @@ pub(crate) async fn copy_chunked_to_multipart(
             // Commit the rejection before touching the remote session. A crash
             // after abort must leave a cleanup-only record, not a resumable one.
             persist_multipart_session(&journal, &session, true)?;
-            cleanup_conflicted_multipart(dst_backend, &journal, &session, &retry).await?;
+            cleanup_conflicted_multipart(
+                dst_backend,
+                &job_store,
+                &job_id,
+                entry_index,
+                &session,
+                &retry,
+            )
+            .await?;
             return Err(error);
         }
         // A non-conflict completion error (for example a lost response) may
@@ -444,6 +424,71 @@ pub(crate) async fn copy_chunked_to_multipart(
     Ok(())
 }
 
+pub(crate) async fn reconcile_multipart_before_stream(
+    backend: &dyn BackendAdapter,
+    dst: &ObjectRef,
+    job_store: &JobStore,
+    job_id: &JobId,
+    entry_index: u64,
+    retry: &ChunkRetryControls,
+) -> Result<(), BackendError> {
+    if let Some(stale) =
+        load_bound_multipart_upload(backend, dst, job_store, job_id, entry_index, retry).await?
+    {
+        retire_stale_multipart_session(backend, job_store, &stale, retry).await?;
+    }
+    Ok(())
+}
+
+async fn load_bound_multipart_upload(
+    backend: &dyn BackendAdapter,
+    dst: &ObjectRef,
+    job_store: &JobStore,
+    job_id: &JobId,
+    entry_index: u64,
+    retry: &ChunkRetryControls,
+) -> Result<Option<PersistedMultipartUpload>, BackendError> {
+    let Some(upload) = job_store
+        .load_multipart_upload(job_id, entry_index)
+        .map_err(jobstore_error_to_backend_error)?
+    else {
+        return Ok(None);
+    };
+    // The journal stores the adapter's canonical destination key, not the display path.
+    if upload.destination_backend != dst.key.backend_id.0
+        || upload.destination_path
+            != retry_interruptible_probe(
+                &retry.policy,
+                retry.pause_rx.clone(),
+                retry.cancel_token.clone(),
+                || backend.get_stable_id(dst),
+            )
+            .await?
+            .0
+    {
+        return Err(BackendError::Conflict {
+            object: dst.clone(),
+        });
+    }
+    if upload.cleanup_pending {
+        // A known competing object is still a conflict after cleanup. Do not
+        // treat an absent upload as proof of completion or replace the object.
+        cleanup_conflicted_multipart(
+            backend,
+            job_store,
+            job_id,
+            entry_index,
+            &multipart_session_from_persisted(&upload),
+            retry,
+        )
+        .await?;
+        return Err(BackendError::Conflict {
+            object: dst.clone(),
+        });
+    }
+    Ok(Some(upload))
+}
+
 async fn abort_multipart_session(
     backend: &dyn BackendAdapter,
     session: &MultipartUploadSession,
@@ -465,14 +510,13 @@ async fn abort_multipart_session(
 // Keep the durable handle until the retryable, cancellable abort is confirmed.
 async fn retire_stale_multipart_session(
     backend: &dyn BackendAdapter,
-    journal: &MultipartJournal<'_>,
-    session: &MultipartUploadSession,
+    job_store: &JobStore,
+    upload: &PersistedMultipartUpload,
     retry: &ChunkRetryControls,
 ) -> Result<(), BackendError> {
-    abort_multipart_session(backend, session, retry).await?;
-    journal
-        .job_store
-        .remove_multipart_upload(journal.job_id, journal.entry_index)
+    abort_multipart_session(backend, &multipart_session_from_persisted(upload), retry).await?;
+    job_store
+        .remove_multipart_upload(&upload.job_id, upload.entry_index)
         .map_err(jobstore_error_to_backend_error)
 }
 
@@ -499,7 +543,9 @@ async fn create_and_persist_multipart_session(
 
 async fn cleanup_conflicted_multipart(
     backend: &dyn BackendAdapter,
-    journal: &MultipartJournal<'_>,
+    job_store: &JobStore,
+    job_id: &JobId,
+    entry_index: u64,
     session: &MultipartUploadSession,
     retry: &ChunkRetryControls,
 ) -> Result<(), BackendError> {
@@ -511,9 +557,8 @@ async fn cleanup_conflicted_multipart(
         }
         return Ok(());
     }
-    journal
-        .job_store
-        .remove_multipart_upload(journal.job_id, journal.entry_index)
+    job_store
+        .remove_multipart_upload(job_id, entry_index)
         .map_err(jobstore_error_to_backend_error)
 }
 
