@@ -59,6 +59,53 @@ impl DriveOverwrite {
     pub(crate) fn is_move(&self) -> bool {
         self.0.is_move
     }
+
+    pub(super) fn destination(&self) -> &ObjectRef {
+        &self.0.target
+    }
+
+    pub(super) async fn verify_directory_move_source(
+        &self,
+        source_adapter: &dyn BackendAdapter,
+        destination_adapter: &dyn BackendAdapter,
+        source: &ObjectRef,
+        control: &TransferControl,
+    ) -> Result<(), String> {
+        if !same_target(source, &self.0.source)
+            || compare(source_adapter, source, &self.0.after, None, Some(control)).await?
+                != Match::Expected
+        {
+            return Err("Drive Move source changed before deletion".into());
+        }
+        if compare(
+            destination_adapter,
+            &self.0.target,
+            &self.0.after,
+            None,
+            Some(control),
+        )
+        .await?
+            != Match::Expected
+        {
+            return Err("Drive Move destination changed before source deletion".into());
+        }
+        Ok(())
+    }
+
+    /// Keep Undo as a copy until directory cleanup has actually removed this source.
+    pub(super) fn mark_directory_move_source_removed(&mut self) {
+        let copy = &self.0;
+        self.0 = Arc::new(Change {
+            source: copy.source.clone(),
+            target: copy.target.clone(),
+            before: copy.before.clone(),
+            after: copy.after.clone(),
+            before_mtime: copy.before_mtime,
+            after_mtime: copy.after_mtime,
+            is_move: true,
+            current_source: Mutex::new(None),
+        });
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -1161,7 +1208,7 @@ fn snapshot_error(error: impl std::fmt::Display) -> String {
     format!("Drive overwrite snapshot: {error}")
 }
 
-async fn delete_exact_source(
+pub(super) async fn delete_exact_source(
     backend: &dyn BackendAdapter,
     source: &ObjectRef,
 ) -> Result<(), String> {

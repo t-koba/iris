@@ -1051,27 +1051,140 @@ async fn directory_copy_reports_an_unidentified_create_without_trashing_it() {
 }
 
 #[tokio::test]
-async fn directory_move_skip_preserves_source_directory_and_existing_drive_child() {
+async fn directory_move_keeps_a_local_child_added_after_enumeration() {
+    use crate::runtime::transfer_driver::tests::install_directory_child_pause;
+
     let fixture = Fixture::new();
     let source = tempfile::tempdir().unwrap();
-    let source_file = source.path().join("target.bin");
-    std::fs::write(&source_file, b"source bytes").unwrap();
-    let job_id = JobId(9_101_001);
+    let copied = source.path().join("copied.bin");
+    let unvisited = source.path().join("unvisited.bin");
+    std::fs::write(&copied, AFTER).unwrap();
+    let source_ref = ObjectRef {
+        display_path: source.path().to_str().unwrap().into(),
+        ..fixture
+            .runtime
+            .object_ref_for_drop_path(source.path())
+            .unwrap()
+    };
+    let destination = virtual_root_path(&fixture.target.key.backend_id).join("new-folder");
+    let job_id = JobId(9_101_004);
     fixture
         .runtime
         .job_manager
         .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
-    let source_path = source.path().to_string_lossy().into_owned();
-    let source_ref = ObjectRef {
-        key: ObjectKey {
-            backend_id: BackendId("local".into()),
-            stable_id: StableId(source_path.clone()),
+    let pause = install_directory_child_pause(&job_id);
+    let mut transfer = tokio::spawn(Arc::clone(&fixture.runtime).apply_pending_item(
+        job_id.clone(),
+        0,
+        PendingFileItem {
+            source: source_ref,
+            destination_path: destination.to_string_lossy().into_owned(),
+            installed_path: None,
+            undoable: false,
         },
-        parent_stable_id: None,
-        display_path: source_path,
-        local_path_is_lossy: false,
+        true,
+        ConflictResolution::Fail,
+        0,
+    ));
+    tokio::select! {
+        () = pause.entered.notified() => {}
+        result = &mut transfer => panic!("transfer did not reach its first child: {result:?}"),
+    }
+    std::fs::write(&unvisited, RACED).unwrap();
+    pause.release.notify_one();
+    let error = transfer.await.unwrap().unwrap_err();
+
+    assert!(
+        error.message().contains("Drive Move source changed")
+            || error.message().contains("Drive Move incomplete"),
+        "{error:?}"
+    );
+    // Failing before any deletion keeps both the visited child and the late file.
+    assert!(source.path().is_dir());
+    assert_eq!(std::fs::read(&unvisited).unwrap(), RACED);
+    assert_eq!(std::fs::read(&copied).unwrap(), AFTER);
+    let drive = lock(&fixture.drive.0);
+    let [file] = drive.created_files.as_slice() else {
+        panic!("only the enumerated child should have been copied");
     };
-    let destination = virtual_root_path(&fixture.target.key.backend_id);
+    assert_eq!(file.object.display_path, "new-folder/copied.bin");
+    assert_eq!(file.bytes, AFTER);
+    fixture.runtime.cancel_job(&job_id);
+}
+
+#[tokio::test]
+async fn directory_move_refreshes_an_empty_source_before_removing_it() {
+    use crate::runtime::transfer_driver::tests::install_drive_move_cleanup_pause;
+
+    let fixture = Fixture::new();
+    let source = tempfile::tempdir().unwrap();
+    let late_file = source.path().join("late.bin");
+    let source_ref = ObjectRef {
+        display_path: source.path().to_str().unwrap().into(),
+        ..fixture
+            .runtime
+            .object_ref_for_drop_path(source.path())
+            .unwrap()
+    };
+    let destination = virtual_root_path(&fixture.target.key.backend_id).join("empty-folder");
+    let job_id = JobId(9_101_010);
+    fixture
+        .runtime
+        .job_manager
+        .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
+    let pause = install_drive_move_cleanup_pause(&job_id);
+    let mut transfer = tokio::spawn(Arc::clone(&fixture.runtime).apply_pending_item(
+        job_id.clone(),
+        0,
+        PendingFileItem {
+            source: source_ref,
+            destination_path: destination.to_string_lossy().into_owned(),
+            installed_path: None,
+            undoable: false,
+        },
+        true,
+        ConflictResolution::Fail,
+        0,
+    ));
+    tokio::select! {
+        () = pause.entered.notified() => {}
+        result = &mut transfer => panic!("transfer did not reach Drive Move cleanup: {result:?}"),
+    }
+    std::fs::write(&late_file, RACED).unwrap();
+    pause.release.notify_one();
+    let error = transfer.await.unwrap().unwrap_err();
+
+    assert!(
+        error.message().contains("source changed before deletion"),
+        "{error:?}"
+    );
+    assert_eq!(std::fs::read(&late_file).unwrap(), RACED);
+    assert!(source.path().is_dir());
+    assert!(lock(&fixture.drive.0).created_files.is_empty());
+    fixture.runtime.cancel_job(&job_id);
+}
+
+#[tokio::test]
+async fn directory_move_deletes_local_tree_after_verified_copies() {
+    let fixture = Fixture::new();
+    let source = tempfile::tempdir().unwrap();
+    let first = source.path().join("a-first.bin");
+    let second = source.path().join("b-second.bin");
+    std::fs::write(&first, AFTER).unwrap();
+    std::fs::write(&second, AFTER).unwrap();
+    let source_ref = ObjectRef {
+        display_path: source.path().to_str().unwrap().into(),
+        ..fixture
+            .runtime
+            .object_ref_for_drop_path(source.path())
+            .unwrap()
+    };
+    let destination = virtual_root_path(&fixture.target.key.backend_id).join("new-folder");
+    let job_id = JobId(9_101_007);
+    fixture
+        .runtime
+        .job_manager
+        .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
     let outcome = Arc::clone(&fixture.runtime)
         .apply_pending_item(
             job_id.clone(),
@@ -1083,20 +1196,271 @@ async fn directory_move_skip_preserves_source_directory_and_existing_drive_child
                 undoable: false,
             },
             true,
-            ConflictResolution::Skip,
+            ConflictResolution::Fail,
             0,
         )
         .await
-        .expect("a skipped child is a successful partial operation");
-    assert!(!outcome.applied);
-    assert_eq!(std::fs::read(&source_file).unwrap(), b"source bytes");
-    assert!(source.path().is_dir());
+        .expect("verified copies should let the Move delete its sources");
+
+    assert!(outcome.applied);
+    assert!(!source.path().exists());
     let drive = lock(&fixture.drive.0);
+    assert_eq!(drive.created_files.len(), 2);
+    let mut names = drive
+        .created_files
+        .iter()
+        .map(|file| file.object.display_path.clone())
+        .collect::<Vec<_>>();
+    names.sort();
     assert_eq!(
-        drive.target.object.key.stable_id,
-        StableId("target-id".into())
+        names,
+        [
+            "new-folder/a-first.bin".to_string(),
+            "new-folder/b-second.bin".to_string()
+        ]
     );
-    assert_eq!(drive.target.bytes, BEFORE);
+    for file in &drive.created_files {
+        assert_eq!(file.bytes, AFTER);
+    }
+    fixture.runtime.cancel_job(&job_id);
+}
+
+#[tokio::test]
+async fn directory_move_preserves_source_when_destination_changes_after_copy() {
+    use crate::runtime::transfer_driver::tests::install_drive_move_cleanup_pause;
+
+    let fixture = Fixture::new();
+    let source = tempfile::tempdir().unwrap();
+    let victim = source.path().join("victim.bin");
+    std::fs::write(&victim, AFTER).unwrap();
+    let source_ref = ObjectRef {
+        display_path: source.path().to_str().unwrap().into(),
+        ..fixture
+            .runtime
+            .object_ref_for_drop_path(source.path())
+            .unwrap()
+    };
+    let destination = virtual_root_path(&fixture.target.key.backend_id).join("new-folder");
+    let job_id = JobId(9_101_008);
+    fixture
+        .runtime
+        .job_manager
+        .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
+    let pause = install_drive_move_cleanup_pause(&job_id);
+    let mut transfer = tokio::spawn(Arc::clone(&fixture.runtime).apply_pending_item(
+        job_id.clone(),
+        0,
+        PendingFileItem {
+            source: source_ref,
+            destination_path: destination.to_string_lossy().into_owned(),
+            installed_path: None,
+            undoable: false,
+        },
+        true,
+        ConflictResolution::Fail,
+        0,
+    ));
+    tokio::select! {
+        () = pause.entered.notified() => {}
+        result = &mut transfer => panic!("transfer did not reach Drive Move cleanup: {result:?}"),
+    }
+    // The copy already reached Drive; changing it must block source deletion.
+    lock(&fixture.drive.0).created_files[0].bytes = RACED.to_vec();
+    pause.release.notify_one();
+    let error = transfer.await.unwrap().unwrap_err();
+    assert!(
+        error.message().contains("verify")
+            || error.message().contains("mismatch")
+            || error.message().contains("Drive Move"),
+        "{error:?}"
+    );
+    assert!(source.path().is_dir());
+    assert_eq!(std::fs::read(&victim).unwrap(), AFTER);
+    assert_eq!(lock(&fixture.drive.0).created_files[0].bytes, RACED);
+    fixture.runtime.cancel_job(&job_id);
+}
+
+#[tokio::test]
+async fn directory_move_overwrite_keeps_source_when_destination_changes_before_cleanup() {
+    use crate::runtime::transfer_driver::tests::install_drive_move_cleanup_pause;
+
+    let fixture = Fixture::new();
+    let source = tempfile::tempdir().unwrap();
+    let source_file = source.path().join("target.bin");
+    std::fs::write(&source_file, AFTER).unwrap();
+    let source_ref = ObjectRef {
+        display_path: source.path().to_str().unwrap().into(),
+        ..fixture
+            .runtime
+            .object_ref_for_drop_path(source.path())
+            .unwrap()
+    };
+    let destination = virtual_root_path(&fixture.target.key.backend_id);
+    let job_id = JobId(9_101_009);
+    fixture
+        .runtime
+        .job_manager
+        .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
+    let pause = install_drive_move_cleanup_pause(&job_id);
+    let mut transfer = tokio::spawn(Arc::clone(&fixture.runtime).apply_pending_item(
+        job_id.clone(),
+        0,
+        PendingFileItem {
+            source: source_ref,
+            destination_path: destination.to_string_lossy().into_owned(),
+            installed_path: None,
+            undoable: false,
+        },
+        true,
+        ConflictResolution::Overwrite,
+        0,
+    ));
+    tokio::select! {
+        () = pause.entered.notified() => {}
+        result = &mut transfer => panic!("transfer did not reach Drive Move cleanup: {result:?}"),
+    }
+    lock(&fixture.drive.0).target.bytes = RACED.to_vec();
+    pause.release.notify_one();
+    let error = transfer.await.unwrap().unwrap_err();
+
+    assert!(
+        error
+            .message()
+            .contains("destination changed before source deletion"),
+        "{error:?}"
+    );
+    assert!(source.path().is_dir());
+    assert_eq!(std::fs::read(&source_file).unwrap(), AFTER);
+    assert_eq!(lock(&fixture.drive.0).target.bytes, RACED);
+    fixture.runtime.cancel_job(&job_id);
+}
+
+#[tokio::test]
+async fn directory_move_skip_preserves_even_the_source_child_that_was_copied() {
+    use crate::runtime::transfer_driver::tests::install_directory_child_pause;
+
+    let fixture = Fixture::new();
+    let source = tempfile::tempdir().unwrap();
+    let skipped = source.path().join("skipped.bin");
+    let copied = source.path().join("copied.bin");
+    std::fs::write(&skipped, AFTER).unwrap();
+    std::fs::write(&copied, AFTER).unwrap();
+    let source_ref = ObjectRef {
+        display_path: source.path().to_str().unwrap().into(),
+        ..fixture
+            .runtime
+            .object_ref_for_drop_path(source.path())
+            .unwrap()
+    };
+    let root = virtual_root_path(&fixture.target.key.backend_id);
+    let destination = root.join("new-folder");
+    let mut raced = fixture.target.clone();
+    raced.key.stable_id = StableId("concurrent-id".into());
+    raced.display_path = "new-folder/skipped.bin".into();
+    raced.parent_stable_id = Some(StableId("created-folder-id".into()));
+    let guidance = fixture.runtime.backend_error_guidance();
+    let job_id = JobId(9_101_005);
+    fixture
+        .runtime
+        .job_manager
+        .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
+    let pause = install_directory_child_pause(&job_id);
+    let mut transfer = tokio::spawn(Arc::clone(&fixture.runtime).apply_pending_item(
+        job_id.clone(),
+        0,
+        PendingFileItem {
+            source: source_ref,
+            destination_path: destination.to_string_lossy().into_owned(),
+            installed_path: None,
+            undoable: false,
+        },
+        true,
+        ConflictResolution::Skip,
+        0,
+    ));
+    tokio::select! {
+        () = pause.entered.notified() => {}
+        result = &mut transfer => panic!("transfer did not reach its first child: {result:?}"),
+    }
+    lock(&fixture.drive.0).created_files.push(File {
+        object: raced,
+        bytes: RACED.to_vec(),
+    });
+    fixture
+        .runtime
+        .ensure_transfer_destination_listing(destination.to_str().unwrap(), &guidance)
+        .await
+        .unwrap();
+    pause.release.notify_one();
+    let outcome = transfer
+        .await
+        .unwrap()
+        .expect("a skipped child is a successful partial operation");
+
+    assert!(!outcome.applied);
+    assert_eq!(std::fs::read(&skipped).unwrap(), AFTER);
+    assert_eq!(std::fs::read(&copied).unwrap(), AFTER);
+    let drive = lock(&fixture.drive.0);
+    assert_eq!(drive.writes, 1);
+    assert_eq!(drive.created_files[0].bytes, RACED);
+    assert_eq!(
+        drive.created_files[1].object.display_path,
+        "new-folder/copied.bin"
+    );
+    assert_eq!(drive.created_files[1].bytes, AFTER);
+    fixture.runtime.cancel_job(&job_id);
+}
+
+#[tokio::test]
+async fn directory_move_overwrite_keeps_undo_for_the_removed_file() {
+    let fixture = Fixture::new();
+    let source = tempfile::tempdir().unwrap();
+    let source_file = source.path().join("target.bin");
+    std::fs::write(&source_file, AFTER).unwrap();
+    let source_ref = ObjectRef {
+        display_path: source.path().to_str().unwrap().into(),
+        ..fixture
+            .runtime
+            .object_ref_for_drop_path(source.path())
+            .unwrap()
+    };
+    let job_id = JobId(9_101_006);
+    fixture
+        .runtime
+        .job_manager
+        .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
+    let (outcome, receipts) = Arc::clone(&fixture.runtime)
+        .apply_pending_item_recording(
+            job_id.clone(),
+            0,
+            (
+                PendingFileItem {
+                    source: source_ref,
+                    destination_path: virtual_root_path(&fixture.target.key.backend_id)
+                        .to_string_lossy()
+                        .into_owned(),
+                    installed_path: None,
+                    undoable: false,
+                },
+                None,
+            ),
+            true,
+            ConflictResolution::Overwrite,
+            0,
+        )
+        .await;
+    assert!(outcome.unwrap().applied);
+    assert!(!source.path().exists());
+    fixture.assert_target(&fixture.target, AFTER, 1);
+    let [receipt] = receipts.as_slice() else {
+        panic!("expected the overwrite receipt")
+    };
+    fixture.replay(receipt, true).await.unwrap();
+    assert_eq!(std::fs::read(&source_file).unwrap(), AFTER);
+    fixture.assert_target(&fixture.target, BEFORE, 2);
+    fixture.replay(receipt, false).await.unwrap();
+    assert!(!source_file.exists());
+    fixture.assert_target(&fixture.target, AFTER, 3);
     fixture.runtime.cancel_job(&job_id);
 }
 

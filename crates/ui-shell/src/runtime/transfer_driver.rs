@@ -1,5 +1,6 @@
-use super::transfer_verify::require_exact_drive_creation;
+use super::transfer_verify::{require_exact_drive_creation, verify_object_copy};
 use super::*;
+use iris_backends::localfs::stable_id::get_stable_id_from_metadata;
 
 /// Keeps a job's control reachable by Cancel for the entire admission and transfer.
 /// The last item releases the registration, including on preflight failure or task abort.
@@ -45,6 +46,7 @@ struct TransferExecutionContext<'a> {
     drive_target: Option<&'a ObjectRef>,
     overwrites: &'a Mutex<Vec<crate::undo::UndoItem>>,
     created_drive_objects: Option<&'a Mutex<Vec<CreatedDriveObject>>>,
+    drive_move_sources: Option<&'a Mutex<DriveMoveSources>>,
     progress_tx: &'a watch::Sender<ProgressInfo>,
     control: &'a TransferControl,
     evidence: &'a DestinationWriteEvidence,
@@ -52,6 +54,25 @@ struct TransferExecutionContext<'a> {
 }
 
 impl TransferExecutionContext<'_> {
+    fn record_drive_move_file(
+        &self,
+        source: &ObjectRef,
+        destination: Option<&ObjectRef>,
+        overwrite_receipt: Option<usize>,
+    ) {
+        if let Some(journal) = self.drive_move_sources {
+            journal
+                .lock()
+                .expect("Drive Move sources")
+                .files
+                .push(DriveMoveFile {
+                    source: source.clone(),
+                    destination: destination.cloned(),
+                    overwrite: overwrite_receipt,
+                });
+        }
+    }
+
     fn require_move_method(
         &self,
         source: &ResolvedBackend,
@@ -122,8 +143,23 @@ struct CreatedDriveObject {
     is_directory: bool,
 }
 
-/// Verify emptiness freshly by exact ID. A cached listing cannot authorize trashing a folder.
-async fn drive_directory_is_empty(
+#[derive(Clone)]
+struct DriveMoveFile {
+    source: ObjectRef,
+    /// Exact destination returned by the successful copy, without path lookup.
+    destination: Option<ObjectRef>,
+    overwrite: Option<usize>,
+}
+
+#[derive(Default)]
+struct DriveMoveSources {
+    files: Vec<DriveMoveFile>,
+    // Recorded after their descendants, so cleanup can remove them bottom-up.
+    directories: Vec<ObjectRef>,
+}
+
+/// Verify emptiness freshly by exact ref. Cached listings cannot authorize folder deletion.
+async fn directory_is_empty(
     adapter: &dyn BackendAdapter,
     directory: &ObjectRef,
 ) -> Result<bool, BackendError> {
@@ -548,6 +584,7 @@ impl AppRuntime {
             drive_target: drive_target.as_ref(),
             overwrites,
             created_drive_objects: None,
+            drive_move_sources: None,
             progress_tx: &progress_tx,
             control,
             evidence: &evidence,
@@ -716,11 +753,11 @@ impl AppRuntime {
                                 )
                                 .await?;
                             evidence.applied(installed_path.clone());
-                            context
-                                .overwrites
-                                .lock()
-                                .expect("overwrite receipts")
-                                .push(undo);
+                            let mut receipts =
+                                context.overwrites.lock().expect("overwrite receipts");
+                            let index = receipts.len();
+                            receipts.push(undo);
+                            context.record_drive_move_file(source, None, Some(index));
                             return Ok(TransferItemOutcome {
                                 bytes_completed,
                                 applied: true,
@@ -742,6 +779,7 @@ impl AppRuntime {
                 .await?
             {
                 SymlinkTransfer::Recreated => {
+                    context.record_drive_move_file(source, None, None);
                     evidence.applied(installed_path.clone());
                     return Ok(TransferItemOutcome {
                         bytes_completed: 0,
@@ -790,11 +828,14 @@ impl AppRuntime {
             // Test-only: inject a cancellation observed after the real destination write.
             #[cfg(test)]
             let installed = tests::cancel_after_destination_write(job_id, installed);
-            installed.map(|result| TransferItemOutcome {
-                bytes_completed: result.bytes_transferred,
-                applied: true,
-                installed_path,
-                undoable: true,
+            installed.map(|result| {
+                context.record_drive_move_file(source, result.destination.as_ref(), None);
+                TransferItemOutcome {
+                    bytes_completed: result.bytes_transferred,
+                    applied: true,
+                    installed_path,
+                    undoable: true,
+                }
             })
         })
     }
@@ -852,16 +893,36 @@ impl AppRuntime {
 
             let children = self.list_directory_children(source, &src_resolved).await?;
             let is_drive_destination = dst_resolved.backend_id.0.starts_with("google-drive:");
+            // Only the root Move owns the shared source journal. Nested directory calls
+            // reuse the parent journal and must not consume an empty local one.
+            let is_root_drive_move =
+                context.drive_move_sources.is_none() && is_move && is_drive_destination;
+            let new_sources: Mutex<DriveMoveSources> = Mutex::default();
+            let move_sources = if is_root_drive_move {
+                Some(&new_sources)
+            } else {
+                context.drive_move_sources
+            };
+            // A Drive copy may follow a directory symlink. Only the link belongs to
+            // this move, not the target entries visited by the recursive copy.
+            let source_is_link = move_sources.is_some()
+                && !self.is_virtual_display_path(&source.display_path)
+                && tokio::fs::symlink_metadata(src_path)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .is_symlink();
             let new_journal = Mutex::default();
             let created_drive_objects = context.created_drive_objects.unwrap_or(&new_journal);
             let child_context = TransferExecutionContext {
                 job_id: context.job_id,
                 task_index: context.task_index,
                 record_chunk_state: false,
-                is_move: context.is_move,
+                // Overwrite children must also be copies until every child is applied.
+                is_move: context.is_move && !is_drive_destination,
                 drive_target: None,
                 overwrites: context.overwrites,
                 created_drive_objects: is_drive_destination.then_some(created_drive_objects),
+                drive_move_sources: move_sources.filter(|_| !source_is_link),
                 progress_tx: context.progress_tx,
                 control,
                 evidence: context.evidence,
@@ -942,13 +1003,40 @@ impl AppRuntime {
                     .await;
             }
 
-            if is_move {
+            if let Some(journal) = move_sources.filter(|_| all_children_applied) {
+                let mut journal = journal.lock().expect("Drive Move sources");
+                if source_is_link {
+                    journal.files.push(DriveMoveFile {
+                        source: source.clone(),
+                        destination: None,
+                        overwrite: None,
+                    });
+                } else {
+                    journal.directories.push(source.clone());
+                }
+            }
+
+            let mut source_removed = true;
+            if is_root_drive_move {
+                wait_if_paused_or_canceled(control).await?;
+                if all_children_applied {
+                    source_removed = self
+                        .cleanup_drive_move_sources(
+                            context,
+                            new_sources.into_inner().expect("Drive Move sources"),
+                        )
+                        .await?;
+                    if !source_removed {
+                        return Err(format!(
+                            "Drive Move incomplete: source directory not empty: {}",
+                            source.display_path
+                        ));
+                    }
+                }
+            } else if is_move {
                 let dst_ref = self.object_ref_for_path(destination, &dst_resolved)?;
                 verify_before_move_delete(control, async {
-                    if is_drive_destination {
-                        // Each leaf transfer verifies its own postimage. Re-listing the source
-                        // tree is invalid after Drive Move-overwrites have deleted moved leaves.
-                    } else if src_resolved.kind == VolumeKind::Local
+                    if src_resolved.kind == VolumeKind::Local
                         && dst_resolved.kind == VolumeKind::Local
                         && !self.is_virtual_display_path(&source.display_path)
                         && !self.is_virtual_display_path(destination.to_string_lossy().as_ref())
@@ -980,9 +1068,264 @@ impl AppRuntime {
                 installed_path: None,
                 // A merged folder is not owned as a whole: Undo would delete the user's
                 // pre-existing children along with the transferred ones.
-                undoable: created && all_children_applied,
+                undoable: created && all_children_applied && source_removed,
             })
         })
+    }
+
+    async fn cleanup_drive_move_sources(
+        &self,
+        context: &TransferExecutionContext<'_>,
+        journal: DriveMoveSources,
+    ) -> Result<bool, String> {
+        #[cfg(test)]
+        tests::pause_admission(
+            context.job_id,
+            tests::AdmissionStage::BeforeDriveMoveCleanup,
+        )
+        .await;
+        // Fail before deleting any source entry when a late child appeared after
+        // enumeration. The receipt journal holds exactly the visited children.
+        self.verify_drive_move_journal_complete(context, &journal)
+            .await?;
+        for file in &journal.files {
+            self.remove_drive_move_source(
+                context,
+                &file.source,
+                file.destination.as_ref(),
+                false,
+                file.overwrite,
+            )
+            .await?;
+        }
+        let mut removed_all = true;
+        for source in &journal.directories {
+            removed_all &= self
+                .remove_drive_move_source(context, source, None, true, None)
+                .await?;
+        }
+        Ok(removed_all)
+    }
+
+    /// Freshly compare every enumerated source directory's exact child-ID set with the
+    /// receipt journal. An extra (late unvisited) child fails before any deletion, so
+    /// unvisited objects stay untouched.
+    async fn verify_drive_move_journal_complete(
+        &self,
+        context: &TransferExecutionContext<'_>,
+        journal: &DriveMoveSources,
+    ) -> Result<(), String> {
+        use std::collections::{HashMap, HashSet};
+        let mut known: HashMap<StableId, HashSet<(StableId, String)>> = HashMap::new();
+        for file in &journal.files {
+            if let Some(parent) = &file.source.parent_stable_id {
+                known.entry(parent.clone()).or_default().insert((
+                    file.source.key.stable_id.clone(),
+                    file.source.display_path.clone(),
+                ));
+            }
+        }
+        for directory in &journal.directories {
+            if let Some(parent) = &directory.parent_stable_id {
+                known.entry(parent.clone()).or_default().insert((
+                    directory.key.stable_id.clone(),
+                    directory.display_path.clone(),
+                ));
+            }
+        }
+        for directory in &journal.directories {
+            wait_if_paused_or_canceled(context.control).await?;
+            let path = Path::new(&directory.display_path);
+            let resolved = self.resolve_backend(path);
+            self.clear_negative_path(&resolved.backend_id, &directory.display_path);
+            let fresh = self
+                .list_directory_children(directory, &resolved)
+                .await
+                .map_err(|error| error.to_string())?;
+            let fresh_ids: HashSet<(StableId, String)> = fresh
+                .into_iter()
+                .map(|entry| {
+                    (
+                        entry.object_ref.key.stable_id,
+                        entry.object_ref.display_path,
+                    )
+                })
+                .collect();
+            let expected = known
+                .get(&directory.key.stable_id)
+                .cloned()
+                .unwrap_or_default();
+            if fresh_ids != expected {
+                return Err(format!(
+                    "Drive Move source changed before deletion: unexpected entries in {}",
+                    directory.display_path
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn remove_drive_move_source(
+        &self,
+        context: &TransferExecutionContext<'_>,
+        source: &ObjectRef,
+        destination: Option<&ObjectRef>,
+        is_directory: bool,
+        receipt: Option<usize>,
+    ) -> Result<bool, String> {
+        wait_if_paused_or_canceled(context.control).await?;
+        let path = Path::new(&source.display_path);
+        let resolved = self.resolve_backend(path);
+        let object = self.source_object_ref(source, &resolved)?;
+        if let Some(index) = receipt {
+            let overwrite = context.overwrites.lock().expect("overwrite receipts")[index]
+                .drive_overwrite
+                .clone()
+                .expect("Drive overwrite snapshots");
+            let target = overwrite.destination();
+            let destination_adapter = self
+                .registry
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&target.key.backend_id)
+                .ok_or_else(|| {
+                    format!(
+                        "Drive Move destination backend unavailable: {}",
+                        target.display_path
+                    )
+                })?;
+            overwrite
+                .verify_directory_move_source(
+                    resolved.adapter.as_ref(),
+                    destination_adapter.as_ref(),
+                    &object,
+                    context.control,
+                )
+                .await?;
+        }
+        if !self.is_virtual_display_path(&source.display_path) {
+            let metadata = tokio::fs::symlink_metadata(path)
+                .await
+                .map_err(|error| error.to_string())?;
+            let id = if metadata.is_symlink() {
+                get_local_stable_id(path)
+            } else {
+                get_stable_id_from_metadata(path, &metadata)
+            };
+            if metadata.is_dir() != is_directory || !id.is_ok_and(|id| id == object.key.stable_id) {
+                return Err("Drive Move source identity changed before deletion".into());
+            }
+            if !is_directory && receipt.is_none() {
+                if let Some(exact) = destination {
+                    let dst_adapter = self
+                        .registry
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .get(&exact.key.backend_id)
+                        .ok_or_else(|| {
+                            format!(
+                                "Drive Move destination backend unavailable: {}",
+                                exact.display_path
+                            )
+                        })?;
+                    verify_before_move_delete(
+                        context.control,
+                        verify_object_copy(
+                            resolved.adapter.as_ref(),
+                            &object,
+                            dst_adapter.as_ref(),
+                            exact,
+                            true,
+                        ),
+                    )
+                    .await?;
+                } else if !metadata.is_symlink() {
+                    return Err(
+                        "Drive Move destination identity unavailable before deletion".into(),
+                    );
+                }
+            }
+            if context.control.cancel_token().is_cancelled() {
+                return Err("transfer canceled".into());
+            }
+            let removed = if is_directory {
+                tokio::fs::remove_dir(path).await
+            } else if metadata.is_symlink() {
+                remove_symlink(path).await
+            } else {
+                tokio::fs::remove_file(path).await
+            };
+            if is_directory
+                && removed
+                    .as_ref()
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::DirectoryNotEmpty)
+            {
+                return Ok(false);
+            }
+            removed.map_err(|error| error.to_string())?;
+        } else {
+            let adapter = resolved.adapter.as_ref();
+            // Path-addressed backends may now see another entry type at this ref.
+            if !is_directory
+                && receipt.is_none()
+                && adapter
+                    .stat(&object)
+                    .await
+                    .map_err(|error| context.guidance.format_backend(error))?
+                    .is_dir
+            {
+                return Err("Drive Move source type changed before deletion".into());
+            }
+            if !is_directory && receipt.is_none() {
+                let exact = destination.ok_or_else(|| {
+                    "Drive Move destination identity unavailable before deletion".to_string()
+                })?;
+                let dst_adapter = self
+                    .registry
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .get(&exact.key.backend_id)
+                    .ok_or_else(|| {
+                        format!(
+                            "Drive Move destination backend unavailable: {}",
+                            exact.display_path
+                        )
+                    })?;
+                verify_before_move_delete(
+                    context.control,
+                    verify_object_copy(adapter, &object, dst_adapter.as_ref(), exact, true),
+                )
+                .await?;
+            }
+            if is_directory
+                && !directory_is_empty(adapter, &object)
+                    .await
+                    .map_err(|error| context.guidance.format_backend(error))?
+            {
+                return Ok(false);
+            }
+            // Do not suspend for a pause between the freshness check and deletion.
+            if context.control.cancel_token().is_cancelled() {
+                return Err("transfer canceled".into());
+            }
+            if receipt.is_some() {
+                super::drive_overwrite::delete_exact_source(adapter, &object).await?;
+            } else {
+                adapter
+                    .delete(&object, DeleteMode::Permanent)
+                    .await
+                    .map_err(|error| context.guidance.format_backend(error))?;
+            }
+        }
+        self.invalidate_transfer_path(path, &resolved, &object);
+        if let Some(index) = receipt {
+            context.overwrites.lock().expect("overwrite receipts")[index]
+                .drive_overwrite
+                .as_mut()
+                .expect("Drive overwrite snapshots")
+                .mark_directory_move_source_removed();
+        }
+        Ok(true)
     }
 
     async fn rollback_drive_directory(
@@ -1027,9 +1370,7 @@ impl AppRuntime {
                 .filter(|entry| entry.is_directory == is_directory)
             {
                 if is_directory {
-                    match drive_directory_is_empty(destination.adapter.as_ref(), &entry.object)
-                        .await
-                    {
+                    match directory_is_empty(destination.adapter.as_ref(), &entry.object).await {
                         Ok(true) => {}
                         Ok(false) => {
                             failures.push(format!(
@@ -1599,6 +1940,7 @@ pub(crate) mod tests {
         Preflight,
         AfterDestinationResolution,
         BeforeDirectoryChild,
+        BeforeDriveMoveCleanup,
     }
 
     pub(crate) struct AdmissionHook {
@@ -1633,6 +1975,10 @@ pub(crate) mod tests {
 
     pub(crate) fn install_directory_child_pause(job_id: &JobId) -> Arc<AdmissionHook> {
         AdmissionHook::install(job_id, AdmissionStage::BeforeDirectoryChild)
+    }
+
+    pub(crate) fn install_drive_move_cleanup_pause(job_id: &JobId) -> Arc<AdmissionHook> {
+        AdmissionHook::install(job_id, AdmissionStage::BeforeDriveMoveCleanup)
     }
 
     pub(crate) fn remove_pause_hook(job_id: &JobId) {
