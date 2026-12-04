@@ -60,6 +60,7 @@ struct DriveState {
     created_folder: Option<ObjectRef>,
     source_directory: Option<ObjectRef>,
     source_children: Vec<File>,
+    late_source_child: Option<File>,
     trashed_ids: Vec<StableId>,
     next_created_id: u64,
     writes: usize,
@@ -520,6 +521,30 @@ impl BackendAdapter for MemoryDrive {
         }
         let (ticket, after_commit) = {
             let mut drive = lock(&self.0);
+            let removed_from_directory = if object.key.stable_id.0 == TEST_SOURCE_DIR {
+                // Model a recursive backend whose delete races with another client's create.
+                if let Some(child) = drive.late_source_child.take() {
+                    drive.source_children.push(child);
+                }
+                drive.source_directory = None;
+                drive.source_children.clear();
+                true
+            } else if let Some(index) = drive
+                .source_children
+                .iter()
+                .position(|file| file.object.key == object.key)
+            {
+                drive.source_children.remove(index);
+                true
+            } else {
+                false
+            };
+            if removed_from_directory {
+                return Ok(OperationTicket {
+                    id: TicketId(999),
+                    kind: OperationKind::Delete,
+                });
+            }
             if object.key.stable_id != drive.source.object.key.stable_id {
                 return Err(BackendError::Unsupported {
                     operation: "delete non-source in synthetic Drive",
@@ -574,6 +599,22 @@ impl BackendAdapter for MemoryDrive {
             }));
         }
         Ok(ticket)
+    }
+
+    async fn remove_empty_directory(&self, object: &ObjectRef) -> Result<bool, BackendError> {
+        let mut drive = lock(&self.0);
+        assert_eq!(object.key.stable_id.0, TEST_SOURCE_DIR);
+        assert!(drive.source_children.is_empty());
+        if let Some(child) = drive.late_source_child.take() {
+            // The empty list is already returned. Another client creates a child just
+            // before the storage system checks emptiness in the removal operation.
+            drive.source_children.push(child);
+            Ok(false)
+        } else {
+            Err(BackendError::Unsupported {
+                operation: "remove empty directory",
+            })
+        }
     }
 
     fn capabilities(&self) -> CapabilitySet {
@@ -641,6 +682,7 @@ impl Fixture {
             created_folder: None,
             source_directory: None,
             source_children: Vec::new(),
+            late_source_child: None,
             trashed_ids: Vec::new(),
             next_created_id: 0,
             writes: 0,
@@ -1241,6 +1283,83 @@ async fn directory_move_refreshes_an_empty_source_before_removing_it() {
     assert!(source.path().is_dir());
     assert!(lock(&fixture.drive.0).created_files.is_empty());
     fixture.runtime.cancel_job(&job_id);
+}
+
+#[tokio::test]
+async fn directory_move_remote_cleanup_never_uses_recursive_delete() {
+    for race in [true, false] {
+        let fixture = Fixture::new();
+        let source = fixture.ordered_source_directory(&[if race {
+            ("late.bin", RACED)
+        } else {
+            ("copied.bin", AFTER)
+        }]);
+        let source_backend = source.key.backend_id.clone();
+        let source_id = source.key.stable_id.clone();
+        let source_path = source.display_path.clone();
+        if race {
+            // Keep the new child invisible to every listing until the delete arrives.
+            let mut drive = lock(&fixture.drive.0);
+            drive.late_source_child = drive.source_children.pop();
+        }
+        let destination = virtual_root_path(&fixture.target.key.backend_id).join("new-folder");
+        let job_id = JobId(9_101_011);
+        fixture
+            .runtime
+            .job_manager
+            .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
+        let error = Arc::clone(&fixture.runtime)
+            .apply_pending_item(
+                job_id.clone(),
+                0,
+                PendingFileItem {
+                    source,
+                    destination_path: destination.to_string_lossy().into_owned(),
+                    installed_path: None,
+                    undoable: false,
+                },
+                true,
+                ConflictResolution::Fail,
+                0,
+            )
+            .await
+            .expect_err("a retained source directory makes the Move incomplete");
+
+        assert!(
+            error.message().contains("Drive Move incomplete"),
+            "{error:?}"
+        );
+        let drive = lock(&fixture.drive.0);
+        assert!(drive.source_directory.is_some());
+        assert!(drive.created_folder.is_some());
+        assert!(drive.trashed_ids.is_empty());
+        if race {
+            assert!(error.message().contains("source directory not empty"));
+            assert!(!fixture.runtime.negative_cache_contains(
+                &source_backend,
+                &source_path,
+                crate::runtime::NegativeCacheKind::EmptyDirectory(source_id),
+            ));
+            let [late] = drive.source_children.as_slice() else {
+                panic!("the concurrent child must survive cleanup");
+            };
+            assert_eq!(late.object.display_path, "test-source/late.bin");
+            assert_eq!(late.bytes, RACED);
+        } else {
+            assert!(error
+                .message()
+                .contains("could not safely remove source directory"));
+            assert!(
+                drive.source_children.is_empty(),
+                "verified file was removed"
+            );
+            let [copied] = drive.created_files.as_slice() else {
+                panic!("the verified destination file must survive cleanup");
+            };
+            assert_eq!(copied.object.display_path, "new-folder/copied.bin");
+            assert_eq!(copied.bytes, AFTER);
+        }
+    }
 }
 
 #[tokio::test]

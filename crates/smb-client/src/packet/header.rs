@@ -29,6 +29,7 @@ impl SmbNtStatus {
     pub const NO_MORE_FILES: Self = Self(0x8000_0006);
     pub const MORE_PROCESSING_REQUIRED: Self = Self(0xc000_0016);
     pub const END_OF_FILE: Self = Self(0xc000_0011);
+    pub const DIRECTORY_NOT_EMPTY: Self = Self(0xc000_0101);
 
     pub fn is_success(self) -> bool {
         self.0 == Self::SUCCESS.0

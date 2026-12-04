@@ -1260,6 +1260,7 @@ impl AppRuntime {
                     .as_ref()
                     .is_err_and(|error| error.kind() == std::io::ErrorKind::DirectoryNotEmpty)
             {
+                self.clear_negative_path(&resolved.backend_id, &source.display_path);
                 return Ok(false);
             }
             removed.map_err(|error| error.to_string())?;
@@ -1297,18 +1298,27 @@ impl AppRuntime {
                 )
                 .await?;
             }
-            if is_directory
-                && !directory_is_empty(adapter, &object)
-                    .await
-                    .map_err(|error| context.guidance.format_backend(error))?
-            {
-                return Ok(false);
-            }
-            // Do not suspend for a pause between the freshness check and deletion.
+            // Recheck cancellation after verification, without introducing another pause.
             if context.control.cancel_token().is_cancelled() {
                 return Err("transfer canceled".into());
             }
-            if receipt.is_some() {
+            if is_directory {
+                let removed = match adapter.remove_empty_directory(&object).await {
+                    Ok(removed) => removed,
+                    Err(error) => {
+                        self.clear_negative_path(&resolved.backend_id, &source.display_path);
+                        return Err(format!(
+                            "Drive Move incomplete: could not safely remove source directory {}: {}",
+                            source.display_path,
+                            context.guidance.format_backend(error)
+                        ));
+                    }
+                };
+                if !removed {
+                    self.clear_negative_path(&resolved.backend_id, &source.display_path);
+                    return Ok(false);
+                }
+            } else if receipt.is_some() {
                 super::drive_overwrite::delete_exact_source(adapter, &object).await?;
             } else {
                 adapter

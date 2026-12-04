@@ -315,6 +315,15 @@ pub trait BackendAdapter: Send + Sync {
         mode: DeleteMode,
     ) -> Result<OperationTicket, BackendError>;
 
+    /// Remove a directory only if the storage system can enforce emptiness at deletion.
+    /// Returns `Ok(false)` for a non-empty directory, without removing any entries.
+    /// A listing followed by a recursive delete does not satisfy this contract.
+    async fn remove_empty_directory(&self, _object: &ObjectRef) -> Result<bool, BackendError> {
+        Err(BackendError::Unsupported {
+            operation: "remove empty directory",
+        })
+    }
+
     /// Thumbnails rendered by the storage service; most backends have none and keep this default.
     async fn get_thumbnail(
         &self,

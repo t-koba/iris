@@ -17,8 +17,8 @@ use iris_smb_client::{
     open_file_for_read, open_file_for_write, read_file_ranges_pipelined, rename, set_basic_info,
     stat_path, write_file_at, write_file_chunks_pipelined, Smb2CreateDisposition,
     Smb2FileAttributes, Smb2FileBasicInformation, SmbConnectionActor, SmbConnectionError,
-    SmbDirectoryEntry, SmbDirectoryEnumeration, SmbHandle, SmbReadRange, DEFAULT_READ_CHUNK_LENGTH,
-    DEFAULT_WRITE_CHUNK_LENGTH,
+    SmbDirectoryEntry, SmbDirectoryEnumeration, SmbHandle, SmbNtStatus, SmbReadRange,
+    DEFAULT_READ_CHUNK_LENGTH, DEFAULT_WRITE_CHUNK_LENGTH,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use std::collections::HashMap;
@@ -1174,6 +1174,28 @@ impl BackendAdapter for SmbAdapter {
         Ok(self.next_ticket(OperationKind::Delete))
     }
 
+    async fn remove_empty_directory(&self, object: &ObjectRef) -> Result<bool, BackendError> {
+        let path = smb_relative_path(&object.display_path)?;
+        if path.is_empty() {
+            return Err(BackendError::Unsupported {
+                operation: "delete SMB share root",
+            });
+        }
+        let native = self.native_session().await?;
+        // FILE_DISPOSITION_INFORMATION on a directory handle lets the server enforce
+        // emptiness. Unlike the adapter's recursive delete, this never visits children.
+        let result = match delete(&native.actor, path, true).await {
+            Ok(()) => Ok(true),
+            Err(SmbConnectionError::UnexpectedStatus { status, .. })
+                if SmbNtStatus(status) == SmbNtStatus::DIRECTORY_NOT_EMPTY =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(smb_network_error("remove empty directory", error)),
+        };
+        self.finish_mutation(&native, result).await
+    }
+
     async fn get_metadata(
         &self,
         object: &ObjectRef,
@@ -2191,6 +2213,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_remove_empty_directory_uses_server_disposition_without_listing() {
+        for nonempty in [false, true] {
+            let (config, server_task) =
+                start_fake_native_server(FakeNativeScenario::RemoveEmptyDirectory { nonempty })
+                    .await;
+            let backend_id = BackendId("smb:native".into());
+            let adapter = SmbAdapter::new(config, backend_id.clone());
+            let removed = adapter
+                .remove_empty_directory(&object_ref(&backend_id, "folder"))
+                .await
+                .expect("empty-only directory removal");
+            assert_eq!(removed, !nonempty);
+            server_task.await.expect("server task");
+        }
+    }
+
+    #[tokio::test]
     async fn native_copy_uses_smb_copychunk_and_preserves_mtime() {
         let (config, server_task) = start_fake_native_server(FakeNativeScenario::CopyFile).await;
         let backend_id = BackendId("smb:native".to_string());
@@ -2239,6 +2278,9 @@ mod tests {
         Mkdir,
         MoveFile,
         DeleteFile,
+        RemoveEmptyDirectory {
+            nonempty: bool,
+        },
         CopyFile,
     }
 
@@ -2372,7 +2414,24 @@ mod tests {
                 }
                 FakeNativeScenario::Mkdir => handle_mkdir(&mut transport).await,
                 FakeNativeScenario::MoveFile => handle_move_file(&mut transport).await,
-                FakeNativeScenario::DeleteFile => handle_delete_file(&mut transport).await,
+                FakeNativeScenario::DeleteFile => {
+                    handle_stat_found(
+                        &mut transport,
+                        "",
+                        directory_entry_record(
+                            1,
+                            "file.bin",
+                            32,
+                            0x100,
+                            Smb2FileAttributes::ARCHIVE,
+                        ),
+                    )
+                    .await;
+                    handle_disposition(&mut transport, "file.bin", false, false).await;
+                }
+                FakeNativeScenario::RemoveEmptyDirectory { nonempty } => {
+                    handle_disposition(&mut transport, "folder", true, nonempty).await;
+                }
                 FakeNativeScenario::CopyFile => handle_copy_file(&mut transport).await,
             }
         });
@@ -2909,17 +2968,14 @@ mod tests {
             .expect("rename compound response");
     }
 
-    async fn handle_delete_file<T>(transport: &mut DirectTcpTransport<T>)
-    where
+    async fn handle_disposition<T>(
+        transport: &mut DirectTcpTransport<T>,
+        name: &str,
+        is_directory: bool,
+        nonempty: bool,
+    ) where
         T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
-        handle_stat_found(
-            transport,
-            "",
-            directory_entry_record(1, "file.bin", 32, 0x100, Smb2FileAttributes::ARCHIVE),
-        )
-        .await;
-
         let file_id = fake_file_id();
         let request = transport
             .recv_packet()
@@ -2934,13 +2990,16 @@ mod tests {
             Smb2Header::decode(&request[close_offset..]).expect("delete close header");
         let create_body = Smb2CreateRequest::decode(&request[SMB2_HEADER_BYTES..set_offset])
             .expect("delete create");
-        assert_eq!(create_body.name, "file.bin");
+        assert_eq!(create_body.name, name);
+        assert_eq!(create_body.create_disposition, Smb2CreateDisposition::Open);
         assert!(create_body
             .desired_access
             .contains(Smb2DesiredAccess::DELETE));
-        assert!(create_body
-            .create_options
-            .contains(Smb2CreateOptions::NON_DIRECTORY_FILE));
+        assert!(create_body.create_options.contains(if is_directory {
+            Smb2CreateOptions::DIRECTORY_FILE
+        } else {
+            Smb2CreateOptions::NON_DIRECTORY_FILE
+        }));
         let set_info_body =
             Smb2SetInfoRequest::decode(&request[set_offset + SMB2_HEADER_BYTES..close_offset])
                 .expect("delete set info");
@@ -2956,19 +3015,25 @@ mod tests {
             Smb2CloseRequest::decode(&request[close_offset + SMB2_HEADER_BYTES..]).expect("close");
         assert_eq!(close_body.file_id.persistent, u64::MAX);
         assert_eq!(close_body.file_id.volatile, u64::MAX);
+        let attributes = if is_directory {
+            Smb2FileAttributes::DIRECTORY
+        } else {
+            Smb2FileAttributes::ARCHIVE
+        };
+        let mut disposition = Smb2Header::new(Smb2Command::SetInfo, set_info_header.message_id);
+        if nonempty {
+            disposition.status_or_channel_sequence = SmbNtStatus::DIRECTORY_NOT_EMPTY.0;
+        }
         transport
             .send_packet(&compound_response_packet(vec![
                 (
                     Smb2Header::new(Smb2Command::Create, create_header.message_id),
-                    create_response_body(file_id, Smb2FileAttributes::ARCHIVE, 32),
+                    create_response_body(file_id, attributes, 32),
                 ),
-                (
-                    Smb2Header::new(Smb2Command::SetInfo, set_info_header.message_id),
-                    set_info_response_body(),
-                ),
+                (disposition, set_info_response_body()),
                 (
                     Smb2Header::new(Smb2Command::Close, close_header.message_id),
-                    close_response_body(Smb2FileAttributes::ARCHIVE, 32),
+                    close_response_body(attributes, 32),
                 ),
             ]))
             .await
