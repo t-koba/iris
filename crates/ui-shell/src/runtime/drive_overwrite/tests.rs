@@ -56,6 +56,7 @@ fn listed_object(object: &ObjectRef, is_dir: bool) -> ListedEntry {
 }
 
 const TEST_SOURCE_DIR: &str = "folder:test-source";
+const TEST_REMOTE_SOURCE_BACKEND: &str = "synthetic-remote-source";
 
 #[derive(Default)]
 struct PostEofIdentityProbe {
@@ -139,14 +140,35 @@ impl BackendAdapter for MemoryDrive {
                 drive
                     .source_children
                     .iter()
+                    .filter(|file| file.object.key.backend_id == parent.key.backend_id)
                     .map(|file| listed_object(&file.object, false)),
             );
+        } else if parent.key.backend_id.0 == TEST_REMOTE_SOURCE_BACKEND {
+            if let Some(folder) = drive
+                .source_directory
+                .as_ref()
+                .filter(|folder| folder.key.backend_id == parent.key.backend_id)
+            {
+                let mut folder = folder.clone();
+                folder.display_path = "test-source".into();
+                entries.push(listed_object(&folder, true));
+            }
         } else if Some(&parent.key.stable_id) == drive.target.object.parent_stable_id.as_ref() {
-            if drive.source_exists && drive.source_at_original_path {
+            if drive.source_exists
+                && drive.source_at_original_path
+                && drive.source.object.key.backend_id == parent.key.backend_id
+            {
                 entries.push(listed_object(&drive.source.object, false));
             }
-            entries.push(listed_object(&drive.target.object, false));
-            for folder in drive.source_directory.iter().chain(&drive.created_folder) {
+            if drive.target.object.key.backend_id == parent.key.backend_id {
+                entries.push(listed_object(&drive.target.object, false));
+            }
+            for folder in drive
+                .source_directory
+                .iter()
+                .chain(&drive.created_folder)
+                .filter(|folder| folder.key.backend_id == parent.key.backend_id)
+            {
                 entries.push(listed_object(folder, true));
             }
         }
@@ -154,7 +176,10 @@ impl BackendAdapter for MemoryDrive {
             drive
                 .created_files
                 .iter()
-                .filter(|file| file.object.parent_stable_id.as_ref() == Some(&parent.key.stable_id))
+                .filter(|file| {
+                    file.object.key.backend_id == parent.key.backend_id
+                        && file.object.parent_stable_id.as_ref() == Some(&parent.key.stable_id)
+                })
                 .map(|file| listed_object(&file.object, false)),
         );
         Ok(ListPage {
@@ -302,6 +327,13 @@ impl BackendAdapter for MemoryDrive {
             let mut drive = lock(&self.0);
             if object.key.stable_id.0 == "root" {
                 return Ok(StableId("root".into()));
+            }
+            if drive
+                .source_directory
+                .as_ref()
+                .is_some_and(|folder| folder.key == object.key)
+            {
+                return Ok(object.key.stable_id.clone());
             }
             let is_source =
                 drive.source_exists && object.key.stable_id == drive.source.object.key.stable_id;
@@ -952,6 +984,39 @@ impl Fixture {
         directory
     }
 
+    fn register_remote_source_backend(&self, mut source: ObjectRef) -> (ObjectRef, BackendId) {
+        let backend_id = BackendId(TEST_REMOTE_SOURCE_BACKEND.into());
+        let root_id = StableId("root".into());
+        let source_path = virtual_root_path(&backend_id)
+            .join("test-source")
+            .to_string_lossy()
+            .into_owned();
+        {
+            let mut drive = lock(&self.drive.0);
+            let directory = drive
+                .source_directory
+                .as_mut()
+                .expect("source directory was prepared");
+            directory.key.backend_id = backend_id.clone();
+            directory.parent_stable_id = Some(root_id.clone());
+            directory.display_path = source_path.clone();
+            for child in &mut drive.source_children {
+                child.object.key.backend_id = backend_id.clone();
+            }
+        }
+        source.key.backend_id = backend_id.clone();
+        source.parent_stable_id = Some(root_id.clone());
+        source.display_path = source_path;
+        self.runtime.register_remote_backend(
+            backend_id.clone(),
+            "Synthetic remote source".into(),
+            root_id,
+            VolumeKind::OtherNetwork,
+            self.drive.clone(),
+        );
+        (source, backend_id)
+    }
+
     fn assert_target(&self, expected: &ObjectRef, bytes: &[u8], writes: usize) {
         let drive = lock(&self.drive.0);
         assert_ref(&drive.target.object, expected);
@@ -1464,6 +1529,115 @@ async fn directory_move_uses_exact_identity_without_recursive_delete() {
             }
         );
         assert_eq!(child.bytes, if race { RACED } else { AFTER });
+        fixture.runtime.cancel_job(&job_id);
+    }
+}
+
+#[tokio::test]
+async fn remote_directory_move_preserves_late_child_and_fails_closed_on_unsupported_cleanup() {
+    use crate::runtime::negative_cache::NegativeCacheKind;
+    use crate::runtime::transfer_driver::tests::install_drive_move_cleanup_pause;
+
+    for race in [true, false] {
+        let fixture = Fixture::new();
+        let mut children = vec![("copied.bin", AFTER)];
+        if race {
+            children.push(("late.bin", RACED));
+        }
+        let source = fixture.ordered_source_directory(&children);
+        let (source, source_backend) = fixture.register_remote_source_backend(source);
+        let mut late_child = if race {
+            Some(
+                lock(&fixture.drive.0)
+                    .source_children
+                    .pop()
+                    .expect("late child prepared"),
+            )
+        } else {
+            None
+        };
+        let source_path = source.display_path.clone();
+        let destination = virtual_root_path(&fixture.target.key.backend_id).join("new-folder");
+        let job_id = JobId(if race { 9_101_012 } else { 9_101_013 });
+        fixture
+            .runtime
+            .job_manager
+            .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
+        let pause = install_drive_move_cleanup_pause(&job_id);
+        let mut transfer = tokio::spawn(Arc::clone(&fixture.runtime).apply_pending_item(
+            job_id.clone(),
+            0,
+            PendingFileItem {
+                source,
+                destination_path: destination.to_string_lossy().into_owned(),
+                installed_path: None,
+                undoable: false,
+            },
+            true,
+            ConflictResolution::Fail,
+            0,
+        ));
+        tokio::select! {
+            () = pause.entered.notified() => {}
+            result = &mut transfer => panic!("transfer did not reach remote source cleanup: {result:?}"),
+        }
+        fixture.runtime.remember_negative_path(
+            &source_backend,
+            &source_path,
+            NegativeCacheKind::MissingPath,
+        );
+        assert!(fixture.runtime.negative_cache_contains(
+            &source_backend,
+            &source_path,
+            NegativeCacheKind::MissingPath,
+        ));
+        // The fake source hides this child from listings until the empty-only remove call,
+        // modelling a concurrent create that races the final cleanup probe.
+        if let Some(child) = late_child.take() {
+            lock(&fixture.drive.0).late_source_child = Some(child);
+        }
+        pause.release.notify_one();
+        let error = transfer.await.unwrap().unwrap_err();
+        let message = error.message();
+        assert!(message.contains("Drive Move incomplete"), "{error:?}");
+        assert!(
+            if race {
+                message.contains("source directory not empty")
+            } else {
+                message.contains("could not safely remove source directory")
+            },
+            "{error:?}"
+        );
+
+        let drive = lock(&fixture.drive.0);
+        let source_directory = drive
+            .source_directory
+            .as_ref()
+            .expect("source directory must not be recursively deleted");
+        assert_eq!(source_directory.key.backend_id, source_backend);
+        assert_eq!(source_directory.display_path, source_path);
+        assert_eq!(drive.remove_empty_directory_calls, 1);
+        assert_eq!(drive.created_files.len(), 1);
+        assert_eq!(drive.created_files[0].bytes, AFTER);
+        assert!(drive.created_folder.is_some());
+        assert!(drive.trashed_ids.is_empty());
+        if race {
+            assert!(drive.late_source_child.is_none());
+            let [child] = drive.source_children.as_slice() else {
+                panic!("the concurrently added source child must remain");
+            };
+            assert_eq!(child.object.display_path, "test-source/late.bin");
+            assert_eq!(child.bytes, RACED);
+        } else {
+            assert!(drive.source_children.is_empty());
+            assert!(drive.late_source_child.is_none());
+        }
+        drop(drive);
+        assert!(!fixture.runtime.negative_cache_contains(
+            &source_backend,
+            &source_path,
+            NegativeCacheKind::MissingPath,
+        ));
         fixture.runtime.cancel_job(&job_id);
     }
 }
