@@ -438,6 +438,45 @@ mod tests {
     }
 
     #[test]
+    fn escaped_separator_name_resolves_as_one_remote_path_component() {
+        let backend = BackendId("test-escaped-name".into());
+        let root = object(&backend, "root", "", None);
+        let parent = object(&backend, "drive-folder", "Sales%2FEMEA", Some("root"));
+        let child = object(
+            &backend,
+            "report",
+            "Sales%2FEMEA/Report",
+            Some("drive-folder"),
+        );
+        let mut paths = RemotePaths::default();
+        paths.remember(
+            &parent.display_path,
+            &parent.key.stable_id,
+            &root.key.stable_id,
+        );
+        paths.remember(
+            &child.display_path,
+            &child.key.stable_id,
+            &parent.key.stable_id,
+        );
+        paths.complete_listing(
+            &root,
+            &HashSet::from([(parent.display_path.clone(), parent.key.stable_id.clone())]),
+        );
+        paths.complete_listing(
+            &parent,
+            &HashSet::from([(child.display_path.clone(), child.key.stable_id.clone())]),
+        );
+
+        let lookup = paths
+            .lookup(&root.key.stable_id, &child.display_path)
+            .unwrap();
+        assert_eq!(lookup.id, Some(&child.key.stable_id));
+        assert_eq!(lookup.parent, &parent.key.stable_id);
+        assert_eq!(lookup.grandparent, Some(&root.key.stable_id));
+    }
+
+    #[test]
     fn preserving_rename_rebinds_only_the_exact_source_subtree() {
         let (backend, root, mut paths) = duplicate_folders();
         let src = object(&backend, "a", "same", Some("root"));

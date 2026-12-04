@@ -17,7 +17,7 @@ Do not enter a client secret or refresh token in the client ID field. Iris does 
 
 ## Supported operations and limits
 
-- Iris browses **My Drive** with either scope. With `drive`, a separate **Shared drives** sidebar location lists the shared drives your account can access; `drive.file` shows only My Drive. Disconnecting the account removes both locations. Shared Drive names containing `/` are escaped in virtual paths (for example, `Sales/EMEA` becomes `Sales%2FEMEA`); the listed name and Drive ID remain unchanged. Files that require a Drive resource key are not supported.
+- Iris browses **My Drive** with either scope. With `drive`, a separate **Shared drives** sidebar location lists the shared drives your account can access; `drive.file` shows only My Drive. Disconnecting the account removes both locations. Listed Google Drive names containing `/` or `%` are escaped in virtual paths (for example, `Sales/EMEA` becomes `Sales%2FEMEA`, and a literal `%` becomes `%25`); the original name and Drive ID remain unchanged. Files that require a Drive resource key are not supported.
 - Iris transfers regular files and folders and creates folders. A Move verifies the destination before source cleanup; when the source is in Drive, it is moved to Google Drive Trash. Direct deletes also use Trash; permanent deletion is not supported.
 - Google Workspace documents can be downloaded as **DOCX** (Docs), **XLSX** (Sheets), **PPTX** (Slides), or **SVG** (Drawings). Other native Google file types are not exportable by Iris. Drive's export response limit is 10 MB per item, and Workspace exports do not support ranged reads.
 - Access to each file still depends on the Google account's permissions and the scope you granted.

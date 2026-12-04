@@ -105,7 +105,8 @@ impl GoogleDriveAdapter {
         name: String,
         is_dir: bool,
     ) -> EntryNameOnly {
-        self.child_entry_with_component(parent, id, name, is_dir, None)
+        let path_component = drive_path_component(&name);
+        self.child_entry_with_component(parent, id, name, is_dir, &path_component)
     }
 
     fn child_entry_with_component(
@@ -114,10 +115,9 @@ impl GoogleDriveAdapter {
         id: String,
         name: String,
         is_dir: bool,
-        path_component: Option<&str>,
+        path_component: &str,
     ) -> EntryNameOnly {
-        let display_component = path_component.unwrap_or(&name);
-        let display_path = child_display_path(&parent.display_path, display_component);
+        let display_path = child_display_path(&parent.display_path, path_component);
         EntryNameOnly {
             object_ref: self.object_ref(id, Some(parent.key.stable_id.clone()), display_path),
             name,
@@ -232,7 +232,7 @@ impl GoogleDriveAdapter {
                     drive.id,
                     drive.name,
                     true,
-                    Some(&path_component),
+                    &path_component,
                 )))
             })
             .collect::<Result<_, _>>()?;
@@ -301,30 +301,32 @@ impl GoogleDriveAdapter {
         let conflict = || BackendError::Conflict {
             object: dst.clone(),
         };
+        let mut name = name.to_owned();
         if let Some(id) = existing_id {
             let file = self
                 .client
                 .write_metadata(id)
                 .await
                 .map_err(|err| backend_error(err, dst, "write"))?;
-            if !matches_child(&file, parent, name) || file.id != id {
+            if !matches_child_path_component(&file, parent, &name) || file.id != id {
                 return Err(invalid_data(
                     "Google Drive upload target no longer matches its identity",
                 ));
             }
             if matches!(policy, ConflictResolution::Overwrite) && binary_mime(&file.mime_type) {
-                return Ok((name.to_owned(), Some(id)));
+                return Ok((file.name, Some(id)));
             }
             if !matches!(policy, ConflictResolution::Rename) {
                 return Err(conflict());
             }
+            name = file.name;
         }
 
         let drive_id = self.listing_drive_id(parent, dst).await?;
         let drive_id = drive_id.as_deref();
         if existing_id.is_none()
             && self
-                .named_child(dst, parent, name, drive_id)
+                .named_child(dst, parent, &name, drive_id)
                 .await?
                 .is_none()
         {
@@ -338,7 +340,7 @@ impl GoogleDriveAdapter {
         let (base, extension) = name
             .rsplit_once('.')
             .filter(|(base, _)| !base.is_empty())
-            .map_or((name, ""), |(base, _)| (base, &name[base.len()..]));
+            .map_or((name.as_str(), ""), |(base, _)| (base, &name[base.len()..]));
         for number in 1..=u32::MAX {
             let candidate = format!("{base} ({number}){extension}");
             if self
@@ -592,17 +594,20 @@ impl BackendAdapter for GoogleDriveAdapter {
             }
             Some(id)
         };
-        // Path routing supplies decoded display paths. Only the final component is a name;
-        // neither the display parent path nor the pending ID can address a Drive object.
-        let name = dst.display_path.rsplit('/').next().unwrap_or_default();
-        validate_name(name)?;
+        // Only the final component is a name; neither the display parent path nor the
+        // pending ID can address a Drive object. Listed targets use escaped components.
+        let component = dst.display_path.rsplit('/').next().unwrap_or_default();
+        let name = component.to_owned();
+        if existing_id.is_none() {
+            validate_name(&name)?;
+        }
         let parent_id = dst
             .parent_stable_id
             .as_ref()
             .ok_or_else(|| invalid_data("Google Drive upload requires an exact parent ID"))?;
         let parent = self.exact_parent_id(&parent_id.0).await?;
         let (name, existing_id) = self
-            .upload_target(dst, &parent, name, existing_id, on_conflict)
+            .upload_target(dst, &parent, &name, existing_id, on_conflict)
             .await?;
         let file = self
             .client
@@ -631,7 +636,8 @@ impl BackendAdapter for GoogleDriveAdapter {
         let id = self.object_id(parent)?;
         validate_name(name)?;
         let exact_id = self.exact_parent_id(id).await?;
-        let display_path = child_display_path(&parent.display_path, name);
+        let path_component = drive_path_component(name);
+        let display_path = child_display_path(&parent.display_path, &path_component);
         let drive_id = self.listing_drive_id(&exact_id, parent).await?;
         if let Some(occupied_id) = self
             .named_child(parent, &exact_id, name, drive_id.as_deref())
@@ -765,6 +771,10 @@ fn validate_name(name: &str) -> Result<(), BackendError> {
 
 fn actual_id(id: &str) -> bool {
     !matches!(id, ROOT_ALIAS | SHARED_DRIVE_CATALOG_ROOT_ID) && validate_file_id(id).is_ok()
+}
+
+fn matches_child_path_component(file: &DriveFile, parent: &str, component: &str) -> bool {
+    drive_path_component(&file.name) == component && matches_child(file, parent, &file.name)
 }
 
 fn matches_child(file: &DriveFile, parent: &str, name: &str) -> bool {

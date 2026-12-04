@@ -653,7 +653,7 @@ async fn catalog_lists_nested_folders_in_the_drive_reported_by_exact_metadata() 
                     "parent-id",
                     file_in_drive(
                         "child-id",
-                        "sample.bin",
+                        "sample/Reports.bin",
                         BINARY_MIME,
                         "parent-id",
                         "shared-1",
@@ -682,7 +682,7 @@ async fn catalog_lists_nested_folders_in_the_drive_reported_by_exact_metadata() 
     assert_eq!(entry.object_ref.key.stable_id.0, "child-id");
     assert_eq!(
         entry.object_ref.display_path,
-        "Team files/subfolder/sample.bin"
+        "Team files/subfolder/sample%2FReports.bin"
     );
 }
 
@@ -888,29 +888,55 @@ async fn adapter_lists_escaped_parent_pages_using_drive_ids_not_names() {
             assert_eq!(first.next_cursor.as_ref().unwrap().0, cursor);
             let last = adapter.list_names(&dir, first.next_cursor).await.unwrap();
             assert!(last.next_cursor.is_none());
-            let [ListedEntry::WithMeta(file), ListedEntry::WithMeta(folder)] = last.entries.as_slice() else {
-                panic!("expected two entries with L1 metadata");
+            let [
+                ListedEntry::WithMeta(file),
+                ListedEntry::WithMeta(folder),
+                ListedEntry::WithMeta(normal),
+            ] = last.entries.as_slice()
+            else {
+                panic!("expected three entries with L1 metadata");
             };
             assert!(!file.name.is_dir);
             assert_eq!(file.size, Some(42));
             assert!(folder.name.is_dir);
             assert_eq!(folder.size, None);
-            for (entry, id) in [(&file.name, "file-id"), (&folder.name, "folder-id")] {
-                assert_eq!(entry.name, "same name");
+            assert!(!normal.name.is_dir);
+            for (entry, name, path, id) in [
+                (&file.name, "Sales/EMEA", "parent/Sales%2FEMEA", "file-id"),
+                (
+                    &folder.name,
+                    "Sales%2FEMEA",
+                    "parent/Sales%252FEMEA",
+                    "folder-id",
+                ),
+                (&normal.name, "Projects", "parent/Projects", "normal-id"),
+            ] {
+                assert_eq!(entry.name, name);
                 assert!(!entry.is_symlink);
                 assert!(!entry.is_inaccessible);
-                assert_eq!(entry.object_ref.display_path, "parent/same name");
+                assert_eq!(entry.object_ref.display_path, path);
                 assert_eq!(entry.object_ref.key.backend_id, dir.key.backend_id);
                 assert_eq!(entry.object_ref.parent_stable_id.as_ref(), Some(&dir.key.stable_id));
                 assert_eq!(adapter.get_stable_id(&entry.object_ref).await.unwrap().0, id);
             }
+            assert_eq!(
+                [
+                    file.name.object_ref.display_path.as_str(),
+                    folder.name.object_ref.display_path.as_str(),
+                    normal.name.object_ref.display_path.as_str(),
+                ]
+                .into_iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+                3
+            );
         },
         async {
             let query = [("fields", PAGE_FIELDS), ("pageSize", "1000"), ALL_DRIVES, ("q", q), ("pageToken", cursor)];
             let socket = accept(&listener, FILES_PATH, &query[..4]).await;
             reply(socket, 200, br#"{"files":[],"nextPageToken":"next+/=&%"}"#).await;
             let socket = accept(&listener, FILES_PATH, &query).await;
-            reply(socket, 200, br#"{"files":[{"id":"file-id","name":"same name","mimeType":"application/octet-stream","size":"42"},{"id":"folder-id","name":"same name","mimeType":"application/vnd.google-apps.folder"}]}"#).await;
+            reply(socket, 200, br#"{"files":[{"id":"file-id","name":"Sales/EMEA","mimeType":"application/octet-stream","size":"42"},{"id":"folder-id","name":"Sales%2FEMEA","mimeType":"application/vnd.google-apps.folder"},{"id":"normal-id","name":"Projects","mimeType":"application/octet-stream","size":"7"}]}"#).await;
         },
     ).await;
 }
@@ -1968,6 +1994,47 @@ async fn overwrites_only_verified_binary_id_including_root_alias() {
 }
 
 #[tokio::test]
+async fn overwrites_a_slash_named_drive_file_by_its_exact_id() {
+    let (adapter, listener) = adapter_loopback().await;
+    let dst = destination("slash-file-id", "parent-id", "Sales%2FEMEA");
+    let mut metadata = file("slash-file-id", "Sales/EMEA", BINARY_MIME, "parent-id");
+    metadata["size"] = serde_json::json!("0");
+    let (result, ()) = bounded(
+        adapter.write_object(&dst, Vec::new(), ConflictResolution::Overwrite),
+        async {
+            let socket = accept(
+                &listener,
+                &format!("{FILES_PATH}/slash-file-id"),
+                &WRITE_QUERY,
+            )
+            .await;
+            reply_json(socket, 200, metadata.clone()).await;
+            let socket = initiation(
+                &listener,
+                Some("slash-file-id"),
+                BINARY_MIME,
+                0,
+                serde_json::json!({}),
+            )
+            .await;
+            start_session(socket, &listener, &format!("{UPLOAD_PATH}/slash-file-id")).await;
+            let socket = chunk(
+                &listener,
+                &format!("{UPLOAD_PATH}/slash-file-id"),
+                BINARY_MIME,
+                Some("bytes */0"),
+                b"",
+            )
+            .await;
+            reply_json(socket, 200, metadata).await;
+        },
+    )
+    .await;
+    assert!(result.is_ok());
+    no_connection(&listener);
+}
+
+#[tokio::test]
 async fn refuses_stale_exact_targets_and_nonbinary_overwrite() {
     let (adapter, listener) = adapter_loopback().await;
     let dst = destination("file-id", "parent-id", "sample.bin");
@@ -2090,7 +2157,7 @@ async fn creates_folder_with_metadata_only_and_checks_returned_identity() {
             let folder = result.unwrap();
             assert_eq!(folder.key.stable_id.0, id);
             assert_eq!(folder.parent_stable_id, Some(parent.key.stable_id.clone()));
-            assert_eq!(folder.display_path, "display/parent/new folder%");
+            assert_eq!(folder.display_path, "display/parent/new folder%25");
         } else {
             assert!(matches!(result, Err(BackendError::Internal(_))));
         }
