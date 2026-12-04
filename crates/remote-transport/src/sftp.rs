@@ -2166,6 +2166,22 @@ mod tests {
     }
 
     #[test]
+    fn ssh_default_preferences_keep_existing_sftp_algorithms() {
+        let preferred = ssh_client_config().preferred;
+
+        assert!(preferred.kex.contains(&russh::kex::MLKEM768X25519_SHA256));
+        assert!(preferred.kex.contains(&russh::kex::CURVE25519));
+        assert!(preferred.kex.contains(&russh::kex::DH_G14_SHA256));
+        assert!(preferred.key.contains(&Algorithm::Ed25519));
+        assert!(preferred
+            .key
+            .iter()
+            .any(|algorithm| matches!(algorithm, Algorithm::Ecdsa { .. })));
+        assert!(preferred.cipher.contains(&russh::cipher::AES_256_GCM));
+        assert!(preferred.cipher.contains(&russh::cipher::AES_256_CTR));
+    }
+
+    #[test]
     fn pipeline_depth_stays_within_protocol_tuning_bounds() {
         assert_eq!(normalize_pipeline_depth(0), DEFAULT_SFTP_PIPELINE_DEPTH);
         assert_eq!(normalize_pipeline_depth(12), 12);

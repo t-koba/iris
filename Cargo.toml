@@ -46,7 +46,24 @@ resolver = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "sync", "macros", "net", "process", "time"] }
 async-trait = "0.1"
 tokio-util = { version = "0.7", features = ["io"] }
-russh = { version = "0.65.4", default-features = false, features = ["flate2", "ring"] }
+# Preserve 0.65.4 SFTP algorithms, including ML-KEM/X25519, now gated by 0.66.
+russh = {
+    version = "0.66.0",
+    default-features = false,
+    features = [
+        "cipher-aes-cbc",
+        "cipher-aes-ctr",
+        "cipher-aes-gcm",
+        "flate2",
+        "hash-sha1",
+        "kex-dh",
+        "kex-ecdh",
+        "kex-mlkem",
+        "key-ecdsa",
+        "key-encryption",
+        "ring",
+    ],
+}
 russh-sftp = "3.0"
 
 # Error handling
