@@ -192,13 +192,7 @@ impl AppRuntime {
             selected_scope,
             tokens,
             refresher,
-            async |adapter, _| {
-                adapter
-                    .connect()
-                    .await
-                    .map(|_| ())
-                    .map_err(|_| "could not validate the Google Drive account".into())
-            },
+            DriveClient::with_token_provider,
         )
         .await
     }
@@ -210,7 +204,10 @@ impl AppRuntime {
         selected_scope: DriveScope,
         tokens: OAuthTokens,
         refresher: R,
-        validate: impl AsyncFnOnce(&GoogleDriveAdapter, &DrivePendingAccess<R>) -> Result<(), String>,
+        validation_client: impl FnOnce(
+            DrivePendingAccess<R>,
+            DriveLimits,
+        ) -> Result<DriveClient, DriveError>,
     ) -> Result<Vec<CloudSidebarLocation>, String> {
         if tokens.scope != selected_scope {
             return Err("Google Drive grant does not match the selected scope".into());
@@ -234,10 +231,12 @@ impl AppRuntime {
             scope_uri: selected_scope.as_str().into(),
         };
         {
-            let client = DriveClient::with_token_provider(pending.clone(), DriveLimits::default())
+            let client = validation_client(pending.clone(), DriveLimits::default())
                 .map_err(|error| error.to_string())?;
-            let validation_adapter = GoogleDriveAdapter::new(client, backend_id.clone());
-            validate(&validation_adapter, &pending).await?;
+            GoogleDriveAdapter::new(client, backend_id.clone())
+                .connect()
+                .await
+                .map_err(|_| "could not validate the Google Drive account".to_owned())?;
         }
         let tokens = pending
             .take_tokens()

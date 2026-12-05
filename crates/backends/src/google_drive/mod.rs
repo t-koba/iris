@@ -385,7 +385,8 @@ impl DriveClient {
     }
 
     #[cfg(any(test, feature = "drive-test-support"))]
-    fn with_loopback_provider(
+    #[doc(hidden)]
+    pub fn with_loopback_provider(
         token_provider: impl AccessTokenProvider + 'static,
         limits: DriveLimits,
         addr: std::net::SocketAddr,

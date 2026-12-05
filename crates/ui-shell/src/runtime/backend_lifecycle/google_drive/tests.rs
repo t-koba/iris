@@ -1,7 +1,13 @@
 use super::*;
 use std::collections::VecDeque;
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
-use tokio::sync::Notify;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
+    sync::Notify,
+    time::timeout,
+};
 
 const CLIENT: &str = "test-public-id.apps.googleusercontent.com";
 const ID: &str = "google-drive:0123456789abcdef0123456789abcdef";
@@ -94,7 +100,7 @@ impl DriveRefresh for FakeRefresh {
             .unwrap()
             .pop_front()
             .expect("unexpected refresh");
-        assert_eq!(refresh_token, expected);
+        assert!(refresh_token == expected, "wrong refresh token");
         if let Some(gate) = &self.gate {
             gate.0.notify_one();
             gate.1.notified().await;
@@ -348,40 +354,84 @@ async fn provider_fails_closed_on_scope_and_credential_errors() {
         .is_empty());
 }
 
+async fn with_root_response<T>(
+    listener: TcpListener,
+    connect: impl Future<Output = T>,
+    root_is_valid: bool,
+    before_reply: impl FnOnce(),
+) -> T {
+    let serve = async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = BufReader::new(socket);
+        let mut line = String::new();
+        socket.read_line(&mut line).await.unwrap();
+        assert!(
+            line.starts_with("GET /drive/v3/files/root?"),
+            "expected a Drive root metadata request"
+        );
+        let mut authorized = false;
+        loop {
+            line.clear();
+            assert!(socket.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            let (name, value) = line.split_once(':').expect("expected an HTTP header");
+            if name.eq_ignore_ascii_case("authorization") {
+                assert!(!authorized, "duplicate Authorization header");
+                assert!(
+                    value.trim().strip_prefix("Bearer ") == Some(ACCESS),
+                    "wrong Authorization bearer"
+                );
+                authorized = true;
+            }
+        }
+        assert!(authorized, "missing Authorization header");
+        before_reply();
+
+        let mime_type = if root_is_valid {
+            "application/vnd.google-apps.folder"
+        } else {
+            "application/octet-stream"
+        };
+        let body = format!(r#"{{"id":"test-root-id","name":"My Drive","mimeType":"{mime_type}"}}"#);
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        socket.get_mut().write_all(reply.as_bytes()).await.unwrap();
+    };
+    let (result, ()) = timeout(StdDuration::from_secs(5), async {
+        tokio::join!(connect, serve)
+    })
+    .await
+    .expect("Drive root validation timed out");
+    result
+}
+
 async fn connect(
     runtime: &Arc<AppRuntime>,
     tokens: OAuthTokens,
-    validate: impl AsyncFnOnce(&GoogleDriveAdapter) -> Result<(), String>,
 ) -> Result<Vec<CloudSidebarLocation>, String> {
-    connect_with_scope(runtime, SCOPE, tokens, validate).await
+    connect_named(runtime, "Drive", tokens).await
 }
 
-async fn connect_with_scope(
-    runtime: &Arc<AppRuntime>,
-    scope: DriveScope,
-    tokens: OAuthTokens,
-    validate: impl AsyncFnOnce(&GoogleDriveAdapter) -> Result<(), String>,
-) -> Result<Vec<CloudSidebarLocation>, String> {
-    connect_named_with_scope(runtime, "Drive", scope, tokens, validate).await
-}
-
-async fn connect_named_with_scope(
+async fn connect_named(
     runtime: &Arc<AppRuntime>,
     display_name: &str,
-    scope: DriveScope,
     tokens: OAuthTokens,
-    validate: impl AsyncFnOnce(&GoogleDriveAdapter) -> Result<(), String>,
 ) -> Result<Vec<CloudSidebarLocation>, String> {
-    runtime
-        .connect_google_drive_with(
-            display_name.into(),
-            CLIENT.into(),
-            scope,
-            tokens,
-            FakeRefresh::default(),
-            async |adapter, _| validate(adapter).await,
-        )
-        .await
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let connect = runtime.connect_google_drive_with(
+        display_name.into(),
+        CLIENT.into(),
+        tokens.scope,
+        tokens,
+        FakeRefresh::default(),
+        |pending, limits| DriveClient::with_loopback_provider(pending, limits, addr),
+    );
+    with_root_response(listener, connect, true, || {}).await
 }
 
 fn disconnect(runtime: &AppRuntime, root: &Path) -> Result<(), String> {
@@ -392,39 +442,21 @@ fn disconnect(runtime: &AppRuntime, root: &Path) -> Result<(), String> {
 async fn ambiguous_shared_drive_label_does_not_fall_back_to_current_backend() {
     let (_temp, runtime, _) = test_runtime();
     let scope = DriveScope::FullDrive;
-    let first = connect_named_with_scope(
-        &runtime,
-        "Team account",
-        scope,
-        fake_tokens(Some(REFRESH), scope),
-        async |_| Ok(()),
-    )
-    .await
-    .unwrap();
+    let first = connect_named(&runtime, "Team account", fake_tokens(Some(REFRESH), scope))
+        .await
+        .unwrap();
     let label = crate::runtime::shared_drive_display_name("Team account");
     assert_eq!(
         runtime.resolve_navigation_input(&label, &first[0].path),
         Some(first[1].path.clone())
     );
 
-    connect_named_with_scope(
-        &runtime,
-        "Team account",
-        scope,
-        fake_tokens(Some(REFRESH), scope),
-        async |_| Ok(()),
-    )
-    .await
-    .unwrap();
-    let other = connect_named_with_scope(
-        &runtime,
-        "Other account",
-        scope,
-        fake_tokens(Some(REFRESH), scope),
-        async |_| Ok(()),
-    )
-    .await
-    .unwrap();
+    connect_named(&runtime, "Team account", fake_tokens(Some(REFRESH), scope))
+        .await
+        .unwrap();
+    let other = connect_named(&runtime, "Other account", fake_tokens(Some(REFRESH), scope))
+        .await
+        .unwrap();
     assert_eq!(
         runtime.resolve_navigation_input(&label, &other[0].path),
         None
@@ -435,14 +467,9 @@ async fn ambiguous_shared_drive_label_does_not_fall_back_to_current_backend() {
 async fn connect_and_restore_only_register_shared_drives_for_the_full_grant() {
     for (scope, count) in [(DriveScope::File, 1), (DriveScope::FullDrive, 2)] {
         let (_temp, runtime, store) = test_runtime();
-        let locations = connect_with_scope(
-            &runtime,
-            scope,
-            fake_tokens(Some(REFRESH), scope),
-            async |_| Ok(()),
-        )
-        .await
-        .unwrap();
+        let locations = connect(&runtime, fake_tokens(Some(REFRESH), scope))
+            .await
+            .unwrap();
         assert_eq!(locations.len(), count);
         let my_path = Path::new(&locations[0].path);
         let my = runtime.resolve_backend(my_path);
@@ -676,20 +703,12 @@ async fn refresh_racing_with_revocation_neither_returns_nor_persists_a_token() {
 #[tokio::test]
 async fn connect_persists_only_public_settings_and_disconnect_deletes_its_secret() {
     let (_temp, runtime, store) = test_runtime();
-    let one = connect(&runtime, fake_tokens(Some(REFRESH), SCOPE), async |_| {
-        assert!(store.values.lock().unwrap().is_empty());
-        assert!(!runtime.cloud_accounts_path.exists());
-        Ok(())
-    })
-    .await
-    .unwrap();
-    let two = connect(
-        &runtime,
-        fake_tokens(Some(REFRESH), SCOPE),
-        async |_| Ok(()),
-    )
-    .await
-    .unwrap();
+    let one = connect(&runtime, fake_tokens(Some(REFRESH), SCOPE))
+        .await
+        .unwrap();
+    let two = connect(&runtime, fake_tokens(Some(REFRESH), SCOPE))
+        .await
+        .unwrap();
     let root = PathBuf::from(&one[0].path);
     let id = cloud_backend_id_for_root(&root).unwrap();
     assert_ne!(root, Path::new(&two[0].path));
@@ -748,40 +767,37 @@ async fn connect_refreshes_pending_access_and_saves_rotation_only_after_root_val
             if expired {
                 tokens.expires_at = SystemTime::UNIX_EPOCH;
             }
-            let result = runtime
-                .connect_google_drive_with(
-                    "Drive".into(),
-                    CLIENT.into(),
-                    SCOPE,
-                    tokens,
-                    FakeRefresh::with_replies([(REFRESH, Ok(fake_tokens(Some(ROTATED), SCOPE)))]),
-                    async |_, pending| {
-                        assert_unpersisted(&runtime, &store);
-                        if !expired {
-                            assert_eq!(pending.access_token().await, Ok(INITIAL.into()));
-                            // Cross the refresh deadline after building the validation adapter.
-                            pending
-                                .tokens
-                                .lock()
-                                .await
-                                .as_mut()
-                                .unwrap()
-                                .access
-                                .as_mut()
-                                .unwrap()
-                                .refresh_at = SystemTime::UNIX_EPOCH;
-                        }
-                        // Exercise the validation provider without sending an HTTP request.
-                        assert_eq!(pending.access_token().await, Ok(ACCESS.into()));
-                        assert_unpersisted(&runtime, &store);
-                        if root_is_valid {
-                            Ok(())
-                        } else {
-                            Err("synthetic invalid root".into())
-                        }
-                    },
-                )
-                .await;
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let refresher =
+                FakeRefresh::with_replies([(REFRESH, Ok(fake_tokens(Some(ROTATED), SCOPE)))]);
+            let connect = runtime.connect_google_drive_with(
+                "Drive".into(),
+                CLIENT.into(),
+                SCOPE,
+                tokens,
+                refresher.clone(),
+                |pending, limits| {
+                    let client =
+                        DriveClient::with_loopback_provider(pending.clone(), limits, addr)?;
+                    let mut tokens = pending.tokens.try_lock().unwrap();
+                    let access = &mut tokens.as_mut().unwrap().access;
+                    if expired {
+                        assert!(access.is_none());
+                    } else {
+                        let access = access.as_mut().unwrap();
+                        assert!(access.is_fresh(SystemTime::now()));
+                        // Cross the refresh deadline after the client has captured its provider.
+                        access.refresh_at = SystemTime::UNIX_EPOCH;
+                    }
+                    Ok(client)
+                },
+            );
+            let result = with_root_response(listener, connect, root_is_valid, || {
+                assert!(refresher.replies.lock().unwrap().is_empty());
+                assert_unpersisted(&runtime, &store);
+            })
+            .await;
             if root_is_valid {
                 let locations = result.unwrap();
                 let [location] = locations.as_slice() else {
@@ -790,10 +806,9 @@ async fn connect_refreshes_pending_access_and_saves_rotation_only_after_root_val
                 let root = Path::new(&location.path);
                 let id = cloud_backend_id_for_root(root).unwrap();
                 assert_eq!(store.writes.load(Ordering::Relaxed), 1);
-                assert_eq!(
-                    store.load(&id.0).unwrap().into_parts(),
-                    (ROTATED.into(), SCOPE.as_str().into())
-                );
+                let (saved_token, saved_grant) = store.load(&id.0).unwrap().into_parts();
+                assert!(saved_token == ROTATED, "wrong stored refresh token");
+                assert_eq!(saved_grant, SCOPE.as_str());
                 assert_eq!(runtime.resolve_backend(root).backend_id, id);
                 assert_eq!(runtime.load_cloud_accounts().unwrap().len(), 1);
                 let public = std::fs::read_to_string(&runtime.cloud_accounts_path).unwrap();
@@ -801,7 +816,10 @@ async fn connect_refreshes_pending_access_and_saves_rotation_only_after_root_val
                     assert!(!public.contains(secret));
                 }
             } else {
-                assert_eq!(result.unwrap_err(), "synthetic invalid root");
+                assert_eq!(
+                    result.unwrap_err(),
+                    "could not validate the Google Drive account"
+                );
                 assert_unpersisted(&runtime, &store);
             }
         }
@@ -822,38 +840,47 @@ async fn connect_rejects_invalid_or_mismatched_grants_before_any_writes() {
         ),
     ] {
         assert_eq!(
-            connect(&runtime, tokens, async |_| panic!(
-                "invalid grant reached validation"
-            ))
-            .await
-            .unwrap_err(),
+            runtime
+                .connect_google_drive_with(
+                    "Drive".into(),
+                    CLIENT.into(),
+                    SCOPE,
+                    tokens,
+                    FakeRefresh::default(),
+                    |_, _| panic!("invalid grant reached validation"),
+                )
+                .await
+                .unwrap_err(),
             expected
         );
     }
 
     let mut tokens = fake_tokens(Some(REFRESH), SCOPE);
     tokens.expires_at = SystemTime::UNIX_EPOCH;
-    let error = runtime
-        .connect_google_drive_with(
-            "Drive".into(),
-            CLIENT.into(),
-            SCOPE,
-            tokens,
-            FakeRefresh::with_replies([(
-                REFRESH,
-                Ok(fake_tokens(Some(ROTATED), DriveScope::FullDrive)),
-            )]),
-            async |_, pending| {
-                pending
-                    .access_token()
-                    .await
-                    .map(drop)
-                    .map_err(|error| error.to_string())
-            },
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(error, DriveError::TokenUnavailable.to_string());
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let refresher = FakeRefresh::with_replies([(
+        REFRESH,
+        Ok(fake_tokens(Some(ROTATED), DriveScope::FullDrive)),
+    )]);
+    let connect = runtime.connect_google_drive_with(
+        "Drive".into(),
+        CLIENT.into(),
+        SCOPE,
+        tokens,
+        refresher.clone(),
+        |pending, limits| DriveClient::with_loopback_provider(pending, limits, addr),
+    );
+    let error = timeout(StdDuration::from_secs(5), async {
+        tokio::select! {
+            _ = listener.accept() => panic!("mismatched refresh grant reached Drive"),
+            result = connect => result.unwrap_err(),
+        }
+    })
+    .await
+    .expect("mismatched refresh grant did not fail validation");
+    assert_eq!(error, "could not validate the Google Drive account");
+    assert!(refresher.replies.lock().unwrap().is_empty());
     assert_unpersisted(&runtime, &store);
 }
 
@@ -864,13 +891,9 @@ async fn connect_rolls_back_partial_secret_writes_and_failed_config_publication(
     let previous = std::fs::read(&runtime.cloud_accounts_path).unwrap();
     store.fail_save.store(true, Ordering::Relaxed);
     assert_eq!(
-        connect(
-            &runtime,
-            fake_tokens(Some(REFRESH), SCOPE),
-            async |_| Ok(())
-        )
-        .await
-        .unwrap_err(),
+        connect(&runtime, fake_tokens(Some(REFRESH), SCOPE))
+            .await
+            .unwrap_err(),
         "could not save the Google Drive secret"
     );
     assert_eq!(
@@ -883,13 +906,9 @@ async fn connect_rolls_back_partial_secret_writes_and_failed_config_publication(
     store.fail_save.store(false, Ordering::Relaxed);
     *store.block_publish_at.lock().unwrap() = Some(runtime.cloud_accounts_path.clone());
     assert_eq!(
-        connect(
-            &runtime,
-            fake_tokens(Some(REFRESH), SCOPE),
-            async |_| Ok(())
-        )
-        .await
-        .unwrap_err(),
+        connect(&runtime, fake_tokens(Some(REFRESH), SCOPE))
+            .await
+            .unwrap_err(),
         "could not publish cloud account configuration"
     );
     std::fs::remove_dir(&runtime.cloud_accounts_path).unwrap();
