@@ -131,6 +131,10 @@ impl RemotePaths {
         Some(&self.by_path.get(path)?.get(id)?.parent)
     }
 
+    pub(super) fn context(&self, path: &str, id: &StableId) -> Option<&ObjectContext> {
+        self.by_path.get(path)?.get(id)?.context.as_ref()
+    }
+
     pub(super) fn remember(
         &mut self,
         path: &str,

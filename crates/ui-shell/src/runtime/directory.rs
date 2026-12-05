@@ -397,6 +397,10 @@ impl AppRuntime {
                         .get(&backend_id)
                         .and_then(|paths| paths.parent(&relative, &parent))
                         .cloned();
+                    let context = known
+                        .get(&backend_id)
+                        .and_then(|paths| paths.context(&relative, &parent))
+                        .cloned();
                     object = Arc::new(ObjectRef {
                         key: ObjectKey {
                             backend_id: backend_id.clone(),
@@ -404,7 +408,7 @@ impl AppRuntime {
                         },
                         display_path: self.absolute_display_path(&backend_id, &relative),
                         parent_stable_id,
-                        context: None,
+                        context,
                         local_path_is_lossy: false,
                     });
                 }
@@ -1332,6 +1336,51 @@ fn stat_local_path_sync(path: &Path) -> Result<MetadataResult, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_breadcrumbs_preserve_ancestor_object_context() {
+        use iris_core_domain::types::object::ObjectContext;
+
+        let runtime = AppRuntime::initialize();
+        let backend_id = BackendId("breadcrumb-drive".into());
+        let root_id = StableId("root".into());
+        let folder_id = StableId("folder".into());
+        let child_id = StableId("child".into());
+        let folder_context = ObjectContext::new(String::from("folder-resource-key"));
+        let child_context = ObjectContext::new(String::from("child-resource-key"));
+        {
+            let mut known = runtime
+                .known_remote_paths
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let paths = known.entry(backend_id.clone()).or_default();
+            paths.remember_listed("folder", &folder_id, &root_id, Some(&folder_context));
+            paths.remember_listed("folder/child", &child_id, &folder_id, Some(&child_context));
+        }
+        let child = Arc::new(ObjectRef {
+            key: ObjectKey {
+                backend_id: backend_id.clone(),
+                stable_id: child_id,
+            },
+            parent_stable_id: Some(folder_id),
+            display_path: runtime.absolute_display_path(&backend_id, "folder/child"),
+            local_path_is_lossy: false,
+            context: Some(child_context),
+        });
+
+        let breadcrumbs = runtime.breadcrumbs_for_directory(&DirectoryTarget::Object(child));
+        let DirectoryTarget::Object(folder) = &breadcrumbs[1].target else {
+            panic!("remote folder breadcrumb should have an exact object reference");
+        };
+        assert_eq!(
+            folder
+                .context
+                .as_ref()
+                .and_then(|context| context.downcast_ref::<String>())
+                .map(String::as_str),
+            Some("folder-resource-key")
+        );
+    }
 
     #[cfg(unix)]
     #[test]
