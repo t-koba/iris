@@ -1,7 +1,10 @@
 //! Shared OAuth refresh, rotation, and request-admission lifetime for cloud accounts.
 
 use super::*;
-use iris_backends::one_drive::oauth::OAuthErrorKind;
+use iris_backends::one_drive::{
+    oauth::{OAuthErrorKind, OAuthTokens},
+    AccessTokenProvider, GraphError,
+};
 use reqwest::StatusCode;
 
 const ACCESS_TOKEN_REFRESH_SKEW: StdDuration = StdDuration::from_secs(30);
@@ -20,6 +23,19 @@ pub(super) enum TokenError {
     Timeout,
     Transport,
     Status(StatusCode),
+}
+
+impl From<TokenError> for GraphError {
+    fn from(error: TokenError) -> Self {
+        match error {
+            TokenError::Client => Self::Client,
+            TokenError::InvalidToken => Self::InvalidToken,
+            TokenError::Unavailable => Self::TokenUnavailable,
+            TokenError::Timeout => Self::Timeout,
+            TokenError::Transport => Self::Transport,
+            TokenError::Status(status) => Self::Status(status),
+        }
+    }
 }
 
 pub(super) fn oauth_error(error: &OAuthErrorKind) -> TokenError {
@@ -48,6 +64,16 @@ pub(super) struct RefreshedTokens {
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub expires_at: SystemTime,
+}
+
+impl From<OAuthTokens> for RefreshedTokens {
+    fn from(tokens: OAuthTokens) -> Self {
+        Self {
+            access_token: tokens.access_token,
+            refresh_token: tokens.refresh_token,
+            expires_at: tokens.expires_at,
+        }
+    }
 }
 
 pub(super) trait RefreshSession: Send + Sync + 'static {
@@ -93,6 +119,83 @@ impl CachedAccess {
 
     pub(super) fn is_fresh(&self, now: SystemTime) -> bool {
         now < self.refresh_at
+    }
+}
+
+pub(super) struct PendingGraphTokens {
+    pub(super) access: Option<CachedAccess>,
+    pub(super) refresh: String,
+}
+
+impl PendingGraphTokens {
+    pub(super) fn new(tokens: OAuthTokens) -> Result<Self, GraphError> {
+        let refresh = tokens
+            .refresh_token
+            .filter(|token| usable_token(token))
+            .ok_or(GraphError::TokenUnavailable)?;
+        let now = SystemTime::now();
+        let access = (tokens.expires_at > now)
+            .then(|| CachedAccess::new_at(tokens.access_token, tokens.expires_at, now))
+            .transpose()?;
+        Ok(Self { access, refresh })
+    }
+
+    pub(super) async fn ensure_fresh(
+        &mut self,
+        oauth: &impl RefreshSession,
+    ) -> Result<&CachedAccess, GraphError> {
+        if !self
+            .access
+            .as_ref()
+            .is_some_and(|access| access.is_fresh(SystemTime::now()))
+        {
+            let tokens = oauth.refresh(&self.refresh).await?;
+            let access = CachedAccess::new(tokens.access_token, tokens.expires_at)?;
+            if let Some(refresh) = tokens.refresh_token {
+                if !usable_token(&refresh) {
+                    return Err(GraphError::TokenUnavailable);
+                }
+                self.refresh = refresh;
+            }
+            self.access = Some(access);
+        }
+        self.access.as_ref().ok_or(GraphError::TokenUnavailable)
+    }
+}
+
+/// Supplies Graph access during discovery without touching a credential store.
+#[derive(Clone)]
+pub(super) struct PendingGraphAccess<R> {
+    oauth: R,
+    pub(super) tokens: Arc<tokio::sync::Mutex<Option<PendingGraphTokens>>>,
+}
+
+impl<R> PendingGraphAccess<R> {
+    pub(super) fn new(oauth: R, tokens: PendingGraphTokens) -> Self {
+        Self {
+            oauth,
+            tokens: Arc::new(tokio::sync::Mutex::new(Some(tokens))),
+        }
+    }
+
+    pub(super) fn oauth(&self) -> R
+    where
+        R: Clone,
+    {
+        self.oauth.clone()
+    }
+
+    pub(super) async fn take_tokens(&self) -> Option<PendingGraphTokens> {
+        self.tokens.lock().await.take()
+    }
+}
+
+#[async_trait::async_trait]
+impl<R: RefreshSession> AccessTokenProvider for PendingGraphAccess<R> {
+    async fn access_token(&self) -> Result<String, GraphError> {
+        let mut tokens = self.tokens.lock().await;
+        let tokens = tokens.as_mut().ok_or(GraphError::TokenUnavailable)?;
+        Ok(tokens.ensure_fresh(&self.oauth).await?.token.clone())
     }
 }
 

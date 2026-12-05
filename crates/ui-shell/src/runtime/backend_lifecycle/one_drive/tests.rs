@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use tokio::sync::{oneshot, Notify};
 
 const CLIENT: &str = "00000000-1111-2222-3333-444444444444";
@@ -12,6 +12,7 @@ const WAIT: StdDuration = StdDuration::from_secs(5);
 #[derive(Default)]
 struct FakeStore {
     saved: Mutex<HashMap<String, String>>,
+    writes: AtomicUsize,
     fail_delete: AtomicBool,
     before_save: Mutex<Option<SaveGate>>,
 }
@@ -33,6 +34,7 @@ impl OAuthSecretStore<OneDriveSecret> for FakeStore {
     }
 
     fn save(&self, id: &str, secret: OneDriveSecret) -> Result<(), CredentialError> {
+        self.writes.fetch_add(1, Ordering::Relaxed);
         if let Some(gate) = self.before_save.lock().unwrap().take() {
             gate.entered.send(()).unwrap();
             gate.release.recv_timeout(WAIT).unwrap();
@@ -55,6 +57,7 @@ impl OAuthSecretStore<OneDriveSecret> for FakeStore {
     }
 }
 
+#[derive(Clone)]
 struct FakeRefresh {
     expected: &'static str,
     gate: Option<Arc<(Notify, Notify)>>,
@@ -140,6 +143,77 @@ async fn one_drive_rejects_missing_refresh_before_verification_or_any_persistenc
 }
 
 #[tokio::test]
+async fn one_drive_refreshes_pending_access_and_saves_rotation_only_after_root_validation() {
+    for expired in [false, true] {
+        for root_is_valid in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let store = Arc::new(FakeStore::default());
+            let runtime = runtime_in(temp.path(), store.clone());
+            let assert_unpersisted = || {
+                assert_eq!(store.writes.load(Ordering::Relaxed), 0);
+                assert!(!runtime.cloud_accounts_path.exists());
+                assert!(runtime.registered_backends.lock().unwrap().is_empty());
+            };
+            let mut tokens = tokens(Some(REFRESH));
+            tokens.access_token = "sample-initial-access".into();
+            if expired {
+                tokens.expires_at = SystemTime::UNIX_EPOCH;
+            }
+            let result = runtime
+                .connect_one_drive_with(
+                    "Sample".into(),
+                    CLIENT.into(),
+                    tokens,
+                    FakeRefresh {
+                        expected: REFRESH,
+                        gate: None,
+                    },
+                    async |_, pending| {
+                        assert_unpersisted();
+                        if !expired {
+                            // Model crossing the refresh deadline after constructing the adapter.
+                            pending
+                                .tokens
+                                .lock()
+                                .await
+                                .as_mut()
+                                .unwrap()
+                                .access
+                                .as_mut()
+                                .unwrap()
+                                .refresh_at = SystemTime::UNIX_EPOCH;
+                        }
+                        // Exercise the validation adapter's token provider without sending a request.
+                        assert_eq!(pending.access_token().await, Ok(ACCESS.into()));
+                        assert_unpersisted();
+                        if root_is_valid {
+                            Ok(StableId(ROOT.into()))
+                        } else {
+                            Err("synthetic invalid root".into())
+                        }
+                    },
+                )
+                .await;
+            if root_is_valid {
+                let locations = result.unwrap();
+                let [location] = locations.as_slice() else {
+                    panic!("expected one OneDrive root");
+                };
+                let path = Path::new(&location.path);
+                let id = cloud_backend_id_for_root(path).unwrap();
+                assert_eq!(store.writes.load(Ordering::Relaxed), 1);
+                assert_eq!(store.load(&id.0).unwrap().into_refresh_token(), ROTATED);
+                assert_eq!(runtime.resolve_backend(path).root_stable_id.0, ROOT);
+                assert_eq!(runtime.load_cloud_accounts().unwrap().len(), 1);
+            } else {
+                assert_eq!(result.unwrap_err(), "synthetic invalid root");
+                assert_unpersisted();
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn one_drive_connect_restore_and_disconnect_keep_public_settings_and_secret_separate() {
     let temp = tempfile::tempdir().unwrap();
     let store = Arc::new(FakeStore::default());
@@ -151,7 +225,7 @@ async fn one_drive_connect_restore_and_disconnect_keep_public_settings_and_secre
             CLIENT.into(),
             tokens(Some(REFRESH)),
             oauth,
-            async |_| {
+            async |_, _| {
                 assert!(store.saved.lock().unwrap().is_empty());
                 assert!(!runtime.cloud_accounts_path.exists());
                 Ok(StableId(ROOT.into()))

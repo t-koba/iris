@@ -47,29 +47,6 @@ impl RefreshSession for OneDriveOAuth {
     }
 }
 
-impl From<OAuthTokens> for RefreshedTokens {
-    fn from(tokens: OAuthTokens) -> Self {
-        Self {
-            access_token: tokens.access_token,
-            refresh_token: tokens.refresh_token,
-            expires_at: tokens.expires_at,
-        }
-    }
-}
-
-impl From<TokenError> for GraphError {
-    fn from(error: TokenError) -> Self {
-        match error {
-            TokenError::Client => Self::Client,
-            TokenError::InvalidToken => Self::InvalidToken,
-            TokenError::Unavailable => Self::TokenUnavailable,
-            TokenError::Timeout => Self::Timeout,
-            TokenError::Transport => Self::Transport,
-            TokenError::Status(status) => Self::Status(status),
-        }
-    }
-}
-
 #[async_trait::async_trait]
 impl<R: RefreshSession> AccessTokenProvider for TokenProvider<R> {
     async fn access_token(&self) -> Result<String, GraphError> {
@@ -79,19 +56,6 @@ impl<R: RefreshSession> AccessTokenProvider for TokenProvider<R> {
     fn ensure_request_admission(&self) -> Result<(), GraphError> {
         self.ensure_active().map_err(Into::into)
     }
-}
-
-pub(super) fn initial_graph_tokens(
-    tokens: OAuthTokens,
-    label: &str,
-) -> Result<(CachedAccess, String), String> {
-    let refresh = tokens
-        .refresh_token
-        .filter(|token| usable_token(token))
-        .ok_or_else(|| format!("{label} authorization did not provide a usable refresh token"))?;
-    let access = CachedAccess::new(tokens.access_token, tokens.expires_at)
-        .map_err(|error| GraphError::from(error).to_string())?;
-    Ok((access, refresh))
 }
 
 pub(super) fn graph_adapter(
@@ -116,38 +80,63 @@ impl AppRuntime {
         tokens: OAuthTokens,
     ) -> Result<Vec<CloudSidebarLocation>, String> {
         let oauth = OneDriveOAuth::new(&client_id).map_err(|error| error.to_string())?;
-        self.connect_one_drive_with(display_name, client_id, tokens, oauth, async |adapter| {
-            adapter
-                .root()
-                .await
-                .map(|root| root.key.stable_id)
-                .map_err(|_| "could not validate the OneDrive account".into())
-        })
+        self.connect_one_drive_with(
+            display_name,
+            client_id,
+            tokens,
+            oauth,
+            async |adapter, _| {
+                adapter
+                    .root()
+                    .await
+                    .map(|root| root.key.stable_id)
+                    .map_err(|_| "could not validate the OneDrive account".into())
+            },
+        )
         .await
     }
 
-    async fn connect_one_drive_with(
+    async fn connect_one_drive_with<R: RefreshSession<Secret = OneDriveSecret> + Clone>(
         self: &Arc<Self>,
         display_name: String,
         client_id: String,
         tokens: OAuthTokens,
-        oauth: impl RefreshSession<Secret = OneDriveSecret>,
-        discover_root: impl AsyncFnOnce(&OneDriveAdapter) -> Result<StableId, String>,
+        oauth: R,
+        discover_root: impl AsyncFnOnce(
+            &OneDriveAdapter,
+            &PendingGraphAccess<R>,
+        ) -> Result<StableId, String>,
     ) -> Result<Vec<CloudSidebarLocation>, String> {
-        let (access, refresh_token) = initial_graph_tokens(tokens, "OneDrive")?;
+        let tokens = PendingGraphTokens::new(tokens).map_err(|error| match error {
+            GraphError::TokenUnavailable => {
+                "OneDrive authorization did not provide a usable refresh token".into()
+            }
+            error => error.to_string(),
+        })?;
         let backend_id = oauth_backend_id(ONE_DRIVE_PREFIX)?;
+        let pending = PendingGraphAccess::new(oauth.clone(), tokens);
+        let root_stable_id = {
+            let client = GraphClient::with_token_provider(pending.clone(), GraphLimits::default())
+                .map_err(|error| error.to_string())?;
+            let validation_adapter = OneDriveAdapter::new(client, backend_id.clone());
+            discover_root(&validation_adapter, &pending).await?
+        };
+
+        let tokens = pending
+            .take_tokens()
+            .await
+            .ok_or_else(|| GraphError::TokenUnavailable.to_string())?;
         let provider =
-            self.graph_token_provider(&backend_id, oauth, &self.one_drive_secrets, Some(access));
+            self.graph_token_provider(&backend_id, oauth, &self.one_drive_secrets, tokens.access);
         let (adapter, revoker) =
             graph_adapter(&backend_id, provider, None).map_err(|error| error.to_string())?;
-        let root_stable_id = discover_root(&adapter).await?;
         let account = OneDriveAccount {
             backend_id: backend_id.0.clone(),
             display_name,
             client_id,
             root_stable_id,
         };
-        let secret = OneDriveSecret::new(refresh_token);
+        let secret = OneDriveSecret::new(tokens.refresh);
         self.mutate_cloud_accounts(move |runtime| {
             runtime.persist_oauth_account(
                 CloudAccountConfig::OneDrive(account.clone()),

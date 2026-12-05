@@ -68,73 +68,11 @@ impl RefreshSession for SharePointOAuth {
     }
 }
 
-struct SharePointTokens {
-    access: Option<CachedAccess>,
-    refresh: String,
-}
-
-impl SharePointTokens {
-    fn new(tokens: OAuthTokens) -> Result<Self, GraphError> {
-        let refresh = tokens
-            .refresh_token
-            .filter(|token| usable_token(token))
-            .ok_or(GraphError::TokenUnavailable)?;
-        let now = SystemTime::now();
-        let access = (tokens.expires_at > now)
-            .then(|| CachedAccess::new_at(tokens.access_token, tokens.expires_at, now))
-            .transpose()?;
-        Ok(Self { access, refresh })
-    }
-
-    async fn ensure_fresh(
-        &mut self,
-        oauth: &impl RefreshSession<Secret = SharePointSecret>,
-    ) -> Result<&CachedAccess, GraphError> {
-        if !self
-            .access
-            .as_ref()
-            .is_some_and(|access| access.is_fresh(SystemTime::now()))
-        {
-            let tokens = oauth.refresh(&self.refresh).await?;
-            let access = CachedAccess::new(tokens.access_token, tokens.expires_at)?;
-            if let Some(refresh) = tokens.refresh_token {
-                if !usable_token(&refresh) {
-                    return Err(GraphError::TokenUnavailable);
-                }
-                self.refresh = refresh;
-            }
-            self.access = Some(access);
-        }
-        self.access.as_ref().ok_or(GraphError::TokenUnavailable)
-    }
-}
-
-#[derive(Clone)]
-struct PickerAccess<R> {
-    oauth: R,
-    tokens: Arc<tokio::sync::Mutex<Option<SharePointTokens>>>,
-}
-
-impl<R> PickerAccess<R> {
-    async fn take_tokens(&self) -> Option<SharePointTokens> {
-        self.tokens.lock().await.take()
-    }
-}
-
-#[async_trait::async_trait]
-impl<R: RefreshSession<Secret = SharePointSecret>> AccessTokenProvider for PickerAccess<R> {
-    async fn access_token(&self) -> Result<String, GraphError> {
-        let mut tokens = self.tokens.lock().await;
-        let tokens = tokens.as_mut().ok_or(GraphError::TokenUnavailable)?;
-        Ok(tokens.ensure_fresh(&self.oauth).await?.token.clone())
-    }
-}
-
 /// A pre-connection session has no runtime or credential-store reference. Its tokens can
 /// only be used for discovery or moved into the selected-library connection.
 pub struct SharePointPickerSession {
     client_id: String,
-    access: PickerAccess<SharePointOAuth>,
+    access: PendingGraphAccess<SharePointOAuth>,
     graph: GraphClient,
 }
 
@@ -150,12 +88,7 @@ impl SharePointPickerSession {
         oauth: SharePointOAuth,
         tokens: OAuthTokens,
     ) -> Result<Self, GraphError> {
-        let access = PickerAccess {
-            oauth,
-            tokens: Arc::new(tokio::sync::Mutex::new(Some(SharePointTokens::new(
-                tokens,
-            )?))),
-        };
+        let access = PendingGraphAccess::new(oauth, PendingGraphTokens::new(tokens)?);
         let graph = GraphClient::with_token_provider(access.clone(), GraphLimits::default())?;
         Ok(Self {
             client_id,
@@ -269,7 +202,7 @@ impl AppRuntime {
                 },
             ),
             tokens,
-            session.access.oauth.clone(),
+            session.access.oauth(),
             async |adapter| {
                 adapter
                     .root()
@@ -286,7 +219,7 @@ impl AppRuntime {
         display_name: String,
         client_id: String,
         (site_id, library): (String, DocumentLibrary),
-        mut tokens: SharePointTokens,
+        mut tokens: PendingGraphTokens,
         oauth: impl RefreshSession<Secret = SharePointSecret>,
         discover_root: impl AsyncFnOnce(&OneDriveAdapter) -> Result<StableId, String>,
     ) -> Result<Vec<CloudSidebarLocation>, String> {
