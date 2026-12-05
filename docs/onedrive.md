@@ -8,7 +8,7 @@ Choose **OneDrive** for the signed-in user’s default drive, or **SharePoint** 
 2. Under **Authentication**, add the **Mobile and desktop applications** platform and register `http://localhost` as the redirect URI. Iris uses PKCE and listens on a temporary local port. Do not create a client secret or use a Web or SPA registration.
 3. Under **API permissions**, add Microsoft Graph **delegated** permissions: `Files.ReadWrite` for OneDrive, and `Sites.Read.All` plus `Files.ReadWrite` for SharePoint. Both flows also request the `offline_access` OAuth scope for refresh tokens. Your tenant may require administrator consent.
 
-For SharePoint, `Sites.Read.All` gives the app broad visibility into site metadata for search, beyond the library you choose. Choosing a library limits which drive Iris connects to; it does not narrow the Microsoft permission grant. File operations are subject to the signed-in user’s access and tenant policy.
+For SharePoint, delegated `Sites.Read.All` permits Iris to read documents and list items in all site collections available to the signed-in account, not just the library selected in Iris. Choosing a library limits which drive Iris connects to; it does not narrow this Microsoft permission. File operations remain subject to the signed-in user’s access and tenant policy.
 
 ## Connect in Iris
 

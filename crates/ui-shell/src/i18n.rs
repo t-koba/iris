@@ -206,6 +206,26 @@ mod tests {
     }
 
     #[test]
+    fn sharepoint_scope_help_discloses_cross_site_content_read() {
+        let i18n = I18n::new(Locale::En);
+        let english = i18n.format("connections-sharepoint-permissions", None);
+        assert!(english.contains("Sites.Read.All"));
+        assert!(english.contains("read documents and list items"));
+        assert!(english.contains("all site collections"));
+        assert!(english.contains("not only the library you choose"));
+        assert!(english.contains("does not narrow this Microsoft permission"));
+        assert!(!english.contains("site metadata"));
+
+        let japanese =
+            i18n.format_for_locale(Locale::Ja, "connections-sharepoint-permissions", None);
+        assert!(japanese.contains("Sites.Read.All"));
+        assert!(japanese.contains("\u{30c9}\u{30ad}\u{30e5}\u{30e1}\u{30f3}\u{30c8}\u{3068}\u{30ea}\u{30b9}\u{30c8}\u{9805}\u{76ee}"));
+        assert!(japanese.contains("\u{3059}\u{3079}\u{3066}\u{306e}\u{30b5}\u{30a4}\u{30c8} \u{30b3}\u{30ec}\u{30af}\u{30b7}\u{30e7}\u{30f3}"));
+        assert!(japanese.contains("\u{9078}\u{629e}\u{3057}\u{305f}\u{30e9}\u{30a4}\u{30d6}\u{30e9}\u{30ea}\u{3060}\u{3051}\u{306b}\u{9650}\u{3089}\u{308c}\u{308b}\u{308f}\u{3051}\u{3067}\u{306f}\u{3042}\u{308a}\u{307e}\u{305b}\u{3093}"));
+        assert!(japanese.contains("\u{30a2}\u{30af}\u{30bb}\u{30b9}\u{8a31}\u{53ef}\u{306f}\u{72ed}\u{307e}\u{308a}\u{307e}\u{305b}\u{3093}"));
+    }
+
+    #[test]
     fn captured_locale_formats_worker_errors_independently_of_worker_locale() {
         initialize(Some("ja-JP"));
         let locale = capture_locale();
