@@ -3,7 +3,7 @@ use crate::connection::SmbConnectionError;
 use crate::packet::close::{Smb2CloseFlags, Smb2CloseRequest, Smb2CloseResponse};
 use crate::packet::create::{
     Smb2CreateDisposition, Smb2CreateOptions, Smb2CreateRequest, Smb2CreateResponse,
-    Smb2DesiredAccess, Smb2FileAttributes, Smb2FileId,
+    Smb2DesiredAccess, Smb2FileAttributes, Smb2FileId, Smb2ShareAccess,
 };
 use crate::packet::header::{smb2_credit_charge_for_payload, Smb2Command};
 use crate::packet::read::{Smb2ReadChannel, Smb2ReadFlags, Smb2ReadRequest, Smb2ReadResponse};
@@ -125,6 +125,27 @@ pub async fn open_file_for_read(
     path: impl Into<String>,
 ) -> Result<SmbHandle, SmbConnectionError> {
     open(connection, read_request(path)).await
+}
+
+/// Open an existing non-directory move source for reading and deletion, sharing read only.
+/// The final component is opened without following a reparse point. Callers must
+/// check the returned attributes and close a reparse-point handle without using it.
+/// Cancellation or an ambiguous CREATE invalidates this actor generation.
+pub async fn open_file_for_move_source(
+    connection: &SmbConnectionActor,
+    path: impl Into<String>,
+) -> Result<SmbHandle, SmbConnectionError> {
+    let mut request = Smb2CreateRequest::new(
+        path,
+        Smb2DesiredAccess::FILE_READ_DATA.0 | Smb2DesiredAccess::DELETE.0,
+        Smb2FileAttributes::default(),
+        Smb2CreateDisposition::Open,
+        Smb2CreateOptions(
+            Smb2CreateOptions::NON_DIRECTORY_FILE.0 | Smb2CreateOptions::OPEN_REPARSE_POINT.0,
+        ),
+    );
+    request.share_access = Smb2ShareAccess::READ;
+    open_guarded(connection, request).await
 }
 
 pub async fn open_file_and_read(
@@ -414,14 +435,30 @@ pub async fn close(
     connection: &SmbConnectionActor,
     handle: SmbHandle,
 ) -> Result<Smb2CloseResponse, SmbConnectionError> {
+    close_with_flags(connection, handle.file_id, Smb2CloseFlags::POSTQUERY_ATTRIB).await
+}
+
+/// Close an acquired handle on its original actor, without querying final attributes.
+/// A failed or cancelled in-flight CLOSE invalidates that actor generation.
+pub async fn close_guarded(
+    connection: &SmbConnectionActor,
+    handle: SmbHandle,
+) -> Result<(), SmbConnectionError> {
+    let mut guard = HandleGuard(Some(connection.clone()));
+    close_with_flags(connection, handle.file_id, Smb2CloseFlags::default()).await?;
+    guard.0 = None;
+    Ok(())
+}
+
+async fn close_with_flags(
+    connection: &SmbConnectionActor,
+    file_id: Smb2FileId,
+    flags: Smb2CloseFlags,
+) -> Result<Smb2CloseResponse, SmbConnectionError> {
     let response = connection
         .request(
             Smb2Command::Close,
-            Smb2CloseRequest {
-                flags: Smb2CloseFlags::POSTQUERY_ATTRIB,
-                file_id: handle.file_id,
-            }
-            .encode(),
+            Smb2CloseRequest { flags, file_id }.encode(),
         )
         .await?;
     response.ensure_success(Smb2Command::Close)?;
@@ -438,6 +475,7 @@ fn spawn_read_range(
         let response = connection
             .request_with_credit_charge(Smb2Command::Read, request, credit_charge)
             .await?;
+        response.ensure_success(Smb2Command::Read)?;
         Ok(Smb2ReadResponse::decode_packet(&response.to_packet())?.data)
     })
 }
@@ -456,7 +494,8 @@ fn file_info_request(
     }
 }
 
-pub(crate) async fn mark_for_deletion(
+/// Set delete disposition on an open handle with DELETE access, not on a path.
+pub async fn mark_for_deletion(
     connection: &SmbConnectionActor,
     handle: &SmbHandle,
 ) -> Result<(), SmbConnectionError> {
@@ -554,7 +593,7 @@ mod tests {
     use crate::packet::header::{Smb2Command, Smb2Header, SMB2_HEADER_BYTES};
     use crate::transport::DirectTcpTransport;
 
-    use tokio::io::duplex;
+    use tokio::io::{duplex, DuplexStream};
 
     #[tokio::test]
     async fn actor_open_and_close_file_uses_actor_tree_state() {
@@ -603,6 +642,171 @@ mod tests {
         let close = close(&actor, file).await.expect("close");
         assert_eq!(close.end_of_file, 7);
         server_task.await.expect("server task");
+    }
+
+    async fn recv_move_request(
+        transport: &mut DirectTcpTransport<DuplexStream>,
+        command: Smb2Command,
+    ) -> (Smb2Header, Vec<u8>) {
+        let packet =
+            tokio::time::timeout(std::time::Duration::from_secs(2), transport.recv_packet())
+                .await
+                .expect("request timeout")
+                .expect("request");
+        let header = Smb2Header::decode(&packet).expect("header");
+        assert_eq!(header.command, command);
+        assert_eq!(header.next_command, 0);
+        (
+            Smb2Header::new(command, header.message_id),
+            packet[SMB2_HEADER_BYTES..].to_vec(),
+        )
+    }
+
+    #[tokio::test]
+    async fn move_source_pin_opens_with_read_only_sharing_and_uses_one_file_id() {
+        let (client, server) = duplex(4096);
+        let actor = SmbConnectionActor::spawn(client);
+        let owned_actor = actor.clone();
+        let task = tokio::spawn(async move {
+            let source = open_file_for_move_source(&owned_actor, "folder\\source.bin")
+                .await
+                .expect("open move source");
+            mark_for_deletion(&owned_actor, &source)
+                .await
+                .expect("set disposition");
+            close_guarded(&owned_actor, source).await.expect("close");
+        });
+        let mut transport = DirectTcpTransport::new(server);
+        let file_id = Smb2FileId {
+            persistent: 0x0102_0304_0506_0708,
+            volatile: 0x1112_1314_1516_1718,
+        };
+
+        let (header, body) = recv_move_request(&mut transport, Smb2Command::Create).await;
+        let create = Smb2CreateRequest::decode(&body).expect("CREATE body");
+        assert_eq!(create.name, "folder\\source.bin");
+        assert_eq!(create.desired_access.0, 0x0001_0001); // DELETE | FILE_READ_DATA
+        assert_eq!(create.share_access.0, 0x0000_0001); // FILE_SHARE_READ only
+        assert_eq!(create.create_disposition, Smb2CreateDisposition::Open);
+        assert_eq!(create.create_options.0, 0x0020_0040); // OPEN_REPARSE_POINT | NON_DIRECTORY_FILE
+        assert!(create.create_contexts.is_empty()); // No durable handle request.
+        transport
+            .send_packet(&response_packet(
+                header,
+                &create_response_body(file_id, Smb2FileAttributes::ARCHIVE, 7),
+            ))
+            .await
+            .expect("CREATE response");
+
+        let (header, body) = recv_move_request(&mut transport, Smb2Command::SetInfo).await;
+        let disposition = Smb2SetInfoRequest::decode(&body).expect("SET_INFO body");
+        assert_eq!(disposition.file_id, file_id);
+        assert_eq!(disposition.info_type, Smb2InfoType::File);
+        assert_eq!(
+            disposition.file_info_class,
+            Smb2FileInfoClass::FILE_DISPOSITION_INFORMATION
+        );
+        assert_eq!(disposition.buffer, [1]); // DeletePending = TRUE
+        transport
+            .send_packet(&response_packet(header, &set_info_response_body()))
+            .await
+            .expect("SET_INFO response");
+
+        let (header, body) = recv_move_request(&mut transport, Smb2Command::Close).await;
+        let close = Smb2CloseRequest::decode(&body).expect("CLOSE body");
+        assert_eq!(close.file_id, file_id);
+        assert_eq!(close.flags, Smb2CloseFlags::default());
+        let mut response_body = [0; 60];
+        put_u16(&mut response_body, 0, 60);
+        transport
+            .send_packet(&response_packet(header, &response_body))
+            .await
+            .expect("CLOSE response");
+        task.await.expect("move pin task");
+        assert!(actor.state().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn move_source_pin_refusal_returns_no_handle_and_keeps_actor_healthy() {
+        for status in [0xc000_0043, 0xc000_0022] {
+            // SHARING_VIOLATION, ACCESS_DENIED
+            let (client, server) = duplex(4096);
+            let actor = SmbConnectionActor::spawn(client);
+            let caller = actor.clone();
+            let task = tokio::spawn(async move { open_file_for_move_source(&caller, "x").await });
+            let mut transport = DirectTcpTransport::new(server);
+            let (mut header, _) = recv_move_request(&mut transport, Smb2Command::Create).await;
+            header.status_or_channel_sequence = status;
+            transport
+                .send_packet(&response_packet(header, &[9, 0, 0, 0, 0, 0, 0, 0, 0]))
+                .await
+                .expect("CREATE refusal");
+
+            assert!(matches!(
+                task.await.expect("open task").expect_err("refusal returned a handle"),
+                SmbConnectionError::UnexpectedStatus { command: Smb2Command::Create, status: actual }
+                    if status == actual
+            ));
+            assert!(
+                actor.state().await.is_ok(),
+                "explicit CREATE refusal lost the actor"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn move_source_pin_invalidates_actor_on_cancellation_or_malformed_response() {
+        for command in [Smb2Command::Create, Smb2Command::Close] {
+            for cancel in [true, false] {
+                let (client, server) = duplex(4096);
+                let actor = SmbConnectionActor::spawn(client);
+                let owned_actor = actor.clone();
+                let task = tokio::spawn(async move {
+                    let handle = open_file_for_move_source(&owned_actor, "source.bin").await?;
+                    close_guarded(&owned_actor, handle).await
+                });
+                let mut transport = DirectTcpTransport::new(server);
+                let (mut header, _) = recv_move_request(&mut transport, Smb2Command::Create).await;
+                if command == Smb2Command::Close {
+                    let file_id = Smb2FileId {
+                        persistent: 1,
+                        volatile: 2,
+                    };
+                    transport
+                        .send_packet(&response_packet(
+                            header,
+                            &create_response_body(file_id, Smb2FileAttributes::ARCHIVE, 7),
+                        ))
+                        .await
+                        .expect("CREATE response");
+                    (header, _) = recv_move_request(&mut transport, command).await;
+                }
+                if cancel {
+                    task.abort();
+                    assert!(task.await.expect_err("cancelled task").is_cancelled());
+                } else {
+                    transport
+                        .send_packet(&response_packet(header, &[]))
+                        .await
+                        .expect("malformed success response");
+                    assert!(matches!(
+                        task.await.expect("pin task"),
+                        Err(SmbConnectionError::Protocol(_))
+                    ));
+                }
+                assert!(
+                    actor.state().await.is_err(),
+                    "ambiguous {command:?} reused the actor"
+                );
+                assert!(tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    transport.recv_packet()
+                )
+                .await
+                .expect("actor did not close the transport")
+                .is_err());
+            }
+        }
     }
 
     #[tokio::test]

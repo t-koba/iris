@@ -6,12 +6,13 @@ use iris_core_domain::types::capability::CapabilitySet;
 use iris_core_domain::types::error::{BackendError, NetworkErrorDetail};
 use iris_core_domain::types::list::{EntryNameOnly, ListCursor, ListPage, ListedEntry};
 use iris_core_domain::types::metadata::{MetadataLevel, MetadataResult};
-use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef, StableId};
+use iris_core_domain::types::object::{BackendId, ObjectContext, ObjectKey, ObjectRef, StableId};
 use iris_core_domain::types::operation::{OperationKind, OperationTicket, TicketId, WriteOutcome};
 use iris_core_domain::types::options::{ConflictResolution, CopyOptions, DeleteMode, MoveOptions};
 use iris_core_domain::types::progress::ByteRange;
 use iris_core_domain::types::read_handle::ReadHandle;
 use iris_core_domain::types::session::BackendSession;
+use iris_smb_client::file::{close_guarded, mark_for_deletion, open_file_for_move_source};
 use iris_smb_client::{
     close, copy_file_chunks, create_directory, delete, delete_tree, open_file_and_read,
     open_file_for_read, open_file_for_write, read_file_ranges_pipelined, rename, set_basic_info,
@@ -110,20 +111,96 @@ fn invalid_list_cursor() -> BackendError {
     )))
 }
 
-// Armed before OPEN: cancellation can lose even the CREATE response. Never
-// asynchronously CLOSE on cancellation: pipelined writes may still own the actor.
-struct StreamedWriteGuard {
+// An interrupted or ambiguous handle operation retires its transport instead
+// of reusing a generation with an unknown handle or requests still in flight.
+struct SmbGenerationGuard {
     pool: Arc<SmbPool>,
     generation: u64,
     armed: bool,
 }
 
-impl Drop for StreamedWriteGuard {
+impl SmbGenerationGuard {
+    fn new(pool: &Arc<SmbPool>, generation: u64) -> Self {
+        Self {
+            pool: Arc::clone(pool),
+            generation,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SmbGenerationGuard {
     fn drop(&mut self) {
         if self.armed {
             self.pool.mark_invalid(self.generation);
         }
     }
+}
+
+struct SmbMoveSourcePin {
+    key: ObjectKey,
+    native: SmbNativeSession,
+    pool: Arc<SmbPool>,
+    // Serialize requests that use this handle with the release that takes it.
+    file: tokio::sync::Mutex<Option<SmbHandle>>,
+}
+
+impl SmbMoveSourcePin {
+    async fn active_file(
+        &self,
+    ) -> Result<tokio::sync::MappedMutexGuard<'_, SmbHandle>, BackendError> {
+        tokio::sync::MutexGuard::try_map(self.file.lock().await, Option::as_mut).map_err(|_| {
+            BackendError::Unsupported {
+                operation: "SMB move source pin has been released",
+            }
+        })
+    }
+
+    async fn active_size(&self) -> Result<u64, BackendError> {
+        let file = self.active_file().await?;
+        self.native
+            .actor
+            .state()
+            .await
+            .map_err(|error| smb_network_error("check move source session", error))?;
+        // The share lock protects the size captured by CREATE. Reopening for
+        // path metadata would risk observing a different file.
+        Ok(file.end_of_file)
+    }
+
+    async fn release(&self) -> Result<(), BackendError> {
+        let Some(file) = self.file.lock().await.take() else {
+            return Ok(());
+        };
+        close_smb_file(&self.pool, &self.native, file)
+            .await
+            .map_err(|error| smb_network_error("close move source pin", error))
+    }
+}
+
+impl Drop for SmbMoveSourcePin {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.get_mut().take() {
+            schedule_smb_file_close(&self.pool, &self.native, file);
+        }
+    }
+}
+
+fn smb_move_source_pin(object: &ObjectRef) -> Option<&Arc<SmbMoveSourcePin>> {
+    object.context.as_ref()?.downcast_ref()
+}
+
+fn reject_pinned_path_operation(object: &ObjectRef) -> Result<(), BackendError> {
+    if smb_move_source_pin(object).is_some() {
+        return Err(BackendError::Unsupported {
+            operation: "path operation on a pinned SMB move source",
+        });
+    }
+    Ok(())
 }
 
 impl SmbAdapter {
@@ -149,6 +226,30 @@ impl SmbAdapter {
 
     async fn native_session(&self) -> Result<SmbNativeSession, BackendError> {
         Ok(self.pool.session().await?.native)
+    }
+
+    fn move_source_pin<'a>(
+        &self,
+        object: &'a ObjectRef,
+    ) -> Result<Option<&'a Arc<SmbMoveSourcePin>>, BackendError> {
+        let pin = smb_move_source_pin(object);
+        if pin.is_some_and(|pin| pin.key != object.key || !Arc::ptr_eq(&self.pool, &pin.pool)) {
+            return Err(BackendError::Unsupported {
+                operation: "SMB move source pin belongs to a different object or connection pool",
+            });
+        }
+        Ok(pin)
+    }
+
+    fn require_move_source_pin<'a>(
+        &self,
+        object: &'a ObjectRef,
+    ) -> Result<&'a SmbMoveSourcePin, BackendError> {
+        self.move_source_pin(object)?
+            .map(Arc::as_ref)
+            .ok_or(BackendError::Unsupported {
+                operation: "SMB move source pin required",
+            })
     }
 
     async fn with_read_reconnect<T, Operation, OperationFuture>(
@@ -511,7 +612,7 @@ impl SmbAdapter {
             .and_then(|range| range.length)
             .unwrap_or(u64::from(DEFAULT_READ_CHUNK_LENGTH))
             .min(u64::from(DEFAULT_READ_CHUNK_LENGTH)) as u32;
-        let (file, mut initial_data) = if initial_length == 0 {
+        let (file, initial_data) = if initial_length == 0 {
             (
                 open_file_for_read(&native.actor, smb_path)
                     .await
@@ -530,27 +631,15 @@ impl SmbAdapter {
             .await
             .map_err(|error| smb_network_error("open file and read", error))?
         };
-        let total_size = file.end_of_file;
-        let content_length = range
-            .as_ref()
-            .and_then(|range| range.length)
-            .unwrap_or_else(|| total_size.saturating_sub(start))
-            .min(total_size.saturating_sub(start));
-        initial_data.truncate(content_length as usize);
-
-        Ok(ReadHandle {
-            stream: Box::pin(NativeSmbReadStream::new(
-                native.actor.clone(),
-                file,
-                start,
-                content_length,
-                initial_data,
-                Arc::clone(&self.pool),
-                native.generation,
-            )),
-            content_length: Some(content_length),
-            content_range: range,
-        })
+        let size = file.end_of_file;
+        Ok(NativeSmbReadStream::open(
+            Arc::clone(&self.pool),
+            native.clone(),
+            NativeSmbReadSource::Owned(file),
+            size,
+            range,
+            initial_data,
+        ))
     }
 
     async fn native_conflict_display_path(
@@ -652,11 +741,7 @@ impl SmbAdapter {
         create_disposition: Smb2CreateDisposition,
     ) -> Result<(), BackendError> {
         let smb_path = smb_relative_path(display_path)?;
-        let mut guard = StreamedWriteGuard {
-            pool: Arc::clone(&self.pool),
-            generation: native.generation,
-            armed: true,
-        };
+        let mut guard = SmbGenerationGuard::new(&self.pool, native.generation);
         let file = open_file_for_write(&native.actor, smb_path, create_disposition)
             .await
             .map_err(|error| smb_network_error("open file for streaming write", error))?;
@@ -804,45 +889,85 @@ impl SmbAdapter {
     }
 }
 
-type ReadChunkFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, SmbConnectionError>> + Send>>;
+type ReadChunkFuture = Pin<Box<dyn Future<Output = std::io::Result<Vec<u8>>> + Send>>;
 type CloseFileFuture = Pin<Box<dyn Future<Output = Result<(), SmbConnectionError>> + Send>>;
 
+fn close_smb_file(
+    pool: &Arc<SmbPool>,
+    native: &SmbNativeSession,
+    file: SmbHandle,
+) -> CloseFileFuture {
+    // Arm before constructing the future: the runtime may drop it unpolled.
+    let mut guard = SmbGenerationGuard::new(pool, native.generation);
+    let actor = native.actor.clone();
+    Box::pin(async move {
+        let result = close_guarded(&actor, file).await;
+        if result.is_ok() {
+            guard.disarm();
+        }
+        result
+    })
+}
+
+fn schedule_smb_file_close(pool: &Arc<SmbPool>, native: &SmbNativeSession, file: SmbHandle) {
+    let cleanup = close_smb_file(pool, native, file);
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn(cleanup);
+    }
+    // Without a runtime, dropping cleanup synchronously invalidates the generation.
+}
+
+#[derive(Clone)]
+enum NativeSmbReadSource {
+    Owned(SmbHandle),
+    Pinned(Arc<SmbMoveSourcePin>),
+}
+
 struct NativeSmbReadStream {
-    actor: SmbConnectionActor,
+    native: SmbNativeSession,
     pool: Arc<SmbPool>,
-    generation: u64,
-    file: Option<SmbHandle>,
+    source: Option<NativeSmbReadSource>,
     next_offset: u64,
     remaining: u64,
     buffer: Vec<u8>,
     buffer_offset: usize,
     read_future: Option<ReadChunkFuture>,
     close_future: Option<CloseFileFuture>,
-    closed: bool,
+    failed: bool,
 }
 
 impl NativeSmbReadStream {
-    fn new(
-        actor: SmbConnectionActor,
-        file: SmbHandle,
-        offset: u64,
-        length: u64,
-        initial_data: Vec<u8>,
+    fn open(
         pool: Arc<SmbPool>,
-        generation: u64,
-    ) -> Self {
-        Self {
-            actor,
-            pool,
-            generation,
-            file: Some(file),
-            next_offset: offset.saturating_add(initial_data.len() as u64),
-            remaining: length.saturating_sub(initial_data.len() as u64),
-            buffer: initial_data,
-            buffer_offset: 0,
-            read_future: None,
-            close_future: None,
-            closed: false,
+        native: SmbNativeSession,
+        source: NativeSmbReadSource,
+        total_size: u64,
+        range: Option<ByteRange>,
+        mut initial_data: Vec<u8>,
+    ) -> ReadHandle {
+        let offset = range.as_ref().map_or(0, |range| range.offset);
+        let available = total_size.saturating_sub(offset);
+        let length = range
+            .as_ref()
+            .and_then(|range| range.length)
+            .unwrap_or(available)
+            .min(available);
+        initial_data.truncate(usize::try_from(length).unwrap_or(usize::MAX));
+        ReadHandle {
+            stream: Box::pin(Self {
+                native,
+                pool,
+                source: Some(source),
+                next_offset: offset.saturating_add(initial_data.len() as u64),
+                remaining: length - initial_data.len() as u64,
+                buffer: initial_data,
+                buffer_offset: 0,
+                read_future: None,
+                close_future: None,
+                failed: false,
+            }),
+            content_length: Some(length),
+            content_range: range,
         }
     }
 
@@ -861,9 +986,7 @@ impl NativeSmbReadStream {
     }
 
     fn start_next_read(&mut self) {
-        let Some(file) = self.file.clone() else {
-            return;
-        };
+        let source = self.source.clone().expect("SMB read source before EOF");
         const PIPELINE_DEPTH: usize = 8;
         let mut ranges = Vec::with_capacity(PIPELINE_DEPTH);
         for _ in 0..PIPELINE_DEPTH {
@@ -878,29 +1001,45 @@ impl NativeSmbReadStream {
             self.next_offset = self.next_offset.saturating_add(u64::from(length));
             self.remaining -= u64::from(length);
         }
-        let actor = self.actor.clone();
+        let actor = self.native.actor.clone();
+        let pool = Arc::clone(&self.pool);
+        let generation = self.native.generation;
         self.read_future = Some(Box::pin(async move {
-            let chunks = read_file_ranges_pipelined(&actor, &file, ranges, PIPELINE_DEPTH).await?;
+            let pin_file;
+            let file = match &source {
+                NativeSmbReadSource::Owned(file) => file,
+                NativeSmbReadSource::Pinned(pin) => {
+                    pin_file = pin.active_file().await.map_err(std::io::Error::other)?;
+                    &*pin_file
+                }
+            };
+            // Pipeline failures/cancellation can leave sibling READs in flight.
+            // Invalidate before unlocking the pin so neither CLOSE nor SET_INFO
+            // can race those requests on a usable generation.
+            let mut guard = SmbGenerationGuard::new(&pool, generation);
+            let chunks =
+                read_file_ranges_pipelined(&actor, file, ranges.iter().copied(), PIPELINE_DEPTH)
+                    .await
+                    .map_err(std::io::Error::other)?;
+            if matches!(source, NativeSmbReadSource::Pinned(_))
+                && chunks
+                    .iter()
+                    .zip(&ranges)
+                    .any(|(chunk, range)| chunk.len() != range.length as usize)
+            {
+                return Err(std::io::Error::other(
+                    "SMB pinned read did not return the requested byte count",
+                ));
+            }
+            guard.disarm();
             Ok(chunks.concat())
         }));
     }
 
     fn start_close(&mut self) {
-        if self.closed || self.close_future.is_some() {
-            return;
+        if let Some(NativeSmbReadSource::Owned(file)) = self.source.take() {
+            self.close_future = Some(close_smb_file(&self.pool, &self.native, file));
         }
-        let Some(file) = self.file.take() else {
-            self.closed = true;
-            return;
-        };
-        let actor = self.actor.clone();
-        self.close_future = Some(Box::pin(
-            async move { close(&actor, file).await.map(|_| ()) },
-        ));
-    }
-
-    fn invalidate_connection(&self) {
-        self.pool.mark_invalid(self.generation);
     }
 }
 
@@ -913,7 +1052,13 @@ impl AsyncRead for NativeSmbReadStream {
         let stream = self.get_mut();
 
         loop {
-            if read_buf.remaining() == 0 || stream.poll_buffer(read_buf) {
+            if read_buf.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            if stream.failed {
+                return Poll::Ready(Err(std::io::Error::other("SMB read stream has failed")));
+            }
+            if stream.poll_buffer(read_buf) {
                 return Poll::Ready(Ok(()));
             }
 
@@ -927,10 +1072,9 @@ impl AsyncRead for NativeSmbReadStream {
                     }
                     Poll::Ready(Err(error)) => {
                         stream.read_future = None;
-                        stream.remaining = 0;
-                        stream.start_close();
-                        stream.invalidate_connection();
-                        return Poll::Ready(Err(std::io::Error::other(error)));
+                        stream.failed = true;
+                        stream.source = None;
+                        return Poll::Ready(Err(error));
                     }
                     Poll::Pending => return Poll::Pending,
                 }
@@ -946,13 +1090,11 @@ impl AsyncRead for NativeSmbReadStream {
                 match close_future.as_mut().poll(cx) {
                     Poll::Ready(Ok(())) => {
                         stream.close_future = None;
-                        stream.closed = true;
                         return Poll::Ready(Ok(()));
                     }
                     Poll::Ready(Err(error)) => {
                         stream.close_future = None;
-                        stream.closed = true;
-                        stream.invalidate_connection();
+                        stream.failed = true;
                         return Poll::Ready(Err(std::io::Error::other(error)));
                     }
                     Poll::Pending => return Poll::Pending,
@@ -966,14 +1108,10 @@ impl AsyncRead for NativeSmbReadStream {
 
 impl Drop for NativeSmbReadStream {
     fn drop(&mut self) {
-        if self.closed {
-            return;
-        }
-        if let Some(file) = self.file.take() {
-            let actor = self.actor.clone();
-            tokio::spawn(async move {
-                let _ = close(&actor, file).await;
-            });
+        if self.read_future.take().is_none() {
+            if let Some(NativeSmbReadSource::Owned(file)) = self.source.take() {
+                schedule_smb_file_close(&self.pool, &self.native, file);
+            }
         }
     }
 }
@@ -1006,6 +1144,7 @@ impl BackendAdapter for SmbAdapter {
         dir: &ObjectRef,
         cursor: Option<ListCursor>,
     ) -> Result<ListPage, BackendError> {
+        reject_pinned_path_operation(dir)?;
         if cursor.is_some() {
             // Continuations are generation-bound: never reconnect/restart a page.
             let native = self.native_session().await?;
@@ -1020,10 +1159,7 @@ impl BackendAdapter for SmbAdapter {
     }
 
     async fn stat(&self, object: &ObjectRef) -> Result<MetadataResult, BackendError> {
-        self.with_read_reconnect(|native| async move {
-            self.stat_native(&native, object, MetadataLevel::L1).await
-        })
-        .await
+        self.get_metadata(object, MetadataLevel::L1).await
     }
 
     async fn read(
@@ -1031,11 +1167,77 @@ impl BackendAdapter for SmbAdapter {
         object: &ObjectRef,
         range: Option<ByteRange>,
     ) -> Result<ReadHandle, BackendError> {
+        if let Some(pin) = self.move_source_pin(object)? {
+            let size = pin.active_size().await?;
+            return Ok(NativeSmbReadStream::open(
+                Arc::clone(&pin.pool),
+                pin.native.clone(),
+                NativeSmbReadSource::Pinned(Arc::clone(pin)),
+                size,
+                range,
+                Vec::new(),
+            ));
+        }
         self.with_read_reconnect(|native| {
             let range = range.clone();
             async move { self.read_native(&native, object, range).await }
         })
         .await
+    }
+
+    async fn pin_move_source(&self, source: &ObjectRef) -> Result<ObjectRef, BackendError> {
+        if source.key.backend_id != self.backend_id {
+            return Err(BackendError::Unsupported {
+                operation: "SMB move source belongs to a different backend",
+            });
+        }
+        if let Some(pin) = self.move_source_pin(source)? {
+            pin.active_size().await?;
+            return Ok(source.clone());
+        }
+        let path = smb_relative_path(&source.display_path)?;
+        if path.is_empty() {
+            return Err(BackendError::Unsupported {
+                operation: "pin SMB share root as a move source",
+            });
+        }
+        let native = self.native_session().await?;
+        let mut guard = SmbGenerationGuard::new(&self.pool, native.generation);
+        let result = open_file_for_move_source(&native.actor, path).await;
+        guard.armed = ambiguous_handle_result(&result);
+        let file = result.map_err(|error| smb_network_error("open move source pin", error))?;
+        let attributes = file.file_attributes;
+        let pin = SmbMoveSourcePin {
+            key: source.key.clone(),
+            native,
+            pool: Arc::clone(&self.pool),
+            file: tokio::sync::Mutex::new(Some(file)),
+        };
+        if attributes.contains(Smb2FileAttributes::DIRECTORY)
+            || attributes.contains(Smb2FileAttributes::REPARSE_POINT)
+        {
+            pin.release().await?;
+            return Err(BackendError::Unsupported {
+                operation: "pin non-regular SMB move source",
+            });
+        }
+        Ok(ObjectRef {
+            context: Some(ObjectContext::new(Arc::new(pin))),
+            ..source.clone()
+        })
+    }
+
+    async fn delete_pinned_move_source(&self, source: &ObjectRef) -> Result<(), BackendError> {
+        let pin = self.require_move_source_pin(source)?;
+        let file = pin.active_file().await?;
+        let mut guard = SmbGenerationGuard::new(&pin.pool, pin.native.generation);
+        let result = mark_for_deletion(&pin.native.actor, &file).await;
+        guard.armed = ambiguous_handle_result(&result);
+        result.map_err(|error| smb_network_error("mark pinned move source for deletion", error))
+    }
+
+    async fn release_move_source_pin(&self, source: &ObjectRef) -> Result<(), BackendError> {
+        self.require_move_source_pin(source)?.release().await
     }
 
     async fn write_object(
@@ -1044,6 +1246,7 @@ impl BackendAdapter for SmbAdapter {
         data: Vec<u8>,
         on_conflict: ConflictResolution,
     ) -> Result<OperationTicket, BackendError> {
+        reject_pinned_path_operation(dst)?;
         let native = self.native_session().await?;
         let conflict_result = self
             .native_conflict_display_path(&native, dst, &on_conflict)
@@ -1068,6 +1271,7 @@ impl BackendAdapter for SmbAdapter {
         _content_length: Option<u64>,
         on_conflict: ConflictResolution,
     ) -> Result<WriteOutcome, BackendError> {
+        reject_pinned_path_operation(dst)?;
         let native = self.native_session().await?;
         let conflict_result = self
             .native_conflict_display_path(&native, dst, &on_conflict)
@@ -1090,6 +1294,7 @@ impl BackendAdapter for SmbAdapter {
         object: &ObjectRef,
         mtime: std::time::SystemTime,
     ) -> Result<(), BackendError> {
+        reject_pinned_path_operation(object)?;
         let native = self.native_session().await?;
         let path = smb_relative_path(&object.display_path)?;
         let result = set_basic_info(
@@ -1110,6 +1315,7 @@ impl BackendAdapter for SmbAdapter {
     }
 
     async fn mkdir(&self, parent: &ObjectRef, name: &str) -> Result<ObjectRef, BackendError> {
+        reject_pinned_path_operation(parent)?;
         let native = self.native_session().await?;
         let display_path = child_display_path(&parent.display_path, name);
         let smb_path = smb_relative_path(&display_path)?;
@@ -1137,6 +1343,8 @@ impl BackendAdapter for SmbAdapter {
         dst: &ObjectRef,
         options: CopyOptions,
     ) -> Result<OperationTicket, BackendError> {
+        reject_pinned_path_operation(src)?;
+        reject_pinned_path_operation(dst)?;
         let native = self.native_session().await?;
         let result = self.copy_native(&native, src, dst, &options).await;
         self.finish_mutation(&native, result).await?;
@@ -1149,6 +1357,8 @@ impl BackendAdapter for SmbAdapter {
         dst: &ObjectRef,
         options: MoveOptions,
     ) -> Result<OperationTicket, BackendError> {
+        reject_pinned_path_operation(src)?;
+        reject_pinned_path_operation(dst)?;
         let native = self.native_session().await?;
         let result = self.move_native(&native, src, dst, &options).await;
         self.finish_mutation(&native, result).await?;
@@ -1160,6 +1370,7 @@ impl BackendAdapter for SmbAdapter {
         object: &ObjectRef,
         mode: DeleteMode,
     ) -> Result<OperationTicket, BackendError> {
+        reject_pinned_path_operation(object)?;
         let native = self.native_session().await?;
         match mode {
             DeleteMode::Trash => {
@@ -1176,6 +1387,7 @@ impl BackendAdapter for SmbAdapter {
     }
 
     async fn remove_empty_directory(&self, object: &ObjectRef) -> Result<bool, BackendError> {
+        reject_pinned_path_operation(object)?;
         let path = smb_relative_path(&object.display_path)?;
         if path.is_empty() {
             return Err(BackendError::Unsupported {
@@ -1202,6 +1414,19 @@ impl BackendAdapter for SmbAdapter {
         object: &ObjectRef,
         level: MetadataLevel,
     ) -> Result<MetadataResult, BackendError> {
+        if let Some(pin) = self.move_source_pin(object)? {
+            return Ok(MetadataResult {
+                level,
+                is_dir: false,
+                size: Some(pin.active_size().await?),
+                mtime: None,
+                ctime: None,
+                content_type: mime_guess::from_path(&object.display_path)
+                    .first()
+                    .map(|mime| mime.to_string()),
+                etag: None,
+            });
+        }
         self.with_read_reconnect(
             |native| async move { self.stat_native(&native, object, level).await },
         )
@@ -1209,6 +1434,9 @@ impl BackendAdapter for SmbAdapter {
     }
 
     async fn get_stable_id(&self, object: &ObjectRef) -> Result<StableId, BackendError> {
+        if let Some(pin) = self.move_source_pin(object)? {
+            return Ok(pin.key.stable_id.clone());
+        }
         let _native = self.native_session().await?;
         smb_relative_path(&object.display_path)?;
         Ok(StableId(object.display_path.clone()))
@@ -1364,6 +1592,13 @@ fn invalid_smb_path(display_path: &str, reason: &'static str) -> BackendError {
         std::io::ErrorKind::InvalidInput,
         format!("invalid SMB object path '{display_path}': {reason}"),
     )))
+}
+
+fn ambiguous_handle_result<T>(result: &Result<T, SmbConnectionError>) -> bool {
+    !matches!(
+        result,
+        Ok(_) | Err(SmbConnectionError::UnexpectedStatus { .. })
+    )
 }
 
 fn smb_network_error(operation: &'static str, error: SmbConnectionError) -> BackendError {
@@ -2056,7 +2291,7 @@ mod tests {
             actor: Default::default(),
             listing: Default::default(),
         }));
-        drop(StreamedWriteGuard {
+        drop(SmbGenerationGuard {
             pool,
             generation: 1,
             armed: true,
@@ -2344,6 +2579,399 @@ mod tests {
         server_task.await.expect("server task");
     }
 
+    #[tokio::test]
+    async fn native_move_source_pin_reads_and_deletes_only_the_retained_handle() {
+        for (delete_status, close_status) in [(0, 0), (0xc000_0022, 0), (0, 0xc000_0022)] {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (config, server) = start_fake_native_server(FakeNativeScenario::MoveSource(
+                    MoveSourceCase::Commit {
+                        delete_status,
+                        close_status,
+                    },
+                ))
+                .await;
+                let id = BackendId("smb:native".into());
+                let adapter = SmbAdapter::new(config.clone(), id.clone());
+                let source = object_ref(&id, "folder/source.bin");
+                assert!(adapter.capabilities().can_pin_move_source);
+                assert!(adapter
+                    .pin_move_source(&object_ref(
+                        &BackendId("wrong".into()),
+                        &source.display_path
+                    ))
+                    .await
+                    .is_err());
+                assert!(adapter.pin_move_source(&object_ref(&id, "")).await.is_err());
+                assert!(adapter.delete_pinned_move_source(&source).await.is_err());
+                let mut pinned = adapter.pin_move_source(&source).await.unwrap();
+                assert_eq!(pinned.key, source.key);
+                assert_eq!(
+                    adapter.get_stable_id(&pinned).await.unwrap(),
+                    source.key.stable_id
+                );
+                assert!(adapter.list_names(&pinned, None).await.is_err());
+
+                let other = SmbAdapter::new(config, id);
+                assert!(other.stat(&pinned).await.is_err());
+                assert!(other.release_move_source_pin(&pinned).await.is_err());
+                let mut wrong_key = pinned.clone();
+                wrong_key.key.stable_id = StableId("replacement".into());
+                assert!(adapter.read(&wrong_key, None).await.is_err());
+                assert!(adapter.delete_pinned_move_source(&wrong_key).await.is_err());
+                drop(wrong_key);
+                assert!(adapter
+                    .delete(&pinned, DeleteMode::Permanent)
+                    .await
+                    .is_err());
+                assert!(adapter
+                    .copy(
+                        &pinned,
+                        &source,
+                        CopyOptions {
+                            on_conflict: ConflictResolution::Fail
+                        }
+                    )
+                    .await
+                    .is_err());
+                assert!(adapter
+                    .copy(
+                        &source,
+                        &pinned,
+                        CopyOptions {
+                            on_conflict: ConflictResolution::Fail
+                        }
+                    )
+                    .await
+                    .is_err());
+                assert!(adapter
+                    .move_object(
+                        &source,
+                        &pinned,
+                        MoveOptions {
+                            on_conflict: ConflictResolution::Fail
+                        }
+                    )
+                    .await
+                    .is_err());
+                assert!(adapter
+                    .write_object(
+                        &pinned,
+                        b"must not become a path write".to_vec(),
+                        ConflictResolution::Overwrite,
+                    )
+                    .await
+                    .is_err());
+                assert!(adapter.set_mtime(&pinned, UNIX_EPOCH).await.is_err());
+                assert!(adapter.mkdir(&pinned, "child").await.is_err());
+
+                // The path is display text, not the identity to use on the wire.
+                pinned.display_path = "../not-a-valid-smb-path".into();
+                let clone = adapter.pin_move_source(&pinned).await.unwrap();
+                assert_eq!(adapter.stat(&pinned).await.unwrap().size, Some(4));
+                let metadata = adapter
+                    .get_metadata(&clone, MetadataLevel::L2)
+                    .await
+                    .unwrap();
+                assert_eq!(metadata.level, MetadataLevel::L2);
+                assert_eq!(metadata.size, Some(4));
+                assert!(!metadata.is_dir);
+                drop(adapter.read(&pinned, None).await.unwrap());
+                let mut reader = adapter
+                    .read(
+                        &clone,
+                        Some(ByteRange {
+                            offset: 1,
+                            length: Some(2),
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(reader.content_length, Some(2));
+                let mut bytes = Vec::new();
+                reader.stream.read_to_end(&mut bytes).await.unwrap();
+                assert_eq!(bytes, b"bc");
+                drop(reader);
+
+                // Release must CLOSE even when SET_INFO is refused, and report
+                // a refusal of CLOSE rather than claim successful deletion.
+                assert_eq!(
+                    adapter.delete_pinned_move_source(&clone).await.is_ok(),
+                    delete_status == 0
+                );
+                assert_eq!(
+                    adapter.release_move_source_pin(&pinned).await.is_ok(),
+                    close_status == 0
+                );
+                adapter.release_move_source_pin(&clone).await.unwrap();
+                assert!(adapter.stat(&clone).await.is_err());
+                assert!(adapter
+                    .get_metadata(&clone, MetadataLevel::L2)
+                    .await
+                    .is_err());
+                assert!(adapter.read(&clone, None).await.is_err());
+                assert!(adapter.delete_pinned_move_source(&clone).await.is_err());
+                drop(clone);
+                drop(pinned);
+                drop(adapter);
+                server.await.unwrap();
+            })
+            .await
+            .expect("bounded pin commit and cleanup");
+        }
+    }
+
+    #[tokio::test]
+    async fn native_move_source_pin_refuses_non_regular_files_and_closes_opened_handles() {
+        for (attributes, close_status) in [
+            (None, 0),
+            (Some(Smb2FileAttributes::DIRECTORY), 0),
+            (Some(Smb2FileAttributes::REPARSE_POINT), 0),
+            (Some(Smb2FileAttributes::REPARSE_POINT), 0xc000_0022),
+        ] {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (config, server) = start_fake_native_server(FakeNativeScenario::MoveSource(
+                    MoveSourceCase::Refuse {
+                        attributes,
+                        close_status,
+                    },
+                ))
+                .await;
+                let id = BackendId("smb:native".into());
+                let adapter = SmbAdapter::new(config, id.clone());
+                let native = adapter.native_session().await.unwrap();
+                let error = adapter
+                    .pin_move_source(&object_ref(&id, "folder/source.bin"))
+                    .await
+                    .unwrap_err();
+                if close_status != 0 {
+                    assert!(error.to_string().contains("close move source pin"));
+                } else if attributes.is_some() {
+                    assert!(matches!(error, BackendError::Unsupported { .. }));
+                }
+                assert_eq!(native.actor.state().await.is_ok(), close_status == 0);
+                drop(adapter);
+                server.await.unwrap();
+            })
+            .await
+            .expect("bounded pin refusal and cleanup");
+        }
+    }
+
+    #[tokio::test]
+    async fn native_move_source_pin_drop_closes_or_retires_its_generation() {
+        for runtime in [true, false] {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (config, server) = start_fake_native_server(FakeNativeScenario::MoveSource(
+                    MoveSourceCase::Abandon { runtime },
+                ))
+                .await;
+                let id = BackendId("smb:native".into());
+                let adapter = SmbAdapter::new(config, id.clone());
+                let pinned = adapter
+                    .pin_move_source(&object_ref(&id, "folder/source.bin"))
+                    .await
+                    .unwrap();
+                let native = adapter.native_session().await.unwrap();
+                if runtime {
+                    drop(pinned);
+                } else {
+                    std::thread::spawn(move || drop(pinned)).join().unwrap();
+                    assert!(native.actor.state().await.is_err());
+                }
+                // The fake server sees cleanup while the adapter still owns the pool.
+                server.await.unwrap();
+            })
+            .await
+            .expect("bounded abandoned pin cleanup");
+        }
+    }
+
+    #[tokio::test]
+    async fn native_move_source_pin_read_errors_do_not_reconnect_or_turn_into_eof() {
+        for status in [0, 0xc000_0022] {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (config, server) = start_fake_native_server(FakeNativeScenario::MoveSource(
+                    MoveSourceCase::ReadFault { status },
+                ))
+                .await;
+                let id = BackendId("smb:native".into());
+                let adapter = SmbAdapter::new(config, id.clone());
+                let pinned = adapter
+                    .pin_move_source(&object_ref(&id, "folder/source.bin"))
+                    .await
+                    .unwrap();
+                let mut reader = adapter.read(&pinned, None).await.unwrap();
+                let mut bytes = Vec::new();
+                assert!(reader.stream.read_to_end(&mut bytes).await.is_err());
+                assert!(bytes.is_empty());
+                assert!(reader.stream.read(&mut [0]).await.is_err());
+                assert!(adapter
+                    .stat(&pinned)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("check move source session"));
+                assert!(adapter.read(&pinned, None).await.is_err());
+                assert!(adapter.delete_pinned_move_source(&pinned).await.is_err());
+                assert!(adapter.release_move_source_pin(&pinned).await.is_err());
+                adapter.release_move_source_pin(&pinned).await.unwrap();
+                server.await.unwrap();
+            })
+            .await
+            .expect("bounded failed pinned read");
+        }
+    }
+
+    enum MoveSourceCase {
+        Commit {
+            delete_status: u32,
+            close_status: u32,
+        },
+        Refuse {
+            attributes: Option<Smb2FileAttributes>,
+            close_status: u32,
+        },
+        Abandon {
+            runtime: bool,
+        },
+        ReadFault {
+            status: u32,
+        },
+    }
+
+    async fn handle_move_source_pin<T>(transport: &mut DirectTcpTransport<T>, case: MoveSourceCase)
+    where
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let file_id = fake_file_id();
+        let packet = transport.recv_packet().await.unwrap();
+        let header = Smb2Header::decode(&packet).unwrap();
+        assert_eq!(header.command, Smb2Command::Create);
+        assert_eq!(header.next_command, 0);
+        let create = Smb2CreateRequest::decode(&packet[SMB2_HEADER_BYTES..]).unwrap();
+        assert_eq!(create.name, "folder\\source.bin");
+        assert_eq!(create.create_disposition, Smb2CreateDisposition::Open);
+        assert_eq!(
+            create.desired_access.0,
+            Smb2DesiredAccess::FILE_READ_DATA.0 | Smb2DesiredAccess::DELETE.0
+        );
+        assert_eq!(create.share_access, Smb2ShareAccess::READ);
+        assert_eq!(
+            create.create_options.0,
+            Smb2CreateOptions::NON_DIRECTORY_FILE.0 | Smb2CreateOptions::OPEN_REPARSE_POINT.0
+        );
+        let (attributes, open_status) = match case {
+            MoveSourceCase::Refuse {
+                attributes: None, ..
+            } => (Smb2FileAttributes::ARCHIVE, 0xc000_0043), // SHARING_VIOLATION
+            MoveSourceCase::Refuse {
+                attributes: Some(attributes),
+                ..
+            } => (attributes, 0),
+            _ => (Smb2FileAttributes::ARCHIVE, 0),
+        };
+        let reply = |header: Smb2Header, status, body: Vec<u8>| {
+            let mut response = Smb2Header::new(header.command, header.message_id);
+            response.status_or_channel_sequence = status;
+            response_packet(response, &body)
+        };
+        transport
+            .send_packet(&reply(
+                header,
+                open_status,
+                create_response_body(file_id, attributes, 4),
+            ))
+            .await
+            .unwrap();
+        if open_status != 0 || matches!(case, MoveSourceCase::Abandon { runtime: false }) {
+            assert!(
+                transport.recv_packet().await.is_err(),
+                "unexpected request on unavailable pin"
+            );
+            return;
+        }
+
+        let close_status = match case {
+            MoveSourceCase::Refuse { close_status, .. } => close_status,
+            MoveSourceCase::Abandon { .. } => 0,
+            MoveSourceCase::Commit { .. } | MoveSourceCase::ReadFault { .. } => {
+                let packet = transport.recv_packet().await.unwrap();
+                let header = Smb2Header::decode(&packet).unwrap();
+                assert_eq!(header.command, Smb2Command::Read);
+                let read = Smb2ReadRequest::decode(&packet[SMB2_HEADER_BYTES..]).unwrap();
+                assert_eq!(read.file_id, file_id);
+                let (read_status, data) = match case {
+                    MoveSourceCase::ReadFault { status } => {
+                        assert_eq!((read.offset, read.length), (0, 4));
+                        (
+                            status,
+                            if status == 0 {
+                                b"abc".as_slice()
+                            } else {
+                                b"abcd".as_slice()
+                            },
+                        )
+                    }
+                    _ => {
+                        assert_eq!((read.offset, read.length), (1, 2));
+                        (0, b"bc".as_slice())
+                    }
+                };
+                transport
+                    .send_packet(&reply(header, read_status, read_response_body(data)))
+                    .await
+                    .unwrap();
+                let MoveSourceCase::Commit {
+                    delete_status,
+                    close_status,
+                } = case
+                else {
+                    assert!(
+                        transport.recv_packet().await.is_err(),
+                        "read failure must retire the generation"
+                    );
+                    return;
+                };
+                let packet = transport.recv_packet().await.unwrap();
+                let header = Smb2Header::decode(&packet).unwrap();
+                assert_eq!(header.command, Smb2Command::SetInfo);
+                let disposition = Smb2SetInfoRequest::decode(&packet[SMB2_HEADER_BYTES..]).unwrap();
+                assert_eq!(disposition.file_id, file_id);
+                assert_eq!(disposition.info_type, Smb2InfoType::File);
+                assert_eq!(
+                    disposition.file_info_class,
+                    Smb2FileInfoClass::FILE_DISPOSITION_INFORMATION
+                );
+                assert_eq!(disposition.buffer, [1]);
+                transport
+                    .send_packet(&reply(header, delete_status, set_info_response_body()))
+                    .await
+                    .unwrap();
+                close_status
+            }
+        };
+        let packet = transport.recv_packet().await.unwrap();
+        let header = Smb2Header::decode(&packet).unwrap();
+        assert_eq!(header.command, Smb2Command::Close);
+        let close = Smb2CloseRequest::decode(&packet[SMB2_HEADER_BYTES..]).unwrap();
+        assert_eq!(close.file_id, file_id);
+        assert_eq!(close.flags.0, 0);
+        transport
+            .send_packet(&reply(
+                header,
+                close_status,
+                close_response_body(attributes, 4),
+            ))
+            .await
+            .unwrap();
+        if !matches!(case, MoveSourceCase::Abandon { .. }) {
+            assert!(
+                transport.recv_packet().await.is_err(),
+                "a released pin must not make another wire request"
+            );
+        }
+    }
+
     #[derive(Default)]
     struct ListingCounts {
         creates: AtomicU64,
@@ -2364,6 +2992,7 @@ mod tests {
         PoolInvalidation,
         ListRoot,
         ReadFile,
+        MoveSource(MoveSourceCase),
         WriteFile,
         // None cancels while the source is pending; Some controls CLOSE status.
         StreamedWrite(Option<bool>),
@@ -2437,6 +3066,9 @@ mod tests {
                 }
                 FakeNativeScenario::ListRoot => handle_list_root(&mut transport).await,
                 FakeNativeScenario::ReadFile => handle_read_file(&mut transport).await,
+                FakeNativeScenario::MoveSource(case) => {
+                    handle_move_source_pin(&mut transport, case).await
+                }
                 FakeNativeScenario::WriteFile => handle_write_file(&mut transport).await,
                 FakeNativeScenario::StreamedWrite(close_fails) => {
                     handle_stat_missing(&mut transport, "folder\\out.bin").await;

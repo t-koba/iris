@@ -291,9 +291,17 @@ writing. This is supported only on the default AWS endpoint. Source HEAD, GET
 runs only after a full content check. The pin is in-memory, so retries do not
 reuse ranges based on an ETag. Deleting the pinned version may reveal an older
 version at the source key. Same-bucket server-side copy currently uses CopyObject,
-whose AWS limit is 5 GB; larger moves fail without source removal. Other copy-delete
-moves require either the backend's strong-ETag conditional-trash contract or an
-immutable pinned-source contract; otherwise method selection refuses the move before
-writing. LocalFS and SMB do
-not currently advertise either source-removal contract, so cross-backend moves
-from them remain refused while native rename, copy, and explicit delete stay available.
+whose AWS limit is 5 GB; larger moves fail without source removal.
+
+SMB copy-delete moves pin one regular source file with `FILE_READ_DATA|DELETE` and
+`ShareAccess=FILE_SHARE_READ`. While pinned, the server rejects conflicting write,
+delete, or rename opens; if an existing open conflicts, acquisition fails. Reads and
+`FILE_DISPOSITION_INFORMATION` use that same handle, released after every outcome;
+reparse points and directories fail closed. Ambiguous handle requests retire the
+connection generation.
+
+LocalFS cannot bind path-based removal to the copied file, so its copy-delete moves
+remain refused. Other copy-delete moves require either the backend's strong-ETag
+conditional-trash contract or an immutable pinned-source contract; otherwise method
+selection refuses the move before writing. Native rename, ordinary copy, and explicit
+delete remain available.

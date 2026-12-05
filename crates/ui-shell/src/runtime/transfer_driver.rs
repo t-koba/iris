@@ -2682,6 +2682,14 @@ pub(crate) mod tests {
             Ok(())
         }
 
+        async fn release_move_source_pin(&self, source: &ObjectRef) -> Result<(), BackendError> {
+            assert!(source
+                .context
+                .as_ref()
+                .is_some_and(|context| context.downcast_ref::<PinnedTestRevision>().is_some()));
+            Ok(())
+        }
+
         async fn write_object(
             &self,
             _: &ObjectRef,
