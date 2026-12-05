@@ -1,5 +1,6 @@
 use super::*;
 use iris_core_domain::types::error::BackendError;
+use iris_thumb_preview::pipeline::SourceSize;
 use std::fmt;
 use std::io;
 use tokio_util::sync::CancellationToken;
@@ -98,10 +99,11 @@ impl AppRuntime {
             .map_err(ThumbnailGenerationError::from_backend_error)?;
         let path = Path::new(&object.display_path);
         let resolved = self.resolve_backend(path);
-        let source_metadata = self
+        let (source_metadata, source_size) = self
             .load_source_metadata(object, &resolved, content_type)
             .await
-            .ok();
+            .map(|(metadata, size)| (Some(metadata), size))
+            .unwrap_or((None, SourceSize::Unavailable));
         let encrypt = self.should_encrypt_cache(path, resolved.kind);
 
         let session_cache_key = if encrypt {
@@ -152,7 +154,7 @@ impl AppRuntime {
             ThumbnailPipeline::generate(
                 resolved.adapter,
                 &object_ref,
-                source_metadata.as_ref().and_then(|metadata| metadata.size),
+                source_size,
                 hint,
                 content_type,
                 cancel_token,
@@ -178,12 +180,12 @@ impl AppRuntime {
         object: &ObjectRef,
         resolved: &ResolvedBackend,
         content_type: Option<&str>,
-    ) -> Result<CachedObject, String> {
+    ) -> Result<(CachedObject, SourceSize), String> {
         if resolved.kind == VolumeKind::Local {
             let metadata = tokio::fs::metadata(&object.display_path)
                 .await
                 .map_err(|error| error.to_string())?;
-            return Ok(CachedObject {
+            let snapshot = CachedObject {
                 backend_id: object.key.backend_id.0.clone(),
                 stable_id: object.key.stable_id.0.clone(),
                 display_path: object.display_path.clone(),
@@ -197,11 +199,13 @@ impl AppRuntime {
                 etag: None,
                 cached_level: MetadataLevel::L1,
                 last_accessed: SystemTime::now(),
-            });
+            };
+            let size = SourceSize::Current(snapshot.size);
+            return Ok((snapshot, size));
         }
 
         if let Some(cached) = self.cached_remote_source_metadata(object, content_type) {
-            return Ok(cached);
+            return Ok((cached, SourceSize::Cached));
         }
 
         let source = self.source_object_ref(object, resolved)?;
@@ -211,7 +215,7 @@ impl AppRuntime {
             .await
             .map_err(|error| error.to_string())?;
 
-        Ok(CachedObject {
+        let snapshot = CachedObject {
             backend_id: object.key.backend_id.0.clone(),
             stable_id: object.key.stable_id.0.clone(),
             display_path: object.display_path.clone(),
@@ -223,7 +227,9 @@ impl AppRuntime {
             etag: metadata.etag,
             cached_level: metadata.level,
             last_accessed: SystemTime::now(),
-        })
+        };
+        let size = SourceSize::Current(snapshot.size);
+        Ok((snapshot, size))
     }
 
     fn cached_remote_source_metadata(
@@ -549,6 +555,54 @@ mod tests {
             source_size,
             source_mtime,
             source_etag: Some("etag-1".to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_source_marks_catalog_sizes_as_cached_even_when_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
+        let path = temp.path().join("sample.pdf");
+        let bytes = b"%PDF-new";
+        std::fs::write(&path, bytes).unwrap();
+        let backend_id = BackendId("pdf-metadata-test".into());
+        let object = ObjectRef {
+            key: ObjectKey {
+                backend_id: backend_id.clone(),
+                stable_id: StableId("sample".into()),
+            },
+            parent_stable_id: None,
+            display_path: path.to_str().unwrap().into(),
+            local_path_is_lossy: false,
+        };
+        // Exercise the remote metadata path with a local adapter, without a server.
+        let resolved = ResolvedBackend {
+            adapter: runtime.ensure_local_adapter(&backend_id, temp.path()),
+            backend_id,
+            root_path: temp.path().to_path_buf(),
+            kind: VolumeKind::OtherNetwork,
+            root_stable_id: StableId("root".into()),
+        };
+        let (mut snapshot, size) = runtime
+            .load_source_metadata(&object, &resolved, Some("application/pdf"))
+            .await
+            .unwrap();
+        assert_eq!(size, SourceSize::Current(Some(bytes.len() as u64)));
+
+        for cached_size in [Some(4), Some(16), None] {
+            snapshot.size = cached_size;
+            runtime
+                .catalog
+                .lock()
+                .unwrap()
+                .upsert_object(&snapshot)
+                .unwrap();
+            let (cached, size) = runtime
+                .load_source_metadata(&object, &resolved, Some("application/pdf"))
+                .await
+                .unwrap();
+            assert_eq!(size, SourceSize::Cached);
+            assert_eq!(cached.size, cached_size);
         }
     }
 

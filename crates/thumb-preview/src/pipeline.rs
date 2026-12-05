@@ -40,6 +40,17 @@ const RAW_MIME_EXTENSION_HINTS: &[(&str, &str)] = &[
 /// 4. decoding the whole file
 pub struct ThumbnailPipeline;
 
+/// Provenance of the size used by decoders that seek through remote ranges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceSize {
+    /// Just observed, even if the metadata did not provide a length.
+    Current(Option<u64>),
+    /// Catalog metadata was found; refresh it before using the length as EOF.
+    Cached,
+    /// No metadata was available; use the full-download fallback.
+    Unavailable,
+}
+
 fn cancellation_error() -> BackendError {
     BackendError::Internal(Box::new(io::Error::new(
         io::ErrorKind::Interrupted,
@@ -94,8 +105,7 @@ impl ThumbnailPipeline {
         skip(backend, hint, cancel_token),
         fields(path = %object.display_path, max_dimension = hint.max_dimension)
     )]
-    /// Tries each pipeline stage in order through the backend adapter. `source_size` is the
-    /// known object size, if available, for decoders that seek through remote ranges.
+    /// Tries each pipeline stage in order through the backend adapter.
     pub async fn generate(
         backend: Arc<dyn BackendAdapter>,
         object: &ObjectRef,
@@ -103,7 +113,7 @@ impl ThumbnailPipeline {
             any(not(feature = "pdf"), target_os = "macos"),
             allow(unused_variables)
         )]
-        source_size: Option<u64>,
+        source_size: SourceSize,
         hint: &ThumbnailHint,
         content_type: Option<&str>,
         cancel_token: &CancellationToken,
@@ -244,8 +254,6 @@ impl ThumbnailPipeline {
             Some(MediaFormat::Pdf) => {
                 #[cfg(all(feature = "pdf", not(target_os = "macos")))]
                 if backend.capabilities().can_range_read {
-                    // Catalog metadata can be several minutes old. A stale size becomes
-                    // RemoteRangeReader's EOF, so validate it before seeking through a PDF.
                     let current_size = match current_pdf_range_size(
                         backend.as_ref(),
                         object,
@@ -554,14 +562,13 @@ async fn stream_to_temp_file(
 async fn current_pdf_range_size(
     backend: &dyn BackendAdapter,
     object: &ObjectRef,
-    cached_size: Option<u64>,
+    source_size: SourceSize,
 ) -> Result<Option<u64>, BackendError> {
-    // Without any known size the existing full-download path is already the safe fallback.
-    // A known size may be stale, so never use it as a fallback if current metadata omits size.
-    if cached_size.is_none() {
-        return Ok(None);
+    match source_size {
+        SourceSize::Current(size) => Ok(size),
+        SourceSize::Cached => Ok(backend.stat(object).await?.size),
+        SourceSize::Unavailable => Ok(None),
     }
-    Ok(backend.stat(object).await?.size)
 }
 
 #[cfg(all(feature = "pdf", not(target_os = "macos")))]

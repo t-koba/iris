@@ -1,11 +1,13 @@
 use super::*;
-use crate::io::binary_reader::{RemoteRangeReader, RemoteWindowSource};
+#[cfg(all(feature = "pdf", not(target_os = "macos")))]
+use crate::io::binary_reader::RemoteWindowSource;
 #[cfg(any(feature = "raw-core", feature = "raw-full"))]
 use crate::test_fixtures::{cr3_with_jpeg, raf_with_jpeg, rw2_with_jpeg, x3f_with_jpeg};
 use crate::test_fixtures::{jpeg, object, temp_path, tiff_with_jpeg, MemoryBackend};
 use iris_core_domain::types::error::BackendError;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+#[cfg(feature = "pdf")]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio_util::sync::CancellationToken;
@@ -131,16 +133,32 @@ fn classify_drive_media_mime_types_without_extensions() {
 #[cfg(feature = "pdf")]
 #[tokio::test]
 async fn remote_pdf_downloads_if_ranges_or_size_are_unavailable() {
-    let bytes = b"not a PDF";
-    for (disable_range_reads, source_size) in [(true, Some(bytes.len() as u64)), (false, None)] {
+    let object = object("sample.pdf");
+    for (disable_range_reads, source_size, expected_stats) in [
+        (true, SourceSize::Cached, 0),
+        (false, SourceSize::Unavailable, 0),
+        (false, SourceSize::Current(None), 1),
+        (
+            false,
+            SourceSize::Cached,
+            usize::from(cfg!(not(target_os = "macos"))),
+        ),
+    ] {
         let backend = Arc::new(MemoryBackend {
-            bytes: bytes.to_vec(),
+            bytes: b"not a PDF".to_vec(),
             disable_range_reads,
+            stat_size: Some(None),
             ..MemoryBackend::default()
         });
+        let source_size = match source_size {
+            SourceSize::Current(_) => {
+                SourceSize::Current(backend.stat(&object).await.unwrap().size)
+            }
+            other => other,
+        };
         let result = ThumbnailPipeline::generate(
             backend.clone(),
-            &object("sample.pdf"),
+            &object,
             source_size,
             &ThumbnailHint {
                 max_dimension: 32,
@@ -151,11 +169,10 @@ async fn remote_pdf_downloads_if_ranges_or_size_are_unavailable() {
         )
         .await;
         assert!(result.is_err()); // The mock PDF is deliberately invalid.
+        assert_eq!(backend.stat_calls.load(Ordering::Relaxed), expected_stats);
         assert!(matches!(backend.reads.lock().unwrap().as_slice(), [None]));
         assert_eq!(
-            backend
-                .bytes_read
-                .load(std::sync::atomic::Ordering::Relaxed),
+            backend.bytes_read.load(Ordering::Relaxed),
             backend.bytes.len()
         );
     }
@@ -163,40 +180,49 @@ async fn remote_pdf_downloads_if_ranges_or_size_are_unavailable() {
 
 #[cfg(all(feature = "pdf", not(target_os = "macos")))]
 #[tokio::test]
-async fn remote_pdf_range_reader_uses_current_size_after_replacement() {
+async fn remote_pdf_ranges_use_one_stat_and_the_current_length() {
     let runtime = tokio::runtime::Handle::current();
     let object = object("sample.pdf");
+    let bytes = b"%PDF-new";
+    let len = bytes.len() as u64;
 
-    // The catalog size is too small after growth, and too large after shrinkage.
-    for (cached_size, current_bytes, offset) in
-        [(4, b"%PDF-new".to_vec(), 4), (8, b"%PDF".to_vec(), 3)]
-    {
+    // Exercise the size resolver and range adapter without requiring native PDFium.
+    for use_current in [true, false] {
         let backend = Arc::new(MemoryBackend {
-            bytes: current_bytes.clone(),
+            bytes: bytes.to_vec(),
             ..MemoryBackend::default()
         });
-        let current_size = current_pdf_range_size(backend.as_ref(), &object, Some(cached_size))
+        let source_size = if use_current {
+            SourceSize::Current(backend.stat(&object).await.unwrap().size)
+        } else {
+            SourceSize::Cached
+        };
+        let current_size = current_pdf_range_size(backend.as_ref(), &object, source_size)
             .await
-            .expect("refresh source size")
+            .expect("resolve source size")
             .expect("current size");
-        assert_eq!(current_size, current_bytes.len() as u64);
+        assert_eq!(current_size, len);
 
-        let backend = Arc::clone(&backend);
+        let reader_backend = backend.clone();
         let object = object.clone();
         let runtime = runtime.clone();
-        let expected = current_bytes[offset as usize];
         tokio::task::spawn_blocking(move || {
-            let source =
-                RemoteWindowSource::new(backend.as_ref(), &object, current_size, runtime, None);
-            let mut reader = RemoteRangeReader::new(&source);
-            reader.seek(SeekFrom::Start(offset)).unwrap();
-            let mut byte = [0];
-            reader.read_exact(&mut byte).unwrap();
-            assert_eq!(byte[0], expected);
-            assert!(source.take_error().is_none());
+            let source = RemoteWindowSource::new(
+                reader_backend.as_ref(),
+                &object,
+                current_size,
+                runtime,
+                None,
+            );
+            assert_eq!(source.read(len - 1, 1).unwrap(), b"w");
         })
         .await
         .unwrap();
+        assert_eq!(backend.stat_calls.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            backend.reads.lock().unwrap().as_slice(),
+            [Some(ByteRange { offset: 0, length: Some(length) })] if *length == len
+        ));
     }
 }
 
@@ -210,7 +236,7 @@ async fn remote_pdf_with_no_thumbnail_does_not_fall_back_to_full_download() {
     let result = ThumbnailPipeline::generate(
         backend.clone(),
         &object("sample.pdf"),
-        Some(backend.bytes.len() as u64),
+        SourceSize::Current(Some(backend.bytes.len() as u64)),
         &ThumbnailHint {
             max_dimension: 32,
             preferred_formats: vec![ImageFormat::Jpeg],
@@ -252,7 +278,7 @@ async fn generate_does_not_redownload_a_complete_short_remote_probe() {
     let result = ThumbnailPipeline::generate(
         Arc::new(backend),
         &object,
-        None,
+        SourceSize::Unavailable,
         &hint,
         Some("image/png"),
         &CancellationToken::new(),
@@ -297,7 +323,7 @@ async fn generate_requests_only_the_tail_after_a_large_remote_probe() {
     let result = ThumbnailPipeline::generate(
         Arc::new(backend),
         &object,
-        None,
+        SourceSize::Unavailable,
         &hint,
         Some("image/bmp"),
         &CancellationToken::new(),
@@ -339,7 +365,7 @@ async fn generate_raw_thumbnail_via_structured_range_reads() {
     let result = ThumbnailPipeline::generate(
         Arc::new(backend),
         &object,
-        None,
+        SourceSize::Unavailable,
         &hint,
         Some("image/x-adobe-dng"),
         &CancellationToken::new(),
@@ -405,7 +431,7 @@ async fn extensionless_raw_mime_previews_obey_feature_gates() {
         let remote_result = ThumbnailPipeline::generate(
             Arc::new(backend),
             &object(&format!("extensionless-{extension}")),
-            None,
+            SourceSize::Unavailable,
             &hint,
             Some(mime),
             &CancellationToken::new(),
@@ -480,7 +506,7 @@ async fn generate_extensionless_remote_dng_preview_from_mime_ranges() {
     let result = ThumbnailPipeline::generate(
         Arc::new(backend),
         &object("extensionless-dng"),
-        None,
+        SourceSize::Unavailable,
         &hint,
         Some("image/x-adobe-dng"),
         &CancellationToken::new(),
@@ -509,7 +535,7 @@ async fn generate_unsupported_remote_raw_extension_fails_before_io() {
     let result = ThumbnailPipeline::generate(
         Arc::new(backend),
         &object("unsupported.nrw"),
-        None,
+        SourceSize::Unavailable,
         &hint,
         Some("image/x-adobe-dng"),
         &CancellationToken::new(),
@@ -541,7 +567,7 @@ async fn generate_raw_without_embedded_preview_returns_unsupported() {
     let result = ThumbnailPipeline::generate(
         Arc::new(backend),
         &object,
-        None,
+        SourceSize::Unavailable,
         &hint,
         Some("image/x-adobe-dng"),
         &CancellationToken::new(),

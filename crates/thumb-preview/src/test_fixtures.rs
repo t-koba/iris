@@ -269,12 +269,15 @@ pub fn object(path: &str) -> iris_core_domain::types::object::ObjectRef {
     }
 }
 
-/// Serves `bytes` as every object, with range reads, and records the range of each read.
+/// Serves `bytes` as every object and records stat calls and read ranges.
 #[derive(Default)]
 pub struct MemoryBackend {
     pub bytes: Vec<u8>,
     pub reads: std::sync::Arc<std::sync::Mutex<Vec<Option<ByteRange>>>>,
     pub content_type: Option<String>,
+    pub stat_calls: std::sync::atomic::AtomicUsize,
+    /// Override the stat size (including an unknown size) independently of its bytes.
+    pub stat_size: Option<Option<u64>>,
     /// Override the response length (including an unknown length) independently of its bytes.
     pub content_length: Option<Option<u64>>,
     pub bytes_read: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -317,10 +320,12 @@ impl BackendAdapter for MemoryBackend {
     }
 
     async fn stat(&self, _object: &ObjectRef) -> Result<MetadataResult, BackendError> {
+        self.stat_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(MetadataResult {
             level: MetadataLevel::L1,
             is_dir: false,
-            size: Some(self.bytes.len() as u64),
+            size: self.stat_size.unwrap_or(Some(self.bytes.len() as u64)),
             mtime: None,
             ctime: None,
             content_type: self.content_type.clone(),

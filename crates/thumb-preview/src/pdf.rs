@@ -415,7 +415,7 @@ mod platform {
 
         #[tokio::test]
         async fn remote_pdfium_renders_without_downloading_unused_data_and_reports_range_errors() {
-            use crate::pipeline::ThumbnailPipeline;
+            use crate::pipeline::{SourceSize, ThumbnailPipeline};
             use crate::test_fixtures::{object, MemoryBackend};
             use iris_core_domain::types::{error::BackendError, thumbnail::ThumbnailHint};
             use std::io::Write;
@@ -466,7 +466,7 @@ mod platform {
                 let result = ThumbnailPipeline::generate(
                     backend.clone(),
                     &object("sample.pdf"),
-                    Some(pdf.len() as u64),
+                    SourceSize::Current(Some(pdf.len() as u64)),
                     &ThumbnailHint {
                         max_dimension: 64,
                         preferred_formats: vec![super::ImageFormat::Jpeg],
