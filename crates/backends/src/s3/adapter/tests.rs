@@ -1980,6 +1980,31 @@ async fn dropping_streamed_copy_aborts_even_while_create_or_upload_part_is_in_fl
 }
 
 #[tokio::test]
+async fn ordinary_copyobject_encodes_current_source_key_without_pinning() {
+    let (mut s3, http) = adapter_with_prefix(
+        vec![sized_head(None, 1), Write::Copy.success()],
+        Some("prefix"),
+    );
+    s3.config.endpoint_url = None;
+    s3.copy(
+        &object("dir/literal%2F +?#é.txt"),
+        &object(COPY_DST),
+        CopyOptions {
+            on_conflict: ConflictResolution::Overwrite,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        *http.copy_sources.lock().unwrap(),
+        ["archive/prefix/dir/literal%252F%20%2B%3F%23%C3%A9.txt"]
+    );
+    assert!(!http.copy_sources.lock().unwrap()[0].contains("versionId="));
+    assert_eq!(http.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn ordinary_known_small_copy_does_not_head_or_fall_back() {
     for (copy_response, succeeds) in [
         (Write::Copy.success(), true),

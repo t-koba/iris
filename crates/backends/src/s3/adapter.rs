@@ -962,7 +962,11 @@ impl BackendAdapter for S3Adapter {
         };
         let copy_source = match copy_version.as_deref() {
             Some(id) => self.versioned_copy_source(&src_key, id),
-            None => format!("{}/{}", self.config.bucket, src_key),
+            None => format!(
+                "{}/{}",
+                self.config.bucket,
+                encode_s3_component(&src_key, true),
+            ),
         };
         let conditional = !matches!(options.on_conflict, ConflictResolution::Overwrite);
         for retry in 0..=CONDITIONAL_WRITE_RETRIES {
