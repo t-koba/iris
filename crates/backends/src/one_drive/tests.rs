@@ -63,7 +63,14 @@ impl Mock {
     }
 
     fn adapter(&self, tokens: &Tokens, max_json_bytes: usize) -> OneDriveAdapter {
-        let client = GraphClient::build(
+        OneDriveAdapter::new(
+            self.client(tokens, max_json_bytes),
+            BackendId("test-drive".into()),
+        )
+    }
+
+    fn client(&self, tokens: &Tokens, max_json_bytes: usize) -> GraphClient {
+        GraphClient::build(
             tokens.clone(),
             GraphLimits {
                 connect_timeout: DEADLINE,
@@ -73,8 +80,7 @@ impl Mock {
             },
             Url::parse(&format!("{}/v1.0/", self.origin())).unwrap(),
         )
-        .unwrap();
-        OneDriveAdapter::new(client, BackendId("test-drive".into()))
+        .unwrap()
     }
 
     fn serve(self, replies: Vec<String>) -> JoinHandle<Vec<String>> {
@@ -237,6 +243,9 @@ fn drive_item_ids_are_opaque_but_remain_single_safe_path_segments() {
         Url::parse(GRAPH_URL).unwrap(),
     )
     .unwrap();
+    fn route(id: &str) -> [&str; 5] {
+        ["me", "drive", "items", id, "children"]
+    }
     for id in ["opaque=+%2f", "opaque?#", "unicode-雪"] {
         let url = client.item_url(id, None).unwrap();
         assert_eq!(
@@ -249,19 +258,19 @@ fn drive_item_ids_are_opaque_but_remain_single_safe_path_segments() {
         assert!(url.path().starts_with("/v1.0/me/drive/items/"));
         let children = client.item_url(id, Some("children")).unwrap();
         let continuation = format!("{children}?skiptoken=next");
-        assert!(client.children_link(id, &continuation).is_ok());
+        assert!(client.next_link(&continuation, &route(id)).is_ok());
     }
     for id in ["", ".", "..", "path/child", "path\\child", "line\nbreak"] {
         assert_eq!(validate_id(id), Err(GraphError::InvalidItem));
     }
     let continuation = "https://graph.microsoft.com/v1.0/me/drive/items/opaque%3D%2B/children";
-    assert!(client.children_link("opaque=+", continuation).is_ok());
+    assert!(client.next_link(continuation, &route("opaque=+")).is_ok());
     assert!(matches!(
-        client.children_link("other-folder", continuation),
+        client.next_link(continuation, &route("other-folder")),
         Err(GraphError::InvalidNextLink)
     ));
-    assert!(!continuation_path("me/drive/items/%2e%2e/children"));
-    assert!(!continuation_path("me/drive/items/%2f/children"));
+    assert!(decode_path_segment("%2e%2e").is_none());
+    assert!(decode_path_segment("%2f").is_none());
 }
 
 #[tokio::test]
@@ -346,6 +355,230 @@ async fn rejects_untrusted_server_and_caller_continuations_before_bearer_dispatc
         );
         assert_eq!(tokens.calls(), i + 1);
     }
+    server.await.unwrap();
+}
+
+const SITE_ID: &str =
+    "team.example,abcdefff-0000-0000-0000-000000000001,00000000-0000-0000-0000-000000000002";
+const OTHER_SITE_ID: &str =
+    "team.example,abcdefff-0000-0000-0000-000000000001,00000000-0000-0000-0000-000000000003";
+
+fn discovery_reply(row: serde_json::Value, next_link: Option<&str>) -> String {
+    json(&serde_json::json!({"value": [row], "@odata.nextLink": next_link}).to_string())
+}
+
+#[tokio::test]
+async fn discovers_sharepoint_sites_and_libraries_one_page_at_a_time() {
+    let mock = Mock::bind().await;
+    let tokens = Tokens::default();
+    let client = mock.client(&tokens, 4096);
+    let search_page_two = "/v1.0/sites?$skiptoken=a%2fb+Y%3D&x=1&x=%2F";
+    let drive_page_two = format!(
+        "/v1.0/sites/{}/drives?$skiptoken=two%2B",
+        SITE_ID.replace(',', "%2C")
+    );
+    let next_search = format!("{}{search_page_two}", mock.origin());
+    let next_drive = format!("{}{drive_page_two}", mock.origin());
+    let server = mock.serve(vec![
+        discovery_reply(serde_json::json!({"id": SITE_ID, "name": "Photos / 写真", "webUrl": "https://team.example/sites/photos"}), Some(&next_search)),
+        discovery_reply(serde_json::json!({"id": OTHER_SITE_ID, "name": "Archives", "webUrl": "https://team.example/sites/archives"}), None),
+        discovery_reply(serde_json::json!({"id": "b!library-1", "name": "Documents", "driveType": "documentLibrary"}), Some(&next_drive)),
+        discovery_reply(serde_json::json!({"id": "b!library_2", "name": "Media"}), None),
+    ]);
+
+    let search = "雪 + #/ &search=*?";
+    let sites = client.search_sites(search, None).await.unwrap();
+    assert_eq!(sites.items.len(), 1);
+    assert_eq!(sites.items[0].id, SITE_ID);
+    assert_eq!(sites.items[0].name, "Photos / 写真");
+    assert_eq!(sites.items[0].web_url, "https://team.example/sites/photos");
+    assert_eq!(sites.next_link.as_deref(), Some(next_search.as_str()));
+    assert_eq!(tokens.calls(), 1);
+    let more_sites = client
+        .search_sites(search, sites.next_link.as_deref())
+        .await
+        .unwrap();
+    assert_eq!(more_sites.items[0].id, OTHER_SITE_ID);
+    assert!(more_sites.next_link.is_none());
+
+    let id = &sites.items[0].id;
+    let drives = client.list_site_drives(id, None).await.unwrap();
+    assert_eq!(drives.items.len(), 1);
+    assert_eq!(drives.items[0].id, "b!library-1");
+    assert_eq!(drives.items[0].name, "Documents");
+    assert_eq!(drives.next_link.as_deref(), Some(next_drive.as_str()));
+    assert_eq!(tokens.calls(), 3);
+    let more_drives = client
+        .list_site_drives(id, drives.next_link.as_deref())
+        .await
+        .unwrap();
+    assert_eq!(more_drives.items[0].id, "b!library_2");
+    assert!(more_drives.next_link.is_none());
+
+    let requests = server.await.unwrap();
+    let initial = client.base.join(target(&requests[0])).unwrap();
+    assert_eq!(initial.path(), "/v1.0/sites");
+    assert_eq!(
+        initial.query_pairs().collect::<Vec<_>>(),
+        [("search".into(), search.into())]
+    );
+    assert_eq!(initial.fragment(), None);
+    assert_eq!(target(&requests[1]), search_page_two);
+    assert_eq!(
+        target(&requests[2]),
+        format!("/v1.0/sites/{SITE_ID}/drives")
+    );
+    assert_eq!(target(&requests[3]), drive_page_two);
+    assert!(requests
+        .iter()
+        .all(|r| header_value(r, "authorization") == Some("Bearer mock-graph-token")));
+}
+
+#[tokio::test]
+async fn sharepoint_discovery_rejects_invalid_ids_and_display_names() {
+    let mock = Mock::bind().await;
+    let tokens = Tokens::default();
+    let client = mock.client(&tokens, 4096);
+    assert_eq!(
+        client.search_sites(" ", None).await.err(),
+        Some(GraphError::EmptySiteSearch)
+    );
+    let invalid_sites = [
+        "".to_owned(),
+        "root".into(),
+        "team.example:/sites/photos".into(),
+        SITE_ID.replace("team.example", "team%2fexample"),
+        SITE_ID.replace("abcdefff", "abcd0ffg"),
+        format!("{SITE_ID},extra"),
+    ];
+    for id in &invalid_sites {
+        assert_eq!(
+            client.list_site_drives(id, None).await.err(),
+            Some(GraphError::InvalidSite)
+        );
+    }
+    assert_eq!(tokens.calls(), 0);
+
+    let invalid_libraries = [
+        "",
+        ".",
+        "..",
+        "folder/child",
+        "folder\\child",
+        "drive:selector",
+        "line\nbreak",
+    ];
+    let server = mock.serve(
+        invalid_sites
+            .iter()
+            .map(|id| discovery_reply(serde_json::json!({"id": id, "name": "Site", "webUrl": "https://team.example/sites/site"}), None))
+            .chain([
+                discovery_reply(
+                    serde_json::json!({"id": SITE_ID, "name": " ", "webUrl": "https://team.example/sites/site"}),
+                    None,
+                ),
+                discovery_reply(
+                    serde_json::json!({"id": SITE_ID, "name": "Site", "webUrl": "http://team.example/sites/site"}),
+                    None,
+                ),
+            ])
+            .chain(
+                invalid_libraries.iter().map(|id| {
+                    discovery_reply(serde_json::json!({"id": id, "name": "Library"}), None)
+                }),
+            )
+            .chain([discovery_reply(
+                serde_json::json!({"id": "b!library", "name": "line\nbreak"}),
+                None,
+            )])
+            .collect(),
+    );
+    for _ in 0..=invalid_sites.len() + 1 {
+        assert_eq!(
+            client.search_sites("site", None).await.err(),
+            Some(GraphError::InvalidSite)
+        );
+    }
+    for _ in 0..=invalid_libraries.len() {
+        assert_eq!(
+            client.list_site_drives(SITE_ID, None).await.err(),
+            Some(GraphError::InvalidLibrary)
+        );
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn sharepoint_continuations_are_checked_on_receipt_and_before_bearer_dispatch() {
+    let mock = Mock::bind().await;
+    let other = Mock::bind().await;
+    let tokens = Tokens::default();
+    let client = mock.client(&tokens, 4096);
+    let origin = mock.origin();
+    let drive_path = format!("/v1.0/sites/{SITE_ID}/drives");
+    let invalid = [
+        [
+            format!("{}/v1.0/sites", other.origin()),
+            format!("{}{drive_path}", other.origin()),
+        ],
+        [
+            format!("{origin}/beta/sites"),
+            format!("{origin}/beta/sites/{SITE_ID}/drives"),
+        ],
+        [
+            format!("{origin}{drive_path}"),
+            format!("{origin}/v1.0/sites"),
+        ],
+        [
+            format!("{origin}/v1.0/sites/"),
+            format!("{origin}/v1.0/sites/{OTHER_SITE_ID}/drives"),
+        ],
+        [
+            format!("{origin}/v1.0/sites%2f"),
+            format!("{origin}/v1.0/sites/{SITE_ID}%2fdrives"),
+        ],
+    ];
+    let server = mock.serve(
+        invalid
+            .iter()
+            .flatten()
+            .map(|link| {
+                json(&serde_json::json!({"value": [], "@odata.nextLink": link}).to_string())
+            })
+            .collect(),
+    );
+    for (i, [search_link, drive_link]) in invalid.iter().enumerate() {
+        for cursor in [None, Some(search_link.as_str())] {
+            assert_eq!(
+                client.search_sites("site", cursor).await.err(),
+                Some(GraphError::InvalidNextLink)
+            );
+        }
+        for cursor in [None, Some(drive_link.as_str())] {
+            assert_eq!(
+                client.list_site_drives(SITE_ID, cursor).await.err(),
+                Some(GraphError::InvalidNextLink)
+            );
+        }
+        assert_eq!(tokens.calls(), 2 * (i + 1));
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn sharepoint_discovery_retains_the_json_response_limit() {
+    let mock = Mock::bind().await;
+    let client = mock.client(&Tokens::default(), 32);
+    let oversized = format!(r#"{{"value":[],"extra":"{}"}}"#, "x".repeat(32));
+    let server = mock.serve(vec![json(&oversized), chunked("200 OK", "", &oversized)]);
+    assert_eq!(
+        client.search_sites("site", None).await.err(),
+        Some(GraphError::JsonTooLarge)
+    );
+    assert_eq!(
+        client.list_site_drives(SITE_ID, None).await.err(),
+        Some(GraphError::JsonTooLarge)
+    );
     server.await.unwrap();
 }
 
@@ -615,7 +848,7 @@ async fn bounds_json_validates_items_and_redacts_graph_and_download_errors() {
     assert!(matches!(&unauth, BackendError::Auth(_)));
     assert_eq!(
         unauth.to_string(),
-        "authentication error: OneDrive returned HTTP 401"
+        "authentication error: Microsoft Graph returned HTTP 401"
     );
     graph_error(
         adapter.root().await,

@@ -1,4 +1,4 @@
-//! Microsoft Graph v1.0 access to the signed-in user's default OneDrive.
+//! Microsoft Graph v1.0 access to the signed-in user's default OneDrive and SharePoint discovery.
 //! The caller supplies access tokens; this module does not store credentials or manage login.
 
 mod adapter;
@@ -65,6 +65,9 @@ pub enum GraphError {
     Status(StatusCode),
     InvalidNextLink,
     InvalidItem,
+    EmptySiteSearch,
+    InvalidSite,
+    InvalidLibrary,
     JsonTooLarge,
     InvalidJson,
     InvalidDownloadLocation,
@@ -94,24 +97,35 @@ impl fmt::Display for GraphError {
             Self::Client => "could not configure the Microsoft Graph client",
             Self::InvalidToken => "invalid Microsoft Graph access token",
             Self::TokenUnavailable => "could not obtain a Microsoft Graph access token",
-            Self::Timeout => "OneDrive request timed out",
-            Self::Transport => "OneDrive transport failed",
-            Self::Status(status) => return write!(f, "OneDrive returned HTTP {}", status.as_u16()),
+            Self::Timeout => "Microsoft Graph request timed out",
+            Self::Transport => "Microsoft Graph transport failed",
+            Self::Status(status) => {
+                return write!(f, "Microsoft Graph returned HTTP {}", status.as_u16())
+            }
             Self::InvalidNextLink => "invalid Microsoft Graph listing continuation",
             Self::InvalidItem => "invalid Microsoft Graph drive item",
+            Self::EmptySiteSearch => "Microsoft Graph site search requires a search term",
+            Self::InvalidSite => "invalid Microsoft Graph SharePoint site",
+            Self::InvalidLibrary => "invalid Microsoft Graph document library",
             Self::JsonTooLarge => "Microsoft Graph JSON response exceeded the size limit",
             Self::InvalidJson => "invalid Microsoft Graph JSON response",
-            Self::InvalidDownloadLocation => "invalid OneDrive download location",
+            Self::InvalidDownloadLocation => "invalid Microsoft Graph download location",
             Self::DownloadStatus(status) => {
-                return write!(f, "OneDrive download returned HTTP {}", status.as_u16())
+                return write!(
+                    f,
+                    "Microsoft Graph file download returned HTTP {}",
+                    status.as_u16()
+                )
             }
-            Self::InvalidRange => "invalid OneDrive byte range",
-            Self::InvalidDownload => "invalid OneDrive download response",
-            Self::InvalidUploadLocation => "invalid OneDrive upload session location",
-            Self::InvalidUploadResponse => "invalid OneDrive upload session response",
-            Self::UploadLength => "OneDrive upload source does not match its declared length",
-            Self::UploadSource => "could not read OneDrive upload source",
-            Self::UploadMemory => "OneDrive upload fragment exceeds the memory budget",
+            Self::InvalidRange => "invalid Microsoft Graph byte range",
+            Self::InvalidDownload => "invalid Microsoft Graph download response",
+            Self::InvalidUploadLocation => "invalid Microsoft Graph upload session location",
+            Self::InvalidUploadResponse => "invalid Microsoft Graph upload session response",
+            Self::UploadLength => {
+                "Microsoft Graph upload source does not match its declared length"
+            }
+            Self::UploadSource => "could not read Microsoft Graph upload source",
+            Self::UploadMemory => "Microsoft Graph upload fragment exceeds the memory budget",
         })
     }
 }
@@ -202,20 +216,97 @@ impl GraphClient {
         Ok(item)
     }
 
-    async fn children(&self, id: &str, cursor: Option<&str>) -> Result<DrivePage, GraphError> {
+    /// Fetch one page of SharePoint sites. `search` is used only on the first page;
+    /// pass the returned `next_link` unchanged to continue that search.
+    /// The least-privileged delegated scope is `Sites.Read.All`; personal Microsoft accounts
+    /// are unsupported.
+    pub async fn search_sites(
+        &self,
+        search: &str,
+        cursor: Option<&str>,
+    ) -> Result<GraphPage<SharePointSite>, GraphError> {
+        if cursor.is_none() && search.trim().is_empty() {
+            return Err(GraphError::EmptySiteSearch);
+        }
+        self.collection(
+            &["sites"],
+            cursor,
+            Some(("search", search)),
+            |site: &SharePointSite| {
+                validate_site_id(&site.id)?;
+                if !valid_display_name(&site.name) || !valid_site_web_url(&site.web_url) {
+                    return Err(GraphError::InvalidSite);
+                }
+                Ok(())
+            },
+        )
+        .await
+    }
+
+    /// Fetch one page of document libraries in the specified site. Continue with the same
+    /// site ID and the returned `next_link`. The least-privileged delegated scope is `Files.Read`.
+    pub async fn list_site_drives(
+        &self,
+        site_id: &str,
+        cursor: Option<&str>,
+    ) -> Result<GraphPage<DocumentLibrary>, GraphError> {
+        validate_site_id(site_id)?;
+        self.collection(
+            &["sites", site_id, "drives"],
+            cursor,
+            None,
+            |library: &DocumentLibrary| {
+                if validate_id(&library.id).is_err()
+                    || library.id.contains(':')
+                    || !valid_display_name(&library.name)
+                {
+                    return Err(GraphError::InvalidLibrary);
+                }
+                Ok(())
+            },
+        )
+        .await
+    }
+
+    async fn children(
+        &self,
+        id: &str,
+        cursor: Option<&str>,
+    ) -> Result<GraphPage<DriveItem>, GraphError> {
+        if cursor.is_none() {
+            validate_id(id)?;
+        }
+        self.collection(
+            &["me", "drive", "items", id, "children"],
+            cursor,
+            Some(("$select", LIST_FIELDS)),
+            DriveItem::validate,
+        )
+        .await
+    }
+
+    async fn collection<T: DeserializeOwned>(
+        &self,
+        route: &[&str],
+        cursor: Option<&str>,
+        query: Option<(&str, &str)>,
+        validate: impl Fn(&T) -> Result<(), GraphError>,
+    ) -> Result<GraphPage<T>, GraphError> {
         let url = if let Some(link) = cursor {
-            self.children_link(id, link)?
+            self.next_link(link, route)?
         } else {
-            let mut url = self.item_url(id, Some("children"))?;
-            url.query_pairs_mut().append_pair("$select", LIST_FIELDS);
+            let mut url = self.endpoint(route);
+            if let Some((key, value)) = query {
+                url.query_pairs_mut().append_pair(key, value);
+            }
             url
         };
-        let page: DrivePage = self.json(url).await?;
+        let page: GraphPage<T> = self.json(url).await?;
         for item in &page.items {
-            item.validate()?;
+            validate(item)?;
         }
         if let Some(link) = &page.next_link {
-            self.children_link(id, link)?;
+            self.next_link(link, route)?;
         }
         Ok(page)
     }
@@ -243,24 +334,22 @@ impl GraphClient {
         Ok(url)
     }
 
-    fn children_link(&self, id: &str, link: &str) -> Result<Url, GraphError> {
-        let url = self.next_link(link)?;
-        if !children_path_matches(url.path(), id) {
-            return Err(GraphError::InvalidNextLink);
-        }
-        Ok(url)
-    }
-
-    fn next_link(&self, link: &str) -> Result<Url, GraphError> {
+    fn next_link(&self, link: &str, route: &[&str]) -> Result<Url, GraphError> {
         let url = absolute_url(link).ok_or(GraphError::InvalidNextLink)?;
-        // Do not normalize or reconstruct opaque server continuations. Disallow encoded
-        // routing delimiters, dot segments and control characters in their paths.
+        // Compare the decoded path segments to the expected v1.0 route, but send the
+        // original URL so opaque continuation parameters are not rewritten.
         if url.as_str() != link
             || url.origin() != self.base.origin()
             || !url
                 .path()
                 .strip_prefix(self.base.path())
-                .is_some_and(continuation_path)
+                .is_some_and(|path| {
+                    let mut parts = path.split('/');
+                    route.iter().all(|expected| {
+                        parts.next().and_then(decode_path_segment).as_deref()
+                            == Some(expected.as_bytes())
+                    }) && parts.next().is_none()
+                })
         {
             return Err(GraphError::InvalidNextLink);
         }
@@ -367,33 +456,6 @@ fn hex_byte(part: &str) -> Option<u8> {
         .flatten()
 }
 
-fn continuation_path(path: &str) -> bool {
-    !path.is_empty()
-        && path
-            .split('/')
-            .all(|segment| decode_path_segment(segment).is_some())
-}
-
-fn children_path_matches(path: &str, id: &str) -> bool {
-    let Some(path) = path.strip_prefix('/') else {
-        return false;
-    };
-    let Some(segments) = path
-        .split('/')
-        .map(decode_path_segment)
-        .collect::<Option<Vec<_>>>()
-    else {
-        return false;
-    };
-    segments.len() == 6
-        && segments[0] == b"v1.0"
-        && segments[1] == b"me"
-        && segments[2] == b"drive"
-        && segments[3] == b"items"
-        && segments[4] == id.as_bytes()
-        && segments[5] == b"children"
-}
-
 fn decode_path_segment(segment: &str) -> Option<Vec<u8>> {
     if segment.is_empty() {
         return None;
@@ -435,12 +497,70 @@ fn validate_id(id: &str) -> Result<(), GraphError> {
     Ok(())
 }
 
+fn validate_site_id(id: &str) -> Result<(), GraphError> {
+    // Graph identifies a site by hostname, site collection GUID, and site GUID.
+    // Do not accept the root alias or hostname/path-addressing forms as selected site IDs.
+    fn guid(value: &str) -> bool {
+        value.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+            && value.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+    }
+
+    let mut parts = id.split(',');
+    let hostname = parts.next().is_some_and(|hostname| {
+        hostname.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    });
+    if hostname
+        && parts.next().is_some_and(guid)
+        && parts.next().is_some_and(guid)
+        && parts.next().is_none()
+    {
+        Ok(())
+    } else {
+        Err(GraphError::InvalidSite)
+    }
+}
+
+fn valid_display_name(name: &str) -> bool {
+    !name.trim().is_empty() && !name.chars().any(char::is_control)
+}
+
+fn valid_site_web_url(raw: &str) -> bool {
+    absolute_url(raw).is_some_and(|url| url.scheme() == "https" && url.host_str().is_some())
+}
+
+/// One size-limited Graph response page. No additional pages are fetched automatically.
 #[derive(Deserialize)]
-struct DrivePage {
+pub struct GraphPage<T> {
     #[serde(rename = "value")]
-    items: Vec<DriveItem>,
+    pub items: Vec<T>,
+    /// Opaque continuation for this operation. Pass it back unchanged; do not log it.
     #[serde(rename = "@odata.nextLink")]
-    next_link: Option<String>,
+    pub next_link: Option<String>,
+}
+
+/// A SharePoint site returned by Graph search.
+#[derive(Deserialize)]
+pub struct SharePointSite {
+    pub id: String,
+    /// The site's Graph `name`, used as its display name in the picker.
+    pub name: String,
+    /// HTTPS site URL for distinguishing search results with the same name.
+    #[serde(rename = "webUrl")]
+    pub web_url: String,
+}
+
+/// A document library (Graph drive) in a SharePoint site.
+#[derive(Deserialize)]
+pub struct DocumentLibrary {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Deserialize)]
