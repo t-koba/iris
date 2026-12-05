@@ -101,7 +101,7 @@ async fn sharepoint_authorization_and_token_endpoints_use_organizations() {
 }
 
 #[tokio::test]
-async fn rejects_wrong_state_then_exchanges_code_with_the_exact_redirect_and_scope() {
+async fn validates_callback_and_graph_grants_during_code_exchange() {
     let (inner, endpoint) = token_fixture(OAuthLimits::default()).await;
     let one_drive = OneDriveOAuth {
         inner: inner.clone(),
@@ -117,8 +117,8 @@ async fn rejects_wrong_state_then_exchanges_code_with_the_exact_redirect_and_sco
         (
             one_drive.begin().await.unwrap(),
             EXPECTED_SCOPE,
-            Some("Files.ReadWrite User.Read"),
-            false,
+            Some("Files.ReadWrite Sites.Read.All User.Read"),
+            true,
         ),
         (
             sharepoint.begin().await.unwrap(),
@@ -252,7 +252,10 @@ async fn refresh_uses_the_rotated_token_and_retains_it_when_omitted() {
     let (oauth, endpoint) = fixture(OAuthLimits::default()).await;
     let mut token = REFRESH.to_owned();
     for (scope, rotation) in [
-        (Some("offline_access Files.ReadWrite"), Some("rotated")),
+        (
+            Some("offline_access Files.ReadWrite https://graph.microsoft.com/Sites.Read.All"),
+            Some("rotated"),
+        ),
         (None, None),
     ] {
         let (result, ()) = bounded(oauth.refresh(&token), async {
@@ -289,26 +292,31 @@ async fn token_status_redirect_invalid_json_and_size_failures_are_sanitized() {
 }
 
 #[tokio::test]
-async fn refuses_unrequested_or_missing_graph_permissions_in_returned_scope() {
+async fn refuses_missing_malformed_or_wrong_resource_graph_permissions() {
     let (oauth, endpoint) = fixture(OAuthLimits::default()).await;
     for scope in [
         "",
         "offline_access",
         "Files.Read",
         "Files.ReadWrite.All",
-        "Files.ReadWrite Sites.Read.All",
         "files.readwrite",
         "https://example.invalid/Files.ReadWrite",
         "Files.ReadWrite Files.ReadWrite",
+        "Files.ReadWrite User.Read User.Read",
         " Files.ReadWrite",
-        &format!("Files.ReadWrite {MARKER}"),
+        "Files.ReadWrite https://example.invalid/Sites.Read.All",
+        "Files.ReadWrite api://other-app/User.Read",
+        &format!("Files.ReadWrite {MARKER}/invalid"),
     ] {
         let (result, ()) = bounded(oauth.refresh(REFRESH), async {
             let socket = refresh_request(&endpoint, REFRESH, EXPECTED_SCOPE).await;
             reply_with_grant(socket, Some(scope), None).await;
         })
         .await;
-        check_error(result.err().unwrap(), OAuthErrorKind::ScopeMismatch);
+        let error = result
+            .err()
+            .unwrap_or_else(|| panic!("accepted invalid scope {scope:?}"));
+        check_error(error, OAuthErrorKind::ScopeMismatch);
     }
 }
 

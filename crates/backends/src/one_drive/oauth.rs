@@ -10,6 +10,7 @@
 
 use crate::desktop_oauth::{DesktopOAuth, PendingCallback, RedirectHost};
 use reqwest::{Client, ClientBuilder, Url};
+use std::collections::HashSet;
 use std::fmt;
 
 pub use crate::desktop_oauth::{OAuthError as OAuthErrorKind, OAuthLimits, Tokens as OAuthTokens};
@@ -139,7 +140,7 @@ struct Profile {
 }
 
 enum ScopePolicy {
-    ExactIfPresent,
+    GraphSupersetIfPresent,
     ExplicitGraphSuperset,
 }
 
@@ -147,7 +148,7 @@ const ONEDRIVE: Profile = Profile {
     authorization_url: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
     token_url: "https://login.microsoftonline.com/common/oauth2/v2.0/token",
     scopes: "Files.ReadWrite offline_access",
-    scope_policy: ScopePolicy::ExactIfPresent,
+    scope_policy: ScopePolicy::GraphSupersetIfPresent,
 };
 
 const SHAREPOINT: Profile = Profile {
@@ -221,8 +222,8 @@ fn build_client(
 
 const GRAPH_SCOPE_PREFIX: &str = "https://graph.microsoft.com/";
 
-// The shared decoder calls the validator only when `scope` is present. SharePoint requires
-// explicit confirmation of both Graph permissions; OneDrive retains its omitted-scope behavior.
+// The shared decoder calls the validator only when `scope` is present. Both profiles accept
+// syntactically valid Graph permission supersets; SharePoint requires an explicit scope response.
 struct ScopeCheck<'a> {
     profile: &'a Profile,
     saw_scope: bool,
@@ -238,28 +239,31 @@ impl<'a> ScopeCheck<'a> {
 
     fn accepts(&mut self, scope: &str) -> bool {
         self.saw_scope = true;
-        let mut matched = 0;
+        let words = scope.split(' ').collect::<Vec<_>>();
+        if words.iter().any(|word| word.is_empty())
+            || words.iter().copied().collect::<HashSet<_>>().len() != words.len()
+        {
+            return false;
+        }
+
         for requested in self.profile.scopes.split(' ') {
             // Graph permissions may be resource-qualified. offline_access is not a Graph
             // permission and may be absent even when the provider returns a refresh token.
             let offline = requested == "offline_access";
-            match scope
-                .split(' ')
+            match words
+                .iter()
                 .filter(|word| {
-                    *word == requested
+                    **word == requested
                         || (!offline && word.strip_prefix(GRAPH_SCOPE_PREFIX) == Some(requested))
                 })
                 .count()
             {
-                1 => matched += 1,
+                1 => (),
                 0 if offline => (),
                 _ => return false,
             }
         }
-        match self.profile.scope_policy {
-            ScopePolicy::ExactIfPresent => matched == scope.split(' ').count(),
-            ScopePolicy::ExplicitGraphSuperset => scope.split(' ').all(is_sharepoint_scope),
-        }
+        words.iter().all(|word| is_graph_scope(word))
     }
 
     fn finish(self, tokens: OAuthTokens) -> Result<OAuthTokens, OAuthError> {
@@ -274,7 +278,7 @@ impl<'a> ScopeCheck<'a> {
     }
 }
 
-fn is_sharepoint_scope(word: &str) -> bool {
+fn is_graph_scope(word: &str) -> bool {
     let name = word.strip_prefix(GRAPH_SCOPE_PREFIX).unwrap_or(word);
     if name == "offline_access" {
         return word == name;
