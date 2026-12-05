@@ -158,6 +158,7 @@ fn encode_resized_image(
         height: h,
         source: ThumbnailSource::FullDecode,
         duration_secs: None,
+        page_count: None,
     })
 }
 
@@ -375,6 +376,7 @@ mod macos_imageio {
                 height: h as u32,
                 source: ThumbnailSource::FullDecode,
                 duration_secs: None,
+                page_count: None,
             })
         }
     }
@@ -732,6 +734,7 @@ mod windows_wic {
                 height: scaled_h,
                 source: ThumbnailSource::FullDecode,
                 duration_secs: None,
+                page_count: None,
             })
         }
     }

@@ -122,7 +122,8 @@ mod platform {
 
     pub fn render_first_page(file_path: &Path, max_dimension: u32) -> Option<ThumbnailResult> {
         let doc = PdfDoc::open(file_path)?;
-        if doc.num_pages() == 0 {
+        let num_pages = doc.num_pages();
+        if num_pages == 0 {
             return None;
         }
 
@@ -198,7 +199,6 @@ mod platform {
                 .write_to(&mut jpeg_buf, image::ImageFormat::Jpeg)
                 .ok()?;
 
-            let num_pages = doc.num_pages();
             debug!(
                 "rendered PDF first page {}x{} ({} pages) from {:?} via CoreGraphics",
                 render_w, render_h, num_pages, file_path
@@ -211,18 +211,19 @@ mod platform {
                 height: render_h as u32,
                 source: ThumbnailSource::FullDecode,
                 duration_secs: None,
+                page_count: u32::try_from(num_pages).ok(),
             })
         }
     }
 
     pub fn page_count(file_path: &Path) -> Option<u32> {
         let doc = PdfDoc::open(file_path)?;
-        Some(doc.num_pages() as u32)
+        u32::try_from(doc.num_pages()).ok()
     }
 }
 
 #[cfg(all(feature = "pdf", not(target_os = "macos")))]
-pub(crate) use platform::render_first_page_from_reader;
+pub(crate) use platform::{page_count_from_reader, render_first_page_from_reader};
 
 #[cfg(all(feature = "pdf", not(target_os = "macos")))]
 mod platform {
@@ -355,6 +356,11 @@ mod platform {
         render_document_first_page(&document, file_path, max_dimension)
     }
 
+    pub(crate) fn page_count_from_reader(reader: RemoteRangeReader) -> Option<u32> {
+        let document = pdfium()?.load_pdf_from_reader(reader, None).ok()?;
+        document_page_count(&document)
+    }
+
     fn render_document_first_page(
         document: &PdfDocument<'_>,
         file_path: &Path,
@@ -400,11 +406,16 @@ mod platform {
             height: rgb.height(),
             source: ThumbnailSource::FullDecode,
             duration_secs: None,
+            page_count: document_page_count(document),
         })
     }
 
     pub fn page_count(file_path: &Path) -> Option<u32> {
         let document = pdfium()?.load_pdf_from_file(file_path, None).ok()?;
+        document_page_count(&document)
+    }
+
+    fn document_page_count(document: &PdfDocument<'_>) -> Option<u32> {
         u32::try_from(document.pages().len()).ok()
     }
 
@@ -414,7 +425,7 @@ mod platform {
         use std::path::{Path, PathBuf};
 
         #[tokio::test]
-        async fn remote_pdfium_renders_without_downloading_unused_data_and_reports_range_errors() {
+        async fn remote_pdfium_renders_and_counts_without_downloading_unused_data() {
             use crate::pipeline::{SourceSize, ThumbnailPipeline};
             use crate::test_fixtures::{object, MemoryBackend};
             use iris_core_domain::types::{error::BackendError, thumbnail::ThumbnailHint};
@@ -457,32 +468,56 @@ mod platform {
             )
             .unwrap();
 
-            for range_read_error in [None, Some("injected range failure")] {
+            for (count_only, range_read_error) in [
+                (false, None),
+                (true, None),
+                (false, Some("injected range failure")),
+                (true, Some("injected range failure")),
+            ] {
                 let backend = Arc::new(MemoryBackend {
                     bytes: pdf.clone(),
                     range_read_error,
                     ..MemoryBackend::default()
                 });
-                let result = ThumbnailPipeline::generate(
-                    backend.clone(),
-                    &object("sample.pdf"),
-                    SourceSize::Current(Some(pdf.len() as u64)),
-                    &ThumbnailHint {
-                        max_dimension: 64,
-                        preferred_formats: vec![super::ImageFormat::Jpeg],
-                    },
-                    None,
-                    &CancellationToken::new(),
-                )
-                .await;
+                let object = object("sample.pdf");
+                let token = CancellationToken::new();
+                let result = if count_only {
+                    ThumbnailPipeline::extract_pdf_page_count(
+                        backend.clone(),
+                        &object,
+                        SourceSize::Cached,
+                        &token,
+                    )
+                    .await
+                } else {
+                    ThumbnailPipeline::generate(
+                        backend.clone(),
+                        &object,
+                        SourceSize::Current(Some(pdf.len() as u64)),
+                        &ThumbnailHint {
+                            max_dimension: 64,
+                            preferred_formats: vec![super::ImageFormat::Jpeg],
+                        },
+                        None,
+                        &token,
+                    )
+                    .await
+                    .map(|thumbnail| {
+                        assert_eq!((thumbnail.width, thumbnail.height), (64, 32));
+                        thumbnail.page_count
+                    })
+                };
                 if let Some(expected) = range_read_error {
                     assert!(matches!(result, Err(BackendError::Internal(error))
                         if error.to_string().contains(expected)));
                 } else {
-                    let thumbnail = result.expect("render first remote PDF page");
-                    assert_eq!((thumbnail.width, thumbnail.height), (64, 32));
+                    assert_eq!(result.unwrap(), Some(1));
                     assert!(backend.bytes_read.load(Ordering::Relaxed) < pdf.len());
                 }
+                assert_eq!(
+                    backend.stat_calls.load(Ordering::Relaxed),
+                    usize::from(count_only)
+                );
                 let reads = backend.reads.lock().unwrap();
                 assert!(!reads.is_empty());
                 assert!(reads.iter().all(|range| range

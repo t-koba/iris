@@ -33,4 +33,6 @@ pub struct ThumbnailResult {
     pub source: ThumbnailSource,
     /// Duration of the source video in whole seconds, when known.
     pub duration_secs: Option<u64>,
+    /// Number of pages in the source PDF, when known.
+    pub page_count: Option<u32>,
 }

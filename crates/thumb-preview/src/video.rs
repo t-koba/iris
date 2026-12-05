@@ -258,6 +258,7 @@ fn extract_keyframe(mut ictx: Input, max_dimension: u32) -> Option<ThumbnailResu
                 height: actual_h as u32,
                 source: ThumbnailSource::PartialDecode,
                 duration_secs: None,
+                page_count: None,
             });
         }
     }

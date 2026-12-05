@@ -301,6 +301,7 @@ mod tests {
             height: rgb.height(),
             source: iris_core_domain::types::thumbnail::ThumbnailSource::FullDecode,
             duration_secs: None,
+            page_count: None,
         }
     }
 

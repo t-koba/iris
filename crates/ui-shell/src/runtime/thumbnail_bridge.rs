@@ -220,6 +220,51 @@ impl AppRuntime {
         .flatten()
     }
 
+    /// Reads PDF page count from local input or remote ranges, never a full download.
+    pub async fn extract_pdf_page_count(
+        &self,
+        object: &ObjectRef,
+        cancel_token: &CancellationToken,
+    ) -> Option<u32> {
+        if cancel_token.is_cancelled() || !iris_thumb_preview::pdf::supports_pdf_thumbnails() {
+            return None;
+        }
+        object.ensure_operable().ok()?;
+        let path = Path::new(&object.display_path);
+        let resolved = self.resolve_backend(path);
+        if resolved.backend_id != object.key.backend_id {
+            return None;
+        }
+        if resolved.kind == VolumeKind::Local {
+            let path = path.to_path_buf();
+            return tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => None,
+                result = tokio::task::spawn_blocking(move || iris_thumb_preview::pdf::pdf_page_count(&path)) => {
+                    result.ok().flatten()
+                }
+            };
+        }
+        if cfg!(target_os = "macos") || !resolved.adapter.capabilities().can_range_read {
+            return None;
+        }
+        let (_, source_size) = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return None,
+            result = self.load_source_metadata(object, &resolved, None) => result.ok()?,
+        };
+        let source = self.source_object_ref(object, &resolved).ok()?;
+        ThumbnailPipeline::extract_pdf_page_count(
+            resolved.adapter,
+            &source,
+            source_size,
+            cancel_token,
+        )
+        .await
+        .ok()
+        .flatten()
+    }
+
     async fn load_source_metadata(
         &self,
         object: &ObjectRef,
@@ -539,6 +584,7 @@ fn thumbnail_result_from_cached_bytes(
             height: info.height,
             source: ThumbnailSource::Cached,
             duration_secs: None,
+            page_count: None,
         });
     }
 
@@ -556,6 +602,7 @@ fn thumbnail_result_from_cached_bytes(
         height: decoded.height(),
         source: ThumbnailSource::Cached,
         duration_secs: None,
+        page_count: None,
     })
 }
 

@@ -176,6 +176,7 @@ impl ThumbnailPipeline {
                             height,
                             source: ThumbnailSource::OriginalEncoded,
                             duration_secs: None,
+                            page_count: None,
                         });
                     }
                 }
@@ -331,6 +332,36 @@ impl ThumbnailPipeline {
                 operation: "thumbnail for unknown file type",
             }),
         }
+    }
+
+    /// Probes remote PDF page count using only bounded range reads, with no download fallback.
+    #[cfg(all(feature = "pdf", not(target_os = "macos")))]
+    pub async fn extract_pdf_page_count(
+        backend: Arc<dyn BackendAdapter>,
+        object: &ObjectRef,
+        source_size: SourceSize,
+        cancel_token: &CancellationToken,
+    ) -> Result<Option<u32>, BackendError> {
+        ensure_not_cancelled(cancel_token)?;
+        let Some(len) =
+            current_range_size(backend.as_ref(), object, source_size, cancel_token).await?
+        else {
+            return Ok(None);
+        };
+        with_remote_range_reader(backend, object, len, cancel_token, |reader, _, _| {
+            pdf::page_count_from_reader(reader)
+        })
+        .await
+    }
+
+    #[cfg(any(not(feature = "pdf"), target_os = "macos"))]
+    pub async fn extract_pdf_page_count(
+        _backend: Arc<dyn BackendAdapter>,
+        _object: &ObjectRef,
+        _source_size: SourceSize,
+        _cancel_token: &CancellationToken,
+    ) -> Result<Option<u32>, BackendError> {
+        Ok(None)
     }
 
     /// Probes remote video duration using only bounded range reads, with no download fallback.

@@ -614,6 +614,7 @@ impl BackendAdapter for PCloudAdapter {
             height: dim,
             source: ThumbnailSource::DirectApi,
             duration_secs: None,
+            page_count: None,
         })
     }
 

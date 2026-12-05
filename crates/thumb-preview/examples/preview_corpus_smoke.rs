@@ -722,6 +722,7 @@ mod tests {
             height: 2,
             source: ThumbnailSource::PartialDecode,
             duration_secs: None,
+            page_count: None,
         }
     }
 

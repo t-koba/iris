@@ -261,6 +261,41 @@ async fn load_video_preview(
     })
 }
 
+async fn load_pdf_preview(
+    runtime: &AppRuntime,
+    object: &ObjectRef,
+    mode: PreviewLoadMode,
+    cached_thumbnail: Option<iced_image::Handle>,
+) -> Option<PreviewData> {
+    let (thumbnail, mut page_count, probe_count) = match (mode.wants_visual, cached_thumbnail) {
+        (false, _) => (None, None, mode.wants_metadata),
+        (true, Some(handle)) => (Some(handle), None, true),
+        (true, None) => match load_preview_thumbnail(runtime, object, MediaFormat::Pdf).await {
+            Some(result) => (
+                Some(iced_image::Handle::from_bytes(result.data)),
+                result.page_count,
+                matches!(
+                    result.source,
+                    ThumbnailSource::DirectApi | ThumbnailSource::Cached
+                ),
+            ),
+            None => (None, None, mode.wants_metadata),
+        },
+    };
+    if probe_count && page_count.is_none() {
+        let token = CancellationToken::new();
+        let _cancel_on_drop = token.clone().drop_guard();
+        page_count = runtime.extract_pdf_page_count(object, &token).await;
+    }
+    if thumbnail.is_none() && page_count.is_none() {
+        return None;
+    }
+    Some(PreviewData::Pdf {
+        thumbnail,
+        page_count,
+    })
+}
+
 async fn load_preview_data<F>(
     object_ref: ObjectRef,
     mode: PreviewLoadMode,
@@ -318,32 +353,7 @@ where
     }
 
     if format == Some(MediaFormat::Pdf) {
-        let thumbnail = if mode.wants_visual {
-            load_preview_thumbnail(app_runtime(), &object_ref, MediaFormat::Pdf)
-                .await
-                .map(|result| iced_image::Handle::from_bytes(result.data))
-        } else {
-            None
-        };
-        let page_count = if mode.wants_metadata && object_ref.key.backend_id.0.starts_with("local")
-        {
-            let p = PathBuf::from(&path);
-            tokio::task::spawn_blocking(move || iris_thumb_preview::pdf::pdf_page_count(&p))
-                .await
-                .ok()
-                .flatten()
-        } else {
-            None
-        };
-
-        if thumbnail.is_none() && page_count.is_none() {
-            return None;
-        }
-
-        return Some(PreviewData::Pdf {
-            thumbnail,
-            page_count,
-        });
+        return load_pdf_preview(app_runtime(), &object_ref, mode, cached_thumbnail).await;
     }
 
     if format == Some(MediaFormat::Video) {
@@ -512,6 +522,59 @@ mod tests {
             preview,
             Some(PreviewData::Video { thumbnail: Some(handle), duration_secs: Some(2) })
                 if handle == cached
+        ));
+    }
+
+    #[cfg(feature = "pdf")]
+    #[tokio::test]
+    async fn cached_pdf_handle_is_reused_and_missing_page_count_is_probed() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sample.pdf");
+        std::fs::write(
+            &path,
+            concat!(
+                "%PDF-1.4\n",
+                "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+                "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+                "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Resources << >> >>\nendobj\n",
+                "xref\n",
+                "0 4\n",
+                "0000000000 65535 f\x20\n",
+                "0000000009 00000 n\x20\n",
+                "0000000058 00000 n\x20\n",
+                "0000000115 00000 n\x20\n",
+                "trailer\n",
+                "<< /Size 4 /Root 1 0 R >>\n",
+                "startxref\n",
+                "202\n",
+                "%%EOF\n",
+            ),
+        )
+        .unwrap();
+        let expected_count = iris_thumb_preview::pdf::pdf_page_count(&path);
+        // Linux and Windows may run unit tests without the optional PDFium runtime.
+        if cfg!(target_os = "macos") || iris_thumb_preview::pdf::loaded_pdfium_library().is_some() {
+            assert_eq!(expected_count, Some(1));
+        }
+
+        let runtime = app_runtime();
+        let mut object = runtime.object_ref_for_drop_path(&path).unwrap();
+        object.display_path = path.to_str().unwrap().to_owned();
+        let cached = iced_image::Handle::from_rgba(1, 1, vec![1, 2, 3, 255]);
+        let preview = load_pdf_preview(
+            runtime,
+            &object,
+            PreviewLoadMode {
+                wants_visual: true,
+                wants_metadata: true,
+            },
+            Some(cached.clone()),
+        )
+        .await;
+        assert!(matches!(
+            preview,
+            Some(PreviewData::Pdf { thumbnail: Some(handle), page_count })
+                if handle == cached && page_count == expected_count
         ));
     }
 

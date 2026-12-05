@@ -413,6 +413,38 @@ async fn remote_pdf_downloads_if_ranges_or_size_are_unavailable() {
     }
 }
 
+#[cfg(feature = "pdf")]
+#[tokio::test]
+async fn remote_pdf_page_count_never_downloads_when_ranges_or_size_are_unavailable() {
+    for (disable_range_reads, source_size, expected_stats) in [
+        (true, SourceSize::Cached, 0),
+        (false, SourceSize::Unavailable, 0),
+        (false, SourceSize::Current(None), 0),
+        (
+            false,
+            SourceSize::Cached,
+            usize::from(cfg!(not(target_os = "macos"))),
+        ),
+    ] {
+        let backend = Arc::new(MemoryBackend {
+            disable_range_reads,
+            stat_size: Some(None),
+            ..MemoryBackend::default()
+        });
+        let page_count = ThumbnailPipeline::extract_pdf_page_count(
+            backend.clone(),
+            &object("sample.pdf"),
+            source_size,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page_count, None);
+        assert_eq!(backend.stat_calls.load(Ordering::Relaxed), expected_stats);
+        assert!(backend.reads.lock().unwrap().is_empty());
+    }
+}
+
 #[cfg(all(feature = "pdf", not(target_os = "macos")))]
 #[tokio::test]
 async fn remote_pdf_ranges_use_one_stat_and_the_current_length() {
