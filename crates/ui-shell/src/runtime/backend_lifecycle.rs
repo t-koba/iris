@@ -1,6 +1,7 @@
 pub(super) mod google_drive;
 pub(super) mod oauth;
 pub(super) mod one_drive;
+pub(super) mod sharepoint;
 
 use super::*;
 use iris_auth::credential_manager::WebDavSecret;
@@ -18,13 +19,19 @@ impl AppRuntime {
 
     pub(super) fn initialize_in(data_dir: &Path) -> Arc<Self> {
         let credentials = Arc::new(CredentialManager::new());
-        Self::initialize_with_oauth_stores(data_dir, credentials.clone(), credentials)
+        Self::initialize_with_oauth_stores(
+            data_dir,
+            credentials.clone(),
+            credentials.clone(),
+            credentials,
+        )
     }
 
     fn initialize_with_oauth_stores(
         data_dir: &Path,
         drive_secrets: Arc<dyn OAuthSecretStore<GoogleDriveSecret>>,
         one_drive_secrets: Arc<dyn OAuthSecretStore<OneDriveSecret>>,
+        sharepoint_secrets: Arc<dyn OAuthSecretStore<SharePointSecret>>,
     ) -> Arc<Self> {
         let event_bus = Arc::new(EventBus::new(1024));
         let mut registry = BackendRegistry::new();
@@ -79,6 +86,7 @@ impl AppRuntime {
             cloud_accounts_lock: tokio::sync::Mutex::new(()),
             drive_secrets,
             one_drive_secrets,
+            sharepoint_secrets,
             job_store,
             job_manager,
             drive_overwrites: drive_overwrite::DriveOverwrites::default(),
@@ -335,6 +343,12 @@ impl AppRuntime {
                         .one_drive_secrets
                         .delete(&account.backend_id)
                         .map_err(|_| "could not delete the OneDrive secret".into());
+                }
+                CloudAccountConfig::SharePoint(account) => {
+                    return self
+                        .sharepoint_secrets
+                        .delete(&account.backend_id)
+                        .map_err(|_| "could not delete the SharePoint secret".into());
                 }
                 CloudAccountConfig::PCloud {
                     backend_id,
@@ -621,6 +635,10 @@ impl AppRuntime {
                 .map_err(|error| error.to_string()),
             CloudAccountConfig::OneDrive(account) => self
                 .restore_one_drive_account(account)
+                .await
+                .map_err(|error| error.to_string()),
+            CloudAccountConfig::SharePoint(account) => self
+                .restore_sharepoint_account(account)
                 .await
                 .map_err(|error| error.to_string()),
             CloudAccountConfig::S3 {

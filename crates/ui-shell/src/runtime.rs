@@ -18,6 +18,7 @@ mod transfer_verify;
 use backend_lifecycle::google_drive::DriveAccount;
 use backend_lifecycle::oauth::{OAuthSecretStore, TokenRevoker};
 use backend_lifecycle::one_drive::OneDriveAccount;
+use backend_lifecycle::sharepoint::SharePointAccount;
 pub(crate) use fileops_dispatch::local_list_entry;
 pub use fileops_dispatch::CreatedFolder;
 pub use thumbnail_bridge::ThumbnailGenerationError;
@@ -30,7 +31,7 @@ use crate::input::dnd::DndOperation;
 use crate::state::{CacheEncryptionPolicy, PendingFileItem};
 use dnd::forced_dnd_operation;
 use iris_auth::credential_manager::{
-    CredentialError, CredentialManager, GoogleDriveSecret, OneDriveSecret,
+    CredentialError, CredentialManager, GoogleDriveSecret, OneDriveSecret, SharePointSecret,
 };
 use iris_auth::token::TokenSet;
 use iris_backends::localfs::adapter::LocalFsAdapter;
@@ -210,6 +211,12 @@ impl Drop for DirectorySnapshotWrite {
 enum OAuthClient {
     GoogleDrive(String, iris_backends::google_drive::oauth::DriveScope),
     OneDrive(String),
+    SharePoint {
+        client_id: String,
+        site_id: String,
+        drive_id: String,
+        library_name: String,
+    },
 }
 
 #[derive(Clone)]
@@ -281,6 +288,8 @@ enum CloudAccountConfig {
     GoogleDrive(DriveAccount),
     #[serde(rename = "onedrive")]
     OneDrive(OneDriveAccount),
+    #[serde(rename = "sharepoint")]
+    SharePoint(SharePointAccount),
     PCloud {
         backend_id: String,
         display_name: String,
@@ -325,6 +334,7 @@ pub struct AppRuntime {
     cloud_accounts_path: PathBuf,
     drive_secrets: Arc<dyn OAuthSecretStore<GoogleDriveSecret>>,
     one_drive_secrets: Arc<dyn OAuthSecretStore<OneDriveSecret>>,
+    sharepoint_secrets: Arc<dyn OAuthSecretStore<SharePointSecret>>,
     cloud_accounts_lock: tokio::sync::Mutex<()>,
     job_store: Arc<JobStore>,
     job_manager: Arc<JobManager>,
@@ -880,10 +890,12 @@ fn cloud_account_backend_id(config: &CloudAccountConfig) -> &str {
         | CloudAccountConfig::WebDav { backend_id, .. } => backend_id,
         CloudAccountConfig::GoogleDrive(account) => &account.backend_id,
         CloudAccountConfig::OneDrive(account) => &account.backend_id,
+        CloudAccountConfig::SharePoint(account) => &account.backend_id,
     }
 }
 
 const ONE_DRIVE_PREFIX: &str = "onedrive:";
+const SHAREPOINT_PREFIX: &str = "sharepoint:";
 const GOOGLE_DRIVE_PREFIX: &str = "google-drive:";
 const SHARED_DRIVE_PREFIX: &str = "google-drive-shared:";
 
@@ -911,6 +923,7 @@ pub(crate) fn is_google_drive_backend_id(id: &BackendId) -> bool {
 fn is_cloud_backend_id(backend_id: &BackendId) -> bool {
     is_google_drive_backend_id(backend_id)
         || oauth_account_suffix(&backend_id.0, ONE_DRIVE_PREFIX).is_some()
+        || oauth_account_suffix(&backend_id.0, SHAREPOINT_PREFIX).is_some()
         || matches!(
             backend_id.0.split_once(':'),
             Some(("s3" | "pcloud" | "webdav", _))

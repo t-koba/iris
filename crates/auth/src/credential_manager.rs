@@ -1,7 +1,10 @@
 use crate::token::TokenSet;
+#[cfg(not(test))]
 use iris_platform_integration::credential_store::OsCredentialStore;
 use iris_platform_integration::error::PlatformError;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+#[cfg(test)]
+use tests::MemoryCredentialStore as OsCredentialStore;
 use thiserror::Error;
 
 const TOKEN_SERVICE_PREFIX: &str = "iris-fm";
@@ -9,6 +12,7 @@ const TOKEN_SERVICE_PREFIX: &str = "iris-fm";
 const WEBDAV_SERVICE: &str = "iris-webdav";
 const GOOGLE_DRIVE_SERVICE: &str = "iris-google-drive";
 const ONE_DRIVE_SERVICE: &str = "iris-onedrive";
+const SHAREPOINT_SERVICE: &str = "iris-sharepoint";
 
 /// A WebDAV username and password, with no public serialization or formatting.
 pub struct WebDavSecret(WebDavSecretFields);
@@ -55,17 +59,31 @@ impl GoogleDriveSecret {
 }
 
 /// A OneDrive refresh token, with no public serialization or formatting.
-pub struct OneDriveSecret(OneDriveSecretFields);
+pub struct OneDriveSecret(RefreshTokenFields);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct OneDriveSecretFields {
+struct RefreshTokenFields {
     refresh_token: String,
 }
 
 impl OneDriveSecret {
     pub fn new(refresh_token: String) -> Self {
-        Self(OneDriveSecretFields { refresh_token })
+        Self(RefreshTokenFields { refresh_token })
+    }
+
+    /// Consumes the secret to hand the refresh token to an authentication caller.
+    pub fn into_refresh_token(self) -> String {
+        self.0.refresh_token
+    }
+}
+
+/// A SharePoint refresh token, with no public serialization or formatting.
+pub struct SharePointSecret(RefreshTokenFields);
+
+impl SharePointSecret {
+    pub fn new(refresh_token: String) -> Self {
+        Self(RefreshTokenFields { refresh_token })
     }
 
     /// Consumes the secret to hand the refresh token to an authentication caller.
@@ -118,7 +136,11 @@ fn map_load_error(error: PlatformError, key: String) -> CredentialError {
 }
 
 fn map_oauth_secret_load_error(error: PlatformError, key: String) -> CredentialError {
-    // Do not expose diagnostics from the underlying store when loading OAuth secrets.
+    map_oauth_secret_error(error, key, "could not load credential")
+}
+
+fn map_oauth_secret_error(error: PlatformError, key: String, fallback: &str) -> CredentialError {
+    // Do not expose diagnostics from the underlying store when handling OAuth secrets.
     match error {
         PlatformError::CredentialNotFound { .. }
         | PlatformError::CredentialStoreInitializationFailed
@@ -127,7 +149,7 @@ fn map_oauth_secret_load_error(error: PlatformError, key: String) -> CredentialE
             message: "OS credential store is unavailable".into(),
         },
         _ => CredentialError::Platform(PlatformError::CredentialStoreOperation {
-            message: "could not load credential".into(),
+            message: fallback.into(),
         }),
     }
 }
@@ -174,7 +196,10 @@ impl Default for CredentialManager {
 impl CredentialManager {
     pub fn new() -> Self {
         Self {
+            #[cfg(not(test))]
             store: OsCredentialStore,
+            #[cfg(test)]
+            store: OsCredentialStore::default(),
         }
     }
 
@@ -241,32 +266,20 @@ impl CredentialManager {
         backend_id: &str,
         secret: &GoogleDriveSecret,
     ) -> Result<(), CredentialError> {
-        let value = serde_json::to_string(&secret.0)?;
-        self.store.store(
-            GOOGLE_DRIVE_SERVICE,
-            &escape_account_key(backend_id),
-            &value,
-        )?;
-        Ok(())
+        self.save_oauth_secret(GOOGLE_DRIVE_SERVICE, backend_id, &secret.0)
     }
 
     pub fn load_google_drive_secret(
         &self,
         backend_id: &str,
     ) -> Result<GoogleDriveSecret, CredentialError> {
-        let value = self
-            .store
-            .load(GOOGLE_DRIVE_SERVICE, &escape_account_key(backend_id))
-            .map_err(|error| map_oauth_secret_load_error(error, backend_id.to_owned()))?;
-        parse_saved(&value).map(GoogleDriveSecret)
+        self.load_oauth_secret(GOOGLE_DRIVE_SERVICE, backend_id)
+            .map(GoogleDriveSecret)
     }
 
     /// Removes a Google Drive secret. A missing entry is already deleted.
     pub fn delete_google_drive_secret(&self, backend_id: &str) -> Result<(), CredentialError> {
-        map_delete_result(
-            self.store
-                .delete(GOOGLE_DRIVE_SERVICE, &escape_account_key(backend_id)),
-        )
+        self.delete_oauth_secret(GOOGLE_DRIVE_SERVICE, backend_id)
     }
 
     pub fn save_one_drive_secret(
@@ -274,35 +287,134 @@ impl CredentialManager {
         backend_id: &str,
         secret: &OneDriveSecret,
     ) -> Result<(), CredentialError> {
-        let value = serde_json::to_string(&secret.0)?;
-        self.store
-            .store(ONE_DRIVE_SERVICE, &escape_account_key(backend_id), &value)?;
-        Ok(())
+        self.save_oauth_secret(ONE_DRIVE_SERVICE, backend_id, &secret.0)
     }
 
     pub fn load_one_drive_secret(
         &self,
         backend_id: &str,
     ) -> Result<OneDriveSecret, CredentialError> {
-        let value = self
-            .store
-            .load(ONE_DRIVE_SERVICE, &escape_account_key(backend_id))
-            .map_err(|error| map_oauth_secret_load_error(error, backend_id.to_owned()))?;
-        parse_saved(&value).map(OneDriveSecret)
+        self.load_oauth_secret(ONE_DRIVE_SERVICE, backend_id)
+            .map(OneDriveSecret)
     }
 
     /// Removes a OneDrive secret. A missing entry is already deleted.
     pub fn delete_one_drive_secret(&self, backend_id: &str) -> Result<(), CredentialError> {
-        map_delete_result(
-            self.store
-                .delete(ONE_DRIVE_SERVICE, &escape_account_key(backend_id)),
-        )
+        self.delete_oauth_secret(ONE_DRIVE_SERVICE, backend_id)
+    }
+
+    pub fn save_sharepoint_secret(
+        &self,
+        backend_id: &str,
+        secret: &SharePointSecret,
+    ) -> Result<(), CredentialError> {
+        let value = serde_json::to_string(&secret.0)?;
+        self.store
+            .store(SHAREPOINT_SERVICE, &escape_account_key(backend_id), &value)
+            .map_err(|error| {
+                map_oauth_secret_error(error, backend_id.to_owned(), "could not save credential")
+            })
+    }
+
+    pub fn load_sharepoint_secret(
+        &self,
+        backend_id: &str,
+    ) -> Result<SharePointSecret, CredentialError> {
+        self.load_oauth_secret(SHAREPOINT_SERVICE, backend_id)
+            .map(SharePointSecret)
+    }
+
+    /// Removes a SharePoint secret. A missing entry is already deleted.
+    pub fn delete_sharepoint_secret(&self, backend_id: &str) -> Result<(), CredentialError> {
+        match self
+            .store
+            .delete(SHAREPOINT_SERVICE, &escape_account_key(backend_id))
+        {
+            Ok(()) | Err(PlatformError::CredentialNotFound { .. }) => Ok(()),
+            Err(error) => Err(map_oauth_secret_error(
+                error,
+                backend_id.to_owned(),
+                "could not delete credential",
+            )),
+        }
+    }
+
+    fn save_oauth_secret(
+        &self,
+        service: &str,
+        backend_id: &str,
+        fields: &impl Serialize,
+    ) -> Result<(), CredentialError> {
+        let value = serde_json::to_string(fields)?;
+        self.store
+            .store(service, &escape_account_key(backend_id), &value)?;
+        Ok(())
+    }
+
+    fn load_oauth_secret<T: DeserializeOwned>(
+        &self,
+        service: &str,
+        backend_id: &str,
+    ) -> Result<T, CredentialError> {
+        let value = self
+            .store
+            .load(service, &escape_account_key(backend_id))
+            .map_err(|error| map_oauth_secret_load_error(error, backend_id.to_owned()))?;
+        parse_saved(&value)
+    }
+
+    fn delete_oauth_secret(&self, service: &str, backend_id: &str) -> Result<(), CredentialError> {
+        map_delete_result(self.store.delete(service, &escape_account_key(backend_id)))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::{collections::HashMap, sync::Mutex};
+
+    #[derive(Default)]
+    pub(super) struct MemoryCredentialStore(Mutex<HashMap<(String, String), String>>);
+
+    impl MemoryCredentialStore {
+        pub(super) fn store(
+            &self,
+            service: &str,
+            key: &str,
+            value: &str,
+        ) -> Result<(), PlatformError> {
+            self.0
+                .lock()
+                .unwrap()
+                .insert((service.into(), key.into()), value.into());
+            Ok(())
+        }
+
+        pub(super) fn load(&self, service: &str, key: &str) -> Result<String, PlatformError> {
+            self.0
+                .lock()
+                .unwrap()
+                .get(&(service.into(), key.into()))
+                .cloned()
+                .ok_or_else(missing)
+        }
+
+        pub(super) fn delete(&self, service: &str, key: &str) -> Result<(), PlatformError> {
+            self.0
+                .lock()
+                .unwrap()
+                .remove(&(service.into(), key.into()))
+                .map(drop)
+                .ok_or_else(missing)
+        }
+    }
+
+    fn missing() -> PlatformError {
+        PlatformError::CredentialNotFound {
+            message: "no mock entry".into(),
+        }
+    }
 
     #[test]
     fn missing_entry_maps_to_not_found() {
@@ -473,7 +585,7 @@ mod tests {
             r#"{"refresh_token":"sample", "access_token":"synthetic-saved-value"}"#,
             r#"{"client_secret":"synthetic-saved-value"}"#,
         ] {
-            let error = parse_saved::<OneDriveSecretFields>(invalid)
+            let error = parse_saved::<RefreshTokenFields>(invalid)
                 .err()
                 .expect("invalid secret");
             assert!(matches!(
@@ -482,6 +594,68 @@ mod tests {
             ));
             assert!(!format!("{error:?}").contains("synthetic-saved-value"));
         }
+    }
+
+    #[test]
+    fn sharepoint_secrets_use_an_isolated_namespace_and_redact_malformed_entries() {
+        let manager = CredentialManager::new();
+        let id = "same.backend%id";
+        manager
+            .save_one_drive_secret(id, &OneDriveSecret::new("sample-onedrive".into()))
+            .unwrap();
+        assert!(
+            matches!(manager.load_sharepoint_secret(id), Err(CredentialError::NotFound { ref key }) if key == id)
+        );
+
+        let token = r#"sample-"sharepoint"-\-refresh"#;
+        manager
+            .save_sharepoint_secret(id, &SharePointSecret::new(token.into()))
+            .unwrap();
+        assert_eq!(
+            manager
+                .load_sharepoint_secret(id)
+                .unwrap()
+                .into_refresh_token(),
+            token
+        );
+        let key = escape_account_key(id);
+        let stored = manager.store.load(SHAREPOINT_SERVICE, &key).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&stored).unwrap(),
+            serde_json::json!({"refresh_token": token})
+        );
+
+        manager
+            .store
+            .store(
+                SHAREPOINT_SERVICE,
+                &key,
+                r#"{"synthetic-sensitive-field":"synthetic-sensitive-value"}"#,
+            )
+            .unwrap();
+        let error = manager
+            .load_sharepoint_secret(id)
+            .err()
+            .expect("malformed SharePoint secret");
+        assert!(matches!(
+            error,
+            CredentialError::InvalidSavedCredential { .. }
+        ));
+        assert!(!error.to_string().contains("synthetic-sensitive"));
+        assert!(!format!("{error:?}").contains("synthetic-sensitive"));
+        manager.delete_sharepoint_secret(id).unwrap();
+        manager.delete_sharepoint_secret(id).unwrap();
+        assert!(matches!(
+            manager.load_sharepoint_secret(id),
+            Err(CredentialError::NotFound { .. })
+        ));
+        assert_eq!(
+            manager
+                .load_one_drive_secret(id)
+                .unwrap()
+                .into_refresh_token(),
+            "sample-onedrive"
+        );
     }
 
     #[test]

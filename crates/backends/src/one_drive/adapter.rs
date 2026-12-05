@@ -64,6 +64,11 @@ impl OneDriveAdapter {
         })
     }
 
+    /// The selected Graph drive ID, or `None` for the user's default drive.
+    pub fn drive_id(&self) -> Option<&str> {
+        self.client.drive_id.as_deref()
+    }
+
     /// Discovers the current drive's root and returns its stable item ID.
     pub async fn root(&self) -> Result<ObjectRef, BackendError> {
         let item = self.client.root().await?;

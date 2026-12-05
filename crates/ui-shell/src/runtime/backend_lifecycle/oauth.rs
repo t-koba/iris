@@ -182,6 +182,13 @@ impl<R: RefreshSession> TokenProvider<R> {
             .ok_or(TokenError::Unavailable)
     }
 
+    pub(super) async fn has_usable_refresh_token(&self) -> bool {
+        let provider = self.clone();
+        tokio::task::spawn_blocking(move || provider.load_refresh_token().is_ok())
+            .await
+            .unwrap_or(false)
+    }
+
     async fn refresh(&self) -> Result<CachedAccess, TokenError> {
         self.ensure_active()?;
         let provider = self.clone();

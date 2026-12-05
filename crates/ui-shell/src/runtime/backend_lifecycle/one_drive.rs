@@ -1,10 +1,9 @@
-//! OneDrive account configuration and Graph adapter registration. The refresh token is stored
-//! separately in the OS credential store; the access token lives only in the OAuth provider.
+//! OneDrive accounts and the Graph adapter lifecycle shared with SharePoint.
 
 use super::{oauth::*, *};
 use iris_backends::one_drive::oauth::{OAuthTokens, OneDriveOAuth};
 use iris_backends::one_drive::{
-    AccessTokenProvider, GraphClient, GraphError, GraphLimits, OneDriveAdapter,
+    AccessTokenProvider, DocumentLibrary, GraphClient, GraphError, GraphLimits, OneDriveAdapter,
 };
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -41,14 +40,20 @@ impl RefreshSession for OneDriveOAuth {
     }
 
     async fn refresh(&self, refresh_token: &str) -> Result<RefreshedTokens, TokenError> {
-        let tokens = OneDriveOAuth::refresh(self, refresh_token)
+        OneDriveOAuth::refresh(self, refresh_token)
             .await
-            .map_err(|error| oauth_error(error.kind()))?;
-        Ok(RefreshedTokens {
+            .map(Into::into)
+            .map_err(|error| oauth_error(error.kind()))
+    }
+}
+
+impl From<OAuthTokens> for RefreshedTokens {
+    fn from(tokens: OAuthTokens) -> Self {
+        Self {
             access_token: tokens.access_token,
             refresh_token: tokens.refresh_token,
             expires_at: tokens.expires_at,
-        })
+        }
     }
 }
 
@@ -66,7 +71,7 @@ impl From<TokenError> for GraphError {
 }
 
 #[async_trait::async_trait]
-impl<R: RefreshSession<Secret = OneDriveSecret>> AccessTokenProvider for TokenProvider<R> {
+impl<R: RefreshSession> AccessTokenProvider for TokenProvider<R> {
     async fn access_token(&self) -> Result<String, GraphError> {
         self.token().await.map_err(Into::into)
     }
@@ -74,6 +79,33 @@ impl<R: RefreshSession<Secret = OneDriveSecret>> AccessTokenProvider for TokenPr
     fn ensure_request_admission(&self) -> Result<(), GraphError> {
         self.ensure_active().map_err(Into::into)
     }
+}
+
+pub(super) fn initial_graph_tokens(
+    tokens: OAuthTokens,
+    label: &str,
+) -> Result<(CachedAccess, String), String> {
+    let refresh = tokens
+        .refresh_token
+        .filter(|token| usable_token(token))
+        .ok_or_else(|| format!("{label} authorization did not provide a usable refresh token"))?;
+    let access = CachedAccess::new(tokens.access_token, tokens.expires_at)
+        .map_err(|error| GraphError::from(error).to_string())?;
+    Ok((access, refresh))
+}
+
+pub(super) fn graph_adapter(
+    id: &BackendId,
+    provider: TokenProvider<impl RefreshSession>,
+    library: Option<&DocumentLibrary>,
+) -> Result<(OneDriveAdapter, TokenRevoker), GraphError> {
+    let revoker = provider.revoker();
+    let client = GraphClient::with_token_provider(provider, GraphLimits::default())?;
+    let adapter = match library {
+        Some(library) => OneDriveAdapter::for_library(&client, id.clone(), library)?,
+        None => OneDriveAdapter::new(client, id.clone()),
+    };
+    Ok((adapter, revoker))
 }
 
 impl AppRuntime {
@@ -102,16 +134,12 @@ impl AppRuntime {
         oauth: impl RefreshSession<Secret = OneDriveSecret>,
         discover_root: impl AsyncFnOnce(&OneDriveAdapter) -> Result<StableId, String>,
     ) -> Result<Vec<CloudSidebarLocation>, String> {
-        let refresh_token = tokens
-            .refresh_token
-            .filter(|token| usable_token(token))
-            .ok_or("OneDrive authorization did not provide a usable refresh token")?;
-        let access = CachedAccess::new(tokens.access_token, tokens.expires_at)
-            .map_err(|error| GraphError::from(error).to_string())?;
+        let (access, refresh_token) = initial_graph_tokens(tokens, "OneDrive")?;
         let backend_id = oauth_backend_id(ONE_DRIVE_PREFIX)?;
-        let (adapter, revoker) = self
-            .one_drive_adapter(&backend_id, oauth, Some(access))
-            .map_err(|error| error.to_string())?;
+        let provider =
+            self.graph_token_provider(&backend_id, oauth, &self.one_drive_secrets, Some(access));
+        let (adapter, revoker) =
+            graph_adapter(&backend_id, provider, None).map_err(|error| error.to_string())?;
         let root_stable_id = discover_root(&adapter).await?;
         let account = OneDriveAccount {
             backend_id: backend_id.0.clone(),
@@ -161,28 +189,37 @@ impl AppRuntime {
     ) -> Result<(Arc<dyn BackendAdapter>, TokenRevoker), GraphError> {
         let oauth =
             OneDriveOAuth::new(&account.client_id).map_err(|error| oauth_error(error.kind()))?;
-        let store = Arc::clone(&self.one_drive_secrets);
-        let credential_id = id.0.clone();
-        let has_secret = tokio::task::spawn_blocking(move || {
-            store
-                .load(&credential_id)
-                .is_ok_and(|secret| usable_token(&secret.into_refresh_token()))
-        })
+        let provider = self.graph_token_provider(id, oauth, &self.one_drive_secrets, None);
+        self.restore_graph_adapter(
+            id,
+            &account.root_stable_id,
+            &OAuthClient::OneDrive(account.client_id.clone()),
+            provider,
+            None,
+        )
         .await
-        .unwrap_or(false);
+    }
+
+    pub(super) async fn restore_graph_adapter(
+        &self,
+        id: &BackendId,
+        root_stable_id: &StableId,
+        key: &OAuthClient,
+        provider: TokenProvider<impl RefreshSession>,
+        library: Option<&DocumentLibrary>,
+    ) -> Result<(Arc<dyn BackendAdapter>, TokenRevoker), GraphError> {
         // Keep accounts visible and disconnectable even if their saved credential is missing.
-        if has_secret {
+        if provider.has_usable_refresh_token().await {
             let backends = self
                 .registered_backends
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            let key = OAuthClient::OneDrive(account.client_id.clone());
             if let Some(revoker) = backends
                 .iter()
                 .find(|entry| {
                     entry.backend_id == *id
-                        && entry.root_stable_id == account.root_stable_id
-                        && entry.oauth_client.as_ref() == Some(&key)
+                        && &entry.root_stable_id == root_stable_id
+                        && entry.oauth_client.as_ref() == Some(key)
                 })
                 .and_then(|entry| entry.oauth_token_revoker.clone())
             {
@@ -196,26 +233,24 @@ impl AppRuntime {
                 }
             }
         }
-        let (adapter, revoker) = self.one_drive_adapter(id, oauth, None)?;
+        let (adapter, revoker) = graph_adapter(id, provider, library)?;
         Ok((Arc::new(adapter), revoker))
     }
 
-    fn one_drive_adapter(
+    pub(super) fn graph_token_provider<R: RefreshSession>(
         &self,
         id: &BackendId,
-        oauth: impl RefreshSession<Secret = OneDriveSecret>,
+        oauth: R,
+        store: &Arc<dyn OAuthSecretStore<R::Secret>>,
         access: Option<CachedAccess>,
-    ) -> Result<(OneDriveAdapter, TokenRevoker), GraphError> {
-        let provider = TokenProvider::new(
+    ) -> TokenProvider<R> {
+        TokenProvider::new(
             oauth,
-            Arc::clone(&self.one_drive_secrets),
+            Arc::clone(store),
             self.cloud_accounts_path.clone(),
             id.0.clone(),
             access,
-        );
-        let revoker = provider.revoker();
-        let client = GraphClient::with_token_provider(provider, GraphLimits::default())?;
-        Ok((OneDriveAdapter::new(client, id.clone()), revoker))
+        )
     }
 
     fn register_one_drive_backend(
@@ -225,14 +260,33 @@ impl AppRuntime {
         adapter: Arc<dyn BackendAdapter>,
         revoker: TokenRevoker,
     ) -> CloudSidebarLocation {
+        self.register_graph_backend(
+            backend_id,
+            account.display_name,
+            account.root_stable_id,
+            OAuthClient::OneDrive(account.client_id),
+            adapter,
+            revoker,
+        )
+    }
+
+    pub(super) fn register_graph_backend(
+        &self,
+        backend_id: BackendId,
+        display_name: String,
+        root_stable_id: StableId,
+        client: OAuthClient,
+        adapter: Arc<dyn BackendAdapter>,
+        revoker: TokenRevoker,
+    ) -> CloudSidebarLocation {
         self.register_remote_backend_entry(
             RegisteredBackend {
                 root_path: virtual_root_path(&backend_id),
                 backend_id,
-                display_name: account.display_name,
-                root_stable_id: account.root_stable_id,
+                display_name,
+                root_stable_id,
                 kind: VolumeKind::OtherNetwork,
-                oauth_client: Some(OAuthClient::OneDrive(account.client_id)),
+                oauth_client: Some(client),
                 oauth_token_revoker: Some(revoker),
             },
             adapter,

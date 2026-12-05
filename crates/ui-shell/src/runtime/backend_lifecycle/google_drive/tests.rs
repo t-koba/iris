@@ -107,6 +107,7 @@ fn test_runtime() -> (tempfile::TempDir, Arc<AppRuntime>, Arc<FakeStore>) {
         temp.path(),
         store.clone(),
         Arc::new(CredentialManager::new()),
+        Arc::new(CredentialManager::new()),
     );
     (temp, runtime, store)
 }
