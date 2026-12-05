@@ -71,8 +71,9 @@ impl OneDriveOAuth {
 
 /// Public desktop OAuth client for delegated SharePoint site and file access.
 ///
-/// Both code exchange and refresh require an explicit `scope` response containing exactly
-/// the two requested Graph permissions. The response may omit `offline_access`.
+/// Both code exchange and refresh require an explicit `scope` response containing each
+/// requested Graph permission once. Microsoft may include other previously granted Graph
+/// permissions. The response may omit `offline_access`.
 #[derive(Clone)]
 pub struct SharePointOAuth {
     inner: DesktopOAuth,
@@ -134,21 +135,26 @@ struct Profile {
     authorization_url: &'static str,
     token_url: &'static str,
     scopes: &'static str,
-    require_scope: bool,
+    scope_policy: ScopePolicy,
+}
+
+enum ScopePolicy {
+    ExactIfPresent,
+    ExplicitGraphSuperset,
 }
 
 const ONEDRIVE: Profile = Profile {
     authorization_url: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
     token_url: "https://login.microsoftonline.com/common/oauth2/v2.0/token",
     scopes: "Files.ReadWrite offline_access",
-    require_scope: false,
+    scope_policy: ScopePolicy::ExactIfPresent,
 };
 
 const SHAREPOINT: Profile = Profile {
     authorization_url: "https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize",
     token_url: "https://login.microsoftonline.com/organizations/oauth2/v2.0/token",
     scopes: "Sites.Read.All Files.ReadWrite offline_access",
-    require_scope: true,
+    scope_policy: ScopePolicy::ExplicitGraphSuperset,
 };
 
 impl Profile {
@@ -213,6 +219,8 @@ fn build_client(
     Ok(DesktopOAuth::build(client_id, limits, token_url, builder)?)
 }
 
+const GRAPH_SCOPE_PREFIX: &str = "https://graph.microsoft.com/";
+
 // The shared decoder calls the validator only when `scope` is present. SharePoint requires
 // explicit confirmation of both Graph permissions; OneDrive retains its omitted-scope behavior.
 struct ScopeCheck<'a> {
@@ -239,8 +247,7 @@ impl<'a> ScopeCheck<'a> {
                 .split(' ')
                 .filter(|word| {
                     *word == requested
-                        || (!offline
-                            && word.strip_prefix("https://graph.microsoft.com/") == Some(requested))
+                        || (!offline && word.strip_prefix(GRAPH_SCOPE_PREFIX) == Some(requested))
                 })
                 .count()
             {
@@ -249,15 +256,37 @@ impl<'a> ScopeCheck<'a> {
                 _ => return false,
             }
         }
-        matched == scope.split(' ').count()
+        match self.profile.scope_policy {
+            ScopePolicy::ExactIfPresent => matched == scope.split(' ').count(),
+            ScopePolicy::ExplicitGraphSuperset => scope.split(' ').all(is_sharepoint_scope),
+        }
     }
 
     fn finish(self, tokens: OAuthTokens) -> Result<OAuthTokens, OAuthError> {
-        if self.profile.require_scope && !self.saw_scope {
+        if matches!(
+            self.profile.scope_policy,
+            ScopePolicy::ExplicitGraphSuperset
+        ) && !self.saw_scope
+        {
             return Err(OAuthErrorKind::ScopeMismatch.into());
         }
         Ok(tokens)
     }
+}
+
+fn is_sharepoint_scope(word: &str) -> bool {
+    let name = word.strip_prefix(GRAPH_SCOPE_PREFIX).unwrap_or(word);
+    if name == "offline_access" {
+        return word == name;
+    }
+    // Unqualified permissions default to Graph. Accept permission names, not resource URIs
+    // or paths (including after a Graph prefix).
+    name.split('.').all(|part| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    })
 }
 
 #[cfg(test)]

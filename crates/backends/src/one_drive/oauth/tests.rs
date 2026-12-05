@@ -107,18 +107,31 @@ async fn rejects_wrong_state_then_exchanges_code_with_the_exact_redirect_and_sco
         inner: inner.clone(),
     };
     let sharepoint = SharePointOAuth { inner };
-    for (pending, requested, granted) in [
+    for (pending, requested, granted, accepted) in [
         (
             one_drive.begin().await.unwrap(),
             EXPECTED_SCOPE,
             Some("https://graph.microsoft.com/Files.ReadWrite"),
+            true,
+        ),
+        (
+            one_drive.begin().await.unwrap(),
+            EXPECTED_SCOPE,
+            Some("Files.ReadWrite User.Read"),
+            false,
         ),
         (
             sharepoint.begin().await.unwrap(),
             SHAREPOINT_SCOPE,
-            Some("Files.ReadWrite https://graph.microsoft.com/Sites.Read.All"),
+            Some("Files.ReadWrite https://graph.microsoft.com/Sites.Read.All User.Read"),
+            true,
         ),
-        (sharepoint.begin().await.unwrap(), SHAREPOINT_SCOPE, None),
+        (
+            sharepoint.begin().await.unwrap(),
+            SHAREPOINT_SCOPE,
+            None,
+            false,
+        ),
     ] {
         let addr = pending.callback.listener.local_addr().unwrap();
         assert_eq!(addr.ip(), Ipv4Addr::LOCALHOST);
@@ -159,7 +172,7 @@ async fn rejects_wrong_state_then_exchanges_code_with_the_exact_redirect_and_sco
             reply_with_grant(socket, granted, Some("synthetic-refresh")).await;
         })
         .await;
-        if granted.is_some() {
+        if accepted {
             let tokens = result.unwrap();
             assert_eq!(tokens.access_token, "synthetic-access");
             assert_eq!(tokens.refresh_token.as_deref(), Some("synthetic-refresh"));
@@ -300,18 +313,29 @@ async fn refuses_unrequested_or_missing_graph_permissions_in_returned_scope() {
 }
 
 #[tokio::test]
-async fn sharepoint_refresh_requires_exact_graph_permissions_and_rotates_tokens() {
+async fn sharepoint_refresh_accepts_graph_supersets_and_rotates_tokens() {
     let (inner, endpoint) = token_fixture(OAuthLimits::default()).await;
     let oauth = SharePointOAuth { inner };
     let mut token = REFRESH.to_owned();
     for (scope, rotation) in [
-        ("https://graph.microsoft.com/Sites.Read.All https://graph.microsoft.com/Files.ReadWrite", Some("rotated")),
-        ("offline_access Files.ReadWrite Sites.Read.All", None),
+        (
+            concat!(
+                "https://graph.microsoft.com/Sites.Read.All ",
+                "https://graph.microsoft.com/Files.ReadWrite ",
+                "https://graph.microsoft.com/Sites.ReadWrite.All",
+            ),
+            Some("rotated"),
+        ),
+        (
+            "offline_access Files.ReadWrite Sites.Read.All Files.ReadWrite.All",
+            None,
+        ),
     ] {
         let (result, ()) = bounded(oauth.refresh(&token), async {
             let socket = refresh_request(&endpoint, &token, SHAREPOINT_SCOPE).await;
             reply_with_grant(socket, Some(scope), rotation).await;
-        }).await;
+        })
+        .await;
         token = result.unwrap().refresh_token.unwrap();
         assert_eq!(token, "rotated");
     }
@@ -320,10 +344,17 @@ async fn sharepoint_refresh_requires_exact_graph_permissions_and_rotates_tokens(
         None,
         Some("Files.ReadWrite offline_access"),
         Some("Sites.Read.All offline_access"),
-        Some("Sites.Read.All Files.ReadWrite Sites.ReadWrite.All"),
-        Some("Sites.Read.All Files.ReadWrite Files.ReadWrite.All"),
         Some("Sites.Read.All Files.ReadWrite https://graph.microsoft.com/Sites.Read.All"),
-        Some(&format!("Sites.Read.All Files.ReadWrite {MARKER}")),
+        Some("Sites.Read.All Files.ReadWrite Files.ReadWrite"),
+        Some(&format!(
+            "Sites.Read.All Files.ReadWrite https://example.invalid/{MARKER}"
+        )),
+        Some("Sites.Read.All Files.ReadWrite api://example/User.Read"),
+        Some("Sites.Read.All Files.ReadWrite https://graph.microsoft.com/Sites.Read.All?x"),
+        Some("Sites.Read.All Files.ReadWrite https://graph.microsoft.com//User.Read"),
+        Some("Sites.Read.All Files.ReadWrite https://graph.microsoft.com/offline_access"),
+        Some("Sites.Read.All Files.ReadWrite offline_access offline_access"),
+        Some("Sites.Read.All  Files.ReadWrite"),
     ] {
         let (result, ()) = bounded(oauth.refresh(&token), async {
             let socket = refresh_request(&endpoint, &token, SHAREPOINT_SCOPE).await;
