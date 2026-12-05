@@ -1,12 +1,10 @@
 //! Persist and restore a SharePoint account for a single selected document library.
 
-use super::{
-    oauth::*,
-    one_drive::{graph_adapter, initial_graph_tokens},
-    *,
-};
+use super::{oauth::*, one_drive::graph_adapter, *};
 use iris_backends::one_drive::oauth::{OAuthTokens, SharePointOAuth};
-use iris_backends::one_drive::{DocumentLibrary, GraphError, OneDriveAdapter};
+use iris_backends::one_drive::{
+    AccessTokenProvider, DocumentLibrary, GraphClient, GraphError, GraphLimits, OneDriveAdapter,
+};
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(in crate::runtime) struct SharePointAccount {
@@ -69,6 +67,33 @@ impl RefreshSession for SharePointOAuth {
     }
 }
 
+async fn fresh_sharepoint_tokens(
+    access: Option<CachedAccess>,
+    refresh_token: String,
+    oauth: &impl RefreshSession<Secret = SharePointSecret>,
+) -> Result<(CachedAccess, String), GraphError> {
+    if let Some(access) = access.filter(|access| access.is_fresh(SystemTime::now())) {
+        return Ok((access, refresh_token));
+    }
+    let tokens = oauth.refresh(&refresh_token).await?;
+    let access = CachedAccess::new(tokens.access_token, tokens.expires_at)?;
+    let refresh_token = tokens.refresh_token.unwrap_or(refresh_token);
+    if !usable_token(&refresh_token) {
+        return Err(GraphError::TokenUnavailable);
+    }
+    Ok((access, refresh_token))
+}
+
+/// Root validation uses only the selected in-memory access token, never the credential store.
+struct SharePointRootAccess(String);
+
+#[async_trait::async_trait]
+impl AccessTokenProvider for SharePointRootAccess {
+    async fn access_token(&self) -> Result<String, GraphError> {
+        Ok(self.0.clone())
+    }
+}
+
 impl AppRuntime {
     #[allow(
         dead_code,
@@ -109,13 +134,36 @@ impl AppRuntime {
         oauth: impl RefreshSession<Secret = SharePointSecret>,
         discover_root: impl AsyncFnOnce(&OneDriveAdapter) -> Result<StableId, String>,
     ) -> Result<Vec<CloudSidebarLocation>, String> {
-        let (access, refresh_token) = initial_graph_tokens(tokens, "SharePoint")?;
+        let refresh_token = tokens
+            .refresh_token
+            .filter(|token| usable_token(token))
+            .ok_or("SharePoint authorization did not provide a usable refresh token")?;
+        let now = SystemTime::now();
+        let access = (tokens.expires_at > now)
+            .then(|| CachedAccess::new_at(tokens.access_token, tokens.expires_at, now))
+            .transpose()
+            .map_err(|error| GraphError::from(error).to_string())?;
+        let (access, refresh_token) = fresh_sharepoint_tokens(access, refresh_token, &oauth)
+            .await
+            .map_err(|error| error.to_string())?;
+
         let backend_id = oauth_backend_id(SHAREPOINT_PREFIX)?;
+        let root_stable_id = {
+            let client = GraphClient::with_token_provider(
+                SharePointRootAccess(access.token.clone()),
+                GraphLimits::default(),
+            )
+            .map_err(|error| error.to_string())?;
+            let validation_adapter =
+                OneDriveAdapter::for_library(&client, backend_id.clone(), &library)
+                    .map_err(|error| error.to_string())?;
+            discover_root(&validation_adapter).await?
+        };
+
         let provider =
             self.graph_token_provider(&backend_id, oauth, &self.sharepoint_secrets, Some(access));
         let (adapter, revoker) = graph_adapter(&backend_id, provider, Some(&library))
             .map_err(|error| error.to_string())?;
-        let root_stable_id = discover_root(&adapter).await?;
         let account = SharePointAccount {
             backend_id: backend_id.0.clone(),
             display_name,

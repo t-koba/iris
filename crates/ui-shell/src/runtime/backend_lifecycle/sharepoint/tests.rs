@@ -1,6 +1,5 @@
 use super::*;
-use iris_backends::one_drive::AccessTokenProvider;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 const CLIENT: &str = "00000000-1111-2222-3333-444444444444";
 const SITE: &str =
@@ -15,6 +14,7 @@ const ROTATED: &str = "sample-rotated";
 #[derive(Default)]
 struct FakeStore {
     saved: Mutex<HashMap<String, String>>,
+    writes: AtomicUsize,
     fail_save: AtomicBool,
     fail_delete: AtomicBool,
 }
@@ -31,6 +31,7 @@ impl OAuthSecretStore<SharePointSecret> for FakeStore {
     }
 
     fn save(&self, id: &str, secret: SharePointSecret) -> Result<(), CredentialError> {
+        self.writes.fetch_add(1, Ordering::Relaxed);
         if self.fail_save.load(Ordering::Relaxed) {
             return Err(store_failure());
         }
@@ -42,6 +43,7 @@ impl OAuthSecretStore<SharePointSecret> for FakeStore {
     }
 
     fn delete(&self, id: &str) -> Result<(), CredentialError> {
+        self.writes.fetch_add(1, Ordering::Relaxed);
         if self.fail_delete.load(Ordering::Relaxed) {
             return Err(store_failure());
         }
@@ -56,9 +58,12 @@ fn store_failure() -> CredentialError {
     }
 }
 
-struct FakeRefresh;
+struct FakeRefresh<F>(F);
 
-impl RefreshSession for FakeRefresh {
+impl<F> RefreshSession for FakeRefresh<F>
+where
+    F: Fn() -> Result<RefreshedTokens, TokenError> + Send + Sync + 'static,
+{
     type Secret = SharePointSecret;
     fn unpack(&self, secret: Self::Secret) -> Option<String> {
         Some(secret.into_refresh_token())
@@ -68,7 +73,7 @@ impl RefreshSession for FakeRefresh {
     }
     async fn refresh(&self, refresh_token: &str) -> Result<RefreshedTokens, TokenError> {
         assert_eq!(refresh_token, REFRESH);
-        Ok(tokens(Some(ROTATED)).into())
+        (self.0)()
     }
 }
 
@@ -137,16 +142,139 @@ async fn sharepoint_rejects_missing_refresh_or_invalid_drive_before_root_discove
                 CLIENT.into(),
                 (SITE.into(), library(drive)),
                 tokens(refresh),
-                FakeRefresh,
+                FakeRefresh(|| panic!("invalid connection inputs must not refresh")),
                 async |_| panic!("invalid connection inputs must not reach Graph"),
             )
             .await
             .unwrap_err();
         assert_eq!(error, expected);
     }
-    assert!(store.saved.lock().unwrap().is_empty());
+    assert_unpersisted(&runtime, &store);
+}
+
+fn expired_tokens() -> OAuthTokens {
+    OAuthTokens {
+        access_token: "expired-access".into(),
+        expires_at: SystemTime::UNIX_EPOCH,
+        ..tokens(Some(REFRESH))
+    }
+}
+
+fn assert_unpersisted(runtime: &AppRuntime, store: &FakeStore) {
+    assert_eq!(store.writes.load(Ordering::Relaxed), 0);
     assert!(!runtime.cloud_accounts_path.exists());
     assert!(runtime.registered_backends.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn sharepoint_refreshes_before_root_and_only_persists_rotation_on_success() {
+    for root_is_valid in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(FakeStore::default());
+        let runtime = runtime_in(temp.path(), store.clone());
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let result = runtime
+            .connect_sharepoint_with(
+                "Team".into(),
+                CLIENT.into(),
+                (SITE.into(), library(DRIVE)),
+                expired_tokens(),
+                FakeRefresh({
+                    let refreshes = refreshes.clone();
+                    move || {
+                        refreshes.fetch_add(1, Ordering::Relaxed);
+                        Ok(tokens(Some(ROTATED)).into())
+                    }
+                }),
+                async |adapter| {
+                    assert_eq!(refreshes.load(Ordering::Relaxed), 1);
+                    assert_eq!(selected_drive(adapter), DRIVE);
+                    assert_unpersisted(&runtime, &store);
+                    if root_is_valid {
+                        Ok(StableId(ROOT.into()))
+                    } else {
+                        Err("synthetic invalid root".into())
+                    }
+                },
+            )
+            .await;
+        if root_is_valid {
+            let locations = result.unwrap();
+            let [location] = locations.as_slice() else {
+                panic!("expected one library root");
+            };
+            let path = Path::new(&location.path);
+            let id = cloud_backend_id_for_root(path).unwrap();
+            assert_eq!(store.writes.load(Ordering::Relaxed), 1);
+            assert_eq!(store.load(&id.0).unwrap().into_refresh_token(), ROTATED);
+            assert_eq!(runtime.resolve_backend(path).root_stable_id.0, ROOT);
+            assert_eq!(runtime.load_cloud_accounts().unwrap().len(), 1);
+        } else {
+            assert_eq!(result.unwrap_err(), "synthetic invalid root");
+            assert_unpersisted(&runtime, &store);
+        }
+    }
+}
+
+#[tokio::test]
+async fn sharepoint_refreshes_stale_access_and_keeps_refresh_token_when_rotation_is_omitted() {
+    let now = SystemTime::now();
+    let access = CachedAccess::new_at(
+        "stale-access".into(),
+        now + StdDuration::from_secs(10),
+        now - StdDuration::from_secs(60),
+    )
+    .unwrap();
+    let (access, refresh) = fresh_sharepoint_tokens(
+        Some(access),
+        REFRESH.into(),
+        &FakeRefresh(|| Ok(tokens(None).into())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(access.token, ACCESS);
+    assert_eq!(refresh, REFRESH);
+}
+
+#[tokio::test]
+async fn sharepoint_refresh_failure_or_invalid_response_does_not_reach_root_or_persistence() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(FakeStore::default());
+    let runtime = runtime_in(temp.path(), store.clone());
+    type Refresh = fn() -> Result<RefreshedTokens, TokenError>;
+    let cases: [(Refresh, GraphError); 4] = [
+        (|| Err(TokenError::Timeout), GraphError::Timeout),
+        (|| Ok(expired_tokens().into()), GraphError::InvalidToken),
+        (
+            || {
+                Ok(OAuthTokens {
+                    access_token: "bad access".into(),
+                    ..tokens(Some(ROTATED))
+                }
+                .into())
+            },
+            GraphError::InvalidToken,
+        ),
+        (
+            || Ok(tokens(Some("bad refresh")).into()),
+            GraphError::TokenUnavailable,
+        ),
+    ];
+    for (refresh, expected) in cases {
+        let error = runtime
+            .connect_sharepoint_with(
+                "Team".into(),
+                CLIENT.into(),
+                (SITE.into(), library(DRIVE)),
+                expired_tokens(),
+                FakeRefresh(refresh),
+                async |_| panic!("failed refresh must not reach root discovery"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error, expected.to_string());
+        assert_unpersisted(&runtime, &store);
+    }
 }
 
 #[tokio::test]
@@ -160,11 +288,10 @@ async fn sharepoint_connect_restore_and_replace_use_the_saved_drive_and_only_pub
             CLIENT.into(),
             (SITE.into(), library(DRIVE)),
             tokens(Some(REFRESH)),
-            FakeRefresh,
+            FakeRefresh(|| panic!("fresh access must not refresh")),
             async |adapter| {
                 assert_eq!(selected_drive(adapter), DRIVE);
-                assert!(store.saved.lock().unwrap().is_empty());
-                assert!(!runtime.cloud_accounts_path.exists());
+                assert_unpersisted(&runtime, &store);
                 Ok(StableId(ROOT.into()))
             },
         )
@@ -268,8 +395,12 @@ async fn sharepoint_rotation_must_persist_before_admission_and_disconnect_revoke
         })
         .await
         .unwrap();
-    let provider =
-        runtime.graph_token_provider(&id, FakeRefresh, &runtime.sharepoint_secrets, None);
+    let provider = runtime.graph_token_provider(
+        &id,
+        FakeRefresh(|| Ok(tokens(Some(ROTATED)).into())),
+        &runtime.sharepoint_secrets,
+        None,
+    );
     let (adapter, revoker) =
         graph_adapter(&id, provider.clone(), Some(&account.library())).unwrap();
     let location =
