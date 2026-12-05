@@ -1,4 +1,5 @@
-//! Microsoft Graph v1.0 access to the signed-in user's default OneDrive and SharePoint discovery.
+//! Microsoft Graph v1.0 file operations on the default OneDrive or a selected SharePoint
+//! document library, plus SharePoint site and library discovery.
 //! The caller supplies access tokens; this module does not store credentials or manage login.
 
 mod adapter;
@@ -136,6 +137,7 @@ impl std::error::Error for GraphError {}
 pub struct GraphClient {
     http: Client,
     base: Url,
+    drive_id: Option<String>,
     token_provider: Arc<dyn AccessTokenProvider>,
     limits: GraphLimits,
 }
@@ -189,13 +191,32 @@ impl GraphClient {
         Ok(Self {
             http: http.build().map_err(|_| GraphError::Client)?,
             base,
+            drive_id: None,
             token_provider: Arc::new(token_provider),
             limits,
         })
     }
 
+    /// Returns a clone whose file operations target the given Graph drive ID instead of the
+    /// signed-in user's default drive. SharePoint site and library discovery is unchanged.
+    pub fn for_drive_id(&self, drive_id: &str) -> Result<Self, GraphError> {
+        validate_drive_id(drive_id)?;
+        Ok(Self {
+            drive_id: Some(drive_id.into()),
+            ..self.clone()
+        })
+    }
+
+    fn drive_route(&self) -> [&str; 2] {
+        match self.drive_id.as_deref() {
+            Some(id) => ["drives", id],
+            None => ["me", "drive"],
+        }
+    }
+
     async fn root(&self) -> Result<DriveItem, GraphError> {
-        let mut url = self.endpoint(&["me", "drive", "root"]);
+        let [scope, drive] = self.drive_route();
+        let mut url = self.endpoint(&[scope, drive, "root"]);
         url.query_pairs_mut().append_pair("$select", LIST_FIELDS);
         let item: DriveItem = self.json(url).await?;
         item.validate()?;
@@ -256,10 +277,8 @@ impl GraphClient {
             cursor,
             None,
             |library: &DocumentLibrary| {
-                if validate_id(&library.id).is_err()
-                    || library.id.contains(':')
-                    || !valid_display_name(&library.name)
-                {
+                validate_drive_id(&library.id)?;
+                if !valid_display_name(&library.name) {
                     return Err(GraphError::InvalidLibrary);
                 }
                 Ok(())
@@ -276,8 +295,9 @@ impl GraphClient {
         if cursor.is_none() {
             validate_id(id)?;
         }
+        let [scope, drive] = self.drive_route();
         self.collection(
-            &["me", "drive", "items", id, "children"],
+            &[scope, drive, "items", id, "children"],
             cursor,
             Some(("$select", LIST_FIELDS)),
             DriveItem::validate,
@@ -327,7 +347,8 @@ impl GraphClient {
 
     fn item_url(&self, id: &str, suffix: Option<&str>) -> Result<Url, GraphError> {
         validate_id(id)?;
-        let mut url = self.endpoint(&["me", "drive", "items", id]);
+        let [scope, drive] = self.drive_route();
+        let mut url = self.endpoint(&[scope, drive, "items", id]);
         if let Some(suffix) = suffix {
             url.path_segments_mut().unwrap().push(suffix);
         }
@@ -493,6 +514,16 @@ fn validate_id(id: &str) -> Result<(), GraphError> {
             .any(|c| c.is_control() || matches!(c, '/' | '\\'))
     {
         return Err(GraphError::InvalidItem);
+    }
+    Ok(())
+}
+
+fn validate_drive_id(id: &str) -> Result<(), GraphError> {
+    // Like item IDs, drive IDs are opaque path segments, but cannot use Graph's
+    // colon selector syntax. The endpoint builder escapes URL metacharacters.
+    validate_id(id).map_err(|_| GraphError::InvalidLibrary)?;
+    if id.contains(':') {
+        return Err(GraphError::InvalidLibrary);
     }
     Ok(())
 }

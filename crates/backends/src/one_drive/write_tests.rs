@@ -1147,6 +1147,62 @@ async fn delete_modes_are_distinct_and_neither_can_delete_root_or_use_an_unverif
 }
 
 #[tokio::test]
+async fn selected_library_routes_named_upload_and_permanent_delete() {
+    let graph = Mock::bind().await;
+    let tokens = Tokens::default();
+    let adapter = OneDriveAdapter::for_library(
+        &graph.client(&tokens, 4096),
+        BackendId("test-drive".into()),
+        &DocumentLibrary {
+            id: DRIVE.into(),
+            name: "Documents".into(),
+        },
+    )
+    .unwrap();
+    let item = file(FILE_ID, PARENT, NAME, 4);
+    let mut wrong_drive = item.clone();
+    wrong_drive["parentReference"]["driveId"] = value!("other-drive");
+    let server = graph.serve(vec![
+        created(&item),
+        json(&wrong_drive.to_string()),
+        json(&item.to_string()),
+        no_content(),
+    ]);
+
+    let new = write(
+        &adapter,
+        &child(PENDING, PARENT, NAME),
+        b"data".to_vec(),
+        ConflictResolution::Fail,
+    )
+    .await
+    .unwrap();
+    assert_eq!(new.stable_id, Some(StableId(FILE_ID.into())));
+    let dst = child(FILE_ID, PARENT, NAME);
+    graph_error(
+        adapter.delete(&dst, DeleteMode::Permanent).await,
+        GraphError::InvalidItem,
+    );
+    adapter.delete(&dst, DeleteMode::Permanent).await.unwrap();
+
+    let requests = server.await.unwrap();
+    assert_eq!(method_target(&requests[0]),
+        "PUT /v1.0/drives/drive!verified/items/disk!parent:/my%20file.bin:/content?%40microsoft.graph.conflictBehavior=fail");
+    assert_eq!(body(&requests[0]), "data");
+    for request in &requests[1..3] {
+        assert!(
+            method_target(request).starts_with("GET /v1.0/drives/drive!verified/items/disk!file?")
+        );
+    }
+    assert_eq!(
+        method_target(&requests[3]),
+        "POST /v1.0/drives/drive!verified/items/disk!file/permanentDelete"
+    );
+    requests.iter().for_each(|request| bearer(request));
+    assert_eq!(tokens.calls(), requests.len());
+}
+
+#[tokio::test]
 async fn conditional_trash_uses_only_the_copied_revision_and_propagates_graph_conflict() {
     let graph = Mock::bind().await;
     let tokens = Tokens::default();

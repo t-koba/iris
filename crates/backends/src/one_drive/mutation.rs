@@ -85,19 +85,27 @@ impl GraphClient {
         struct Drive {
             id: String,
         }
-        let mut url = self.endpoint(&["me", "drive"]);
-        url.query_pairs_mut().append_pair("$select", "id");
-        let drive: Drive = self.json(url).await?;
-        validate_remote_id(&drive.id)?;
+        // Graph only documents permanentDelete for explicit drive IDs. Resolve the
+        // default drive if needed; a selected library already has its drive ID.
+        let default_drive;
+        let drive_id = if let Some(id) = self.drive_id.as_deref() {
+            id
+        } else {
+            let mut url = self.endpoint(&self.drive_route());
+            url.query_pairs_mut().append_pair("$select", "id");
+            default_drive = self.json::<Drive>(url).await?.id;
+            validate_remote_id(&default_drive)?;
+            &default_drive
+        };
         if item
             .parent_reference
             .as_ref()
             .and_then(|parent| parent.drive_id.as_deref())
-            != Some(&drive.id)
+            != Some(drive_id)
         {
             return Err(GraphError::InvalidItem);
         }
-        let url = self.endpoint(&["drives", &drive.id, "items", &item.id, "permanentDelete"]);
+        let url = self.endpoint(&["drives", drive_id, "items", &item.id, "permanentDelete"]);
         expect_status(
             self.graph_send(self.http.post(url)).await?,
             StatusCode::NO_CONTENT,
@@ -114,7 +122,8 @@ impl GraphClient {
     ) -> Result<Url, GraphError> {
         validate_remote_id(parent)?;
         validate_name(name)?;
-        let mut url = self.endpoint(&["me", "drive", "items", parent, name]);
+        let [scope, drive] = self.drive_route();
+        let mut url = self.endpoint(&[scope, drive, "items", parent, name]);
         let (prefix, name) = url.path().rsplit_once('/').expect("Graph endpoint path");
         let path = format!("{prefix}:/{name}:/{action}");
         url.set_path(&path);

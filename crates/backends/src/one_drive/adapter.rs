@@ -1,7 +1,7 @@
 use super::{
     mutation::{validate_name, validate_remote_id},
     upload::{UploadKind, UploadTarget},
-    validate_id, DriveItem, GraphClient, GraphError,
+    valid_display_name, validate_id, DocumentLibrary, DriveItem, GraphClient, GraphError,
 };
 use async_trait::async_trait;
 use iris_core_domain::{
@@ -30,11 +30,12 @@ use std::{
 };
 use tokio::io::AsyncRead;
 
-/// Adapter for the default drive. Object references address item IDs, not paths.
+/// Adapter for a OneDrive drive or SharePoint library. Object references address item IDs, not paths.
 /// Use a distinct backend ID for each connection.
 pub struct OneDriveAdapter {
     client: GraphClient,
     backend_id: BackendId,
+    display_name: String,
     next_ticket: AtomicU64,
 }
 
@@ -43,11 +44,27 @@ impl OneDriveAdapter {
         Self {
             client,
             backend_id,
+            display_name: "OneDrive".into(),
             next_ticket: AtomicU64::new(1),
         }
     }
 
-    /// Discovers the default drive's root and returns its stable item ID.
+    /// Connects to a selected SharePoint document library, using its name for the session.
+    pub fn for_library(
+        client: &GraphClient,
+        backend_id: BackendId,
+        library: &DocumentLibrary,
+    ) -> Result<Self, GraphError> {
+        if !valid_display_name(&library.name) {
+            return Err(GraphError::InvalidLibrary);
+        }
+        Ok(Self {
+            display_name: library.name.clone(),
+            ..Self::new(client.for_drive_id(&library.id)?, backend_id)
+        })
+    }
+
+    /// Discovers the current drive's root and returns its stable item ID.
     pub async fn root(&self) -> Result<ObjectRef, BackendError> {
         let item = self.client.root().await?;
         Ok(self.object_ref(item.id, None, String::new()))
@@ -174,7 +191,7 @@ impl BackendAdapter for OneDriveAdapter {
         self.root().await?;
         Ok(BackendSession {
             backend_id: self.backend_id.clone(),
-            display_name: "OneDrive".into(),
+            display_name: self.display_name.clone(),
         })
     }
 

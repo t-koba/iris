@@ -315,6 +315,110 @@ async fn discovers_root_and_pages_with_unmodified_next_link() {
 }
 
 #[tokio::test]
+async fn selected_library_routes_root_listing_metadata_and_read() {
+    let mock = Mock::bind().await;
+    let download = Mock::bind().await;
+    let tokens = Tokens::default();
+    let client = mock.client(&tokens, 4096);
+    let library = DocumentLibrary {
+        id: "b!team+=%2f?#".into(),
+        name: "Team Documents".into(),
+    };
+    let adapter =
+        OneDriveAdapter::for_library(&client, BackendId("library".into()), &library).unwrap();
+    let path =
+        "/v1.0/drives/b%21team%2B%3D%252f%3F%23/items/disk%21root/children?$skiptoken=a%2fb+Y%3D";
+    let next = format!("{}{path}", mock.origin());
+    let location = format!("{}/blob?signature=mock", download.origin());
+    let server = mock.serve(vec![
+        json(ROOT),
+        json(ROOT),
+        json(&format!(r#"{{"value":[],"@odata.nextLink":"{next}"}}"#)),
+        json(&format!(r#"{{"value":[{FILE}]}}"#)),
+        json(FILE),
+        redirect(&location),
+        json(ROOT),
+    ]);
+    let download = download.serve(vec![reply("200 OK", "", "data")]);
+
+    assert_eq!(adapter.connect().await.unwrap().display_name, library.name);
+    let root = adapter.root().await.unwrap();
+    assert_eq!(root.key.backend_id.0, "library");
+    assert_eq!(root.key.stable_id.0, "disk!root");
+    let first = adapter.list_names(&root, None).await.unwrap();
+    assert_eq!(first.next_cursor.as_ref().unwrap().0, next);
+    let last = adapter.list_names(&root, first.next_cursor).await.unwrap();
+    assert!(last.next_cursor.is_none());
+    let file = &last.entries[0].name().object_ref;
+    assert_eq!(file.key.stable_id.0, "disk!file");
+    assert_eq!(
+        adapter.stat(file).await.unwrap().content_type.as_deref(),
+        Some("image/example")
+    );
+    let mut read = adapter.read(file, None).await.unwrap();
+    let mut body = String::new();
+    read.stream.read_to_string(&mut body).await.unwrap();
+    assert_eq!(body, "data");
+    // Selecting a library leaves the original client on the default drive.
+    client.root().await.unwrap();
+
+    let requests = server.await.unwrap();
+    let paths: Vec<_> = requests.iter().map(|request| target(request)).collect();
+    let prefix = "/v1.0/drives/b!team+=%252f%3F%23";
+    for root in &paths[..2] {
+        assert!(root.starts_with(&format!("{prefix}/root?")));
+    }
+    assert!(paths[2].starts_with(&format!("{prefix}/items/disk!root/children?")));
+    assert_eq!(paths[3], path);
+    assert!(paths[4].starts_with(&format!("{prefix}/items/disk!file?")));
+    assert_eq!(paths[5], format!("{prefix}/items/disk!file/content"));
+    assert!(paths[6].starts_with("/v1.0/me/drive/root?"));
+    let download = download.await.unwrap();
+    assert_eq!(target(&download[0]), "/blob?signature=mock");
+    assert_eq!(header_value(&download[0], "authorization"), None);
+}
+
+#[tokio::test]
+async fn selected_library_continuations_are_bound_to_drive_and_parent() {
+    let mock = Mock::bind().await;
+    let tokens = Tokens::default();
+    let client = mock.client(&tokens, 4096);
+    let selected = client.for_drive_id("b!library").unwrap();
+    let origin = mock.origin();
+    let invalid = [
+        format!("{origin}/v1.0/drives/b!other/items/disk!root/children"),
+        format!("{origin}/v1.0/me/drive/items/disk!root/children"),
+        format!("{origin}/v1.0/drives/b!library/items/other-folder/children"),
+    ];
+    let server = mock.serve(
+        invalid
+            .iter()
+            .map(|link| json(&format!(r#"{{"value":[],"@odata.nextLink":"{link}"}}"#)))
+            .collect(),
+    );
+    for (i, link) in invalid.iter().enumerate() {
+        // Reject on receipt, and also before asking for a token on caller-supplied URLs.
+        for cursor in [None, Some(link.as_str())] {
+            assert_eq!(
+                selected.children("disk!root", cursor).await.err(),
+                Some(GraphError::InvalidNextLink)
+            );
+        }
+        assert_eq!(tokens.calls(), i + 1);
+    }
+    let library_link = format!("{origin}/v1.0/drives/b!library/items/disk!root/children");
+    assert_eq!(
+        client
+            .children("disk!root", Some(&library_link))
+            .await
+            .err(),
+        Some(GraphError::InvalidNextLink)
+    );
+    assert_eq!(tokens.calls(), invalid.len());
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn rejects_untrusted_server_and_caller_continuations_before_bearer_dispatch() {
     let mock = Mock::bind().await;
     let tokens = Tokens::default();
@@ -371,7 +475,10 @@ fn discovery_reply(row: serde_json::Value, next_link: Option<&str>) -> String {
 async fn discovers_sharepoint_sites_and_libraries_one_page_at_a_time() {
     let mock = Mock::bind().await;
     let tokens = Tokens::default();
-    let client = mock.client(&tokens, 4096);
+    let client = mock
+        .client(&tokens, 4096)
+        .for_drive_id("b!library")
+        .unwrap();
     let search_page_two = "/v1.0/sites?$skiptoken=a%2fb+Y%3D&x=1&x=%2F";
     let drive_page_two = format!(
         "/v1.0/sites/{}/drives?$skiptoken=two%2B",
@@ -468,6 +575,27 @@ async fn sharepoint_discovery_rejects_invalid_ids_and_display_names() {
         "drive:selector",
         "line\nbreak",
     ];
+    for id in invalid_libraries {
+        assert_eq!(
+            client.for_drive_id(id).err(),
+            Some(GraphError::InvalidLibrary)
+        );
+    }
+    for name in [" ", "line\nbreak"] {
+        assert_eq!(
+            OneDriveAdapter::for_library(
+                &client,
+                BackendId("library".into()),
+                &DocumentLibrary {
+                    id: "b!library".into(),
+                    name: name.into()
+                },
+            )
+            .err(),
+            Some(GraphError::InvalidLibrary)
+        );
+    }
+    assert_eq!(tokens.calls(), 0);
     let server = mock.serve(
         invalid_sites
             .iter()
