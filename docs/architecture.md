@@ -302,9 +302,11 @@ writing. This is supported only on the default AWS endpoint. Source HEAD and GET
 source at or below 5 GB uses CopyObject; larger sources use sequential
 UploadPartCopy requests, without relaying data through Iris. Each request names
 the captured version and an inclusive byte range, and its response must identify
-that same source version. Parts are at most 5 GiB. AWS limits uploads to 10,000
-parts and 50 TB per object. Part ETags are opaque tokens used only to complete
-the upload. Ordinary unpinned copies still use CopyObject.
+that same source version. Parts are at most 5 GiB. AWS documents up to 10,000
+parts and a 48.8 TiB maximum object size ([multipart limits](https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html));
+the implementation derives the exact ceiling from 10,000 × 5 GiB. Part ETags
+are opaque tokens used only to complete the upload. Ordinary unpinned copies
+still use CopyObject.
 
 Multipart copy uses the pinned HEAD's user metadata and content headers, and
 reads the tag set for that version before creating the upload. If tags or metadata

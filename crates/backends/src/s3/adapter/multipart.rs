@@ -12,13 +12,12 @@ pub(super) const SINGLE_PART_UPLOAD_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub(super) const MULTIPART_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 const MULTIPART_UPLOAD_CONCURRENCY: usize = 8;
 
-// AWS limits: CopyObject is 5 GB; multipart copy uses parts up to 5 GiB,
-// at most 10,000 parts, and completed objects up to 50 TB. Only the final
-// part may be smaller than 5 MiB.
+// AWS S3 limits: CopyObject caps at 5 GB; multipart copy has at most 10,000
+// parts of up to 5 GiB (48.8 TiB total). Only the final part may be under 5 MiB.
 pub(super) const COPY_OBJECT_MAX_BYTES: u64 = 5_000_000_000;
 pub(super) const COPY_PART_MAX_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const MULTIPART_MAX_PARTS: u64 = 10_000;
-pub(super) const MULTIPART_MAX_OBJECT_BYTES: u64 = 50_000_000_000_000;
+pub(super) const MULTIPART_MAX_OBJECT_BYTES: u64 = MULTIPART_MAX_PARTS * COPY_PART_MAX_BYTES;
 
 type MultipartUploadFuture<'a> =
     Pin<Box<dyn Future<Output = Result<(i32, CompletedPart), BackendError>> + Send + 'a>>;

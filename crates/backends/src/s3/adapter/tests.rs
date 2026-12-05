@@ -1680,7 +1680,11 @@ async fn pinned_copy_requires_exact_metadata_and_tags_and_rejects_oversize_objec
 }
 
 #[tokio::test]
-async fn pinned_copy_aborts_on_any_bad_part_response() {
+async fn pinned_copy_accepts_documented_maximum_and_aborts_on_bad_parts() {
+    const {
+        assert!(MULTIPART_MAX_OBJECT_BYTES == 10_000 * COPY_PART_MAX_BYTES);
+        assert!(MULTIPART_MAX_OBJECT_BYTES > 50_000_000_000_000);
+    };
     for bad_part in [
         copied_part(None, "<ETag>token</ETag>"),
         copied_part(Some("different"), "<ETag>token</ETag>"),
