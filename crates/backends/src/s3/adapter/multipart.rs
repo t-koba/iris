@@ -2,8 +2,14 @@ use super::{
     encode_s3_component, S3Adapter, S3Client, CONDITIONAL_WRITE_RETRIES,
     S3_MULTIPART_COPY_VERSION_REQUIRED,
 };
+use aws_sdk_s3::config::interceptors::AfterDeserializationInterceptorContextRef;
+use aws_sdk_s3::config::{ConfigBag, Intercept, RuntimeComponents};
+use aws_sdk_s3::operation::create_multipart_upload::builders::CreateMultipartUploadFluentBuilder;
+use aws_sdk_s3::operation::get_object_tagging::GetObjectTaggingOutput;
 use aws_sdk_s3::operation::head_object::HeadObjectOutput;
-use aws_sdk_s3::types::CompletedPart;
+use aws_sdk_s3::primitives::{ByteStream, SdkBody};
+use aws_sdk_s3::types::{CompletedPart, Tag};
+use bytes::{BufMut, BytesMut};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use futures_util::Future;
 use iris_core_domain::types::error::BackendError;
@@ -20,6 +26,9 @@ const MULTIPART_UPLOAD_CONCURRENCY: usize = 8;
 pub(super) const COPY_OBJECT_MAX_BYTES: u64 = 5_000_000_000;
 pub(super) const COPY_PART_MAX_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const MULTIPART_MAX_PARTS: u64 = 10_000;
+const STREAMED_COPY_TARGET_PARTS: u64 = 1_000;
+// GetObject serves at most 5 TB in one request, independently of multipart limits.
+pub(super) const SINGLE_GET_MAX_BYTES: u64 = 5_000_000_000_000;
 pub(super) const MULTIPART_MAX_OBJECT_BYTES: u64 = MULTIPART_MAX_PARTS * COPY_PART_MAX_BYTES;
 
 type MultipartUploadFuture<'a> =
@@ -47,6 +56,15 @@ struct PendingCopyUpload {
     key: String,
     id: String,
     runtime: tokio::runtime::Handle,
+}
+
+impl PendingCopyUpload {
+    async fn abort(&mut self) {
+        // If cleanup fails or is canceled, Drop retries it in the background.
+        if abort_upload(&self.client, &self.bucket, &self.key, &self.id).await {
+            self.id.clear();
+        }
+    }
 }
 
 impl Drop for PendingCopyUpload {
@@ -121,20 +139,6 @@ impl S3Adapter {
             .await
             .map_err(|error| self.network_error("get_object_tagging", error))?;
         self.verify_source_version("get_object_tagging", Some(version), tags.version_id())?;
-        let tagging = (!tags.tag_set().is_empty()).then(|| {
-            tags.tag_set()
-                .iter()
-                .map(|tag| {
-                    format!(
-                        "{}={}",
-                        encode_s3_component(tag.key(), false),
-                        encode_s3_component(tag.value(), false)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("&")
-        });
-
         // Like CopyObject, carry user metadata and content headers, including
         // website redirects; ACL, storage class, and encryption use destination
         // defaults. The SDK exposes the HTTP Expires header through its typed field.
@@ -156,33 +160,11 @@ impl S3Adapter {
             .set_content_type(head.content_type)
             .set_website_redirect_location(head.website_redirect_location)
             .set_expires(expires)
-            .set_tagging(tagging);
+            .set_tagging(copy_tagging(tags.tag_set()));
         let copy_source = self.versioned_copy_source(src_key, version);
 
         for retry in 0..=CONDITIONAL_WRITE_RETRIES {
-            let create = create.clone().key(&key);
-            let (client, bucket, upload_key) =
-                (client.clone(), self.config.bucket.clone(), key.clone());
-            // Let an issued Create finish even if the caller drops the future. If
-            // its result is abandoned, the returned guard schedules the abort.
-            let mut upload = tokio::spawn(async move {
-                create.send().await.map(|response| {
-                    response
-                        .upload_id()
-                        .filter(|id| !id.is_empty())
-                        .map(|id| PendingCopyUpload {
-                            client,
-                            bucket,
-                            key: upload_key,
-                            id: id.to_owned(),
-                            runtime: tokio::runtime::Handle::current(),
-                        })
-                })
-            })
-            .await
-            .map_err(|error| self.network_error("create_multipart_upload", error))?
-            .map_err(|error| self.network_error("create_multipart_upload", error))?
-            .ok_or_else(|| self.network_error("create_multipart_upload", "missing upload id"))?;
+            let mut upload = self.start_copy_upload(client, &key, create.clone()).await?;
 
             let result = async {
                 let parts = self
@@ -198,10 +180,7 @@ impl S3Adapter {
                     return Ok(());
                 }
                 Err(failure) => {
-                    // If cleanup fails or is canceled, Drop retries it in the background.
-                    if abort_upload(&upload.client, &upload.bucket, &upload.key, &upload.id).await {
-                        upload.id.clear();
-                    }
+                    upload.abort().await;
                     match self
                         .multipart_retry_key(
                             requested_key,
@@ -219,6 +198,210 @@ impl S3Adapter {
             }
         }
         unreachable!("bounded multipart copy loop always returns")
+    }
+
+    pub(super) async fn copy_streamed_multipart(
+        &self,
+        src_key: &str,
+        head_size: u64,
+        requested_key: &str,
+        mut key: String,
+        on_conflict: &ConflictResolution,
+    ) -> Result<(), BackendError> {
+        self.require_conditional_writes(on_conflict)?;
+        check_single_get_copy_size(head_size)?;
+        let client = self.client().await?;
+
+        for retry in 0..=CONDITIONAL_WRITE_RETRIES {
+            // Each attempt streams one complete response. A destination conflict
+            // starts a new GET; partial streams are never resumed or mixed.
+            let source = client
+                .get_object()
+                .bucket(&self.config.bucket)
+                .key(src_key)
+                .customize()
+                .interceptor(WholeGetResponse)
+                .send()
+                .await
+                .map_err(|error| self.network_error("get_object", error))?;
+            let size = source
+                .content_length()
+                .and_then(|length| u64::try_from(length).ok())
+                .filter(|_| {
+                    source.content_range().is_none() && source.delete_marker() != Some(true)
+                })
+                .ok_or_else(|| {
+                    self.network_error("get_object", "invalid whole-object response length")
+                })?;
+            check_single_get_copy_size(size)?;
+            #[allow(deprecated)]
+            let expires = source.expires;
+            if source.missing_meta().is_some_and(|count| count != 0)
+                || (expires.is_none() && source.expires_string.is_some())
+            {
+                return Err(self.network_error("get_object", "source metadata is incomplete"));
+            }
+
+            // The key may have become versioned since HEAD. Pin the tag read if
+            // GET identified a version; otherwise tags are a separate observation.
+            let version = source
+                .version_id()
+                .filter(|id| !id.is_empty() && *id != "null");
+            let tags = client
+                .get_object_tagging()
+                .bucket(&self.config.bucket)
+                .key(src_key)
+                .set_version_id(version.map(str::to_owned))
+                .customize()
+                .interceptor(CompleteTagSet)
+                .send()
+                .await
+                .map_err(|error| self.network_error("get_object_tagging", error))?;
+            if version
+                != tags
+                    .version_id()
+                    .filter(|id| !id.is_empty() && *id != "null")
+                || source
+                    .tag_count()
+                    .is_some_and(|count| usize::try_from(count) != Ok(tags.tag_set().len()))
+            {
+                return Err(
+                    self.network_error("get_object_tagging", "source version or tag count changed")
+                );
+            }
+            let create = client
+                .create_multipart_upload()
+                .bucket(&self.config.bucket)
+                .set_metadata(source.metadata)
+                .set_cache_control(source.cache_control)
+                .set_content_disposition(source.content_disposition)
+                .set_content_encoding(source.content_encoding)
+                .set_content_language(source.content_language)
+                .set_content_type(source.content_type)
+                .set_website_redirect_location(source.website_redirect_location)
+                .set_expires(expires)
+                .set_tagging(copy_tagging(tags.tag_set()));
+            let mut upload = self.start_copy_upload(client, &key, create).await?;
+            let parts_result: Result<Vec<CompletedPart>, BackendError> = async {
+                let part_size = streamed_copy_part_size(size);
+                let count = size.div_ceil(part_size).max(1) as i32;
+                let mut reader = source.body.into_async_read();
+                let mut parts = Vec::with_capacity(count as usize);
+                let mut remaining = size;
+                for number in 1..=count {
+                    let length = remaining.min(part_size);
+                    let (body, mut returned) = copy_part_body(reader, length);
+                    let response = client
+                        .upload_part()
+                        .bucket(&upload.bucket)
+                        .key(&key)
+                        .upload_id(&upload.id)
+                        .part_number(number)
+                        .content_length(length as i64)
+                        .body(body)
+                        // This body consumes the one-shot GET stream. Retrying
+                        // it could replay only a suffix or empty body.
+                        .customize()
+                        .config_override(
+                            aws_sdk_s3::config::Builder::new()
+                                .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled()),
+                        )
+                        .send()
+                        .await
+                        .map_err(|error| self.network_error("upload_part", error))?;
+                    reader = returned.try_recv().map_err(|_| {
+                        self.network_error(
+                            "upload_part",
+                            "part did not consume the declared source length",
+                        )
+                    })?;
+                    remaining -= length;
+                    let token = response
+                        .e_tag()
+                        .filter(|token| !token.is_empty())
+                        .ok_or_else(|| self.network_error("upload_part", "missing part ETag"))?;
+                    parts.push(
+                        CompletedPart::builder()
+                            .part_number(number)
+                            .e_tag(token)
+                            .build(),
+                    );
+                }
+                if reader
+                    .read(&mut [0])
+                    .await
+                    .map_err(|error| self.network_error("get_object", error))?
+                    != 0
+                {
+                    return Err(
+                        self.network_error("get_object", "source body exceeds its content length")
+                    );
+                }
+                Ok(parts)
+            }
+            .await;
+            let result = match parts_result {
+                Ok(parts) => {
+                    self.complete_multipart_upload_attempt(&key, &upload.id, parts, on_conflict)
+                        .await
+                }
+                Err(error) => Err(MultipartFailure::from(error)),
+            };
+            match result {
+                Ok(()) => {
+                    upload.id.clear();
+                    return Ok(());
+                }
+                Err(failure) => {
+                    upload.abort().await;
+                    match self
+                        .multipart_retry_key(
+                            requested_key,
+                            &key,
+                            on_conflict,
+                            retry,
+                            failure.status,
+                        )
+                        .await?
+                    {
+                        Some(next) => key = next,
+                        None => return Err(*failure.error),
+                    }
+                }
+            }
+        }
+        unreachable!("bounded streamed multipart copy loop always returns")
+    }
+
+    async fn start_copy_upload(
+        &self,
+        client: &S3Client,
+        key: &str,
+        create: CreateMultipartUploadFluentBuilder,
+    ) -> Result<PendingCopyUpload, BackendError> {
+        let create = create.key(key);
+        let (client, bucket, upload_key) =
+            (client.clone(), self.config.bucket.clone(), key.to_owned());
+        // Let an issued Create finish even if the caller drops the future. If
+        // its result is abandoned, the returned guard schedules the abort.
+        tokio::spawn(async move {
+            create.send().await.map(|response| {
+                response
+                    .upload_id()
+                    .filter(|id| !id.is_empty())
+                    .map(|id| PendingCopyUpload {
+                        client,
+                        bucket,
+                        key: upload_key,
+                        id: id.to_owned(),
+                        runtime: tokio::runtime::Handle::current(),
+                    })
+            })
+        })
+        .await
+        .map_err(|error| self.network_error("create_multipart_upload", error))?
+        .map_err(|error| self.network_error("create_multipart_upload", error))?
+        .ok_or_else(|| self.network_error("create_multipart_upload", "missing upload id"))
     }
 
     async fn copy_pinned_parts(
@@ -594,6 +777,159 @@ impl S3Adapter {
     }
 }
 
+fn copy_tagging(tags: &[Tag]) -> Option<String> {
+    (!tags.is_empty()).then(|| {
+        tags.iter()
+            .map(|tag| {
+                format!(
+                    "{}={}",
+                    encode_s3_component(tag.key(), false),
+                    encode_s3_component(tag.value(), false)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("&")
+    })
+}
+
+#[derive(Debug)]
+struct WholeGetResponse;
+
+impl Intercept for WholeGetResponse {
+    fn name(&self) -> &'static str {
+        "WholeGetResponse"
+    }
+
+    fn read_after_deserialization(
+        &self,
+        context: &AfterDeserializationInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        _: &mut ConfigBag,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if context.output_or_error().is_ok() && context.response().status().as_u16() != 200 {
+            return Err("expected HTTP 200 for a whole-object S3 GET".into());
+        }
+        Ok(())
+    }
+}
+
+// The SDK fills in missing required XML fields with defaults. Check that an
+// empty tag set/value was actually sent rather than invented by deserialization.
+#[derive(Debug)]
+struct CompleteTagSet;
+
+impl Intercept for CompleteTagSet {
+    fn name(&self) -> &'static str {
+        "CompleteTagSet"
+    }
+
+    fn read_after_deserialization(
+        &self,
+        context: &AfterDeserializationInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        _: &mut ConfigBag,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use xml::reader::XmlEvent::{EndElement, StartElement};
+        let Ok(output) = context.output_or_error() else {
+            return Ok(());
+        };
+        let output = output
+            .downcast_ref::<GetObjectTaggingOutput>()
+            .ok_or("expected tag response")?;
+        let body = context
+            .response()
+            .body()
+            .bytes()
+            .ok_or("missing tag response body")?;
+        let mut elements =
+            xml::EventReader::new(body)
+                .into_iter()
+                .filter_map(|event| match event {
+                    Ok(StartElement { name, .. }) => Some((true, name.local_name)),
+                    Ok(EndElement { name }) => Some((false, name.local_name)),
+                    Err(_) => Some((false, String::new())),
+                    _ => None,
+                });
+        let mut expect = |start, name| {
+            elements
+                .next()
+                .is_some_and(|(s, n)| s == start && n == name)
+        };
+        if expect(true, "Tagging")
+            && expect(true, "TagSet")
+            && output.tag_set().iter().all(|_| {
+                expect(true, "Tag")
+                    && expect(true, "Key")
+                    && expect(false, "Key")
+                    && expect(true, "Value")
+                    && expect(false, "Value")
+                    && expect(false, "Tag")
+            })
+            && expect(false, "TagSet")
+            && expect(false, "Tagging")
+            && elements.next().is_none()
+        {
+            Ok(())
+        } else {
+            Err("incomplete S3 tag set".into())
+        }
+    }
+}
+
+fn check_single_get_copy_size(size: u64) -> Result<(), BackendError> {
+    if size > SINGLE_GET_MAX_BYTES {
+        return Err(BackendError::Unsupported {
+            operation: "S3 versionless copy exceeds the 5 TB single GetObject limit",
+        });
+    }
+    Ok(())
+}
+
+fn streamed_copy_part_size(size: u64) -> u64 {
+    size.div_ceil(STREAMED_COPY_TARGET_PARTS)
+        .max(MULTIPART_CHUNK_BYTES as u64)
+        .min(COPY_PART_MAX_BYTES)
+}
+
+fn copy_part_body<R: AsyncRead + Unpin + Send + 'static>(
+    reader: R,
+    length: u64,
+) -> (ByteStream, tokio::sync::oneshot::Receiver<R>) {
+    let (sender, returned) = tokio::sync::oneshot::channel();
+    if length == 0 {
+        let _ = sender.send(reader);
+        return (ByteStream::default(), returned);
+    }
+    let stream =
+        futures_util::stream::try_unfold(Some((reader, length, sender)), |state| async move {
+            let Some((mut reader, remaining, sender)) = state else {
+                return Ok(None);
+            };
+            // Bound each read independently of the UploadPart request length.
+            let limit = remaining.min(MULTIPART_CHUNK_BYTES as u64) as usize;
+            let mut chunk = BytesMut::with_capacity(limit);
+            let read = reader.read_buf(&mut (&mut chunk).limit(limit)).await?;
+            if read == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "short S3 source body",
+                ));
+            }
+            let next = if remaining == read as u64 {
+                // HTTP may not poll again after receiving the last payload bytes.
+                let _ = sender.send(reader);
+                None
+            } else {
+                Some((reader, remaining - read as u64, sender))
+            };
+            Ok(Some((chunk.freeze(), next)))
+        });
+    (
+        ByteStream::new(SdkBody::from_body_1_x(reqwest::Body::wrap_stream(stream))),
+        returned,
+    )
+}
+
 pub(super) async fn read_chunk(
     reader: &mut Pin<Box<dyn AsyncRead + Send>>,
     chunk_size: usize,
@@ -638,4 +974,28 @@ async fn await_uploaded_part(
             "multipart upload queue unexpectedly empty",
         )))
     })?
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn streamed_copy_grows_part_length_without_growing_stream_buffers() {
+    let part_size = streamed_copy_part_size(SINGLE_GET_MAX_BYTES);
+    assert!(part_size > MULTIPART_CHUNK_BYTES as u64);
+    assert!(part_size <= COPY_PART_MAX_BYTES);
+    assert_eq!(
+        SINGLE_GET_MAX_BYTES.div_ceil(part_size),
+        STREAMED_COPY_TARGET_PARTS
+    );
+    assert!(SINGLE_GET_MAX_BYTES.div_ceil(part_size) <= MULTIPART_MAX_PARTS);
+
+    let length = MULTIPART_CHUNK_BYTES as u64 + 1;
+    let (mut body, mut returned) = copy_part_body(tokio::io::repeat(42), length);
+    assert!(returned.try_recv().is_err());
+    let mut count = 0;
+    while let Some(chunk) = body.try_next().await.unwrap() {
+        assert!(!chunk.is_empty() && chunk.len() <= MULTIPART_CHUNK_BYTES);
+        count += chunk.len() as u64;
+    }
+    assert_eq!(count, length);
+    assert_eq!(returned.try_recv().unwrap().read_u8().await.unwrap(), 42);
 }

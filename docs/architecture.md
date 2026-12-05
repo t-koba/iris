@@ -200,7 +200,7 @@ Windows x64 でも、CI の Windows ランナー呼び出しに限り `scripts/w
 | 状況 | コピー | 移動 |
 |---|---|---|
 | 同じファイルシステム | クローン（APFS・Btrfs・XFS の reflink）。だめなら通常のコピー | 名前の変更 |
-| 同じストレージのサーバー上 | サーバー側コピー（S3 CopyObject、SMB のサーバー側コピー） | サーバー側コピー → 検証 → 元を削除 |
+| 同じストレージのサーバー上 | サーバー側コピー（SMB、S3 の単一コピーとバージョン固定コピー）。バージョンのない大きな S3 オブジェクトは単一 GET で中継 | サーバー側コピー → 検証 → 元を削除 |
 | それ以外 | クライアントが読んで書く（大きいファイルは範囲を分けて並列） | クライアント経由のコピー → 検証 → 元を削除 |
 
 4. マウント済みの共有に SSH の対応表があれば、SFTP または rsync で直接転送します。
@@ -302,27 +302,41 @@ writing. This is supported only on the default AWS endpoint. Source HEAD and GET
 CopyObject path for listed sources at or below 5 GB. The size hint is advisory;
 a stale small hint keeps CopyObject and its error is not retried as multipart. On
 the default AWS endpoint, large or size-unknown copies HEAD the source before
-writing; sources over 5 GB require a non-null `VersionId` and use the same
-version-pinned multipart path as Moves. If a size-only HEAD finds a small source,
-ordinary CopyObject remains unpinned; only copy-delete Moves carry a captured
-version through CopyObject. Custom endpoints retain the CopyObject route. Each multipart
-request names the captured version and an inclusive byte range, and its response
-must identify that same source version. Parts are at most 5 GiB. AWS documents up
-to 10,000 parts and a 48.8 TiB maximum object size
-([multipart limits](https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html));
-the implementation derives the exact ceiling from 10,000 × 5 GiB. Part ETags
-are opaque tokens used only to complete the upload. Large sources without a
-non-null version cannot use multipart copy; no ETag is treated as a revision.
+writing. If HEAD finds a small source, ordinary CopyObject remains unpinned;
+only copy-delete Moves carry a captured version through CopyObject. Custom
+endpoints retain the CopyObject route.
 
-Multipart copy uses the pinned HEAD's user metadata and content headers, and
-reads the tag set for that version before creating the upload. If tags or metadata
-cannot be read, it fails before creating the upload. Tags on a version can change;
-the copy uses the tag set read before the first attempt. Failed uploads are
-aborted on a best-effort basis, including when their copy future is dropped. If
-the create response is lost or the process exits, S3 lifecycle rules can clean up
-incomplete uploads. Only the transfer layer deletes the pinned source version,
-after a full content check of the destination. That deletion can reveal an older
-version at the source key.
+Above 5 GB, a non-null `VersionId` selects server-side multipart copy. Each
+`UploadPartCopy` names that version and an inclusive byte range, and its response
+must identify the same source version. AWS allows up to 10,000 parts of 5 GiB
+([multipart limits](https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html)).
+Without a non-null version, ordinary Copy relays a single whole-object
+`GetObject` response through Iris into sequential `UploadPart` requests, using
+client bandwidth and normal S3 data-transfer charges where applicable. AWS returns either
+the old or new object for a GET concurrent with an overwrite, never a mix
+([consistency model](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html#ConsistencyModel)).
+Iris does not issue range GETs or resume a partial response, and it never treats
+an ETag as a revision or checksum. A retryable destination conflict aborts the
+upload and starts a fresh whole-object GET for the next attempt, which may observe
+a newer current object. The route is limited to 5 TB per GET; 16 MiB stream
+buffers stay bounded while part sizes grow toward a 1,000-part target, below
+S3's 10,000-part protocol limit. The copy checks that the bytes consumed match
+the GET length before completing the upload. One-shot `UploadPart` body requests
+are not retried; a failed part aborts the upload so a later user retry starts a
+new whole-object GET.
+
+Multipart copies use user metadata and content headers from the pinned HEAD or
+whole-object GET. `GetObjectTagging` reads tags before the destination upload is
+created, and missing or incomplete metadata or tags stop the copy. Tags can
+change independently, so for a versionless object this separate read does not
+promise an atomic snapshot of the tags and bytes. Part ETags are opaque tokens
+used to complete the destination upload. Non-overwrite completion stays
+conditional; a conflict on a streamed copy aborts the upload before a fresh GET
+attempt. Failed uploads are aborted on a best-effort basis, including
+when their copy future is dropped. If the create response is lost or the process
+exits, S3 lifecycle rules can clean up incomplete uploads. Only the transfer
+layer deletes a pinned Move source, after a full content check of the
+destination. That deletion can reveal an older version at the source key.
 
 SMB copy-delete moves pin one regular source file with `FILE_READ_DATA|DELETE` and
 `ShareAccess=FILE_SHARE_READ`. While pinned, the server rejects conflicting write,

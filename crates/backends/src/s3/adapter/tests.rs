@@ -1,4 +1,4 @@
-use super::multipart::{COPY_PART_MAX_BYTES, MULTIPART_MAX_OBJECT_BYTES};
+use super::multipart::{COPY_PART_MAX_BYTES, MULTIPART_MAX_OBJECT_BYTES, SINGLE_GET_MAX_BYTES};
 use super::*;
 use aws_sdk_s3::config::http::{HttpRequest, HttpResponse};
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
@@ -79,14 +79,23 @@ impl HttpConnector for MockHttp {
             .pop_front()
             .expect("unexpected S3 request (possibly a write after a failed HEAD)");
         let bodies = self.bodies.clone();
+        let aws_chunked = request
+            .headers()
+            .get("x-amz-decoded-content-length")
+            .is_some();
         let completion_bodies = self.completion_bodies.clone();
         HttpConnectorFuture::new(async move {
             let body = aws_sdk_s3::primitives::ByteStream::new(request.into_body())
                 .collect()
                 .await
-                .unwrap()
+                .map_err(|err| ConnectorError::io(Box::new(err)))?
                 .into_bytes();
-            bodies.lock().unwrap().push(body_signature(&body));
+            let signature = if aws_chunked {
+                body_signature(&decode_aws_chunks(&body))
+            } else {
+                body_signature(&body)
+            };
+            bodies.lock().unwrap().push(signature);
             if completion {
                 completion_bodies
                     .lock()
@@ -99,6 +108,23 @@ impl HttpConnector for MockHttp {
             }
             response
         })
+    }
+}
+
+// UploadPart can use an SDK-generated checksum trailer for streaming request bodies.
+fn decode_aws_chunks(mut body: &[u8]) -> Vec<u8> {
+    let mut data = Vec::new();
+    loop {
+        let newline = body.windows(2).position(|w| w == b"\r\n").unwrap();
+        let size =
+            usize::from_str_radix(std::str::from_utf8(&body[..newline]).unwrap(), 16).unwrap();
+        if size == 0 {
+            return data;
+        }
+        body = &body[newline + 2..];
+        data.extend_from_slice(&body[..size]);
+        assert_eq!(&body[size..size + 2], b"\r\n");
+        body = &body[size + 2..];
     }
 }
 
@@ -1622,26 +1648,334 @@ async fn ordinary_large_copy_pins_all_parts_to_the_current_version() {
     }
 }
 
+fn copy_get(body: impl Into<SdkBody>, length: Option<&str>) -> HttpResponse {
+    let mut get = response(200, body).unwrap();
+    if let Some(length) = length {
+        get.headers_mut()
+            .insert("content-length", length.to_owned());
+    }
+    get.headers_mut().insert("etag", "opaque-not-a-revision");
+    get
+}
+
+fn uploaded_part(token: &str) -> MockResponse {
+    let mut part = response(200, "")?;
+    part.headers_mut().insert("etag", token.to_owned());
+    Ok(part)
+}
+
 #[tokio::test]
-async fn ordinary_large_copy_refuses_versionless_source_before_writing() {
-    let size = COPY_OBJECT_MAX_BYTES + 1;
+async fn ordinary_large_versionless_copy_streams_one_whole_get_with_metadata_and_tags() {
+    use futures_util::StreamExt;
+    const FRAME: usize = 64 * 1024;
+    let metadata = [
+        ("x-amz-meta-caption", "from GET"),
+        ("content-type", "image/tiff"),
+        ("content-disposition", "inline; filename=a.tiff"),
+        ("content-encoding", "gzip"),
+        ("content-language", "ja"),
+        ("cache-control", "max-age=30"),
+        ("expires", "Wed, 21 Oct 2015 07:28:00 GMT"),
+        ("x-amz-website-redirect-location", "/new-location"),
+    ];
     for version in [None, Some(""), Some("null")] {
-        // Even with an ETag header, there is no immutable source version.
-        let (mut s3, http) = adapter(vec![list_copy_source(size), sized_head(version, size)]);
-        s3.config.endpoint_url = None;
-        let source = copy_source(&s3, Some(size)).await;
-        assert!(matches!(
-            copy_to_target(&s3, &source, ConflictResolution::Overwrite).await,
-            Err(BackendError::Unsupported {
-                operation: S3_MULTIPART_COPY_VERSION_REQUIRED
-            })
-        ));
-        let requests = http.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(
-            requests[1],
-            ("HEAD".into(), "https://s3.test/archive/source.txt".into())
+        // HEAD selects the route but the key has shrunk before GET. Generate
+        // multiple stream frames and cross a part boundary within a frame.
+        let large = COPY_OBJECT_MAX_BYTES + 1;
+        let frame = bytes::Bytes::from(vec![42; FRAME]);
+        let stream = futures_util::stream::repeat(Ok::<_, std::convert::Infallible>(frame))
+            .take(MULTIPART_CHUNK_BYTES / FRAME - 1)
+            .chain(futures_util::stream::iter([Ok(bytes::Bytes::from(
+                vec![7; FRAME + 1],
+            ))]));
+        let mut get = copy_get(
+            SdkBody::from_body_1_x(reqwest::Body::wrap_stream(stream)),
+            Some(&(MULTIPART_CHUNK_BYTES + 1).to_string()),
         );
+        get.headers_mut().insert("x-amz-tagging-count", "2");
+        for (name, value) in metadata {
+            get.headers_mut().insert(name, value);
+        }
+        let mut head = sized_head(version, large).unwrap();
+        head.headers_mut().insert("x-amz-meta-caption", "from HEAD");
+        head.headers_mut().insert("etag", "not-a-version");
+        let (mut s3, http) = adapter(vec![
+            list_copy_source(large), response(404, ""), Ok(head), Ok(get),
+            tagging(None, "<Tag><Key>sp ace</Key><Value>+&amp;=/日</Value></Tag><Tag><Key>empty</Key><Value></Value></Tag>"),
+            start_upload(1), uploaded_part("opaque-one"), uploaded_part("opaque-two"), completed_upload(),
+        ]);
+        s3.config.endpoint_url = None;
+        let source = copy_source(&s3, Some(large)).await;
+        copy_to_target(&s3, &source, ConflictResolution::Fail)
+            .await
+            .unwrap();
+
+        let requests = http.requests.lock().unwrap();
+        assert_eq!(requests.len(), 9);
+        assert_eq!(
+            requests[3],
+            (
+                "GET".into(),
+                "https://s3.test/archive/source.txt?x-id=GetObject".into()
+            )
+        );
+        assert_eq!(
+            requests[4],
+            (
+                "GET".into(),
+                "https://s3.test/archive/source.txt?tagging".into()
+            )
+        );
+        assert!(http.ranges.lock().unwrap().is_empty());
+        assert!(http.copy_sources.lock().unwrap().is_empty());
+        for (idx, number) in [(6, 1), (7, 2)] {
+            assert_eq!(requests[idx].0, "PUT");
+            assert!(requests[idx].1.contains("x-id=UploadPart&"));
+            assert!(requests[idx].1.contains(&format!("partNumber={number}")));
+        }
+        let headers = http.create_headers.lock().unwrap();
+        for (name, value) in metadata {
+            assert_eq!(headers[0].get(name), Some(value), "{name}");
+        }
+        assert_eq!(
+            headers[0].get("x-amz-tagging"),
+            Some("sp%20ace=%2B%26%3D%2F%E6%97%A5&empty=")
+        );
+        let conditions = http.conditions.lock().unwrap();
+        assert!(conditions[..8].iter().all(Option::is_none));
+        assert_eq!(conditions[8].as_deref(), Some("*"));
+        let mut expected = vec![42; MULTIPART_CHUNK_BYTES - FRAME];
+        expected.resize(MULTIPART_CHUNK_BYTES, 7);
+        assert_eq!(
+            http.bodies.lock().unwrap()[6..8],
+            [body_signature(&expected), body_signature(&[7])]
+        );
+        let completion = &http.completion_bodies.lock().unwrap()[0];
+        assert!(completion.contains(concat!(
+            "<Part><ETag>opaque-one</ETag><PartNumber>1</PartNumber></Part>",
+            "<Part><ETag>opaque-two</ETag><PartNumber>2</PartNumber></Part>"
+        )));
+    }
+}
+
+fn streamed_copy_adapter(responses: Vec<MockResponse>) -> (S3Adapter, MockHttp, ObjectRef) {
+    let (mut s3, http) = adapter(responses);
+    s3.config.endpoint_url = None;
+    (s3, http, object("source.txt"))
+}
+
+#[tokio::test]
+async fn streamed_copy_rejects_invalid_get_or_tags_before_creating_upload() {
+    let (s3, http, source) =
+        streamed_copy_adapter(vec![sized_head(None, SINGLE_GET_MAX_BYTES + 1)]);
+    assert!(matches!(
+        copy_to_target(&s3, &source, ConflictResolution::Overwrite).await,
+        Err(BackendError::Unsupported { operation }) if operation.contains("5 TB")
+    ));
+    assert_eq!(http.requests.lock().unwrap().len(), 1);
+
+    let get = || copy_get("abc", Some("3"));
+    let with_header = |name: &'static str, value: &'static str| {
+        let mut get = get();
+        get.headers_mut().insert(name, value);
+        get
+    };
+    let mut partial = response(206, "abc").unwrap();
+    partial.headers_mut().insert("content-length", "3");
+    for (get, tags, oversize) in [
+        (copy_get("", None), None, false),
+        (copy_get("", Some("-1")), None, false),
+        (copy_get("", Some("NaN")), None, false),
+        (
+            copy_get("", Some(&(SINGLE_GET_MAX_BYTES + 1).to_string())),
+            None,
+            true,
+        ),
+        (partial, None, false),
+        (with_header("content-range", "bytes 0-2/4"), None, false),
+        (with_header("x-amz-missing-meta", "1"), None, false),
+        (with_header("expires", "not a date"), None, false),
+        (
+            get(),
+            Some(response(403, "<Error><Code>AccessDenied</Code></Error>")),
+            false,
+        ),
+        (get(), Some(response(200, "<Tagging/>")), false),
+        (
+            get(),
+            Some(tagging(None, "<Tag><Key>missing-value</Key></Tag>")),
+            false,
+        ),
+        (
+            with_header("x-amz-tagging-count", "1"),
+            Some(tagging(None, "")),
+            false,
+        ),
+        (get(), Some(tagging(Some("other-version"), "")), false),
+    ] {
+        let mut responses = vec![sized_head(None, COPY_OBJECT_MAX_BYTES + 1), Ok(get)];
+        let count = 2 + usize::from(tags.is_some());
+        responses.extend(tags);
+        let (s3, http, source) = streamed_copy_adapter(responses);
+        let result = copy_to_target(&s3, &source, ConflictResolution::Overwrite).await;
+        if oversize {
+            assert!(
+                matches!(result, Err(BackendError::Unsupported { operation }) if operation.contains("5 TB"))
+            );
+        } else {
+            assert!(
+                matches!(result, Err(BackendError::Network(_))),
+                "{result:?}"
+            );
+        }
+        assert!(http.create_headers.lock().unwrap().is_empty());
+        assert_eq!(http.requests.lock().unwrap().len(), count);
+    }
+}
+
+#[tokio::test]
+async fn streamed_copy_aborts_on_length_mismatch_or_nonretryable_conflict() {
+    for (length, policy, status) in [
+        (2, ConflictResolution::Overwrite, None), // longer than declared
+        (4, ConflictResolution::Overwrite, None), // shorter than declared
+        (3, ConflictResolution::Fail, Some(412)),
+    ] {
+        let conditional = !matches!(policy, ConflictResolution::Overwrite);
+        let mut responses = conditional
+            .then(|| response(404, ""))
+            .into_iter()
+            .collect::<Vec<_>>();
+        responses.extend([
+            sized_head(Some("null"), COPY_OBJECT_MAX_BYTES + 1),
+            Ok(copy_get("abc", Some(&length.to_string()))),
+            tagging(None, ""),
+            start_upload(1),
+            uploaded_part("token"),
+        ]);
+        responses.extend(status.map(|status| response(status, "")));
+        responses.push(response(204, ""));
+        let count = responses.len();
+        let (s3, http, source) = streamed_copy_adapter(responses);
+        let result = copy_to_target(&s3, &source, policy).await;
+        if status == Some(412) {
+            assert!(matches!(result, Err(BackendError::Conflict { .. })));
+        } else {
+            assert!(result.is_err());
+        }
+        assert_eq!(
+            http.completion_bodies.lock().unwrap().len(),
+            usize::from(status.is_some())
+        );
+        let requests = http.requests.lock().unwrap();
+        assert_eq!(requests.len(), count);
+        assert_eq!(requests[count - 1].0, "DELETE");
+        assert!(requests[count - 1]
+            .1
+            .contains("target.txt?x-id=AbortMultipartUpload&uploadId=first"));
+        if conditional {
+            assert_eq!(
+                http.conditions.lock().unwrap()[count - 2].as_deref(),
+                Some("*")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn streamed_copy_retries_completion_conflicts_with_a_fresh_get() {
+    for (policy, status, second_key) in [
+        (ConflictResolution::Fail, 409, "target.txt?uploads"),
+        (
+            ConflictResolution::Rename,
+            412,
+            "target%20%281%29.txt?uploads",
+        ),
+    ] {
+        let responses = vec![
+            response(404, ""), // Initial destination check.
+            sized_head(Some("null"), COPY_OBJECT_MAX_BYTES + 1),
+            Ok(copy_get("old", Some("3"))),
+            tagging(None, ""),
+            start_upload(1),
+            uploaded_part("old-token"),
+            response(status, ""),
+            response(204, ""), // Abort the first upload before resolving again.
+            response(404, ""), // Destination check for the retry.
+            Ok(copy_get("new", Some("3"))),
+            tagging(None, ""),
+            start_upload(2),
+            uploaded_part("new-token"),
+            completed_upload(),
+        ];
+        let (s3, http, source) = streamed_copy_adapter(responses);
+        copy_to_target(&s3, &source, policy).await.unwrap();
+
+        let requests = http.requests.lock().unwrap();
+        assert_eq!(requests.len(), 14);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(method, uri)| { method == "GET" && uri.contains("x-id=GetObject") })
+                .count(),
+            2
+        );
+        assert!(requests[11].1.contains(second_key));
+        assert_eq!(requests[7].0, "DELETE");
+        assert_eq!(requests[13].0, "POST");
+        assert!(http.ranges.lock().unwrap().is_empty());
+        let bodies = http.bodies.lock().unwrap();
+        assert_eq!(bodies[5], body_signature(b"old"));
+        assert_eq!(bodies[12], body_signature(b"new"));
+        let conditions = http.conditions.lock().unwrap();
+        assert_eq!(conditions[6].as_deref(), Some("*"));
+        assert_eq!(conditions[13].as_deref(), Some("*"));
+    }
+}
+
+#[tokio::test]
+async fn dropping_streamed_copy_aborts_even_while_create_or_upload_part_is_in_flight() {
+    for cancel_during_create in [true, false] {
+        let mut responses = vec![
+            sized_head(None, COPY_OBJECT_MAX_BYTES + 1),
+            Ok(copy_get("abc", Some("3"))),
+            tagging(None, ""),
+            start_upload(1),
+        ];
+        if !cancel_during_create {
+            responses.push(uploaded_part("unused"));
+        }
+        responses.push(response(204, ""));
+        let count = responses.len();
+        let (s3, http, source) = streamed_copy_adapter(responses);
+        let (started_tx, started) = oneshot::channel();
+        let (resume, resume_rx) = oneshot::channel();
+        *http.gate.lock().unwrap() = Some((count - 2, started_tx, resume_rx));
+        let copy = tokio::spawn(async move {
+            copy_to_target(&s3, &source, ConflictResolution::Overwrite).await
+        });
+        let timeout = std::time::Duration::from_secs(5);
+        tokio::time::timeout(timeout, started)
+            .await
+            .unwrap()
+            .unwrap();
+        copy.abort();
+        assert!(copy.await.unwrap_err().is_cancelled());
+        if cancel_during_create {
+            resume.send(()).unwrap(); // Create reveals its upload ID only after cancellation.
+        }
+        tokio::time::timeout(timeout, async {
+            while http.requests.lock().unwrap().len() < count {
+                http.request_sent.notified().await;
+            }
+        })
+        .await
+        .unwrap();
+        let requests = http.requests.lock().unwrap();
+        assert_eq!(requests.len(), count);
+        assert_eq!(requests[count - 1].0, "DELETE");
+        assert!(requests[count - 1]
+            .1
+            .contains("target.txt?x-id=AbortMultipartUpload&uploadId=first"));
     }
 }
 

@@ -930,15 +930,26 @@ impl BackendAdapter for S3Adapter {
                     self.network_error("copy", "invalid source length or delete marker")
                 })?;
             if size > COPY_OBJECT_MAX_BYTES {
-                self.copy_pinned_multipart(
-                    &src_key,
-                    head,
-                    size,
-                    &requested_dst_key,
-                    dst_key,
-                    &options.on_conflict,
-                )
-                .await?;
+                if move_version.is_none() && matches!(head.version_id(), None | Some("" | "null")) {
+                    self.copy_streamed_multipart(
+                        &src_key,
+                        size,
+                        &requested_dst_key,
+                        dst_key,
+                        &options.on_conflict,
+                    )
+                    .await?;
+                } else {
+                    self.copy_pinned_multipart(
+                        &src_key,
+                        head,
+                        size,
+                        &requested_dst_key,
+                        dst_key,
+                        &options.on_conflict,
+                    )
+                    .await?;
+                }
                 return Ok(self.next_ticket(OperationKind::Copy));
             }
             // Ordinary small copies retain current-object CopyObject permissions;

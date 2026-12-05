@@ -18,7 +18,7 @@ Rust と [iced](https://iced.rs) で作ったクロスプラットフォーム�
   アプリ再起動後の再開、競合時の確認、元に戻す／やり直し。
   S3 からのファイル移動は、AWS の標準エンドポイントで移動元に空でも `null` でもない `VersionId` がある場合に限ります。
   コピーを検証してからそのバージョンだけを削除するため、移動元に以前のバージョンが表示されることがあります。この操作は元に戻せません。
-  同一 S3 接続内の Copy と Move は 5 GB 以下なら `CopyObject`、5 GB 超なら既定 AWS エンドポイントでコピー元または移動元に空でも `null` でもない `VersionId` がある場合に限り、最大 48.8 TiB のバージョン固定 multipart `UploadPartCopy` を使います。VersionId のない大きな Copy や multipart 上限を超える操作は失敗し、Move は移動元を削除しません。カスタムエンドポイントの Copy は `CopyObject` の 5 GB 制限に従います。
+  同一 S3 接続内の通常 Copy は 5 GB 以下なら非固定の `CopyObject` を使います。既定 AWS エンドポイントでは、5 GB 超の Copy は非 null `VersionId` があれば最大 48.8 TiB のバージョン固定 multipart `UploadPartCopy`、VersionId がなければ最大 5 TB まで単一の全体 `GetObject` 応答を Iris 経由で multipart upload に中継します。後者はクライアントのネットワークを使い、通常の S3 データ転送料金が適用される場合があります。5 TB 超の VersionId のない Copy は失敗します。Copy-delete Move はサイズを問わず非 null `VersionId` が必要で、コピー検証後にそのバージョンだけを削除します。カスタムエンドポイントの Copy は引き続き `CopyObject` の 5 GB 制限に従います。
   カスタムエンドポイント、S3 フォルダの移動、既存の Google Drive ファイルへの S3 からの上書き移動は対象外です。
   コピー元をコピー時の同一項目に結び付けて安全に削除できない場合、copy-delete の Move を拒否します（例: ローカルパスから別バックエンドへの Move、Drive をコピー元とする別バックエンドへの Move）。SMB の通常ファイル Move は読み取りと削除を同じ開いたハンドルに結び付けて行いますが、フォルダー Move は対象外です。Copy、明示的な削除、同一接続内のネイティブ Move は引き続き利用できます。
   コピー先の更新日時は元のファイルと同じになり（S3・pCloud など保持できない保存先を除く）、
