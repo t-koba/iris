@@ -30,8 +30,10 @@ use tiff_numeric::*;
 const RAW_CORE_EXTENSIONS: &[&str] = &["arw", "cr3", "dng", "nef"];
 
 const MIN_JPEG_BYTES: usize = 256;
-// Read one bounded prefix, falling back to the full range only for unusually late SOF markers.
+// Keep the measured CR3 common path to one bounded prefix read.
 const JPEG_PROBE_BYTES: usize = 256 * 1024;
+// Extend only candidates without dimensions before reading the remainder for unusually late SOFs.
+const JPEG_MIDDLE_PROBE_BYTES: usize = 512 * 1024;
 const MAX_IFD_VISITS: usize = 96;
 const MAX_IFD_ENTRIES: usize = 512;
 const MAX_TAG_ARRAY_COUNT: usize = 256;

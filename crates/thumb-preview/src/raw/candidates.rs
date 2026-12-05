@@ -74,12 +74,26 @@ pub(super) fn candidate_from_range(
     }
 
     let probe_len = len.min(JPEG_PROBE_BYTES);
-    let probe = source.read_range(start, probe_len)?;
+    let mut probe = source.read_range(start, probe_len)?;
     let (width, height) = match crate::jpeg::jpeg_dimensions(&probe) {
         Some(dimensions) => dimensions,
         None if probe_len < len => {
-            let full = source.read_range(start, len)?;
-            crate::jpeg::jpeg_dimensions(&full)?
+            let middle_len = len.min(JPEG_MIDDLE_PROBE_BYTES);
+            let missing_len = middle_len.checked_sub(probe_len)?;
+            if missing_len != 0 {
+                let missing_start = start.checked_add(u64::try_from(probe_len).ok()?)?;
+                probe.extend_from_slice(&source.read_range(missing_start, missing_len)?);
+            }
+            match crate::jpeg::jpeg_dimensions(&probe) {
+                Some(dimensions) => dimensions,
+                None if middle_len < len => {
+                    let remaining_len = len.checked_sub(middle_len)?;
+                    let remaining_start = start.checked_add(u64::try_from(middle_len).ok()?)?;
+                    probe.extend_from_slice(&source.read_range(remaining_start, remaining_len)?);
+                    crate::jpeg::jpeg_dimensions(&probe)?
+                }
+                None => return None,
+            }
         }
         None => return None,
     };
@@ -139,6 +153,7 @@ pub(super) fn candidate_from_bytes(bytes: Vec<u8>) -> Option<StructuredJpegCandi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
     use std::cell::RefCell;
 
     struct RecordingSource {
@@ -174,21 +189,6 @@ mod tests {
         ]
     }
 
-    #[test]
-    fn early_sof_needs_only_the_bounded_probe() {
-        let mut data = vec![0xFF, 0xD8];
-        data.extend_from_slice(&sof0(200, 100));
-        data.extend_from_slice(&[0xFF, 0xD9]);
-        data.resize(JPEG_PROBE_BYTES + 1, 0);
-        let source = RecordingSource {
-            data,
-            reads: RefCell::new(Vec::new()),
-        };
-        let candidate = candidate_from_range(&source, 0, source.data.len()).unwrap();
-        assert_eq!((candidate.width, candidate.height), (200, 100));
-        assert_eq!(source.reads.into_inner(), vec![(0, JPEG_PROBE_BYTES)]);
-    }
-
     fn max_length_app_segment(marker: u8) -> Vec<u8> {
         let mut segment = vec![0xFF, marker, 0xFF, 0xFF];
         // Marker plus a maximum-length segment (length field and payload).
@@ -196,47 +196,109 @@ mod tests {
         segment
     }
 
-    #[test]
-    fn middle_sof_needs_only_the_bounded_probe() {
-        let start = 37;
-        let len = JPEG_PROBE_BYTES - 1;
-        let mut data = vec![0; start];
-        data.extend_from_slice(&[0xFF, 0xD8]);
-        data.extend_from_slice(&max_length_app_segment(0xE0));
-        // APP0 ends just past the 64 KiB probe boundary.
-        data.extend_from_slice(&sof0(640, 480));
-        data.extend_from_slice(&[0xFF, 0xD9]);
-        data.resize(start + len, 0);
-        let source = RecordingSource {
-            data,
-            reads: RefCell::new(Vec::new()),
-        };
-        let start = start as u64;
-        let candidate = candidate_from_range(&source, start, len).unwrap();
-        assert_eq!((candidate.width, candidate.height), (640, 480));
-        assert_eq!(source.reads.into_inner(), vec![(start, len)]);
+    fn assert_exact_candidate_sha(
+        candidate: StructuredJpegCandidate,
+        source: &RecordingSource,
+        start: usize,
+        len: usize,
+    ) {
+        let expected = Sha256::digest(&source.data[start..start + len]);
+        let extracted = candidate
+            .into_bytes(source)
+            .expect("read selected JPEG range");
+        assert_eq!(Sha256::digest(&extracted), expected);
     }
 
     #[test]
-    fn late_sof_falls_back_without_losing_dimensions() {
+    fn sofs_after_64k_stay_in_the_current_single_prefix() {
         let mut data = vec![0xFF, 0xD8];
-        // Four maximum-length APP segments push the SOF just past 256 KiB.
-        for marker in [0xE0, 0xE1, 0xE0, 0xE1] {
-            data.extend_from_slice(&max_length_app_segment(marker));
-        }
-        data.extend_from_slice(&sof0(640, 480));
+        data.extend_from_slice(&max_length_app_segment(0xE0));
+        // Model a SOF beyond the former 64 KiB probe but inside the current 256 KiB prefix.
+        data.extend_from_slice(&sof0(200, 100));
         data.extend_from_slice(&[0xFF, 0xD9]);
-        let total = data.len();
+        let total = 2 * 1024 * 1024;
+        data.resize(total, 0);
         let source = RecordingSource {
             data,
             reads: RefCell::new(Vec::new()),
         };
         let candidate = candidate_from_range(&source, 0, total).unwrap();
+        assert_eq!((candidate.width, candidate.height), (200, 100));
+        assert_eq!(source.reads.borrow().as_slice(), &[(0, JPEG_PROBE_BYTES)]);
+    }
+
+    #[test]
+    fn mid_sof_uses_only_the_bounded_middle_probe_and_preserves_exact_bytes() {
+        let start = 37;
+        let mut data = vec![0; start];
+        data.extend_from_slice(&[0xFF, 0xD8]);
+        for marker in [0xE0, 0xE1, 0xE0, 0xE1] {
+            data.extend_from_slice(&max_length_app_segment(marker));
+        }
+        // Four maximum APP segments place SOF just beyond the 256 KiB prefix.
+        data.extend_from_slice(&sof0(640, 480));
+        data.extend_from_slice(&[0xFF, 0xD9]);
+        let len = 2 * 1024 * 1024;
+        data.resize(start + len, 0);
+        let source = RecordingSource {
+            data,
+            reads: RefCell::new(Vec::new()),
+        };
+        let start_u64 = start as u64;
+        let candidate = candidate_from_range(&source, start_u64, len).unwrap();
         assert_eq!((candidate.width, candidate.height), (640, 480));
-        assert_eq!(candidate.byte_len, total);
+        assert_eq!(candidate.byte_len, len);
+        let probe_reads = source.reads.borrow().clone();
+        let probe_bytes: usize = probe_reads.iter().map(|(_, size)| size).sum();
         assert_eq!(
-            source.reads.into_inner(),
-            vec![(0, JPEG_PROBE_BYTES), (0, total)]
+            probe_reads,
+            vec![
+                (start_u64, JPEG_PROBE_BYTES),
+                (
+                    start_u64 + JPEG_PROBE_BYTES as u64,
+                    JPEG_MIDDLE_PROBE_BYTES - JPEG_PROBE_BYTES
+                ),
+            ]
         );
+        assert_eq!(probe_bytes, JPEG_MIDDLE_PROBE_BYTES);
+        assert_exact_candidate_sha(candidate, &source, start, len);
+    }
+
+    #[test]
+    fn very_late_sof_scans_the_remainder_once_and_preserves_exact_bytes() {
+        let mut data = vec![0xFF, 0xD8];
+        // Eight maximum APP segments put SOF just beyond the 512 KiB middle bound.
+        for marker in [0xE0, 0xE1, 0xE0, 0xE1, 0xE0, 0xE1, 0xE0, 0xE1] {
+            data.extend_from_slice(&max_length_app_segment(marker));
+        }
+        data.extend_from_slice(&sof0(640, 480));
+        data.extend_from_slice(&[0xFF, 0xD9]);
+        let len = 2 * 1024 * 1024;
+        data.resize(len, 0);
+        let source = RecordingSource {
+            data,
+            reads: RefCell::new(Vec::new()),
+        };
+        let candidate = candidate_from_range(&source, 0, len).unwrap();
+        assert_eq!((candidate.width, candidate.height), (640, 480));
+        assert_eq!(candidate.byte_len, len);
+        let probe_reads = source.reads.borrow().clone();
+        let probe_bytes: usize = probe_reads.iter().map(|(_, size)| size).sum();
+        assert_eq!(
+            probe_reads,
+            vec![
+                (0, JPEG_PROBE_BYTES),
+                (
+                    JPEG_PROBE_BYTES as u64,
+                    JPEG_MIDDLE_PROBE_BYTES - JPEG_PROBE_BYTES,
+                ),
+                (
+                    JPEG_MIDDLE_PROBE_BYTES as u64,
+                    len - JPEG_MIDDLE_PROBE_BYTES,
+                ),
+            ]
+        );
+        assert_eq!(probe_bytes, len);
+        assert_exact_candidate_sha(candidate, &source, 0, len);
     }
 }
