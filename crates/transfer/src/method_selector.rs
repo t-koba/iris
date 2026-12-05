@@ -154,8 +154,8 @@ pub fn select_copy_method(
     CopyMethod::ClientRelayCopy
 }
 
-/// Prefer same-backend rename. Revision-bound trash uses relay + verify; otherwise
-/// require permanent deletion and prefer server-side copy when available.
+/// Prefer native rename. Refuse copy-then-delete for ETag-capable sources without
+/// conditional removal; an unconditional delete could remove a concurrent update.
 pub fn select_move_method(
     src_capabilities: &CapabilitySet,
     _dst_capabilities: &CapabilitySet,
@@ -167,6 +167,12 @@ pub fn select_move_method(
 
     if src_capabilities.can_conditional_trash {
         return Some(MoveMethod::ClientRelayThenDelete);
+    }
+
+    // Do not turn an ETag-capable source into an unconditional permanent delete.
+    // ETag alone is not a revision-bound delete operation; preserve the source instead.
+    if src_capabilities.can_etag {
+        return None;
     }
 
     if !src_capabilities.can_permanently_delete {
@@ -251,6 +257,8 @@ mod tests {
     fn same_backend_rename_does_not_require_permanent_delete() {
         let source = CapabilitySet {
             can_rename: true,
+            can_etag: true,
+            can_permanently_delete: true,
             ..CapabilitySet::default()
         };
         assert_eq!(
@@ -278,10 +286,10 @@ mod tests {
     }
 
     #[test]
-    fn test_s3_same_backend_move_selects_server_side() {
+    fn etag_source_without_conditional_removal_cannot_be_moved_by_copy_delete() {
         let caps = s3_caps();
-        let method = select_move_method(&caps, &caps, true);
-        assert_eq!(method, Some(MoveMethod::ServerSideCopyThenDelete));
+        assert_eq!(select_move_method(&caps, &caps, true), None);
+        assert_eq!(select_move_method(&caps, &local_caps(), false), None);
     }
 
     #[test]

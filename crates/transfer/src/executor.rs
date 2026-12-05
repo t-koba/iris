@@ -623,7 +623,8 @@ pub fn finish_file(progress_tx: &watch::Sender<ProgressInfo>, bytes: u64) -> Tra
     }
 }
 
-/// Only called after verification succeeded.
+/// Only called after verification succeeded. ETag-capable sources without conditional trash
+/// are rejected because permanent deletion cannot be bound to the verified source revision.
 #[tracing::instrument(
     skip(src_backend, source_etag),
     fields(path_hash = %iris_core_domain::observability::path_hash(&src.display_path))
@@ -636,13 +637,18 @@ pub async fn delete_source_after_verify(
     use iris_core_domain::types::options::DeleteMode;
 
     debug!("removing source after successful verify");
-    if src_backend.capabilities().can_conditional_trash {
+    let capabilities = src_backend.capabilities();
+    if capabilities.can_conditional_trash {
         let etag = source_etag.filter(|tag| is_strong_http_etag(tag)).ok_or(
             BackendError::Unsupported {
                 operation: "move source without a strong ETag captured before copying",
             },
         )?;
         src_backend.trash_if_match(src, etag).await?;
+    } else if capabilities.can_etag {
+        return Err(BackendError::Unsupported {
+            operation: "move source without conditional revision removal",
+        });
     } else {
         src_backend.delete(src, DeleteMode::Permanent).await?;
     }
@@ -1514,6 +1520,7 @@ mod tests {
         metadata_has_size: bool,
         metadata_has_etag: bool,
         metadata_etag_override: Option<String>,
+        can_etag: bool,
         conditional_trash_etag: Option<Mutex<Option<String>>>,
         require_content_length: bool,
         generated_source: Option<(String, u64)>,
@@ -1560,6 +1567,7 @@ mod tests {
                 metadata_has_size: true,
                 metadata_has_etag: true,
                 metadata_etag_override: None,
+                can_etag: true,
                 conditional_trash_etag: None,
                 require_content_length: false,
                 generated_source: None,
@@ -2292,7 +2300,7 @@ mod tests {
                 can_rename: true,
                 can_provide_progress: true,
                 can_verify_by_checksum: true,
-                can_etag: true,
+                can_etag: self.can_etag,
                 can_conditional_trash: self.conditional_trash_etag.is_some(),
                 ..CapabilitySet::default()
             }
@@ -2324,7 +2332,9 @@ mod tests {
             release: tokio::sync::Notify::new(),
             cancel_on_finish: cancel_on_finish.then(|| control.clone()),
         });
-        let src_backend = Arc::new(MockBackend::new("src", false));
+        let mut source = MockBackend::new("src", false);
+        source.can_etag = false;
+        let src_backend = Arc::new(source);
         let mut dst_backend = MockBackend::new("dst", false);
         // Only strong verification reads the destination, after the copy finishes.
         dst_backend.verification_read_gate = Some(Arc::clone(&gate));
@@ -2488,6 +2498,28 @@ mod tests {
                 Some(payload.as_slice())
             );
         }
+    }
+
+    #[tokio::test]
+    async fn delete_after_verify_rejects_unconditional_removal_for_etag_backend() {
+        let mut source = MockBackend::new("s3", false);
+        source.can_etag = true;
+        source.put("a.bin", b"keep source bytes");
+        let src = make_ref("s3", "a.bin");
+
+        let result = delete_source_after_verify(&source, &src, Some("\"etag-17\"")).await;
+
+        assert!(matches!(
+            result,
+            Err(BackendError::Unsupported {
+                operation: "move source without conditional revision removal"
+            })
+        ));
+        assert!(source.deleted_paths().is_empty());
+        assert_eq!(
+            source.get("a.bin").as_deref(),
+            Some(b"keep source bytes".as_slice())
+        );
     }
 
     #[tokio::test]
@@ -2944,6 +2976,7 @@ mod tests {
                 .unwrap();
             let payload = vec![9; total_len as usize];
             let mut source = MockBackend::new("source", false);
+            source.can_etag = false;
             source.put("source", &payload);
             let src = make_ref("source", "source");
             let version = source_resume_identity(&source.stat(&src).await.unwrap()).unwrap();
@@ -3507,7 +3540,9 @@ mod tests {
             "canceled abort",
             "lost completion",
         ] {
-            let src_backend = MockBackend::new("s3:source", false);
+            let mut src_backend = MockBackend::new("s3:source", false);
+            // This test covers multipart recovery independently of S3 move capability.
+            src_backend.can_etag = false;
             let mut dst_backend = MockBackend::new("s3-multipart:destination", false);
             let total_len = crate::chunked::CHUNKED_RANGE_MIN_BYTES;
             src_backend.put("source.bin", &vec![1; total_len as usize]);
@@ -3656,7 +3691,9 @@ mod tests {
 
     #[tokio::test]
     async fn multipart_recovery_retries_abort_before_deleting_source() {
-        let source = MockBackend::new("s3:source", false);
+        let mut source = MockBackend::new("s3:source", false);
+        // This test covers multipart recovery independently of S3 move capability.
+        source.can_etag = false;
         let destination = MockBackend::new("s3-multipart:destination", false);
         let total_len = crate::chunked::CHUNKED_RANGE_MIN_BYTES;
         let contents = vec![7; total_len as usize];
@@ -3998,7 +4035,8 @@ mod tests {
     async fn multipart_move_never_deletes_source_without_byte_identical_recovery() {
         // A same-size competitor behind a completion error must keep the source.
         {
-            let src_backend = MockBackend::new("s3:source", false);
+            let mut src_backend = MockBackend::new("s3:source", false);
+            src_backend.can_etag = false;
             let dst_backend = MockBackend::new("s3-multipart:destination", false);
             let total_len = crate::chunked::CHUNKED_RANGE_MIN_BYTES;
             src_backend.put("source.bin", &vec![1; total_len as usize]);
@@ -4061,7 +4099,8 @@ mod tests {
         // after aborting the still-live upload.
 
         {
-            let src_backend = MockBackend::new("s3:source", false);
+            let mut src_backend = MockBackend::new("s3:source", false);
+            src_backend.can_etag = false;
             let dst_backend = MockBackend::new("s3-multipart:destination", false);
             let total_len = crate::chunked::CHUNKED_RANGE_MIN_BYTES;
             src_backend.put("source.bin", &vec![1; total_len as usize]);
@@ -4117,7 +4156,8 @@ mod tests {
         // If cleanup of a live upload fails, neither the source nor journal
         // can be discarded even though matching bytes already exist.
         {
-            let src_backend = MockBackend::new("s3:source", false);
+            let mut src_backend = MockBackend::new("s3:source", false);
+            src_backend.can_etag = false;
             let dst_backend = MockBackend::new("s3-multipart:destination", false);
             let total_len = crate::chunked::CHUNKED_RANGE_MIN_BYTES;
             src_backend.put("source.bin", &vec![1; total_len as usize]);

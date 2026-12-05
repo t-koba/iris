@@ -48,8 +48,8 @@ pub struct S3Config {
     pub region: String,
 }
 
-/// S3-compatible adapter: range GETs for partial reads, server-side copy within a bucket,
-/// and move as copy + verify + delete.
+/// S3-compatible adapter: range GETs for partial reads and server-side copy within a bucket.
+/// Moves from S3 remain unsupported because source removal cannot be bound to the copied revision.
 ///
 /// Non-overwrite writes require the endpoint to honor `If-None-Match: *` on
 /// PutObject, CopyObject, and CompleteMultipartUpload. AWS documents these
