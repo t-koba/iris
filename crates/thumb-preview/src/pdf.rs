@@ -493,7 +493,9 @@ mod platform {
                     ThumbnailPipeline::generate(
                         backend.clone(),
                         &object,
-                        SourceSize::Current(Some(pdf.len() as u64)),
+                        // Exercise thumbnail generation with the same Cached provenance
+                        // produced when catalog metadata may contain a stale length.
+                        SourceSize::Cached,
                         &ThumbnailHint {
                             max_dimension: 64,
                             preferred_formats: vec![super::ImageFormat::Jpeg],
@@ -514,10 +516,7 @@ mod platform {
                     assert_eq!(result.unwrap(), Some(1));
                     assert!(backend.bytes_read.load(Ordering::Relaxed) < pdf.len());
                 }
-                assert_eq!(
-                    backend.stat_calls.load(Ordering::Relaxed),
-                    usize::from(count_only)
-                );
+                assert_eq!(backend.stat_calls.load(Ordering::Relaxed), 1);
                 let reads = backend.reads.lock().unwrap();
                 assert!(!reads.is_empty());
                 assert!(reads.iter().all(|range| range

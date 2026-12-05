@@ -496,14 +496,17 @@ async fn remote_pdf_ranges_use_one_stat_and_the_current_length() {
 #[cfg(all(feature = "pdf", not(target_os = "macos")))]
 #[tokio::test]
 async fn remote_pdf_with_no_thumbnail_does_not_fall_back_to_full_download() {
+    let mut bytes = b"not a PDF".to_vec();
+    bytes.resize(2 * 1024 * 1024, b' ');
     let backend = Arc::new(MemoryBackend {
-        bytes: b"not a PDF".to_vec(),
+        bytes,
         ..MemoryBackend::default()
     });
     let result = ThumbnailPipeline::generate(
         backend.clone(),
         &object("sample.pdf"),
-        SourceSize::Current(Some(backend.bytes.len() as u64)),
+        // Catalog sizes are only hints; generation refreshes the source length before seeking.
+        SourceSize::Cached,
         &ThumbnailHint {
             max_dimension: 32,
             preferred_formats: vec![ImageFormat::Jpeg],
@@ -515,7 +518,16 @@ async fn remote_pdf_with_no_thumbnail_does_not_fall_back_to_full_download() {
     assert!(
         matches!(result, Err(BackendError::Internal(error)) if error.to_string() == "pdf thumbnail generation failed")
     );
-    assert!(backend.reads.lock().unwrap().iter().all(Option::is_some));
+    assert_eq!(backend.stat_calls.load(Ordering::Relaxed), 1);
+    let reads = backend.reads.lock().unwrap();
+    assert!(reads
+        .iter()
+        .all(|range| range.as_ref().is_some_and(|range| {
+            range
+                .length
+                .is_some_and(|length| (1..=256 * 1024).contains(&length))
+        })));
+    assert!(backend.bytes_read.load(Ordering::Relaxed) < backend.bytes.len());
 }
 
 #[tokio::test]

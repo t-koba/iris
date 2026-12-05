@@ -698,6 +698,19 @@ mod tests {
                 .unwrap();
             assert_eq!(size, SourceSize::Cached);
             assert_eq!(cached.size, cached_size);
+            let result = iris_thumb_preview::pipeline::ThumbnailPipeline::generate(
+                resolved.adapter.clone(),
+                &object,
+                size,
+                &ThumbnailHint {
+                    max_dimension: 32,
+                    preferred_formats: vec![ImageFormat::Jpeg],
+                },
+                Some("application/pdf"),
+                &CancellationToken::new(),
+            )
+            .await;
+            assert!(result.is_err(), "the synthetic PDF is deliberately invalid");
         }
     }
 
