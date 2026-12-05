@@ -205,7 +205,16 @@ Windows x64 でも、CI の Windows ランナー呼び出しに限り `scripts/w
 5. 移動では、コピー後に検証（サイズ・日時・ETag、必要ならハッシュ）が通ってから元を削除します。
 6. 進行状況はファイル単位でジョブに記録します。アプリが途中で終了しても、次回起動時に未完了のジョブを再開できます。範囲分割の転送は、終わったチャンクを飛ばして続きから再開します。
 
-S3 の上書き以外の書き込みは、候補名を選ぶ HEAD だけに頼らず、最終要求にも `If-None-Match: *` を付けます。`Rename` は、バッファー済み PUT・`Vec` からの multipart・サーバー側コピーで 412 を受けたとき、最大 3 回まで空き名を選び直して条件付きで再試行します。PUT の 409 も最大 3 回再試行します。multipart 完了の 409 は新しい upload と全パーツの再送が必要なため、`Vec` を保持する書き込みでは再開し、消費済みストリームやセッションだけの完了 API ではその場で再生せず明示的に失敗します。サーバー側コピーの 409 も自動再試行しません。どの再試行でも条件ヘッダーを外さず、`Overwrite` だけは従来どおり無条件です。カスタム S3 エンドポイントの非上書き操作は、条件付き書き込みを使えると利用者が確認するまで無効です。
+S3 の上書き以外の書き込みは、候補名を選ぶ HEAD だけに頼らず、最終要求にも
+`If-None-Match: *` を付けます。`Rename` は、バッファー済み PUT・バッファー済み
+multipart・サーバー側コピーで 412 を受けたとき、最大 3 回まで空き名を選び直します。
+条件付き PUT と再生可能な multipart の完了が 409 を受けたときも、最大 3 回再試行します。
+multipart では失敗した upload を中止し、新しい upload で全パーツをやり直します。
+再生できるのはバッファー済み書き込みとバージョン固定コピーです。消費済みストリーム、
+セッションだけの完了 API、単一の CopyObject は 409 を再試行しません。
+どの再試行でも条件ヘッダーを外さず、`Overwrite` だけは無条件です。
+カスタム S3 エンドポイントの非上書き操作は、条件付き書き込みを使えると利用者が
+確認するまで無効です。
 
 pCloud の制御 API は要求ごとに 30 秒で期限切れになり、接続確立は 10 秒で打ち切ります。ファイルのアップロード／ダウンロードには総所要時間の上限を設けず、ダウンロードの受信とアップロードの送信元読み出しが進むたびにアイドル期限を更新します。アイドル期限は `connections.json` の pCloud アカウントごとの `transfer_idle_timeout_secs`（正の秒数、既定値 30）です。停止した転送またはアップロード応答待ちはタイムアウトし、転送キャンセルは進行中の要求も中断します。旧形式でこの項目がない接続設定には既定値を使います。
 
@@ -286,12 +295,24 @@ interrupted filesystem cleanup. No recovery path overwrites or deletes the publi
 destination; move still verifies the recovered copy before deleting its source.
 
 Copy-delete moves from S3 pin the selected object's non-null `VersionId` before
-writing. This is supported only on the default AWS endpoint. Source HEAD, GET
-(including range reads), CopyObject and cleanup address that revision; cleanup
-runs only after a full content check. The pin is in-memory, so retries do not
-reuse ranges based on an ETag. Deleting the pinned version may reveal an older
-version at the source key. Same-bucket server-side copy currently uses CopyObject,
-whose AWS limit is 5 GB; larger moves fail without source removal.
+writing. This is supported only on the default AWS endpoint. Source HEAD and GET
+(including range reads) address that version. Within the same bucket, a pinned
+source at or below 5 GB uses CopyObject; larger sources use sequential
+UploadPartCopy requests, without relaying data through Iris. Each request names
+the captured version and an inclusive byte range, and its response must identify
+that same source version. Parts are at most 5 GiB. AWS limits uploads to 10,000
+parts and 50 TB per object. Part ETags are opaque tokens used only to complete
+the upload. Ordinary unpinned copies still use CopyObject.
+
+Multipart copy uses the pinned HEAD's user metadata and content headers, and
+reads the tag set for that version before creating the upload. If tags or metadata
+cannot be read, it fails before creating the upload. Tags on a version can change;
+the copy uses the tag set read before the first attempt. Failed uploads are
+aborted on a best-effort basis, including when their copy future is dropped. If
+the create response is lost or the process exits, S3 lifecycle rules can clean up
+incomplete uploads. Only the transfer layer deletes the pinned source version,
+after a full content check of the destination. That deletion can reveal an older
+version at the source key.
 
 SMB copy-delete moves pin one regular source file with `FILE_READ_DATA|DELETE` and
 `ShareAccess=FILE_SHARE_READ`. While pinned, the server rejects conflicting write,

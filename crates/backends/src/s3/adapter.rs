@@ -23,7 +23,7 @@ use iris_core_domain::types::options::{ConflictResolution, CopyOptions, DeleteMo
 use iris_core_domain::types::progress::ByteRange;
 use iris_core_domain::types::read_handle::ReadHandle;
 use iris_core_domain::types::session::BackendSession;
-use multipart::{MULTIPART_CHUNK_BYTES, SINGLE_PART_UPLOAD_MAX_BYTES};
+use multipart::{COPY_OBJECT_MAX_BYTES, MULTIPART_CHUNK_BYTES, SINGLE_PART_UPLOAD_MAX_BYTES};
 use std::borrow::Cow;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -120,6 +120,16 @@ impl S3Adapter {
             });
         }
         Ok(Some(&version.id))
+    }
+
+    // Encode the key and opaque version separately so neither can change the query.
+    fn versioned_copy_source(&self, key: &str, version: &str) -> String {
+        format!(
+            "{}/{}?versionId={}",
+            self.config.bucket,
+            encode_s3_component(key, true),
+            encode_s3_component(version, false),
+        )
     }
 
     fn verify_move_version(
@@ -892,12 +902,30 @@ impl BackendAdapter for S3Adapter {
             .resolve_write_key(requested_dst_key.clone(), &options.on_conflict)
             .await?;
         let copy_source = match version {
-            Some(id) => format!(
-                "{}/{}?versionId={}",
-                self.config.bucket,
-                encode_copy_source_component(&src_key, true),
-                encode_copy_source_component(id, false),
-            ),
+            Some(id) => {
+                let head = self.head_key(&src_key, Some(id)).await?;
+                self.verify_move_version(Some(id), head.version_id())?;
+                let size = head
+                    .content_length()
+                    .and_then(|size| u64::try_from(size).ok())
+                    .filter(|_| head.delete_marker() != Some(true))
+                    .ok_or_else(|| {
+                        self.network_error("copy", "invalid pinned source length or delete marker")
+                    })?;
+                if size > COPY_OBJECT_MAX_BYTES {
+                    self.copy_pinned_multipart(
+                        (&src_key, id),
+                        head,
+                        size,
+                        &requested_dst_key,
+                        dst_key,
+                        &options.on_conflict,
+                    )
+                    .await?;
+                    return Ok(self.next_ticket(OperationKind::Copy));
+                }
+                self.versioned_copy_source(&src_key, id)
+            }
             None => format!("{}/{}", self.config.bucket, src_key),
         };
         let conditional = !matches!(options.on_conflict, ConflictResolution::Overwrite);
@@ -999,9 +1027,7 @@ impl BackendAdapter for S3Adapter {
     }
 }
 
-// CopyObject expects a URL-encoded source header. Encode the key and the opaque
-// version separately so a literal '?' or '&' cannot change the query.
-fn encode_copy_source_component(value: &str, preserve_slashes: bool) -> String {
+fn encode_s3_component(value: &str, preserve_slashes: bool) -> String {
     use std::fmt::Write;
     let mut encoded = String::with_capacity(value.len());
     for byte in value.bytes() {

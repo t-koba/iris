@@ -1,3 +1,4 @@
+use super::multipart::{COPY_PART_MAX_BYTES, MULTIPART_MAX_OBJECT_BYTES};
 use super::*;
 use aws_sdk_s3::config::http::{HttpRequest, HttpResponse};
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
@@ -7,9 +8,13 @@ use aws_smithy_runtime_api::client::http::{
 };
 use aws_smithy_runtime_api::client::result::ConnectorError;
 use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
+use aws_smithy_runtime_api::http::Headers;
 use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Mutex;
+use tokio::sync::{oneshot, Notify};
+
+type ResponseGate = (usize, oneshot::Sender<()>, oneshot::Receiver<()>);
 
 #[derive(Clone, Debug)]
 struct MockHttp {
@@ -19,6 +24,11 @@ struct MockHttp {
     bodies: Arc<Mutex<Vec<(usize, u64)>>>,
     copy_sources: Arc<Mutex<Vec<String>>>,
     ranges: Arc<Mutex<Vec<String>>>,
+    copy_ranges: Arc<Mutex<Vec<String>>>,
+    create_headers: Arc<Mutex<Vec<Headers>>>,
+    completion_bodies: Arc<Mutex<Vec<String>>>,
+    gate: Arc<Mutex<Option<ResponseGate>>>,
+    request_sent: Arc<Notify>,
 }
 
 impl HttpClient for MockHttp {
@@ -43,10 +53,25 @@ impl HttpConnector for MockHttp {
         if let Some(range) = request.headers().get("range") {
             self.ranges.lock().unwrap().push(range.to_owned());
         }
-        self.requests
-            .lock()
-            .unwrap()
-            .push((request.method().to_string(), request.uri().to_string()));
+        if let Some(range) = request.headers().get("x-amz-copy-source-range") {
+            self.copy_ranges.lock().unwrap().push(range.to_owned());
+        }
+        let uri = request.uri().to_string();
+        if uri.contains("?uploads") {
+            self.create_headers
+                .lock()
+                .unwrap()
+                .push(request.headers().clone());
+        }
+        let completion = request.method() == "POST" && uri.contains("uploadId=");
+        let index = {
+            let mut requests = self.requests.lock().unwrap();
+            let index = requests.len();
+            requests.push((request.method().to_string(), uri));
+            index
+        };
+        let gate = self.gate.lock().unwrap().take_if(|gate| gate.0 == index);
+        self.request_sent.notify_one();
         let response = self
             .responses
             .lock()
@@ -54,6 +79,7 @@ impl HttpConnector for MockHttp {
             .pop_front()
             .expect("unexpected S3 request (possibly a write after a failed HEAD)");
         let bodies = self.bodies.clone();
+        let completion_bodies = self.completion_bodies.clone();
         HttpConnectorFuture::new(async move {
             let body = aws_sdk_s3::primitives::ByteStream::new(request.into_body())
                 .collect()
@@ -61,6 +87,16 @@ impl HttpConnector for MockHttp {
                 .unwrap()
                 .into_bytes();
             bodies.lock().unwrap().push(body_signature(&body));
+            if completion {
+                completion_bodies
+                    .lock()
+                    .unwrap()
+                    .push(std::str::from_utf8(&body).unwrap().to_owned());
+            }
+            if let Some((_, started, resume)) = gate {
+                let _ = started.send(());
+                let _ = resume.await;
+            }
             response
         })
     }
@@ -91,6 +127,11 @@ fn adapter_with_prefix(
         bodies: Default::default(),
         copy_sources: Default::default(),
         ranges: Default::default(),
+        copy_ranges: Default::default(),
+        create_headers: Default::default(),
+        completion_bodies: Default::default(),
+        gate: Default::default(),
+        request_sent: Default::default(),
     };
     let config = aws_sdk_s3::Config::builder()
         .behavior_version(BehaviorVersion::latest())
@@ -1268,6 +1309,7 @@ async fn move_source_version_is_used_for_head_get_copy_and_delete() {
             version_response(response(200, "abc"), Some(version)),
             version_response(response(206, "b"), Some(version)),
             response(404, ""), // Exact destination preflight, not authorization to replace.
+            sized_head(Some(version), COPY_OBJECT_MAX_BYTES),
             Ok(copy_response),
             response(204, ""),
             Write::Copy.success(), // Ordinary copy has no source VersionId.
@@ -1353,6 +1395,7 @@ async fn move_source_version_is_used_for_head_get_copy_and_delete() {
             ("GET", &pinned_get),
             ("GET", &pinned_get),
             ("HEAD", target_url),
+            ("HEAD", &pinned_url), // Exactly 5 GB still uses a single CopyObject.
             ("PUT", copy_url),
             ("DELETE", &pinned_delete),
             ("PUT", copy_url),
@@ -1370,7 +1413,7 @@ async fn move_source_version_is_used_for_head_get_copy_and_delete() {
         ]
     );
     assert_eq!(*http.ranges.lock().unwrap(), ["bytes=1-1"]);
-    assert_eq!(http.conditions.lock().unwrap()[5].as_deref(), Some("*"));
+    assert_eq!(http.conditions.lock().unwrap()[6].as_deref(), Some("*"));
 }
 
 #[tokio::test]
@@ -1406,6 +1449,7 @@ async fn move_source_rejects_another_object_or_a_different_response_version() {
         version_response(response(200, ""), Some("old")),
         version_response(response(200, ""), Some("new")),
         version_response(response(200, "new"), Some("new")),
+        sized_head(Some("old"), 3),
         Write::Copy.success(), // Copy did not confirm the source version.
     ]);
     adapter.config.endpoint_url = None;
@@ -1439,5 +1483,399 @@ async fn move_source_rejects_another_object_or_a_different_response_version() {
         )
         .await
         .is_err());
-    assert_eq!(http.requests.lock().unwrap().len(), 4);
+    assert_eq!(http.requests.lock().unwrap().len(), 5);
+}
+
+const COPY_VERSION: &str = "old+/=&?";
+const COPY_DST: &str = "target.txt";
+type MockResponse = Result<HttpResponse, ConnectorError>;
+
+fn sized_head(version: Option<&str>, size: u64) -> MockResponse {
+    let mut head = version_response(response(200, ""), version)?;
+    head.headers_mut()
+        .insert("content-length", size.to_string());
+    Ok(head)
+}
+
+fn tagging(version: Option<&str>, tag_xml: &str) -> MockResponse {
+    version_response(
+        response(
+            200,
+            format!("<Tagging><TagSet>{tag_xml}</TagSet></Tagging>"),
+        ),
+        version,
+    )
+}
+
+fn copied_part(version: Option<&str>, e_tag_xml: &str) -> MockResponse {
+    let mut part = response(200, format!("<CopyPartResult>{e_tag_xml}</CopyPartResult>"))?;
+    if let Some(version) = version {
+        part.headers_mut()
+            .insert("x-amz-copy-source-version-id", version.to_owned());
+    }
+    Ok(part)
+}
+
+fn pinned_parts() -> [MockResponse; 2] {
+    [
+        copied_part(Some(COPY_VERSION), "<ETag>\"opaque&amp;one\"</ETag>"),
+        copied_part(Some(COPY_VERSION), "<ETag>opaque-two</ETag>"),
+    ]
+}
+
+async fn pinned_copy_adapter(responses: Vec<MockResponse>) -> (S3Adapter, MockHttp, ObjectRef) {
+    let (mut adapter, http) = adapter_with_prefix(
+        [version_response(response(200, ""), Some(COPY_VERSION))]
+            .into_iter()
+            .chain(responses)
+            .collect(),
+        Some("prefix"),
+    );
+    adapter.config.endpoint_url = None;
+    let source = adapter
+        .pin_move_source(&object("dir/a ?+#%é.txt"))
+        .await
+        .unwrap();
+    (adapter, http, source)
+}
+
+async fn copy_pinned(
+    adapter: &S3Adapter,
+    source: &ObjectRef,
+    on_conflict: ConflictResolution,
+) -> Result<OperationTicket, BackendError> {
+    adapter
+        .copy(source, &object(COPY_DST), CopyOptions { on_conflict })
+        .await
+}
+
+#[tokio::test]
+async fn pinned_copy_uses_multipart_immediately_above_copyobject_limit() {
+    let (adapter, http, source) = pinned_copy_adapter(vec![
+        response(404, ""),
+        sized_head(Some(COPY_VERSION), COPY_OBJECT_MAX_BYTES + 1),
+        tagging(Some(COPY_VERSION), ""),
+        start_upload(1),
+        copied_part(Some(COPY_VERSION), "<ETag>opaque-token</ETag>"),
+        completed_upload(),
+    ])
+    .await;
+    copy_pinned(&adapter, &source, ConflictResolution::Fail)
+        .await
+        .unwrap();
+    assert_eq!(*http.copy_ranges.lock().unwrap(), ["bytes=0-5000000000"]);
+    let requests = http.requests.lock().unwrap();
+    assert_eq!(requests.len(), 7);
+    assert!(requests.iter().any(|(method, uri)| {
+        method == "PUT" && uri.contains("partNumber=1") && uri.contains("uploadId=first")
+    }));
+    assert!(requests
+        .iter()
+        .all(|(_, uri)| !uri.contains("x-id=CopyObject")));
+}
+
+#[tokio::test]
+async fn pinned_copy_above_boundary_preserves_metadata_tags_and_opaque_part_tokens() {
+    let metadata = [
+        ("x-amz-meta-caption", "a caption"),
+        ("content-type", "image/tiff"),
+        ("content-disposition", "inline; filename=a.tiff"),
+        ("content-encoding", "gzip"),
+        ("content-language", "ja"),
+        ("cache-control", "max-age=30"),
+        ("expires", "Wed, 21 Oct 2015 07:28:00 GMT"),
+        ("x-amz-website-redirect-location", "/new-location"),
+    ];
+    let mut head = sized_head(Some(COPY_VERSION), COPY_PART_MAX_BYTES + 1).unwrap();
+    for (name, value) in metadata {
+        head.headers_mut().insert(name, value);
+    }
+    let mut responses = vec![
+        response(404, ""), Ok(head),
+        tagging(Some(COPY_VERSION), "<Tag><Key>sp ace</Key><Value>+&amp;=/日</Value></Tag><Tag><Key>empty</Key><Value></Value></Tag>"),
+        start_upload(1),
+    ];
+    responses.extend(pinned_parts());
+    responses.push(completed_upload());
+    let (adapter, http, source) = pinned_copy_adapter(responses).await;
+    copy_pinned(&adapter, &source, ConflictResolution::Fail)
+        .await
+        .unwrap();
+    let requests = http.requests.lock().unwrap();
+    let source_path = "https://s3.test/archive/prefix/dir/a%20%3F%2B%23%25%C3%A9.txt";
+    let version_query = "versionId=old%2B%2F%3D%26%3F";
+    assert_eq!(
+        requests[2],
+        ("HEAD".into(), format!("{source_path}?{version_query}"))
+    );
+    assert_eq!(requests[3].0, "GET");
+    assert!(requests[3].1.starts_with(source_path));
+    assert!(requests[3].1.contains("?tagging"));
+    assert!(requests[3].1.contains(version_query));
+    let part_source = format!("archive/prefix/dir/a%20%3F%2B%23%25%C3%A9.txt?{version_query}");
+    assert_eq!(
+        *http.copy_sources.lock().unwrap(),
+        [part_source.clone(), part_source]
+    );
+    assert_eq!(
+        *http.copy_ranges.lock().unwrap(),
+        ["bytes=0-5368709119", "bytes=5368709120-5368709120"]
+    );
+    let headers = http.create_headers.lock().unwrap();
+    for (name, value) in metadata {
+        assert_eq!(headers[0].get(name), Some(value), "{name}");
+    }
+    assert_eq!(
+        headers[0].get("x-amz-tagging"),
+        Some("sp%20ace=%2B%26%3D%2F%E6%97%A5&empty=")
+    );
+    let bodies = http.completion_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 1);
+    assert!(
+        bodies[0].replace("&quot;", "\"").contains(concat!(
+            "<Part><ETag>\"opaque&amp;one\"</ETag><PartNumber>1</PartNumber></Part>",
+            "<Part><ETag>opaque-two</ETag><PartNumber>2</PartNumber></Part>"
+        )),
+        "{}",
+        bodies[0]
+    );
+    let conditions = http.conditions.lock().unwrap();
+    assert_eq!(conditions[7].as_deref(), Some("*"));
+    assert!(conditions[..7].iter().all(Option::is_none));
+    assert_eq!(requests.len(), 8); // No download, source deletion, or abort after success.
+}
+
+#[tokio::test]
+async fn pinned_copy_requires_exact_metadata_and_tags_and_rejects_oversize_objects() {
+    let big = COPY_OBJECT_MAX_BYTES + 1;
+    let mut incomplete = sized_head(Some(COPY_VERSION), big).unwrap();
+    incomplete.headers_mut().insert("x-amz-missing-meta", "1");
+    for responses in [
+        vec![sized_head(Some("different"), big)],
+        vec![version_response(response(200, ""), Some(COPY_VERSION))], // Missing length.
+        vec![Ok(incomplete)],
+        vec![sized_head(
+            Some(COPY_VERSION),
+            MULTIPART_MAX_OBJECT_BYTES + 1,
+        )],
+        vec![
+            sized_head(Some(COPY_VERSION), big),
+            tagging(Some("different"), ""),
+        ],
+        vec![
+            sized_head(Some(COPY_VERSION), big),
+            response(403, "<Error><Code>AccessDenied</Code></Error>"),
+        ],
+    ] {
+        let expected_requests = responses.len() + 1;
+        let (adapter, http, source) = pinned_copy_adapter(responses).await;
+        assert!(
+            copy_pinned(&adapter, &source, ConflictResolution::Overwrite)
+                .await
+                .is_err()
+        );
+        assert_eq!(http.requests.lock().unwrap().len(), expected_requests);
+        assert!(http.create_headers.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn pinned_copy_aborts_on_any_bad_part_response() {
+    for bad_part in [
+        copied_part(None, "<ETag>token</ETag>"),
+        copied_part(Some("different"), "<ETag>token</ETag>"),
+        copied_part(Some(COPY_VERSION), ""),
+        // Neither a part-level conflict nor an embedded HTTP 200 error is success.
+        response(
+            409,
+            "<Error><Code>ConditionalRequestConflict</Code></Error>",
+        ),
+        response(200, "<Error><Code>InternalError</Code></Error>"),
+    ] {
+        let (adapter, http, source) = pinned_copy_adapter(vec![
+            response(404, ""),
+            sized_head(Some(COPY_VERSION), MULTIPART_MAX_OBJECT_BYTES), // At the AWS maximum.
+            tagging(Some(COPY_VERSION), ""),
+            start_upload(1),
+            copied_part(Some(COPY_VERSION), "<ETag>first</ETag>"),
+            bad_part,
+            response(204, ""),
+        ])
+        .await;
+        assert!(copy_pinned(&adapter, &source, ConflictResolution::Fail)
+            .await
+            .is_err());
+        let requests = http.requests.lock().unwrap();
+        assert_eq!(requests.len(), 8);
+        assert_eq!(requests[7].0, "DELETE");
+        assert!(requests[7]
+            .1
+            .contains("target.txt?x-id=AbortMultipartUpload&uploadId=first"));
+        assert!(http.completion_bodies.lock().unwrap().is_empty());
+        assert_eq!(
+            *http.copy_ranges.lock().unwrap(),
+            ["bytes=0-5368709119", "bytes=5368709120-10737418239"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn pinned_copy_retries_a_failed_abort_when_the_upload_guard_drops() {
+    let (adapter, http, source) = pinned_copy_adapter(vec![
+        sized_head(Some(COPY_VERSION), COPY_OBJECT_MAX_BYTES + 1),
+        tagging(Some(COPY_VERSION), ""),
+        start_upload(1),
+        response(500, "<Error><Code>InternalError</Code></Error>"), // Failed part copy.
+        response(500, "<Error><Code>InternalError</Code></Error>"), // First abort fails.
+        response(204, ""),                                          // Drop guard retries cleanup.
+    ])
+    .await;
+    assert!(
+        copy_pinned(&adapter, &source, ConflictResolution::Overwrite)
+            .await
+            .is_err()
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while http.requests.lock().unwrap().len() < 7 {
+            http.request_sent.notified().await;
+        }
+    })
+    .await
+    .unwrap();
+    let requests = http.requests.lock().unwrap();
+    let aborts = requests
+        .iter()
+        .filter(|(method, uri)| method == "DELETE" && uri.contains("x-id=AbortMultipartUpload"))
+        .count();
+    assert_eq!(aborts, 2);
+}
+
+#[tokio::test]
+async fn pinned_copy_completion_conflicts_abort_and_retry_with_fresh_parts() {
+    for (status, policy, retries) in [
+        (412, ConflictResolution::Rename, 1),
+        (409, ConflictResolution::Fail, 3),
+        (412, ConflictResolution::Fail, 0),
+        (412, ConflictResolution::Skip, 0),
+        (409, ConflictResolution::Overwrite, 0),
+    ] {
+        let rename = matches!(policy, ConflictResolution::Rename);
+        let conditional = !matches!(policy, ConflictResolution::Overwrite);
+        let mut responses = vec![];
+        if conditional {
+            responses.push(response(404, ""));
+        }
+        responses.extend([
+            sized_head(Some(COPY_VERSION), COPY_PART_MAX_BYTES + 1),
+            tagging(Some(COPY_VERSION), ""),
+        ]);
+        for retry in 0..=retries {
+            if retry > 0 {
+                responses.push(response(404, ""));
+            }
+            responses.push(response(200, format!("<InitiateMultipartUploadResult><UploadId>upload-{retry}</UploadId></InitiateMultipartUploadResult>")));
+            responses.extend(pinned_parts());
+            if rename && retry > 0 {
+                responses.push(completed_upload());
+            } else {
+                responses.push(response(
+                    status,
+                    if status == 409 {
+                        "<Error><Code>ConditionalRequestConflict</Code></Error>"
+                    } else {
+                        "<Error><Code>PreconditionFailed</Code></Error>"
+                    },
+                ));
+                responses.push(response(204, ""));
+            }
+        }
+        let (adapter, http, source) = pinned_copy_adapter(responses).await;
+        let result = copy_pinned(&adapter, &source, policy).await;
+        if rename {
+            result.unwrap();
+        } else if status == 412 {
+            assert!(matches!(result, Err(BackendError::Conflict { .. })));
+        } else {
+            assert!(matches!(result, Err(BackendError::Network(_))));
+        }
+        let requests = http.requests.lock().unwrap();
+        let conditions = http.conditions.lock().unwrap();
+        let mut uploads = 0;
+        for (index, (method, uri)) in requests.iter().enumerate() {
+            if method != "POST" || !uri.contains("uploadId=") {
+                continue;
+            }
+            assert_eq!(conditions[index].as_deref(), conditional.then_some("*"));
+            let key = if rename && uploads > 0 {
+                "target%20%281%29.txt"
+            } else {
+                COPY_DST
+            };
+            assert!(
+                uri.contains(&format!("{key}?uploadId=upload-{uploads}")),
+                "{uri}"
+            );
+            for (part, (verb, uri)) in requests[index - 2..index].iter().enumerate() {
+                assert_eq!(verb, "PUT");
+                assert!(uri.contains(key));
+                assert!(uri.contains(&format!("uploadId=upload-{uploads}")));
+                assert!(uri.contains(&format!("partNumber={}", part + 1)));
+            }
+            if !rename || uploads == 0 {
+                assert_eq!(requests[index + 1].0, "DELETE");
+                assert!(requests[index + 1].1.contains(&format!(
+                    "{key}?x-id=AbortMultipartUpload&uploadId=upload-{uploads}"
+                )));
+            }
+            uploads += 1;
+        }
+        assert_eq!(uploads, retries + 1);
+        assert!(http.responses.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn dropping_pinned_copy_aborts_even_if_create_is_still_in_flight() {
+    for cancel_during_create in [true, false] {
+        let mut responses = vec![
+            sized_head(Some(COPY_VERSION), COPY_OBJECT_MAX_BYTES + 1),
+            tagging(Some(COPY_VERSION), ""),
+            start_upload(1),
+        ];
+        if !cancel_during_create {
+            responses.push(copied_part(Some(COPY_VERSION), "<ETag>unused</ETag>"));
+        }
+        responses.push(response(204, ""));
+        let (adapter, http, source) = pinned_copy_adapter(responses).await;
+        let index = if cancel_during_create { 3 } else { 4 };
+        let (started_tx, started) = oneshot::channel();
+        let (resume, resume_rx) = oneshot::channel();
+        *http.gate.lock().unwrap() = Some((index, started_tx, resume_rx));
+        let copy = tokio::spawn(async move {
+            copy_pinned(&adapter, &source, ConflictResolution::Overwrite).await
+        });
+        let timeout = std::time::Duration::from_secs(5);
+        tokio::time::timeout(timeout, started)
+            .await
+            .unwrap()
+            .unwrap();
+        copy.abort();
+        assert!(copy.await.unwrap_err().is_cancelled());
+        if cancel_during_create {
+            resume.send(()).unwrap(); // Create reveals the upload ID after cancellation.
+        }
+        tokio::time::timeout(timeout, async {
+            while http.requests.lock().unwrap().len() <= index + 1 {
+                http.request_sent.notified().await;
+            }
+        })
+        .await
+        .unwrap();
+        let requests = http.requests.lock().unwrap();
+        assert_eq!(requests.len(), index + 2);
+        assert_eq!(requests[index + 1].0, "DELETE");
+        assert!(requests[index + 1]
+            .1
+            .contains("target.txt?x-id=AbortMultipartUpload&uploadId=first"));
+    }
 }
