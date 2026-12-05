@@ -1,7 +1,18 @@
 use super::*;
-use std::{collections::HashMap, future::Future, net::SocketAddr};
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::oneshot;
+use crate::desktop_oauth::{
+    decode_tokens,
+    test_support::{self, bounded, browser, get, token_reply},
+};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use reqwest::StatusCode;
+use ring::digest::{digest, SHA256};
+use std::{collections::HashMap, net::Ipv4Addr, time::Duration};
+use tokio::{
+    io::AsyncWriteExt,
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+    time::{timeout, Instant},
+};
 
 const CLIENT_ID: &str = "123-synthetic.apps.googleusercontent.com";
 const CODE: &str = "synthetic+/=&%code";
@@ -9,76 +20,14 @@ const REFRESH: &str = "1//synthetic+&=%token";
 const MARKER: &str = "synthetic-do-not-disclose";
 
 async fn fixture(limits: OAuthLimits) -> (DriveOAuth, TcpListener) {
-    crate::ensure_tls_crypto_provider();
     let endpoint = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let url = format!("http://{}/token", endpoint.local_addr().unwrap());
     let oauth = DriveOAuth::build(CLIENT_ID, limits, &url, Client::builder().no_proxy()).unwrap();
     (oauth, endpoint)
 }
 
-async fn bounded<A, B>(a: impl Future<Output = A>, b: impl Future<Output = B>) -> (A, B) {
-    timeout(Duration::from_secs(5), async { tokio::join!(a, b) })
-        .await
-        .expect("loopback fixture exceeded its deadline")
-}
-
 async fn token_request(endpoint: &TcpListener, fields: &[(&str, &str)]) -> TcpStream {
-    let mut socket = BufReader::new(endpoint.accept().await.unwrap().0);
-    let mut line = String::new();
-    socket.read_line(&mut line).await.unwrap();
-    assert_eq!(line, "POST /token HTTP/1.1\r\n");
-    let mut headers = HashMap::new();
-    loop {
-        line.clear();
-        assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
-        if line == "\r\n" {
-            break;
-        }
-        let (name, value) = line.split_once(':').unwrap();
-        assert!(headers
-            .insert(name.to_ascii_lowercase(), value.trim().to_owned())
-            .is_none());
-    }
-    assert_eq!(headers["content-type"], "application/x-www-form-urlencoded");
-    assert!(!headers.contains_key("authorization"));
-    let mut body = vec![0; headers["content-length"].parse().unwrap()];
-    socket.read_exact(&mut body).await.unwrap();
-    let mut url = Url::parse("http://127.0.0.1/").unwrap();
-    url.set_query(Some(std::str::from_utf8(&body).unwrap()));
-    let actual: Vec<_> = url.query_pairs().collect();
-    assert_eq!(actual.len(), fields.len() + 1, "unexpected form parameters");
-    assert!(
-        actual.iter().all(|(key, _)| key != "client_secret"),
-        "public Desktop OAuth requests must not send a client secret"
-    );
-    for (key, value) in std::iter::once(("client_id", CLIENT_ID)).chain(fields.iter().copied()) {
-        assert_eq!(
-            actual
-                .iter()
-                .filter(|(k, v)| k == key && v == value)
-                .count(),
-            1,
-            "invalid {key} field"
-        );
-    }
-    socket.into_inner()
-}
-
-async fn token_reply(mut socket: TcpStream, body: &str) {
-    let reply = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
-    socket.write_all(reply.as_bytes()).await.unwrap();
-}
-
-fn get(address: SocketAddr, target: &str) -> String {
-    format!("GET {target} HTTP/1.1\r\nHost: {address}\r\n\r\n")
-}
-
-async fn browser(address: SocketAddr, request: &str) -> String {
-    let mut socket = TcpStream::connect(address).await.unwrap();
-    socket.write_all(request.as_bytes()).await.unwrap();
-    let mut reply = String::new();
-    socket.read_to_string(&mut reply).await.unwrap();
-    reply
+    test_support::token_request(endpoint, CLIENT_ID, fields).await
 }
 
 fn safe_error(error: OAuthError, expected: OAuthError) {
@@ -92,9 +41,9 @@ async fn canceling_pending_authorization_drops_the_listener_owner() {
     let (oauth, _endpoint) = fixture(OAuthLimits::default()).await;
     let mut pending = oauth.begin(DriveScope::default()).await.unwrap();
     let (start_probe, started) = oneshot::channel();
-    pending.listener.start_probe = Some(start_probe);
+    pending.callback.listener.start_probe = Some(start_probe);
     let (drop_probe, dropped) = oneshot::channel();
-    pending.listener.drop_probe = Some(drop_probe);
+    pending.callback.listener.drop_probe = Some(drop_probe);
 
     let task = tokio::spawn(pending.complete());
     timeout(Duration::from_secs(5), started)
@@ -113,7 +62,7 @@ async fn canceling_pending_authorization_drops_the_listener_owner() {
 async fn authorization_url_uses_bound_loopback_port_and_s256_with_two_scopes() {
     let oauth = DriveOAuth::new(CLIENT_ID).unwrap();
     assert_eq!(
-        oauth.token_url.as_str(),
+        oauth.inner.token_url.as_str(),
         "https://oauth2.googleapis.com/token"
     );
     let default = oauth.begin(DriveScope::default()).await.unwrap();
@@ -139,7 +88,7 @@ async fn authorization_url_uses_bound_loopback_port_and_s256_with_two_scopes() {
         assert_eq!(pairs["prompt"], "consent");
         assert_eq!(pairs["response_type"], "code");
         assert_eq!(pairs["code_challenge_method"], "S256");
-        let port = pending.listener.local_addr().unwrap().port();
+        let port = pending.callback.listener.local_addr().unwrap().port();
         assert_ne!(port, 0);
         assert_eq!(pairs["redirect_uri"], format!("http://127.0.0.1:{port}/"));
         timeout(
@@ -156,29 +105,38 @@ async fn authorization_url_uses_bound_loopback_port_and_s256_with_two_scopes() {
                 .len(),
             32
         );
-        assert_eq!(URL_SAFE_NO_PAD.decode(&pending.verifier).unwrap().len(), 32);
-        assert!(pairs["state"] != pending.verifier);
+        assert_eq!(
+            URL_SAFE_NO_PAD
+                .decode(&pending.callback.verifier)
+                .unwrap()
+                .len(),
+            32
+        );
+        assert!(pairs["state"] != pending.callback.verifier);
         assert_eq!(
             pairs["code_challenge"],
-            URL_SAFE_NO_PAD.encode(digest(&SHA256, pending.verifier.as_bytes()))
+            URL_SAFE_NO_PAD.encode(digest(&SHA256, pending.callback.verifier.as_bytes()))
         );
-        assert!(!url.as_str().contains(&pending.verifier));
+        assert!(!url.as_str().contains(&pending.callback.verifier));
     }
-    assert!(default.state != full.state && default.verifier != full.verifier);
+    assert!(
+        default.callback.state != full.callback.state
+            && default.callback.verifier != full.callback.verifier
+    );
 }
 
 #[tokio::test]
 async fn code_exchange_retains_omitted_scope_and_sends_no_client_secret() {
     let (oauth, endpoint) = fixture(OAuthLimits::default()).await;
     let pending = oauth.begin(DriveScope::FullDrive).await.unwrap();
-    let addr = pending.listener.local_addr().unwrap();
-    let redirect_uri = pending.redirect_uri.clone();
-    let verifier = pending.verifier.clone();
+    let addr = pending.callback.listener.local_addr().unwrap();
+    let redirect_uri = pending.callback.redirect_uri.clone();
+    let verifier = pending.callback.verifier.clone();
     let mut callback = Url::parse(&redirect_uri).unwrap();
     callback
         .query_pairs_mut()
         .append_pair("code", CODE)
-        .append_pair("state", &pending.state)
+        .append_pair("state", &pending.callback.state)
         .append_pair("scope", "ignored");
     let request = get(addr, &format!("/?{}", callback.query().unwrap()));
     let (tokens, ()) = bounded(pending.complete(), async {
@@ -209,9 +167,9 @@ async fn ignores_an_invalid_local_request_before_accepting_the_authorized_callba
     let (oauth, endpoint) = fixture(OAuthLimits::default()).await;
     let scope = DriveScope::File;
     let pending = oauth.begin(scope).await.unwrap();
-    let addr = pending.listener.local_addr().unwrap();
-    let redirect_uri = pending.redirect_uri.clone();
-    let verifier = pending.verifier.clone();
+    let addr = pending.callback.listener.local_addr().unwrap();
+    let redirect_uri = pending.callback.redirect_uri.clone();
+    let verifier = pending.callback.verifier.clone();
     let mut invalid = Url::parse(&redirect_uri).unwrap();
     invalid
         .query_pairs_mut()
@@ -222,7 +180,7 @@ async fn ignores_an_invalid_local_request_before_accepting_the_authorized_callba
     valid
         .query_pairs_mut()
         .append_pair("code", CODE)
-        .append_pair("state", &pending.state);
+        .append_pair("state", &pending.callback.state);
     let valid_request = get(addr, &format!("/?{}", valid.query().unwrap()));
 
     let (tokens, ()) = bounded(pending.complete(), async {
@@ -335,9 +293,9 @@ async fn rejects_invalid_callbacks_without_reflecting_the_query() {
         ),
     ] {
         let pending = oauth.begin(DriveScope::default()).await.unwrap();
-        let addr = pending.listener.local_addr().unwrap();
+        let addr = pending.callback.listener.local_addr().unwrap();
         let target = target
-            .replace("{state}", &pending.state)
+            .replace("{state}", &pending.callback.state)
             .replace("{marker}", MARKER)
             .replace("{oversize}", &"a".repeat(512));
         let request = get(addr, &target).replacen("GET", method, 1);
@@ -357,13 +315,13 @@ async fn rejects_invalid_callbacks_without_reflecting_the_query() {
 async fn stalled_callback_times_out() {
     let (oauth, _endpoint) = fixture(OAuthLimits::default()).await;
     let pending = oauth.begin(DriveScope::default()).await.unwrap();
-    let _socket = TcpStream::connect(pending.listener.local_addr().unwrap())
+    let _socket = TcpStream::connect(pending.callback.listener.local_addr().unwrap())
         .await
         .unwrap();
     let start = Instant::now();
     let error = pending.complete().await.err().unwrap();
     assert_eq!(error, OAuthError::CallbackTimeout);
-    assert!(start.elapsed() >= oauth.limits.callback_timeout);
+    assert!(start.elapsed() >= oauth.inner.limits.callback_timeout);
 }
 
 #[tokio::test]
@@ -441,7 +399,9 @@ fn rejects_broader_narrower_and_additional_token_scopes_without_disclosing_them(
             "access_token": "token", "expires_in": 3600, "token_type": "Bearer",
             "scope": returned,
         });
-        let result = decode_tokens(&serde_json::to_vec(&body).unwrap(), expected);
+        let result = decode_tokens(&serde_json::to_vec(&body).unwrap(), |scope| {
+            expected.accepts(scope)
+        });
         safe_error(result.err().unwrap(), OAuthError::ScopeMismatch);
     }
 }
@@ -473,7 +433,10 @@ fn rejects_invalid_client_id_and_token_fields() {
         let mut body = serde_json::json!({ "access_token": "token", "expires_in": 3600, "token_type": "Bearer" });
         body[key] = value;
         assert_eq!(
-            decode_tokens(&serde_json::to_vec(&body).unwrap(), DriveScope::File).err(),
+            decode_tokens(&serde_json::to_vec(&body).unwrap(), |scope| {
+                DriveScope::File.accepts(scope)
+            })
+            .err(),
             Some(OAuthError::InvalidTokenResponse)
         );
     }
