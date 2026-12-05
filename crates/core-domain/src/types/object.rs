@@ -31,6 +31,11 @@ pub struct ObjectKey {
     pub stable_id: StableId,
 }
 
+/// Advisory size from a listing or cached metadata. It may be stale; adapters may use it
+/// to select an efficient operation, but correctness must not depend on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObjectSizeHint(pub u64);
+
 /// Opaque in-memory backend data attached to an object reference.
 ///
 /// Context may contain sensitive request metadata; adapters must not log or persist it.

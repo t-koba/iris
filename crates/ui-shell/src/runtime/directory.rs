@@ -63,7 +63,14 @@ impl AppRuntime {
             .filter(|entry| path_prefix.is_none_or(|prefix| entry.display_path.starts_with(prefix)))
             .map(|entry| iris_core_domain::types::list::ListEntry {
                 object_ref: ObjectRef {
-                    context: None,
+                    context: entry
+                        .size
+                        .filter(|_| backend_id.0.starts_with("s3:"))
+                        .map(|size| {
+                            iris_core_domain::types::object::ObjectContext::new(
+                                iris_core_domain::types::object::ObjectSizeHint(size),
+                            )
+                        }),
                     local_path_is_lossy: entry.local_path_is_lossy,
                     key: ObjectKey {
                         backend_id: backend_id.clone(),
@@ -1532,6 +1539,54 @@ mod tests {
     }
 
     #[test]
+    fn cached_s3_entries_restore_size_hints_into_object_context() {
+        let runtime = AppRuntime::initialize();
+        let backend_id = BackendId("s3:test".into());
+        let parent_stable_id = StableId("root".into());
+        let key = ObjectKey {
+            backend_id: backend_id.clone(),
+            stable_id: parent_stable_id.clone(),
+        };
+        let mut entry = iris_core_domain::types::list::ListEntry::new(
+            ObjectRef {
+                context: None,
+                local_path_is_lossy: false,
+                key: ObjectKey {
+                    backend_id: backend_id.clone(),
+                    stable_id: StableId("source".into()),
+                },
+                parent_stable_id: Some(parent_stable_id.clone()),
+                display_path: "/synthetic/source.txt".into(),
+            },
+            "source.txt".into(),
+            false,
+        );
+        entry.metadata_level = MetadataLevel::L1;
+        entry.size = Some(12);
+        let write = runtime
+            .begin_directory_snapshot(&backend_id, &parent_stable_id)
+            .expect("snapshot generation");
+        assert!(runtime.append_directory_snapshot_entries(&write, &[entry]));
+        assert!(runtime.complete_directory_snapshot(write));
+
+        let cached_entries = runtime.cached_entries_for_key(&key, true);
+        let [cached] = cached_entries.as_slice() else {
+            panic!("expected one cached entry");
+        };
+        assert_eq!(
+            cached
+                .object_ref
+                .context
+                .as_ref()
+                .and_then(|context| {
+                    context.downcast_ref::<iris_core_domain::types::object::ObjectSizeHint>()
+                })
+                .map(|hint| hint.0),
+            Some(12)
+        );
+    }
+
+    #[test]
     fn cached_directory_entries_restore_completed_generation_and_filter_hidden_items() {
         let runtime = AppRuntime::initialize();
         let temp = tempfile::tempdir().expect("tempdir");
@@ -1583,6 +1638,7 @@ mod tests {
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].name, "visible.txt");
         assert_eq!(visible[0].size, Some(12));
+        assert!(visible[0].object_ref.context.is_none());
 
         let all = runtime.cached_directory_entries(&root, true);
         assert_eq!(all.len(), 2);

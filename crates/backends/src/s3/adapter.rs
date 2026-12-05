@@ -17,7 +17,9 @@ use iris_core_domain::types::list::{
 };
 use iris_core_domain::types::metadata::{MetadataLevel, MetadataResult};
 use iris_core_domain::types::multipart::{MultipartPart, MultipartUploadSession};
-use iris_core_domain::types::object::{BackendId, ObjectContext, ObjectKey, ObjectRef, StableId};
+use iris_core_domain::types::object::{
+    BackendId, ObjectContext, ObjectKey, ObjectRef, ObjectSizeHint, StableId,
+};
 use iris_core_domain::types::operation::{OperationKind, OperationTicket, TicketId, WriteOutcome};
 use iris_core_domain::types::options::{ConflictResolution, CopyOptions, DeleteMode, MoveOptions};
 use iris_core_domain::types::progress::ByteRange;
@@ -76,6 +78,8 @@ struct MoveSourceVersion {
     id: String,
 }
 
+const S3_MULTIPART_COPY_VERSION_REQUIRED: &str =
+    "S3 multipart copy requires a non-null source VersionId";
 const S3_MOVE_VERSION_REQUIRED: &str = "S3 move requires a non-null source VersionId";
 const S3_MOVE_CUSTOM_ENDPOINT: &str = "S3 move requires the default AWS endpoint";
 
@@ -132,14 +136,15 @@ impl S3Adapter {
         )
     }
 
-    fn verify_move_version(
+    fn verify_source_version(
         &self,
+        operation: &str,
         expected: Option<&str>,
         actual: Option<&str>,
     ) -> Result<(), BackendError> {
         if expected.is_some() && expected != actual {
             return Err(self.network_error(
-                "move",
+                operation,
                 "response did not identify the pinned source version",
             ));
         }
@@ -462,11 +467,12 @@ impl BackendAdapter for S3Adapter {
 
                 let name = key.rsplit('/').next().unwrap_or(key).to_string();
                 let display_path = self.display_path_from_key(key)?;
+                let size = obj.size().and_then(|size| u64::try_from(size).ok());
 
                 entries.push(ListedEntry::WithMeta(EntryWithMeta {
                     name: EntryNameOnly {
                         object_ref: ObjectRef {
-                            context: None,
+                            context: size.map(|size| ObjectContext::new(ObjectSizeHint(size))),
                             local_path_is_lossy: false,
                             key: ObjectKey {
                                 backend_id: self.backend_id.clone(),
@@ -480,7 +486,7 @@ impl BackendAdapter for S3Adapter {
                         is_symlink: false,
                         is_inaccessible: false,
                     },
-                    size: obj.size().map(|s| s as u64),
+                    size,
                     mtime: obj.last_modified().and_then(|t| {
                         let secs = t.secs();
                         let nanos = t.subsec_nanos();
@@ -507,7 +513,7 @@ impl BackendAdapter for S3Adapter {
 
         let version = self.move_version(object, &key)?;
         let response = self.head_key(&key, version).await?;
-        self.verify_move_version(version, response.version_id())?;
+        self.verify_source_version("move", version, response.version_id())?;
 
         let mtime = response.last_modified().and_then(|t| {
             let secs = t.secs();
@@ -566,7 +572,7 @@ impl BackendAdapter for S3Adapter {
             })
         })?;
 
-        self.verify_move_version(version, response.version_id())?;
+        self.verify_source_version("move", version, response.version_id())?;
         let content_length = response.content_length().map(|l| l as u64);
         let body = response.body.into_async_read();
 
@@ -896,36 +902,51 @@ impl BackendAdapter for S3Adapter {
         options: CopyOptions,
     ) -> Result<OperationTicket, BackendError> {
         let src_key = self.object_key(src);
-        let version = self.move_version(src, &src_key)?;
+        let move_version = self.move_version(src, &src_key)?;
         let requested_dst_key = self.object_key(dst);
         let mut dst_key = self
             .resolve_write_key(requested_dst_key.clone(), &options.on_conflict)
             .await?;
-        let copy_source = match version {
-            Some(id) => {
-                let head = self.head_key(&src_key, Some(id)).await?;
-                self.verify_move_version(Some(id), head.version_id())?;
-                let size = head
-                    .content_length()
-                    .and_then(|size| u64::try_from(size).ok())
-                    .filter(|_| head.delete_marker() != Some(true))
-                    .ok_or_else(|| {
-                        self.network_error("copy", "invalid pinned source length or delete marker")
-                    })?;
-                if size > COPY_OBJECT_MAX_BYTES {
-                    self.copy_pinned_multipart(
-                        (&src_key, id),
-                        head,
-                        size,
-                        &requested_dst_key,
-                        dst_key,
-                        &options.on_conflict,
-                    )
-                    .await?;
-                    return Ok(self.next_ticket(OperationKind::Copy));
-                }
-                self.versioned_copy_source(&src_key, id)
+        let listed_small = src
+            .context
+            .as_ref()
+            .and_then(|ctx| ctx.downcast_ref::<ObjectSizeHint>())
+            .is_some_and(|size| size.0 <= COPY_OBJECT_MAX_BYTES);
+        let probe_source =
+            move_version.is_some() || (self.config.endpoint_url.is_none() && !listed_small);
+        let copy_version = if !probe_source {
+            // A listing can be stale: keep the single-request copy route, but
+            // never fall back to multipart based on a CopyObject error. Custom
+            // endpoints also retain their existing CopyObject behavior.
+            None
+        } else {
+            let head = self.head_key(&src_key, move_version).await?;
+            self.verify_source_version("copy", move_version, head.version_id())?;
+            let size = head
+                .content_length()
+                .and_then(|size| u64::try_from(size).ok())
+                .filter(|_| head.delete_marker() != Some(true))
+                .ok_or_else(|| {
+                    self.network_error("copy", "invalid source length or delete marker")
+                })?;
+            if size > COPY_OBJECT_MAX_BYTES {
+                self.copy_pinned_multipart(
+                    &src_key,
+                    head,
+                    size,
+                    &requested_dst_key,
+                    dst_key,
+                    &options.on_conflict,
+                )
+                .await?;
+                return Ok(self.next_ticket(OperationKind::Copy));
             }
+            // CopyObject can address a null version in one request; multipart
+            // needs an immutable version across requests.
+            head.version_id.filter(|id| !id.is_empty())
+        };
+        let copy_source = match copy_version.as_deref() {
+            Some(id) => self.versioned_copy_source(&src_key, id),
             None => format!("{}/{}", self.config.bucket, src_key),
         };
         let conditional = !matches!(options.on_conflict, ConflictResolution::Overwrite);
@@ -942,7 +963,11 @@ impl BackendAdapter for S3Adapter {
                 .await
             {
                 Ok(output) => {
-                    self.verify_move_version(version, output.copy_source_version_id())?;
+                    self.verify_source_version(
+                        "copy",
+                        copy_version.as_deref(),
+                        output.copy_source_version_id(),
+                    )?;
                     return Ok(self.next_ticket(OperationKind::Copy));
                 }
                 Err(error) => error,

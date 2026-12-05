@@ -298,15 +298,21 @@ destination; move still verifies the recovered copy before deleting its source.
 
 Copy-delete moves from S3 pin the selected object's non-null `VersionId` before
 writing. This is supported only on the default AWS endpoint. Source HEAD and GET
-(including range reads) address that version. Within the same bucket, a pinned
-source at or below 5 GB uses CopyObject; larger sources use sequential
-UploadPartCopy requests, without relaying data through Iris. Each request names
-the captured version and an inclusive byte range, and its response must identify
-that same source version. Parts are at most 5 GiB. AWS documents up to 10,000
-parts and a 48.8 TiB maximum object size ([multipart limits](https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html));
+(including range reads) address that version. Same-bucket Copy keeps the one-call
+CopyObject path for listed sources at or below 5 GB. The size hint is advisory;
+a stale small hint keeps CopyObject and its error is not retried as multipart. On
+the default AWS endpoint, large or size-unknown copies HEAD the source before
+writing; sources over 5 GB require a non-null `VersionId` and use the same
+version-pinned multipart path as
+Moves. Copies at or below 5 GB use CopyObject, pinned to the version returned by
+HEAD when available. Custom endpoints retain the CopyObject route. Each multipart
+request names the captured version and an inclusive byte range, and its response
+must identify that same source version. Parts are at most 5 GiB. AWS documents up
+to 10,000 parts and a 48.8 TiB maximum object size
+([multipart limits](https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html));
 the implementation derives the exact ceiling from 10,000 × 5 GiB. Part ETags
-are opaque tokens used only to complete the upload. Ordinary unpinned copies
-still use CopyObject.
+are opaque tokens used only to complete the upload. Large sources without a
+non-null version cannot use multipart copy; no ETag is treated as a revision.
 
 Multipart copy uses the pinned HEAD's user metadata and content headers, and
 reads the tag set for that version before creating the upload. If tags or metadata

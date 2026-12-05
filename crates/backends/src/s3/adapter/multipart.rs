@@ -1,4 +1,7 @@
-use super::{encode_s3_component, S3Adapter, S3Client, CONDITIONAL_WRITE_RETRIES};
+use super::{
+    encode_s3_component, S3Adapter, S3Client, CONDITIONAL_WRITE_RETRIES,
+    S3_MULTIPART_COPY_VERSION_REQUIRED,
+};
 use aws_sdk_s3::operation::head_object::HeadObjectOutput;
 use aws_sdk_s3::types::CompletedPart;
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -83,7 +86,7 @@ async fn abort_upload(client: &S3Client, bucket: &str, key: &str, id: &str) -> b
 impl S3Adapter {
     pub(super) async fn copy_pinned_multipart(
         &self,
-        (src_key, version): (&str, &str),
+        src_key: &str,
         head: HeadObjectOutput,
         size: u64,
         requested_key: &str,
@@ -91,6 +94,13 @@ impl S3Adapter {
         on_conflict: &ConflictResolution,
     ) -> Result<(), BackendError> {
         self.require_conditional_writes(on_conflict)?;
+        let version = head
+            .version_id
+            .as_deref()
+            .filter(|id| !id.is_empty() && *id != "null")
+            .ok_or(BackendError::Unsupported {
+                operation: S3_MULTIPART_COPY_VERSION_REQUIRED,
+            })?;
         if size > MULTIPART_MAX_OBJECT_BYTES {
             return Err(BackendError::Unsupported {
                 operation: "S3 copy exceeds the multipart object size limit",
@@ -110,7 +120,7 @@ impl S3Adapter {
             .send()
             .await
             .map_err(|error| self.network_error("get_object_tagging", error))?;
-        self.verify_move_version(Some(version), tags.version_id())?;
+        self.verify_source_version("get_object_tagging", Some(version), tags.version_id())?;
         let tagging = (!tags.tag_set().is_empty()).then(|| {
             tags.tag_set()
                 .iter()
@@ -252,7 +262,11 @@ impl S3Adapter {
                 .send()
                 .await
                 .map_err(|error| self.network_error("upload_part_copy", error))?;
-            self.verify_move_version(Some(version), response.copy_source_version_id())?;
+            self.verify_source_version(
+                "upload_part_copy",
+                Some(version),
+                response.copy_source_version_id(),
+            )?;
             let token = response
                 .copy_part_result()
                 .and_then(|part| part.e_tag())

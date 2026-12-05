@@ -198,7 +198,10 @@ impl Write {
                 .map(|_| ()),
             Self::Copy => adapter
                 .copy(
-                    &object("source.txt"),
+                    &ObjectRef {
+                        context: Some(ObjectContext::new(ObjectSizeHint(1))),
+                        ..object("source.txt")
+                    },
                     &dst,
                     CopyOptions {
                         on_conflict: policy,
@@ -1312,8 +1315,7 @@ async fn move_source_version_is_used_for_head_get_copy_and_delete() {
             sized_head(Some(version), COPY_OBJECT_MAX_BYTES),
             Ok(copy_response),
             response(204, ""),
-            Write::Copy.success(), // Ordinary copy has no source VersionId.
-            response(204, ""),     // Explicit permanent delete keeps its old behavior.
+            response(204, ""), // Explicit permanent delete keeps its old behavior.
         ],
         Some("prefix"),
     );
@@ -1364,16 +1366,6 @@ async fn move_source_version_is_used_for_head_get_copy_and_delete() {
     adapter.delete_pinned_move_source(&pinned).await.unwrap();
     let ordinary = object("plain.txt");
     adapter
-        .copy(
-            &ordinary,
-            &dst,
-            CopyOptions {
-                on_conflict: ConflictResolution::Overwrite,
-            },
-        )
-        .await
-        .unwrap();
-    adapter
         .delete(&ordinary, DeleteMode::Permanent)
         .await
         .unwrap();
@@ -1398,7 +1390,6 @@ async fn move_source_version_is_used_for_head_get_copy_and_delete() {
             ("HEAD", &pinned_url), // Exactly 5 GB still uses a single CopyObject.
             ("PUT", copy_url),
             ("DELETE", &pinned_delete),
-            ("PUT", copy_url),
             (
                 "DELETE",
                 "https://s3.test/archive/prefix/plain.txt?x-id=DeleteObject"
@@ -1407,10 +1398,9 @@ async fn move_source_version_is_used_for_head_get_copy_and_delete() {
     );
     assert_eq!(
         *http.copy_sources.lock().unwrap(),
-        [
-            format!("archive/prefix/dir/a%20%3F%2B%23%25%C3%A9.txt?versionId={encoded_version}"),
-            "archive/prefix/plain.txt".to_owned(),
-        ]
+        [format!(
+            "archive/prefix/dir/a%20%3F%2B%23%25%C3%A9.txt?versionId={encoded_version}"
+        )]
     );
     assert_eq!(*http.ranges.lock().unwrap(), ["bytes=1-1"]);
     assert_eq!(http.conditions.lock().unwrap()[6].as_deref(), Some("*"));
@@ -1539,7 +1529,7 @@ async fn pinned_copy_adapter(responses: Vec<MockResponse>) -> (S3Adapter, MockHt
     (adapter, http, source)
 }
 
-async fn copy_pinned(
+async fn copy_to_target(
     adapter: &S3Adapter,
     source: &ObjectRef,
     on_conflict: ConflictResolution,
@@ -1547,6 +1537,207 @@ async fn copy_pinned(
     adapter
         .copy(source, &object(COPY_DST), CopyOptions { on_conflict })
         .await
+}
+
+fn copy_with_source_version(version: Option<&str>) -> MockResponse {
+    let mut copy = Write::Copy.success()?;
+    if let Some(version) = version {
+        copy.headers_mut()
+            .insert("x-amz-copy-source-version-id", version.to_owned());
+    }
+    Ok(copy)
+}
+
+fn list_copy_source(size: u64) -> MockResponse {
+    response(
+        200,
+        format!("<ListBucketResult><Contents><Key>source.txt</Key><Size>{size}</Size></Contents></ListBucketResult>"),
+    )
+}
+
+async fn copy_source(adapter: &S3Adapter, listed_size: Option<u64>) -> ObjectRef {
+    let Some(size) = listed_size else {
+        return object("source.txt"); // A restored job has no listing context.
+    };
+    let page = adapter.list_names(&object(""), None).await.unwrap();
+    let [ListedEntry::WithMeta(entry)] = page.entries.as_slice() else {
+        panic!("expected one source entry with metadata");
+    };
+    assert_eq!(entry.size, Some(size));
+    entry.name.object_ref.clone()
+}
+
+#[tokio::test]
+async fn ordinary_large_copy_pins_all_parts_to_the_current_version() {
+    for listed_size in [Some(COPY_OBJECT_MAX_BYTES + 1), None] {
+        let mut responses: Vec<_> = listed_size.into_iter().map(list_copy_source).collect();
+        responses.extend([
+            response(404, ""), // Destination preflight.
+            sized_head(Some(COPY_VERSION), COPY_PART_MAX_BYTES + 1),
+            tagging(Some(COPY_VERSION), ""),
+            start_upload(1),
+        ]);
+        responses.extend(pinned_parts());
+        responses.push(completed_upload());
+        let (mut s3, http) = adapter(responses);
+        s3.config.endpoint_url = None;
+        let source = copy_source(&s3, listed_size).await;
+        copy_to_target(&s3, &source, ConflictResolution::Fail)
+            .await
+            .unwrap();
+
+        let offset = usize::from(listed_size.is_some());
+        let requests = http.requests.lock().unwrap();
+        let [dst_head, src_head, tags, create, part_one, part_two, complete] = &requests[offset..]
+        else {
+            panic!("unexpected copy requests: {requests:?}");
+        };
+        assert_eq!(dst_head.0, "HEAD");
+        assert!(dst_head.1.ends_with("/target.txt"));
+        assert_eq!(src_head.0, "HEAD");
+        assert!(src_head.1.ends_with("/source.txt")); // HEAD reads the current version.
+        assert_eq!(tags.0, "GET");
+        assert!(tags.1.contains("/source.txt?tagging"));
+        assert!(tags.1.contains("versionId=old%2B%2F%3D%26%3F"));
+        assert_eq!(create.0, "POST");
+        assert!(create.1.contains("?uploads"));
+        for part in [part_one, part_two] {
+            assert_eq!(part.0, "PUT");
+            assert!(part.1.contains("uploadId=first"));
+        }
+        assert_eq!(complete.0, "POST");
+        assert!(complete.1.contains("uploadId=first"));
+        assert_eq!(
+            *http.copy_sources.lock().unwrap(),
+            ["archive/source.txt?versionId=old%2B%2F%3D%26%3F"; 2]
+        );
+        assert_eq!(
+            *http.copy_ranges.lock().unwrap(),
+            ["bytes=0-5368709119", "bytes=5368709120-5368709120"]
+        );
+        assert_eq!(
+            http.conditions.lock().unwrap()[offset + 6].as_deref(),
+            Some("*")
+        );
+    }
+}
+
+#[tokio::test]
+async fn ordinary_large_copy_refuses_versionless_source_before_writing() {
+    let size = COPY_OBJECT_MAX_BYTES + 1;
+    for version in [None, Some(""), Some("null")] {
+        // Even with an ETag header, there is no immutable source version.
+        let (mut s3, http) = adapter(vec![list_copy_source(size), sized_head(version, size)]);
+        s3.config.endpoint_url = None;
+        let source = copy_source(&s3, Some(size)).await;
+        assert!(matches!(
+            copy_to_target(&s3, &source, ConflictResolution::Overwrite).await,
+            Err(BackendError::Unsupported {
+                operation: S3_MULTIPART_COPY_VERSION_REQUIRED
+            })
+        ));
+        let requests = http.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[1],
+            ("HEAD".into(), "https://s3.test/archive/source.txt".into())
+        );
+    }
+}
+
+#[tokio::test]
+async fn ordinary_known_small_copy_does_not_head_or_fall_back() {
+    for (copy_response, succeeds) in [
+        (Write::Copy.success(), true),
+        (
+            response(400, "<Error><Code>EntityTooLarge</Code></Error>"),
+            false,
+        ),
+    ] {
+        let (s3, http) = adapter(vec![list_copy_source(COPY_OBJECT_MAX_BYTES), copy_response]);
+        let source = copy_source(&s3, Some(COPY_OBJECT_MAX_BYTES)).await;
+        assert_eq!(
+            copy_to_target(&s3, &source, ConflictResolution::Overwrite)
+                .await
+                .is_ok(),
+            succeeds
+        );
+        let requests = http.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].0, "PUT");
+        assert!(requests[1].1.contains("x-id=CopyObject"));
+        assert_eq!(*http.copy_sources.lock().unwrap(), ["archive/source.txt"]);
+    }
+}
+
+#[tokio::test]
+async fn ordinary_copy_rejects_a_different_source_version_in_the_response() {
+    let (mut s3, http) = adapter(vec![
+        sized_head(Some(COPY_VERSION), COPY_OBJECT_MAX_BYTES),
+        copy_with_source_version(Some("another-version")),
+    ]);
+    s3.config.endpoint_url = None;
+    assert!(
+        copy_to_target(&s3, &object("source.txt"), ConflictResolution::Overwrite)
+            .await
+            .is_err()
+    );
+    let requests = http.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].0, "HEAD");
+    assert_eq!(requests[1].0, "PUT");
+    assert!(requests[1].1.contains("x-id=CopyObject"));
+}
+
+#[tokio::test]
+async fn ordinary_large_copy_preserves_custom_endpoint_copyobject_route() {
+    let (s3, http) = adapter(vec![
+        list_copy_source(COPY_OBJECT_MAX_BYTES + 1),
+        Write::Copy.success(),
+    ]);
+    let source = copy_source(&s3, Some(COPY_OBJECT_MAX_BYTES + 1)).await;
+    copy_to_target(&s3, &source, ConflictResolution::Overwrite)
+        .await
+        .unwrap();
+    let requests = http.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].0, "PUT");
+    assert!(requests[1].1.contains("x-id=CopyObject"));
+    assert!(http.copy_ranges.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn ordinary_copy_uses_small_size_and_exact_version_from_head() {
+    for (listed_size, version, expected_source) in [
+        (
+            Some(COPY_OBJECT_MAX_BYTES + 1),
+            Some(COPY_VERSION),
+            "archive/source.txt?versionId=old%2B%2F%3D%26%3F",
+        ),
+        (None, Some("null"), "archive/source.txt?versionId=null"),
+        (None, None, "archive/source.txt"),
+    ] {
+        let mut responses: Vec<_> = listed_size.into_iter().map(list_copy_source).collect();
+        responses.extend([
+            sized_head(version, COPY_OBJECT_MAX_BYTES),
+            copy_with_source_version(version),
+        ]);
+        let (mut s3, http) = adapter(responses);
+        s3.config.endpoint_url = None;
+        let source = copy_source(&s3, listed_size).await;
+        copy_to_target(&s3, &source, ConflictResolution::Overwrite)
+            .await
+            .unwrap();
+        let requests = http.requests.lock().unwrap();
+        let [head, copy] = &requests[usize::from(listed_size.is_some())..] else {
+            panic!("unexpected copy requests: {requests:?}");
+        };
+        assert_eq!(head.0, "HEAD");
+        assert!(head.1.ends_with("/source.txt"));
+        assert_eq!(copy.0, "PUT");
+        assert!(copy.1.contains("x-id=CopyObject"));
+        assert_eq!(*http.copy_sources.lock().unwrap(), [expected_source]);
+    }
 }
 
 #[tokio::test]
@@ -1560,7 +1751,7 @@ async fn pinned_copy_uses_multipart_immediately_above_copyobject_limit() {
         completed_upload(),
     ])
     .await;
-    copy_pinned(&adapter, &source, ConflictResolution::Fail)
+    copy_to_target(&adapter, &source, ConflictResolution::Fail)
         .await
         .unwrap();
     assert_eq!(*http.copy_ranges.lock().unwrap(), ["bytes=0-5000000000"]);
@@ -1598,7 +1789,7 @@ async fn pinned_copy_above_boundary_preserves_metadata_tags_and_opaque_part_toke
     responses.extend(pinned_parts());
     responses.push(completed_upload());
     let (adapter, http, source) = pinned_copy_adapter(responses).await;
-    copy_pinned(&adapter, &source, ConflictResolution::Fail)
+    copy_to_target(&adapter, &source, ConflictResolution::Fail)
         .await
         .unwrap();
     let requests = http.requests.lock().unwrap();
@@ -1670,7 +1861,7 @@ async fn pinned_copy_requires_exact_metadata_and_tags_and_rejects_oversize_objec
         let expected_requests = responses.len() + 1;
         let (adapter, http, source) = pinned_copy_adapter(responses).await;
         assert!(
-            copy_pinned(&adapter, &source, ConflictResolution::Overwrite)
+            copy_to_target(&adapter, &source, ConflictResolution::Overwrite)
                 .await
                 .is_err()
         );
@@ -1706,7 +1897,7 @@ async fn pinned_copy_accepts_documented_maximum_and_aborts_on_bad_parts() {
             response(204, ""),
         ])
         .await;
-        assert!(copy_pinned(&adapter, &source, ConflictResolution::Fail)
+        assert!(copy_to_target(&adapter, &source, ConflictResolution::Fail)
             .await
             .is_err());
         let requests = http.requests.lock().unwrap();
@@ -1735,7 +1926,7 @@ async fn pinned_copy_retries_a_failed_abort_when_the_upload_guard_drops() {
     ])
     .await;
     assert!(
-        copy_pinned(&adapter, &source, ConflictResolution::Overwrite)
+        copy_to_target(&adapter, &source, ConflictResolution::Overwrite)
             .await
             .is_err()
     );
@@ -1794,7 +1985,7 @@ async fn pinned_copy_completion_conflicts_abort_and_retry_with_fresh_parts() {
             }
         }
         let (adapter, http, source) = pinned_copy_adapter(responses).await;
-        let result = copy_pinned(&adapter, &source, policy).await;
+        let result = copy_to_target(&adapter, &source, policy).await;
         if rename {
             result.unwrap();
         } else if status == 412 {
@@ -1856,7 +2047,7 @@ async fn dropping_pinned_copy_aborts_even_if_create_is_still_in_flight() {
         let (resume, resume_rx) = oneshot::channel();
         *http.gate.lock().unwrap() = Some((index, started_tx, resume_rx));
         let copy = tokio::spawn(async move {
-            copy_pinned(&adapter, &source, ConflictResolution::Overwrite).await
+            copy_to_target(&adapter, &source, ConflictResolution::Overwrite).await
         });
         let timeout = std::time::Duration::from_secs(5);
         tokio::time::timeout(timeout, started)
