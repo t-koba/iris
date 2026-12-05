@@ -1,6 +1,6 @@
 use iris_core_domain::types::capability::CapabilitySet;
 
-pub fn s3_capabilities() -> CapabilitySet {
+pub fn s3_capabilities(default_aws_endpoint: bool) -> CapabilitySet {
     CapabilitySet {
         can_range_read: true,
         can_range_write: false,
@@ -13,6 +13,7 @@ pub fn s3_capabilities() -> CapabilitySet {
         can_permanently_delete: true,
         can_trash: false,
         can_conditional_trash: false,
+        can_pin_move_source: default_aws_endpoint,
         can_etag: true,
     }
 }

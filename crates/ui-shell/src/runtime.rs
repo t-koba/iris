@@ -85,8 +85,8 @@ use iris_thumb_preview::encoded::probe_encoded_image_bytes;
 use iris_thumb_preview::metadata::ImageMetadata;
 use iris_thumb_preview::pipeline::ThumbnailPipeline;
 use iris_transfer::executor::{
-    client_relay_copy, delete_source_after_verify, move_via_relay_with_verify_and_control,
-    CopyRelayOptions, MoveRelayOptions, ResumableTransferContext, TransferControl, TransferResult,
+    client_relay_copy, delete_source_after_verify, move_via_copy_with_verify_and_control,
+    CopyRelayOptions, MoveCopyOptions, ResumableTransferContext, TransferControl, TransferResult,
 };
 use iris_transfer::job_manager::{ConcurrencyLimits, JobManager};
 use iris_transfer::method_selector::{
@@ -519,25 +519,6 @@ async fn create_local_directory_if_missing(
         .mkdir(&parent_ref, name)
         .await
         .map(Some)
-        .map_err(|error| error.to_string())
-}
-
-async fn verify_and_delete_move(
-    src_backend: &dyn BackendAdapter,
-    src: &ObjectRef,
-    dst_backend: &dyn BackendAdapter,
-    dst: &ObjectRef,
-    high_risk_path: bool,
-    control: &TransferControl,
-) -> Result<(), String> {
-    verify_before_move_delete(
-        control,
-        transfer_verify::verify_object_copy(src_backend, src, dst_backend, dst, high_risk_path),
-    )
-    .await?;
-    // This server-side copy method does not produce a pre-copy revision token.
-    delete_source_after_verify(src_backend, src, None)
-        .await
         .map_err(|error| error.to_string())
 }
 

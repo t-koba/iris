@@ -17,6 +17,9 @@ pub struct CapabilitySet {
     pub can_trash: bool,
     /// Whether move cleanup can trash the exact file revision given a strong ETag.
     pub can_conditional_trash: bool,
+    /// Whether the adapter supports pinning and deleting an immutable move source.
+    /// It must still establish that a particular source has a usable revision before copying.
+    pub can_pin_move_source: bool,
     /// Whether the backend returns an ETag, letting VerifyLight compare it.
     pub can_etag: bool,
 }

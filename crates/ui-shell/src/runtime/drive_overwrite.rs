@@ -362,12 +362,15 @@ impl AppRuntime {
         if source.key == target.key {
             return Err("Cannot move a Drive file onto itself".into());
         }
-        // Directories and native Drive exports cannot be represented by the
-        // binary snapshot used for an exact-ID destination overwrite.
+        // This separate overwrite/undo path needs a reversible destination snapshot and
+        // conditional source cleanup; do not let it bypass copy-delete move admission.
         let capabilities = src.adapter.capabilities();
-        if !capabilities.can_permanently_delete && !capabilities.can_conditional_trash {
+        if capabilities.can_pin_move_source {
+            return Err("Moving an exact-version source onto an existing Google Drive file is unsupported; destination was left unchanged".into());
+        }
+        if !(capabilities.can_etag && capabilities.can_conditional_trash) {
             return Err(
-                "Drive move requires permanent deletion or conditional trash support on the source; destination was left unchanged"
+                "Moving onto an existing Google Drive file requires a strong ETag and conditional source removal; destination was left unchanged"
                     .into(),
             );
         }
@@ -1238,14 +1241,18 @@ pub(super) async fn delete_exact_source(
     source: &ObjectRef,
     source_etag: Option<&str>,
 ) -> Result<(), String> {
-    // Conditional cleanup is authoritative; a conflict must never be reconciled as a
-    // successful deletion. Keep the legacy ambiguity check only for permanent deletion.
     let conditional = backend.capabilities().can_conditional_trash;
     let result = delete_source_after_verify(backend, source, source_etag).await;
-    if conditional {
-        return result.map_err(|error| recovery_error(&error.to_string()));
+    if result.is_ok() {
+        return Ok(());
     }
-    let delete_error = result.err().map(|error| error.to_string());
+    let error = result.expect_err("checked failed cleanup");
+    // A conditional conflict proves the pinned revision changed. Other failures
+    // may be lost acknowledgements; a missing source means cleanup already completed.
+    if conditional && matches!(error, BackendError::Conflict { .. }) {
+        return Err(recovery_error(&error.to_string()));
+    }
+    let delete_error = Some(error.to_string());
     match backend.stat(source).await {
         Err(error) if is_not_found(&error) => Ok(()),
         Ok(_) => Err(recovery_error(

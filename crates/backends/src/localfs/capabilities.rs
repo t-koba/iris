@@ -13,6 +13,7 @@ pub fn localfs_capabilities(can_clone: bool) -> CapabilitySet {
         can_permanently_delete: true,
         can_trash: true,
         can_conditional_trash: false,
+        can_pin_move_source: false,
         can_etag: false,
     }
 }

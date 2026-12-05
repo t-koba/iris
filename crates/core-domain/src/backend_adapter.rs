@@ -104,6 +104,24 @@ pub trait BackendAdapter: Send + Sync + std::any::Any {
         })
     }
 
+    /// Pin the current file to an immutable, source-specific revision before a move writes
+    /// anything. The returned ref keeps the object's key but carries an in-memory binding
+    /// for this adapter: stat, metadata, full/range reads and server-side copy (as source)
+    /// must address only that revision, even if the live name changes. Never persist this ref.
+    async fn pin_move_source(&self, _source: &ObjectRef) -> Result<ObjectRef, BackendError> {
+        Err(BackendError::Unsupported {
+            operation: "pin immutable move source",
+        })
+    }
+
+    /// After verifying the copy, delete only the revision bound by `pin_move_source`.
+    /// An ordinary ref, missing revision, or invalid binding must never delete the live name.
+    async fn delete_pinned_move_source(&self, _source: &ObjectRef) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported {
+            operation: "delete immutable move source",
+        })
+    }
+
     /// Writes the destination side of a client relay copy.
     async fn write_object(
         &self,

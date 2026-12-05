@@ -1,5 +1,6 @@
 use crate::s3::capabilities::s3_capabilities;
 use async_trait::async_trait;
+use aws_sdk_s3::operation::head_object::HeadObjectOutput;
 use aws_sdk_s3::types::EncodingType;
 use aws_sdk_s3::Client as S3Client;
 
@@ -16,7 +17,7 @@ use iris_core_domain::types::list::{
 };
 use iris_core_domain::types::metadata::{MetadataLevel, MetadataResult};
 use iris_core_domain::types::multipart::{MultipartPart, MultipartUploadSession};
-use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef, StableId};
+use iris_core_domain::types::object::{BackendId, ObjectContext, ObjectKey, ObjectRef, StableId};
 use iris_core_domain::types::operation::{OperationKind, OperationTicket, TicketId, WriteOutcome};
 use iris_core_domain::types::options::{ConflictResolution, CopyOptions, DeleteMode, MoveOptions};
 use iris_core_domain::types::progress::ByteRange;
@@ -49,7 +50,7 @@ pub struct S3Config {
 }
 
 /// S3-compatible adapter: range GETs for partial reads and server-side copy within a bucket.
-/// Moves from S3 remain unsupported because source removal cannot be bound to the copied revision.
+/// Copy-delete moves on the AWS endpoint remove only the captured non-null object version.
 ///
 /// Non-overwrite writes require the endpoint to honor `If-None-Match: *` on
 /// PutObject, CopyObject, and CompleteMultipartUpload. AWS documents these
@@ -66,6 +67,18 @@ pub struct S3Adapter {
     ticket_counter: AtomicU64,
 }
 
+// The version belongs to a specific bucket and request key, not just the displayed name
+// or an ETag. Keep it out of persisted refs and debug output.
+struct MoveSourceVersion {
+    object: ObjectKey,
+    bucket: String,
+    key: String,
+    id: String,
+}
+
+const S3_MOVE_VERSION_REQUIRED: &str = "S3 move requires a non-null source VersionId";
+const S3_MOVE_CUSTOM_ENDPOINT: &str = "S3 move requires the default AWS endpoint";
+
 impl S3Adapter {
     async fn client(&self) -> Result<&S3Client, BackendError> {
         self.client
@@ -78,6 +91,78 @@ impl S3Adapter {
             Some(prefix) => format!("{prefix}{}", object.display_path),
             None => object.display_path.clone(),
         }
+    }
+
+    fn move_version<'a>(
+        &self,
+        object: &'a ObjectRef,
+        key: &str,
+    ) -> Result<Option<&'a str>, BackendError> {
+        let Some(version) = object
+            .context
+            .as_ref()
+            .and_then(|ctx| ctx.downcast_ref::<MoveSourceVersion>())
+        else {
+            return Ok(None);
+        };
+        if self.config.endpoint_url.is_some() {
+            return Err(BackendError::Unsupported {
+                operation: S3_MOVE_CUSTOM_ENDPOINT,
+            });
+        }
+        if version.object != object.key
+            || object.key.backend_id != self.backend_id
+            || version.bucket != self.config.bucket
+            || version.key != key
+        {
+            return Err(BackendError::Unsupported {
+                operation: "S3 move source version belongs to a different object",
+            });
+        }
+        Ok(Some(&version.id))
+    }
+
+    fn verify_move_version(
+        &self,
+        expected: Option<&str>,
+        actual: Option<&str>,
+    ) -> Result<(), BackendError> {
+        if expected.is_some() && expected != actual {
+            return Err(self.network_error(
+                "move",
+                "response did not identify the pinned source version",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn head_key(
+        &self,
+        key: &str,
+        version: Option<&str>,
+    ) -> Result<HeadObjectOutput, BackendError> {
+        self.client()
+            .await?
+            .head_object()
+            .bucket(&self.config.bucket)
+            .key(key)
+            .set_version_id(version.map(str::to_owned))
+            .send()
+            .await
+            .map_err(|e| self.network_error("head", e))
+    }
+
+    async fn delete_key(&self, key: &str, version: Option<&str>) -> Result<(), BackendError> {
+        self.client()
+            .await?
+            .delete_object()
+            .bucket(&self.config.bucket)
+            .key(key)
+            .set_version_id(version.map(str::to_owned))
+            .send()
+            .await
+            .map_err(|e| self.network_error("delete", e))?;
+        Ok(())
     }
 
     fn display_path_from_key(&self, key: &str) -> Result<String, BackendError> {
@@ -410,20 +495,9 @@ impl BackendAdapter for S3Adapter {
     async fn stat(&self, object: &ObjectRef) -> Result<MetadataResult, BackendError> {
         let key = self.object_key(object);
 
-        let response = self
-            .client()
-            .await?
-            .head_object()
-            .bucket(&self.config.bucket)
-            .key(&key)
-            .send()
-            .await
-            .map_err(|e| {
-                BackendError::Network(NetworkErrorDetail {
-                    message: format!("S3 head failed: {}", e),
-                    is_timeout: false,
-                })
-            })?;
+        let version = self.move_version(object, &key)?;
+        let response = self.head_key(&key, version).await?;
+        self.verify_move_version(version, response.version_id())?;
 
         let mtime = response.last_modified().and_then(|t| {
             let secs = t.secs();
@@ -449,17 +523,27 @@ impl BackendAdapter for S3Adapter {
         range: Option<ByteRange>,
     ) -> Result<ReadHandle, BackendError> {
         let key = self.object_key(object);
+        let version = self.move_version(object, &key)?;
 
         let mut request = self
             .client()
             .await?
             .get_object()
             .bucket(&self.config.bucket)
-            .key(&key);
+            .key(&key)
+            .set_version_id(version.map(str::to_owned));
 
         if let Some(ref r) = range {
             let range_str = match r.length {
-                Some(len) => format!("bytes={}-{}", r.offset, r.offset + len - 1),
+                Some(len) => {
+                    let end = len
+                        .checked_sub(1)
+                        .and_then(|last| r.offset.checked_add(last))
+                        .ok_or(BackendError::Unsupported {
+                            operation: "invalid S3 read range",
+                        })?;
+                    format!("bytes={}-{}", r.offset, end)
+                }
                 None => format!("bytes={}-", r.offset),
             };
             request = request.range(range_str);
@@ -472,6 +556,7 @@ impl BackendAdapter for S3Adapter {
             })
         })?;
 
+        self.verify_move_version(version, response.version_id())?;
         let content_length = response.content_length().map(|l| l as u64);
         let body = response.body.into_async_read();
 
@@ -480,6 +565,49 @@ impl BackendAdapter for S3Adapter {
             content_length,
             content_range: range,
         })
+    }
+
+    async fn pin_move_source(&self, source: &ObjectRef) -> Result<ObjectRef, BackendError> {
+        if self.config.endpoint_url.is_some() {
+            return Err(BackendError::Unsupported {
+                operation: S3_MOVE_CUSTOM_ENDPOINT,
+            });
+        }
+        if source.key.backend_id != self.backend_id {
+            return Err(BackendError::Unsupported {
+                operation: "S3 move source belongs to a different backend",
+            });
+        }
+        let key = self.object_key(source);
+        if self.move_version(source, &key)?.is_some() {
+            return Ok(source.clone());
+        }
+        let response = self.head_key(&key, None).await?;
+        let id = response
+            .version_id()
+            .filter(|id| !id.is_empty() && *id != "null" && response.delete_marker() != Some(true))
+            .ok_or(BackendError::Unsupported {
+                operation: S3_MOVE_VERSION_REQUIRED,
+            })?;
+        Ok(ObjectRef {
+            context: Some(ObjectContext::new(MoveSourceVersion {
+                object: source.key.clone(),
+                bucket: self.config.bucket.clone(),
+                key,
+                id: id.to_owned(),
+            })),
+            ..source.clone()
+        })
+    }
+
+    async fn delete_pinned_move_source(&self, source: &ObjectRef) -> Result<(), BackendError> {
+        let key = self.object_key(source);
+        let version = self
+            .move_version(source, &key)?
+            .ok_or(BackendError::Unsupported {
+                operation: S3_MOVE_VERSION_REQUIRED,
+            })?;
+        self.delete_key(&key, Some(version)).await
     }
 
     async fn write_object(
@@ -753,11 +881,20 @@ impl BackendAdapter for S3Adapter {
         options: CopyOptions,
     ) -> Result<OperationTicket, BackendError> {
         let src_key = self.object_key(src);
+        let version = self.move_version(src, &src_key)?;
         let requested_dst_key = self.object_key(dst);
         let mut dst_key = self
             .resolve_write_key(requested_dst_key.clone(), &options.on_conflict)
             .await?;
-        let copy_source = format!("{}/{}", self.config.bucket, src_key);
+        let copy_source = match version {
+            Some(id) => format!(
+                "{}/{}?versionId={}",
+                self.config.bucket,
+                encode_copy_source_component(&src_key, true),
+                encode_copy_source_component(id, false),
+            ),
+            None => format!("{}/{}", self.config.bucket, src_key),
+        };
         let conditional = !matches!(options.on_conflict, ConflictResolution::Overwrite);
         for retry in 0..=CONDITIONAL_WRITE_RETRIES {
             let error = match self
@@ -771,7 +908,10 @@ impl BackendAdapter for S3Adapter {
                 .send()
                 .await
             {
-                Ok(_) => return Ok(self.next_ticket(OperationKind::Copy)),
+                Ok(output) => {
+                    self.verify_move_version(version, output.copy_source_version_id())?;
+                    return Ok(self.next_ticket(OperationKind::Copy));
+                }
                 Err(error) => error,
             };
             let status = error
@@ -820,19 +960,12 @@ impl BackendAdapter for S3Adapter {
             }
             DeleteMode::Permanent => {
                 let key = self.object_key(object);
-                self.client()
-                    .await?
-                    .delete_object()
-                    .bucket(&self.config.bucket)
-                    .key(&key)
-                    .send()
-                    .await
-                    .map_err(|e| {
-                        BackendError::Network(NetworkErrorDetail {
-                            message: format!("S3 delete failed: {}", e),
-                            is_timeout: false,
-                        })
-                    })?;
+                if self.move_version(object, &key)?.is_some() {
+                    return Err(BackendError::Unsupported {
+                        operation: "delete a pinned S3 move source only by its exact version",
+                    });
+                }
+                self.delete_key(&key, None).await?;
             }
         }
 
@@ -857,8 +990,26 @@ impl BackendAdapter for S3Adapter {
     }
 
     fn capabilities(&self) -> CapabilitySet {
-        s3_capabilities()
+        s3_capabilities(self.config.endpoint_url.is_none())
     }
+}
+
+// CopyObject expects a URL-encoded source header. Encode the key and the opaque
+// version separately so a literal '?' or '&' cannot change the query.
+fn encode_copy_source_component(value: &str, preserve_slashes: bool) -> String {
+    use std::fmt::Write;
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric()
+            || b"-._~".contains(&byte)
+            || (preserve_slashes && byte == b'/')
+        {
+            encoded.push(char::from(byte));
+        } else {
+            write!(encoded, "%{byte:02X}").expect("writing to String is infallible");
+        }
+    }
+    encoded
 }
 
 fn split_key_extension(key: &str) -> (String, String) {

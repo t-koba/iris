@@ -1293,7 +1293,7 @@ pub(crate) fn range_checksum(bytes: &[u8]) -> String {
         .collect()
 }
 
-async fn wait_for_resume_or_cancel(
+pub(crate) async fn wait_for_resume_or_cancel(
     mut pause_rx: watch::Receiver<bool>,
     cancel_token: CancellationToken,
 ) -> Result<(), BackendError> {

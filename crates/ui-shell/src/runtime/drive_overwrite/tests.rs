@@ -98,6 +98,7 @@ struct DriveState {
     mutate_target_after_source_read: bool,
     replace_source_after_target_write: bool,
     supports_delete: bool,
+    can_pin_move_source: bool,
     conditional_trash: Option<ConditionalTrash>,
     source_exists: bool,
     source_at_original_path: bool,
@@ -577,28 +578,67 @@ impl BackendAdapter for MemoryDrive {
         object: &ObjectRef,
         expected: &str,
     ) -> Result<OperationTicket, BackendError> {
-        let mut drive = lock(&self.0);
-        if drive.conditional_trash.as_ref().unwrap().etag != Some(expected) {
-            return Err(BackendError::Conflict {
-                object: Box::new(object.clone()),
-            });
-        }
-        if let Some(index) = drive
-            .source_children
-            .iter()
-            .position(|child| child.object.key == object.key)
-        {
-            drive.source_children.remove(index);
-        } else {
+        let (ticket, after_commit) = {
+            let mut drive = lock(&self.0);
+            if drive.conditional_trash.as_ref().unwrap().etag != Some(expected) {
+                return Err(BackendError::Conflict {
+                    object: Box::new(object.clone()),
+                });
+            }
+            if let Some(index) = drive
+                .source_children
+                .iter()
+                .position(|child| child.object.key == object.key)
+            {
+                drive.source_children.remove(index);
+                drive.trashed_ids.push(object.key.stable_id.clone());
+                return Ok(OperationTicket {
+                    id: TicketId(999),
+                    kind: OperationKind::Delete,
+                });
+            }
             assert!(drive.source_exists);
             assert_ref(object, &drive.source.object);
+            if drive.delete_fault {
+                drive.delete_fault = false;
+                return Err(BackendError::Network(NetworkErrorDetail {
+                    message: "synthetic delete timeout".into(),
+                    is_timeout: true,
+                }));
+            }
+            let ticket = OperationTicket {
+                id: TicketId(999),
+                kind: OperationKind::Delete,
+            };
+            let after_commit = if drive.delete_after_commit_error || drive.delete_after_commit_wait
+            {
+                let wait = drive.delete_after_commit_wait;
+                drive.delete_after_commit_error = false;
+                drive.delete_after_commit_wait = false;
+                Some((
+                    wait,
+                    drive.delete_after_commit_started.clone(),
+                    drive.delete_after_commit_continue.clone(),
+                ))
+            } else {
+                None
+            };
             drive.source_exists = false;
+            drive.source_at_original_path = false;
+            drive.trashed_ids.push(object.key.stable_id.clone());
+            (ticket, after_commit)
+        };
+        if let Some((wait, started, continue_delete)) = after_commit {
+            if wait {
+                started.notify_one();
+                continue_delete.notified().await;
+            }
+            return Err(BackendError::Network(NetworkErrorDetail {
+                message: "synthetic lost delete acknowledgement".into(),
+                is_timeout: true,
+            }));
         }
-        drive.trashed_ids.push(object.key.stable_id.clone());
-        Ok(OperationTicket {
-            id: TicketId(999),
-            kind: OperationKind::Delete,
-        })
+        Ok(ticket)
     }
 
     async fn delete(
@@ -820,6 +860,8 @@ impl BackendAdapter for MemoryDrive {
             can_trash: true,
             can_permanently_delete: drive.supports_delete,
             can_conditional_trash: drive.conditional_trash.is_some(),
+            can_pin_move_source: drive.can_pin_move_source,
+            can_etag: drive.conditional_trash.is_some(),
             ..CapabilitySet::default()
         }
     }
@@ -898,7 +940,12 @@ impl Fixture {
             mutate_target_after_source_read: false,
             replace_source_after_target_write: false,
             supports_delete: true,
-            conditional_trash: None,
+            can_pin_move_source: false,
+            conditional_trash: Some(ConditionalTrash {
+                etag: Some(ORIGINAL_REVISION),
+                edit_on_overwrite: false,
+                omit_create_etag: false,
+            }),
             source_exists: true,
             source_at_original_path: true,
             source_stat_unknown: false,
@@ -2493,14 +2540,43 @@ async fn drive_move_rejects_workspace_export_source_before_mutation() {
 }
 
 #[tokio::test]
-async fn drive_move_rejects_without_permanent_delete_before_mutation() {
+async fn drive_move_can_use_conditional_cleanup_without_permanent_delete() {
     let f = Fixture::new();
     lock(&f.drive.0).supports_delete = false;
+    let (bytes, _) = f.drive_move().await.unwrap();
+    assert_eq!(bytes, AFTER.len() as u64);
+    f.assert_target(&f.target, AFTER, 1);
+    f.assert_source(false, AFTER);
+}
+
+#[tokio::test]
+async fn drive_overwrite_refuses_pinned_move_sources_before_writing() {
+    let f = Fixture::new();
+    lock(&f.drive.0).can_pin_move_source = true;
     let evidence = DestinationWriteEvidence::default();
     let error = f.drive_move_with_evidence(&evidence).await.unwrap_err();
-    assert!(error.contains("permanent deletion"), "{error}");
+    assert!(error.contains("exact-version source"), "{error}");
     assert_eq!(evidence.current(), TransferWriteOutcome::NoWrite);
-    // Destination untouched, source preserved, no recovery.
+    f.assert_target(&f.target, BEFORE, 0);
+    f.assert_source(true, AFTER);
+    assert!(f.recovery().is_none());
+}
+
+#[tokio::test]
+async fn drive_move_refuses_permanent_delete_without_conditional_source_removal() {
+    let f = Fixture::new();
+    {
+        let mut drive = lock(&f.drive.0);
+        drive.conditional_trash = None;
+        drive.supports_delete = true;
+    }
+    let evidence = DestinationWriteEvidence::default();
+    let error = f.drive_move_with_evidence(&evidence).await.unwrap_err();
+    assert!(
+        error.contains("strong ETag and conditional source removal"),
+        "{error}"
+    );
+    assert_eq!(evidence.current(), TransferWriteOutcome::NoWrite);
     f.assert_target(&f.target, BEFORE, 0);
     f.assert_source(true, AFTER);
     assert!(f.recovery().is_none());

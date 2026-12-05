@@ -284,3 +284,16 @@ the final identity and does not install again. Jobstore cleanup owns stage remov
 and retains the durable proof until session/chunk cleanup commits, including across
 interrupted filesystem cleanup. No recovery path overwrites or deletes the public
 destination; move still verifies the recovered copy before deleting its source.
+
+Copy-delete moves from S3 pin the selected object's non-null `VersionId` before
+writing. This is supported only on the default AWS endpoint. Source HEAD, GET
+(including range reads), CopyObject and cleanup address that revision; cleanup
+runs only after a full content check. The pin is in-memory, so retries do not
+reuse ranges based on an ETag. Deleting the pinned version may reveal an older
+version at the source key. Same-bucket server-side copy currently uses CopyObject,
+whose AWS limit is 5 GB; larger moves fail without source removal. Other copy-delete
+moves require either the backend's strong-ETag conditional-trash contract or an
+immutable pinned-source contract; otherwise method selection refuses the move before
+writing. LocalFS and SMB do
+not currently advertise either source-removal contract, so cross-backend moves
+from them remain refused while native rename, copy, and explicit delete stay available.

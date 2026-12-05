@@ -913,7 +913,7 @@ impl AppRuntime {
                     bytes_completed: result.bytes_transferred,
                     applied: true,
                     installed_path,
-                    undoable: true,
+                    undoable: !result.removed_pinned_source,
                     exact_move: None,
                 }
             })
@@ -1052,6 +1052,14 @@ impl AppRuntime {
                     undoable: true,
                     exact_move: None,
                 });
+            }
+
+            // A pinned file revision cannot authorize moving an entire directory tree.
+            if is_move && src_resolved.adapter.capabilities().can_pin_move_source {
+                return Err(
+                    "Move requires an exact source file revision; folder move is unsupported"
+                        .into(),
+                );
             }
 
             let is_drive_source = is_google_drive_backend_id(&src_resolved.backend_id);
@@ -1719,6 +1727,7 @@ impl AppRuntime {
                 && matches!(relay_conflict, ConflictResolution::Fail)
         });
 
+        let mut server_side_move = false;
         if is_move {
             match context.require_move_method(&src_resolved, &dst_resolved, same_backend)? {
                 MoveMethod::RenameMove => {
@@ -1741,50 +1750,7 @@ impl AppRuntime {
                         )
                         .await;
                 }
-                MoveMethod::ServerSideCopyThenDelete => {
-                    src_resolved
-                        .adapter
-                        .copy(
-                            &src_ref,
-                            &dst_ref,
-                            CopyOptions {
-                                on_conflict: resolution.clone(),
-                            },
-                        )
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    verify_and_delete_move(
-                        src_resolved.adapter.as_ref(),
-                        &src_ref,
-                        dst_resolved.adapter.as_ref(),
-                        &dst_ref,
-                        high_risk_path,
-                        control,
-                    )
-                    .await?;
-                    self.reconcile_copy_delete_move(
-                        src_path,
-                        &src_resolved,
-                        &src_ref,
-                        dst,
-                        &dst_resolved,
-                        &dst_ref,
-                    );
-                    // The destination parent listing was invalidated; use the same ref
-                    // that verified the copy rather than resolving its cached path again.
-                    let total_bytes = dst_resolved
-                        .adapter
-                        .stat(&dst_ref)
-                        .await
-                        .map_err(|error| context.guidance.format_backend(error))?
-                        .size
-                        .unwrap_or(0);
-                    record_transfer_sample(&src_resolved, &dst_resolved, total_bytes, started_at);
-                    return Ok(iris_transfer::executor::finish_file(
-                        progress_tx,
-                        total_bytes,
-                    ));
-                }
+                MoveMethod::ServerSideCopyThenDelete => server_side_move = true,
                 MoveMethod::ClientRelayThenDelete => {}
             }
         } else if drive_creations.is_none() {
@@ -1820,13 +1786,14 @@ impl AppRuntime {
         }
 
         let result = if is_move {
-            move_via_relay_with_verify_and_control(
+            move_via_copy_with_verify_and_control(
                 src_resolved.adapter.as_ref(),
                 &src_ref,
                 dst_resolved.adapter.as_ref(),
                 &dst_ref,
                 progress_tx,
-                MoveRelayOptions {
+                MoveCopyOptions {
+                    server_side: server_side_move,
                     on_conflict: relay_conflict,
                     control: Some(control),
                     resumable: resumable.as_ref(),
@@ -2582,6 +2549,9 @@ pub(crate) mod tests {
         deleted: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
         stat_calls: Arc<std::sync::atomic::AtomicUsize>,
         can_permanently_delete: bool,
+        can_pin_move_source: bool,
+        has_version: std::sync::atomic::AtomicBool,
+        pinned_reads: std::sync::atomic::AtomicUsize,
     }
 
     impl SyntheticSource {
@@ -2661,15 +2631,55 @@ pub(crate) mod tests {
 
         async fn read(
             &self,
-            _: &ObjectRef,
+            source: &ObjectRef,
             range: Option<ByteRange>,
         ) -> Result<ReadHandle, BackendError> {
             assert!(range.is_none(), "the binary fixture fits a single read");
+            if self.can_pin_move_source {
+                assert!(source
+                    .context
+                    .as_ref()
+                    .is_some_and(|context| context.downcast_ref::<PinnedTestRevision>().is_some()));
+                self.pinned_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             Ok(ReadHandle {
                 stream: Box::pin(READ_ONLY_BYTES),
                 content_length: Some(READ_ONLY_BYTES.len() as u64),
                 content_range: None,
             })
+        }
+
+        async fn pin_move_source(&self, source: &ObjectRef) -> Result<ObjectRef, BackendError> {
+            assert!(self.can_pin_move_source);
+            if !self.has_version.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(BackendError::Unsupported {
+                    operation: "missing test version",
+                });
+            }
+            Ok(ObjectRef {
+                context: Some(iris_core_domain::types::object::ObjectContext::new(
+                    PinnedTestRevision,
+                )),
+                ..source.clone()
+            })
+        }
+
+        async fn delete_pinned_move_source(&self, source: &ObjectRef) -> Result<(), BackendError> {
+            assert!(source
+                .context
+                .as_ref()
+                .is_some_and(|context| context.downcast_ref::<PinnedTestRevision>().is_some()));
+            assert_eq!(
+                self.pinned_reads.load(std::sync::atomic::Ordering::Relaxed),
+                2,
+                "verify the pinned bytes before deletion"
+            );
+            self.deleted
+                .lock()
+                .unwrap()
+                .insert(source.key.stable_id.0.clone());
+            Ok(())
         }
 
         async fn write_object(
@@ -2746,6 +2756,7 @@ pub(crate) mod tests {
         fn capabilities(&self) -> CapabilitySet {
             CapabilitySet {
                 can_permanently_delete: self.can_permanently_delete,
+                can_pin_move_source: self.can_pin_move_source,
                 ..CapabilitySet::default()
             }
         }
@@ -2823,6 +2834,85 @@ pub(crate) mod tests {
             .await
             .expect("copy does not require source deletion");
         assert_eq!(std::fs::read(&file).unwrap(), READ_ONLY_BYTES);
+    }
+
+    struct PinnedTestRevision;
+
+    #[tokio::test]
+    async fn versioned_move_requires_pin_before_copy_and_verifies_before_exact_removal() {
+        use std::sync::atomic::Ordering;
+
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
+        let backend_id = BackendId("test-versioned".into());
+        let root = virtual_root_path(&backend_id);
+        let adapter = Arc::new(SyntheticSource {
+            can_pin_move_source: true,
+            ..SyntheticSource::default()
+        });
+        runtime
+            .registry
+            .lock()
+            .unwrap()
+            .register(backend_id.clone(), adapter.clone());
+        runtime
+            .registered_backends
+            .lock()
+            .unwrap()
+            .push(RegisteredBackend {
+                oauth_client: None,
+                oauth_token_revoker: None,
+                backend_id: backend_id.clone(),
+                root_path: root.clone(),
+                kind: VolumeKind::OtherNetwork,
+                display_name: "Versioned fixture".into(),
+                root_stable_id: StableId("root".into()),
+            });
+        let dest = temp.path().join("destination.bin");
+        std::fs::write(&dest, b"original destination").unwrap();
+        let apply = |job, name: &str, destination: &Path| {
+            Arc::clone(&runtime).apply_pending_item(
+                JobId(job),
+                0,
+                PendingFileItem {
+                    source: ObjectRef {
+                        key: ObjectKey {
+                            backend_id: backend_id.clone(),
+                            stable_id: StableId(name.into()),
+                        },
+                        display_path: root.join(name).to_string_lossy().into_owned(),
+                        parent_stable_id: Some(StableId("root".into())),
+                        context: None,
+                        local_path_is_lossy: false,
+                    },
+                    destination_path: destination.to_string_lossy().into_owned(),
+                    installed_path: None,
+                    undoable: true,
+                },
+                true,
+                ConflictResolution::Overwrite,
+                0,
+            )
+        };
+        assert!(apply(1, "source.bin", &dest).await.is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"original destination");
+        assert!(adapter.deleted.lock().unwrap().is_empty());
+        adapter.has_version.store(true, Ordering::Relaxed);
+        let folder = temp.path().join("destination-folder");
+        assert!(apply(2, "photos", &folder).await.is_err());
+        assert!(!folder.exists());
+        assert_eq!(adapter.pinned_reads.load(Ordering::Relaxed), 0);
+        let outcome = apply(3, "source.bin", &dest).await.unwrap();
+        assert!(outcome.applied);
+        assert!(
+            !outcome.undoable,
+            "path-only Undo cannot restore a version deletion"
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), READ_ONLY_BYTES);
+        assert_eq!(
+            *adapter.deleted.lock().unwrap(),
+            ["source.bin".to_owned()].into()
+        );
     }
 
     #[tokio::test]

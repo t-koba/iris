@@ -154,8 +154,8 @@ pub fn select_copy_method(
     CopyMethod::ClientRelayCopy
 }
 
-/// Prefer native rename. Copy-delete is allowed only when the source advertises both an ETag
-/// and conditional removal; otherwise verification cannot safely precede permanent deletion.
+/// Prefer native rename. Copy-delete needs an immutable source revision or ETag-conditional
+/// trash; verifying a copy alone does not authorize deleting the live source name.
 pub fn select_move_method(
     src_capabilities: &CapabilitySet,
     _dst_capabilities: &CapabilitySet,
@@ -163,6 +163,14 @@ pub fn select_move_method(
 ) -> Option<MoveMethod> {
     if same_backend && src_capabilities.can_rename {
         return Some(MoveMethod::RenameMove);
+    }
+
+    if src_capabilities.can_pin_move_source {
+        return Some(if same_backend && src_capabilities.can_server_side_copy {
+            MoveMethod::ServerSideCopyThenDelete
+        } else {
+            MoveMethod::ClientRelayThenDelete
+        });
     }
 
     (src_capabilities.can_etag && src_capabilities.can_conditional_trash)
@@ -249,6 +257,33 @@ mod tests {
             Some(MoveMethod::RenameMove)
         );
         assert_eq!(select_move_method(&source, &local_caps(), false), None);
+    }
+
+    #[test]
+    fn immutable_revision_moves_do_not_require_etag_or_unconditional_delete() {
+        let mut source = CapabilitySet {
+            can_pin_move_source: true,
+            can_server_side_copy: true,
+            ..CapabilitySet::default()
+        };
+        assert_eq!(
+            select_move_method(&source, &source, true),
+            Some(MoveMethod::ServerSideCopyThenDelete)
+        );
+        assert_eq!(
+            select_move_method(&source, &local_caps(), false),
+            Some(MoveMethod::ClientRelayThenDelete)
+        );
+        source.can_server_side_copy = false;
+        assert_eq!(
+            select_move_method(&source, &source, true),
+            Some(MoveMethod::ClientRelayThenDelete)
+        );
+        source.can_rename = true;
+        assert_eq!(
+            select_move_method(&source, &source, true),
+            Some(MoveMethod::RenameMove)
+        );
     }
 
     #[test]

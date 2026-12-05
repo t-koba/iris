@@ -11,7 +11,7 @@ use iris_core_domain::backend_adapter::BackendAdapter;
 use iris_core_domain::types::error::BackendError;
 use iris_core_domain::types::metadata::{is_strong_http_etag, MetadataResult};
 use iris_core_domain::types::object::ObjectRef;
-use iris_core_domain::types::options::ConflictResolution;
+use iris_core_domain::types::options::{ConflictResolution, CopyOptions};
 use iris_core_domain::types::progress::ProgressInfo;
 use iris_core_domain::types::read_handle::ReadHandle;
 use iris_core_domain::types::transfer::JobId;
@@ -35,6 +35,8 @@ type PauseFuture = Pin<Box<dyn Future<Output = Result<(), watch::error::RecvErro
 pub struct TransferResult {
     /// Strong ETag observed before reading the source; never refreshed after copying.
     pub source_etag: Option<String>,
+    /// A revision was removed, not the source name; a path-based Undo cannot reverse this.
+    pub removed_pinned_source: bool,
     pub bytes_transferred: u64,
     /// Exact destination returned by the write, when the adapter confirms its identity.
     pub destination: Option<ObjectRef>,
@@ -281,7 +283,9 @@ impl Default for TransferControl {
 }
 
 #[derive(Clone, Default)]
-pub struct MoveRelayOptions<'a> {
+pub struct MoveCopyOptions<'a> {
+    /// Only for an immutable source and a server-side copy within the source backend.
+    pub server_side: bool,
     /// Conflict policy for the destination write; defaults to no replacement.
     pub on_conflict: ConflictResolution,
     pub control: Option<&'a TransferControl>,
@@ -336,12 +340,33 @@ pub async fn client_relay_copy(
     progress_tx: &watch::Sender<ProgressInfo>,
     options: CopyRelayOptions<'_>,
 ) -> Result<TransferResult, BackendError> {
+    relay_copy(
+        src_backend,
+        src,
+        dst_backend,
+        dst,
+        progress_tx,
+        options,
+        false,
+    )
+    .await
+}
+
+async fn relay_copy(
+    src_backend: &dyn BackendAdapter,
+    src: &ObjectRef,
+    dst_backend: &dyn BackendAdapter,
+    dst: &ObjectRef,
+    progress_tx: &watch::Sender<ProgressInfo>,
+    options: CopyRelayOptions<'_>,
+    pinned: bool,
+) -> Result<TransferResult, BackendError> {
     let src_capabilities = src_backend.capabilities();
     // Range sources require stat metadata; a non-range source may use size only when a
     // strong ETag can bind the subsequent full read to the same representation.
     let src_metadata = match src_backend.stat(src).await {
         Ok(metadata) => Some(metadata),
-        Err(error) if src_capabilities.can_range_read => return Err(error),
+        Err(error) if pinned || src_capabilities.can_range_read => return Err(error),
         Err(_) => None,
     };
     let mut result = relay_copy_data(
@@ -351,7 +376,7 @@ pub async fn client_relay_copy(
         dst,
         progress_tx,
         options,
-        src_metadata.as_ref(),
+        (src_metadata.as_ref(), pinned),
     )
     .await?;
     if let Some(mtime) = src_metadata.as_ref().and_then(|metadata| metadata.mtime) {
@@ -362,9 +387,11 @@ pub async fn client_relay_copy(
         )
         .await;
     }
-    result.source_etag = src_metadata
-        .and_then(|metadata| metadata.etag)
-        .filter(|tag| is_strong_http_etag(tag));
+    if !pinned {
+        result.source_etag = src_metadata
+            .and_then(|metadata| metadata.etag)
+            .filter(|tag| is_strong_http_etag(tag));
+    }
     Ok(result)
 }
 
@@ -438,7 +465,7 @@ async fn relay_copy_data(
     dst: &ObjectRef,
     progress_tx: &watch::Sender<ProgressInfo>,
     options: CopyRelayOptions<'_>,
-    source_metadata: Option<&MetadataResult>,
+    (source_metadata, pinned): (Option<&MetadataResult>, bool),
 ) -> Result<TransferResult, BackendError> {
     let control = options.control.cloned().unwrap_or_default();
     let retry_policy = options.retry_policy.cloned().unwrap_or_default();
@@ -449,6 +476,9 @@ async fn relay_copy_data(
     };
     let src_capabilities = src_backend.capabilities();
     let dst_capabilities = dst_backend.capabilities();
+    // An in-memory pin has no persistent journal identity. Do not reuse ranges
+    // from another attempt on the strength of metadata such as an S3 ETag.
+    let unpinned_metadata = source_metadata.filter(|_| !pinned);
     let range_total_bytes = src_capabilities
         .can_range_read
         .then(|| {
@@ -474,7 +504,7 @@ async fn relay_copy_data(
                 on_conflict: options.on_conflict,
                 total_len,
                 part_size,
-                source_identity: source_metadata.and_then(source_resume_identity),
+                source_identity: unpinned_metadata.and_then(source_resume_identity),
                 requested_in_flight: max_in_flight,
                 job_store: Arc::clone(&context.job_store),
                 job_id: context.job_id.clone(),
@@ -499,7 +529,7 @@ async fn relay_copy_data(
                 Arc::clone(&context.job_store),
                 context.job_id.clone(),
                 context.entry_index,
-                source_metadata.and_then(|metadata| metadata.etag.clone()),
+                unpinned_metadata.and_then(|metadata| metadata.etag.clone()),
             )
         });
         copy_chunked_with_range_writes(ChunkedRangeWriteRequest {
@@ -509,7 +539,7 @@ async fn relay_copy_data(
             dst,
             on_conflict: options.on_conflict,
             total_len: total_bytes,
-            source_identity: source_metadata.and_then(source_resume_identity),
+            source_identity: unpinned_metadata.and_then(source_resume_identity),
             requested_in_flight: max_in_flight,
             recorder,
             progress_tx,
@@ -531,7 +561,7 @@ async fn relay_copy_data(
         )
         .await?;
     }
-    let conditional_size = source_metadata.and_then(|metadata| {
+    let conditional_size = unpinned_metadata.and_then(|metadata| {
         let size = (!metadata.is_dir).then_some(metadata.size).flatten()?;
         let etag = metadata.etag.as_deref()?;
         is_strong_http_etag(etag).then_some((size, etag))
@@ -545,7 +575,11 @@ async fn relay_copy_data(
     } else {
         (src_backend.read(src, None).await?, None)
     };
-    let expected = validated_size.or_else(|| src_handle.content_length.and(range_total_bytes));
+    let expected = if pinned {
+        source_metadata.and_then(|metadata| metadata.size)
+    } else {
+        validated_size.or_else(|| src_handle.content_length.and(range_total_bytes))
+    };
     let total_bytes = match (expected, src_handle.content_length) {
         (Some(expected), Some(actual)) if expected != actual => {
             return Err(BackendError::Internal(Box::new(std::io::Error::new(
@@ -608,6 +642,7 @@ async fn write_relay_stream(
 
     Ok(TransferResult {
         source_etag: None,
+        removed_pinned_source: false,
         bytes_transferred: total_bytes.unwrap_or(bytes_read),
         destination,
     })
@@ -618,6 +653,7 @@ pub fn finish_file(progress_tx: &watch::Sender<ProgressInfo>, bytes: u64) -> Tra
     let _ = progress_tx.send(ProgressInfo::single_file(bytes, Some(bytes), true));
     TransferResult {
         source_etag: None,
+        removed_pinned_source: false,
         bytes_transferred: bytes,
         destination: None,
     }
@@ -651,7 +687,37 @@ pub async fn delete_source_after_verify(
     Ok(())
 }
 
-/// Standard cross-backend move: copy, then verify, then delete the source.
+/// Copy, verify, and remove only the captured revision. Unsupported sources are
+/// refused before writing the destination.
+pub async fn move_via_copy_with_verify_and_control(
+    src_backend: &dyn BackendAdapter,
+    src: &ObjectRef,
+    dst_backend: &dyn BackendAdapter,
+    dst: &ObjectRef,
+    progress_tx: &watch::Sender<ProgressInfo>,
+    options: MoveCopyOptions<'_>,
+) -> Result<TransferResult, BackendError> {
+    let caps = src_backend.capabilities();
+    if !(caps.can_pin_move_source || caps.can_etag && caps.can_conditional_trash) {
+        return Err(BackendError::Unsupported {
+            operation: "move source without conditional revision removal",
+        });
+    }
+    if caps.can_pin_move_source
+        && ((src.key.backend_id == dst.key.backend_id && src.display_path == dst.display_path)
+            || src.key == dst.key
+            || !matches!(
+                options.on_conflict,
+                ConflictResolution::Fail | ConflictResolution::Overwrite
+            ))
+    {
+        return Err(BackendError::Unsupported {
+            operation: "move with an immutable source requires a distinct, exact destination",
+        });
+    }
+    execute_copy_delete_move(src_backend, src, dst_backend, dst, progress_tx, options).await
+}
+
 #[tracing::instrument(
     skip(src_backend, dst_backend, progress_tx, options),
     fields(
@@ -659,15 +725,16 @@ pub async fn delete_source_after_verify(
         dst_path_hash = %iris_core_domain::observability::path_hash(&dst.display_path)
     )
 )]
-pub async fn move_via_relay_with_verify_and_control(
+async fn execute_copy_delete_move(
     src_backend: &dyn BackendAdapter,
     src: &ObjectRef,
     dst_backend: &dyn BackendAdapter,
     dst: &ObjectRef,
     progress_tx: &watch::Sender<ProgressInfo>,
-    options: MoveRelayOptions<'_>,
+    options: MoveCopyOptions<'_>,
 ) -> Result<TransferResult, BackendError> {
-    let MoveRelayOptions {
+    let MoveCopyOptions {
+        server_side,
         on_conflict,
         control,
         resumable,
@@ -675,9 +742,53 @@ pub async fn move_via_relay_with_verify_and_control(
         high_risk_path,
         retry_policy,
     } = options;
-    let copy_span = info_span!("transfer.copy_relay");
-    let copy_result = async {
-        client_relay_copy(
+    let caps = src_backend.capabilities();
+    if server_side
+        && !(caps.can_pin_move_source
+            && caps.can_server_side_copy
+            && src.key.backend_id == dst.key.backend_id)
+    {
+        return Err(BackendError::Unsupported {
+            operation: "server-side move with an immutable source",
+        });
+    }
+    let pinned = if caps.can_pin_move_source {
+        let capture = src_backend.pin_move_source(src);
+        Some(if let Some(control) = control {
+            let cancel_token = control.cancel_token();
+            tokio::select! {
+                biased;
+                () = cancel_token.cancelled() => return transfer_canceled(),
+                result = capture => result?,
+            }
+        } else {
+            capture.await?
+        })
+    } else {
+        None
+    };
+    let src = pinned.as_ref().unwrap_or(src);
+    let mut copy_result = if server_side {
+        let size = src_backend.stat(src).await?.size.unwrap_or(0);
+        if let Some(control) = control {
+            crate::chunked::wait_for_resume_or_cancel(
+                control.pause_receiver(),
+                control.cancel_token(),
+            )
+            .await?;
+        }
+        // Do not interrupt an issued copy; verification is cancellable and must finish before cleanup.
+        src_backend
+            .copy(src, dst, CopyOptions { on_conflict })
+            .await?;
+        TransferResult {
+            source_etag: None,
+            removed_pinned_source: false,
+            bytes_transferred: size,
+            destination: None,
+        }
+    } else {
+        relay_copy(
             src_backend,
             src,
             dst_backend,
@@ -689,11 +800,11 @@ pub async fn move_via_relay_with_verify_and_control(
                 resumable,
                 retry_policy,
             },
+            pinned.is_some(),
         )
-        .await
-    }
-    .instrument(copy_span)
-    .await?;
+        .instrument(info_span!("transfer.copy_relay"))
+        .await?
+    };
 
     let verify_span = info_span!("transfer.verify");
     let verification = async {
@@ -702,7 +813,7 @@ pub async fn move_via_relay_with_verify_and_control(
             src,
             dst_backend,
             copy_result.destination.as_ref().unwrap_or(dst),
-            user_requested_strong_verify,
+            user_requested_strong_verify || pinned.is_some(),
             high_risk_path,
         )
         .await
@@ -729,7 +840,19 @@ pub async fn move_via_relay_with_verify_and_control(
     if control.is_some_and(|control| control.cancel_token().is_cancelled()) {
         return transfer_canceled();
     }
-    delete_source_after_verify(src_backend, src, copy_result.source_etag.as_deref()).await?;
+    if let Some(pinned) = &pinned {
+        src_backend.delete_pinned_move_source(pinned).await?;
+        copy_result.removed_pinned_source = true;
+    } else {
+        delete_source_after_verify(src_backend, src, copy_result.source_etag.as_deref()).await?;
+    }
+    if server_side {
+        let _ = progress_tx.send(ProgressInfo::single_file(
+            copy_result.bytes_transferred,
+            Some(copy_result.bytes_transferred),
+            true,
+        ));
+    }
     Ok(copy_result)
 }
 
@@ -742,11 +865,11 @@ mod tests {
     use iris_core_domain::types::error::{BackendError, NetworkErrorDetail};
     use iris_core_domain::types::metadata::{MetadataLevel, MetadataResult};
     use iris_core_domain::types::multipart::{MultipartPart, MultipartUploadSession};
-    use iris_core_domain::types::object::{BackendId, ObjectKey, StableId};
+    use iris_core_domain::types::object::{BackendId, ObjectContext, ObjectKey, StableId};
     use iris_core_domain::types::operation::{
         OperationKind, OperationTicket, TicketId, WriteOutcome,
     };
-    use iris_core_domain::types::options::{CopyOptions, DeleteMode, MoveOptions};
+    use iris_core_domain::types::options::{DeleteMode, MoveOptions};
     use iris_core_domain::types::progress::ByteRange;
     use iris_core_domain::types::session::BackendSession;
     use std::io::Cursor;
@@ -1517,6 +1640,10 @@ mod tests {
         }
     }
 
+    fn pinned_bytes(object: &ObjectRef) -> Option<&Vec<u8>> {
+        object.context.as_ref()?.downcast_ref()
+    }
+
     struct MockBackend {
         backend_id: String,
         files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
@@ -1540,6 +1667,8 @@ mod tests {
         metadata_etag_override: Option<String>,
         can_etag: bool,
         conditional_trash_etag: Option<Mutex<Option<String>>>,
+        versioned: bool,
+        removed_revision: Mutex<Option<Vec<u8>>>,
         require_content_length: bool,
         generated_source: Option<(String, u64)>,
         source_bytes_read: Arc<AtomicU64>,
@@ -1587,6 +1716,8 @@ mod tests {
                 metadata_etag_override: None,
                 can_etag: true,
                 conditional_trash_etag: None,
+                versioned: false,
+                removed_revision: Mutex::new(None),
                 require_content_length: false,
                 generated_source: None,
                 source_bytes_read: Arc::new(AtomicU64::new(0)),
@@ -1830,12 +1961,9 @@ mod tests {
                     content_range: range,
                 });
             }
-            let data = self
-                .files
-                .lock()
-                .expect("files lock")
-                .get(&object.display_path)
+            let data = pinned_bytes(object)
                 .cloned()
+                .or_else(|| self.get(&object.display_path))
                 .unwrap_or_default();
             let mut payload = match &range {
                 Some(range) => {
@@ -2202,13 +2330,46 @@ mod tests {
             Err(BackendError::Unsupported { operation: "mkdir" })
         }
 
+        async fn pin_move_source(&self, src: &ObjectRef) -> Result<ObjectRef, BackendError> {
+            assert!(self.versioned);
+            Ok(ObjectRef {
+                context: Some(ObjectContext::new(self.get(&src.display_path).unwrap())),
+                ..src.clone()
+            })
+        }
+
+        async fn delete_pinned_move_source(&self, source: &ObjectRef) -> Result<(), BackendError> {
+            *self.removed_revision.lock().unwrap() = Some(pinned_bytes(source).unwrap().clone());
+            Ok(())
+        }
+
         async fn copy(
             &self,
-            _src: &ObjectRef,
-            _dst: &ObjectRef,
-            _options: CopyOptions,
+            src: &ObjectRef,
+            dst: &ObjectRef,
+            options: CopyOptions,
         ) -> Result<OperationTicket, BackendError> {
-            Err(BackendError::Unsupported { operation: "copy" })
+            if !self.versioned {
+                return Err(BackendError::Unsupported { operation: "copy" });
+            }
+            assert!(matches!(options.on_conflict, ConflictResolution::Fail));
+            let original = pinned_bytes(src).expect("server copy must use the pinned source");
+            let mut newer = original.clone();
+            newer[0] ^= 1;
+            // Replace the live revision, but keep its length and the mock's length-based ETag.
+            self.put(&src.display_path, &newer);
+            self.put(
+                &dst.display_path,
+                if self.corrupt_writes {
+                    &newer
+                } else {
+                    original
+                },
+            );
+            Ok(OperationTicket {
+                id: TicketId(1),
+                kind: OperationKind::Copy,
+            })
         }
 
         async fn move_object(
@@ -2315,7 +2476,9 @@ mod tests {
             CapabilitySet {
                 can_range_read: self.range_read_supported,
                 can_range_write: self.range_write_supported,
-                can_rename: true,
+                can_rename: !self.versioned,
+                can_pin_move_source: self.versioned,
+                can_server_side_copy: self.versioned,
                 can_provide_progress: true,
                 can_verify_by_checksum: true,
                 can_etag: self.can_etag,
@@ -2365,16 +2528,16 @@ mod tests {
             let control = control.clone();
             async move {
                 let (tx, _rx) = watch::channel(ProgressInfo::single_file(0, None, false));
-                move_via_relay_with_verify_and_control(
+                execute_copy_delete_move(
                     src_backend.as_ref(),
                     &make_ref("src", "a.bin"),
                     dst_backend.as_ref(),
                     &make_ref("dst", "b.bin"),
                     &tx,
-                    MoveRelayOptions {
+                    MoveCopyOptions {
                         control: Some(&control),
                         user_requested_strong_verify: true,
-                        ..MoveRelayOptions::default()
+                        ..MoveCopyOptions::default()
                     },
                 )
                 .await
@@ -2463,6 +2626,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn server_move_verifies_the_pinned_revision_even_when_live_etag_matches() {
+        let original = b"old revision";
+        for corrupt in [false, true] {
+            let mut backend = MockBackend::new("versioned", corrupt);
+            backend.versioned = true;
+            let src = make_ref("versioned", "a.bin");
+            let mut dst = make_ref("versioned", "b.bin");
+            dst.key.stable_id = StableId("b.bin".into());
+            backend.put(&src.display_path, original);
+            let (tx, rx) = watch::channel(ProgressInfo::single_file(0, None, false));
+            let result = move_via_copy_with_verify_and_control(
+                &backend,
+                &src,
+                &backend,
+                &dst,
+                &tx,
+                MoveCopyOptions {
+                    server_side: true,
+                    ..MoveCopyOptions::default()
+                },
+            )
+            .await;
+            assert_eq!(result.is_ok(), !corrupt, "{result:?}");
+            assert_eq!(rx.borrow().files_completed, u64::from(!corrupt));
+            if corrupt {
+                assert!(result.unwrap_err().to_string().contains("hash mismatch"));
+            }
+            assert_ne!(backend.get(&src.display_path).unwrap(), original);
+            assert_eq!(
+                *backend.removed_revision.lock().unwrap(),
+                (!corrupt).then(|| original.to_vec())
+            );
+            assert!(backend.deleted_paths().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_delete_move_without_revision_removal_is_refused_before_copy() {
+        let source = MockBackend::new("s3-compatible", false);
+        let destination = MockBackend::new("dst", false);
+        let src = make_ref("s3-compatible", "a.bin");
+        let dst = make_ref("dst", "b.bin");
+        source.put("a.bin", b"source");
+        let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+        let result = move_via_copy_with_verify_and_control(
+            &source,
+            &src,
+            &destination,
+            &dst,
+            &tx,
+            MoveCopyOptions::default(),
+        )
+        .await;
+        assert!(matches!(result, Err(BackendError::Unsupported { .. })));
+        assert!(destination.get("b.bin").is_none());
+    }
+
+    #[tokio::test]
     async fn relay_move_trashes_only_a_matching_revision_captured_before_the_copy() {
         let old = r#""old""#;
         let new = r#""new""#;
@@ -2483,13 +2704,13 @@ mod tests {
             let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
             let result = tokio::time::timeout(Duration::from_secs(2), async {
                 let (result, ()) = tokio::join!(
-                    move_via_relay_with_verify_and_control(
+                    move_via_copy_with_verify_and_control(
                         &source,
                         &src,
                         &destination,
                         &dst,
                         &tx,
-                        MoveRelayOptions::default(),
+                        MoveCopyOptions::default(),
                     ),
                     async {
                         gate.started.notified().await;
@@ -2609,13 +2830,13 @@ mod tests {
             files_total: None,
         });
 
-        let result = move_via_relay_with_verify_and_control(
+        let result = execute_copy_delete_move(
             &src_backend,
             &src,
             &dst_backend,
             &dst,
             &tx,
-            MoveRelayOptions::default(),
+            MoveCopyOptions::default(),
         )
         .await;
 
@@ -3168,16 +3389,16 @@ mod tests {
                     job_id: job_id.clone(),
                     entry_index: 0,
                 };
-                move_via_relay_with_verify_and_control(
+                execute_copy_delete_move(
                     &source,
                     &src,
                     &destination,
                     &dst,
                     &tx,
-                    MoveRelayOptions {
+                    MoveCopyOptions {
                         resumable: Some(&context),
                         user_requested_strong_verify: true,
-                        ..MoveRelayOptions::default()
+                        ..MoveCopyOptions::default()
                     },
                 )
                 .await
@@ -3653,17 +3874,17 @@ mod tests {
                     job_id: job_id.clone(),
                     entry_index: 0,
                 };
-                let transfer = move_via_relay_with_verify_and_control(
+                let transfer = execute_copy_delete_move(
                     &src_backend,
                     &src,
                     &dst_backend,
                     &dst,
                     &tx,
-                    MoveRelayOptions {
+                    MoveCopyOptions {
                         control: (scenario == "canceled abort").then_some(&control),
                         retry_policy: (scenario == "abort failure").then_some(&no_retries),
                         resumable: Some(&context),
-                        ..MoveRelayOptions::default()
+                        ..MoveCopyOptions::default()
                     },
                 );
                 tokio::pin!(transfer);
@@ -3719,15 +3940,15 @@ mod tests {
                 job_id: job_id.clone(),
                 entry_index: 0,
             };
-            let result = move_via_relay_with_verify_and_control(
+            let result = execute_copy_delete_move(
                 &src_backend,
                 &src,
                 &dst_backend,
                 &dst,
                 &tx,
-                MoveRelayOptions {
+                MoveCopyOptions {
                     resumable: Some(&context),
-                    ..MoveRelayOptions::default()
+                    ..MoveCopyOptions::default()
                 },
             )
             .await;
@@ -3810,16 +4031,16 @@ mod tests {
             backoff_factor: 2.0,
         };
 
-        let result = move_via_relay_with_verify_and_control(
+        let result = execute_copy_delete_move(
             &source,
             &make_ref("s3:source", "source.bin"),
             &destination,
             &make_ref("s3-multipart:destination", "destination.bin"),
             &progress_tx,
-            MoveRelayOptions {
+            MoveCopyOptions {
                 retry_policy: Some(&retry_policy),
                 resumable: Some(&context),
-                ..MoveRelayOptions::default()
+                ..MoveCopyOptions::default()
             },
         )
         .await;
@@ -4156,16 +4377,16 @@ mod tests {
                 max_delay: Duration::ZERO,
                 backoff_factor: 2.0,
             };
-            let result = move_via_relay_with_verify_and_control(
+            let result = execute_copy_delete_move(
                 &src_backend,
                 &src,
                 &dst_backend,
                 &dst,
                 &tx,
-                MoveRelayOptions {
+                MoveCopyOptions {
                     resumable: Some(&context),
                     retry_policy: Some(&no_retries),
-                    ..MoveRelayOptions::default()
+                    ..MoveCopyOptions::default()
                 },
             )
             .await;
@@ -4220,16 +4441,16 @@ mod tests {
                 max_delay: Duration::ZERO,
                 backoff_factor: 2.0,
             };
-            let result = move_via_relay_with_verify_and_control(
+            let result = execute_copy_delete_move(
                 &src_backend,
                 &src,
                 &dst_backend,
                 &dst,
                 &tx,
-                MoveRelayOptions {
+                MoveCopyOptions {
                     resumable: Some(&context),
                     retry_policy: Some(&no_retries),
-                    ..MoveRelayOptions::default()
+                    ..MoveCopyOptions::default()
                 },
             )
             .await;
@@ -4284,16 +4505,16 @@ mod tests {
                 max_delay: Duration::ZERO,
                 backoff_factor: 2.0,
             };
-            let result = move_via_relay_with_verify_and_control(
+            let result = execute_copy_delete_move(
                 &src_backend,
                 &src,
                 &dst_backend,
                 &dst,
                 &tx,
-                MoveRelayOptions {
+                MoveCopyOptions {
                     resumable: Some(&context),
                     retry_policy: Some(&no_retries),
-                    ..MoveRelayOptions::default()
+                    ..MoveCopyOptions::default()
                 },
             )
             .await;

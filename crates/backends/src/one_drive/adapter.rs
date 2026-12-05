@@ -287,6 +287,7 @@ impl BackendAdapter for OneDriveAdapter {
             can_rename: true,
             can_trash: true,
             can_conditional_trash: true,
+            can_pin_move_source: false,
             can_etag: true,
             can_permanently_delete: true,
             ..CapabilitySet::default()

@@ -17,6 +17,8 @@ struct MockHttp {
     requests: Arc<Mutex<Vec<(String, String)>>>,
     conditions: Arc<Mutex<Vec<Option<String>>>>,
     bodies: Arc<Mutex<Vec<(usize, u64)>>>,
+    copy_sources: Arc<Mutex<Vec<String>>>,
+    ranges: Arc<Mutex<Vec<String>>>,
 }
 
 impl HttpClient for MockHttp {
@@ -35,6 +37,12 @@ impl HttpConnector for MockHttp {
             .lock()
             .unwrap()
             .push(request.headers().get("if-none-match").map(str::to_owned));
+        if let Some(source) = request.headers().get("x-amz-copy-source") {
+            self.copy_sources.lock().unwrap().push(source.to_owned());
+        }
+        if let Some(range) = request.headers().get("range") {
+            self.ranges.lock().unwrap().push(range.to_owned());
+        }
         self.requests
             .lock()
             .unwrap()
@@ -81,6 +89,8 @@ fn adapter_with_prefix(
         requests: Default::default(),
         conditions: Default::default(),
         bodies: Default::default(),
+        copy_sources: Default::default(),
+        ranges: Default::default(),
     };
     let config = aws_sdk_s3::Config::builder()
         .behavior_version(BehaviorVersion::latest())
@@ -1227,4 +1237,207 @@ async fn listing_rejects_malformed_url_keys_and_prefixes() {
             );
         }
     }
+}
+
+fn version_response(
+    mut response: Result<HttpResponse, ConnectorError>,
+    version: Option<&str>,
+) -> Result<HttpResponse, ConnectorError> {
+    let headers = response.as_mut().unwrap().headers_mut();
+    headers.insert("etag", "\"same-etag\"");
+    if let Some(version) = version {
+        headers.insert("x-amz-version-id", version.to_owned());
+    }
+    response
+}
+
+#[tokio::test]
+async fn move_source_version_is_used_for_head_get_copy_and_delete() {
+    use tokio::io::AsyncReadExt;
+
+    let version = "v+/=&?";
+    let encoded_version = "v%2B%2F%3D%26%3F";
+    let mut copy_response = Write::Copy.success().unwrap();
+    copy_response
+        .headers_mut()
+        .insert("x-amz-copy-source-version-id", version);
+    let (mut adapter, http) = adapter_with_prefix(
+        vec![
+            version_response(response(200, ""), Some(version)),
+            version_response(response(200, ""), Some(version)),
+            version_response(response(200, "abc"), Some(version)),
+            version_response(response(206, "b"), Some(version)),
+            response(404, ""), // Exact destination preflight, not authorization to replace.
+            Ok(copy_response),
+            response(204, ""),
+            Write::Copy.success(), // Ordinary copy has no source VersionId.
+            response(204, ""),     // Explicit permanent delete keeps its old behavior.
+        ],
+        Some("prefix"),
+    );
+    // All SDK requests are intercepted; exercise the production default-endpoint policy.
+    adapter.config.endpoint_url = None;
+    assert!(adapter.capabilities().can_pin_move_source);
+    let source = object("dir/a ?+#%é.txt");
+    let pinned = adapter.pin_move_source(&source).await.unwrap();
+    assert_eq!(source.key, pinned.key);
+    adapter.stat(&pinned).await.unwrap();
+    for (range, expected) in [
+        (None, &b"abc"[..]),
+        (
+            Some(ByteRange {
+                offset: 1,
+                length: Some(1),
+            }),
+            &b"b"[..],
+        ),
+    ] {
+        let mut bytes = Vec::new();
+        adapter
+            .read(&pinned, range)
+            .await
+            .unwrap()
+            .stream
+            .read_to_end(&mut bytes)
+            .await
+            .unwrap();
+        assert_eq!(bytes, expected);
+    }
+    let dst = object("target.txt");
+    adapter
+        .copy(
+            &pinned,
+            &dst,
+            CopyOptions {
+                on_conflict: ConflictResolution::Fail,
+            },
+        )
+        .await
+        .unwrap();
+    // A generic delete must not discard the pin and remove whichever version is live now.
+    assert!(adapter
+        .delete(&pinned, DeleteMode::Permanent)
+        .await
+        .is_err());
+    adapter.delete_pinned_move_source(&pinned).await.unwrap();
+    let ordinary = object("plain.txt");
+    adapter
+        .copy(
+            &ordinary,
+            &dst,
+            CopyOptions {
+                on_conflict: ConflictResolution::Overwrite,
+            },
+        )
+        .await
+        .unwrap();
+    adapter
+        .delete(&ordinary, DeleteMode::Permanent)
+        .await
+        .unwrap();
+    let requests = http.requests.lock().unwrap();
+    let source_url = "https://s3.test/archive/prefix/dir/a%20%3F%2B%23%25%C3%A9.txt";
+    let pinned_url = format!("{source_url}?versionId={encoded_version}");
+    let pinned_get = format!("{source_url}?x-id=GetObject&versionId={encoded_version}");
+    let pinned_delete = format!("{source_url}?x-id=DeleteObject&versionId={encoded_version}");
+    let target_url = "https://s3.test/archive/prefix/target.txt";
+    let copy_url = "https://s3.test/archive/prefix/target.txt?x-id=CopyObject";
+    assert_eq!(
+        requests
+            .iter()
+            .map(|(method, uri)| (method.as_str(), uri.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("HEAD", source_url),
+            ("HEAD", &pinned_url),
+            ("GET", &pinned_get),
+            ("GET", &pinned_get),
+            ("HEAD", target_url),
+            ("PUT", copy_url),
+            ("DELETE", &pinned_delete),
+            ("PUT", copy_url),
+            (
+                "DELETE",
+                "https://s3.test/archive/prefix/plain.txt?x-id=DeleteObject"
+            ),
+        ]
+    );
+    assert_eq!(
+        *http.copy_sources.lock().unwrap(),
+        [
+            format!("archive/prefix/dir/a%20%3F%2B%23%25%C3%A9.txt?versionId={encoded_version}"),
+            "archive/prefix/plain.txt".to_owned(),
+        ]
+    );
+    assert_eq!(*http.ranges.lock().unwrap(), ["bytes=1-1"]);
+    assert_eq!(http.conditions.lock().unwrap()[5].as_deref(), Some("*"));
+}
+
+#[tokio::test]
+async fn move_source_rejects_missing_null_and_custom_versions() {
+    let object = object("file.txt");
+    for version in [None, Some(""), Some("null")] {
+        let (mut adapter, http) = adapter(vec![version_response(response(200, ""), version)]);
+        adapter.config.endpoint_url = None;
+        assert!(matches!(
+            adapter.pin_move_source(&object).await,
+            Err(BackendError::Unsupported {
+                operation: S3_MOVE_VERSION_REQUIRED
+            })
+        ));
+        assert!(adapter.delete_pinned_move_source(&object).await.is_err());
+        assert_eq!(http.requests.lock().unwrap().len(), 1);
+    }
+    // Explicit conditional-write confirmation must not enable exact-version moves.
+    let (adapter, http) = adapter(vec![]);
+    assert!(!adapter.capabilities().can_pin_move_source);
+    assert!(matches!(
+        adapter.pin_move_source(&object).await,
+        Err(BackendError::Unsupported {
+            operation: S3_MOVE_CUSTOM_ENDPOINT
+        })
+    ));
+    assert!(http.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn move_source_rejects_another_object_or_a_different_response_version() {
+    let (mut adapter, http) = adapter(vec![
+        version_response(response(200, ""), Some("old")),
+        version_response(response(200, ""), Some("new")),
+        version_response(response(200, "new"), Some("new")),
+        Write::Copy.success(), // Copy did not confirm the source version.
+    ]);
+    adapter.config.endpoint_url = None;
+    let pinned = adapter.pin_move_source(&object("file.txt")).await.unwrap();
+    let wrong_key = ObjectRef {
+        display_path: "other.txt".into(),
+        ..pinned.clone()
+    };
+    assert!(adapter.delete_pinned_move_source(&wrong_key).await.is_err());
+    for range in [
+        ByteRange {
+            offset: 0,
+            length: Some(0),
+        },
+        ByteRange {
+            offset: u64::MAX,
+            length: Some(2),
+        },
+    ] {
+        assert!(adapter.read(&pinned, Some(range)).await.is_err());
+    }
+    assert!(adapter.stat(&pinned).await.is_err());
+    assert!(adapter.read(&pinned, None).await.is_err());
+    assert!(adapter
+        .copy(
+            &pinned,
+            &object("target.txt"),
+            CopyOptions {
+                on_conflict: ConflictResolution::Overwrite
+            }
+        )
+        .await
+        .is_err());
+    assert_eq!(http.requests.lock().unwrap().len(), 4);
 }
