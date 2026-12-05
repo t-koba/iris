@@ -767,93 +767,116 @@ async fn execute_copy_delete_move(
     } else {
         None
     };
-    let src = pinned.as_ref().unwrap_or(src);
-    let mut copy_result = if server_side {
-        let size = src_backend.stat(src).await?.size.unwrap_or(0);
-        if let Some(control) = control {
-            crate::chunked::wait_for_resume_or_cancel(
-                control.pause_receiver(),
-                control.cancel_token(),
+    let result: Result<TransferResult, BackendError> = async {
+        let source = pinned.as_ref().unwrap_or(src);
+        let mut copy_result = if server_side {
+            let size = src_backend.stat(source).await?.size.unwrap_or(0);
+            if let Some(control) = control {
+                crate::chunked::wait_for_resume_or_cancel(
+                    control.pause_receiver(),
+                    control.cancel_token(),
+                )
+                .await?;
+            }
+            // Do not interrupt an issued copy; verification is cancellable and must finish before cleanup.
+            src_backend
+                .copy(source, dst, CopyOptions { on_conflict })
+                .await?;
+            TransferResult {
+                source_etag: None,
+                removed_pinned_source: false,
+                bytes_transferred: size,
+                destination: None,
+            }
+        } else {
+            relay_copy(
+                src_backend,
+                source,
+                dst_backend,
+                dst,
+                progress_tx,
+                CopyRelayOptions {
+                    on_conflict,
+                    control,
+                    resumable,
+                    retry_policy,
+                },
+                pinned.is_some(),
             )
-            .await?;
-        }
-        // Do not interrupt an issued copy; verification is cancellable and must finish before cleanup.
-        src_backend
-            .copy(src, dst, CopyOptions { on_conflict })
-            .await?;
-        TransferResult {
-            source_etag: None,
-            removed_pinned_source: false,
-            bytes_transferred: size,
-            destination: None,
-        }
-    } else {
-        relay_copy(
-            src_backend,
-            src,
-            dst_backend,
-            dst,
-            progress_tx,
-            CopyRelayOptions {
-                on_conflict,
-                control,
-                resumable,
-                retry_policy,
-            },
-            pinned.is_some(),
-        )
-        .instrument(info_span!("transfer.copy_relay"))
-        .await?
-    };
+            .instrument(info_span!("transfer.copy_relay"))
+            .await?
+        };
 
-    let verify_span = info_span!("transfer.verify");
-    let verification = async {
-        verify_copy(
-            src_backend,
-            src,
-            dst_backend,
-            copy_result.destination.as_ref().unwrap_or(dst),
-            user_requested_strong_verify || pinned.is_some(),
-            high_risk_path,
-        )
-        .await
-    }
-    .instrument(verify_span);
-    let verdict = if let Some(control) = control {
-        let cancel_token = control.cancel_token();
-        tokio::select! {
-            biased;
-            () = cancel_token.cancelled() => return transfer_canceled(),
-            verdict = verification => verdict?,
+        let verify_span = info_span!("transfer.verify");
+        let verification = async {
+            verify_copy(
+                src_backend,
+                source,
+                dst_backend,
+                copy_result.destination.as_ref().unwrap_or(dst),
+                user_requested_strong_verify || pinned.is_some(),
+                high_risk_path,
+            )
+            .await
         }
-    } else {
-        verification.await?
-    };
-    if let Err(reason) = verdict {
-        return Err(BackendError::Internal(Box::new(std::io::Error::other(
-            reason,
-        ))));
-    }
+        .instrument(verify_span);
+        let verdict = if let Some(control) = control {
+            let cancel_token = control.cancel_token();
+            tokio::select! {
+                biased;
+                () = cancel_token.cancelled() => return transfer_canceled(),
+                verdict = verification => verdict?,
+            }
+        } else {
+            verification.await?
+        };
+        if let Err(reason) = verdict {
+            return Err(BackendError::Internal(Box::new(std::io::Error::other(
+                reason,
+            ))));
+        }
 
-    // Cancellation can arrive in the same poll that completes verification. Keep both
-    // copies unless deletion has already begun; never interrupt an issued delete.
-    if control.is_some_and(|control| control.cancel_token().is_cancelled()) {
-        return transfer_canceled();
+        // Cancellation can arrive in the same poll that completes verification. Keep both
+        // copies unless deletion has already begun; never interrupt an issued delete.
+        if control.is_some_and(|control| control.cancel_token().is_cancelled()) {
+            return transfer_canceled();
+        }
+        if let Some(source_pin) = pinned.as_ref() {
+            src_backend.delete_pinned_move_source(source_pin).await?;
+            copy_result.removed_pinned_source = true;
+        } else {
+            delete_source_after_verify(src_backend, source, copy_result.source_etag.as_deref())
+                .await?;
+        }
+        if server_side {
+            let _ = progress_tx.send(ProgressInfo::single_file(
+                copy_result.bytes_transferred,
+                Some(copy_result.bytes_transferred),
+                true,
+            ));
+        }
+        Ok(copy_result)
     }
-    if let Some(pinned) = &pinned {
-        src_backend.delete_pinned_move_source(pinned).await?;
-        copy_result.removed_pinned_source = true;
+    .await;
+
+    let release = if let Some(source_pin) = pinned.as_ref() {
+        src_backend.release_move_source_pin(source_pin).await
     } else {
-        delete_source_after_verify(src_backend, src, copy_result.source_etag.as_deref()).await?;
+        Ok(())
+    };
+    match (result, release) {
+        (Ok(result), Ok(())) => Ok(result),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(_), Err(release_error)) => Err(release_error),
+        (Err(error), Err(release_error)) => {
+            tracing::warn!(
+                error = %error,
+                release_error = %release_error,
+                "move source pin release failed after a transfer error"
+            );
+            Err(error)
+        }
     }
-    if server_side {
-        let _ = progress_tx.send(ProgressInfo::single_file(
-            copy_result.bytes_transferred,
-            Some(copy_result.bytes_transferred),
-            true,
-        ));
-    }
-    Ok(copy_result)
 }
 
 #[cfg(test)]
@@ -1669,6 +1692,7 @@ mod tests {
         conditional_trash_etag: Option<Mutex<Option<String>>>,
         versioned: bool,
         removed_revision: Mutex<Option<Vec<u8>>>,
+        pin_release_calls: AtomicU32,
         require_content_length: bool,
         generated_source: Option<(String, u64)>,
         source_bytes_read: Arc<AtomicU64>,
@@ -1718,6 +1742,7 @@ mod tests {
                 conditional_trash_etag: None,
                 versioned: false,
                 removed_revision: Mutex::new(None),
+                pin_release_calls: AtomicU32::new(0),
                 require_content_length: false,
                 generated_source: None,
                 source_bytes_read: Arc::new(AtomicU64::new(0)),
@@ -2343,6 +2368,11 @@ mod tests {
             Ok(())
         }
 
+        async fn release_move_source_pin(&self, _source: &ObjectRef) -> Result<(), BackendError> {
+            self.pin_release_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
         async fn copy(
             &self,
             src: &ObjectRef,
@@ -2654,12 +2684,96 @@ mod tests {
                 assert!(result.unwrap_err().to_string().contains("hash mismatch"));
             }
             assert_ne!(backend.get(&src.display_path).unwrap(), original);
+            assert_eq!(backend.pin_release_calls.load(Ordering::Relaxed), 1);
             assert_eq!(
                 *backend.removed_revision.lock().unwrap(),
                 (!corrupt).then(|| original.to_vec())
             );
             assert!(backend.deleted_paths().is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn pinned_move_releases_source_after_copy_failure() {
+        let mut source = MockBackend::new("versioned", false);
+        source.versioned = true;
+        source.read_failures_remaining.store(1, Ordering::Relaxed);
+        let source = Arc::new(source);
+        let destination = MockBackend::new("destination", false);
+        let src = make_ref("versioned", "a.bin");
+        let dst = make_ref("destination", "b.bin");
+        source.put(&src.display_path, b"source revision");
+        let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+
+        let result = move_via_copy_with_verify_and_control(
+            source.as_ref(),
+            &src,
+            &destination,
+            &dst,
+            &tx,
+            MoveCopyOptions::default(),
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(source.pin_release_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            source.get(&src.display_path).as_deref(),
+            Some(b"source revision".as_slice())
+        );
+        assert!(destination.get(&dst.display_path).is_none());
+        assert!(source.removed_revision.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn pinned_move_releases_source_after_verification_cancellation() {
+        let control = TransferControl::new();
+        let gate = Arc::new(VerificationReadGate {
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            cancel_on_finish: None,
+        });
+        let mut backend = MockBackend::new("versioned", false);
+        backend.versioned = true;
+        backend.verification_read_gate = Some(Arc::clone(&gate));
+        let src_backend = Arc::new(backend);
+        let src = make_ref("versioned", "a.bin");
+        let mut dst = make_ref("versioned", "b.bin");
+        dst.key.stable_id = StableId("b.bin".into());
+        src_backend.put(&src.display_path, b"original revision");
+        let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+        let task_backend = Arc::clone(&src_backend);
+        let task_control = control.clone();
+        let task_src = src.clone();
+        let task_dst = dst.clone();
+        let src_path = src.display_path.clone();
+        let dst_path = dst.display_path.clone();
+        let task = tokio::spawn(async move {
+            move_via_copy_with_verify_and_control(
+                task_backend.as_ref(),
+                &task_src,
+                task_backend.as_ref(),
+                &task_dst,
+                &tx,
+                MoveCopyOptions {
+                    server_side: true,
+                    control: Some(&task_control),
+                    ..MoveCopyOptions::default()
+                },
+            )
+            .await
+        });
+
+        gate.started.notified().await;
+        control.cancel();
+        gate.release.notify_one();
+        assert!(task.await.unwrap().is_err());
+        assert_eq!(src_backend.pin_release_calls.load(Ordering::Relaxed), 1);
+        assert!(src_backend.removed_revision.lock().unwrap().is_none());
+        let source_after_copy = src_backend.get(&src_path).unwrap();
+        let destination_after_copy = src_backend.get(&dst_path).unwrap();
+        assert_ne!(source_after_copy, b"original revision");
+        assert_eq!(destination_after_copy, b"original revision");
     }
 
     #[tokio::test]

@@ -108,6 +108,8 @@ pub trait BackendAdapter: Send + Sync + std::any::Any {
     /// anything. The returned ref keeps the object's key but carries an in-memory binding
     /// for this adapter: stat, metadata, full/range reads and server-side copy (as source)
     /// must address only that revision, even if the live name changes. Never persist this ref.
+    /// If acquiring a pin is interrupted or its response is ambiguous, the implementation
+    /// must safely release any resource it may have acquired before returning/dropping.
     async fn pin_move_source(&self, _source: &ObjectRef) -> Result<ObjectRef, BackendError> {
         Err(BackendError::Unsupported {
             operation: "pin immutable move source",
@@ -119,6 +121,15 @@ pub trait BackendAdapter: Send + Sync + std::any::Any {
     async fn delete_pinned_move_source(&self, _source: &ObjectRef) -> Result<(), BackendError> {
         Err(BackendError::Unsupported {
             operation: "delete immutable move source",
+        })
+    }
+
+    /// Release resources held by a pinned source after the move attempt, including
+    /// cancellation and verification/copy failures. Implementations must be idempotent,
+    /// and resource-owning pins must also clean up safely if the transfer future is dropped.
+    async fn release_move_source_pin(&self, _source: &ObjectRef) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported {
+            operation: "release immutable move source",
         })
     }
 

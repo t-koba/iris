@@ -610,6 +610,11 @@ impl BackendAdapter for S3Adapter {
         self.delete_key(&key, Some(version)).await
     }
 
+    async fn release_move_source_pin(&self, _source: &ObjectRef) -> Result<(), BackendError> {
+        // S3's version binding is an in-memory token, not a held remote resource.
+        Ok(())
+    }
+
     async fn write_object(
         &self,
         dst: &ObjectRef,
