@@ -142,11 +142,11 @@ pub enum ConnectionMessage {
     CloudPCloudClientIdChanged(String),
     CloudPCloudRedirectUrlChanged(String),
     CloudPCloudCallbackChanged(String),
-    CloudDriveClientIdChanged(String),
+    CloudOAuthClientIdChanged(CloudProvider, String),
     CloudDriveScopeChanged(DriveScope),
-    CancelDriveAuthorization,
-    DriveAuthorizationReady(Arc<()>),
-    DriveConnectCompleted {
+    CancelCloudOAuth,
+    CloudOAuthReady(Arc<()>),
+    CloudOAuthCompleted {
         id: Arc<()>,
         persistence_approved: bool,
         result: Result<Vec<CloudSidebarLocation>, &'static str>,

@@ -128,17 +128,25 @@ pub enum CloudProvider {
     S3,
     PCloud,
     GoogleDrive,
+    OneDrive,
     WebDav,
 }
 
 impl CloudProvider {
-    pub const ALL: [CloudProvider; 4] = [Self::S3, Self::PCloud, Self::GoogleDrive, Self::WebDav];
+    pub const ALL: [CloudProvider; 5] = [
+        Self::S3,
+        Self::PCloud,
+        Self::GoogleDrive,
+        Self::OneDrive,
+        Self::WebDav,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             CloudProvider::S3 => "S3",
             CloudProvider::PCloud => "pCloud",
             CloudProvider::GoogleDrive => "Google Drive",
+            CloudProvider::OneDrive => "OneDrive",
             CloudProvider::WebDav => "WebDAV",
         }
     }
@@ -278,14 +286,14 @@ impl std::fmt::Debug for WebDavInput {
 }
 
 #[derive(Clone, Debug)]
-pub struct DriveAuthorizationAttempt {
+pub struct CloudOAuthAttempt {
     pub(crate) id: Arc<()>,
     // Dropping the form-side sender cancels authorization. Approval allows the task
     // to persist the account, after which it must report the result even if this form closes.
     pub(crate) approved: watch::Sender<bool>,
 }
 
-impl DriveAuthorizationAttempt {
+impl CloudOAuthAttempt {
     pub fn is_finishing(&self) -> bool {
         *self.approved.borrow()
     }
@@ -305,8 +313,9 @@ pub struct CloudConnectFormState {
     pub pcloud_callback_url: String,
     pub pcloud_auth_url: Option<String>,
     pub drive_client_id: String,
+    pub one_drive_client_id: String,
     pub drive_scope: DriveScope,
-    pub drive_attempt: Option<DriveAuthorizationAttempt>,
+    pub oauth_attempt: Option<CloudOAuthAttempt>,
     pub webdav_base_url: WebDavInput,
     pub webdav_username: WebDavInput,
     pub webdav_password: WebDavInput,
@@ -328,8 +337,9 @@ impl Default for CloudConnectFormState {
             pcloud_callback_url: String::new(),
             pcloud_auth_url: None,
             drive_client_id: String::new(),
+            one_drive_client_id: String::new(),
             drive_scope: DriveScope::File,
-            drive_attempt: None,
+            oauth_attempt: None,
             webdav_base_url: WebDavInput::default(),
             webdav_username: WebDavInput::default(),
             webdav_password: WebDavInput::default(),
@@ -339,6 +349,14 @@ impl Default for CloudConnectFormState {
 }
 
 impl CloudConnectFormState {
+    pub(crate) fn oauth_client_id(&self) -> Option<&str> {
+        match self.provider {
+            CloudProvider::GoogleDrive => Some(&self.drive_client_id),
+            CloudProvider::OneDrive => Some(&self.one_drive_client_id),
+            _ => None,
+        }
+    }
+
     pub fn can_connect(&self) -> bool {
         !self.display_name.is_empty()
             && match self.provider {
@@ -348,10 +366,12 @@ impl CloudConnectFormState {
                         && !self.pcloud_redirect_url.is_empty()
                         && !self.pcloud_callback_url.is_empty()
                 }
-                CloudProvider::GoogleDrive => {
-                    self.drive_attempt.is_none()
+                CloudProvider::GoogleDrive | CloudProvider::OneDrive => {
+                    self.oauth_attempt.is_none()
                         && !self.display_name.trim().is_empty()
-                        && !self.drive_client_id.trim().is_empty()
+                        && self
+                            .oauth_client_id()
+                            .is_some_and(|id| !id.trim().is_empty())
                 }
                 CloudProvider::WebDav => {
                     !self.webdav_base_url.as_str().trim().is_empty()

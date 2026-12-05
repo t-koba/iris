@@ -273,7 +273,7 @@ fn build_cloud_connect_fields<'a>(
             &form.display_name,
         )
         .on_input_maybe(
-            form.drive_attempt
+            form.oauth_attempt
                 .is_none()
                 .then_some(|value| ConnectionMessage::CloudDisplayNameChanged(value).into()),
         )
@@ -381,47 +381,61 @@ fn build_cloud_connect_fields<'a>(
                     .style(button::secondary),
             );
         }
-        CloudProvider::GoogleDrive => {
-            let editable = form.drive_attempt.is_none();
+        CloudProvider::GoogleDrive | CloudProvider::OneDrive => {
+            let provider = form.provider;
+            let google = provider == CloudProvider::GoogleDrive;
+            let editable = form.oauth_attempt.is_none();
             content = content
                 .push(labeled(
-                    tr("connections-drive-client-id-label"),
+                    tr("connections-oauth-client-id-label"),
                     110.0,
                     text_input(
-                        &tr("connections-drive-client-id-placeholder"),
-                        &form.drive_client_id,
+                        &tr(if google {
+                            "connections-drive-client-id-placeholder"
+                        } else {
+                            "connections-onedrive-client-id-placeholder"
+                        }),
+                        form.oauth_client_id().unwrap_or_default(),
                     )
-                    .on_input_maybe(editable.then_some(|value| {
-                        ConnectionMessage::CloudDriveClientIdChanged(value).into()
+                    .on_input_maybe(editable.then_some(move |value| {
+                        ConnectionMessage::CloudOAuthClientIdChanged(provider, value).into()
                     }))
                     .padding(6)
                     .size(12),
                 ))
                 .push(
-                    text(tr("connections-drive-client-id-note"))
-                        .size(10)
-                        .style(theme::muted_text_style),
-                )
-                .push(text(tr("connections-drive-file-note")).size(12))
-                .push(
-                    checkbox(form.drive_scope == DriveScope::FullDrive)
-                        .label(tr("connections-drive-full-choice"))
-                        .on_toggle_maybe(editable.then_some(|full| {
-                            ConnectionMessage::CloudDriveScopeChanged(if full {
-                                DriveScope::FullDrive
-                            } else {
-                                DriveScope::File
-                            })
-                            .into()
-                        })),
-                )
-                .push(text(tr("connections-drive-full-warning")).size(12));
-            if let Some(attempt) = &form.drive_attempt {
-                content = content.push(
-                    text(tr(if attempt.is_finishing() {
-                        "connections-drive-finishing"
+                    text(tr(if google {
+                        "connections-drive-client-id-note"
                     } else {
-                        "connections-drive-authorizing"
+                        "connections-onedrive-client-id-note"
+                    }))
+                    .size(10)
+                    .style(theme::muted_text_style),
+                );
+            if google {
+                content = content
+                    .push(text(tr("connections-drive-file-note")).size(12))
+                    .push(
+                        checkbox(form.drive_scope == DriveScope::FullDrive)
+                            .label(tr("connections-drive-full-choice"))
+                            .on_toggle_maybe(editable.then_some(|full| {
+                                ConnectionMessage::CloudDriveScopeChanged(if full {
+                                    DriveScope::FullDrive
+                                } else {
+                                    DriveScope::File
+                                })
+                                .into()
+                            })),
+                    )
+                    .push(text(tr("connections-drive-full-warning")).size(12));
+            }
+            if let Some(attempt) = &form.oauth_attempt {
+                content = content.push(
+                    text(tr(match (google, attempt.is_finishing()) {
+                        (true, true) => "connections-drive-finishing",
+                        (true, false) => "connections-drive-authorizing",
+                        (false, true) => "connections-onedrive-finishing",
+                        (false, false) => "connections-onedrive-authorizing",
                     }))
                     .size(12),
                 );
@@ -474,10 +488,10 @@ fn build_cloud_connect_fields<'a>(
 }
 
 fn cloud_connect_action(form: &CloudConnectFormState) -> Element<'_, Message> {
-    if let Some(attempt) = &form.drive_attempt {
+    if let Some(attempt) = &form.oauth_attempt {
         if !attempt.is_finishing() {
-            return button(text(tr("connections-drive-cancel-auth")).size(12))
-                .on_press(ConnectionMessage::CancelDriveAuthorization.into())
+            return button(text(tr("connections-oauth-cancel-auth")).size(12))
+                .on_press(ConnectionMessage::CancelCloudOAuth.into())
                 .padding(8)
                 .style(button::secondary)
                 .into();
@@ -486,7 +500,7 @@ fn cloud_connect_action(form: &CloudConnectFormState) -> Element<'_, Message> {
     let label = match form.provider {
         CloudProvider::S3 | CloudProvider::WebDav => "connections-connect",
         CloudProvider::PCloud => "connections-connect-after-auth",
-        CloudProvider::GoogleDrive => "connections-drive-authorize",
+        CloudProvider::GoogleDrive | CloudProvider::OneDrive => "connections-oauth-authorize",
     };
     button(text(tr(label)).size(12))
         .on_press_maybe(
@@ -499,7 +513,7 @@ fn cloud_connect_action(form: &CloudConnectFormState) -> Element<'_, Message> {
 
 pub fn view_connect_cloud_dialog<'a>(form: &'a CloudConnectFormState) -> Element<'a, Message> {
     let dismiss_label = if form
-        .drive_attempt
+        .oauth_attempt
         .as_ref()
         .is_some_and(|attempt| attempt.is_finishing())
     {

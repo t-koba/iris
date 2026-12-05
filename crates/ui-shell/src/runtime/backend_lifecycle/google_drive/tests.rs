@@ -27,7 +27,7 @@ fn credential_failure() -> CredentialError {
     }
 }
 
-impl DriveSecretStore for FakeStore {
+impl OAuthSecretStore<GoogleDriveSecret> for FakeStore {
     fn load(&self, id: &str) -> Result<GoogleDriveSecret, CredentialError> {
         let (token, grant) = self
             .values
@@ -103,7 +103,11 @@ fn fake_tokens(refresh_token: Option<&str>, scope: DriveScope) -> OAuthTokens {
 fn test_runtime() -> (tempfile::TempDir, Arc<AppRuntime>, Arc<FakeStore>) {
     let temp = tempfile::tempdir().unwrap();
     let store = Arc::new(FakeStore::default());
-    let runtime = AppRuntime::initialize_with_drive_store(temp.path(), store.clone());
+    let runtime = AppRuntime::initialize_with_oauth_stores(
+        temp.path(),
+        store.clone(),
+        Arc::new(CredentialManager::new()),
+    );
     (temp, runtime, store)
 }
 
@@ -126,14 +130,16 @@ fn seed_account(runtime: &AppRuntime) {
 }
 
 fn provider(runtime: &AppRuntime, refresher: FakeRefresh) -> DriveTokenProvider<FakeRefresh> {
-    DriveTokenProvider(Arc::new(DriveTokenState {
-        refresher,
-        store: Arc::clone(&runtime.drive_secrets),
-        accounts_path: runtime.cloud_accounts_path.clone(),
-        backend_id: ID.into(),
-        grant: SCOPE,
-        validity: Arc::new(DriveTokenValidity::new(None)),
-    }))
+    DriveTokenProvider::new(
+        DriveRefreshSession {
+            refresher,
+            grant: SCOPE,
+        },
+        Arc::clone(&runtime.drive_secrets),
+        runtime.cloud_accounts_path.clone(),
+        ID.into(),
+        None,
+    )
 }
 
 fn test_account() -> DriveAccount {
@@ -264,15 +270,22 @@ async fn concurrent_requests_share_a_refresh_and_persist_rotation_with_the_same_
     provider
         .0
         .validity
-        .access
         .lock()
-        .await
+        .unwrap()
+        .access
         .as_mut()
         .unwrap()
         .refresh_at = SystemTime::UNIX_EPOCH;
     gate.1.notify_one();
     assert_eq!(provider.access_token().await, Ok(ACCESS.into()));
-    assert!(provider.0.refresher.replies.lock().unwrap().is_empty());
+    assert!(provider
+        .0
+        .session
+        .refresher
+        .replies
+        .lock()
+        .unwrap()
+        .is_empty());
     assert_eq!(store.writes.load(Ordering::Relaxed), 1);
 }
 
@@ -314,8 +327,15 @@ async fn provider_fails_closed_on_scope_and_credential_errors() {
         provider.access_token().await,
         Err(DriveError::TokenUnavailable)
     );
-    assert!(provider.0.validity.access.lock().await.is_none());
-    assert!(provider.0.refresher.replies.lock().unwrap().is_empty());
+    assert!(provider.0.validity.lock().unwrap().access.is_none());
+    assert!(provider
+        .0
+        .session
+        .refresher
+        .replies
+        .lock()
+        .unwrap()
+        .is_empty());
 }
 
 async fn connect(
@@ -444,7 +464,7 @@ async fn connect_and_restore_only_register_shared_drives_for_the_full_grant() {
                     .iter()
                     .find(|entry| entry.backend_id == *id)
                     .unwrap()
-                    .drive_token_revoker
+                    .oauth_token_revoker
                     .clone()
                     .unwrap()
             };
@@ -562,7 +582,7 @@ async fn disconnect_revokes_cached_access_from_a_retained_drive_provider() {
         provider.access_token().await,
         Err(DriveError::TokenUnavailable)
     );
-    assert!(provider.0.validity.access.lock().await.is_none());
+    assert!(provider.0.validity.lock().unwrap().access.is_none());
 }
 
 #[tokio::test]
@@ -586,7 +606,14 @@ async fn restoring_the_same_grant_keeps_the_existing_provider_active() {
         .unwrap();
 
     assert_eq!(provider.access_token().await, Ok(ACCESS.into()));
-    assert!(provider.0.refresher.replies.lock().unwrap().is_empty());
+    assert!(provider
+        .0
+        .session
+        .refresher
+        .replies
+        .lock()
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]
@@ -613,7 +640,7 @@ async fn rejected_grant_replacement_revokes_the_old_cached_provider() {
         provider.access_token().await,
         Err(DriveError::TokenUnavailable)
     );
-    assert!(provider.0.validity.access.lock().await.is_none());
+    assert!(provider.0.validity.lock().unwrap().access.is_none());
 }
 
 #[tokio::test]
@@ -648,7 +675,7 @@ async fn refresh_racing_with_revocation_neither_returns_nor_persists_a_token() {
         (REFRESH.into(), SCOPE.as_str().into())
     );
     assert_eq!(store.writes.load(Ordering::Relaxed), 0);
-    assert!(provider.0.validity.access.lock().await.is_none());
+    assert!(provider.0.validity.lock().unwrap().access.is_none());
 }
 
 #[tokio::test]

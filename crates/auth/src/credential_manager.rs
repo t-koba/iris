@@ -8,6 +8,7 @@ const TOKEN_SERVICE_PREFIX: &str = "iris-fm";
 // Outside the `iris-fm-` token namespace, with no Windows keyring separator.
 const WEBDAV_SERVICE: &str = "iris-webdav";
 const GOOGLE_DRIVE_SERVICE: &str = "iris-google-drive";
+const ONE_DRIVE_SERVICE: &str = "iris-onedrive";
 
 /// A WebDAV username and password, with no public serialization or formatting.
 pub struct WebDavSecret(WebDavSecretFields);
@@ -50,6 +51,26 @@ impl GoogleDriveSecret {
     /// Consumes the secret and returns the refresh token and granted scope URI, in that order.
     pub fn into_parts(self) -> (String, String) {
         (self.0.refresh_token, self.0.scope_uri)
+    }
+}
+
+/// A OneDrive refresh token, with no public serialization or formatting.
+pub struct OneDriveSecret(OneDriveSecretFields);
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OneDriveSecretFields {
+    refresh_token: String,
+}
+
+impl OneDriveSecret {
+    pub fn new(refresh_token: String) -> Self {
+        Self(OneDriveSecretFields { refresh_token })
+    }
+
+    /// Consumes the secret to hand the refresh token to an authentication caller.
+    pub fn into_refresh_token(self) -> String {
+        self.0.refresh_token
     }
 }
 
@@ -96,8 +117,8 @@ fn map_load_error(error: PlatformError, key: String) -> CredentialError {
     }
 }
 
-fn map_google_drive_load_error(error: PlatformError, key: String) -> CredentialError {
-    // Do not expose diagnostics from the underlying store when loading Drive secrets.
+fn map_oauth_secret_load_error(error: PlatformError, key: String) -> CredentialError {
+    // Do not expose diagnostics from the underlying store when loading OAuth secrets.
     match error {
         PlatformError::CredentialNotFound { .. }
         | PlatformError::CredentialStoreInitializationFailed
@@ -236,7 +257,7 @@ impl CredentialManager {
         let value = self
             .store
             .load(GOOGLE_DRIVE_SERVICE, &escape_account_key(backend_id))
-            .map_err(|error| map_google_drive_load_error(error, backend_id.to_owned()))?;
+            .map_err(|error| map_oauth_secret_load_error(error, backend_id.to_owned()))?;
         parse_saved(&value).map(GoogleDriveSecret)
     }
 
@@ -245,6 +266,36 @@ impl CredentialManager {
         map_delete_result(
             self.store
                 .delete(GOOGLE_DRIVE_SERVICE, &escape_account_key(backend_id)),
+        )
+    }
+
+    pub fn save_one_drive_secret(
+        &self,
+        backend_id: &str,
+        secret: &OneDriveSecret,
+    ) -> Result<(), CredentialError> {
+        let value = serde_json::to_string(&secret.0)?;
+        self.store
+            .store(ONE_DRIVE_SERVICE, &escape_account_key(backend_id), &value)?;
+        Ok(())
+    }
+
+    pub fn load_one_drive_secret(
+        &self,
+        backend_id: &str,
+    ) -> Result<OneDriveSecret, CredentialError> {
+        let value = self
+            .store
+            .load(ONE_DRIVE_SERVICE, &escape_account_key(backend_id))
+            .map_err(|error| map_oauth_secret_load_error(error, backend_id.to_owned()))?;
+        parse_saved(&value).map(OneDriveSecret)
+    }
+
+    /// Removes a OneDrive secret. A missing entry is already deleted.
+    pub fn delete_one_drive_secret(&self, backend_id: &str) -> Result<(), CredentialError> {
+        map_delete_result(
+            self.store
+                .delete(ONE_DRIVE_SERVICE, &escape_account_key(backend_id)),
         )
     }
 }
@@ -402,7 +453,39 @@ mod tests {
     }
 
     #[test]
-    fn google_drive_load_does_not_echo_store_diagnostics() {
+    fn one_drive_secret_stores_only_the_refresh_token_and_redacts_invalid_data() {
+        let refresh_token = r#"synthetic-"quoted"-\-refresh"#;
+        let secret = OneDriveSecret::new(refresh_token.into());
+        let json = serde_json::to_string(&secret.0).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+            serde_json::json!({"refresh_token": refresh_token})
+        );
+        assert_eq!(
+            parse_saved(&json)
+                .map(OneDriveSecret)
+                .unwrap()
+                .into_refresh_token(),
+            refresh_token
+        );
+        for invalid in [
+            r#"{"refresh_token": ["synthetic-saved-value"]}"#,
+            r#"{"refresh_token":"sample", "access_token":"synthetic-saved-value"}"#,
+            r#"{"client_secret":"synthetic-saved-value"}"#,
+        ] {
+            let error = parse_saved::<OneDriveSecretFields>(invalid)
+                .err()
+                .expect("invalid secret");
+            assert!(matches!(
+                error,
+                CredentialError::InvalidSavedCredential { .. }
+            ));
+            assert!(!format!("{error:?}").contains("synthetic-saved-value"));
+        }
+    }
+
+    #[test]
+    fn oauth_secret_load_does_not_echo_store_diagnostics() {
         let message = "synthetic-saved-value";
         for error in [
             PlatformError::CredentialStoreUnavailable {
@@ -415,7 +498,7 @@ mod tests {
                 message: message.into(),
             },
         ] {
-            let error = map_google_drive_load_error(error, "drive:1".into());
+            let error = map_oauth_secret_load_error(error, "drive:1".into());
             assert!(!error.to_string().contains(message));
             assert!(!format!("{error:?}").contains(message));
         }

@@ -15,7 +15,9 @@ mod thumbnail_bridge;
 mod transfer_driver;
 mod transfer_verify;
 
-use backend_lifecycle::google_drive::{DriveAccount, DriveSecretStore, DriveTokenRevoker};
+use backend_lifecycle::google_drive::DriveAccount;
+use backend_lifecycle::oauth::{OAuthSecretStore, TokenRevoker};
+use backend_lifecycle::one_drive::OneDriveAccount;
 pub(crate) use fileops_dispatch::local_list_entry;
 pub use fileops_dispatch::CreatedFolder;
 pub use thumbnail_bridge::ThumbnailGenerationError;
@@ -27,7 +29,9 @@ pub(crate) use transfer_driver::tests::{
 use crate::input::dnd::DndOperation;
 use crate::state::{CacheEncryptionPolicy, PendingFileItem};
 use dnd::forced_dnd_operation;
-use iris_auth::credential_manager::{CredentialError, CredentialManager};
+use iris_auth::credential_manager::{
+    CredentialError, CredentialManager, GoogleDriveSecret, OneDriveSecret,
+};
 use iris_auth::token::TokenSet;
 use iris_backends::localfs::adapter::LocalFsAdapter;
 use iris_backends::localfs::stable_id::get_stable_id as get_local_stable_id;
@@ -202,10 +206,16 @@ impl Drop for DirectorySnapshotWrite {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum OAuthClient {
+    GoogleDrive(String, iris_backends::google_drive::oauth::DriveScope),
+    OneDrive(String),
+}
+
 #[derive(Clone)]
 struct RegisteredBackend {
-    drive_oauth: Option<(String, iris_backends::google_drive::oauth::DriveScope)>,
-    drive_token_revoker: Option<DriveTokenRevoker>,
+    oauth_client: Option<OAuthClient>,
+    oauth_token_revoker: Option<TokenRevoker>,
     backend_id: BackendId,
     root_path: PathBuf,
     kind: VolumeKind,
@@ -269,6 +279,8 @@ enum CloudAccountConfig {
         base_url: String,
     },
     GoogleDrive(DriveAccount),
+    #[serde(rename = "onedrive")]
+    OneDrive(OneDriveAccount),
     PCloud {
         backend_id: String,
         display_name: String,
@@ -311,7 +323,8 @@ pub struct AppRuntime {
     backend_error_guidance: Mutex<Arc<BackendErrorGuidance>>,
     registered_backends: Mutex<Vec<RegisteredBackend>>,
     cloud_accounts_path: PathBuf,
-    drive_secrets: Arc<dyn DriveSecretStore>,
+    drive_secrets: Arc<dyn OAuthSecretStore<GoogleDriveSecret>>,
+    one_drive_secrets: Arc<dyn OAuthSecretStore<OneDriveSecret>>,
     cloud_accounts_lock: tokio::sync::Mutex<()>,
     job_store: Arc<JobStore>,
     job_manager: Arc<JobManager>,
@@ -867,14 +880,20 @@ fn cloud_account_backend_id(config: &CloudAccountConfig) -> &str {
         | CloudAccountConfig::PCloud { backend_id, .. }
         | CloudAccountConfig::WebDav { backend_id, .. } => backend_id,
         CloudAccountConfig::GoogleDrive(account) => &account.backend_id,
+        CloudAccountConfig::OneDrive(account) => &account.backend_id,
     }
 }
 
+const ONE_DRIVE_PREFIX: &str = "onedrive:";
 const GOOGLE_DRIVE_PREFIX: &str = "google-drive:";
 const SHARED_DRIVE_PREFIX: &str = "google-drive-shared:";
 
 fn drive_account_suffix(id: &str) -> Option<&str> {
-    id.strip_prefix(GOOGLE_DRIVE_PREFIX)
+    oauth_account_suffix(id, GOOGLE_DRIVE_PREFIX)
+}
+
+fn oauth_account_suffix<'a>(id: &'a str, prefix: &str) -> Option<&'a str> {
+    id.strip_prefix(prefix)
         .filter(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
@@ -892,6 +911,7 @@ pub(crate) fn is_google_drive_backend_id(id: &BackendId) -> bool {
 
 fn is_cloud_backend_id(backend_id: &BackendId) -> bool {
     is_google_drive_backend_id(backend_id)
+        || oauth_account_suffix(&backend_id.0, ONE_DRIVE_PREFIX).is_some()
         || matches!(
             backend_id.0.split_once(':'),
             Some(("s3" | "pcloud" | "webdav", _))

@@ -37,7 +37,7 @@ graph TD
 | クレート | 役割 |
 |---|---|
 | `core-domain` | 全体で共有する型と取り決め。ストレージの共通インターフェース `BackendAdapter`、オブジェクト・一覧・メタデータの型、ファイル種別の判定（`media`）、ジョブのイベント、メモリ予算、SQLite の共通設定（`sqlite` フィーチャー） |
-| `backends` | `BackendAdapter` の実装。ローカル（NFS マウントを含む）、SMB、S3、pCloud、HTTPS WebDAV |
+| `backends` | `BackendAdapter` の実装。ローカル（NFS マウントを含む）、SMB、S3、pCloud、Google Drive、OneDrive、HTTPS WebDAV |
 | `smb-client` | SMB2/3 の独自クライアント。OS のマウントを使わず、NTLMv2 認証・署名・暗号化・サーバー側コピーまで自前で扱う |
 | `transfer` | コピー・移動の実行。方式の選択、チャンク転送、検証、再試行、ジョブ管理 |
 | `jobstore` | 転送ジョブを SQLite に保存し、アプリ再起動後に再開できるようにする |
@@ -47,7 +47,7 @@ graph TD
 | `remote-transport` | マウント済みの SMB/NFS 共有と SSH ホストの対応表、SFTP / rsync による直接転送 |
 | `subscription-manager` | フォルダの変更・ボリュームの抜き差し・クラウド接続の変化を監視して UI に知らせる |
 | `path-service` | パスの正規化、表示用パス、URL の解析 |
-| `auth` | トークンと WebDAV の資格情報を OS の資格情報ストアに保存する |
+| `auth` | pCloud のアクセストークン、Google Drive / OneDrive のリフレッシュ トークン、WebDAV の資格情報を OS の資格情報ストアに保存する |
 | `platform-integration` | OS ごとの機能。マウント一覧、ごみ箱、資格情報ストア、ファイル監視、更新日時の設定、既定アプリ |
 | `ui-shell` | アプリ本体（実行ファイル `Iris`）。画面、状態、設定、i18n と、各クレートをつなぐ `AppRuntime` |
 
@@ -79,7 +79,7 @@ graph TD
 3. 画面に見えている範囲の項目だけ、サイズや日時（L1）を後から取得します。
 4. フォルダの変更は `subscription-manager` が監視し、変化があれば一覧を読み直します。
 
-リモートのストレージ（SMB・S3・pCloud・WebDAV・Google Drive）は `BackendAdapter::list_names` でページ単位に読みます。画面上は `/__iris_remote__/<backend_id>/...` という仮想パスで表します。
+リモートのストレージ（SMB・S3・pCloud・WebDAV・Google Drive・OneDrive）は `BackendAdapter::list_names` でページ単位に読みます。画面上は `/__iris_remote__/<backend_id>/...` という仮想パスで表します。
 
 Google Drive 上の Google ドキュメント、スプレッドシート、スライド、図形描画は、それぞれ `.docx`、`.xlsx`、`.pptx`、`.svg` として表示され、コピー時にもその拡張子が付きます。Drive 上の名前やファイル ID は変わりません。エクスポートにはダウンロード権限が必要で、上限は 10,000,000 バイトです。エクスポートの部分読み取りや、その他の Google Workspace 形式の読み取りには対応しません。
 

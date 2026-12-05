@@ -43,8 +43,8 @@ impl AppRuntime {
             .unwrap_or_else(|error| error.into_inner())
             .register(backend_id.clone(), adapter);
         registered_backends.push(RegisteredBackend {
-            drive_oauth: None,
-            drive_token_revoker: None,
+            oauth_client: None,
+            oauth_token_revoker: None,
             backend_id: backend_id.clone(),
             root_path: volume.mount_path.clone(),
             kind: volume.kind,
@@ -479,8 +479,8 @@ mod tests {
             kind: VolumeKind::OtherNetwork,
             root_stable_id: StableId("root".into()),
             display_name: display_name.to_owned(),
-            drive_oauth: None,
-            drive_token_revoker: None,
+            oauth_client: None,
+            oauth_token_revoker: None,
         }
     }
 

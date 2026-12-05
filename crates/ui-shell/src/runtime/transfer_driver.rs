@@ -2692,8 +2692,8 @@ pub(crate) mod tests {
             .lock()
             .unwrap()
             .push(RegisteredBackend {
-                drive_oauth: None,
-                drive_token_revoker: None,
+                oauth_client: None,
+                oauth_token_revoker: None,
                 backend_id: backend_id.clone(),
                 root_path: root.clone(),
                 kind: VolumeKind::OtherNetwork,

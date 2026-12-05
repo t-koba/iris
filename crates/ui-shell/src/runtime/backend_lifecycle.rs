@@ -1,4 +1,6 @@
 pub(super) mod google_drive;
+pub(super) mod oauth;
+pub(super) mod one_drive;
 
 use super::*;
 use iris_auth::credential_manager::WebDavSecret;
@@ -15,12 +17,14 @@ impl AppRuntime {
     }
 
     pub(super) fn initialize_in(data_dir: &Path) -> Arc<Self> {
-        Self::initialize_with_drive_store(data_dir, Arc::new(CredentialManager::new()))
+        let credentials = Arc::new(CredentialManager::new());
+        Self::initialize_with_oauth_stores(data_dir, credentials.clone(), credentials)
     }
 
-    fn initialize_with_drive_store(
+    fn initialize_with_oauth_stores(
         data_dir: &Path,
-        drive_secrets: Arc<dyn DriveSecretStore>,
+        drive_secrets: Arc<dyn OAuthSecretStore<GoogleDriveSecret>>,
+        one_drive_secrets: Arc<dyn OAuthSecretStore<OneDriveSecret>>,
     ) -> Arc<Self> {
         let event_bus = Arc::new(EventBus::new(1024));
         let mut registry = BackendRegistry::new();
@@ -74,6 +78,7 @@ impl AppRuntime {
             cloud_accounts_path: data_dir.join("cloud-accounts.json"),
             cloud_accounts_lock: tokio::sync::Mutex::new(()),
             drive_secrets,
+            one_drive_secrets,
             job_store,
             job_manager,
             drive_overwrites: drive_overwrite::DriveOverwrites::default(),
@@ -324,6 +329,12 @@ impl AppRuntime {
                 CloudAccountConfig::S3 { .. } => Ok(()), // S3 uses external credentials.
                 CloudAccountConfig::GoogleDrive(account) => {
                     return self.delete_google_drive_secret(&account.backend_id)
+                }
+                CloudAccountConfig::OneDrive(account) => {
+                    return self
+                        .one_drive_secrets
+                        .delete(&account.backend_id)
+                        .map_err(|_| "could not delete the OneDrive secret".into());
                 }
                 CloudAccountConfig::PCloud {
                     backend_id,
@@ -588,7 +599,7 @@ impl AppRuntime {
         {
             let backend = registered_backends.remove(index);
             let backend_id = backend.backend_id;
-            if let Some(revoker) = backend.drive_token_revoker {
+            if let Some(revoker) = backend.oauth_token_revoker {
                 revoker.revoke();
             }
             self.registry
@@ -606,6 +617,10 @@ impl AppRuntime {
         match config {
             CloudAccountConfig::GoogleDrive(account) => self
                 .restore_google_drive_account(account)
+                .await
+                .map_err(|error| error.to_string()),
+            CloudAccountConfig::OneDrive(account) => self
+                .restore_one_drive_account(account)
                 .await
                 .map_err(|error| error.to_string()),
             CloudAccountConfig::S3 {
@@ -752,8 +767,8 @@ impl AppRuntime {
                 display_name,
                 root_stable_id,
                 kind,
-                drive_oauth: None,
-                drive_token_revoker: None,
+                oauth_client: None,
+                oauth_token_revoker: None,
             },
             adapter,
         )
@@ -778,12 +793,12 @@ impl AppRuntime {
         {
             let existing = &backends[index];
             let same_provider = existing
-                .drive_token_revoker
+                .oauth_token_revoker
                 .as_ref()
-                .zip(entry.drive_token_revoker.as_ref())
+                .zip(entry.oauth_token_revoker.as_ref())
                 .is_some_and(|(old, new)| old.same_provider(new));
             if !same_provider {
-                if let Some(revoker) = &existing.drive_token_revoker {
+                if let Some(revoker) = &existing.oauth_token_revoker {
                     revoker.revoke();
                 }
             }

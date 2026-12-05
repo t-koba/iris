@@ -7,14 +7,19 @@ use crate::runtime::{
     CloudSidebarLocation, SmbNativeConnectRequest,
 };
 use crate::state::{
-    parse_smb_port_input, AppState, CloudConnectFormState, CloudProvider, DialogState,
-    DriveAuthorizationAttempt, NetworkConnectFormState, NetworkProtocol, NotificationAction,
+    parse_smb_port_input, AppState, CloudConnectFormState, CloudOAuthAttempt, CloudProvider,
+    DialogState, NetworkConnectFormState, NetworkProtocol, NotificationAction,
     NotificationSeverity, SettingsSection, SidebarGroup, SidebarGroupKind, SidebarItem,
 };
 use iced::futures::SinkExt;
 use iced::Task;
 use iris_auth::credential_manager::WebDavSecret;
-use iris_backends::google_drive::oauth::{DriveOAuth, OAuthError};
+use iris_backends::google_drive::oauth::{
+    DriveOAuth, DriveScope, OAuthError, OAuthTokens as DriveTokens,
+};
+use iris_backends::one_drive::oauth::{
+    OAuthErrorKind, OAuthTokens as OneDriveTokens, OneDriveOAuth,
+};
 use iris_platform_integration::{default_app, mount::MountedVolume};
 use std::future::Future;
 use std::path::Path;
@@ -122,43 +127,47 @@ pub fn handle(state: &mut AppState, message: ConnectionMessage) -> Task<Message>
             cloud_pcloud_callback_changed(state, value);
             Task::none()
         }
-        ConnectionMessage::CloudDriveClientIdChanged(value) => {
-            if let Some(form) = editable_drive_form(state) {
-                form.drive_client_id = value;
+        ConnectionMessage::CloudOAuthClientIdChanged(provider, value) => {
+            if let Some(form) = editable_oauth_form(state, provider) {
+                match provider {
+                    CloudProvider::GoogleDrive => form.drive_client_id = value,
+                    CloudProvider::OneDrive => form.one_drive_client_id = value,
+                    _ => return Task::none(),
+                }
                 form.error_message = None;
             }
             Task::none()
         }
         ConnectionMessage::CloudDriveScopeChanged(scope) => {
-            if let Some(form) = editable_drive_form(state) {
+            if let Some(form) = editable_oauth_form(state, CloudProvider::GoogleDrive) {
                 form.drive_scope = scope;
                 form.error_message = None;
             }
             Task::none()
         }
-        ConnectionMessage::CancelDriveAuthorization => {
+        ConnectionMessage::CancelCloudOAuth => {
             if let Some(form) = active_cloud_form_mut(&mut state.active_dialog) {
                 if form
-                    .drive_attempt
+                    .oauth_attempt
                     .as_ref()
                     .is_some_and(|attempt| !attempt.is_finishing())
                 {
-                    form.drive_attempt = None;
+                    form.oauth_attempt = None;
                 }
             }
             Task::none()
         }
-        ConnectionMessage::DriveAuthorizationReady(id) => {
-            if let Some(attempt) = active_drive_attempt(state, &id) {
+        ConnectionMessage::CloudOAuthReady(id) => {
+            if let Some(attempt) = active_oauth_attempt(state, &id) {
                 attempt.approved.send_replace(true);
             }
             Task::none()
         }
-        ConnectionMessage::DriveConnectCompleted {
+        ConnectionMessage::CloudOAuthCompleted {
             id,
             persistence_approved,
             result,
-        } => drive_connect_completed(state, &id, persistence_approved, result),
+        } => oauth_connect_completed(state, &id, persistence_approved, result),
         ConnectionMessage::CloudWebDavBaseUrlChanged(value) => {
             if let Some(form) = active_cloud_form_mut(&mut state.active_dialog) {
                 form.webdav_base_url = value;
@@ -332,7 +341,7 @@ pub fn set_network_protocol(state: &mut AppState, protocol: NetworkProtocol) {
 pub fn set_cloud_provider(state: &mut AppState, provider: CloudProvider) {
     if let Some(form) = active_cloud_form_mut(&mut state.active_dialog) {
         if form.provider != provider {
-            form.drive_attempt = None;
+            form.oauth_attempt = None;
         }
         form.provider = provider;
         form.error_message = None;
@@ -467,7 +476,7 @@ pub fn network_smb_password_changed(state: &mut AppState, value: String) {
 
 pub fn cloud_display_name_changed(state: &mut AppState, value: String) {
     if let Some(form) = active_cloud_form_mut(&mut state.active_dialog) {
-        if form.drive_attempt.is_some() {
+        if form.oauth_attempt.is_some() {
             return;
         }
         form.display_name = value;
@@ -688,10 +697,10 @@ pub fn perform_connect_cloud(state: &mut AppState) -> Task<Message> {
                 single,
             )
         }
-        CloudProvider::GoogleDrive if cloud_form_visible => {
-            perform_connect_drive(form, |url| default_app::open_url(url).is_ok())
+        CloudProvider::GoogleDrive | CloudProvider::OneDrive if cloud_form_visible => {
+            perform_connect_oauth(form, |url| default_app::open_url(url).is_ok())
         }
-        CloudProvider::GoogleDrive => Task::none(),
+        CloudProvider::GoogleDrive | CloudProvider::OneDrive => Task::none(),
         CloudProvider::WebDav => {
             let guidance = app_runtime().backend_error_guidance();
             let base_url = form.webdav_base_url.as_str().to_owned();
@@ -711,50 +720,95 @@ pub fn perform_connect_cloud(state: &mut AppState) -> Task<Message> {
     }
 }
 
-fn perform_connect_drive(
+enum AuthorizedCloud {
+    GoogleDrive(DriveTokens, DriveScope),
+    OneDrive(OneDriveTokens),
+}
+
+fn perform_connect_oauth(
     form: &mut CloudConnectFormState,
     open_url: impl FnOnce(&str) -> bool + Send + 'static,
 ) -> Task<Message> {
-    if !form.can_connect() {
+    let Some(client_id) = form.oauth_client_id().filter(|_| form.can_connect()) else {
         return Task::none();
-    }
+    };
+    let client_id = client_id.trim().to_owned();
     let id = Arc::new(());
     let (approved, approval) = watch::channel(false);
-    form.drive_attempt = Some(DriveAuthorizationAttempt {
+    form.oauth_attempt = Some(CloudOAuthAttempt {
         id: id.clone(),
         approved,
     });
     form.error_message = None;
     let display_name = form.display_name.trim().to_owned();
-    let client_id = form.drive_client_id.trim().to_owned();
+    let provider = form.provider;
     let scope = form.drive_scope;
     let authorize = async move {
-        let oauth = DriveOAuth::new(&client_id).map_err(drive_oauth_error)?;
-        let pending = oauth.begin(scope).await.map_err(drive_oauth_error)?;
-        let url = pending.authorization_url().to_string();
-        if !tokio::task::spawn_blocking(move || open_url(&url))
-            .await
-            .unwrap_or(false)
-        {
-            return Err("connections-drive-browser-failed");
-        }
-        let tokens = pending.complete().await.map_err(drive_oauth_error)?;
+        let tokens = match provider {
+            CloudProvider::GoogleDrive => {
+                let oauth = DriveOAuth::new(&client_id).map_err(drive_oauth_error)?;
+                let pending = oauth.begin(scope).await.map_err(drive_oauth_error)?;
+                open_oauth_browser(pending.authorization_url().to_string(), open_url).await?;
+                AuthorizedCloud::GoogleDrive(
+                    pending.complete().await.map_err(drive_oauth_error)?,
+                    scope,
+                )
+            }
+            CloudProvider::OneDrive => {
+                let oauth = OneDriveOAuth::new(&client_id)
+                    .map_err(|error| one_drive_oauth_error(error.kind()))?;
+                let pending = oauth
+                    .begin()
+                    .await
+                    .map_err(|error| one_drive_oauth_error(error.kind()))?;
+                open_oauth_browser(pending.authorization_url().to_string(), open_url).await?;
+                let tokens = pending
+                    .complete()
+                    .await
+                    .map_err(|error| one_drive_oauth_error(error.kind()))?;
+                if tokens.refresh_token.is_none() {
+                    return Err("connections-onedrive-refresh-token-missing");
+                }
+                AuthorizedCloud::OneDrive(tokens)
+            }
+            _ => unreachable!("the selected provider has no desktop OAuth client ID"),
+        };
         Ok((client_id, tokens))
     };
-    drive_connect_task(
+    oauth_connect_task(
         id,
         approval,
         authorize,
         move |(client_id, tokens)| async move {
-            app_runtime()
-                .connect_google_drive_account(display_name, client_id, scope, tokens)
-                .await
-                .map_err(|_| "connections-drive-connect-failed")
+            match tokens {
+                AuthorizedCloud::GoogleDrive(tokens, scope) => app_runtime()
+                    .connect_google_drive_account(display_name, client_id, scope, tokens)
+                    .await
+                    .map_err(|_| "connections-drive-connect-failed"),
+                AuthorizedCloud::OneDrive(tokens) => app_runtime()
+                    .connect_one_drive_account(display_name, client_id, tokens)
+                    .await
+                    .map_err(|_| "connections-onedrive-connect-failed"),
+            }
         },
     )
 }
 
-fn drive_connect_task<T: Send + 'static, P>(
+async fn open_oauth_browser(
+    url: String,
+    open_url: impl FnOnce(&str) -> bool + Send + 'static,
+) -> Result<(), &'static str> {
+    if tokio::task::spawn_blocking(move || open_url(&url))
+        .await
+        .unwrap_or(false)
+    {
+        Ok(())
+    } else {
+        Err("connections-oauth-browser-failed")
+    }
+}
+
+fn oauth_connect_task<T: Send + 'static, P>(
     id: Arc<()>,
     mut approval: watch::Receiver<bool>,
     authorize: impl Future<Output = Result<T, &'static str>> + Send + 'static,
@@ -776,7 +830,7 @@ where
                     // Only a form that still owns this attempt may approve persistence. The task
                     // keeps the tokens while waiting, and the loopback listener is already closed.
                     if events
-                        .send(ConnectionMessage::DriveAuthorizationReady(id.clone()))
+                        .send(ConnectionMessage::CloudOAuthReady(id.clone()))
                         .await
                         .is_err()
                         || approval.wait_for(|approved| *approved).await.is_err()
@@ -787,7 +841,7 @@ where
                 }
             };
             let _ = events
-                .send(ConnectionMessage::DriveConnectCompleted {
+                .send(ConnectionMessage::CloudOAuthCompleted {
                     id,
                     persistence_approved,
                     result,
@@ -808,13 +862,23 @@ fn drive_oauth_error(error: OAuthError) -> &'static str {
     }
 }
 
-fn drive_connect_completed(
+fn one_drive_oauth_error(error: &OAuthErrorKind) -> &'static str {
+    match error {
+        OAuthErrorKind::InvalidClientId => "connections-onedrive-client-id-invalid",
+        OAuthErrorKind::CallbackTimeout => "connections-onedrive-auth-timeout",
+        OAuthErrorKind::AuthorizationRejected => "connections-onedrive-auth-rejected",
+        OAuthErrorKind::ScopeMismatch => "connections-onedrive-scope-mismatch",
+        _ => "connections-onedrive-auth-failed",
+    }
+}
+
+fn oauth_connect_completed(
     state: &mut AppState,
     id: &Arc<()>,
     persistence_approved: bool,
     result: Result<Vec<CloudSidebarLocation>, &'static str>,
 ) -> Task<Message> {
-    let active = active_drive_attempt(state, id).is_some();
+    let active = active_oauth_attempt(state, id).is_some();
     match result {
         Ok(locations) if active => return connect_cloud_completed(state, Ok(locations)),
         Ok(locations) => {
@@ -824,13 +888,13 @@ fn drive_connect_completed(
         }
         Err(key) if active => {
             if let Some(form) = active_cloud_form_mut(&mut state.active_dialog) {
-                form.drive_attempt = None;
+                form.oauth_attempt = None;
                 form.error_message = Some(tr(key));
             }
         }
         Err(key) if persistence_approved => state.add_notification(
             NotificationSeverity::Error,
-            tr("notification-drive-connect-failed-title"),
+            tr("notification-cloud-oauth-connect-failed-title"),
             tr(key),
             vec![NotificationAction::Dismiss],
         ),
@@ -966,17 +1030,17 @@ fn active_network_form_mut(
     }
 }
 
-fn editable_drive_form(state: &mut AppState) -> Option<&mut CloudConnectFormState> {
+fn editable_oauth_form(
+    state: &mut AppState,
+    provider: CloudProvider,
+) -> Option<&mut CloudConnectFormState> {
     active_cloud_form_mut(&mut state.active_dialog)
-        .filter(|form| form.provider == CloudProvider::GoogleDrive && form.drive_attempt.is_none())
+        .filter(|form| form.provider == provider && form.oauth_attempt.is_none())
 }
 
-fn active_drive_attempt<'a>(
-    state: &'a AppState,
-    id: &Arc<()>,
-) -> Option<&'a DriveAuthorizationAttempt> {
+fn active_oauth_attempt<'a>(state: &'a AppState, id: &Arc<()>) -> Option<&'a CloudOAuthAttempt> {
     active_cloud_form(&state.active_dialog)?
-        .drive_attempt
+        .oauth_attempt
         .as_ref()
         .filter(|attempt| Arc::ptr_eq(&attempt.id, id))
 }
@@ -1068,19 +1132,22 @@ mod tests {
         assert!(!drive_form(&state).can_connect());
         let _ = handle(
             &mut state,
-            ConnectionMessage::CloudDriveClientIdChanged("not-a-client-id".into()),
+            ConnectionMessage::CloudOAuthClientIdChanged(
+                CloudProvider::GoogleDrive,
+                "not-a-client-id".into(),
+            ),
         );
         cloud_display_name_changed(&mut state, "  ".into());
         assert!(!drive_form(&state).can_connect());
         cloud_display_name_changed(&mut state, "Test Drive".into());
         let form = active_cloud_form_mut(&mut state.active_dialog).unwrap();
         assert!(form.can_connect());
-        let task = perform_connect_drive(form, |_| panic!("invalid input must not open a browser"));
+        let task = perform_connect_oauth(form, |_| panic!("invalid input must not open a browser"));
         assert!(!form.can_connect());
         let messages = drive_outputs(task).await;
         assert!(matches!(
             messages.as_slice(),
-            [ConnectionMessage::DriveConnectCompleted {
+            [ConnectionMessage::CloudOAuthCompleted {
                 persistence_approved: false,
                 result: Err("connections-drive-client-id-invalid"),
                 ..
@@ -1094,10 +1161,101 @@ mod tests {
         assert!(state.notifications.is_empty());
         let _ = handle(
             &mut state,
-            ConnectionMessage::CloudDriveClientIdChanged(format!("  {TEST_DRIVE_CLIENT}  ")),
+            ConnectionMessage::CloudOAuthClientIdChanged(
+                CloudProvider::GoogleDrive,
+                format!("  {TEST_DRIVE_CLIENT}  "),
+            ),
         );
         assert!(drive_form(&state).can_connect());
         assert!(drive_form(&state).error_message.is_none());
+    }
+
+    #[tokio::test]
+    async fn one_drive_opens_public_client_authorization_and_cancels_on_provider_switch() {
+        use std::time::Duration;
+        use tokio::{net::TcpStream, sync::oneshot, time::timeout};
+        const CLIENT: &str = "00000000-1111-2222-3333-444444444444";
+        const WAIT: Duration = Duration::from_secs(5);
+        let mut state = drive_dialog();
+        set_cloud_provider(&mut state, CloudProvider::OneDrive);
+        cloud_display_name_changed(&mut state, "Sample OneDrive".into());
+        let _ = handle(
+            &mut state,
+            ConnectionMessage::CloudOAuthClientIdChanged(
+                CloudProvider::GoogleDrive,
+                TEST_DRIVE_CLIENT.into(),
+            ),
+        );
+        assert!(!drive_form(&state).can_connect());
+        let _ = handle(
+            &mut state,
+            ConnectionMessage::CloudOAuthClientIdChanged(
+                CloudProvider::OneDrive,
+                "not-a-guid".into(),
+            ),
+        );
+        let task = perform_connect_oauth(
+            active_cloud_form_mut(&mut state.active_dialog).unwrap(),
+            |_| panic!("invalid OneDrive client ID must not open the browser"),
+        );
+        let outputs = timeout(WAIT, drive_outputs(task)).await.unwrap();
+        assert!(matches!(
+            outputs.as_slice(),
+            [ConnectionMessage::CloudOAuthCompleted {
+                persistence_approved: false,
+                result: Err("connections-onedrive-client-id-invalid"),
+                ..
+            }]
+        ));
+        let _ = handle(&mut state, outputs[0].clone());
+        assert_eq!(
+            drive_form(&state).error_message,
+            Some(tr("connections-onedrive-client-id-invalid"))
+        );
+        let _ = handle(
+            &mut state,
+            ConnectionMessage::CloudOAuthClientIdChanged(
+                CloudProvider::OneDrive,
+                format!("  {CLIENT}  "),
+            ),
+        );
+        let (opened, url) = oneshot::channel();
+        let task = perform_connect_oauth(
+            active_cloud_form_mut(&mut state.active_dialog).unwrap(),
+            move |url| {
+                opened.send(reqwest::Url::parse(url).unwrap()).unwrap();
+                true // Do not actually open a browser or contact Microsoft.
+            },
+        );
+        assert!(!drive_form(&state).can_connect());
+        let id = drive_form(&state)
+            .oauth_attempt
+            .as_ref()
+            .unwrap()
+            .id
+            .clone();
+        let outputs = tokio::spawn(drive_outputs(task));
+        let url = timeout(WAIT, url).await.unwrap().unwrap();
+        assert_eq!(url.host_str(), Some("login.microsoftonline.com"));
+        let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
+        assert_eq!(query.get("client_id").unwrap(), CLIENT);
+        assert_eq!(
+            query.get("scope").unwrap(),
+            "Files.ReadWrite offline_access"
+        );
+        assert_eq!(query.get("code_challenge_method").unwrap(), "S256");
+        let redirect = reqwest::Url::parse(query.get("redirect_uri").unwrap()).unwrap();
+        assert_eq!(redirect.host_str(), Some("localhost"));
+        set_cloud_provider(&mut state, CloudProvider::GoogleDrive);
+        let _ = handle(&mut state, ConnectionMessage::CloudOAuthReady(id));
+        assert!(timeout(WAIT, outputs).await.unwrap().unwrap().is_empty());
+        assert!(
+            TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, redirect.port().unwrap()))
+                .await
+                .is_err()
+        );
+        assert!(drive_form(&state).oauth_attempt.is_none());
+        assert!(state.notifications.is_empty());
     }
 
     #[tokio::test]
@@ -1119,7 +1277,7 @@ mod tests {
                     set_cloud_provider(&mut state, CloudProvider::GoogleDrive);
                 }
                 cloud_display_name_changed(&mut state, "Test Drive".into());
-                let _ = handle(&mut state, ConnectionMessage::CloudDriveClientIdChanged(TEST_DRIVE_CLIENT.into()));
+                let _ = handle(&mut state, ConnectionMessage::CloudOAuthClientIdChanged(CloudProvider::GoogleDrive, TEST_DRIVE_CLIENT.into()));
                 let scope = if abandon == "provider" {
                     let _ = handle(&mut state, ConnectionMessage::CloudDriveScopeChanged(DriveScope::FullDrive));
                     DriveScope::FullDrive
@@ -1128,7 +1286,7 @@ mod tests {
                 };
                 let (opened, opening) = oneshot::channel();
                 let form = active_cloud_form_mut(&mut state.active_dialog).unwrap();
-                let task = perform_connect_drive(form, move |url| {
+                let task = perform_connect_oauth(form, move |url| {
                     let _ = opened.send(url.to_string());
                     abandon != "browser failure"
                 });
@@ -1152,7 +1310,7 @@ mod tests {
                         let connection = TcpStream::connect(address).await.unwrap();
                         match abandon {
                             "cancel" => {
-                                let _ = handle(&mut state, ConnectionMessage::CancelDriveAuthorization);
+                                let _ = handle(&mut state, ConnectionMessage::CancelCloudOAuth);
                                 assert!(drive_form(&state).can_connect());
                             }
                             "provider" => set_cloud_provider(&mut state, CloudProvider::S3),
@@ -1170,8 +1328,8 @@ mod tests {
                 let messages = output.await.unwrap();
                 match abandon {
                     "browser failure" | "decline" => {
-                        let expected = if abandon == "decline" { "connections-drive-auth-rejected" } else { "connections-drive-browser-failed" };
-                        assert!(matches!(messages.as_slice(), [ConnectionMessage::DriveConnectCompleted { persistence_approved: false, result: Err(key), .. }] if *key == expected));
+                        let expected = if abandon == "decline" { "connections-drive-auth-rejected" } else { "connections-oauth-browser-failed" };
+                        assert!(matches!(messages.as_slice(), [ConnectionMessage::CloudOAuthCompleted { persistence_approved: false, result: Err(key), .. }] if *key == expected));
                         let debug = format!("{:?}", messages[0].clone());
                         for name in ["state", "code_challenge", "redirect_uri"] {
                             assert!(!debug.contains(param(name).as_ref()));
@@ -1197,27 +1355,26 @@ mod tests {
         let (approved, approval) = watch::channel(false);
         active_cloud_form_mut(&mut state.active_dialog)
             .unwrap()
-            .drive_attempt = Some(DriveAuthorizationAttempt {
+            .oauth_attempt = Some(CloudOAuthAttempt {
             id: id.clone(),
             approved,
         });
-        let task = drive_connect_task(id.clone(), approval, ready(Ok(())), |()| {
+        let task = oauth_connect_task(id.clone(), approval, ready(Ok(())), |()| {
             ready(Err("connections-drive-connect-failed"))
         });
         let mut stream = iced_runtime::task::into_stream(task).expect("expected Drive task");
-        let Some(Output(Message::Connection(
-            ready @ ConnectionMessage::DriveAuthorizationReady(_),
-        ))) = stream.next().await
+        let Some(Output(Message::Connection(ready @ ConnectionMessage::CloudOAuthReady(_)))) =
+            stream.next().await
         else {
             panic!("expected authorization ready");
         };
         assert!(stream.next().now_or_never().is_none());
         let _ = handle(&mut state, ready);
-        assert!(active_drive_attempt(&state, &id).unwrap().is_finishing());
+        assert!(active_oauth_attempt(&state, &id).unwrap().is_finishing());
         let _ =
             super::super::dialogs::handle_dialog(&mut state, crate::messages::DialogMessage::Close);
         let Some(Output(Message::Connection(
-            completed @ ConnectionMessage::DriveConnectCompleted {
+            completed @ ConnectionMessage::CloudOAuthCompleted {
                 persistence_approved: true,
                 result: Err("connections-drive-connect-failed"),
                 ..
@@ -1233,7 +1390,7 @@ mod tests {
         let notification = &state.notifications[0];
         assert_eq!(
             notification.title,
-            tr("notification-drive-connect-failed-title")
+            tr("notification-cloud-oauth-connect-failed-title")
         );
         assert_eq!(notification.message, tr("connections-drive-connect-failed"));
         assert_eq!(notification.severity, NotificationSeverity::Error);
@@ -1249,32 +1406,29 @@ mod tests {
         let form = active_cloud_form_mut(&mut state.active_dialog).unwrap();
         form.display_name = "Test Drive".into();
         form.drive_client_id = TEST_DRIVE_CLIENT.into();
-        let _pending = perform_connect_drive(form, |_| false);
-        let old_id = form.drive_attempt.as_ref().unwrap().id.clone();
-        let _ = handle(&mut state, ConnectionMessage::CancelDriveAuthorization);
+        let _pending = perform_connect_oauth(form, |_| false);
+        let old_id = form.oauth_attempt.as_ref().unwrap().id.clone();
+        let _ = handle(&mut state, ConnectionMessage::CancelCloudOAuth);
         let form = active_cloud_form_mut(&mut state.active_dialog).unwrap();
-        let _pending = perform_connect_drive(form, |_| false);
-        let id = form.drive_attempt.as_ref().unwrap().id.clone();
+        let _pending = perform_connect_oauth(form, |_| false);
+        let id = form.oauth_attempt.as_ref().unwrap().id.clone();
         let _ = handle(
             &mut state,
-            ConnectionMessage::DriveAuthorizationReady(old_id.clone()),
+            ConnectionMessage::CloudOAuthReady(old_id.clone()),
         );
         let _ = handle(
             &mut state,
-            ConnectionMessage::DriveConnectCompleted {
+            ConnectionMessage::CloudOAuthCompleted {
                 id: old_id,
                 persistence_approved: false,
                 result: Err("connections-drive-auth-failed"),
             },
         );
-        assert!(!active_drive_attempt(&state, &id).unwrap().is_finishing());
+        assert!(!active_oauth_attempt(&state, &id).unwrap().is_finishing());
         assert!(drive_form(&state).error_message.is_none());
         assert!(state.notifications.is_empty());
-        let _ = handle(
-            &mut state,
-            ConnectionMessage::DriveAuthorizationReady(id.clone()),
-        );
-        assert!(active_drive_attempt(&state, &id).unwrap().is_finishing());
+        let _ = handle(&mut state, ConnectionMessage::CloudOAuthReady(id.clone()));
+        assert!(active_oauth_attempt(&state, &id).unwrap().is_finishing());
         set_cloud_provider(&mut state, CloudProvider::S3);
         let path = "/__iris_remote__/google-drive:0123456789abcdef0123456789abcdef".to_owned();
         let shared_path = "/__iris_remote__/google-drive-shared:0123456789abcdef0123456789abcdef";
@@ -1284,7 +1438,7 @@ mod tests {
         });
         let _ = handle(
             &mut state,
-            ConnectionMessage::DriveConnectCompleted {
+            ConnectionMessage::CloudOAuthCompleted {
                 id,
                 persistence_approved: true,
                 result: Ok(locations.to_vec()),
