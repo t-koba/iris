@@ -64,9 +64,21 @@ impl OAuthSecretStore<GoogleDriveSecret> for FakeStore {
     }
 }
 
+type RefreshReply = (&'static str, Result<OAuthTokens, OAuthError>);
+
+#[derive(Clone, Default)]
 struct FakeRefresh {
-    replies: Mutex<VecDeque<(&'static str, Result<OAuthTokens, OAuthError>)>>,
+    replies: Arc<Mutex<VecDeque<RefreshReply>>>,
     gate: Option<Arc<(Notify, Notify)>>,
+}
+
+impl FakeRefresh {
+    fn with_replies(replies: impl Into<VecDeque<RefreshReply>>) -> Self {
+        Self {
+            replies: Arc::new(Mutex::new(replies.into())),
+            gate: None,
+        }
+    }
 }
 
 impl DriveRefresh for FakeRefresh {
@@ -231,11 +243,11 @@ async fn concurrent_requests_share_a_refresh_and_persist_rotation_with_the_same_
     let provider = Arc::new(provider(
         &runtime,
         FakeRefresh {
-            replies: Mutex::new(VecDeque::from([
+            gate: Some(gate.clone()),
+            ..FakeRefresh::with_replies([
                 (REFRESH, Ok(fake_tokens(Some(ROTATED), SCOPE))),
                 (ROTATED, Ok(fake_tokens(None, SCOPE))),
-            ])),
-            gate: Some(gate.clone()),
+            ])
         },
     ));
     let first = tokio::spawn({
@@ -295,17 +307,14 @@ async fn provider_fails_closed_on_scope_and_credential_errors() {
     let (_temp, runtime, store) = test_runtime();
     let provider = provider(
         &runtime,
-        FakeRefresh {
-            replies: Mutex::new(VecDeque::from([
-                (REFRESH, Err(OAuthError::TokenTimeout)),
-                (
-                    REFRESH,
-                    Ok(fake_tokens(Some(ROTATED), DriveScope::FullDrive)),
-                ),
-                (REFRESH, Ok(fake_tokens(Some(ROTATED), SCOPE))),
-            ])),
-            gate: None,
-        },
+        FakeRefresh::with_replies([
+            (REFRESH, Err(OAuthError::TokenTimeout)),
+            (
+                REFRESH,
+                Ok(fake_tokens(Some(ROTATED), DriveScope::FullDrive)),
+            ),
+            (REFRESH, Ok(fake_tokens(Some(ROTATED), SCOPE))),
+        ]),
     );
     assert_eq!(
         provider.access_token().await,
@@ -369,11 +378,8 @@ async fn connect_named_with_scope(
             CLIENT.into(),
             scope,
             tokens,
-            FakeRefresh {
-                replies: Mutex::default(),
-                gate: None,
-            },
-            validate,
+            FakeRefresh::default(),
+            async |adapter, _| validate(adapter).await,
         )
         .await
 }
@@ -564,10 +570,7 @@ async fn disconnect_revokes_cached_access_from_a_retained_drive_provider() {
     seed_secret(&store, SCOPE.as_str());
     let provider = provider(
         &runtime,
-        FakeRefresh {
-            replies: Mutex::new(VecDeque::from([(REFRESH, Ok(fake_tokens(None, SCOPE)))])),
-            gate: None,
-        },
+        FakeRefresh::with_replies([(REFRESH, Ok(fake_tokens(None, SCOPE)))]),
     );
     let root = register_provider(&runtime, &provider);
     assert_eq!(provider.access_token().await, Ok(ACCESS.into()));
@@ -593,10 +596,7 @@ async fn restoring_the_same_grant_keeps_the_existing_provider_active() {
     seed_secret(&store, SCOPE.as_str());
     let provider = provider(
         &runtime,
-        FakeRefresh {
-            replies: Mutex::new(VecDeque::from([(REFRESH, Ok(fake_tokens(None, SCOPE)))])),
-            gate: None,
-        },
+        FakeRefresh::with_replies([(REFRESH, Ok(fake_tokens(None, SCOPE)))]),
     );
     register_provider(&runtime, &provider);
     assert_eq!(provider.access_token().await, Ok(ACCESS.into()));
@@ -624,10 +624,7 @@ async fn rejected_grant_replacement_revokes_the_old_cached_provider() {
     seed_secret(&store, SCOPE.as_str());
     let provider = provider(
         &runtime,
-        FakeRefresh {
-            replies: Mutex::new(VecDeque::from([(REFRESH, Ok(fake_tokens(None, SCOPE)))])),
-            gate: None,
-        },
+        FakeRefresh::with_replies([(REFRESH, Ok(fake_tokens(None, SCOPE)))]),
     );
     register_provider(&runtime, &provider);
     assert_eq!(provider.access_token().await, Ok(ACCESS.into()));
@@ -652,11 +649,8 @@ async fn refresh_racing_with_revocation_neither_returns_nor_persists_a_token() {
     let provider = provider(
         &runtime,
         FakeRefresh {
-            replies: Mutex::new(VecDeque::from([(
-                REFRESH,
-                Ok(fake_tokens(Some(ROTATED), SCOPE)),
-            )])),
             gate: Some(gate.clone()),
+            ..FakeRefresh::with_replies([(REFRESH, Ok(fake_tokens(Some(ROTATED), SCOPE)))])
         },
     );
     let revoker = provider.revoker();
@@ -736,8 +730,86 @@ async fn connect_persists_only_public_settings_and_disconnect_deletes_its_secret
     .unwrap();
 }
 
+fn assert_unpersisted(runtime: &AppRuntime, store: &FakeStore) {
+    assert_eq!(store.writes.load(Ordering::Relaxed), 0);
+    assert!(store.values.lock().unwrap().is_empty());
+    assert!(!runtime.cloud_accounts_path.exists());
+    assert!(runtime.registered_backends.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
-async fn connect_rejects_invalid_or_unverified_grants_before_any_writes() {
+async fn connect_refreshes_pending_access_and_saves_rotation_only_after_root_validation() {
+    const INITIAL: &str = "test-initial-access";
+    for expired in [false, true] {
+        for root_is_valid in [false, true] {
+            let (_temp, runtime, store) = test_runtime();
+            let mut tokens = fake_tokens(Some(REFRESH), SCOPE);
+            tokens.access_token = INITIAL.into();
+            if expired {
+                tokens.expires_at = SystemTime::UNIX_EPOCH;
+            }
+            let result = runtime
+                .connect_google_drive_with(
+                    "Drive".into(),
+                    CLIENT.into(),
+                    SCOPE,
+                    tokens,
+                    FakeRefresh::with_replies([(REFRESH, Ok(fake_tokens(Some(ROTATED), SCOPE)))]),
+                    async |_, pending| {
+                        assert_unpersisted(&runtime, &store);
+                        if !expired {
+                            assert_eq!(pending.access_token().await, Ok(INITIAL.into()));
+                            // Cross the refresh deadline after building the validation adapter.
+                            pending
+                                .tokens
+                                .lock()
+                                .await
+                                .as_mut()
+                                .unwrap()
+                                .access
+                                .as_mut()
+                                .unwrap()
+                                .refresh_at = SystemTime::UNIX_EPOCH;
+                        }
+                        // Exercise the validation provider without sending an HTTP request.
+                        assert_eq!(pending.access_token().await, Ok(ACCESS.into()));
+                        assert_unpersisted(&runtime, &store);
+                        if root_is_valid {
+                            Ok(())
+                        } else {
+                            Err("synthetic invalid root".into())
+                        }
+                    },
+                )
+                .await;
+            if root_is_valid {
+                let locations = result.unwrap();
+                let [location] = locations.as_slice() else {
+                    panic!("expected only My Drive");
+                };
+                let root = Path::new(&location.path);
+                let id = cloud_backend_id_for_root(root).unwrap();
+                assert_eq!(store.writes.load(Ordering::Relaxed), 1);
+                assert_eq!(
+                    store.load(&id.0).unwrap().into_parts(),
+                    (ROTATED.into(), SCOPE.as_str().into())
+                );
+                assert_eq!(runtime.resolve_backend(root).backend_id, id);
+                assert_eq!(runtime.load_cloud_accounts().unwrap().len(), 1);
+                let public = std::fs::read_to_string(&runtime.cloud_accounts_path).unwrap();
+                for secret in [INITIAL, ACCESS, REFRESH, ROTATED] {
+                    assert!(!public.contains(secret));
+                }
+            } else {
+                assert_eq!(result.unwrap_err(), "synthetic invalid root");
+                assert_unpersisted(&runtime, &store);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn connect_rejects_invalid_or_mismatched_grants_before_any_writes() {
     let (_temp, runtime, store) = test_runtime();
     for (tokens, expected) in [
         (
@@ -758,17 +830,31 @@ async fn connect_rejects_invalid_or_unverified_grants_before_any_writes() {
             expected
         );
     }
-    assert_eq!(
-        connect(&runtime, fake_tokens(Some(REFRESH), SCOPE), async |_| Err(
-            "validation rejected".into()
-        ))
+
+    let mut tokens = fake_tokens(Some(REFRESH), SCOPE);
+    tokens.expires_at = SystemTime::UNIX_EPOCH;
+    let error = runtime
+        .connect_google_drive_with(
+            "Drive".into(),
+            CLIENT.into(),
+            SCOPE,
+            tokens,
+            FakeRefresh::with_replies([(
+                REFRESH,
+                Ok(fake_tokens(Some(ROTATED), DriveScope::FullDrive)),
+            )]),
+            async |_, pending| {
+                pending
+                    .access_token()
+                    .await
+                    .map(drop)
+                    .map_err(|error| error.to_string())
+            },
+        )
         .await
-        .unwrap_err(),
-        "validation rejected"
-    );
-    assert_eq!(store.writes.load(Ordering::Relaxed), 0);
-    assert!(!runtime.cloud_accounts_path.exists());
-    assert!(runtime.registered_backends.lock().unwrap().is_empty());
+        .unwrap_err();
+    assert_eq!(error, DriveError::TokenUnavailable.to_string());
+    assert_unpersisted(&runtime, &store);
 }
 
 #[tokio::test]
@@ -827,11 +913,8 @@ async fn a_late_rotation_cannot_resurrect_a_disconnected_secret() {
     let provider = provider(
         &runtime,
         FakeRefresh {
-            replies: Mutex::new(VecDeque::from([(
-                REFRESH,
-                Ok(fake_tokens(Some(ROTATED), SCOPE)),
-            )])),
             gate: Some(gate.clone()),
+            ..FakeRefresh::with_replies([(REFRESH, Ok(fake_tokens(Some(ROTATED), SCOPE)))])
         },
     );
     let request = tokio::spawn(async move { provider.access_token().await });

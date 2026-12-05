@@ -125,15 +125,15 @@ async fn sharepoint_rejects_missing_refresh_or_invalid_drive_before_root_discove
     let store = Arc::new(FakeStore::default());
     let runtime = runtime_in(temp.path(), store.clone());
     assert!(matches!(
-        PendingGraphTokens::new(tokens(None)),
-        Err(GraphError::TokenUnavailable)
+        PendingTokens::new(tokens(None)),
+        Err(TokenError::Unavailable)
     ));
     let error = runtime
         .connect_sharepoint_with(
             "Team".into(),
             CLIENT.into(),
             (SITE.into(), library("invalid/drive")),
-            PendingGraphTokens::new(tokens(Some(REFRESH))).unwrap(),
+            PendingTokens::new(tokens(Some(REFRESH))).unwrap(),
             FakeRefresh(REFRESH, || {
                 panic!("invalid connection inputs must not refresh")
             }),
@@ -167,15 +167,15 @@ async fn sharepoint_picker_keeps_rotation_in_memory_until_selected_root_is_valid
         let runtime = runtime_in(temp.path(), store.clone());
         // Use the same access provider the picker Graph client uses for discovery. Neither
         // the first request nor a later one that omits rotation can write credentials.
-        let access = PendingGraphAccess::new(
+        let access = PendingAccess::new(
             FakeRefresh(REFRESH, || Ok(tokens(Some(ROTATED)).into())),
-            PendingGraphTokens::new(expired_tokens()).unwrap(),
+            PendingTokens::new(expired_tokens()).unwrap(),
         );
         assert_eq!(access.access_token().await.unwrap(), ACCESS);
         assert_unpersisted(&runtime, &store);
         let mut pending_tokens = access.take_tokens().await.unwrap();
         pending_tokens.access = None;
-        let access = PendingGraphAccess::new(
+        let access = PendingAccess::new(
             FakeRefresh(ROTATED, || Ok(tokens(None).into())),
             pending_tokens,
         );
@@ -232,7 +232,7 @@ async fn sharepoint_refreshes_stale_access_and_keeps_refresh_token_when_rotation
         now - StdDuration::from_secs(60),
     )
     .unwrap();
-    let mut cached = PendingGraphTokens {
+    let mut cached = PendingTokens {
         access: Some(access),
         refresh: REFRESH.into(),
     };
@@ -274,7 +274,7 @@ async fn sharepoint_refresh_failure_or_invalid_response_does_not_reach_root_or_p
                 "Team".into(),
                 CLIENT.into(),
                 (SITE.into(), library(DRIVE)),
-                PendingGraphTokens::new(expired_tokens()).unwrap(),
+                PendingTokens::new(expired_tokens()).unwrap(),
                 FakeRefresh(REFRESH, refresh),
                 async |_| panic!("failed refresh must not reach root discovery"),
             )
@@ -295,7 +295,7 @@ async fn sharepoint_connect_restore_and_replace_use_the_saved_drive_and_only_pub
             "Team".into(),
             CLIENT.into(),
             (SITE.into(), library(DRIVE)),
-            PendingGraphTokens::new(tokens(Some(REFRESH))).unwrap(),
+            PendingTokens::new(tokens(Some(REFRESH))).unwrap(),
             FakeRefresh(REFRESH, || panic!("fresh access must not refresh")),
             async |adapter| {
                 assert_eq!(selected_drive(adapter), DRIVE);

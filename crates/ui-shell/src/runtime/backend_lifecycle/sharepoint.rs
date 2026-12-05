@@ -72,7 +72,7 @@ impl RefreshSession for SharePointOAuth {
 /// only be used for discovery or moved into the selected-library connection.
 pub struct SharePointPickerSession {
     client_id: String,
-    access: PendingGraphAccess<SharePointOAuth>,
+    access: PendingAccess<SharePointOAuth>,
     graph: GraphClient,
 }
 
@@ -88,7 +88,7 @@ impl SharePointPickerSession {
         oauth: SharePointOAuth,
         tokens: OAuthTokens,
     ) -> Result<Self, GraphError> {
-        let access = PendingGraphAccess::new(oauth, PendingGraphTokens::new(tokens)?);
+        let access = PendingAccess::new(oauth, PendingTokens::new(tokens)?);
         let graph = GraphClient::with_token_provider(access.clone(), GraphLimits::default())?;
         Ok(Self {
             client_id,
@@ -219,14 +219,14 @@ impl AppRuntime {
         display_name: String,
         client_id: String,
         (site_id, library): (String, DocumentLibrary),
-        mut tokens: PendingGraphTokens,
+        mut tokens: PendingTokens,
         oauth: impl RefreshSession<Secret = SharePointSecret>,
         discover_root: impl AsyncFnOnce(&OneDriveAdapter) -> Result<StableId, String>,
     ) -> Result<Vec<CloudSidebarLocation>, String> {
         let access = tokens
             .ensure_fresh(&oauth)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| GraphError::from(error).to_string())?;
 
         let backend_id = oauth_backend_id(SHAREPOINT_PREFIX)?;
         let root_stable_id = {

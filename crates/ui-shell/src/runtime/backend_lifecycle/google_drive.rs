@@ -47,6 +47,7 @@ impl DriveRefresh for DriveOAuth {
     }
 }
 
+#[derive(Clone)]
 struct DriveRefreshSession<R> {
     refresher: R,
     grant: DriveScope,
@@ -72,11 +73,17 @@ impl<R: DriveRefresh> RefreshSession for DriveRefreshSession<R> {
         if tokens.scope != self.grant {
             return Err(TokenError::Unavailable);
         }
-        Ok(RefreshedTokens {
+        Ok(tokens.into())
+    }
+}
+
+impl From<OAuthTokens> for RefreshedTokens {
+    fn from(tokens: OAuthTokens) -> Self {
+        Self {
             access_token: tokens.access_token,
             refresh_token: tokens.refresh_token,
             expires_at: tokens.expires_at,
-        })
+        }
     }
 }
 
@@ -98,7 +105,15 @@ impl From<TokenError> for DriveError {
     }
 }
 
+type DrivePendingAccess<R> = PendingAccess<DriveRefreshSession<R>>;
 type DriveTokenProvider<R> = TokenProvider<DriveRefreshSession<R>>;
+
+#[async_trait::async_trait]
+impl<R: DriveRefresh> AccessTokenProvider for DrivePendingAccess<R> {
+    async fn access_token(&self) -> Result<String, DriveError> {
+        self.token().await.map_err(Into::into)
+    }
+}
 
 #[async_trait::async_trait]
 impl<R: DriveRefresh> AccessTokenProvider for DriveTokenProvider<R> {
@@ -177,7 +192,7 @@ impl AppRuntime {
             selected_scope,
             tokens,
             refresher,
-            async |adapter| {
+            async |adapter, _| {
                 adapter
                     .connect()
                     .await
@@ -188,24 +203,29 @@ impl AppRuntime {
         .await
     }
 
-    async fn connect_google_drive_with(
+    async fn connect_google_drive_with<R: DriveRefresh + Clone>(
         self: &Arc<Self>,
         display_name: String,
         client_id: String,
         selected_scope: DriveScope,
         tokens: OAuthTokens,
-        refresher: impl DriveRefresh,
-        validate: impl AsyncFnOnce(&GoogleDriveAdapter) -> Result<(), String>,
+        refresher: R,
+        validate: impl AsyncFnOnce(&GoogleDriveAdapter, &DrivePendingAccess<R>) -> Result<(), String>,
     ) -> Result<Vec<CloudSidebarLocation>, String> {
         if tokens.scope != selected_scope {
             return Err("Google Drive grant does not match the selected scope".into());
         }
-        let refresh_token = tokens
-            .refresh_token
-            .filter(|token| usable_token(token))
-            .ok_or("Google Drive authorization did not provide a usable refresh token")?;
-        let access = CachedAccess::new(tokens.access_token, tokens.expires_at)
-            .map_err(|error| DriveError::from(error).to_string())?;
+        let tokens = PendingTokens::new(tokens).map_err(|error| match error {
+            TokenError::Unavailable => {
+                "Google Drive authorization did not provide a usable refresh token".into()
+            }
+            error => DriveError::from(error).to_string(),
+        })?;
+        let session = DriveRefreshSession {
+            refresher,
+            grant: selected_scope,
+        };
+        let pending = PendingAccess::new(session.clone(), tokens);
         let backend_id = oauth_backend_id(GOOGLE_DRIVE_PREFIX)?;
         let account = DriveAccount {
             backend_id: backend_id.0.clone(),
@@ -213,15 +233,19 @@ impl AppRuntime {
             client_id,
             scope_uri: selected_scope.as_str().into(),
         };
-        let validation_client =
-            DriveClient::new(&access.token).map_err(|error| error.to_string())?;
-        validate(&GoogleDriveAdapter::new(
-            validation_client,
-            backend_id.clone(),
-        ))
-        .await?;
+        {
+            let client = DriveClient::with_token_provider(pending.clone(), DriveLimits::default())
+                .map_err(|error| error.to_string())?;
+            let validation_adapter = GoogleDriveAdapter::new(client, backend_id.clone());
+            validate(&validation_adapter, &pending).await?;
+        }
+        let tokens = pending
+            .take_tokens()
+            .await
+            .ok_or_else(|| DriveError::TokenUnavailable.to_string())?;
+        let secret = session.secret(tokens.refresh);
         let (adapter, revoker) = self
-            .google_drive_adapter(backend_id.clone(), selected_scope, refresher, Some(access))
+            .google_drive_adapter(backend_id.clone(), session, tokens.access)
             .map_err(|error| error.to_string())?;
         let backends = DriveBackends::new(
             adapter,
@@ -230,7 +254,6 @@ impl AppRuntime {
             selected_scope,
         )
         .map_err(|error| error.to_string())?;
-        let secret = GoogleDriveSecret::new(refresh_token, account.scope_uri.clone());
 
         self.mutate_cloud_accounts(move |runtime| {
             runtime.persist_oauth_account(
@@ -299,8 +322,11 @@ impl AppRuntime {
             None
         };
         let refresher = DriveOAuth::new(&account.client_id).map_err(|error| oauth_error(&error))?;
-        let (adapter, revoker) =
-            self.google_drive_adapter(backend_id.clone(), grant, refresher, None)?;
+        let (adapter, revoker) = self.google_drive_adapter(
+            backend_id.clone(),
+            DriveRefreshSession { refresher, grant },
+            None,
+        )?;
         Ok((
             DriveBackends::new(adapter, revoker, shared_id, grant)?,
             grant,
@@ -354,12 +380,11 @@ impl AppRuntime {
     fn google_drive_adapter(
         &self,
         backend_id: BackendId,
-        grant: DriveScope,
-        refresher: impl DriveRefresh,
+        session: DriveRefreshSession<impl DriveRefresh>,
         access: Option<CachedAccess>,
     ) -> Result<(GoogleDriveAdapter, TokenRevoker), DriveError> {
         let provider = DriveTokenProvider::new(
-            DriveRefreshSession { refresher, grant },
+            session,
             Arc::clone(&self.drive_secrets),
             self.cloud_accounts_path.clone(),
             backend_id.0.clone(),

@@ -122,17 +122,18 @@ impl CachedAccess {
     }
 }
 
-pub(super) struct PendingGraphTokens {
+pub(super) struct PendingTokens {
     pub(super) access: Option<CachedAccess>,
     pub(super) refresh: String,
 }
 
-impl PendingGraphTokens {
-    pub(super) fn new(tokens: OAuthTokens) -> Result<Self, GraphError> {
+impl PendingTokens {
+    pub(super) fn new(tokens: impl Into<RefreshedTokens>) -> Result<Self, TokenError> {
+        let tokens = tokens.into();
         let refresh = tokens
             .refresh_token
             .filter(|token| usable_token(token))
-            .ok_or(GraphError::TokenUnavailable)?;
+            .ok_or(TokenError::Unavailable)?;
         let now = SystemTime::now();
         let access = (tokens.expires_at > now)
             .then(|| CachedAccess::new_at(tokens.access_token, tokens.expires_at, now))
@@ -143,7 +144,7 @@ impl PendingGraphTokens {
     pub(super) async fn ensure_fresh(
         &mut self,
         oauth: &impl RefreshSession,
-    ) -> Result<&CachedAccess, GraphError> {
+    ) -> Result<&CachedAccess, TokenError> {
         if !self
             .access
             .as_ref()
@@ -153,25 +154,25 @@ impl PendingGraphTokens {
             let access = CachedAccess::new(tokens.access_token, tokens.expires_at)?;
             if let Some(refresh) = tokens.refresh_token {
                 if !usable_token(&refresh) {
-                    return Err(GraphError::TokenUnavailable);
+                    return Err(TokenError::Unavailable);
                 }
                 self.refresh = refresh;
             }
             self.access = Some(access);
         }
-        self.access.as_ref().ok_or(GraphError::TokenUnavailable)
+        self.access.as_ref().ok_or(TokenError::Unavailable)
     }
 }
 
-/// Supplies Graph access during discovery without touching a credential store.
+/// Supplies access during discovery or validation without touching a credential store.
 #[derive(Clone)]
-pub(super) struct PendingGraphAccess<R> {
+pub(super) struct PendingAccess<R> {
     oauth: R,
-    pub(super) tokens: Arc<tokio::sync::Mutex<Option<PendingGraphTokens>>>,
+    pub(super) tokens: Arc<tokio::sync::Mutex<Option<PendingTokens>>>,
 }
 
-impl<R> PendingGraphAccess<R> {
-    pub(super) fn new(oauth: R, tokens: PendingGraphTokens) -> Self {
+impl<R> PendingAccess<R> {
+    pub(super) fn new(oauth: R, tokens: PendingTokens) -> Self {
         Self {
             oauth,
             tokens: Arc::new(tokio::sync::Mutex::new(Some(tokens))),
@@ -185,17 +186,23 @@ impl<R> PendingGraphAccess<R> {
         self.oauth.clone()
     }
 
-    pub(super) async fn take_tokens(&self) -> Option<PendingGraphTokens> {
+    pub(super) async fn take_tokens(&self) -> Option<PendingTokens> {
         self.tokens.lock().await.take()
     }
 }
 
-#[async_trait::async_trait]
-impl<R: RefreshSession> AccessTokenProvider for PendingGraphAccess<R> {
-    async fn access_token(&self) -> Result<String, GraphError> {
+impl<R: RefreshSession> PendingAccess<R> {
+    pub(super) async fn token(&self) -> Result<String, TokenError> {
         let mut tokens = self.tokens.lock().await;
-        let tokens = tokens.as_mut().ok_or(GraphError::TokenUnavailable)?;
+        let tokens = tokens.as_mut().ok_or(TokenError::Unavailable)?;
         Ok(tokens.ensure_fresh(&self.oauth).await?.token.clone())
+    }
+}
+
+#[async_trait::async_trait]
+impl<R: RefreshSession> AccessTokenProvider for PendingAccess<R> {
+    async fn access_token(&self) -> Result<String, GraphError> {
+        self.token().await.map_err(Into::into)
     }
 }
 

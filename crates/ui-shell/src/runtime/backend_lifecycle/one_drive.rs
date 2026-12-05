@@ -102,19 +102,16 @@ impl AppRuntime {
         client_id: String,
         tokens: OAuthTokens,
         oauth: R,
-        discover_root: impl AsyncFnOnce(
-            &OneDriveAdapter,
-            &PendingGraphAccess<R>,
-        ) -> Result<StableId, String>,
+        discover_root: impl AsyncFnOnce(&OneDriveAdapter, &PendingAccess<R>) -> Result<StableId, String>,
     ) -> Result<Vec<CloudSidebarLocation>, String> {
-        let tokens = PendingGraphTokens::new(tokens).map_err(|error| match error {
-            GraphError::TokenUnavailable => {
+        let tokens = PendingTokens::new(tokens).map_err(|error| match error {
+            TokenError::Unavailable => {
                 "OneDrive authorization did not provide a usable refresh token".into()
             }
-            error => error.to_string(),
+            error => GraphError::from(error).to_string(),
         })?;
         let backend_id = oauth_backend_id(ONE_DRIVE_PREFIX)?;
-        let pending = PendingGraphAccess::new(oauth.clone(), tokens);
+        let pending = PendingAccess::new(oauth.clone(), tokens);
         let root_stable_id = {
             let client = GraphClient::with_token_provider(pending.clone(), GraphLimits::default())
                 .map_err(|error| error.to_string())?;
