@@ -1050,6 +1050,8 @@ impl Fixture {
         directory
     }
 
+    // Drive-specific transfer hooks require the concrete production adapter; keep this
+    // synthetic source generic when the tests are about Drive-destination rollback.
     fn register_remote_source_backend(&self, mut source: ObjectRef) -> (ObjectRef, BackendId) {
         let backend_id = BackendId(TEST_REMOTE_SOURCE_BACKEND.into());
         let root_id = StableId("root".into());
@@ -1125,6 +1127,7 @@ async fn directory_copy_rolls_back_new_drive_children_after_later_overwrite_fail
         ("a-new.bin", b"new child"),
         ("b-overwrite.bin", b"replacement"),
     ]);
+    let (source, _) = fixture.register_remote_source_backend(source);
     {
         let mut drive = lock(&fixture.drive.0);
         drive.target.object.display_path = "b-overwrite.bin".into();
@@ -1170,6 +1173,7 @@ async fn directory_copy_rolls_back_new_drive_children_after_later_overwrite_fail
 async fn directory_copy_preserves_empty_created_drive_folder_during_rollback() {
     let fixture = Fixture::new();
     let source = fixture.ordered_source_directory(&[("a-fail.bin", AFTER)]);
+    let (source, _) = fixture.register_remote_source_backend(source);
     let destination = virtual_root_path(&fixture.target.key.backend_id).join("new-folder");
     lock(&fixture.drive.0).write_fault = WriteFault::CreateFails;
     let job_id = JobId(9_101_001);
@@ -1220,6 +1224,7 @@ async fn directory_copy_preserves_late_child_added_after_empty_rollback_probe() 
 
     let fixture = Fixture::new();
     let source = fixture.ordered_source_directory(&[("a-owned.bin", AFTER), ("b-gone.bin", AFTER)]);
+    let (source, _) = fixture.register_remote_source_backend(source);
     let destination = virtual_root_path(&fixture.target.key.backend_id).join("new-folder");
     let job_id = JobId(9_101_011);
     fixture
@@ -1293,6 +1298,7 @@ async fn directory_copy_does_not_trash_concurrent_skipped_child_after_later_fail
     let root = virtual_root_path(&fixture.target.key.backend_id);
     let destination = root.join("new-folder");
     let source = fixture.ordered_source_directory(&[("a-raced.bin", AFTER), ("b-fail.bin", AFTER)]);
+    let (source, _) = fixture.register_remote_source_backend(source);
     let mut raced = fixture.target.clone();
     raced.key.stable_id = StableId("concurrent-id".into());
     raced.display_path = "new-folder/a-raced.bin".into();
@@ -1381,6 +1387,7 @@ async fn directory_copy_does_not_trash_concurrent_skipped_child_after_later_fail
 async fn directory_copy_reports_an_unidentified_create_without_trashing_it() {
     let fixture = Fixture::new();
     let source = fixture.ordered_source_directory(&[("unidentified.bin", AFTER)]);
+    let (source, _) = fixture.register_remote_source_backend(source);
     let destination = virtual_root_path(&fixture.target.key.backend_id);
     lock(&fixture.drive.0).write_fault = WriteFault::CreateWithoutId;
     let job_id = JobId(9_101_003);
