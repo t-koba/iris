@@ -69,6 +69,7 @@ impl Mock {
                 connect_timeout: DEADLINE,
                 read_idle_timeout: DEADLINE,
                 max_json_bytes,
+                upload_chunk_bytes: FRAGMENT_ALIGNMENT,
             },
             Url::parse(&format!("{}/v1.0/", self.origin())).unwrap(),
         )
@@ -87,6 +88,13 @@ impl Mock {
                         assert!(request.len() < 8192, "oversized mock request");
                         request.push(socket.read_u8().await.unwrap());
                     }
+                    let len =
+                        header_value(std::str::from_utf8(&request).unwrap(), "content-length")
+                            .map_or(0, |n| n.parse().unwrap());
+                    assert!(len <= FRAGMENT_ALIGNMENT, "oversized mock request body");
+                    let offset = request.len();
+                    request.resize(offset + len, 0);
+                    socket.read_exact(&mut request[offset..]).await.unwrap();
                     requests.push(String::from_utf8(request).unwrap());
                     socket.write_all(reply.as_bytes()).await.unwrap();
                 }
@@ -139,6 +147,7 @@ fn header_value<'a>(request: &'a str, name: &str) -> Option<&'a str> {
     request
         .lines()
         .skip(1)
+        .take_while(|line| !line.is_empty())
         .filter_map(|line| line.split_once(':'))
         .find(|(key, _)| key.eq_ignore_ascii_case(name))
         .map(|(_, value)| value.trim())
@@ -182,7 +191,7 @@ async fn revoked_token_provider_denies_dispatch_after_token_retrieval() {
     );
 }
 
-struct RevokedAfterGraphRequest(AtomicUsize);
+struct RevokedAfterGraphRequest(Arc<AtomicUsize>);
 
 #[async_trait]
 impl AccessTokenProvider for RevokedAfterGraphRequest {
@@ -203,7 +212,7 @@ impl AccessTokenProvider for RevokedAfterGraphRequest {
 async fn revocation_after_graph_redirect_prevents_preauthenticated_download() {
     let graph = Mock::bind().await;
     let client = GraphClient::build(
-        RevokedAfterGraphRequest(AtomicUsize::new(0)),
+        RevokedAfterGraphRequest(Arc::default()),
         GraphLimits::default(),
         Url::parse(&format!("{}/v1.0/", graph.origin())).unwrap(),
     )
@@ -621,32 +630,29 @@ async fn bounds_json_validates_items_and_redacts_graph_and_download_errors() {
 }
 
 #[tokio::test]
-async fn is_read_only_and_rejects_streaming_writes_without_reading_the_source() {
+async fn reports_supported_capabilities_and_rejects_unknown_length_without_reading() {
     let graph = Mock::bind().await;
     let tokens = Tokens::default();
     let adapter = graph.adapter(&tokens, 4096);
     let caps = adapter.capabilities();
     assert!(caps.can_range_read);
-    assert!(
-        !(caps.can_range_write
-            || caps.can_rename
-            || caps.can_clone
-            || caps.can_server_side_copy
-            || caps.can_permanently_delete
-            || caps.can_trash)
-    );
+    assert!(caps.can_rename && caps.can_permanently_delete && caps.can_trash);
+    assert!(!(caps.can_range_write || caps.can_clone || caps.can_server_side_copy));
     let (_writer, reader) = tokio::io::duplex(8);
     let result = timeout(
         DEADLINE,
         adapter.write_from_reader(
             &object("disk!file"),
             Box::pin(reader),
-            Some(1),
+            None,
             ConflictResolution::Overwrite,
         ),
     )
     .await
-    .expect("read-only backend must not consume the source");
+    .expect("unknown-length write must not consume the source");
     assert!(matches!(result, Err(BackendError::Unsupported { .. })));
     assert_eq!(tokens.calls(), 0);
 }
+
+#[path = "write_tests.rs"]
+mod write_tests;

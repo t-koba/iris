@@ -1,4 +1,8 @@
-use super::{validate_id, GraphClient, GraphError};
+use super::{
+    mutation::{validate_name, validate_remote_id},
+    upload::{UploadKind, UploadTarget},
+    validate_id, DriveItem, GraphClient, GraphError,
+};
 use async_trait::async_trait;
 use iris_core_domain::{
     backend_adapter::BackendAdapter,
@@ -8,27 +12,39 @@ use iris_core_domain::{
         list::{EntryNameOnly, ListCursor, ListPage, ListedEntry},
         metadata::{MetadataLevel, MetadataResult},
         object::{BackendId, ObjectKey, ObjectRef, StableId},
-        operation::{OperationTicket, WriteOutcome},
-        options::{ConflictResolution, CopyOptions, DeleteMode, MoveOptions},
+        operation::{
+            ExactMove, MoveEndpoint, OperationKind, OperationTicket, TicketId, WriteOutcome,
+        },
+        options::{ConflictResolution, CopyOptions, DeleteMode, ExactMoveOptions, MoveOptions},
         progress::ByteRange,
         read_handle::ReadHandle,
         session::BackendSession,
     },
 };
 use reqwest::StatusCode;
-use std::{pin::Pin, time::SystemTime};
+use std::{
+    io::Cursor,
+    pin::Pin,
+    sync::atomic::{AtomicU64, Ordering},
+    time::SystemTime,
+};
 use tokio::io::AsyncRead;
 
-/// Read-only adapter for the default drive. Object references address item IDs, not paths.
+/// Adapter for the default drive. Object references address item IDs, not paths.
 /// Use a distinct backend ID for each connection.
 pub struct OneDriveAdapter {
     client: GraphClient,
     backend_id: BackendId,
+    next_ticket: AtomicU64,
 }
 
 impl OneDriveAdapter {
     pub fn new(client: GraphClient, backend_id: BackendId) -> Self {
-        Self { client, backend_id }
+        Self {
+            client,
+            backend_id,
+            next_ticket: AtomicU64::new(1),
+        }
     }
 
     /// Discovers the default drive's root and returns its stable item ID.
@@ -54,14 +70,101 @@ impl OneDriveAdapter {
         }
     }
 
-    fn object_id<'a>(&self, object: &'a ObjectRef) -> Result<&'a str, BackendError> {
+    fn check_backend(&self, object: &ObjectRef) -> Result<(), BackendError> {
         object.ensure_operable()?;
-        let id = &object.key.stable_id.0;
         if object.key.backend_id != self.backend_id {
             return Err(GraphError::InvalidItem.into());
         }
+        Ok(())
+    }
+
+    fn object_id<'a>(&self, object: &'a ObjectRef) -> Result<&'a str, BackendError> {
+        self.check_backend(object)?;
+        let id = &object.key.stable_id.0;
         validate_id(id)?;
         Ok(id)
+    }
+
+    async fn exact_child(
+        &self,
+        object: &ObjectRef,
+        parent: &str,
+        name: &str,
+        operation: &'static str,
+    ) -> Result<DriveItem, BackendError> {
+        let id = self.object_id(object)?;
+        validate_remote_id(id)?;
+        validate_name(name)?;
+        let item = self
+            .client
+            .mutation_metadata(id)
+            .await
+            .map_err(|error| object_error(error, object, operation))?;
+        if item.parent_id() != Some(parent) || item.name != name {
+            return Err(conflict(object));
+        }
+        item.validate_child(parent, Some(name))?;
+        Ok(item)
+    }
+
+    async fn rename_candidate(
+        &self,
+        parent: &str,
+        source_id: &str,
+        requested: &str,
+        context: &ObjectRef,
+    ) -> Result<String, BackendError> {
+        // Establish destination sibling names from complete paginated children
+        // listings. The validated continuation mechanism rejects forged or
+        // rerouted pages; duplicate IDs and repeated links are corrupt listings.
+        // Comparison is case-insensitive because Graph treats names that way, but
+        // the racing PATCH stays authoritative: any post-preflight conflict stays
+        // a conflict and never overwrites.
+        let mut occupied = std::collections::HashSet::new();
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut seen_links = std::collections::HashSet::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = self
+                .client
+                .children(parent, cursor.as_deref())
+                .await
+                .map_err(|error| object_error(error, context, "move"))?;
+            for item in page.items {
+                validate_remote_id(&item.id)?;
+                validate_name(&item.name)?;
+                if !seen_ids.insert(item.id.clone()) {
+                    return Err(GraphError::InvalidItem.into());
+                }
+                if item.id == source_id {
+                    continue;
+                }
+                occupied.insert(item.name.to_lowercase());
+            }
+            let Some(next) = page.next_link else {
+                break;
+            };
+            if !seen_links.insert(next.clone()) {
+                return Err(GraphError::InvalidNextLink.into());
+            }
+            cursor = Some(next);
+        }
+        let (stem, extension) = split_extension(requested);
+        for attempt in 1..=u32::MAX {
+            let candidate = format!("{stem} ({attempt}){extension}");
+            validate_name(&candidate)?;
+            if !occupied.contains(&candidate.to_lowercase()) {
+                return Ok(candidate);
+            }
+        }
+        Err(conflict(context))
+    }
+
+    fn ticket(&self, kind: OperationKind) -> OperationTicket {
+        OperationTicket {
+            id: TicketId(self.next_ticket.fetch_add(1, Ordering::Relaxed)),
+            kind,
+        }
     }
 }
 
@@ -90,11 +193,7 @@ impl BackendAdapter for OneDriveAdapter {
             .items
             .into_iter()
             .map(|item| {
-                let display_path = if dir.display_path.is_empty() {
-                    item.name.clone()
-                } else {
-                    format!("{}/{}", dir.display_path.trim_end_matches('/'), item.name)
-                };
+                let display_path = child_path(&dir.display_path, &item.name);
                 ListedEntry::NameOnly(EntryNameOnly {
                     object_ref: self.object_ref(
                         item.id,
@@ -162,32 +261,92 @@ impl BackendAdapter for OneDriveAdapter {
     fn capabilities(&self) -> CapabilitySet {
         CapabilitySet {
             can_range_read: true,
+            can_rename: true,
+            can_trash: true,
+            can_permanently_delete: true,
             ..CapabilitySet::default()
         }
     }
 
     async fn write_object(
         &self,
-        _: &ObjectRef,
-        _: Vec<u8>,
-        _: ConflictResolution,
+        dst: &ObjectRef,
+        data: Vec<u8>,
+        on_conflict: ConflictResolution,
     ) -> Result<OperationTicket, BackendError> {
-        unsupported("write OneDrive item")
+        let length = data.len() as u64;
+        self.write_from_reader(dst, Box::pin(Cursor::new(data)), Some(length), on_conflict)
+            .await
+            .map(|outcome| outcome.ticket)
     }
 
-    // The trait's default would read and buffer the whole source before failing a write.
     async fn write_from_reader(
         &self,
-        _: &ObjectRef,
-        _: Pin<Box<dyn AsyncRead + Send>>,
-        _: Option<u64>,
-        _: ConflictResolution,
+        dst: &ObjectRef,
+        reader: Pin<Box<dyn AsyncRead + Send>>,
+        content_length: Option<u64>,
+        on_conflict: ConflictResolution,
     ) -> Result<WriteOutcome, BackendError> {
-        unsupported("write OneDrive item")
+        let Some(length) = content_length else {
+            return unsupported("upload to OneDrive without a known length");
+        };
+        self.check_backend(dst)?;
+        let parent = parent_id(dst)?;
+        let name = basename(&dst.display_path);
+        validate_name(name)?;
+        let id = dst.key.stable_id.0.as_str();
+        let is_pending = id.starts_with("pending:");
+        let kind = if is_pending {
+            // An unbound destination may create, but never replace an object by name.
+            UploadKind::Create {
+                rename: matches!(on_conflict, ConflictResolution::Rename),
+                occupied_id: None,
+            }
+        } else {
+            validate_remote_id(id)?;
+            match on_conflict {
+                ConflictResolution::Fail | ConflictResolution::Skip => return Err(conflict(dst)),
+                ConflictResolution::Overwrite => {
+                    let item = self.exact_child(dst, parent, name, "write").await?;
+                    if item.file.is_none() {
+                        return Err(conflict(dst));
+                    }
+                    UploadKind::Replace {
+                        id,
+                        if_match: item.if_match()?,
+                    }
+                }
+                ConflictResolution::Rename => UploadKind::Create {
+                    rename: true,
+                    occupied_id: Some(id),
+                },
+            }
+        };
+        let item = self
+            .client
+            .upload(UploadTarget { parent, name, kind }, reader, length)
+            .await
+            .map_err(|error| object_error(error, dst, "write"))?;
+        Ok(WriteOutcome {
+            ticket: self.ticket(OperationKind::Copy),
+            stable_id: Some(StableId(item.id)),
+        })
     }
 
-    async fn mkdir(&self, _: &ObjectRef, _: &str) -> Result<ObjectRef, BackendError> {
-        unsupported("create OneDrive folder")
+    async fn mkdir(&self, parent: &ObjectRef, name: &str) -> Result<ObjectRef, BackendError> {
+        let id = self.object_id(parent)?;
+        validate_remote_id(id)?;
+        validate_name(name)?;
+        let item = self
+            .client
+            .create_folder(id, name)
+            .await
+            .map_err(|e| object_error(e, parent, "mkdir"))?;
+        Ok(self.object_ref(
+            item.id,
+            Some(parent.key.stable_id.clone()),
+            child_path(&parent.display_path, name),
+        ))
     }
 
     async fn copy(
@@ -199,17 +358,167 @@ impl BackendAdapter for OneDriveAdapter {
         unsupported("copy OneDrive item")
     }
 
-    async fn move_object(
+    fn rename_destination(
         &self,
-        _: &ObjectRef,
-        _: &ObjectRef,
-        _: MoveOptions,
-    ) -> Result<OperationTicket, BackendError> {
-        unsupported("move OneDrive item")
+        source: &ObjectRef,
+        name: &str,
+    ) -> Result<Option<ObjectRef>, BackendError> {
+        validate_remote_id(self.object_id(source)?)?;
+        parent_id(source)?;
+        validate_name(name)?;
+        Ok(Some(ObjectRef {
+            display_path: child_path(display_parent(&source.display_path), name),
+            ..source.clone()
+        }))
     }
 
-    async fn delete(&self, _: &ObjectRef, _: DeleteMode) -> Result<OperationTicket, BackendError> {
-        unsupported("delete OneDrive item")
+    fn move_preserves_stable_ids(&self) -> bool {
+        true
+    }
+
+    async fn move_object(
+        &self,
+        src: &ObjectRef,
+        dst: &ObjectRef,
+        options: MoveOptions,
+    ) -> Result<OperationTicket, BackendError> {
+        self.move_with_identity(
+            src,
+            dst,
+            ExactMoveOptions {
+                name: Some(basename(&dst.display_path)),
+                on_conflict: options.on_conflict,
+                expected_name: None,
+            },
+        )
+        .await?;
+        Ok(self.ticket(OperationKind::Move))
+    }
+
+    async fn move_with_identity(
+        &self,
+        src: &ObjectRef,
+        dst: &ObjectRef,
+        options: ExactMoveOptions<'_>,
+    ) -> Result<Option<ExactMove>, BackendError> {
+        self.check_backend(dst)?;
+        let old_parent = parent_id(src)?;
+        let new_parent = parent_id(dst)?;
+        let old_name = options
+            .expected_name
+            .unwrap_or_else(|| basename(&src.display_path));
+        let name = options.name.unwrap_or(old_name);
+        validate_name(name)?;
+        let source = self.exact_child(src, old_parent, old_name, "move").await?;
+        if source.file.is_none() && source.folder.is_none() || source.id == new_parent {
+            return Err(GraphError::InvalidItem.into());
+        }
+        if old_parent == new_parent && old_name == name {
+            return Ok(None);
+        }
+        // PATCH has no documented atomic replace policy. Never remove or modify a
+        // destination item to make room; rely on Graph's name-conflict check.
+        // A 409 reports an occupied destination while a 412 reports a stale source.
+        let moved = match self.client.move_item(&source, new_parent, name).await {
+            Ok(moved) => moved,
+            Err(GraphError::Status(StatusCode::CONFLICT)) => match options.on_conflict {
+                ConflictResolution::Fail => return Err(conflict(dst)),
+                ConflictResolution::Skip => return Ok(None),
+                ConflictResolution::Overwrite => {
+                    return Err(BackendError::Unsupported {
+                        operation: "overwrite during a OneDrive move",
+                    })
+                }
+                ConflictResolution::Rename => {
+                    let candidate = self
+                        .rename_candidate(new_parent, &source.id, name, dst)
+                        .await?;
+                    self.client
+                        .move_item(&source, new_parent, &candidate)
+                        .await
+                        .map_err(|error| object_error(error, dst, "move"))?
+                }
+            },
+            Err(error) => return Err(object_error(error, dst, "move")),
+        };
+        Ok(Some(ExactMove {
+            before: MoveEndpoint {
+                object: src.clone(),
+                name: source.name,
+            },
+            after: MoveEndpoint {
+                object: self.object_ref(
+                    moved.id,
+                    dst.parent_stable_id.clone(),
+                    child_path(display_parent(&dst.display_path), &moved.name),
+                ),
+                name: moved.name,
+            },
+        }))
+    }
+
+    async fn delete(
+        &self,
+        object: &ObjectRef,
+        mode: DeleteMode,
+    ) -> Result<OperationTicket, BackendError> {
+        let id = self.object_id(object)?;
+        validate_remote_id(id)?;
+        if object.parent_stable_id.is_none() {
+            return unsupported("delete the OneDrive root or an object without an exact parent");
+        }
+        let item = self
+            .exact_child(
+                object,
+                parent_id(object)?,
+                basename(&object.display_path),
+                "delete",
+            )
+            .await?;
+        let result = match mode {
+            DeleteMode::Trash => self.client.trash_item(&item).await,
+            DeleteMode::Permanent => self.client.permanently_delete_item(&item).await,
+        };
+        result.map_err(|error| object_error(error, object, "delete"))?;
+        Ok(self.ticket(OperationKind::Delete))
+    }
+}
+
+fn parent_id(object: &ObjectRef) -> Result<&str, GraphError> {
+    let parent = &object
+        .parent_stable_id
+        .as_ref()
+        .ok_or(GraphError::InvalidItem)?
+        .0;
+    validate_remote_id(parent)?;
+    Ok(parent)
+}
+
+fn split_extension(name: &str) -> (&str, &str) {
+    name.rsplit_once('.')
+        .filter(|(stem, _)| !stem.is_empty())
+        .map_or((name, ""), |(stem, _)| (stem, &name[stem.len()..]))
+}
+
+fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or_default()
+}
+
+fn display_parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(parent, _)| parent)
+}
+
+fn child_path(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        name.into()
+    } else {
+        format!("{}/{name}", parent.trim_end_matches('/'))
+    }
+}
+
+fn conflict(object: &ObjectRef) -> BackendError {
+    BackendError::Conflict {
+        object: object.clone(),
     }
 }
 
@@ -229,6 +538,9 @@ fn unsupported<T>(operation: &'static str) -> Result<T, BackendError> {
 
 fn object_error(error: GraphError, object: &ObjectRef, operation: &'static str) -> BackendError {
     match error {
+        GraphError::Status(StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED) => {
+            conflict(object)
+        }
         GraphError::Status(StatusCode::NOT_FOUND | StatusCode::GONE) => BackendError::NotFound {
             object: object.clone(),
         },
@@ -243,6 +555,7 @@ fn object_error(error: GraphError, object: &ObjectRef, operation: &'static str) 
 impl From<GraphError> for BackendError {
     fn from(error: GraphError) -> Self {
         match error {
+            GraphError::Status(StatusCode::INSUFFICIENT_STORAGE) => Self::StorageFull,
             GraphError::InvalidToken
             | GraphError::TokenUnavailable
             | GraphError::Status(StatusCode::UNAUTHORIZED) => Self::Auth(AuthErrorDetail {

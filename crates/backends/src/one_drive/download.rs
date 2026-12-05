@@ -1,7 +1,7 @@
-use super::{absolute_url, GraphClient, GraphError};
+use super::{preauthenticated_url, GraphClient, GraphError};
 use futures_util::{stream, TryStreamExt};
 use iris_core_domain::types::{progress::ByteRange, read_handle::ReadHandle};
-use reqwest::{header, Response, StatusCode, Url};
+use reqwest::{header, Response, StatusCode};
 use std::io;
 use tokio_util::io::StreamReader;
 
@@ -17,8 +17,7 @@ impl GraphClient {
             return Err(GraphError::Status(redirect.status()));
         }
         let location = single_header(&redirect, header::LOCATION)
-            .and_then(absolute_url)
-            .filter(|url| download_scheme_allowed(&self.base, url))
+            .and_then(|raw| preauthenticated_url(&self.base, raw))
             .ok_or(GraphError::InvalidDownloadLocation)?;
         drop(redirect);
 
@@ -31,8 +30,7 @@ impl GraphClient {
         if let Some(range) = &requested {
             request = request.header(header::RANGE, range.header());
         }
-        self.token_provider.ensure_request_admission()?;
-        let response = request.send().await.map_err(GraphError::transport)?;
+        let response = self.send(request).await?;
         let expected_status = if requested.is_some() {
             StatusCode::PARTIAL_CONTENT
         } else {
@@ -101,14 +99,6 @@ impl GraphClient {
             content_range,
         })
     }
-}
-
-fn download_scheme_allowed(_base: &Url, url: &Url) -> bool {
-    #[cfg(test)]
-    if _base.scheme() == "http" && url.scheme() == "http" {
-        return super::is_loopback(url);
-    }
-    url.scheme() == "https"
 }
 
 fn single_header(response: &Response, name: header::HeaderName) -> Option<&str> {

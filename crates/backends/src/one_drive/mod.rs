@@ -1,16 +1,20 @@
-//! Read-only Microsoft Graph v1.0 access to the signed-in user's default OneDrive.
+//! Microsoft Graph v1.0 access to the signed-in user's default OneDrive.
 //! The caller supplies access tokens; this module does not store credentials or manage login.
 
 mod adapter;
 mod download;
+mod mutation;
 pub mod oauth;
+mod upload;
 
 pub use adapter::OneDriveAdapter;
 
 use async_trait::async_trait;
-use reqwest::{header, Client, Response, StatusCode, Url};
+use reqwest::{header, Client, RequestBuilder, Response, StatusCode, Url};
 use serde::{de::DeserializeOwned, Deserialize};
-use std::{fmt, time::Duration};
+use std::{fmt, sync::Arc, time::Duration};
+
+use upload::{FRAGMENT_ALIGNMENT, FRAGMENT_LIMIT};
 
 const GRAPH_URL: &str = "https://graph.microsoft.com/v1.0/";
 const LIST_FIELDS: &str = "id,name,folder,file";
@@ -22,6 +26,9 @@ pub struct GraphLimits {
     pub connect_timeout: Duration,
     pub read_idle_timeout: Duration,
     pub max_json_bytes: usize,
+    /// Maximum buffered upload fragment, defaults to 10 MiB. Must be a positive
+    /// multiple of 320 KiB and strictly below 60 MiB (Graph upload-session rules).
+    pub upload_chunk_bytes: usize,
 }
 
 impl Default for GraphLimits {
@@ -30,6 +37,7 @@ impl Default for GraphLimits {
             connect_timeout: Duration::from_secs(10),
             read_idle_timeout: Duration::from_secs(30),
             max_json_bytes: 4 * 1024 * 1024,
+            upload_chunk_bytes: 10 * 1024 * 1024,
         }
     }
 }
@@ -63,6 +71,11 @@ pub enum GraphError {
     DownloadStatus(StatusCode),
     InvalidRange,
     InvalidDownload,
+    InvalidUploadLocation,
+    InvalidUploadResponse,
+    UploadLength,
+    UploadSource,
+    UploadMemory,
 }
 
 impl GraphError {
@@ -94,17 +107,23 @@ impl fmt::Display for GraphError {
             }
             Self::InvalidRange => "invalid OneDrive byte range",
             Self::InvalidDownload => "invalid OneDrive download response",
+            Self::InvalidUploadLocation => "invalid OneDrive upload session location",
+            Self::InvalidUploadResponse => "invalid OneDrive upload session response",
+            Self::UploadLength => "OneDrive upload source does not match its declared length",
+            Self::UploadSource => "could not read OneDrive upload source",
+            Self::UploadMemory => "OneDrive upload fragment exceeds the memory budget",
         })
     }
 }
 
 impl std::error::Error for GraphError {}
 
+#[derive(Clone)]
 pub struct GraphClient {
     http: Client,
     base: Url,
-    token_provider: Box<dyn AccessTokenProvider>,
-    max_json_bytes: usize,
+    token_provider: Arc<dyn AccessTokenProvider>,
+    limits: GraphLimits,
 }
 
 impl GraphClient {
@@ -126,6 +145,9 @@ impl GraphClient {
         base: Url,
     ) -> Result<Self, GraphError> {
         if limits.max_json_bytes == 0
+            || limits.upload_chunk_bytes == 0
+            || limits.upload_chunk_bytes >= FRAGMENT_LIMIT
+            || !limits.upload_chunk_bytes.is_multiple_of(FRAGMENT_ALIGNMENT)
             || [limits.connect_timeout, limits.read_idle_timeout]
                 .into_iter()
                 .any(|d| d.is_zero() || tokio::time::Instant::now().checked_add(d).is_none())
@@ -136,6 +158,7 @@ impl GraphClient {
         let http = Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .referer(false)
             .no_gzip()
             .no_brotli()
@@ -152,8 +175,8 @@ impl GraphClient {
         Ok(Self {
             http: http.build().map_err(|_| GraphError::Client)?,
             base,
-            token_provider: Box::new(token_provider),
-            max_json_bytes: limits.max_json_bytes,
+            token_provider: Arc::new(token_provider),
+            limits,
         })
     }
 
@@ -203,6 +226,11 @@ impl GraphClient {
             .expect("Graph endpoint is hierarchical")
             .pop_if_empty()
             .extend(segments.iter().copied());
+        // A literal colon is Graph's path-addressing delimiter, not part of a route ID.
+        if url.path().contains(':') {
+            let path = url.path().replace(':', "%3A");
+            url.set_path(&path);
+        }
         url
     }
 
@@ -241,6 +269,11 @@ impl GraphClient {
 
     // Only call with a locally built Graph endpoint or a validated continuation.
     async fn graph_get(&self, url: Url) -> Result<Response, GraphError> {
+        self.graph_send(self.http.get(url)).await
+    }
+
+    // Only call with a locally built Graph endpoint or a validated continuation.
+    async fn graph_send(&self, request: RequestBuilder) -> Result<Response, GraphError> {
         let token = self.token_provider.access_token().await?;
         if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(GraphError::InvalidToken);
@@ -248,35 +281,58 @@ impl GraphClient {
         let mut auth = header::HeaderValue::try_from(format!("Bearer {token}"))
             .map_err(|_| GraphError::InvalidToken)?;
         auth.set_sensitive(true);
+        self.send(request.header(header::AUTHORIZATION, auth)).await
+    }
+
+    async fn send(&self, request: RequestBuilder) -> Result<Response, GraphError> {
+        let request = request.build().map_err(GraphError::transport)?;
         self.token_provider.ensure_request_admission()?;
         self.http
-            .get(url)
-            .header(header::AUTHORIZATION, auth)
-            .send()
+            .execute(request)
             .await
             .map_err(GraphError::transport)
     }
 
     async fn json<T: DeserializeOwned>(&self, url: Url) -> Result<T, GraphError> {
-        let mut response = self.graph_get(url).await?;
-        if response.status() != StatusCode::OK {
-            return Err(GraphError::Status(response.status()));
-        }
+        let response = expect_status(self.graph_get(url).await?, StatusCode::OK)?;
+        self.decode_json(response).await
+    }
+
+    async fn decode_json<T: DeserializeOwned>(
+        &self,
+        mut response: Response,
+    ) -> Result<T, GraphError> {
         if response
             .content_length()
-            .is_some_and(|len| len > self.max_json_bytes as u64)
+            .is_some_and(|len| len > self.limits.max_json_bytes as u64)
         {
             return Err(GraphError::JsonTooLarge);
         }
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(GraphError::transport)? {
-            if chunk.len() > self.max_json_bytes - body.len() {
+            if chunk.len() > self.limits.max_json_bytes - body.len() {
                 return Err(GraphError::JsonTooLarge);
             }
             body.extend_from_slice(&chunk);
         }
         serde_json::from_slice(&body).map_err(|_| GraphError::InvalidJson)
     }
+}
+
+fn expect_status(response: Response, expected: StatusCode) -> Result<Response, GraphError> {
+    if response.status() != expected {
+        return Err(GraphError::Status(response.status()));
+    }
+    Ok(response)
+}
+
+fn preauthenticated_url(_base: &Url, raw: &str) -> Option<Url> {
+    let url = absolute_url(raw)?;
+    #[cfg(test)]
+    if _base.scheme() == "http" && url.scheme() == "http" && is_loopback(&url) {
+        return Some(url);
+    }
+    (url.scheme() == "https").then_some(url)
 }
 
 fn absolute_url(raw: &str) -> Option<Url> {
@@ -397,6 +453,16 @@ struct DriveItem {
     size: Option<u64>,
     last_modified_date_time: Option<String>,
     created_date_time: Option<String>,
+    parent_reference: Option<ItemReference>,
+    #[serde(rename = "eTag")]
+    etag: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ItemReference {
+    id: Option<String>,
+    drive_id: Option<String>,
 }
 
 #[derive(Deserialize)]
