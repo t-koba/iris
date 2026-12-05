@@ -929,22 +929,43 @@ impl AppRuntime {
     ) -> Result<TransferItemOutcome, String> {
         let resolved = self.resolve_backend(Path::new(&source.display_path));
         let dst_backend = self.resolve_backend(destination);
-        let src = self.source_object_ref(source, &resolved)?;
-        if resolved.backend_id != dst_backend.backend_id {
-            if is_google_drive_backend_id(&dst_backend.backend_id) {
-                let drives = (
-                    drive_adapter(resolved.adapter.as_ref())?,
-                    drive_adapter(dst_backend.adapter.as_ref())?,
-                );
-                return self
-                    .transfer_file_between_drives(context, &src, destination, drives, resolution)
-                    .await;
+        let same_backend = resolved.backend_id == dst_backend.backend_id;
+        if !same_backend
+            && matches!(resolution, ConflictResolution::Skip)
+            && self
+                .destination_entry_exists(destination, context.guidance)
+                .await?
+        {
+            return Ok(TransferItemOutcome {
+                bytes_completed: 0,
+                applied: false,
+                installed_path: None,
+                undoable: false,
+                exact_move: None,
+            });
+        }
+        if !same_backend {
+            // A source version check is not a substitute for the source adapter's removal contract.
+            if context
+                .require_move_method(&resolved, &dst_backend, false)
+                .is_err()
+            {
+                return Err(context.guidance.drive_source_move_unsupported.clone());
             }
             return self
-                .transfer_drive_file_to_local(context, source, &resolved, destination, resolution)
+                .transfer_drive_copy_delete(
+                    context,
+                    source,
+                    destination,
+                    (&resolved, &dst_backend),
+                    resolution,
+                )
                 .await;
         }
-        context.require_move_method(&resolved, &dst_backend, true)?;
+        if context.require_move_method(&resolved, &dst_backend, true)? != MoveMethod::RenameMove {
+            return Err(context.guidance.unsupported.clone());
+        }
+        let src = self.source_object_ref(source, &resolved)?;
         let parent_path = destination
             .parent()
             .ok_or("Google Drive move has no destination parent")?;
@@ -1002,6 +1023,28 @@ impl AppRuntime {
         })
     }
 
+    async fn transfer_drive_copy_delete(
+        &self,
+        context: &TransferExecutionContext<'_>,
+        source: &ObjectRef,
+        destination: &Path,
+        (resolved, dst_backend): (&ResolvedBackend, &ResolvedBackend),
+        resolution: ConflictResolution,
+    ) -> Result<TransferItemOutcome, String> {
+        let src = self.source_object_ref(source, resolved)?;
+        if is_google_drive_backend_id(&dst_backend.backend_id) {
+            let drives = (
+                drive_adapter(resolved.adapter.as_ref())?,
+                drive_adapter(dst_backend.adapter.as_ref())?,
+            );
+            return self
+                .transfer_file_between_drives(context, &src, destination, drives, resolution)
+                .await;
+        }
+        self.transfer_drive_file_to_local(context, source, resolved, destination, resolution)
+            .await
+    }
+
     fn transfer_directory<'a>(
         self: &'a Arc<Self>,
         context: &'a TransferExecutionContext<'a>,
@@ -1027,6 +1070,10 @@ impl AppRuntime {
                 self.same_backend(src_path, &src_resolved, destination, &dst_resolved);
             let high_risk_path =
                 is_high_risk_path(&src_resolved, &dst_resolved, src_path, destination);
+
+            if is_move && is_google_drive_backend_id(&src_resolved.backend_id) && !same_backend {
+                return Err(context.guidance.drive_source_move_unsupported.clone());
+            }
 
             if is_move
                 && matches!(
@@ -1063,6 +1110,9 @@ impl AppRuntime {
             }
 
             let is_drive_source = is_google_drive_backend_id(&src_resolved.backend_id);
+            if is_move && is_drive_source {
+                return Err(context.guidance.drive_source_move_unsupported.clone());
+            }
             let is_drive_destination = is_google_drive_backend_id(&dst_resolved.backend_id);
             let drive_copy_source = if is_drive_source && is_drive_destination {
                 let root_source = context.drive_copy_source.unwrap_or(source);
@@ -2140,6 +2190,53 @@ pub(crate) mod tests {
         read_handle::ReadHandle,
         session::BackendSession,
     };
+
+    // Seed receipts using the former copy/Trash path without bypassing admission in
+    // production. Retry tests feed the resulting receipts through normal dispatch.
+    pub(crate) async fn seed_legacy_drive_move(
+        runtime: &AppRuntime,
+        item: PendingFileItem,
+    ) -> (
+        Result<TransferItemOutcome, TransferFailure>,
+        Vec<crate::undo::UndoItem>,
+    ) {
+        let source = runtime.resolve_backend(Path::new(&item.source.display_path));
+        let destination = Path::new(&item.destination_path);
+        let target = runtime.resolve_backend(destination);
+        let evidence = DestinationWriteEvidence::default();
+        let overwrites = Mutex::default();
+        let (progress_tx, _rx) = watch::channel(ProgressInfo::single_file(0, None, false));
+        let context = TransferExecutionContext {
+            job_id: &JobId(0),
+            task_index: 0,
+            record_chunk_state: false,
+            is_move: true,
+            drive_target: None,
+            drive_move_retry: None,
+            overwrites: &overwrites,
+            created_drive_objects: None,
+            drive_move_sources: None,
+            drive_copy_source: None,
+            progress_tx: &progress_tx,
+            control: &TransferControl::default(),
+            evidence: &evidence,
+            guidance: &runtime.backend_error_guidance(),
+        };
+        let result = runtime
+            .transfer_drive_copy_delete(
+                &context,
+                &item.source,
+                destination,
+                (&source, &target),
+                ConflictResolution::Fail,
+            )
+            .await
+            .map_err(|error| evidence.failure(error));
+        (
+            result,
+            overwrites.into_inner().expect("Drive move receipts"),
+        )
+    }
 
     static CANCEL_ON_WRITE: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
 

@@ -244,6 +244,7 @@ backend-error-not-found = 対象の項目は利用できません。
 backend-error-permission = この操作の権限がありません。
 backend-error-storage-full = ストレージの空き容量がありません。
 backend-error-unsupported = このバックエンドはその操作に対応していません。
+backend-error-drive-source-move-unsupported = Google Drive API には元ファイルのリビジョンを条件にして削除する方法が文書化されていないため、Iris は別のバックエンドへの安全な Move を実行できません。項目を Copy してから明示的に削除するか、同じ Drive 内で移動してください。
 backend-error-conflict = 同名の項目が既に存在します。
 backend-error-internal = バックエンド操作に失敗しました。詳細はログを確認してください。
 status-items = { $count } 項目

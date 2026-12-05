@@ -423,6 +423,7 @@ pub(crate) struct BackendErrorGuidance {
     storage_full: String,
     conditional_writes_required: String,
     unsupported: String,
+    drive_source_move_unsupported: String,
     conflict: String,
     internal: String,
 }
@@ -442,6 +443,7 @@ impl BackendErrorGuidance {
             storage_full: tr("backend-error-storage-full"),
             conditional_writes_required: tr("connections-s3-conditional-writes-required"),
             unsupported: tr("backend-error-unsupported"),
+            drive_source_move_unsupported: tr("backend-error-drive-source-move-unsupported"),
             conflict: tr("backend-error-conflict"),
             internal: tr("backend-error-internal"),
         }

@@ -149,15 +149,8 @@ impl Pair {
         }
     }
 
-    async fn run(
-        &self,
-        policy: ConflictResolution,
-        retry: Option<DriveTransferMove>,
-    ) -> (
-        Result<TransferItemOutcome, TransferFailure>,
-        Vec<crate::undo::UndoItem>,
-    ) {
-        let item = PendingFileItem {
+    fn item(&self) -> PendingFileItem {
+        PendingFileItem {
             source: ObjectRef {
                 key: ObjectKey {
                     backend_id: BackendId(self.src.backend.into()),
@@ -171,10 +164,37 @@ impl Pair {
             destination_path: self.dst.path(),
             installed_path: None,
             undoable: true,
-        };
+        }
+    }
+
+    async fn seed_move(
+        &self,
+    ) -> (
+        Result<TransferItemOutcome, TransferFailure>,
+        Vec<crate::undo::UndoItem>,
+    ) {
+        crate::runtime::transfer_driver::tests::seed_legacy_drive_move(&self.runtime, self.item())
+            .await
+    }
+
+    async fn run(
+        &self,
+        policy: ConflictResolution,
+        retry: Option<DriveTransferMove>,
+    ) -> (
+        Result<TransferItemOutcome, TransferFailure>,
+        Vec<crate::undo::UndoItem>,
+    ) {
         self.runtime
             .clone()
-            .apply_pending_item_recording(JobId(7790), 0, (item, None, retry), true, policy, 0)
+            .apply_pending_item_recording(
+                JobId(7790),
+                0,
+                (self.item(), None, retry),
+                true,
+                policy,
+                0,
+            )
             .await
     }
 
@@ -230,27 +250,26 @@ async fn cross_drive_move_round_trips_exact_ids_with_reconciled_trash_responses(
     for response in ["exact", "lost", "uncertain", "mismatched"] {
         bounded_download(async {
             let f = Pair::new().await;
-            let ((result, mut receipts), ()) =
-                tokio::join!(f.run(ConflictResolution::Fail, None), async {
-                    f.serve_copy().await;
+            let ((result, mut receipts), ()) = tokio::join!(f.seed_move(), async {
+                f.serve_copy().await;
+                f.src.metadata(1, false).await;
+                let mut trash = f.src.file(2, true);
+                if response == "mismatched" {
+                    trash["id"] = json!(f.dst.id);
+                }
+                f.src
+                    .patch(
+                        true,
+                        matches!(response, "exact" | "mismatched").then_some(trash),
+                    )
+                    .await;
+                if response == "uncertain" {
                     f.src.metadata(1, false).await;
-                    let mut trash = f.src.file(2, true);
-                    if response == "mismatched" {
-                        trash["id"] = json!(f.dst.id);
-                    }
-                    f.src
-                        .patch(
-                            true,
-                            matches!(response, "exact" | "mismatched").then_some(trash),
-                        )
-                        .await;
-                    if response == "uncertain" {
-                        f.src.metadata(1, false).await;
-                    } else if response != "exact" {
-                        f.src.metadata(2, true).await;
-                    }
-                    f.dst.check(1, "binary-revision").await;
-                });
+                } else if response != "exact" {
+                    f.src.metadata(2, true).await;
+                }
+                f.dst.check(1, "binary-revision").await;
+            });
             let item = receipts.pop().expect("receipt retained before Trash");
             assert!(receipts.is_empty());
             assert_eq!(item.source_path, PathBuf::from(f.src.path()));
@@ -322,32 +341,57 @@ async fn cross_drive_move_round_trips_exact_ids_with_reconciled_trash_responses(
 }
 
 #[tokio::test]
-async fn cross_drive_move_does_not_overwrite_or_guess_a_destination_id() {
+async fn new_cross_drive_move_refuses_without_copy_or_trash_but_can_skip() {
     bounded_download(async {
         let f = Pair::new().await;
-        for policy in [ConflictResolution::Overwrite, ConflictResolution::Skip] {
-            let skip = matches!(policy, ConflictResolution::Skip);
-            let ((result, receipts), ()) = tokio::join!(f.run(policy, None), async {
-                f.src.capture().await;
-                f.dst.folder("root").await;
-                f.dst.listing(&[f.dst.file(1, false)]).await;
-            });
+        let unsupported = &f
+            .runtime
+            .backend_error_guidance()
+            .drive_source_move_unsupported;
+        for policy in [ConflictResolution::Fail, ConflictResolution::Overwrite] {
+            let (result, receipts) = f.run(policy, None).await;
+            assert_eq!(result.unwrap_err().message(), unsupported);
             assert!(receipts.is_empty());
-            if skip {
+        }
+        f.no_more_requests().await;
+
+        for occupied in [false, true] {
+            // Each destination lookup starts with an empty path cache.
+            let f = Pair::new().await;
+            let files = if occupied {
+                vec![f.dst.file(1, false)]
+            } else {
+                vec![]
+            };
+            let ((result, receipts), ()) =
+                tokio::join!(f.run(ConflictResolution::Skip, None), async {
+                    f.dst.listing(&files).await;
+                    if occupied {
+                        f.dst.metadata(1, false).await;
+                    }
+                });
+            if occupied {
                 assert!(!result.unwrap().applied);
             } else {
-                assert!(result.is_err());
+                assert_eq!(result.unwrap_err().message(), unsupported);
             }
+            assert!(receipts.is_empty());
+            f.no_more_requests().await;
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn legacy_cross_drive_move_does_not_guess_a_destination_id() {
+    bounded_download(async {
+        let f = Pair::new().await;
         let mut wrong_upload = f.dst.file(1, false);
         wrong_upload["parents"] = json!([f.src.folder]);
-        let ((result, receipts), ()) = tokio::join!(
-            f.run(ConflictResolution::Fail, None),
-            f.serve_upload(wrong_upload)
-        );
+        let ((result, receipts), ()) = tokio::join!(f.seed_move(), f.serve_upload(wrong_upload));
         assert!(result.is_err());
         assert!(receipts.is_empty());
-        let ((result, receipts), ()) = tokio::join!(f.run(ConflictResolution::Fail, None), async {
+        let ((result, receipts), ()) = tokio::join!(f.seed_move(), async {
             f.serve_upload(f.dst.file(1, false)).await;
             f.src.media(DRIVE_PAYLOAD).await;
             let mut corrupted = DRIVE_PAYLOAD.to_vec();
@@ -366,22 +410,21 @@ async fn cross_drive_move_refuses_stale_source_or_restores_it_if_destination_cha
     for stale_source in [true, false] {
         bounded_download(async {
             let f = Pair::new().await;
-            let ((result, receipts), ()) =
-                tokio::join!(f.run(ConflictResolution::Fail, None), async {
-                    f.serve_copy().await;
-                    if stale_source {
-                        let mut source = f.src.file(2, false);
-                        source["headRevisionId"] = json!("changed-source-revision");
-                        f.src.get(&f.src.route(), source).await;
-                        f.dst.check(1, "binary-revision").await;
-                    } else {
-                        f.src.metadata(1, false).await;
-                        f.src.patch(true, Some(f.src.file(2, true))).await;
-                        // Even identical bytes don't authorize continuing after a new head revision.
-                        f.dst.check(2, "changed-destination-revision").await;
-                        f.src.restore(2).await;
-                    }
-                });
+            let ((result, receipts), ()) = tokio::join!(f.seed_move(), async {
+                f.serve_copy().await;
+                if stale_source {
+                    let mut source = f.src.file(2, false);
+                    source["headRevisionId"] = json!("changed-source-revision");
+                    f.src.get(&f.src.route(), source).await;
+                    f.dst.check(1, "binary-revision").await;
+                } else {
+                    f.src.metadata(1, false).await;
+                    f.src.patch(true, Some(f.src.file(2, true))).await;
+                    // Even identical bytes don't authorize continuing after a new head revision.
+                    f.dst.check(2, "changed-destination-revision").await;
+                    f.src.restore(2).await;
+                }
+            });
             assert!(result.is_err());
             assert_eq!(receipts.len(), 1);
             f.no_more_requests().await;
@@ -397,10 +440,9 @@ async fn cross_drive_move_rejects_non_binary_sources() {
         for kind in ["folder", "shortcut", "document"] {
             let mut file = f.src.file(1, false);
             file["mimeType"] = json!(format!("application/vnd.google-apps.{kind}"));
-            let ((result, receipts), ()) =
-                tokio::join!(f.run(ConflictResolution::Fail, None), async {
-                    f.src.get(&f.src.route(), file).await
-                });
+            let ((result, receipts), ()) = tokio::join!(f.seed_move(), async {
+                f.src.get(&f.src.route(), file).await
+            });
             assert!(result.is_err());
             assert!(receipts.is_empty());
         }

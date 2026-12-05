@@ -83,7 +83,9 @@ graph TD
 
 Google Drive 上の Google ドキュメント、スプレッドシート、スライド、図形描画は、それぞれ `.docx`、`.xlsx`、`.pptx`、`.svg` として表示され、コピー時にもその拡張子が付きます。Drive 上の名前やファイル ID は変わりません。エクスポートにはダウンロード権限が必要で、上限は 10,000,000 バイトです。エクスポートの部分読み取りや、その他の Google Workspace 形式の読み取りには対応しません。
 
-ダウンロード可能な既存 Drive バイナリファイルへのコピー上書きと、既存 Drive バイナリファイルへの移動（Move＋上書き）は、転送元バイト列と宛先の更新前内容をアプリ実行中だけ暗号化スナップショットに保持し、Undo/Redo に使います。Move は宛先のファイル ID を保ったまま転送元の内容を書き込み、宛先を検証してから転送元を削除します。転送元がバイナリでない場合、または恒久削除に対応しない場合は、宛先を書き換える前に拒否します。
+Drive は同じ接続内でファイルやフォルダを ID のまま移動できます。Drive API v3 の `revisions.get` はファイル ID とリビジョン ID で特定のリビジョンを取得できますが、`files.update`（ゴミ箱への移動）と `files.delete` はファイル ID を対象とし、API リファレンスはリビジョンに条件付けた削除を保証していません。また、v2→v3 の比較表では Files の `etag` は v3 にありません ([revisions.get](https://developers.google.com/workspace/drive/api/reference/rest/v3/revisions/get)、[files.update](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/update)、[files.delete](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/delete)、[v2/v3 比較](https://developers.google.com/workspace/drive/api/guides/v2-to-v3-reference))。したがって、コピー後の確認とゴミ箱への移動の間に別の変更が入っても、その更新を残すことを証明できません。Drive を転送元とする別のバックエンドへの新規 Move はコピー前に拒否します。既存の宛先をスキップする場合、通常の Copy や明示的な削除、記録済みの Move の回復はこの制限の対象外です。
+
+ダウンロード可能な既存 Drive バイナリファイルへのコピー上書きと、強い ETag と条件付き削除を提供する転送元から既存 Drive バイナリファイルへの移動（Move＋上書き）は、転送元バイト列と宛先の更新前内容をアプリ実行中だけ暗号化スナップショットに保持し、Undo/Redo に使います。Move は宛先のファイル ID を保ったまま転送元の内容を書き込み、宛先を検証してから転送元を条件付きで削除します。転送元に強い ETag と条件付き削除の両方がない場合は、宛先を書き換える前に拒否します。
 
 Undo は保存した宛先内容を復元し、元の転送元パスにデータを再作成します。削除済み転送元の ID は一般に維持できないため、再作成後の ID を記録して Redo で検証します。転送元パスに想定外の項目がある場合や、宛先・転送元の現在内容がスナップショットと異なる場合は書き込みを拒否します。不確定な更新や削除の回復中はスナップショットを保持し、コピー上書きが保留中の Move 回復を破棄することはありません。Drive の比較と更新はサーバー上で原子的ではないため、比較直後の別の変更を完全には防げません。
 

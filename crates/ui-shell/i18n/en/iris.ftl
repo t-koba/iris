@@ -244,6 +244,7 @@ backend-error-not-found = The item is no longer available.
 backend-error-permission = Permission denied for this operation.
 backend-error-storage-full = Storage is full.
 backend-error-unsupported = This backend does not support that operation.
+backend-error-drive-source-move-unsupported = Google Drive does not document revision-conditional source removal, so Iris cannot safely move items to another backend. Copy the items and delete them explicitly, or move them within the same Drive.
 backend-error-conflict = An item with the same name already exists.
 backend-error-internal = The backend operation failed. See the log for details.
 status-items = { $count } items

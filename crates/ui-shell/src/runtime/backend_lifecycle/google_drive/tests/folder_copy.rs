@@ -273,3 +273,28 @@ async fn folder_copy_rejects_a_physical_descendant_through_another_connection_al
     )
     .await;
 }
+
+#[tokio::test]
+async fn cross_drive_folder_move_refuses_before_copy_or_trash() {
+    let drive = DriveRelayFixture::new().await;
+    let second_root =
+        register_second_loopback_drive(&drive, "google-drive:abcdef0123456789abcdef0123456789")
+            .await;
+    let source = with_tree(&drive, alias(None), &[], false, listed(&drive, SOURCE)).await;
+    let destination = Path::new(&second_root).join("Source");
+    let error = bounded_download(async {
+        tokio::select! {
+            biased;
+            request = drive.listener.accept() => panic!("unexpected Drive request: {request:?}"),
+            result = transfer(&drive, source, &destination, true, ConflictResolution::Fail) => result.unwrap_err(),
+        }
+    })
+    .await;
+    assert_eq!(
+        error.message(),
+        drive
+            .runtime
+            .backend_error_guidance()
+            .drive_source_move_unsupported
+    );
+}

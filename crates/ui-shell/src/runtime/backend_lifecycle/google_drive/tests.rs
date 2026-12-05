@@ -2061,24 +2061,17 @@ impl DriveRelayFixture {
         self.source.with_file_name("download.bin")
     }
 
-    async fn download_move(
+    async fn seed_download_move(
         &self,
-        item: PendingFileItem,
     ) -> (
         Result<TransferItemOutcome, TransferFailure>,
         Vec<crate::undo::UndoItem>,
     ) {
-        self.runtime
-            .clone()
-            .apply_pending_item_recording(
-                JobId(7801),
-                0,
-                (item, None, None),
-                true,
-                ConflictResolution::Fail,
-                0,
-            )
-            .await
+        crate::runtime::transfer_driver::tests::seed_legacy_drive_move(
+            &self.runtime,
+            self.download_source(),
+        )
+        .await
     }
 
     async fn download_metadata(&self, version: u64, trashed: bool) {
@@ -2155,7 +2148,7 @@ async fn bounded_download<T>(future: impl std::future::Future<Output = T>) -> T 
 async fn drive_to_local_move_preserves_destination_on_racing_drive_trash() {
     let f = DriveRelayFixture::new().await;
     let ((result, receipts), ()) = bounded_download(async {
-        tokio::join!(f.download_move(f.download_source()), async {
+        tokio::join!(f.seed_download_move(), async {
             f.serve_download_copy().await;
             // Another client trashed it first. No PATCH or DELETE is authorized.
             f.download_metadata(2, true).await;
@@ -2174,7 +2167,7 @@ async fn drive_to_local_move_compensates_trash_of_newer_revision() {
     newer["headRevisionId"] = serde_json::json!("revision-b");
     newer["size"] = serde_json::json!((DRIVE_PAYLOAD.len() + 1).to_string());
     let ((result, receipts), ()) = bounded_download(async {
-        tokio::join!(f.download_move(f.download_source()), async {
+        tokio::join!(f.seed_download_move(), async {
             f.serve_download_copy().await;
             f.download_metadata(1, false).await;
             f.download_patch_response(true, &newer).await;
@@ -2208,7 +2201,7 @@ async fn drive_to_local_move_does_not_reattach_newer_trashed_revision() {
     newer["size"] = serde_json::json!((DRIVE_PAYLOAD.len() + 1).to_string());
     newer["parents"] = serde_json::json!([]);
     let ((result, receipts), ()) = bounded_download(async {
-        tokio::join!(f.download_move(f.download_source()), async {
+        tokio::join!(f.seed_download_move(), async {
             f.serve_download_copy().await;
             f.download_metadata(1, false).await;
             f.download_patch_response(true, &newer).await;
@@ -2236,7 +2229,7 @@ async fn drive_to_local_move_does_not_reattach_newer_trashed_revision() {
 async fn drive_to_local_move_checks_destination_identity_and_content_before_undo() {
     let f = DriveRelayFixture::new().await;
     let ((result, receipts), ()) = bounded_download(async {
-        tokio::join!(f.download_move(f.download_source()), async {
+        tokio::join!(f.seed_download_move(), async {
             f.serve_download_copy().await;
             f.download_metadata(1, false).await;
             f.download_patch(2, true).await;
@@ -2277,7 +2270,7 @@ async fn drive_to_local_move_retries_exact_fake_trash_receipt_after_conflicts() 
 
     let f = DriveRelayFixture::new().await;
     let ((outcome, receipts), ()) = bounded_download(async {
-        tokio::join!(f.download_move(f.download_source()), async {
+        tokio::join!(f.seed_download_move(), async {
             f.serve_download_copy().await;
             f.download_metadata(1, false).await;
             f.download_patch(2, true).await;
@@ -2408,7 +2401,7 @@ async fn drive_to_local_move_undo_redo_reuses_exact_os_trash_receipt() {
     }
     let f = DriveRelayFixture::new().await;
     let ((outcome, receipts), ()) = bounded_download(async {
-        tokio::join!(f.download_move(f.download_source()), async {
+        tokio::join!(f.seed_download_move(), async {
             f.serve_download_copy().await;
             f.download_metadata(1, false).await;
             f.download_patch(2, true).await;
@@ -2486,7 +2479,7 @@ async fn drive_to_local_move_undo_redo_reuses_exact_os_trash_receipt() {
 async fn drive_to_local_move_retry_reconciles_without_second_install_or_journal_entry() {
     let f = DriveRelayFixture::new().await;
     let ((result, receipts), ()) = bounded_download(async {
-        tokio::join!(f.download_move(f.download_source()), async {
+        tokio::join!(f.seed_download_move(), async {
             f.serve_download_copy().await;
             f.download_metadata(1, false).await;
             let (socket, _) = drive_request(&f.listener, "PATCH", DRIVE_LOCAL_SOURCE).await;
@@ -2523,7 +2516,7 @@ async fn drive_to_local_move_retry_reconciles_without_second_install_or_journal_
 async fn drive_to_local_move_restores_source_when_destination_is_replaced_during_trash() {
     let f = DriveRelayFixture::new().await;
     let ((result, _), ()) = bounded_download(async {
-        tokio::join!(f.download_move(f.download_source()), async {
+        tokio::join!(f.seed_download_move(), async {
             f.serve_download_copy().await;
             f.download_metadata(1, false).await;
             let (socket, body) = drive_request(&f.listener, "PATCH", DRIVE_LOCAL_SOURCE).await;
@@ -2557,41 +2550,50 @@ async fn drive_to_local_move_restores_source_when_destination_is_replaced_during
 }
 
 #[tokio::test]
-async fn drive_to_local_move_rejects_shortcut_and_nonlocal_route_before_copy() {
+async fn new_drive_to_local_move_refuses_without_copy_or_trash_but_can_skip() {
     let f = DriveRelayFixture::new().await;
-    let mut item = f.download_source();
-    let remote = BackendId("other-network:test".into());
-    let remote_path = f.runtime.register_remote_backend(
-        remote.clone(),
-        "Other network".into(),
-        StableId("root".into()),
-        VolumeKind::OtherNetwork,
-        Arc::new(LocalFsAdapter::new(
-            f.source.parent().unwrap().to_path_buf(),
-            remote,
-        )),
-    );
-    item.destination_path = Path::new(&remote_path.path)
-        .join("file")
-        .to_string_lossy()
-        .into_owned();
-    let (result, receipts) = bounded_download(f.download_move(item)).await;
-    assert!(result
-        .unwrap_err()
-        .message()
-        .contains("local filesystem destination"));
-    assert!(receipts.is_empty());
-    let ((result, receipts), ()) = bounded_download(async {
-        tokio::join!(f.download_move(f.download_source()), async {
-            let mut shortcut = download_metadata(1, false);
-            shortcut["mimeType"] = "application/vnd.google-apps.shortcut".into();
-            f.get(DRIVE_LOCAL_SOURCE, &shortcut.to_string()).await;
+    let path = f.download_path();
+    let unsupported = &f
+        .runtime
+        .backend_error_guidance()
+        .drive_source_move_unsupported;
+    for (policy, occupied) in [
+        (ConflictResolution::Fail, false),
+        (ConflictResolution::Skip, false),
+        (ConflictResolution::Skip, true),
+        (ConflictResolution::Overwrite, true),
+    ] {
+        if occupied {
+            std::fs::write(&path, b"existing").unwrap();
+        }
+        let skip = matches!(policy, ConflictResolution::Skip) && occupied;
+        let (result, receipts) = bounded_download(async {
+            tokio::select! {
+                biased;
+                request = f.listener.accept() => panic!("unexpected Drive request: {request:?}"),
+                result = f.runtime.clone().apply_pending_item_recording(
+                    JobId(7801),
+                    0,
+                    (f.download_source(), None, None),
+                    true,
+                    policy,
+                    0,
+                ) => result,
+            }
         })
-    })
-    .await;
-    assert!(result.is_err());
-    assert!(!f.download_path().exists());
-    assert!(receipts.is_empty());
+        .await;
+        assert!(receipts.is_empty());
+        if skip {
+            assert!(!result.unwrap().applied);
+        } else {
+            assert_eq!(result.unwrap_err().message(), unsupported);
+        }
+        if occupied {
+            assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+        } else {
+            assert!(!path.exists());
+        }
+    }
 }
 
 #[tokio::test]
