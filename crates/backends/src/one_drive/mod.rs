@@ -18,7 +18,7 @@ use upload::{FRAGMENT_ALIGNMENT, FRAGMENT_LIMIT};
 
 const GRAPH_URL: &str = "https://graph.microsoft.com/v1.0/";
 const LIST_FIELDS: &str = "id,name,folder,file";
-const STAT_FIELDS: &str = "id,name,folder,file,size,lastModifiedDateTime,createdDateTime";
+const STAT_FIELDS: &str = "id,name,folder,file,size,lastModifiedDateTime,createdDateTime,eTag";
 
 /// Graph transport and JSON buffering limits. Timeouts do not bound token provider calls.
 #[derive(Clone, Copy)]

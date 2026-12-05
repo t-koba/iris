@@ -1528,6 +1528,7 @@ impl BackendAdapter for GoogleDriveAdapter {
                 kind: OperationKind::Copy,
             },
             stable_id: Some(StableId(file.id)),
+            etag: None,
         })
     }
 

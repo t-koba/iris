@@ -154,8 +154,8 @@ pub fn select_copy_method(
     CopyMethod::ClientRelayCopy
 }
 
-/// Prefer same-backend rename. Otherwise the source must support permanent deletion;
-/// prefer server-side copy + verify + delete over relay copy + verify + delete.
+/// Prefer same-backend rename. Revision-bound trash uses relay + verify; otherwise
+/// require permanent deletion and prefer server-side copy when available.
 pub fn select_move_method(
     src_capabilities: &CapabilitySet,
     _dst_capabilities: &CapabilitySet,
@@ -163,6 +163,10 @@ pub fn select_move_method(
 ) -> Option<MoveMethod> {
     if same_backend && src_capabilities.can_rename {
         return Some(MoveMethod::RenameMove);
+    }
+
+    if src_capabilities.can_conditional_trash {
+        return Some(MoveMethod::ClientRelayThenDelete);
     }
 
     if !src_capabilities.can_permanently_delete {
@@ -254,6 +258,23 @@ mod tests {
             Some(MoveMethod::RenameMove)
         );
         assert_eq!(select_move_method(&source, &local_caps(), false), None);
+    }
+
+    #[test]
+    fn conditional_trash_moves_use_relay_without_permanent_delete() {
+        let source = CapabilitySet {
+            can_server_side_copy: true,
+            can_conditional_trash: true,
+            ..CapabilitySet::default()
+        };
+        assert_eq!(
+            select_move_method(&source, &source, true),
+            Some(MoveMethod::ClientRelayThenDelete)
+        );
+        assert_eq!(
+            select_move_method(&source, &local_caps(), false),
+            Some(MoveMethod::ClientRelayThenDelete)
+        );
     }
 
     #[test]

@@ -7,4 +7,6 @@
 
 Iris can list folders, read metadata and file bytes (including ranges), create folders, upload or replace files, move or rename items, and move deleted items to the recycle bin or delete them permanently. It does not connect SharePoint libraries or enumerate multiple drives. Uploads use Graph upload sessions with at most 10 MiB buffered per fragment; Microsoft service limits still apply.
 
+When moving files from OneDrive to another provider, Iris verifies the copy and sends the source file to the OneDrive recycle bin only if it still has the revision recorded before copying. If the revision changed or cannot be confirmed, Iris leaves the source and the copied destination in place and reports that the move could not finish. Iris does not recursively delete OneDrive source folders during cross-provider moves. A folder move can be incomplete even when its files were copied. Explicit **Delete Permanently** still bypasses the recycle bin.
+
 Iris saves the refresh token in the OS credential store and keeps access tokens only in memory. **Disconnect** removes the saved connection and its local credential; it does not revoke consent at Microsoft. If sign-in works but no refresh token is returned, check the `offline_access` scope and authorize again.

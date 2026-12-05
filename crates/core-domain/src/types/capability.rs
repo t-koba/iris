@@ -10,11 +10,13 @@ pub struct CapabilitySet {
     pub can_server_side_copy: bool,
     pub can_provide_progress: bool,
     pub can_verify_by_checksum: bool,
-    /// Whether the adapter implements `DeleteMode::Permanent` for copy-then-delete moves.
+    /// Whether the adapter implements `DeleteMode::Permanent`.
     /// This does not guarantee that any particular resource permits deletion.
     pub can_permanently_delete: bool,
     /// Whether `DeleteMode::Trash` is available. Otherwise deletes are permanent and the UI warns.
     pub can_trash: bool,
+    /// Whether move cleanup can trash the exact file revision given a strong ETag.
+    pub can_conditional_trash: bool,
     /// Whether the backend returns an ETag, letting VerifyLight compare it.
     pub can_etag: bool,
 }

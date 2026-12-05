@@ -589,6 +589,7 @@ async fn metadata_is_l1_and_checked_against_the_requested_identity() {
     let adapter = mock.adapter(&tokens, 4096);
     let mut metadata: serde_json::Value = serde_json::from_str(FILE).unwrap();
     metadata["size"] = 12.into();
+    metadata["eTag"] = r#""revision-1""#.into();
     metadata["lastModifiedDateTime"] = "1970-01-01T00:00:01.25Z".into();
     metadata["createdDateTime"] = "1970-01-01T01:00:00+01:00".into();
     let metadata = metadata.to_string();
@@ -608,6 +609,7 @@ async fn metadata_is_l1_and_checked_against_the_requested_identity() {
     assert_eq!(stat.level, MetadataLevel::L1);
     assert!(!stat.is_dir);
     assert_eq!(stat.size, Some(12));
+    assert_eq!(stat.etag.as_deref(), Some(r#""revision-1""#));
     assert_eq!(stat.ctime, Some(UNIX_EPOCH));
     assert_eq!(
         stat.mtime,
@@ -629,7 +631,10 @@ async fn metadata_is_l1_and_checked_against_the_requested_identity() {
         GraphError::InvalidItem,
     );
     assert_eq!(tokens.calls(), 6);
-    assert!(target(&server.await.unwrap()[0]).starts_with("/v1.0/me/drive/items/disk!file?"));
+    let requests = server.await.unwrap();
+    let stat_target = target(&requests[0]);
+    assert!(stat_target.starts_with("/v1.0/me/drive/items/disk!file?"));
+    assert!(stat_target.ends_with("%2CeTag"));
 }
 
 #[tokio::test]

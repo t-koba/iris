@@ -341,6 +341,18 @@ pub trait BackendAdapter: Send + Sync + std::any::Any {
         mode: DeleteMode,
     ) -> Result<OperationTicket, BackendError>;
 
+    /// Trash an exact file only if its current strong ETag matches the supplied revision.
+    /// The backend must enforce the condition at mutation time, not just at lookup.
+    async fn trash_if_match(
+        &self,
+        _object: &ObjectRef,
+        _expected_strong_etag: &str,
+    ) -> Result<OperationTicket, BackendError> {
+        Err(BackendError::Unsupported {
+            operation: "conditional trash",
+        })
+    }
+
     /// Remove a directory only if the storage system can enforce emptiness at deletion.
     /// Returns `Ok(false)` for a non-empty directory, without removing any entries.
     /// A listing followed by a recursive delete does not satisfy this contract.

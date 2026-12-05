@@ -16,6 +16,8 @@ pub struct WriteOutcome {
     pub ticket: OperationTicket,
     /// Exact identity confirmed by the backend, when available.
     pub stable_id: Option<StableId>,
+    /// Strong ETag of the committed revision, from the write response itself.
+    pub etag: Option<String>,
 }
 
 impl From<OperationTicket> for WriteOutcome {
@@ -23,6 +25,7 @@ impl From<OperationTicket> for WriteOutcome {
         Self {
             ticket,
             stable_id: None,
+            etag: None,
         }
     }
 }

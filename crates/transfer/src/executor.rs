@@ -33,6 +33,8 @@ type PauseFuture = Pin<Box<dyn Future<Output = Result<(), watch::error::RecvErro
 
 #[derive(Debug)]
 pub struct TransferResult {
+    /// Strong ETag observed before reading the source; never refreshed after copying.
+    pub source_etag: Option<String>,
     pub bytes_transferred: u64,
     /// Exact destination returned by the write, when the adapter confirms its identity.
     pub destination: Option<ObjectRef>,
@@ -342,7 +344,7 @@ pub async fn client_relay_copy(
         Err(error) if src_capabilities.can_range_read => return Err(error),
         Err(_) => None,
     };
-    let result = relay_copy_data(
+    let mut result = relay_copy_data(
         src_backend,
         src,
         dst_backend,
@@ -352,7 +354,7 @@ pub async fn client_relay_copy(
         src_metadata.as_ref(),
     )
     .await?;
-    if let Some(mtime) = src_metadata.and_then(|metadata| metadata.mtime) {
+    if let Some(mtime) = src_metadata.as_ref().and_then(|metadata| metadata.mtime) {
         preserve_destination_mtime(
             dst_backend,
             result.destination.as_ref().unwrap_or(dst),
@@ -360,6 +362,9 @@ pub async fn client_relay_copy(
         )
         .await;
     }
+    result.source_etag = src_metadata
+        .and_then(|metadata| metadata.etag)
+        .filter(|tag| is_strong_http_etag(tag));
     Ok(result)
 }
 
@@ -602,6 +607,7 @@ async fn write_relay_stream(
     debug!("client relay copy completed: {} bytes", bytes_read);
 
     Ok(TransferResult {
+        source_etag: None,
         bytes_transferred: total_bytes.unwrap_or(bytes_read),
         destination,
     })
@@ -611,6 +617,7 @@ async fn write_relay_stream(
 pub fn finish_file(progress_tx: &watch::Sender<ProgressInfo>, bytes: u64) -> TransferResult {
     let _ = progress_tx.send(ProgressInfo::single_file(bytes, Some(bytes), true));
     TransferResult {
+        source_etag: None,
         bytes_transferred: bytes,
         destination: None,
     }
@@ -618,17 +625,27 @@ pub fn finish_file(progress_tx: &watch::Sender<ProgressInfo>, bytes: u64) -> Tra
 
 /// Only called after verification succeeded.
 #[tracing::instrument(
-    skip(src_backend),
+    skip(src_backend, source_etag),
     fields(path_hash = %iris_core_domain::observability::path_hash(&src.display_path))
 )]
 pub async fn delete_source_after_verify(
     src_backend: &dyn BackendAdapter,
     src: &ObjectRef,
+    source_etag: Option<&str>,
 ) -> Result<(), BackendError> {
     use iris_core_domain::types::options::DeleteMode;
 
-    debug!("deleting source after successful verify");
-    src_backend.delete(src, DeleteMode::Permanent).await?;
+    debug!("removing source after successful verify");
+    if src_backend.capabilities().can_conditional_trash {
+        let etag = source_etag.filter(|tag| is_strong_http_etag(tag)).ok_or(
+            BackendError::Unsupported {
+                operation: "move source without a strong ETag captured before copying",
+            },
+        )?;
+        src_backend.trash_if_match(src, etag).await?;
+    } else {
+        src_backend.delete(src, DeleteMode::Permanent).await?;
+    }
     Ok(())
 }
 
@@ -710,7 +727,7 @@ pub async fn move_via_relay_with_verify_and_control(
     if control.is_some_and(|control| control.cancel_token().is_cancelled()) {
         return transfer_canceled();
     }
-    delete_source_after_verify(src_backend, src).await?;
+    delete_source_after_verify(src_backend, src, copy_result.source_etag.as_deref()).await?;
     Ok(copy_result)
 }
 
@@ -1496,6 +1513,7 @@ mod tests {
         metadata_has_size: bool,
         metadata_has_etag: bool,
         metadata_etag_override: Option<String>,
+        conditional_trash_etag: Option<Mutex<Option<String>>>,
         require_content_length: bool,
         generated_source: Option<(String, u64)>,
         source_bytes_read: Arc<AtomicU64>,
@@ -1541,6 +1559,7 @@ mod tests {
                 metadata_has_size: true,
                 metadata_has_etag: true,
                 metadata_etag_override: None,
+                conditional_trash_etag: None,
                 require_content_length: false,
                 generated_source: None,
                 source_bytes_read: Arc::new(AtomicU64::new(0)),
@@ -2175,6 +2194,29 @@ mod tests {
             })
         }
 
+        async fn trash_if_match(
+            &self,
+            object: &ObjectRef,
+            expected: &str,
+        ) -> Result<OperationTicket, BackendError> {
+            let etag = self
+                .conditional_trash_etag
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap();
+            if etag.as_deref() != Some(expected) {
+                return Err(BackendError::Conflict {
+                    object: object.clone(),
+                });
+            }
+            self.files.lock().unwrap().remove(&object.display_path);
+            Ok(OperationTicket {
+                id: TicketId(2),
+                kind: OperationKind::Delete,
+            })
+        }
+
         async fn delete(
             &self,
             object: &ObjectRef,
@@ -2221,11 +2263,15 @@ mod tests {
                 mtime: None,
                 ctime: None,
                 content_type: None,
-                etag: self.metadata_has_etag.then(|| {
-                    self.metadata_etag_override.clone().unwrap_or_else(|| {
-                        format!("\"etag-{}\"", self.metadata_size_override.unwrap_or(len))
+                etag: if let Some(etag) = &self.conditional_trash_etag {
+                    etag.lock().unwrap().clone()
+                } else {
+                    self.metadata_has_etag.then(|| {
+                        self.metadata_etag_override.clone().unwrap_or_else(|| {
+                            format!("\"etag-{}\"", self.metadata_size_override.unwrap_or(len))
+                        })
                     })
-                }),
+                },
             })
         }
 
@@ -2245,6 +2291,7 @@ mod tests {
                 can_provide_progress: true,
                 can_verify_by_checksum: true,
                 can_etag: true,
+                can_conditional_trash: self.conditional_trash_etag.is_some(),
                 ..CapabilitySet::default()
             }
         }
@@ -2375,6 +2422,70 @@ mod tests {
     #[tokio::test]
     async fn relay_move_uncancelled_verifies_before_deleting_once() {
         relay_move_with_blocked_verification(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn relay_move_trashes_only_a_matching_revision_captured_before_the_copy() {
+        let old = r#""old""#;
+        let new = r#""new""#;
+        let payload = b"same bytes even after a revision change";
+        for (captured, live) in [(Some(old), old), (Some(old), new), (None, new)] {
+            let mut source = MockBackend::new("src", false);
+            source.conditional_trash_etag = Some(Mutex::new(captured.map(str::to_owned)));
+            source.put("a.bin", payload);
+            let mut destination = MockBackend::new("dst", false);
+            let gate = Arc::new(VerificationReadGate {
+                started: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+                cancel_on_finish: None,
+            });
+            destination.verification_read_gate = Some(gate.clone());
+            let src = make_ref("src", "a.bin");
+            let dst = make_ref("dst", "b.bin");
+            let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+            let result = tokio::time::timeout(Duration::from_secs(2), async {
+                let (result, ()) = tokio::join!(
+                    move_via_relay_with_verify_and_control(
+                        &source,
+                        &src,
+                        &destination,
+                        &dst,
+                        &tx,
+                        MoveRelayOptions::default(),
+                    ),
+                    async {
+                        gate.started.notified().await;
+                        assert_eq!(
+                            destination.get("b.bin").as_deref(),
+                            Some(payload.as_slice())
+                        );
+                        *source
+                            .conditional_trash_etag
+                            .as_ref()
+                            .unwrap()
+                            .lock()
+                            .unwrap() = Some(live.into());
+                        gate.release.notify_one();
+                    },
+                );
+                result
+            })
+            .await
+            .unwrap();
+            match captured {
+                Some(tag) if tag == live => {
+                    assert_eq!(result.unwrap().source_etag.as_deref(), Some(old))
+                }
+                Some(_) => assert!(matches!(result, Err(BackendError::Conflict { .. }))),
+                None => assert!(matches!(result, Err(BackendError::Unsupported { .. }))),
+            }
+            assert!(source.deleted_paths().is_empty());
+            assert_eq!(source.get("a.bin").is_none(), captured == Some(live));
+            assert_eq!(
+                destination.get("b.bin").as_deref(),
+                Some(payload.as_slice())
+            );
+        }
     }
 
     #[tokio::test]

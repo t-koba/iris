@@ -187,6 +187,7 @@ async fn simple_create_and_empty_writes_are_length_checked_and_never_replace_by_
         .await
         .unwrap();
     assert_eq!(made.stable_id, Some(StableId("new".into())));
+    assert_eq!(made.etag.as_deref(), Some(ETAG));
     let empty = write(&adapter, &dst, Vec::new(), ConflictResolution::Fail)
         .await
         .unwrap();
@@ -1143,4 +1144,49 @@ async fn delete_modes_are_distinct_and_neither_can_delete_root_or_use_an_unverif
         .all(|request| method_target(request).starts_with("GET ")));
     requests.iter().for_each(|request| bearer(request));
     assert_eq!(requests.len(), tokens.calls());
+}
+
+#[tokio::test]
+async fn conditional_trash_uses_only_the_copied_revision_and_propagates_graph_conflict() {
+    let graph = Mock::bind().await;
+    let tokens = Tokens::default();
+    let adapter = graph.adapter(&tokens, 4096);
+    assert!(adapter.capabilities().can_conditional_trash);
+    let object = child(FILE_ID, PARENT, NAME);
+    let mut item = file(FILE_ID, PARENT, NAME, 1);
+    let matching = json(&item.to_string());
+    item["eTag"] = r#""newer""#.into();
+    let newer = json(&item.to_string());
+    item.as_object_mut().unwrap().remove("eTag");
+    let missing = json(&item.to_string());
+    let server = graph.serve(vec![
+        newer,
+        missing,
+        matching.clone(),
+        reply("412 Precondition Failed", "", ""),
+        matching,
+        no_content(),
+    ]);
+    for _ in 0..3 {
+        assert!(matches!(
+            adapter.trash_if_match(&object, ETAG).await,
+            Err(BackendError::Conflict { .. })
+        ));
+    }
+    assert!(matches!(
+        adapter.trash_if_match(&object, ETAG).await.unwrap().kind,
+        OperationKind::Delete
+    ));
+    let requests = server.await.unwrap();
+    for (index, request) in requests.iter().enumerate() {
+        if [3, 5].contains(&index) {
+            assert_eq!(
+                method_target(request),
+                "DELETE /v1.0/me/drive/items/disk!file"
+            );
+            assert_eq!(header_value(request, "if-match"), Some(ETAG));
+        } else {
+            assert!(method_target(request).starts_with("GET /v1.0/me/drive/items/disk!file?"));
+        }
+    }
 }

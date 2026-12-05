@@ -10,7 +10,7 @@ use iris_core_domain::{
         capability::CapabilitySet,
         error::{AuthErrorDetail, BackendError, NetworkErrorDetail},
         list::{EntryNameOnly, ListCursor, ListPage, ListedEntry},
-        metadata::{MetadataLevel, MetadataResult},
+        metadata::{is_strong_http_etag, MetadataLevel, MetadataResult},
         object::{BackendId, ObjectKey, ObjectRef, StableId},
         operation::{
             ExactMove, MoveEndpoint, OperationKind, OperationTicket, TicketId, WriteOutcome,
@@ -230,7 +230,7 @@ impl BackendAdapter for OneDriveAdapter {
             mtime: timestamp(item.last_modified_date_time.as_deref())?,
             ctime: timestamp(item.created_date_time.as_deref())?,
             content_type: item.file.and_then(|file| file.mime_type),
-            etag: None,
+            etag: item.etag.filter(|tag| is_strong_http_etag(tag)),
         })
     }
 
@@ -263,6 +263,8 @@ impl BackendAdapter for OneDriveAdapter {
             can_range_read: true,
             can_rename: true,
             can_trash: true,
+            can_conditional_trash: true,
+            can_etag: true,
             can_permanently_delete: true,
             ..CapabilitySet::default()
         }
@@ -330,6 +332,7 @@ impl BackendAdapter for OneDriveAdapter {
         Ok(WriteOutcome {
             ticket: self.ticket(OperationKind::Copy),
             stable_id: Some(StableId(item.id)),
+            etag: item.etag.filter(|tag| is_strong_http_etag(tag)),
         })
     }
 
@@ -480,6 +483,33 @@ impl BackendAdapter for OneDriveAdapter {
             DeleteMode::Permanent => self.client.permanently_delete_item(&item).await,
         };
         result.map_err(|error| object_error(error, object, "delete"))?;
+        Ok(self.ticket(OperationKind::Delete))
+    }
+
+    async fn trash_if_match(
+        &self,
+        object: &ObjectRef,
+        expected_strong_etag: &str,
+    ) -> Result<OperationTicket, BackendError> {
+        if !is_strong_http_etag(expected_strong_etag) {
+            return Err(conflict(object));
+        }
+        let item = self
+            .exact_child(
+                object,
+                parent_id(object)?,
+                basename(&object.display_path),
+                "conditional trash",
+            )
+            .await?;
+        // A folder's ETag cannot guard its descendants. Do not allow recursive cleanup.
+        if item.file.is_none() || item.etag.as_deref() != Some(expected_strong_etag) {
+            return Err(conflict(object));
+        }
+        self.client
+            .trash_item(&item)
+            .await
+            .map_err(|error| object_error(error, object, "conditional trash"))?;
         Ok(self.ticket(OperationKind::Delete))
     }
 }

@@ -81,8 +81,8 @@ use iris_thumb_preview::encoded::probe_encoded_image_bytes;
 use iris_thumb_preview::metadata::ImageMetadata;
 use iris_thumb_preview::pipeline::ThumbnailPipeline;
 use iris_transfer::executor::{
-    client_relay_copy, move_via_relay_with_verify_and_control, CopyRelayOptions, MoveRelayOptions,
-    ResumableTransferContext, TransferControl, TransferResult,
+    client_relay_copy, delete_source_after_verify, move_via_relay_with_verify_and_control,
+    CopyRelayOptions, MoveRelayOptions, ResumableTransferContext, TransferControl, TransferResult,
 };
 use iris_transfer::job_manager::{ConcurrencyLimits, JobManager};
 use iris_transfer::method_selector::{
@@ -521,11 +521,10 @@ async fn verify_and_delete_move(
         transfer_verify::verify_object_copy(src_backend, src, dst_backend, dst, high_risk_path),
     )
     .await?;
-    src_backend
-        .delete(src, DeleteMode::Permanent)
+    // This server-side copy method does not produce a pre-copy revision token.
+    delete_source_after_verify(src_backend, src, None)
         .await
-        .map_err(|error| error.to_string())?;
-    Ok(())
+        .map_err(|error| error.to_string())
 }
 
 // Verification is read-only and may be dropped; the subsequent irreversible delete is not.

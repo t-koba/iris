@@ -5,7 +5,7 @@ use super::*;
 use crate::undo::UndoItem;
 use crate::undo_backup::{SnapshotLease, SnapshotStore};
 use iris_core_domain::types::read_handle::ReadHandle;
-use iris_transfer::executor::client_relay_copy_from_handle;
+use iris_transfer::executor::{client_relay_copy_from_handle, delete_source_after_verify};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[derive(Default)]
@@ -36,11 +36,15 @@ struct Change {
     before_mtime: Option<SystemTime>,
     after_mtime: Option<SystemTime>,
     is_move: bool,
-    /// Latest known source ref after an Undo recreation. Google Drive (and local
-    /// inode IDs) cannot generally recreate a deleted source with its old file
-    /// ID, so a recreated source carries a new ID. Redo verifies against this
-    /// updated ref instead of claiming the original ID is preserved.
-    current_source: Mutex<Option<ObjectRef>>,
+    source_etag: Option<String>,
+    /// Undo recreates a new object; Redo must use that write's identity and revision.
+    recreated_source: Mutex<Option<RecreatedSource>>,
+}
+
+#[derive(Clone, Debug)]
+struct RecreatedSource {
+    object: ObjectRef,
+    etag: Option<String>,
 }
 
 /// The journal owns both leases together. Equality is identity of this capture, not its bytes.
@@ -62,6 +66,10 @@ impl DriveOverwrite {
 
     pub(super) fn destination(&self) -> &ObjectRef {
         &self.0.target
+    }
+
+    pub(super) fn source_etag(&self) -> Option<&str> {
+        self.0.source_etag.as_deref()
     }
 
     pub(super) async fn verify_directory_move_source(
@@ -103,7 +111,8 @@ impl DriveOverwrite {
             before_mtime: copy.before_mtime,
             after_mtime: copy.after_mtime,
             is_move: true,
-            current_source: Mutex::new(None),
+            source_etag: copy.source_etag.clone(),
+            recreated_source: Mutex::new(None),
         });
     }
 }
@@ -252,19 +261,20 @@ impl AppRuntime {
             saved.overwrite.clone()
         } else {
             let store = self.overwrite_store().await?;
-            let (after, after_mtime) =
+            let (after, source_metadata) =
                 capture(&store, src.adapter.as_ref(), &source, false, control).await?;
-            let (before, before_mtime) =
+            let (before, target_metadata) =
                 capture(&store, dst.adapter.as_ref(), target, true, control).await?;
             DriveOverwrite(Arc::new(Change {
                 source,
                 target: target.clone(),
                 before,
                 after,
-                before_mtime,
-                after_mtime,
+                before_mtime: target_metadata.mtime,
+                after_mtime: source_metadata.mtime,
+                source_etag: source_metadata.etag,
                 is_move: false,
-                current_source: Mutex::new(None),
+                recreated_source: Mutex::new(None),
             }))
         };
         // The old remote comparison happens before potentially lengthy source capture.
@@ -354,9 +364,10 @@ impl AppRuntime {
         }
         // Directories and native Drive exports cannot be represented by the
         // binary snapshot used for an exact-ID destination overwrite.
-        if !src.adapter.capabilities().can_permanently_delete {
+        let capabilities = src.adapter.capabilities();
+        if !capabilities.can_permanently_delete && !capabilities.can_conditional_trash {
             return Err(
-                "Drive move requires permanent deletion support on the source; destination was left unchanged"
+                "Drive move requires permanent deletion or conditional trash support on the source; destination was left unchanged"
                     .into(),
             );
         }
@@ -473,19 +484,20 @@ impl AppRuntime {
                 return Err("Drive move source identity changed at its selected path".into());
             }
             let store = self.overwrite_store().await?;
-            let (after, after_mtime) =
+            let (after, source_metadata) =
                 capture(&store, src.adapter.as_ref(), &live_source, true, control).await?;
-            let (before, before_mtime) =
+            let (before, target_metadata) =
                 capture(&store, dst.adapter.as_ref(), target, true, control).await?;
             DriveOverwrite(Arc::new(Change {
                 source: live_source,
                 target: target.clone(),
                 before,
                 after,
-                before_mtime,
-                after_mtime,
+                before_mtime: target_metadata.mtime,
+                after_mtime: source_metadata.mtime,
+                source_etag: source_metadata.etag,
                 is_move: true,
-                current_source: Mutex::new(None),
+                recreated_source: Mutex::new(None),
             }))
         };
         // Exact-ID overwrite preserving the destination ID.
@@ -514,7 +526,7 @@ impl AppRuntime {
         if control.cancel_token().is_cancelled() {
             return Err(recovery_error("transfer canceled"));
         }
-        // Verify the exact destination before the irreversible source deletion.
+        // Verify the exact destination before removing the source.
         match compare(
             dst.adapter.as_ref(),
             target,
@@ -582,9 +594,8 @@ impl AppRuntime {
         if control.cancel_token().is_cancelled() {
             return Err(recovery_error("transfer canceled"));
         }
-        delete_exact_source(src.adapter.as_ref(), &live_source).await?;
-        // A lost delete acknowledgement is reconciled only after an exact-ID
-        // stat confirms the source is gone; cancellation cannot undo that fact.
+        delete_exact_source(src.adapter.as_ref(), &live_source, overwrite.source_etag()).await?;
+        // Once cleanup succeeds, cancellation cannot undo it.
         lock(&self.drive_overwrites.recovery).remove(&reservation.key);
         self.invalidate_transfer_path(source_path, &src, &live_source);
         Ok((
@@ -724,9 +735,11 @@ impl AppRuntime {
         }
         let source_path = Path::new(&item.source_path);
         let src = self.resolve_backend(source_path);
-        let expected_source = lock(&overwrite.0.current_source)
-            .clone()
-            .unwrap_or_else(|| overwrite.0.source.clone());
+        let recreated = lock(&overwrite.0.recreated_source).clone();
+        let (expected_source, source_etag) = match &recreated {
+            Some(source) => (&source.object, source.etag.as_deref()),
+            None => (&overwrite.0.source, overwrite.source_etag()),
+        };
         if src.backend_id != expected_source.key.backend_id {
             return Err("The Drive move source backend is unavailable".into());
         }
@@ -739,7 +752,7 @@ impl AppRuntime {
             // losing its acknowledgement. A missing path alone does not prove
             // that an ID-addressed source was deleted rather than moved elsewhere.
             if saved.is_some() {
-                match src.adapter.stat(&expected_source).await {
+                match src.adapter.stat(expected_source).await {
                     Err(error) if is_not_found(&error) => {}
                     Ok(_) => {
                         return Err(recovery_error(
@@ -754,7 +767,7 @@ impl AppRuntime {
                         self.reconcile_copy_delete_move(
                             source_path,
                             &src,
-                            &expected_source,
+                            expected_source,
                             &item.destination_path,
                             &dst,
                             target,
@@ -767,7 +780,7 @@ impl AppRuntime {
             return Err("Drive move source is no longer available".into());
         }
         let live_source = self.object_ref_for_path(source_path, &src)?;
-        if !same_target(&live_source, &expected_source) {
+        if !same_target(&live_source, expected_source) {
             return Err("Drive move source path holds an unexpected entry".into());
         }
         match compare(
@@ -845,7 +858,7 @@ impl AppRuntime {
                 return Err(recovery_error("Drive move source changed before deletion"));
             }
         }
-        delete_exact_source(src.adapter.as_ref(), &live_source).await?;
+        delete_exact_source(src.adapter.as_ref(), &live_source, source_etag).await?;
         lock(&self.drive_overwrites.recovery).remove(&reservation.key);
         self.invalidate_transfer_path(source_path, &src, &live_source);
         Ok(())
@@ -859,32 +872,25 @@ impl AppRuntime {
         let source_path = Path::new(&item.source_path);
         let src = self.resolve_backend(source_path);
         if src.backend_id != overwrite.0.source.key.backend_id {
-            // A recreated source keeps the original backend; a different backend
-            // means the environment changed.
-            if lock(&overwrite.0.current_source)
-                .as_ref()
-                .is_none_or(|current| src.backend_id != current.key.backend_id)
-            {
-                return Err("The Drive move source backend is unavailable".into());
-            }
+            return Err("The Drive move source backend is unavailable".into());
         }
         // Resolve the source path freshly. Stat-by-ID alone could mistake an
         // externally moved source for one still at the original location.
-        let probe = lock(&overwrite.0.current_source)
-            .clone()
-            .unwrap_or_else(|| overwrite.0.source.clone());
+        let recreated = lock(&overwrite.0.recreated_source).clone();
+        let probe = recreated
+            .as_ref()
+            .map_or(&overwrite.0.source, |source| &source.object);
         let guidance = self.backend_error_guidance();
         if self
             .destination_entry_exists(source_path, &guidance)
             .await?
         {
             let live = self.object_ref_for_path(source_path, &src)?;
-            if !same_target(&live, &probe) {
+            if !same_target(&live, probe) {
                 return Err("Drive move source path holds an unexpected entry".into());
             }
             match compare(src.adapter.as_ref(), &live, &overwrite.0.after, None, None).await {
                 Ok(Match::Expected) => {
-                    *lock(&overwrite.0.current_source) = Some(live.clone());
                     self.invalidate_transfer_path(source_path, &src, &live);
                     self.remember_remote_destination_if_known(&src, &live);
                     return Ok(());
@@ -892,7 +898,7 @@ impl AppRuntime {
                 _ => return Err("Drive move source path holds unexpected bytes".into()),
             }
         }
-        match src.adapter.stat(&probe).await {
+        match src.adapter.stat(probe).await {
             Ok(_) => {
                 return Err(
                     "Drive move source identity no longer exists at its original path".into(),
@@ -934,6 +940,9 @@ impl AppRuntime {
             .map_err(|error| error.to_string())?;
         // Google Drive cannot recreate the deleted source with its old file ID:
         // retain the newly created ref for Redo instead of claiming preservation.
+        // A later stat could return an external edit (even one with identical bytes).
+        // Only the successful create response can authorize Redo's source cleanup.
+        let etag = outcome.stable_id.as_ref().and(outcome.etag);
         let new_ref = if let Some(stable_id) = outcome.stable_id {
             ObjectRef {
                 key: ObjectKey {
@@ -973,7 +982,10 @@ impl AppRuntime {
                 ));
             }
         }
-        *lock(&overwrite.0.current_source) = Some(live.clone());
+        *lock(&overwrite.0.recreated_source) = Some(RecreatedSource {
+            object: live.clone(),
+            etag,
+        });
         self.remember_remote_destination_if_known(&src, &live);
         Ok(())
     }
@@ -1211,12 +1223,16 @@ fn snapshot_error(error: impl std::fmt::Display) -> String {
 pub(super) async fn delete_exact_source(
     backend: &dyn BackendAdapter,
     source: &ObjectRef,
+    source_etag: Option<&str>,
 ) -> Result<(), String> {
-    let delete_error = backend
-        .delete(source, DeleteMode::Permanent)
-        .await
-        .err()
-        .map(|error| error.to_string());
+    // Conditional cleanup is authoritative; a conflict must never be reconciled as a
+    // successful deletion. Keep the legacy ambiguity check only for permanent deletion.
+    let conditional = backend.capabilities().can_conditional_trash;
+    let result = delete_source_after_verify(backend, source, source_etag).await;
+    if conditional {
+        return result.map_err(|error| recovery_error(&error.to_string()));
+    }
+    let delete_error = result.err().map(|error| error.to_string());
     match backend.stat(source).await {
         Err(error) if is_not_found(&error) => Ok(()),
         Ok(_) => Err(recovery_error(
@@ -1293,7 +1309,7 @@ async fn full_handle(
     backend: &dyn BackendAdapter,
     object: &ObjectRef,
     require_binary_size: bool,
-) -> Result<(ReadHandle, Option<u64>, Option<SystemTime>), String> {
+) -> Result<(ReadHandle, MetadataResult), String> {
     let id = &object.key.stable_id;
     if id.0.is_empty() || id.0.starts_with("pending:") || (is_drive(object) && id.0 == "root") {
         return Err("Drive overwrite requires exact file identities".into());
@@ -1330,7 +1346,7 @@ async fn full_handle(
     {
         return Err("Drive overwrite file identity changed".into());
     }
-    Ok((handle, metadata.size, metadata.mtime))
+    Ok((handle, metadata))
 }
 
 async fn capture(
@@ -1339,15 +1355,15 @@ async fn capture(
     object: &ObjectRef,
     require_binary_size: bool,
     control: &TransferControl,
-) -> Result<(SnapshotLease, Option<SystemTime>), String> {
-    let (handle, metadata_size, mtime) = read_probe(Some(control), || async {
+) -> Result<(SnapshotLease, MetadataResult), String> {
+    let (handle, metadata) = read_probe(Some(control), || async {
         full_handle(backend, object, require_binary_size).await
     })
     .await?;
     let content_length = handle.content_length;
     let snapshot = capture_controlled(store, handle.stream, control).await?;
     if content_length.is_some_and(|size| size != snapshot.len())
-        || metadata_size.is_some_and(|size| size != snapshot.len())
+        || metadata.size.is_some_and(|size| size != snapshot.len())
     {
         return Err("Drive overwrite stream did not match its declared size".into());
     }
@@ -1359,7 +1375,7 @@ async fn capture(
     {
         return Err("Drive overwrite file identity changed during capture".into());
     }
-    Ok((snapshot, mtime))
+    Ok((snapshot, metadata))
 }
 
 async fn capture_controlled<R>(
@@ -1477,8 +1493,8 @@ async fn compare(
     replacement: Option<&SnapshotLease>,
     control: Option<&TransferControl>,
 ) -> Result<Match, String> {
-    let (handle, size, _) = read_probe(control, || full_handle(backend, target, true)).await?;
-    let size = size.ok_or("Drive target size is unavailable")?;
+    let (handle, metadata) = read_probe(control, || full_handle(backend, target, true)).await?;
+    let size = metadata.size.ok_or("Drive target size is unavailable")?;
     let mut remote = handle.stream;
     let mut expected = if expected.len() == size {
         Some(expected.reader().await.map_err(snapshot_error)?)

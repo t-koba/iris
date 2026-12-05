@@ -64,6 +64,16 @@ struct PostEofIdentityProbe {
     entered: Arc<Notify>,
 }
 
+struct ConditionalTrash {
+    etag: Option<&'static str>,
+    edit_on_overwrite: bool,
+    omit_create_etag: bool,
+}
+
+const ORIGINAL_REVISION: &str = r#""original""#;
+const RECREATED_REVISION: &str = r#""recreated""#;
+const NEWER_REVISION: &str = r#""newer""#;
+
 struct DriveState {
     source: File,
     target: File,
@@ -88,6 +98,7 @@ struct DriveState {
     mutate_target_after_source_read: bool,
     replace_source_after_target_write: bool,
     supports_delete: bool,
+    conditional_trash: Option<ConditionalTrash>,
     source_exists: bool,
     source_at_original_path: bool,
     source_stat_unknown: bool,
@@ -244,7 +255,9 @@ impl BackendAdapter for MemoryDrive {
             mtime: None,
             ctime: None,
             content_type: Some(content_type),
-            etag: None,
+            etag: (is_source || object.key.backend_id.0 == TEST_REMOTE_SOURCE_BACKEND)
+                .then(|| drive.conditional_trash.as_ref()?.etag.map(str::to_owned))
+                .flatten(),
         })
     }
 
@@ -404,6 +417,7 @@ impl BackendAdapter for MemoryDrive {
                             kind: OperationKind::Copy,
                         },
                         stable_id: Some(drive.source.object.key.stable_id.clone()),
+                        etag: None,
                     });
                 }
                 return Err(BackendError::Conflict {
@@ -420,12 +434,17 @@ impl BackendAdapter for MemoryDrive {
             drive.source_metadata_size = Some(bytes.len() as u64);
             drive.source_read_length = Some(bytes.len() as u64);
             drive.source_content_type = "application/octet-stream".into();
+            let etag = drive.conditional_trash.as_mut().and_then(|source| {
+                source.etag = Some(RECREATED_REVISION);
+                (!source.omit_create_etag).then(|| RECREATED_REVISION.to_owned())
+            });
             return Ok(WriteOutcome {
                 ticket: OperationTicket {
                     id: TicketId(drive.writes as u64),
                     kind: OperationKind::Copy,
                 },
                 stable_id: Some(new_id),
+                etag,
             });
         }
         if target.key.stable_id.0.starts_with("pending:") {
@@ -457,6 +476,7 @@ impl BackendAdapter for MemoryDrive {
                     kind: OperationKind::Copy,
                 },
                 stable_id: id,
+                etag: None,
             });
         }
         assert!(matches!(policy, ConflictResolution::Overwrite));
@@ -478,6 +498,12 @@ impl BackendAdapter for MemoryDrive {
             WriteFault::AfterCommitReadBlocks => drive.target_read_blocks = true,
             _ => {}
         }
+        if let Some(source) = &mut drive.conditional_trash {
+            if source.edit_on_overwrite {
+                source.edit_on_overwrite = false;
+                source.etag = Some(NEWER_REVISION);
+            }
+        }
         if drive.replace_source_after_target_write {
             drive.replace_source_after_target_write = false;
             drive.source.object.key.stable_id = StableId("replacement-after-write".into());
@@ -495,6 +521,7 @@ impl BackendAdapter for MemoryDrive {
                 kind: OperationKind::Copy,
             },
             stable_id: Some(drive.target.object.key.stable_id.clone()),
+            etag: None,
         })
     }
 
@@ -543,11 +570,44 @@ impl BackendAdapter for MemoryDrive {
         unreachable!("exact overwrite does not move objects")
     }
 
+    async fn trash_if_match(
+        &self,
+        object: &ObjectRef,
+        expected: &str,
+    ) -> Result<OperationTicket, BackendError> {
+        let mut drive = lock(&self.0);
+        if drive.conditional_trash.as_ref().unwrap().etag != Some(expected) {
+            return Err(BackendError::Conflict {
+                object: object.clone(),
+            });
+        }
+        if let Some(index) = drive
+            .source_children
+            .iter()
+            .position(|child| child.object.key == object.key)
+        {
+            drive.source_children.remove(index);
+        } else {
+            assert!(drive.source_exists);
+            assert_ref(object, &drive.source.object);
+            drive.source_exists = false;
+        }
+        drive.trashed_ids.push(object.key.stable_id.clone());
+        Ok(OperationTicket {
+            id: TicketId(999),
+            kind: OperationKind::Delete,
+        })
+    }
+
     async fn delete(
         &self,
         object: &ObjectRef,
         mode: DeleteMode,
     ) -> Result<OperationTicket, BackendError> {
+        assert!(
+            lock(&self.0).conditional_trash.is_none(),
+            "conditional cleanup used unconditional delete"
+        );
         if matches!(mode, DeleteMode::Trash) {
             let mut drive = lock(&self.0);
             drive.trashed_ids.push(object.key.stable_id.clone());
@@ -753,10 +813,11 @@ impl BackendAdapter for MemoryDrive {
     }
 
     fn capabilities(&self) -> CapabilitySet {
-        let supports = lock(&self.0).supports_delete;
+        let drive = lock(&self.0);
         CapabilitySet {
             can_trash: true,
-            can_permanently_delete: supports,
+            can_permanently_delete: drive.supports_delete,
+            can_conditional_trash: drive.conditional_trash.is_some(),
             ..CapabilitySet::default()
         }
     }
@@ -834,6 +895,7 @@ impl Fixture {
             mutate_target_after_source_read: false,
             replace_source_after_target_write: false,
             supports_delete: true,
+            conditional_trash: None,
             source_exists: true,
             source_at_original_path: true,
             source_stat_unknown: false,
@@ -2307,7 +2369,8 @@ async fn snapshot_files_follow_undo_history_eviction_and_redo_clearing() {
             before_mtime: None,
             after_mtime: None,
             is_move: false,
-            current_source: Mutex::new(None),
+            source_etag: None,
+            recreated_source: Mutex::new(None),
         }));
         (overwrite, paths)
     }
@@ -2838,4 +2901,141 @@ async fn drive_move_rejects_self_move_before_mutation() {
     assert!(error.contains("itself"), "{error}");
     assert_eq!(evidence.current(), TransferWriteOutcome::NoWrite);
     f.assert_target(&f.target, BEFORE, 0);
+}
+
+#[tokio::test]
+async fn conditional_overwrite_move_keeps_both_snapshots_when_same_bytes_have_a_new_revision() {
+    let f = Fixture::new();
+    lock(&f.drive.0).conditional_trash = Some(ConditionalTrash {
+        etag: Some(ORIGINAL_REVISION),
+        edit_on_overwrite: true,
+        omit_create_etag: false,
+    });
+    let error = f.drive_move().await.unwrap_err();
+    assert!(error.contains("conflict"), "{error}");
+    f.assert_source(true, AFTER);
+    f.assert_target(&f.target, AFTER, 1);
+    assert!(lock(&f.drive.0).trashed_ids.is_empty());
+    let saved = f.recovery().expect("overwrite snapshots retained");
+    assert_eq!(saved.overwrite.source_etag(), Some(ORIGINAL_REVISION));
+    assert_eq!(saved.overwrite.0.before.len(), BEFORE.len() as u64);
+    assert_eq!(saved.overwrite.0.after.len(), AFTER.len() as u64);
+}
+
+#[tokio::test]
+async fn conditional_overwrite_redo_uses_only_the_revision_created_by_undo() {
+    for (edited, missing) in [(false, false), (true, false), (false, true)] {
+        let f = Fixture::new();
+        lock(&f.drive.0).conditional_trash = Some(ConditionalTrash {
+            etag: Some(ORIGINAL_REVISION),
+            edit_on_overwrite: false,
+            omit_create_etag: missing,
+        });
+        let old_id = f.source_id();
+        let (_, item) = f.drive_move().await.unwrap();
+        f.assert_source(false, AFTER);
+        f.replay(&item, true).await.unwrap();
+        let new_id = f.source_id();
+        assert_ne!(old_id, new_id);
+        f.assert_target(&f.target, BEFORE, 3);
+        lock(&f.drive.0)
+            .conditional_trash
+            .as_mut()
+            .unwrap()
+            .edit_on_overwrite = edited;
+        let redo = f.replay(&item, false).await;
+        f.assert_target(&f.target, AFTER, 4);
+        if edited || missing {
+            let error = redo.unwrap_err();
+            assert!(
+                error.contains(if edited { "conflict" } else { "strong ETag" }),
+                "{error}"
+            );
+            f.assert_source(true, AFTER);
+            assert!(f.recovery().is_some());
+            assert_eq!(lock(&f.drive.0).trashed_ids, [old_id]);
+        } else {
+            redo.unwrap();
+            f.assert_source(false, AFTER);
+            assert_eq!(lock(&f.drive.0).trashed_ids, [old_id, new_id]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn drive_directory_cleanup_uses_each_copied_files_revision() {
+    use crate::runtime::transfer_driver::tests::install_drive_move_cleanup_pause;
+
+    for (index, captured) in [Some(ORIGINAL_REVISION), Some(NEWER_REVISION), None]
+        .into_iter()
+        .enumerate()
+    {
+        let f = Fixture::new();
+        let source = f.ordered_source_directory(&[("copied.bin", AFTER)]);
+        let (source, _) = f.register_remote_source_backend(source);
+        lock(&f.drive.0).conditional_trash = Some(ConditionalTrash {
+            etag: captured,
+            edit_on_overwrite: false,
+            omit_create_etag: false,
+        });
+        let destination = virtual_root_path(&f.target.key.backend_id).join("new-folder");
+        let job_id = JobId(9_101_030 + index as u64);
+        f.runtime
+            .job_manager
+            .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
+        let pause = install_drive_move_cleanup_pause(&job_id);
+        let error = tokio::time::timeout(PROBE_TIMEOUT, async {
+            let transfer = Arc::clone(&f.runtime).apply_pending_item(
+                job_id.clone(),
+                0,
+                PendingFileItem {
+                    source,
+                    destination_path: destination.to_string_lossy().into_owned(),
+                    installed_path: None,
+                    undoable: false,
+                },
+                true,
+                ConflictResolution::Fail,
+                0,
+            );
+            let (outcome, ()) = tokio::join!(transfer, async {
+                pause.entered.notified().await;
+                let mut state = lock(&f.drive.0);
+                assert_eq!(state.created_files[0].bytes, AFTER);
+                state.conditional_trash.as_mut().unwrap().etag = Some(ORIGINAL_REVISION);
+                pause.release.notify_one();
+            });
+            outcome.unwrap_err()
+        })
+        .await
+        .expect("directory copy and cleanup should finish");
+        let message = error.message();
+        let state = lock(&f.drive.0);
+        assert_eq!(state.created_files[0].bytes, AFTER);
+        assert!(state.source_directory.is_some());
+        match captured {
+            Some(ORIGINAL_REVISION) => {
+                assert!(
+                    message.contains("could not safely remove source directory"),
+                    "{error:?}"
+                );
+                assert!(state.source_children.is_empty());
+                assert_eq!(state.trashed_ids.len(), 1);
+            }
+            _ => {
+                assert!(
+                    message.to_lowercase().contains(if captured.is_none() {
+                        "strong etag"
+                    } else {
+                        "source revision changed"
+                    }),
+                    "{error:?}"
+                );
+                assert_eq!(state.source_children[0].bytes, AFTER);
+                assert!(state.trashed_ids.is_empty());
+            }
+        }
+        drop(state);
+        f.runtime.cancel_job(&job_id);
+    }
 }

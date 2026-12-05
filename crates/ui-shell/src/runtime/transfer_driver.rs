@@ -4,6 +4,7 @@ use super::transfer_verify::{require_exact_drive_creation, verify_object_copy};
 use super::*;
 use iris_backends::google_drive::GoogleDriveAdapter;
 use iris_backends::localfs::stable_id::get_stable_id_from_metadata;
+use iris_core_domain::types::metadata::is_strong_http_etag;
 
 /// Keeps a job's control reachable by Cancel for the entire admission and transfer.
 /// The last item releases the registration, including on preflight failure or task abort.
@@ -64,6 +65,7 @@ impl TransferExecutionContext<'_> {
         source: &ObjectRef,
         destination: Option<&ObjectRef>,
         overwrite_receipt: Option<usize>,
+        source_etag: Option<String>,
     ) {
         if let Some(journal) = self.drive_move_sources {
             journal
@@ -74,6 +76,7 @@ impl TransferExecutionContext<'_> {
                     source: source.clone(),
                     destination: destination.cloned(),
                     overwrite: overwrite_receipt,
+                    source_etag,
                 });
         }
     }
@@ -154,6 +157,7 @@ struct DriveMoveFile {
     /// Exact destination returned by the successful copy, without path lookup.
     destination: Option<ObjectRef>,
     overwrite: Option<usize>,
+    source_etag: Option<String>,
 }
 
 #[derive(Default)]
@@ -798,8 +802,13 @@ impl AppRuntime {
                             let mut receipts =
                                 context.overwrites.lock().expect("overwrite receipts");
                             let index = receipts.len();
+                            let source_etag = undo
+                                .drive_overwrite
+                                .as_ref()
+                                .and_then(|overwrite| overwrite.source_etag())
+                                .map(str::to_owned);
                             receipts.push(undo);
-                            context.record_drive_move_file(source, None, Some(index));
+                            context.record_drive_move_file(source, None, Some(index), source_etag);
                             return Ok(TransferItemOutcome {
                                 bytes_completed,
                                 applied: true,
@@ -822,7 +831,7 @@ impl AppRuntime {
                 .await?
             {
                 SymlinkTransfer::Recreated => {
-                    context.record_drive_move_file(source, None, None);
+                    context.record_drive_move_file(source, None, None, None);
                     evidence.applied(installed_path.clone());
                     return Ok(TransferItemOutcome {
                         bytes_completed: 0,
@@ -878,7 +887,12 @@ impl AppRuntime {
             #[cfg(test)]
             let installed = tests::cancel_after_destination_write(job_id, installed);
             installed.map(|result| {
-                context.record_drive_move_file(source, result.destination.as_ref(), None);
+                context.record_drive_move_file(
+                    source,
+                    result.destination.as_ref(),
+                    None,
+                    result.source_etag,
+                );
                 TransferItemOutcome {
                     bytes_completed: result.bytes_transferred,
                     applied: true,
@@ -1186,6 +1200,7 @@ impl AppRuntime {
                         source: source.clone(),
                         destination: None,
                         overwrite: None,
+                        source_etag: None,
                     });
                 } else {
                     journal.directories.push(source.clone());
@@ -1232,6 +1247,10 @@ impl AppRuntime {
                 })
                 .await?;
                 if all_children_applied {
+                    // No revision token binds a recursively copied folder to its descendants.
+                    if src_resolved.adapter.capabilities().can_conditional_trash {
+                        return Err("Move cannot safely remove the source directory; source and copied destination were kept".into());
+                    }
                     self.delete_object(source, false, context.guidance).await?;
                 }
             }
@@ -1272,13 +1291,14 @@ impl AppRuntime {
                 file.destination.as_ref(),
                 false,
                 file.overwrite,
+                file.source_etag.as_deref(),
             )
             .await?;
         }
         let mut removed_all = true;
         for source in &journal.directories {
             removed_all &= self
-                .remove_drive_move_source(context, source, None, true, None)
+                .remove_drive_move_source(context, source, None, true, None, None)
                 .await?;
         }
         Ok(removed_all)
@@ -1295,6 +1315,18 @@ impl AppRuntime {
         use std::collections::{HashMap, HashSet};
         let mut known: HashMap<StableId, HashSet<(StableId, String)>> = HashMap::new();
         for file in &journal.files {
+            if !file.source_etag.as_deref().is_some_and(is_strong_http_etag)
+                && self
+                    .resolve_backend(Path::new(&file.source.display_path))
+                    .adapter
+                    .capabilities()
+                    .can_conditional_trash
+            {
+                return Err(format!(
+                    "Drive Move source has no strong ETag from before copying: {}",
+                    file.source.display_path
+                ));
+            }
             if let Some(parent) = &file.source.parent_stable_id {
                 known.entry(parent.clone()).or_default().insert((
                     file.source.key.stable_id.clone(),
@@ -1349,6 +1381,7 @@ impl AppRuntime {
         destination: Option<&ObjectRef>,
         is_directory: bool,
         receipt: Option<usize>,
+        source_etag: Option<&str>,
     ) -> Result<bool, String> {
         wait_if_paused_or_canceled(context.control).await?;
         let path = Path::new(&source.display_path);
@@ -1496,12 +1529,22 @@ impl AppRuntime {
                     return Ok(false);
                 }
             } else if receipt.is_some() {
-                super::drive_overwrite::delete_exact_source(adapter, &object).await?;
+                super::drive_overwrite::delete_exact_source(adapter, &object, source_etag).await?;
             } else {
-                adapter
-                    .delete(&object, DeleteMode::Permanent)
+                delete_source_after_verify(adapter, &object, source_etag)
                     .await
-                    .map_err(|error| context.guidance.format_backend(error))?;
+                    .map_err(|error| {
+                        if adapter.capabilities().can_conditional_trash
+                            && matches!(error, BackendError::Conflict { .. })
+                        {
+                            format!(
+                                "Drive Move source revision changed before cleanup: {}",
+                                source.display_path
+                            )
+                        } else {
+                            context.guidance.format_backend(error)
+                        }
+                    })?;
             }
         }
         self.invalidate_transfer_path(path, &resolved, &object);
