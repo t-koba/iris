@@ -1,9 +1,10 @@
-//! Persist and restore a SharePoint account for a single selected document library.
+//! Discover SharePoint libraries in memory and persist only a selected library.
 
 use super::{oauth::*, one_drive::graph_adapter, *};
 use iris_backends::one_drive::oauth::{OAuthTokens, SharePointOAuth};
 use iris_backends::one_drive::{
-    AccessTokenProvider, DocumentLibrary, GraphClient, GraphError, GraphLimits, OneDriveAdapter,
+    AccessTokenProvider, DocumentLibrary, GraphClient, GraphError, GraphLimits, GraphPage,
+    OneDriveAdapter,
 };
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -67,21 +68,171 @@ impl RefreshSession for SharePointOAuth {
     }
 }
 
-async fn fresh_sharepoint_tokens(
+struct SharePointTokens {
     access: Option<CachedAccess>,
-    refresh_token: String,
-    oauth: &impl RefreshSession<Secret = SharePointSecret>,
-) -> Result<(CachedAccess, String), GraphError> {
-    if let Some(access) = access.filter(|access| access.is_fresh(SystemTime::now())) {
-        return Ok((access, refresh_token));
+    refresh: String,
+}
+
+impl SharePointTokens {
+    fn new(tokens: OAuthTokens) -> Result<Self, GraphError> {
+        let refresh = tokens
+            .refresh_token
+            .filter(|token| usable_token(token))
+            .ok_or(GraphError::TokenUnavailable)?;
+        let now = SystemTime::now();
+        let access = (tokens.expires_at > now)
+            .then(|| CachedAccess::new_at(tokens.access_token, tokens.expires_at, now))
+            .transpose()?;
+        Ok(Self { access, refresh })
     }
-    let tokens = oauth.refresh(&refresh_token).await?;
-    let access = CachedAccess::new(tokens.access_token, tokens.expires_at)?;
-    let refresh_token = tokens.refresh_token.unwrap_or(refresh_token);
-    if !usable_token(&refresh_token) {
-        return Err(GraphError::TokenUnavailable);
+
+    async fn ensure_fresh(
+        &mut self,
+        oauth: &impl RefreshSession<Secret = SharePointSecret>,
+    ) -> Result<&CachedAccess, GraphError> {
+        if !self
+            .access
+            .as_ref()
+            .is_some_and(|access| access.is_fresh(SystemTime::now()))
+        {
+            let tokens = oauth.refresh(&self.refresh).await?;
+            let access = CachedAccess::new(tokens.access_token, tokens.expires_at)?;
+            if let Some(refresh) = tokens.refresh_token {
+                if !usable_token(&refresh) {
+                    return Err(GraphError::TokenUnavailable);
+                }
+                self.refresh = refresh;
+            }
+            self.access = Some(access);
+        }
+        self.access.as_ref().ok_or(GraphError::TokenUnavailable)
     }
-    Ok((access, refresh_token))
+}
+
+#[derive(Clone)]
+struct PickerAccess<R> {
+    oauth: R,
+    tokens: Arc<tokio::sync::Mutex<Option<SharePointTokens>>>,
+}
+
+impl<R> PickerAccess<R> {
+    async fn take_tokens(&self) -> Option<SharePointTokens> {
+        self.tokens.lock().await.take()
+    }
+}
+
+#[async_trait::async_trait]
+impl<R: RefreshSession<Secret = SharePointSecret>> AccessTokenProvider for PickerAccess<R> {
+    async fn access_token(&self) -> Result<String, GraphError> {
+        let mut tokens = self.tokens.lock().await;
+        let tokens = tokens.as_mut().ok_or(GraphError::TokenUnavailable)?;
+        Ok(tokens.ensure_fresh(&self.oauth).await?.token.clone())
+    }
+}
+
+/// A pre-connection session has no runtime or credential-store reference. Its tokens can
+/// only be used for discovery or moved into the selected-library connection.
+pub struct SharePointPickerSession {
+    client_id: String,
+    access: PickerAccess<SharePointOAuth>,
+    graph: GraphClient,
+}
+
+impl std::fmt::Debug for SharePointPickerSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharePointPickerSession([redacted])")
+    }
+}
+
+impl SharePointPickerSession {
+    pub(crate) fn new(
+        client_id: String,
+        oauth: SharePointOAuth,
+        tokens: OAuthTokens,
+    ) -> Result<Self, GraphError> {
+        let access = PickerAccess {
+            oauth,
+            tokens: Arc::new(tokio::sync::Mutex::new(Some(SharePointTokens::new(
+                tokens,
+            )?))),
+        };
+        let graph = GraphClient::with_token_provider(access.clone(), GraphLimits::default())?;
+        Ok(Self {
+            client_id,
+            access,
+            graph,
+        })
+    }
+
+    pub(crate) async fn discover(
+        &self,
+        discovery: &SharePointDiscovery,
+        cursor: Option<&SharePointCursor>,
+    ) -> Result<SharePointPage, GraphError> {
+        let cursor = cursor.map(|cursor| cursor.0.as_str());
+        match discovery {
+            SharePointDiscovery::Sites(query) => {
+                self.graph.search_sites(query, cursor).await.map(|page| {
+                    SharePointPage::from_graph(page, |site| SharePointChoice {
+                        id: site.id,
+                        label: format!("{} — {}", site.name, site.web_url),
+                    })
+                })
+            }
+            SharePointDiscovery::Libraries(site_id) => self
+                .graph
+                .list_site_drives(site_id, cursor)
+                .await
+                .map(|page| {
+                    SharePointPage::from_graph(page, |library| SharePointChoice {
+                        id: library.id,
+                        label: library.name,
+                    })
+                }),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum SharePointDiscovery {
+    Sites(String),
+    Libraries(String),
+}
+
+#[derive(Clone)]
+pub struct SharePointCursor(String);
+
+impl std::fmt::Debug for SharePointCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharePointCursor([redacted])")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharePointChoice {
+    pub id: String,
+    pub label: String,
+}
+
+impl std::fmt::Display for SharePointChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SharePointPage {
+    pub items: Vec<SharePointChoice>,
+    pub next: Option<SharePointCursor>,
+}
+
+impl SharePointPage {
+    fn from_graph<T>(page: GraphPage<T>, choice: impl Fn(T) -> SharePointChoice) -> Self {
+        Self {
+            items: page.items.into_iter().map(choice).collect(),
+            next: page.next_link.map(SharePointCursor),
+        }
+    }
 }
 
 /// Root validation uses only the selected in-memory access token, never the credential store.
@@ -95,25 +246,30 @@ impl AccessTokenProvider for SharePointRootAccess {
 }
 
 impl AppRuntime {
-    #[allow(
-        dead_code,
-        reason = "The SharePoint authorization and picker UI is not wired yet"
-    )]
     pub(crate) async fn connect_sharepoint_account(
         self: &Arc<Self>,
         display_name: String,
-        client_id: String,
+        session: Arc<SharePointPickerSession>,
         site_id: String,
-        library: DocumentLibrary,
-        tokens: OAuthTokens,
+        library: SharePointChoice,
     ) -> Result<Vec<CloudSidebarLocation>, String> {
-        let oauth = SharePointOAuth::new(&client_id).map_err(|error| error.to_string())?;
+        let tokens = session
+            .access
+            .take_tokens()
+            .await
+            .ok_or("SharePoint picker session already used")?;
         self.connect_sharepoint_with(
             display_name,
-            client_id,
-            (site_id, library),
+            session.client_id.clone(),
+            (
+                site_id,
+                DocumentLibrary {
+                    id: library.id,
+                    name: library.label,
+                },
+            ),
             tokens,
-            oauth,
+            session.access.oauth.clone(),
             async |adapter| {
                 adapter
                     .root()
@@ -130,20 +286,12 @@ impl AppRuntime {
         display_name: String,
         client_id: String,
         (site_id, library): (String, DocumentLibrary),
-        tokens: OAuthTokens,
+        mut tokens: SharePointTokens,
         oauth: impl RefreshSession<Secret = SharePointSecret>,
         discover_root: impl AsyncFnOnce(&OneDriveAdapter) -> Result<StableId, String>,
     ) -> Result<Vec<CloudSidebarLocation>, String> {
-        let refresh_token = tokens
-            .refresh_token
-            .filter(|token| usable_token(token))
-            .ok_or("SharePoint authorization did not provide a usable refresh token")?;
-        let now = SystemTime::now();
-        let access = (tokens.expires_at > now)
-            .then(|| CachedAccess::new_at(tokens.access_token, tokens.expires_at, now))
-            .transpose()
-            .map_err(|error| GraphError::from(error).to_string())?;
-        let (access, refresh_token) = fresh_sharepoint_tokens(access, refresh_token, &oauth)
+        let access = tokens
+            .ensure_fresh(&oauth)
             .await
             .map_err(|error| error.to_string())?;
 
@@ -161,7 +309,7 @@ impl AppRuntime {
         };
 
         let provider =
-            self.graph_token_provider(&backend_id, oauth, &self.sharepoint_secrets, Some(access));
+            self.graph_token_provider(&backend_id, oauth, &self.sharepoint_secrets, tokens.access);
         let (adapter, revoker) = graph_adapter(&backend_id, provider, Some(&library))
             .map_err(|error| error.to_string())?;
         let account = SharePointAccount {
@@ -177,7 +325,7 @@ impl AppRuntime {
             runtime.persist_oauth_account(
                 CloudAccountConfig::SharePoint(account.clone()),
                 runtime.sharepoint_secrets.as_ref(),
-                SharePointSecret::new(refresh_token),
+                SharePointSecret::new(tokens.refresh),
                 "SharePoint",
             )?;
             Ok(vec![runtime.register_sharepoint_backend(

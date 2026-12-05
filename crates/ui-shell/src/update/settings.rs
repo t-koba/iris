@@ -27,7 +27,7 @@ pub fn handle(state: &mut AppState, message: SettingsMessage) -> Task<Message> {
             {
                 *selected_section = section;
                 if section != SettingsSection::Connections {
-                    cloud_form.oauth_attempt = None;
+                    cloud_form.clear_oauth();
                 }
                 if section == SettingsSection::Cache && storage_usage.is_none() {
                     return Task::perform(async { calculate_storage_usage().await }, |usage| {
@@ -98,7 +98,7 @@ pub fn open_settings_dialog(state: &mut AppState, section: SettingsSection) -> T
     {
         *selected_section = section;
         if section != SettingsSection::Connections {
-            cloud_form.oauth_attempt = None;
+            cloud_form.clear_oauth();
         }
     } else {
         state.active_dialog = Some(DialogState::Settings {

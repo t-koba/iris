@@ -19,6 +19,9 @@ use backend_lifecycle::google_drive::DriveAccount;
 use backend_lifecycle::oauth::{OAuthSecretStore, TokenRevoker};
 use backend_lifecycle::one_drive::OneDriveAccount;
 use backend_lifecycle::sharepoint::SharePointAccount;
+pub use backend_lifecycle::sharepoint::{
+    SharePointChoice, SharePointDiscovery, SharePointPage, SharePointPickerSession,
+};
 pub(crate) use fileops_dispatch::local_list_entry;
 pub use fileops_dispatch::CreatedFolder;
 pub use thumbnail_bridge::ThumbnailGenerationError;

@@ -470,13 +470,12 @@ pub fn sample_network_form() -> NetworkConnectFormState {
 }
 
 pub fn sample_cloud_form() -> CloudConnectFormState {
-    CloudConnectFormState {
-        display_name: "Production Bucket".into(),
-        s3_bucket: "iris-assets".into(),
-        s3_region: "ap-northeast-1".into(),
-        s3_prefix: "team/shared".into(),
-        ..CloudConnectFormState::default()
-    }
+    let mut form = CloudConnectFormState::default();
+    form.display_name = "Production Bucket".into();
+    form.s3_bucket = "iris-assets".into();
+    form.s3_region = "ap-northeast-1".into();
+    form.s3_prefix = "team/shared".into();
+    form
 }
 
 pub fn sample_remote_mapping() -> iris_remote_transport::RemoteTransportMapping {

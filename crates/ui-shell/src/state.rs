@@ -33,6 +33,7 @@ pub use navigation::{
     PathSuggestion,
 };
 pub use settings::CloudOAuthAttempt;
+pub(crate) use settings::SharePointPicker;
 pub use settings::{
     normalize_notification_timeout_secs, notification_timeout_input_from_secs,
     parse_notification_timeout_input_secs, parse_smb_port_input, CacheEncryptionPolicy,

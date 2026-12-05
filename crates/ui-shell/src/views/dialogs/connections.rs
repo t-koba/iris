@@ -1,7 +1,8 @@
 use crate::i18n::tr;
-use crate::messages::{ConnectionMessage, DialogMessage, Message};
+use crate::messages::{ConnectionMessage, DialogMessage, Message, SharePointMessage};
 use crate::state::{
     CloudConnectFormState, CloudProvider, NetworkConnectFormState, NetworkProtocol,
+    SharePointPicker,
 };
 use crate::views::theme;
 use iced::widget::{button, checkbox, column, container, pick_list, row, text, text_input};
@@ -441,6 +442,41 @@ fn build_cloud_connect_fields<'a>(
                 );
             }
         }
+        CloudProvider::SharePoint => {
+            if let Some(picker) = &form.sharepoint_picker {
+                content = content.push(sharepoint_picker(picker));
+            } else {
+                content = content
+                    .push(labeled(
+                        tr("connections-oauth-client-id-label"),
+                        110.0,
+                        text_input(
+                            &tr("connections-onedrive-client-id-placeholder"),
+                            &form.sharepoint_client_id,
+                        )
+                        .on_input_maybe(form.oauth_attempt.is_none().then_some(|value| {
+                            ConnectionMessage::CloudOAuthClientIdChanged(
+                                CloudProvider::SharePoint,
+                                value,
+                            )
+                            .into()
+                        }))
+                        .padding(6)
+                        .size(12),
+                    ))
+                    .push(text(tr("connections-sharepoint-permissions")).size(12));
+                if let Some(attempt) = &form.oauth_attempt {
+                    content = content.push(
+                        text(tr(if attempt.is_finishing() {
+                            "connections-sharepoint-finishing"
+                        } else {
+                            "connections-onedrive-authorizing"
+                        }))
+                        .size(12),
+                    );
+                }
+            }
+        }
         CloudProvider::WebDav => {
             content = content
                 .push(labeled(
@@ -487,20 +523,114 @@ fn build_cloud_connect_fields<'a>(
     content
 }
 
+fn sharepoint_picker(picker: &SharePointPicker) -> Element<'_, Message> {
+    let idle = !picker.loading;
+    let search = (idle && !picker.query.trim().is_empty())
+        .then_some(SharePointMessage::Search { more: false }.into());
+    let mut content = column![
+        text(tr("connections-sharepoint-picker-note")).size(12),
+        row![
+            text_input(
+                &tr("connections-sharepoint-search-placeholder"),
+                &picker.query
+            )
+            .on_input_maybe(idle.then_some(|value| SharePointMessage::QueryChanged(value).into()))
+            .on_submit_maybe(search.clone())
+            .padding(6)
+            .size(12),
+            button(text(tr("connections-sharepoint-search")).size(12))
+                .on_press_maybe(search)
+                .padding(6),
+        ]
+        .spacing(8),
+    ]
+    .spacing(8);
+    if let Some(sites) = &picker.sites {
+        if sites.items.is_empty() {
+            content = content.push(text(tr("connections-sharepoint-no-sites")).size(12));
+        } else {
+            content = content.push(
+                pick_list(sites.items.as_slice(), picker.site.as_ref(), |site| {
+                    SharePointMessage::SiteSelected(site.id).into()
+                })
+                .placeholder(tr("connections-sharepoint-choose-site"))
+                .width(Length::Fill)
+                .text_size(12),
+            );
+        }
+        if sites.next.is_some() {
+            content = content.push(
+                button(text(tr("connections-sharepoint-more-sites")).size(12))
+                    .on_press_maybe(idle.then_some(SharePointMessage::Search { more: true }.into()))
+                    .style(button::secondary),
+            );
+        }
+    }
+    if let Some(libraries) = &picker.libraries {
+        if libraries.items.is_empty() {
+            content = content.push(text(tr("connections-sharepoint-no-libraries")).size(12));
+        } else {
+            content = content.push(
+                pick_list(
+                    libraries.items.as_slice(),
+                    picker.library.as_ref(),
+                    |library| SharePointMessage::LibrarySelected(library.id).into(),
+                )
+                .placeholder(tr("connections-sharepoint-choose-library"))
+                .width(Length::Fill)
+                .text_size(12),
+            );
+        }
+        if libraries.next.is_some() {
+            content = content.push(
+                button(text(tr("connections-sharepoint-more-libraries")).size(12))
+                    .on_press_maybe(
+                        idle.then_some(SharePointMessage::LoadLibraries { more: true }.into()),
+                    )
+                    .style(button::secondary),
+            );
+        }
+    } else if picker.site.is_some() && idle {
+        content = content.push(
+            button(text(tr("connections-sharepoint-retry-libraries")).size(12))
+                .on_press(SharePointMessage::LoadLibraries { more: false }.into())
+                .style(button::secondary),
+        );
+    }
+    if picker.loading {
+        content = content.push(text(tr("connections-sharepoint-loading")).size(12));
+    }
+    content.into()
+}
+
 fn cloud_connect_action(form: &CloudConnectFormState) -> Element<'_, Message> {
     if let Some(attempt) = &form.oauth_attempt {
         if !attempt.is_finishing() {
-            return button(text(tr("connections-oauth-cancel-auth")).size(12))
+            let cancel = button(text(tr("connections-oauth-cancel-auth")).size(12))
                 .on_press(ConnectionMessage::CancelCloudOAuth.into())
                 .padding(8)
-                .style(button::secondary)
+                .style(button::secondary);
+            if form.sharepoint_picker.is_some() {
+                return row![
+                    cancel,
+                    button(text(tr("connections-sharepoint-connect-library")).size(12))
+                        .on_press_maybe(
+                            form.can_connect()
+                                .then_some(ConnectionMessage::PerformConnectCloud.into())
+                        )
+                        .padding(8),
+                ]
+                .spacing(8)
                 .into();
+            }
+            return cancel.into();
         }
     }
     let label = match form.provider {
         CloudProvider::S3 | CloudProvider::WebDav => "connections-connect",
         CloudProvider::PCloud => "connections-connect-after-auth",
         CloudProvider::GoogleDrive | CloudProvider::OneDrive => "connections-oauth-authorize",
+        CloudProvider::SharePoint => "connections-oauth-authorize",
     };
     button(text(tr(label)).size(12))
         .on_press_maybe(

@@ -1,3 +1,4 @@
+use crate::runtime::{SharePointChoice, SharePointPage, SharePointPickerSession};
 use iris_backends::google_drive::oauth::DriveScope;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -129,15 +130,17 @@ pub enum CloudProvider {
     PCloud,
     GoogleDrive,
     OneDrive,
+    SharePoint,
     WebDav,
 }
 
 impl CloudProvider {
-    pub const ALL: [CloudProvider; 5] = [
+    pub const ALL: [CloudProvider; 6] = [
         Self::S3,
         Self::PCloud,
         Self::GoogleDrive,
         Self::OneDrive,
+        Self::SharePoint,
         Self::WebDav,
     ];
 
@@ -147,6 +150,7 @@ impl CloudProvider {
             CloudProvider::PCloud => "pCloud",
             CloudProvider::GoogleDrive => "Google Drive",
             CloudProvider::OneDrive => "OneDrive",
+            CloudProvider::SharePoint => "SharePoint",
             CloudProvider::WebDav => "WebDAV",
         }
     }
@@ -300,6 +304,44 @@ impl CloudOAuthAttempt {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct SharePointPicker {
+    pub session: Arc<SharePointPickerSession>,
+    pub query: String,
+    pub sites: Option<SharePointPage>,
+    pub site: Option<SharePointChoice>,
+    pub libraries: Option<SharePointPage>,
+    pub library: Option<SharePointChoice>,
+    pub loading: bool,
+}
+
+impl SharePointPicker {
+    pub fn new(session: Arc<SharePointPickerSession>) -> Self {
+        Self {
+            session,
+            query: String::new(),
+            sites: None,
+            site: None,
+            libraries: None,
+            library: None,
+            loading: false,
+        }
+    }
+
+    pub fn clear_site(&mut self) {
+        self.site = None;
+        self.libraries = None;
+        self.library = None;
+    }
+
+    pub fn selection(&self) -> Option<(&SharePointChoice, &SharePointChoice)> {
+        if self.loading {
+            return None;
+        }
+        Some((self.site.as_ref()?, self.library.as_ref()?))
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct CloudConnectFormState {
     pub provider: CloudProvider,
     pub display_name: String,
@@ -314,6 +356,8 @@ pub struct CloudConnectFormState {
     pub pcloud_auth_url: Option<String>,
     pub drive_client_id: String,
     pub one_drive_client_id: String,
+    pub sharepoint_client_id: String,
+    pub(crate) sharepoint_picker: Option<Box<SharePointPicker>>,
     pub drive_scope: DriveScope,
     pub oauth_attempt: Option<CloudOAuthAttempt>,
     pub webdav_base_url: WebDavInput,
@@ -338,6 +382,8 @@ impl Default for CloudConnectFormState {
             pcloud_auth_url: None,
             drive_client_id: String::new(),
             one_drive_client_id: String::new(),
+            sharepoint_client_id: String::new(),
+            sharepoint_picker: None,
             drive_scope: DriveScope::File,
             oauth_attempt: None,
             webdav_base_url: WebDavInput::default(),
@@ -349,10 +395,18 @@ impl Default for CloudConnectFormState {
 }
 
 impl CloudConnectFormState {
+    pub(crate) fn clear_oauth(&mut self) {
+        self.oauth_attempt = None;
+        if self.sharepoint_picker.take().is_some() {
+            self.error_message = None;
+        }
+    }
+
     pub(crate) fn oauth_client_id(&self) -> Option<&str> {
         match self.provider {
             CloudProvider::GoogleDrive => Some(&self.drive_client_id),
             CloudProvider::OneDrive => Some(&self.one_drive_client_id),
+            CloudProvider::SharePoint => Some(&self.sharepoint_client_id),
             _ => None,
         }
     }
@@ -373,6 +427,14 @@ impl CloudConnectFormState {
                             .oauth_client_id()
                             .is_some_and(|id| !id.trim().is_empty())
                 }
+                CloudProvider::SharePoint => match &self.sharepoint_picker {
+                    Some(picker) => picker.selection().is_some(),
+                    None => {
+                        self.oauth_attempt.is_none()
+                            && !self.display_name.trim().is_empty()
+                            && !self.sharepoint_client_id.trim().is_empty()
+                    }
+                },
                 CloudProvider::WebDav => {
                     !self.webdav_base_url.as_str().trim().is_empty()
                         && !self.webdav_username.as_str().is_empty()

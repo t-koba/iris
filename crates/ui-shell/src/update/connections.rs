@@ -1,3 +1,5 @@
+mod sharepoint;
+
 use super::helpers::navigate_pane_to_path;
 use super::helpers::navigate_to_path;
 use crate::i18n::{capture_locale, tr, tr_with, tr_with_locale};
@@ -132,6 +134,7 @@ pub fn handle(state: &mut AppState, message: ConnectionMessage) -> Task<Message>
                 match provider {
                     CloudProvider::GoogleDrive => form.drive_client_id = value,
                     CloudProvider::OneDrive => form.one_drive_client_id = value,
+                    CloudProvider::SharePoint => form.sharepoint_client_id = value,
                     _ => return Task::none(),
                 }
                 form.error_message = None;
@@ -152,7 +155,7 @@ pub fn handle(state: &mut AppState, message: ConnectionMessage) -> Task<Message>
                     .as_ref()
                     .is_some_and(|attempt| !attempt.is_finishing())
                 {
-                    form.oauth_attempt = None;
+                    form.clear_oauth();
                 }
             }
             Task::none()
@@ -168,6 +171,7 @@ pub fn handle(state: &mut AppState, message: ConnectionMessage) -> Task<Message>
             persistence_approved,
             result,
         } => oauth_connect_completed(state, &id, persistence_approved, result),
+        ConnectionMessage::SharePoint(message) => sharepoint::handle(state, message),
         ConnectionMessage::CloudWebDavBaseUrlChanged(value) => {
             if let Some(form) = active_cloud_form_mut(&mut state.active_dialog) {
                 form.webdav_base_url = value;
@@ -341,7 +345,7 @@ pub fn set_network_protocol(state: &mut AppState, protocol: NetworkProtocol) {
 pub fn set_cloud_provider(state: &mut AppState, provider: CloudProvider) {
     if let Some(form) = active_cloud_form_mut(&mut state.active_dialog) {
         if form.provider != provider {
-            form.oauth_attempt = None;
+            form.clear_oauth();
         }
         form.provider = provider;
         form.error_message = None;
@@ -701,6 +705,10 @@ pub fn perform_connect_cloud(state: &mut AppState) -> Task<Message> {
             perform_connect_oauth(form, |url| default_app::open_url(url).is_ok())
         }
         CloudProvider::GoogleDrive | CloudProvider::OneDrive => Task::none(),
+        CloudProvider::SharePoint if cloud_form_visible => {
+            sharepoint::perform_connect(form, |url| default_app::open_url(url).is_ok())
+        }
+        CloudProvider::SharePoint => Task::none(),
         CloudProvider::WebDav => {
             let guidance = app_runtime().backend_error_guidance();
             let base_url = form.webdav_base_url.as_str().to_owned();

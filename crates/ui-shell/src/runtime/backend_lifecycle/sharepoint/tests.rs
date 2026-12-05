@@ -58,7 +58,7 @@ fn store_failure() -> CredentialError {
     }
 }
 
-struct FakeRefresh<F>(F);
+struct FakeRefresh<F>(&'static str, F);
 
 impl<F> RefreshSession for FakeRefresh<F>
 where
@@ -72,8 +72,8 @@ where
         SharePointSecret::new(token)
     }
     async fn refresh(&self, refresh_token: &str) -> Result<RefreshedTokens, TokenError> {
-        assert_eq!(refresh_token, REFRESH);
-        (self.0)()
+        assert_eq!(refresh_token, self.0);
+        (self.1)()
     }
 }
 
@@ -124,31 +124,24 @@ async fn sharepoint_rejects_missing_refresh_or_invalid_drive_before_root_discove
     let temp = tempfile::tempdir().unwrap();
     let store = Arc::new(FakeStore::default());
     let runtime = runtime_in(temp.path(), store.clone());
-    for (drive, refresh, expected) in [
-        (
-            DRIVE,
-            None,
-            "SharePoint authorization did not provide a usable refresh token".into(),
-        ),
-        (
-            "invalid/drive",
-            Some(REFRESH),
-            GraphError::InvalidLibrary.to_string(),
-        ),
-    ] {
-        let error = runtime
-            .connect_sharepoint_with(
-                "Team".into(),
-                CLIENT.into(),
-                (SITE.into(), library(drive)),
-                tokens(refresh),
-                FakeRefresh(|| panic!("invalid connection inputs must not refresh")),
-                async |_| panic!("invalid connection inputs must not reach Graph"),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(error, expected);
-    }
+    assert!(matches!(
+        SharePointTokens::new(tokens(None)),
+        Err(GraphError::TokenUnavailable)
+    ));
+    let error = runtime
+        .connect_sharepoint_with(
+            "Team".into(),
+            CLIENT.into(),
+            (SITE.into(), library("invalid/drive")),
+            SharePointTokens::new(tokens(Some(REFRESH))).unwrap(),
+            FakeRefresh(REFRESH, || {
+                panic!("invalid connection inputs must not refresh")
+            }),
+            async |_| panic!("invalid connection inputs must not reach Graph"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error, GraphError::InvalidLibrary.to_string());
     assert_unpersisted(&runtime, &store);
 }
 
@@ -167,27 +160,42 @@ fn assert_unpersisted(runtime: &AppRuntime, store: &FakeStore) {
 }
 
 #[tokio::test]
-async fn sharepoint_refreshes_before_root_and_only_persists_rotation_on_success() {
+async fn sharepoint_picker_keeps_rotation_in_memory_until_selected_root_is_valid() {
     for root_is_valid in [true, false] {
         let temp = tempfile::tempdir().unwrap();
         let store = Arc::new(FakeStore::default());
         let runtime = runtime_in(temp.path(), store.clone());
-        let refreshes = Arc::new(AtomicUsize::new(0));
+        // Use the same access provider the picker Graph client uses for discovery. Neither
+        // the first request nor a later one that omits rotation can write credentials.
+        let access = PickerAccess {
+            oauth: FakeRefresh(REFRESH, || Ok(tokens(Some(ROTATED)).into())),
+            tokens: Arc::new(tokio::sync::Mutex::new(Some(
+                SharePointTokens::new(expired_tokens()).unwrap(),
+            ))),
+        };
+        assert_eq!(access.access_token().await.unwrap(), ACCESS);
+        assert_unpersisted(&runtime, &store);
+        access.tokens.lock().await.as_mut().unwrap().access = None;
+        let access = PickerAccess {
+            oauth: FakeRefresh(ROTATED, || Ok(tokens(None).into())),
+            tokens: access.tokens,
+        };
+        assert_eq!(access.access_token().await.unwrap(), ACCESS);
+        assert_unpersisted(&runtime, &store);
+
+        let tokens = access.take_tokens().await.unwrap();
+        assert_eq!(
+            access.access_token().await,
+            Err(GraphError::TokenUnavailable)
+        );
         let result = runtime
             .connect_sharepoint_with(
                 "Team".into(),
                 CLIENT.into(),
                 (SITE.into(), library(DRIVE)),
-                expired_tokens(),
-                FakeRefresh({
-                    let refreshes = refreshes.clone();
-                    move || {
-                        refreshes.fetch_add(1, Ordering::Relaxed);
-                        Ok(tokens(Some(ROTATED)).into())
-                    }
-                }),
+                tokens,
+                FakeRefresh(ROTATED, || panic!("fresh picker access must not refresh")),
                 async |adapter| {
-                    assert_eq!(refreshes.load(Ordering::Relaxed), 1);
                     assert_eq!(selected_drive(adapter), DRIVE);
                     assert_unpersisted(&runtime, &store);
                     if root_is_valid {
@@ -225,15 +233,16 @@ async fn sharepoint_refreshes_stale_access_and_keeps_refresh_token_when_rotation
         now - StdDuration::from_secs(60),
     )
     .unwrap();
-    let (access, refresh) = fresh_sharepoint_tokens(
-        Some(access),
-        REFRESH.into(),
-        &FakeRefresh(|| Ok(tokens(None).into())),
-    )
-    .await
-    .unwrap();
+    let mut cached = SharePointTokens {
+        access: Some(access),
+        refresh: REFRESH.into(),
+    };
+    let access = cached
+        .ensure_fresh(&FakeRefresh(REFRESH, || Ok(tokens(None).into())))
+        .await
+        .unwrap();
     assert_eq!(access.token, ACCESS);
-    assert_eq!(refresh, REFRESH);
+    assert_eq!(cached.refresh, REFRESH);
 }
 
 #[tokio::test]
@@ -266,8 +275,8 @@ async fn sharepoint_refresh_failure_or_invalid_response_does_not_reach_root_or_p
                 "Team".into(),
                 CLIENT.into(),
                 (SITE.into(), library(DRIVE)),
-                expired_tokens(),
-                FakeRefresh(refresh),
+                SharePointTokens::new(expired_tokens()).unwrap(),
+                FakeRefresh(REFRESH, refresh),
                 async |_| panic!("failed refresh must not reach root discovery"),
             )
             .await
@@ -287,8 +296,8 @@ async fn sharepoint_connect_restore_and_replace_use_the_saved_drive_and_only_pub
             "Team".into(),
             CLIENT.into(),
             (SITE.into(), library(DRIVE)),
-            tokens(Some(REFRESH)),
-            FakeRefresh(|| panic!("fresh access must not refresh")),
+            SharePointTokens::new(tokens(Some(REFRESH))).unwrap(),
+            FakeRefresh(REFRESH, || panic!("fresh access must not refresh")),
             async |adapter| {
                 assert_eq!(selected_drive(adapter), DRIVE);
                 assert_unpersisted(&runtime, &store);
@@ -397,7 +406,7 @@ async fn sharepoint_rotation_must_persist_before_admission_and_disconnect_revoke
         .unwrap();
     let provider = runtime.graph_token_provider(
         &id,
-        FakeRefresh(|| Ok(tokens(Some(ROTATED)).into())),
+        FakeRefresh(REFRESH, || Ok(tokens(Some(ROTATED)).into())),
         &runtime.sharepoint_secrets,
         None,
     );

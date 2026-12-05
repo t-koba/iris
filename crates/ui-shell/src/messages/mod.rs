@@ -4,7 +4,10 @@ pub use pane::{EntryMetadataUpdate, PaneMessage};
 
 use crate::config::{LayoutConfig, LocaleChoice, ThemeChoice};
 use crate::input::dnd::DndTarget;
-use crate::runtime::{CloudSidebarLocation, ConflictMetadata, TransferFailure};
+use crate::runtime::{
+    CloudSidebarLocation, ConflictMetadata, SharePointDiscovery, SharePointPage,
+    SharePointPickerSession, TransferFailure,
+};
 use crate::state::{
     BatchRenameMode, CacheEncryptionPolicy, CloudProvider, NetworkProtocol, PreviewData,
     PreviewPosition, ResizeTarget, SettingsSection, SidebarItem, ThumbnailCacheKey, WebDavInput,
@@ -151,6 +154,7 @@ pub enum ConnectionMessage {
         persistence_approved: bool,
         result: Result<Vec<CloudSidebarLocation>, &'static str>,
     },
+    SharePoint(SharePointMessage),
     CloudWebDavBaseUrlChanged(WebDavInput),
     CloudWebDavUsernameChanged(WebDavInput),
     CloudWebDavPasswordChanged(WebDavInput),
@@ -173,6 +177,34 @@ pub enum ConnectionMessage {
         result: Result<String, String>,
         failure_title: String,
     },
+}
+
+#[derive(Debug, Clone)]
+pub enum SharePointMessage {
+    Authorized {
+        id: Arc<()>,
+        result: Result<Arc<SharePointPickerSession>, &'static str>,
+    },
+    QueryChanged(String),
+    Search {
+        more: bool,
+    },
+    SiteSelected(String),
+    LoadLibraries {
+        more: bool,
+    },
+    LibrarySelected(String),
+    Discovered {
+        id: Arc<()>,
+        discovery: SharePointDiscovery,
+        result: Result<SharePointPage, &'static str>,
+    },
+}
+
+impl From<SharePointMessage> for Message {
+    fn from(message: SharePointMessage) -> Self {
+        ConnectionMessage::SharePoint(message).into()
+    }
 }
 
 #[derive(Debug, Clone)]
