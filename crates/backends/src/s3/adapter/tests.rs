@@ -1671,25 +1671,6 @@ async fn ordinary_known_small_copy_does_not_head_or_fall_back() {
 }
 
 #[tokio::test]
-async fn ordinary_copy_rejects_a_different_source_version_in_the_response() {
-    let (mut s3, http) = adapter(vec![
-        sized_head(Some(COPY_VERSION), COPY_OBJECT_MAX_BYTES),
-        copy_with_source_version(Some("another-version")),
-    ]);
-    s3.config.endpoint_url = None;
-    assert!(
-        copy_to_target(&s3, &object("source.txt"), ConflictResolution::Overwrite)
-            .await
-            .is_err()
-    );
-    let requests = http.requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0].0, "HEAD");
-    assert_eq!(requests[1].0, "PUT");
-    assert!(requests[1].1.contains("x-id=CopyObject"));
-}
-
-#[tokio::test]
 async fn ordinary_large_copy_preserves_custom_endpoint_copyobject_route() {
     let (s3, http) = adapter(vec![
         list_copy_source(COPY_OBJECT_MAX_BYTES + 1),
@@ -1707,20 +1688,20 @@ async fn ordinary_large_copy_preserves_custom_endpoint_copyobject_route() {
 }
 
 #[tokio::test]
-async fn ordinary_copy_uses_small_size_and_exact_version_from_head() {
-    for (listed_size, version, expected_source) in [
+async fn ordinary_small_copy_keeps_current_object_permissions_after_size_head() {
+    for (listed_size, head_version, response_version) in [
         (
             Some(COPY_OBJECT_MAX_BYTES + 1),
             Some(COPY_VERSION),
-            "archive/source.txt?versionId=old%2B%2F%3D%26%3F",
+            Some("another-version"),
         ),
-        (None, Some("null"), "archive/source.txt?versionId=null"),
-        (None, None, "archive/source.txt"),
+        (None, Some("null"), Some("null")),
+        (None, None, None),
     ] {
         let mut responses: Vec<_> = listed_size.into_iter().map(list_copy_source).collect();
         responses.extend([
-            sized_head(version, COPY_OBJECT_MAX_BYTES),
-            copy_with_source_version(version),
+            sized_head(head_version, COPY_OBJECT_MAX_BYTES),
+            copy_with_source_version(response_version),
         ]);
         let (mut s3, http) = adapter(responses);
         s3.config.endpoint_url = None;
@@ -1736,7 +1717,7 @@ async fn ordinary_copy_uses_small_size_and_exact_version_from_head() {
         assert!(head.1.ends_with("/source.txt"));
         assert_eq!(copy.0, "PUT");
         assert!(copy.1.contains("x-id=CopyObject"));
-        assert_eq!(*http.copy_sources.lock().unwrap(), [expected_source]);
+        assert_eq!(*http.copy_sources.lock().unwrap(), ["archive/source.txt"]);
     }
 }
 

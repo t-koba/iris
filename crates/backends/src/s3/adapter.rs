@@ -941,9 +941,13 @@ impl BackendAdapter for S3Adapter {
                 .await?;
                 return Ok(self.next_ticket(OperationKind::Copy));
             }
-            // CopyObject can address a null version in one request; multipart
-            // needs an immutable version across requests.
-            head.version_id.filter(|id| !id.is_empty())
+            // Ordinary small copies retain current-object CopyObject permissions;
+            // only a Move must carry its previously captured source version here.
+            if move_version.is_some() {
+                head.version_id.filter(|id| !id.is_empty())
+            } else {
+                None
+            }
         };
         let copy_source = match copy_version.as_deref() {
             Some(id) => self.versioned_copy_source(&src_key, id),

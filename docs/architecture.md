@@ -303,9 +303,9 @@ CopyObject path for listed sources at or below 5 GB. The size hint is advisory;
 a stale small hint keeps CopyObject and its error is not retried as multipart. On
 the default AWS endpoint, large or size-unknown copies HEAD the source before
 writing; sources over 5 GB require a non-null `VersionId` and use the same
-version-pinned multipart path as
-Moves. Copies at or below 5 GB use CopyObject, pinned to the version returned by
-HEAD when available. Custom endpoints retain the CopyObject route. Each multipart
+version-pinned multipart path as Moves. If a size-only HEAD finds a small source,
+ordinary CopyObject remains unpinned; only copy-delete Moves carry a captured
+version through CopyObject. Custom endpoints retain the CopyObject route. Each multipart
 request names the captured version and an inclusive byte range, and its response
 must identify that same source version. Parts are at most 5 GiB. AWS documents up
 to 10,000 parts and a 48.8 TiB maximum object size
