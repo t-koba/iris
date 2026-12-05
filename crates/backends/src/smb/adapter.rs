@@ -710,7 +710,9 @@ impl SmbAdapter {
         dst: &ObjectRef,
         options: &MoveOptions,
     ) -> Result<(), BackendError> {
-        let src_metadata = self.stat_native(native, src, MetadataLevel::L0).await?;
+        // Metadata exposes directory reparse points as links; CREATE for rename
+        // still needs their raw DIRECTORY bit while OPEN_REPARSE_POINT avoids traversal.
+        let source_attributes = self.stat_path_native(native, src).await?.file_attributes;
         let final_display_path = self
             .native_conflict_display_path(native, dst, &options.on_conflict)
             .await?;
@@ -721,7 +723,7 @@ impl SmbAdapter {
             &native.actor,
             source_path,
             target_path,
-            src_metadata.is_dir,
+            source_attributes.contains(Smb2FileAttributes::DIRECTORY),
             replace_if_exists,
         )
         .await
@@ -2225,6 +2227,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_move_directory_reparse_uses_directory_kind_without_following_target() {
+        let (config, server_task) =
+            start_fake_native_server(FakeNativeScenario::MoveDirectoryReparse).await;
+        let backend_id = BackendId("smb:native".to_string());
+        let adapter = SmbAdapter::new(config, backend_id.clone());
+
+        adapter
+            .move_object(
+                &object_ref(&backend_id, "junction"),
+                &object_ref(&backend_id, "renamed-junction"),
+                MoveOptions {
+                    on_conflict: ConflictResolution::Fail,
+                },
+            )
+            .await
+            .expect("rename directory reparse point");
+
+        server_task.await.expect("server task");
+    }
+
+    #[tokio::test]
     async fn native_recursive_delete_holds_ancestors_and_deletes_in_postorder() {
         check_recursive_delete(RecursiveDeleteCase::Normal)
             .await
@@ -2346,6 +2369,7 @@ mod tests {
         },
         Mkdir,
         MoveFile,
+        MoveDirectoryReparse,
         DeleteTree(RecursiveDeleteCase),
         RemoveEmptyDirectory {
             nonempty: bool,
@@ -2484,6 +2508,9 @@ mod tests {
                 }
                 FakeNativeScenario::Mkdir => handle_mkdir(&mut transport).await,
                 FakeNativeScenario::MoveFile => handle_move_file(&mut transport).await,
+                FakeNativeScenario::MoveDirectoryReparse => {
+                    handle_move_directory_reparse(&mut transport).await
+                }
                 FakeNativeScenario::DeleteTree(case) => {
                     handle_delete_tree(&mut transport, case).await
                 }
@@ -3276,13 +3303,51 @@ mod tests {
     where
         T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
+        handle_move(
+            transport,
+            "file.bin",
+            "renamed.bin",
+            Smb2FileAttributes::ARCHIVE,
+            32,
+            false,
+        )
+        .await;
+    }
+
+    async fn handle_move_directory_reparse<T>(transport: &mut DirectTcpTransport<T>)
+    where
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        handle_move(
+            transport,
+            "junction",
+            "renamed-junction",
+            Smb2FileAttributes(
+                Smb2FileAttributes::DIRECTORY.0 | Smb2FileAttributes::REPARSE_POINT.0,
+            ),
+            0,
+            true,
+        )
+        .await;
+    }
+
+    async fn handle_move<T>(
+        transport: &mut DirectTcpTransport<T>,
+        source: &str,
+        target: &str,
+        attributes: Smb2FileAttributes,
+        size: u64,
+        is_directory: bool,
+    ) where
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
         handle_stat_found(
             transport,
             "",
-            directory_entry_record(1, "file.bin", 32, 0x100, Smb2FileAttributes::ARCHIVE),
+            directory_entry_record(1, source, size, 0x100, attributes),
         )
         .await;
-        handle_stat_missing(transport, "renamed.bin").await;
+        handle_stat_missing(transport, target).await;
 
         let file_id = fake_file_id();
         let request = transport
@@ -3301,10 +3366,33 @@ mod tests {
         assert_eq!(close_header.command, Smb2Command::Close);
         let create_body = Smb2CreateRequest::decode(&request[SMB2_HEADER_BYTES..set_offset])
             .expect("rename create");
-        assert_eq!(create_body.name, "file.bin");
+        assert_eq!(create_body.name, source);
         assert!(create_body
             .desired_access
             .contains(Smb2DesiredAccess::DELETE));
+        assert!(create_body
+            .create_options
+            .contains(Smb2CreateOptions::OPEN_REPARSE_POINT));
+        assert_eq!(
+            create_body
+                .create_options
+                .contains(Smb2CreateOptions::DIRECTORY_FILE),
+            is_directory
+        );
+        assert_eq!(
+            create_body
+                .create_options
+                .contains(Smb2CreateOptions::NON_DIRECTORY_FILE),
+            !is_directory
+        );
+        assert_eq!(
+            create_body.file_attributes,
+            if is_directory {
+                Smb2FileAttributes::DIRECTORY
+            } else {
+                Smb2FileAttributes::NORMAL
+            }
+        );
         let set_info_body =
             Smb2SetInfoRequest::decode(&request[set_offset + SMB2_HEADER_BYTES..close_offset])
                 .expect("rename set info");
@@ -3323,11 +3411,11 @@ mod tests {
                 set_info_body.buffer[18],
                 set_info_body.buffer[19]
             ]),
-            encode_utf16le("renamed.bin").len() as u32
+            encode_utf16le(target).len() as u32
         );
         assert_eq!(
             &set_info_body.buffer[20..],
-            encode_utf16le("renamed.bin").as_slice()
+            encode_utf16le(target).as_slice()
         );
         let close_body =
             Smb2CloseRequest::decode(&request[close_offset + SMB2_HEADER_BYTES..]).expect("close");
@@ -3337,7 +3425,7 @@ mod tests {
             .send_packet(&compound_response_packet(vec![
                 (
                     Smb2Header::new(Smb2Command::Create, create_header.message_id),
-                    create_response_body(file_id, Smb2FileAttributes::ARCHIVE, 32),
+                    create_response_body(file_id, attributes, size),
                 ),
                 (
                     Smb2Header::new(Smb2Command::SetInfo, set_info_header.message_id),
@@ -3345,7 +3433,7 @@ mod tests {
                 ),
                 (
                     Smb2Header::new(Smb2Command::Close, close_header.message_id),
-                    close_response_body(Smb2FileAttributes::ARCHIVE, 32),
+                    close_response_body(attributes, size),
                 ),
             ]))
             .await
