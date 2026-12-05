@@ -4,19 +4,29 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use reqwest::StatusCode;
 use ring::digest::{digest, SHA256};
 use std::{collections::HashMap, net::Ipv4Addr, time::Duration};
-use tokio::{io::AsyncWriteExt, net::TcpListener, sync::oneshot, time::timeout};
+use tokio::{
+    io::AsyncWriteExt,
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+    time::timeout,
+};
 
 const CLIENT_ID: &str = "01234567-89ab-4cde-8123-456789abcdef";
 const EXPECTED_SCOPE: &str = "Files.ReadWrite offline_access";
+const SHAREPOINT_SCOPE: &str = "Sites.Read.All Files.ReadWrite offline_access";
 const REFRESH: &str = "synthetic+/=&%refresh";
 const MARKER: &str = "synthetic-do-not-disclose";
 
-async fn fixture(limits: OAuthLimits) -> (OneDriveOAuth, TcpListener) {
+async fn token_fixture(limits: OAuthLimits) -> (DesktopOAuth, TcpListener) {
     let endpoint = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let url = format!("http://{}/token", endpoint.local_addr().unwrap());
-    let oauth =
-        OneDriveOAuth::build(CLIENT_ID, limits, &url, Client::builder().no_proxy()).unwrap();
-    (oauth, endpoint)
+    let inner = build_client(CLIENT_ID, limits, &url, Client::builder().no_proxy()).unwrap();
+    (inner, endpoint)
+}
+
+async fn fixture(limits: OAuthLimits) -> (OneDriveOAuth, TcpListener) {
+    let (inner, endpoint) = token_fixture(limits).await;
+    (OneDriveOAuth { inner }, endpoint)
 }
 
 fn check_error(error: OAuthError, expected: OAuthErrorKind) {
@@ -71,37 +81,105 @@ async fn common_authorization_url_uses_localhost_and_independent_pkce_and_state(
 }
 
 #[tokio::test]
-async fn rejects_wrong_state_then_exchanges_code_with_the_exact_redirect_and_scope() {
-    let (oauth, endpoint) = fixture(OAuthLimits::default()).await;
+async fn sharepoint_authorization_and_token_endpoints_use_organizations() {
+    let oauth = SharePointOAuth::new(CLIENT_ID).unwrap();
+    assert_eq!(
+        oauth.inner.token_url.as_str(),
+        "https://login.microsoftonline.com/organizations/oauth2/v2.0/token"
+    );
     let pending = oauth.begin().await.unwrap();
-    let addr = pending.callback.listener.local_addr().unwrap();
-    let host = format!("localhost:{}", addr.port());
-    let redirect = format!("http://{host}/");
-    let verifier = pending.callback.verifier.clone();
-    let code = "synthetic+/=&%code";
-    let mut callback = Url::parse(&redirect).unwrap();
-    callback
-        .query_pairs_mut()
-        .append_pair("code", code)
-        .append_pair("state", &pending.callback.state);
-    let (result, ()) = bounded(pending.complete(), async {
-        let wrong = get(&host, &format!("/?state=wrong&code={MARKER}"));
-        let rejected = browser(addr, &wrong).await;
-        assert!(rejected.starts_with("HTTP/1.1 400 Bad Request\r\n"));
-        assert!(!rejected.contains(MARKER));
-        let accepted = browser(addr, &get(&host, &format!("/?{}", callback.query().unwrap()))).await;
-        assert!(accepted.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(accepted.contains("Referrer-Policy: no-referrer\r\n"));
-        assert!(!accepted.contains("synthetic") && !accepted.contains("state="));
-        let socket = token_request(&endpoint, CLIENT_ID, &[
-            ("grant_type", "authorization_code"), ("code", code), ("code_verifier", &verifier),
-            ("redirect_uri", &redirect), ("scope", EXPECTED_SCOPE),
-        ]).await;
-        token_reply(socket, r#"{"access_token":"synthetic-access","refresh_token":"synthetic-refresh","expires_in":3600,"token_type":"Bearer","scope":"https://graph.microsoft.com/Files.ReadWrite"}"#).await;
-    }).await;
-    let tokens = result.unwrap();
-    assert_eq!(tokens.access_token, "synthetic-access");
-    assert_eq!(tokens.refresh_token.as_deref(), Some("synthetic-refresh"));
+    let url = pending.authorization_url();
+    let mut endpoint = url.clone();
+    endpoint.set_query(None);
+    assert_eq!(
+        endpoint.as_str(),
+        "https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize"
+    );
+    let params: HashMap<_, _> = url.query_pairs().collect();
+    assert_eq!(params.len(), 8);
+    assert_eq!(params["scope"], SHAREPOINT_SCOPE);
+}
+
+#[tokio::test]
+async fn rejects_wrong_state_then_exchanges_code_with_the_exact_redirect_and_scope() {
+    let (inner, endpoint) = token_fixture(OAuthLimits::default()).await;
+    let one_drive = OneDriveOAuth {
+        inner: inner.clone(),
+    };
+    let sharepoint = SharePointOAuth { inner };
+    for (pending, requested, granted) in [
+        (
+            one_drive.begin().await.unwrap(),
+            EXPECTED_SCOPE,
+            Some("https://graph.microsoft.com/Files.ReadWrite"),
+        ),
+        (
+            sharepoint.begin().await.unwrap(),
+            SHAREPOINT_SCOPE,
+            Some("Files.ReadWrite https://graph.microsoft.com/Sites.Read.All"),
+        ),
+        (sharepoint.begin().await.unwrap(), SHAREPOINT_SCOPE, None),
+    ] {
+        let addr = pending.callback.listener.local_addr().unwrap();
+        assert_eq!(addr.ip(), Ipv4Addr::LOCALHOST);
+        let host = format!("localhost:{}", addr.port());
+        let redirect = format!("http://{host}/");
+        let verifier = pending.callback.verifier.clone();
+        let code = "synthetic+/=&%code";
+        let mut callback = Url::parse(&redirect).unwrap();
+        callback
+            .query_pairs_mut()
+            .append_pair("code", code)
+            .append_pair("state", &pending.callback.state);
+        let (result, ()) = bounded(pending.complete(), async {
+            let wrong = get(&host, &format!("/?state=wrong&code={MARKER}"));
+            let rejected = browser(addr, &wrong).await;
+            assert!(rejected.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+            assert!(!rejected.contains(MARKER));
+            let accepted = browser(
+                addr,
+                &get(&host, &format!("/?{}", callback.query().unwrap())),
+            )
+            .await;
+            assert!(accepted.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(accepted.contains("Referrer-Policy: no-referrer\r\n"));
+            assert!(!accepted.contains("synthetic") && !accepted.contains("state="));
+            let socket = token_request(
+                &endpoint,
+                CLIENT_ID,
+                &[
+                    ("grant_type", "authorization_code"),
+                    ("code", code),
+                    ("code_verifier", &verifier),
+                    ("redirect_uri", &redirect),
+                    ("scope", requested),
+                ],
+            )
+            .await;
+            reply_with_grant(socket, granted, Some("synthetic-refresh")).await;
+        })
+        .await;
+        if granted.is_some() {
+            let tokens = result.unwrap();
+            assert_eq!(tokens.access_token, "synthetic-access");
+            assert_eq!(tokens.refresh_token.as_deref(), Some("synthetic-refresh"));
+        } else {
+            check_error(result.err().unwrap(), OAuthErrorKind::ScopeMismatch);
+        }
+    }
+}
+
+async fn reply_with_grant(socket: TcpStream, scope: Option<&str>, refresh: Option<&str>) {
+    let mut body = serde_json::json!({
+        "access_token": "synthetic-access", "expires_in": 3600, "token_type": "Bearer",
+    });
+    if let Some(scope) = scope {
+        body["scope"] = scope.into();
+    }
+    if let Some(refresh) = refresh {
+        body["refresh_token"] = refresh.into();
+    }
+    token_reply(socket, &body.to_string()).await;
 }
 
 #[tokio::test]
@@ -143,14 +221,14 @@ async fn cancel_during_callback_wait_closes_the_listener() {
         .unwrap();
 }
 
-async fn refresh_request(endpoint: &TcpListener, token: &str) -> tokio::net::TcpStream {
+async fn refresh_request(endpoint: &TcpListener, token: &str, scope: &str) -> TcpStream {
     token_request(
         endpoint,
         CLIENT_ID,
         &[
             ("grant_type", "refresh_token"),
             ("refresh_token", token),
-            ("scope", EXPECTED_SCOPE),
+            ("scope", scope),
         ],
     )
     .await
@@ -160,16 +238,17 @@ async fn refresh_request(endpoint: &TcpListener, token: &str) -> tokio::net::Tcp
 async fn refresh_uses_the_rotated_token_and_retains_it_when_omitted() {
     let (oauth, endpoint) = fixture(OAuthLimits::default()).await;
     let mut token = REFRESH.to_owned();
-    for body in [
-        r#"{"access_token":"new-access","refresh_token":"rotated","expires_in":3600,"token_type":"Bearer","scope":"offline_access Files.ReadWrite"}"#,
-        r#"{"access_token":"new-access","expires_in":3600,"token_type":"Bearer"}"#,
+    for (scope, rotation) in [
+        (Some("offline_access Files.ReadWrite"), Some("rotated")),
+        (None, None),
     ] {
         let (result, ()) = bounded(oauth.refresh(&token), async {
-            token_reply(refresh_request(&endpoint, &token).await, body).await;
+            let socket = refresh_request(&endpoint, &token, EXPECTED_SCOPE).await;
+            reply_with_grant(socket, scope, rotation).await;
         })
         .await;
         let tokens = result.unwrap();
-        assert_eq!(tokens.access_token, "new-access");
+        assert_eq!(tokens.access_token, "synthetic-access");
         token = tokens.refresh_token.unwrap();
         assert_eq!(token, "rotated");
     }
@@ -190,7 +269,7 @@ async fn token_status_redirect_invalid_json_and_size_failures_are_sanitized() {
         (format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n81\r\n{}\r\n0\r\n\r\n", "x".repeat(129)), TokenBodyTooLarge),
     ] {
         let (result, ()) = bounded(oauth.refresh(REFRESH), async {
-            refresh_request(&endpoint, REFRESH).await.write_all(response.as_bytes()).await.unwrap();
+            refresh_request(&endpoint, REFRESH, EXPECTED_SCOPE).await.write_all(response.as_bytes()).await.unwrap();
         }).await;
         check_error(result.err().unwrap(), expected);
     }
@@ -204,6 +283,7 @@ async fn refuses_unrequested_or_missing_graph_permissions_in_returned_scope() {
         "offline_access",
         "Files.Read",
         "Files.ReadWrite.All",
+        "Files.ReadWrite Sites.Read.All",
         "files.readwrite",
         "https://example.invalid/Files.ReadWrite",
         "Files.ReadWrite Files.ReadWrite",
@@ -211,10 +291,45 @@ async fn refuses_unrequested_or_missing_graph_permissions_in_returned_scope() {
         &format!("Files.ReadWrite {MARKER}"),
     ] {
         let (result, ()) = bounded(oauth.refresh(REFRESH), async {
-            let socket = refresh_request(&endpoint, REFRESH).await;
-            let body = serde_json::json!({ "access_token": "a", "expires_in": 10, "token_type": "Bearer", "scope": scope });
-            token_reply(socket, &body.to_string()).await;
+            let socket = refresh_request(&endpoint, REFRESH, EXPECTED_SCOPE).await;
+            reply_with_grant(socket, Some(scope), None).await;
+        })
+        .await;
+        check_error(result.err().unwrap(), OAuthErrorKind::ScopeMismatch);
+    }
+}
+
+#[tokio::test]
+async fn sharepoint_refresh_requires_exact_graph_permissions_and_rotates_tokens() {
+    let (inner, endpoint) = token_fixture(OAuthLimits::default()).await;
+    let oauth = SharePointOAuth { inner };
+    let mut token = REFRESH.to_owned();
+    for (scope, rotation) in [
+        ("https://graph.microsoft.com/Sites.Read.All https://graph.microsoft.com/Files.ReadWrite", Some("rotated")),
+        ("offline_access Files.ReadWrite Sites.Read.All", None),
+    ] {
+        let (result, ()) = bounded(oauth.refresh(&token), async {
+            let socket = refresh_request(&endpoint, &token, SHAREPOINT_SCOPE).await;
+            reply_with_grant(socket, Some(scope), rotation).await;
         }).await;
+        token = result.unwrap().refresh_token.unwrap();
+        assert_eq!(token, "rotated");
+    }
+
+    for scope in [
+        None,
+        Some("Files.ReadWrite offline_access"),
+        Some("Sites.Read.All offline_access"),
+        Some("Sites.Read.All Files.ReadWrite Sites.ReadWrite.All"),
+        Some("Sites.Read.All Files.ReadWrite Files.ReadWrite.All"),
+        Some("Sites.Read.All Files.ReadWrite https://graph.microsoft.com/Sites.Read.All"),
+        Some(&format!("Sites.Read.All Files.ReadWrite {MARKER}")),
+    ] {
+        let (result, ()) = bounded(oauth.refresh(&token), async {
+            let socket = refresh_request(&endpoint, &token, SHAREPOINT_SCOPE).await;
+            reply_with_grant(socket, scope, None).await;
+        })
+        .await;
         check_error(result.err().unwrap(), OAuthErrorKind::ScopeMismatch);
     }
 }
