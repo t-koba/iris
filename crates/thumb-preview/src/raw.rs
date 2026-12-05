@@ -8,6 +8,7 @@ use iris_core_domain::types::thumbnail::{ThumbnailResult, ThumbnailSource};
 use std::collections::HashSet;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
@@ -187,7 +188,7 @@ pub fn extract_raw_thumbnail(
 /// and only the selected JPEG range is fetched. `extension_hint` is used only when the
 /// display path has no extension; an explicit path extension wins.
 pub async fn extract_raw_thumbnail_from_backend(
-    backend: &dyn BackendAdapter,
+    backend: Arc<dyn BackendAdapter>,
     object: &ObjectRef,
     extension_hint: Option<&str>,
     max_dimension: u32,
@@ -255,10 +256,10 @@ fn ensure_not_cancelled(cancel_token: &CancellationToken) -> Result<(), BackendE
 
 /// Runs `f` on a scoped thread, where blocking reads of the remote object are allowed.
 fn with_blocking_remote_source<T>(
-    backend: &dyn BackendAdapter,
+    backend: Arc<dyn BackendAdapter>,
     object: &ObjectRef,
     len: u64,
-    f: impl FnOnce(&RemoteWindowSource<'_>) -> T + Send,
+    f: impl FnOnce(&RemoteWindowSource) -> T + Send,
     cancel_token: &CancellationToken,
 ) -> Result<T, BackendError>
 where
@@ -266,7 +267,7 @@ where
 {
     let blocking = RemoteWindowSource::new(
         backend,
-        object,
+        object.clone(),
         len,
         tokio::runtime::Handle::current(),
         Some(cancel_token.clone()),

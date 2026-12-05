@@ -6,7 +6,7 @@ use crate::test_fixtures::{cr3_with_jpeg, raf_with_jpeg, rw2_with_jpeg, x3f_with
 use crate::test_fixtures::{jpeg, object, temp_path, tiff_with_jpeg, MemoryBackend};
 use iris_core_domain::types::error::BackendError;
 use std::fs::File;
-#[cfg(feature = "pdf")]
+#[cfg(any(feature = "pdf", feature = "video"))]
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -130,6 +130,180 @@ fn classify_drive_media_mime_types_without_extensions() {
     }
 }
 
+// Two generated RGB frames (red then blue), encoded with FFmpeg 7.1:
+// python3 -c 'import sys; sys.stdout.buffer.write(bytes([255,0,0])*512 + bytes([0,0,255])*512)' |
+// ffmpeg -f rawvideo -pix_fmt rgb24 -s 32x16 -framerate 1 -i pipe: -c:v mpeg4 -g 1 -q:v 2 \
+//   -pix_fmt yuv420p -threads 1 -fflags +bitexact -flags:v +bitexact red-blue-32x16.mp4
+#[cfg(feature = "video")]
+const VIDEO_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/red-blue-32x16.mp4");
+
+#[cfg(feature = "video")]
+async fn generate_test_video(
+    backend: Arc<MemoryBackend>,
+    source_size: SourceSize,
+    token: &CancellationToken,
+) -> Result<ThumbnailResult, BackendError> {
+    ThumbnailPipeline::generate(
+        backend,
+        &object("sample.mp4"),
+        source_size,
+        &ThumbnailHint {
+            max_dimension: 16,
+            preferred_formats: vec![ImageFormat::Jpeg],
+        },
+        None,
+        token,
+    )
+    .await
+}
+
+#[cfg(feature = "video")]
+#[tokio::test]
+async fn remote_video_seeks_to_tail_metadata_and_decodes_first_frame_with_bounded_ranges() {
+    // Insert a free box before the final moov, leaving the sample offsets in mdat intact.
+    const MOOV_OFFSET: usize = 90;
+    const PADDING: u32 = 4 * 1024 * 1024;
+    assert_eq!(&VIDEO_FIXTURE[MOOV_OFFSET + 4..MOOV_OFFSET + 8], b"moov");
+    let mut bytes = VIDEO_FIXTURE[..MOOV_OFFSET].to_vec();
+    bytes.extend_from_slice(&PADDING.to_be_bytes());
+    bytes.extend_from_slice(b"free");
+    bytes.resize(MOOV_OFFSET + PADDING as usize, 0);
+    bytes.extend_from_slice(&VIDEO_FIXTURE[MOOV_OFFSET..]);
+    let len = bytes.len() as u64;
+    let backend = Arc::new(MemoryBackend {
+        bytes,
+        ..MemoryBackend::default()
+    });
+
+    let result = generate_test_video(
+        backend.clone(),
+        SourceSize::Cached,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.source, ThumbnailSource::PartialDecode);
+    let image = image::load_from_memory_with_format(&result.data, image::ImageFormat::Jpeg)
+        .unwrap()
+        .into_rgb8();
+    assert_eq!(image.dimensions(), (16, 8));
+    let [r, g, b] = image.get_pixel(8, 4).0;
+    assert!(
+        r > 200 && g < 50 && b < 50,
+        "expected the red first frame, got {r},{g},{b}"
+    );
+    assert_eq!(backend.stat_calls.load(Ordering::Relaxed), 1);
+
+    let reads = backend.reads.lock().unwrap();
+    let transferred = backend.bytes_read.load(Ordering::Relaxed);
+    assert!(
+        (2..=3).contains(&reads.len()),
+        "unexpected reads: {reads:?}"
+    );
+    assert!(
+        transferred < len as usize / 4,
+        "read {transferred} of {len} bytes in {} requests",
+        reads.len()
+    );
+    assert!(reads
+        .iter()
+        .flatten()
+        .any(|range| range.offset >= u64::from(PADDING)));
+    for read in reads.iter() {
+        let range = read.as_ref().expect("no full download");
+        let length = range.length.expect("bounded range");
+        assert!((1..=256 * 1024).contains(&length));
+        assert!(range.offset + length <= len);
+    }
+}
+
+#[cfg(feature = "video")]
+#[tokio::test]
+async fn remote_video_downloads_only_when_ranges_or_current_size_are_unavailable() {
+    for disable_range_reads in [true, false] {
+        let backend = Arc::new(MemoryBackend {
+            bytes: VIDEO_FIXTURE.to_vec(),
+            disable_range_reads,
+            stat_size: Some(None),
+            ..MemoryBackend::default()
+        });
+        let size = if disable_range_reads {
+            SourceSize::Current(Some(VIDEO_FIXTURE.len() as u64))
+        } else {
+            SourceSize::Cached
+        };
+        generate_test_video(backend.clone(), size, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.stat_calls.load(Ordering::Relaxed),
+            usize::from(!disable_range_reads)
+        );
+        assert!(matches!(backend.reads.lock().unwrap().as_slice(), [None]));
+        assert_eq!(
+            backend.bytes_read.load(Ordering::Relaxed),
+            VIDEO_FIXTURE.len()
+        );
+    }
+}
+
+#[cfg(feature = "video")]
+#[tokio::test]
+async fn remote_video_rejects_mismatched_range_responses() {
+    let backend = Arc::new(MemoryBackend {
+        bytes: VIDEO_FIXTURE.to_vec(),
+        mismatch_range_response: true,
+        ..MemoryBackend::default()
+    });
+    let result = generate_test_video(
+        backend.clone(),
+        SourceSize::Current(Some(VIDEO_FIXTURE.len() as u64)),
+        &CancellationToken::new(),
+    )
+    .await;
+    let Err(BackendError::Internal(error)) = result else {
+        panic!("expected a range validation error, got {result:?}");
+    };
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert!(error.to_string().contains("unexpected range"));
+    assert_eq!(backend.bytes_read.load(Ordering::Relaxed), 0);
+    assert!(matches!(
+        backend.reads.lock().unwrap().as_slice(),
+        [Some(_)]
+    ));
+}
+
+#[cfg(feature = "video")]
+#[tokio::test]
+async fn remote_video_reports_range_errors_and_cancellation_without_downloading() {
+    for (kind, message) in [
+        (io::ErrorKind::Other, "injected video range error"),
+        (io::ErrorKind::Interrupted, "remote range read canceled"),
+    ] {
+        let token = CancellationToken::new();
+        let backend = Arc::new(MemoryBackend {
+            range_read_error: (kind == io::ErrorKind::Other).then_some(message),
+            cancel_range_read: (kind == io::ErrorKind::Interrupted).then(|| token.clone()),
+            ..MemoryBackend::default()
+        });
+        let result =
+            generate_test_video(backend.clone(), SourceSize::Current(Some(100)), &token).await;
+        let Err(BackendError::Internal(error)) = result else {
+            panic!("expected a recorded I/O error, got {result:?}");
+        };
+        assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), kind);
+        assert!(error.to_string().contains(message), "{error}");
+        assert!(matches!(
+            backend.reads.lock().unwrap().as_slice(),
+            [Some(_)]
+        ));
+        assert_eq!(backend.stat_calls.load(Ordering::Relaxed), 0);
+    }
+}
+
 #[cfg(feature = "pdf")]
 #[tokio::test]
 async fn remote_pdf_downloads_if_ranges_or_size_are_unavailable() {
@@ -197,23 +371,23 @@ async fn remote_pdf_ranges_use_one_stat_and_the_current_length() {
         } else {
             SourceSize::Cached
         };
-        let current_size = current_pdf_range_size(backend.as_ref(), &object, source_size)
-            .await
-            .expect("resolve source size")
-            .expect("current size");
+        let current_size = current_range_size(
+            backend.as_ref(),
+            &object,
+            source_size,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("resolve source size")
+        .expect("current size");
         assert_eq!(current_size, len);
 
         let reader_backend = backend.clone();
         let object = object.clone();
         let runtime = runtime.clone();
         tokio::task::spawn_blocking(move || {
-            let source = RemoteWindowSource::new(
-                reader_backend.as_ref(),
-                &object,
-                current_size,
-                runtime,
-                None,
-            );
+            let source =
+                RemoteWindowSource::new(reader_backend, object, current_size, runtime, None);
             assert_eq!(source.read(len - 1, 1).unwrap(), b"w");
         })
         .await

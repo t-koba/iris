@@ -221,12 +221,12 @@ mod platform {
 }
 
 #[cfg(all(feature = "pdf", not(target_os = "macos")))]
-pub(crate) use platform::render_first_page_from_source;
+pub(crate) use platform::render_first_page_from_reader;
 
 #[cfg(all(feature = "pdf", not(target_os = "macos")))]
 mod platform {
     use super::*;
-    use crate::io::binary_reader::{RemoteRangeReader, RemoteWindowSource};
+    use crate::io::binary_reader::RemoteRangeReader;
     use pdfium_render::prelude::*;
     use std::io::Cursor;
     use std::path::PathBuf;
@@ -345,14 +345,12 @@ mod platform {
         render_document_first_page(&document, file_path, max_dimension)
     }
 
-    pub(crate) fn render_first_page_from_source(
-        source: &RemoteWindowSource<'_>,
+    pub(crate) fn render_first_page_from_reader(
+        reader: RemoteRangeReader,
         file_path: &Path,
         max_dimension: u32,
     ) -> Option<ThumbnailResult> {
-        let document = pdfium()?
-            .load_pdf_from_reader(RemoteRangeReader::new(source), None)
-            .ok()?;
+        let document = pdfium()?.load_pdf_from_reader(reader, None).ok()?;
         render_document_first_page(&document, file_path, max_dimension)
     }
 

@@ -284,6 +284,7 @@ pub struct MemoryBackend {
     pub bytes_read: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub disable_range_reads: bool,
     pub range_read_error: Option<&'static str>,
+    pub mismatch_range_response: bool,
     /// Cancel a range request from within the backend, then simulate pending I/O.
     pub cancel_range_read: Option<tokio_util::sync::CancellationToken>,
 }
@@ -372,7 +373,12 @@ impl BackendAdapter for MemoryBackend {
                 reader: std::io::Cursor::new(data),
                 bytes_read: self.bytes_read.clone(),
             }),
-            content_range: range,
+            content_range: range.map(|mut range| {
+                if self.mismatch_range_response {
+                    range.offset = range.offset.saturating_add(1);
+                }
+                range
+            }),
         })
     }
 

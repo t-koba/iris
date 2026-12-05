@@ -1,3 +1,5 @@
+#[cfg(any(feature = "video", all(feature = "pdf", not(target_os = "macos"))))]
+use crate::io::binary_reader::{RemoteRangeReader, RemoteWindowSource};
 use crate::pipeline_memory::{
     read_full_with_prefix_with_budget, should_fallback_to_temp_file, BufferedInput,
 };
@@ -110,7 +112,7 @@ impl ThumbnailPipeline {
         backend: Arc<dyn BackendAdapter>,
         object: &ObjectRef,
         #[cfg_attr(
-            any(not(feature = "pdf"), target_os = "macos"),
+            not(any(feature = "video", all(feature = "pdf", not(target_os = "macos")))),
             allow(unused_variables)
         )]
         source_size: SourceSize,
@@ -237,7 +239,7 @@ impl ThumbnailPipeline {
                     return Err(error);
                 }
                 if let Some(result) = raw::extract_raw_thumbnail_from_backend(
-                    backend.as_ref(),
+                    backend,
                     object,
                     extension_hint,
                     hint.max_dimension,
@@ -253,30 +255,21 @@ impl ThumbnailPipeline {
             }
             Some(MediaFormat::Pdf) => {
                 #[cfg(all(feature = "pdf", not(target_os = "macos")))]
-                if backend.capabilities().can_range_read {
-                    let current_size = match current_pdf_range_size(
-                        backend.as_ref(),
+                if let Some(len) =
+                    current_range_size(backend.as_ref(), object, source_size, cancel_token).await?
+                {
+                    let max_dimension = hint.max_dimension;
+                    return generate_from_remote_ranges(
+                        backend,
                         object,
-                        source_size,
+                        len,
+                        cancel_token,
+                        "pdf thumbnail generation failed",
+                        move |reader, path, _| {
+                            pdf::render_first_page_from_reader(reader, path, max_dimension)
+                        },
                     )
-                    .await
-                    {
-                        Ok(size) => size,
-                        Err(error) => {
-                            debug!(%error, "could not refresh PDF size; using full-download fallback");
-                            None
-                        }
-                    };
-                    if let Some(len) = current_size {
-                        return generate_pdf_from_remote(
-                            backend,
-                            object,
-                            len,
-                            hint.max_dimension,
-                            cancel_token,
-                        )
-                        .await;
-                    }
+                    .await;
                 }
                 generate_from_downloaded_temp_path(
                     backend.as_ref(),
@@ -292,6 +285,32 @@ impl ThumbnailPipeline {
                     return Err(BackendError::Unsupported {
                         operation: "video thumbnail generation without video feature",
                     });
+                }
+                #[cfg(feature = "video")]
+                if let Some(len) =
+                    current_range_size(backend.as_ref(), object, source_size, cancel_token).await?
+                {
+                    let max_dimension = hint.max_dimension;
+                    return generate_from_remote_ranges(
+                        backend,
+                        object,
+                        len,
+                        cancel_token,
+                        "video thumbnail generation failed",
+                        move |reader, path, token| {
+                            let filename_hint = path
+                                .extension()
+                                .and_then(|extension| extension.to_str())
+                                .map(|extension| format!("video.{extension}"));
+                            video::extract_video_thumbnail_from_reader(
+                                reader,
+                                filename_hint.as_deref(),
+                                max_dimension,
+                                token,
+                            )
+                        },
+                    )
+                    .await;
                 }
                 generate_from_downloaded_temp_path(
                     backend.as_ref(),
@@ -558,53 +577,69 @@ async fn stream_to_temp_file(
     Ok(temp_file)
 }
 
-#[cfg(all(feature = "pdf", not(target_os = "macos")))]
-async fn current_pdf_range_size(
+#[cfg(any(feature = "video", all(feature = "pdf", not(target_os = "macos"))))]
+async fn current_range_size(
     backend: &dyn BackendAdapter,
     object: &ObjectRef,
     source_size: SourceSize,
+    cancel_token: &CancellationToken,
 ) -> Result<Option<u64>, BackendError> {
-    match source_size {
-        SourceSize::Current(size) => Ok(size),
-        SourceSize::Cached => Ok(backend.stat(object).await?.size),
-        SourceSize::Unavailable => Ok(None),
+    if !backend.capabilities().can_range_read {
+        return Ok(None);
     }
+    Ok(match source_size {
+        SourceSize::Current(size) => size,
+        SourceSize::Cached => {
+            let metadata = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => return Err(cancellation_error()),
+                result = backend.stat(object) => result,
+            };
+            match metadata {
+                Ok(metadata) => metadata.size,
+                Err(error) => {
+                    debug!(%error, "could not refresh size; using full-download fallback");
+                    None
+                }
+            }
+        }
+        SourceSize::Unavailable => None,
+    })
 }
 
-#[cfg(all(feature = "pdf", not(target_os = "macos")))]
-async fn generate_pdf_from_remote(
+#[cfg(any(feature = "video", all(feature = "pdf", not(target_os = "macos"))))]
+async fn generate_from_remote_ranges(
     backend: Arc<dyn BackendAdapter>,
     object: &ObjectRef,
     len: u64,
-    max_dimension: u32,
     cancel_token: &CancellationToken,
+    operation: &'static str,
+    decode: impl FnOnce(RemoteRangeReader, &Path, CancellationToken) -> Option<ThumbnailResult>
+        + Send
+        + 'static,
 ) -> Result<ThumbnailResult, BackendError> {
-    use crate::io::binary_reader::RemoteWindowSource;
-
-    let object = object.clone();
+    let path = object.display_path.clone();
     let cancel_token = cancel_token.clone();
-    let runtime_handle = tokio::runtime::Handle::current();
+    let source = Arc::new(RemoteWindowSource::new(
+        backend,
+        object.clone(),
+        len,
+        tokio::runtime::Handle::current(),
+        Some(cancel_token.clone()),
+    ));
     tokio::task::spawn_blocking(move || {
         ensure_not_cancelled(&cancel_token)?;
-        let source = RemoteWindowSource::new(
-            backend.as_ref(),
-            &object,
-            len,
-            runtime_handle,
-            Some(cancel_token.clone()),
+        let thumbnail = decode(
+            RemoteRangeReader::new(source.clone()),
+            Path::new(&path),
+            cancel_token.clone(),
         );
-        let thumbnail = pdf::render_first_page_from_source(
-            &source,
-            Path::new(&object.display_path),
-            max_dimension,
-        );
-        // PDFium reports callback failures as parse/render failures, and may recover from some
-        // of them. Always check the recorded I/O result, even when rendering produced a page.
+        // Decoders can mask a callback failure or even return a thumbnail despite one.
         if let Some(error) = source.take_error() {
             return Err(error);
         }
         ensure_not_cancelled(&cancel_token)?;
-        local_thumbnail_result(thumbnail, "pdf thumbnail generation failed", &cancel_token)
+        local_thumbnail_result(thumbnail, operation, &cancel_token)
     })
     .await
     .map_err(|error| BackendError::Internal(Box::new(io::Error::other(error.to_string()))))?

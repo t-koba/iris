@@ -96,21 +96,28 @@ fn extract_image_metadata_remote_blocking(
     len: u64,
     runtime_handle: tokio::runtime::Handle,
 ) -> ImageMetadata {
-    let source = RemoteWindowSource::new(backend.as_ref(), &object, len, runtime_handle, None);
+    #[cfg(feature = "raw-full")]
+    let is_x3f = Path::new(&object.display_path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("x3f"));
+    let source = Arc::new(RemoteWindowSource::new(
+        backend,
+        object,
+        len,
+        runtime_handle,
+        None,
+    ));
     let mut metadata = ImageMetadata::default();
     #[cfg(feature = "raw-full")]
-    if Path::new(&object.display_path)
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("x3f"))
-    {
-        if let Some(header) = crate::raw::x3f_header_metadata(&source) {
+    if is_x3f {
+        if let Some(header) = crate::raw::x3f_header_metadata(source.as_ref()) {
             metadata.width = header.width;
             metadata.height = header.height;
             metadata.exif_entries = header.entries;
         }
     }
 
-    if let Some((width, height)) = probe_image_dimensions(RemoteRangeReader::new(&source)) {
+    if let Some((width, height)) = probe_image_dimensions(RemoteRangeReader::new(source.clone())) {
         if metadata.width.is_none() {
             metadata.width = Some(width);
         }
@@ -120,7 +127,7 @@ fn extract_image_metadata_remote_blocking(
     }
 
     metadata.apply_exif(extract_filtered_exif_metadata(
-        RemoteRangeReader::new(&source),
+        RemoteRangeReader::new(source),
         false,
     ));
 

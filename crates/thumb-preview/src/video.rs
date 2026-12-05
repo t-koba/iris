@@ -3,10 +3,12 @@ use iris_core_domain::types::thumbnail::ThumbnailResult;
 #[cfg(feature = "video")]
 use iris_core_domain::types::thumbnail::{ImageFormat, ThumbnailResult, ThumbnailSource};
 #[cfg(feature = "video")]
-use std::io::{Cursor, Write};
+use std::io::{Cursor, Read, Seek, Write};
 use std::path::Path;
 #[cfg(feature = "video")]
 use std::sync::{Once, OnceLock};
+#[cfg(feature = "video")]
+use tokio_util::sync::CancellationToken;
 #[cfg(feature = "video")]
 use tracing::debug;
 
@@ -46,17 +48,38 @@ pub fn extract_video_thumbnail(file_path: &Path, max_dimension: u32) -> Option<T
     if !ensure_ffmpeg_init() {
         return None;
     }
-    extract_keyframe(file_path, max_dimension)
+    let input = ffmpeg_next::format::input(file_path).ok()?;
+    extract_keyframe(input, max_dimension)
+}
+
+#[cfg(feature = "video")]
+pub(crate) fn extract_video_thumbnail_from_reader(
+    reader: impl Read + Seek + Send + 'static,
+    filename_hint: Option<&str>,
+    max_dimension: u32,
+    cancel_token: CancellationToken,
+) -> Option<ThumbnailResult> {
+    use ffmpeg_next::format::{context::StreamIo, input_from_stream_with_interrupt};
+
+    if !ensure_ffmpeg_init() {
+        return None;
+    }
+    let stream = StreamIo::from_read_seek(reader).ok()?;
+    // Only the supplied object is in scope. Do not let a demuxer open secondary URLs.
+    let mut options = ffmpeg_next::Dictionary::new();
+    options.set("protocol_whitelist", "");
+    let input = input_from_stream_with_interrupt(stream, filename_hint, Some(options), move || {
+        cancel_token.is_cancelled()
+    })
+    .ok()?;
+    extract_keyframe(input, max_dimension)
 }
 
 /// FFmpeg's mature still-image codecs are a fallback for variants which a
 /// format-specific decoder cannot represent (notably HDR JPEG XR and uncommon HEIF).
 #[cfg(feature = "video")]
 pub fn extract_still_thumbnail(file_path: &Path, max_dimension: u32) -> Option<ThumbnailResult> {
-    if !ensure_ffmpeg_init() {
-        return None;
-    }
-    extract_keyframe(file_path, max_dimension)
+    extract_video_thumbnail(file_path, max_dimension)
 }
 
 #[cfg(feature = "video")]
@@ -106,9 +129,10 @@ pub const fn supports_video_thumbnails() -> bool {
 }
 
 #[cfg(feature = "video")]
-fn extract_keyframe(file_path: &Path, max_dimension: u32) -> Option<ThumbnailResult> {
-    let mut ictx = ffmpeg_next::format::input(&file_path).ok()?;
-
+fn extract_keyframe(
+    mut ictx: ffmpeg_next::format::context::Input,
+    max_dimension: u32,
+) -> Option<ThumbnailResult> {
     let video_stream_index = ictx
         .streams()
         .best(ffmpeg_next::media::Type::Video)?
@@ -135,10 +159,7 @@ fn extract_keyframe(file_path: &Path, max_dimension: u32) -> Option<ThumbnailRes
             let src_w = frame.width();
             let src_h = frame.height();
 
-            debug!(
-                "extracted keyframe {}x{} from {:?}",
-                src_w, src_h, file_path
-            );
+            debug!("extracted keyframe {}x{}", src_w, src_h);
 
             let (dst_w, dst_h) = fit_dimensions(src_w, src_h, max_dimension);
 

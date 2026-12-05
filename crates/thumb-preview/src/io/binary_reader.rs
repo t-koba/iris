@@ -91,9 +91,9 @@ impl WindowCache {
 
 /// Blocking reads of a remote object through its backend, for parsers that run on a blocking
 /// thread. Small reads go through a window cache; the first failure is kept for `take_error`.
-pub struct RemoteWindowSource<'a> {
-    backend: &'a dyn BackendAdapter,
-    object: &'a ObjectRef,
+pub struct RemoteWindowSource {
+    backend: Arc<dyn BackendAdapter>,
+    object: ObjectRef,
     len: u64,
     runtime_handle: tokio::runtime::Handle,
     cancel_token: Option<CancellationToken>,
@@ -101,10 +101,10 @@ pub struct RemoteWindowSource<'a> {
     first_error: Mutex<Option<io::Error>>,
 }
 
-impl<'a> RemoteWindowSource<'a> {
+impl RemoteWindowSource {
     pub fn new(
-        backend: &'a dyn BackendAdapter,
-        object: &'a ObjectRef,
+        backend: Arc<dyn BackendAdapter>,
+        object: ObjectRef,
         len: u64,
         runtime_handle: tokio::runtime::Handle,
         cancel_token: Option<CancellationToken>,
@@ -206,18 +206,31 @@ impl<'a> RemoteWindowSource<'a> {
     fn fetch(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
         let path = &self.object.display_path;
         let fetch = async {
-            let mut reader = self
+            let handle = self
                 .backend
                 .read(
-                    self.object,
+                    &self.object,
                     Some(ByteRange {
                         offset,
                         length: Some(len as u64),
                     }),
                 )
                 .await
-                .map_err(|error| io::Error::other(error.to_string()))?
-                .stream;
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            if !handle
+                .content_range
+                .as_ref()
+                .is_some_and(|range| range.offset == offset && range.length == Some(len as u64))
+                || handle
+                    .content_length
+                    .is_some_and(|length| length != len as u64)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "backend returned an unexpected range",
+                ));
+            }
+            let mut reader = handle.stream;
             let mut buf = Vec::with_capacity(len);
             let mut chunk = vec![0u8; REMOTE_READ_CHUNK_BYTES.min(len.max(1))];
             while buf.len() < len {
@@ -251,7 +264,7 @@ impl<'a> RemoteWindowSource<'a> {
     }
 }
 
-impl BlockingBinaryReader for RemoteWindowSource<'_> {
+impl BlockingBinaryReader for RemoteWindowSource {
     fn read_range(&self, offset: u64, len: usize) -> Option<Vec<u8>> {
         self.read(offset, len).ok()
     }
@@ -277,13 +290,13 @@ fn ensure_not_cancelled(cancel_token: Option<&CancellationToken>, path: &str) ->
 }
 
 /// `Read + Seek` over a remote source, for decoders that expect a file.
-pub struct RemoteRangeReader<'s, 'a> {
-    source: &'s RemoteWindowSource<'a>,
+pub struct RemoteRangeReader {
+    source: Arc<RemoteWindowSource>,
     position: u64,
 }
 
-impl<'s, 'a> RemoteRangeReader<'s, 'a> {
-    pub fn new(source: &'s RemoteWindowSource<'a>) -> Self {
+impl RemoteRangeReader {
+    pub fn new(source: Arc<RemoteWindowSource>) -> Self {
         Self {
             source,
             position: 0,
@@ -291,7 +304,7 @@ impl<'s, 'a> RemoteRangeReader<'s, 'a> {
     }
 }
 
-impl Read for RemoteRangeReader<'_, '_> {
+impl Read for RemoteRangeReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() || self.position >= self.source.len {
             return Ok(0);
@@ -308,7 +321,7 @@ impl Read for RemoteRangeReader<'_, '_> {
     }
 }
 
-impl Seek for RemoteRangeReader<'_, '_> {
+impl Seek for RemoteRangeReader {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let (base, delta) = match pos {
             SeekFrom::Start(position) => {
@@ -343,15 +356,15 @@ mod tests {
         backend.bytes[2 * WINDOW_BYTES..3 * WINDOW_BYTES].fill(2);
         let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
-            let object = object("sample.pdf");
-            let source = RemoteWindowSource::new(
-                &backend,
-                &object,
+            let backend = Arc::new(backend);
+            let source = Arc::new(RemoteWindowSource::new(
+                backend.clone(),
+                object("sample.pdf"),
                 backend.bytes.len() as u64,
                 runtime,
                 None,
-            );
-            let mut reader = RemoteRangeReader::new(&source);
+            ));
+            let mut reader = RemoteRangeReader::new(source);
             let mut buf = vec![0; WINDOW_BYTES + 1];
             reader.seek(SeekFrom::Start(WINDOW_BYTES as u64)).unwrap();
             assert_eq!(reader.read(&mut buf).unwrap(), buf.len());
@@ -384,9 +397,16 @@ mod tests {
                     cancel_range_read: (kind == io::ErrorKind::Interrupted).then(|| token.clone()),
                     ..MemoryBackend::default()
                 };
-                let source =
-                    RemoteWindowSource::new(&backend, &object, 1, runtime.clone(), Some(token));
-                let error = RemoteRangeReader::new(&source).read(&mut [0]).unwrap_err();
+                let source = Arc::new(RemoteWindowSource::new(
+                    Arc::new(backend),
+                    object.clone(),
+                    1,
+                    runtime.clone(),
+                    Some(token),
+                ));
+                let error = RemoteRangeReader::new(source.clone())
+                    .read(&mut [0])
+                    .unwrap_err();
                 assert_eq!(error.kind(), kind);
                 assert!(error.to_string().contains(message));
                 assert!(
