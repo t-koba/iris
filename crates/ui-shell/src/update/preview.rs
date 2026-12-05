@@ -243,7 +243,7 @@ async fn load_video_preview(
                     ThumbnailSource::DirectApi | ThumbnailSource::Cached
                 ),
             ),
-            None => (None, None, false),
+            None => (None, None, mode.wants_metadata),
         },
     };
     // A newly decoded video has already been probed, even if its duration is unknown.
@@ -491,6 +491,46 @@ mod tests {
         .await;
         assert!(matches!(
             properties,
+            Some(PreviewData::Video {
+                thumbnail: None,
+                duration_secs: Some(2)
+            })
+        ));
+    }
+
+    #[cfg(feature = "video")]
+    #[tokio::test]
+    async fn properties_keep_duration_when_video_thumbnail_decode_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("damaged-video.mp4");
+        let mut bytes =
+            include_bytes!("../../../thumb-preview/tests/fixtures/red-blue-32x16.mp4").to_vec();
+        let mdat = bytes
+            .windows(4)
+            .position(|window| window == b"mdat")
+            .expect("fixture contains an mdat box");
+        let box_start = mdat.checked_sub(4).expect("mdat has a box-size field");
+        let box_size = u32::from_be_bytes(bytes[box_start..mdat].try_into().unwrap()) as usize;
+        let box_end = box_start + box_size;
+        assert!(box_size >= 8 && box_end <= bytes.len());
+        bytes[mdat + 4..box_end].fill(0);
+        std::fs::write(&path, bytes).unwrap();
+
+        let runtime = app_runtime();
+        let mut object = runtime.object_ref_for_drop_path(&path).unwrap();
+        object.display_path = path.to_str().unwrap().to_owned();
+        let preview = load_video_preview(
+            runtime,
+            &object,
+            PreviewLoadMode {
+                wants_visual: true,
+                wants_metadata: true,
+            },
+            None,
+        )
+        .await;
+        assert!(matches!(
+            preview,
             Some(PreviewData::Video {
                 thumbnail: None,
                 duration_secs: Some(2)
