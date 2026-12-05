@@ -145,7 +145,9 @@ const ETAG: u8 = 8;
 
 /// WebDAV class 1 operations. Fail-on-conflict relies on the server enforcing the
 /// HTTP/WebDAV precondition carried by the mutation itself; there is no stat-then-write fallback.
-/// Skip and auto-rename are unsupported. PUT streams directly to the destination without rollback.
+/// Direct adapter calls reject Skip and auto-rename: the adapter cannot report a skipped no-op
+/// or safely replay a streamed PUT at a second name. The transfer UI resolves those choices first.
+/// PUT streams directly to the destination without rollback.
 pub struct WebDavAdapter {
     backend_id: BackendId,
     base: WebDavBaseUrl,
@@ -764,7 +766,8 @@ fn overwrite(conflict: ConflictResolution) -> Result<bool, BackendError> {
         ConflictResolution::Fail => Ok(false),
         ConflictResolution::Overwrite => Ok(true),
         // OperationTicket has no skipped outcome; reporting success could delete the source
-        // in a client-relayed move. Neither skip nor rename is approximated with a preflight.
+        // in a client-relayed move. Direct adapter calls also cannot choose another name; UI
+        // transfers resolve these choices first and invoke the adapter at the exact destination.
         ConflictResolution::Skip | ConflictResolution::Rename => Err(BackendError::Unsupported {
             operation: "WebDAV skip or auto-rename on conflict",
         }),

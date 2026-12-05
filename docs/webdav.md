@@ -14,10 +14,15 @@ To remove a saved account and its credential, open the account's sidebar context
 
 Iris uses WebDAV `PROPFIND` for listings and metadata, `GET` (including byte ranges) for reads, streaming `PUT` for writes, `MKCOL` for folders, and `DELETE`, `COPY`, and `MOVE` for the corresponding file operations. The server must support the requested method and the expected WebDAV responses; support can vary by server and permissions.
 
+## Name conflicts during copy and move
+
+In the transfer UI, **Skip** leaves the source and destination unchanged if Iris finds the destination already occupied. **Rename** uses an available name, adding a numbered suffix when the requested name is taken.
+
+If another client takes the selected name after Iris checks it, the transfer fails instead of replacing the entry, skipping it, or trying another name. Iris sends `If-None-Match: *` for create-only `PUT` and `Overwrite: F` for server-side `COPY` and `MOVE`. When Iris creates a collection for a recursive transfer, `MKCOL` must reject an existing entry. These protections depend on the server enforcing the WebDAV and HTTP rules; Iris cannot guarantee conflict safety on servers that ignore them.
+
 ## Limits
 
 - WebDAV connections require HTTPS and the connection form supports Basic authentication.
 - Redirects are not followed. Check the collection URL and server configuration if the server redirects requests.
 - Permanent deletion is supported; moving files to trash is not.
-- The **Skip** and **Rename** conflict choices are unsupported and fail before the operation. For create-only writes, Iris sends a conditional request; the server must enforce that condition. Server-side `COPY` and `MOVE` use the WebDAV `Overwrite` flag. Iris does not claim conflict safety when a server ignores these conditions.
 - `PUT` streams directly to the destination. If a transfer is interrupted, Iris cannot roll back the server-side write; check the destination before retrying.

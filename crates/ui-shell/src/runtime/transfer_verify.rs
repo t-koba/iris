@@ -1,15 +1,18 @@
 use super::*;
 
 impl AppRuntime {
-    /// Creates the destination directory of a copy unless it exists; returns the exact object
-    /// from `mkdir` so callers can track ownership without resolving the name again.
-    pub(super) async fn create_directory_if_missing(
+    /// Creates the destination directory and returns its exact object. A create-only WebDAV
+    /// transfer uses MKCOL without rechecking for an existing collection: it must reject an
+    /// occupied path rather than merge into a collection that appeared after preflight.
+    pub(super) async fn create_transfer_directory(
         &self,
         resolved: &ResolvedBackend,
         path: &Path,
+        resolution: &ConflictResolution,
         guidance: &BackendErrorGuidance,
     ) -> Result<Option<ObjectRef>, String> {
-        if self.path_exists(path, guidance).await? {
+        let create_only = matches!(resolution, ConflictResolution::Fail) && resolved.is_webdav();
+        if !create_only && self.path_exists(path, guidance).await? {
             return Ok(None);
         }
 

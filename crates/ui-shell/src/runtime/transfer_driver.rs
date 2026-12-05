@@ -4,6 +4,7 @@ use super::transfer_verify::{require_exact_drive_creation, verify_object_copy};
 use super::*;
 use iris_backends::google_drive::GoogleDriveAdapter;
 use iris_backends::localfs::stable_id::get_stable_id_from_metadata;
+use iris_backends::webdav::WebDavAdapter;
 use iris_core_domain::types::metadata::is_strong_http_etag;
 
 /// Keeps a job's control reachable by Cancel for the entire admission and transfer.
@@ -256,6 +257,12 @@ enum SymlinkTransfer {
     Recreated,
     /// Following it would copy an ancestor of itself, recursing without end.
     LinksToAncestor,
+}
+
+impl ResolvedBackend {
+    pub(super) fn is_webdav(&self) -> bool {
+        (self.adapter.as_ref() as &dyn std::any::Any).is::<WebDavAdapter>()
+    }
 }
 
 impl AppRuntime {
@@ -744,7 +751,16 @@ impl AppRuntime {
             // Record the exact installed path, including when it equals the requested
             // destination: a completion without this proof cannot support Undo later.
             let installed_path = Some(final_dst.to_string_lossy().into_owned());
-            let mut resolution = resolution;
+            // Skip already checked for an existing entry, and Rename chose an exact path.
+            // WebDAV can guard that path atomically, but cannot skip or rename in the adapter.
+            let mut resolution = match resolution {
+                ConflictResolution::Skip | ConflictResolution::Rename
+                    if self.resolve_backend(&final_dst).is_webdav() =>
+                {
+                    ConflictResolution::Fail
+                }
+                resolution => resolution,
+            };
             let mut source_is_directory = remote_is_directory;
             if matches!(resolution, ConflictResolution::Overwrite) {
                 let dst = self.resolve_backend(&final_dst);
@@ -1116,7 +1132,12 @@ impl AppRuntime {
                 .len();
             let overwrite_checkpoint = context.overwrites.lock().expect("overwrite receipts").len();
             let new_directory = self
-                .create_directory_if_missing(&dst_resolved, destination, context.guidance)
+                .create_transfer_directory(
+                    &dst_resolved,
+                    destination,
+                    &resolution,
+                    context.guidance,
+                )
                 .await?;
             let created = new_directory.is_some();
             if let Some(object) = new_directory.filter(|_| is_drive_destination) {
@@ -1712,7 +1733,7 @@ impl AppRuntime {
                     .await?;
                     return self
                         .finish_server_side_transfer(
-                            dst,
+                            (dst, &dst_ref),
                             context,
                             &src_resolved,
                             &dst_resolved,
@@ -1786,7 +1807,7 @@ impl AppRuntime {
                         .map_err(|error| error.to_string())?;
                     return self
                         .finish_server_side_transfer(
-                            dst,
+                            (dst, &dst_ref),
                             context,
                             &src_resolved,
                             &dst_resolved,
@@ -1916,17 +1937,27 @@ impl AppRuntime {
     /// Reports a transfer done by the storage service: the size comes from the destination.
     async fn finish_server_side_transfer(
         &self,
-        dst: &Path,
+        (dst, dst_ref): (&Path, &ObjectRef),
         context: &TransferExecutionContext<'_>,
         src_resolved: &ResolvedBackend,
         dst_resolved: &ResolvedBackend,
         started_at: std::time::Instant,
     ) -> Result<TransferResult, String> {
-        let total_bytes = self
-            .stat_path(dst.to_string_lossy().as_ref(), context.guidance)
-            .await?
-            .and_then(|meta| meta.size)
-            .unwrap_or(0);
+        let total_bytes = if dst_resolved.is_webdav() {
+            // Preflight may have cached absence, and MOVE invalidates the parent listing.
+            // The WebDAV operation already used this exact path-addressed destination.
+            dst_resolved
+                .adapter
+                .stat(dst_ref)
+                .await
+                .map_err(|error| context.guidance.format_backend(error))?
+                .size
+        } else {
+            self.stat_path(dst.to_string_lossy().as_ref(), context.guidance)
+                .await?
+                .and_then(|meta| meta.size)
+        }
+        .unwrap_or(0);
         record_transfer_sample(src_resolved, dst_resolved, total_bytes, started_at);
         Ok(iris_transfer::executor::finish_file(
             context.progress_tx,

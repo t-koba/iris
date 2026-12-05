@@ -1256,6 +1256,263 @@ mod tests {
         )
     }
 
+    async fn webdav_transfer_listing(
+        runtime: &AppRuntime,
+        server: &webdav_loopback::Loopback,
+        allow: &str,
+    ) -> (CloudSidebarLocation, ObjectRef) {
+        use super::webdav_loopback::*;
+        let location = restore_webdav_loopback(runtime, &format!("{}/", server.origin));
+        let (entries, ()) = bounded(
+            runtime.read_directory_entries(
+                &location.path,
+                false,
+                None,
+                &runtime.backend_error_guidance(),
+            ),
+            async {
+                let document = xml(&format!(
+                    "{}{}{}",
+                    resource("/", COLLECTION),
+                    resource("/source.txt", "<resourcetype/>"),
+                    resource("/taken.txt", "<resourcetype/>"),
+                ));
+                let (mut socket, request) = server.accept("PROPFIND /").await;
+                assert_eq!(request.header("depth"), Some("1"));
+                request.body(&mut socket).await;
+                response(&mut socket, 207, "", document.as_bytes()).await;
+                let (mut socket, _) = server.accept("OPTIONS /").await;
+                response(&mut socket, 200, allow, b"").await;
+            },
+        )
+        .await;
+        let source = entries
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.name == "source.txt")
+            .unwrap();
+        (location, source.object_ref)
+    }
+
+    // Model the name before the mutation. A 412 at the mutation simulates a late arrival.
+    async fn webdav_preflight_stat(server: &webdav_loopback::Loopback, path: &str, exists: bool) {
+        use super::webdav_loopback::*;
+        let (mut socket, request) = server.accept(&format!("PROPFIND {path}")).await;
+        assert_eq!(request.header("depth"), Some("0"));
+        request.body(&mut socket).await;
+        if exists {
+            let document = xml(&resource(path, "<resourcetype/>"));
+            response(&mut socket, 207, "", document.as_bytes()).await;
+        } else {
+            response(&mut socket, 404, "", b"").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn webdav_transfer_native_skip_and_rename_never_replace_a_destination() {
+        use super::webdav_loopback::*;
+        use ConflictResolution::{Rename, Skip};
+
+        // Include COPY-then-delete: a rejected COPY must not proceed to source deletion.
+        for (resolution, requested, target, can_move, is_move, method) in [
+            (Skip, "taken.txt", "", true, true, None),
+            (Skip, "new.txt", "/new.txt", true, true, Some(("MOVE", 412))),
+            (
+                Rename,
+                "taken.txt",
+                "/taken%20%281%29.txt",
+                true,
+                false,
+                Some(("COPY", 412)),
+            ),
+            (
+                Rename,
+                "taken.txt",
+                "/taken%20%281%29.txt",
+                false,
+                true,
+                Some(("COPY", 412)),
+            ),
+            (
+                Rename,
+                "taken.txt",
+                "/taken%20%281%29.txt",
+                true,
+                true,
+                Some(("MOVE", 201)),
+            ),
+        ] {
+            let server = Loopback::new().await;
+            let temp = tempfile::tempdir().unwrap();
+            let runtime = AppRuntime::initialize_in(temp.path());
+            let allow = if can_move {
+                "Allow: PROPFIND, COPY, MOVE\r\n"
+            } else {
+                "Allow: PROPFIND, COPY\r\n"
+            };
+            let (location, source) = webdav_transfer_listing(&runtime, &server, allow).await;
+            let root = Path::new(&location.path);
+            let adapter = runtime.resolve_backend(root).adapter;
+            tokio::time::timeout(DEADLINE, async {
+                loop {
+                    let caps = adapter.capabilities();
+                    if caps.can_server_side_copy && caps.can_rename == can_move {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let item = PendingFileItem {
+                source,
+                destination_path: root.join(requested).to_string_lossy().into_owned(),
+                installed_path: None,
+                undoable: true,
+            };
+            let id = JobId(9_901_101);
+            runtime
+                .persist_pending_job(&id, "WebDAV conflict", std::slice::from_ref(&item), is_move)
+                .unwrap();
+
+            let (result, ()) = bounded(
+                Arc::clone(&runtime).apply_pending_item(
+                    id.clone(),
+                    0,
+                    item,
+                    is_move,
+                    resolution,
+                    0,
+                ),
+                async {
+                    if requested == "taken.txt" {
+                        webdav_preflight_stat(&server, "/taken.txt", true).await;
+                    }
+                    if let Some((method, status)) = method {
+                        webdav_preflight_stat(&server, target, false).await;
+                        let (mut socket, request) =
+                            server.accept(&format!("{method} /source.txt")).await;
+                        let destination = format!("{}{target}", server.origin);
+                        assert_eq!(request.header("destination"), Some(destination.as_str()));
+                        assert_eq!(request.header("overwrite"), Some("F"));
+                        response(&mut socket, status, "", b"").await;
+                        if status == 201 {
+                            webdav_preflight_stat(&server, target, true).await;
+                        }
+                    }
+                },
+            )
+            .await;
+            let state = match method {
+                Some((_, 201)) => {
+                    let outcome = result.unwrap();
+                    assert!(outcome.applied);
+                    assert_eq!(
+                        outcome.installed_path,
+                        Some(root.join("taken (1).txt").to_string_lossy().into_owned())
+                    );
+                    TaskState::Completed
+                }
+                Some(_) => {
+                    let error = result.unwrap_err();
+                    assert!(error.message().contains("conflict:"), "{error}");
+                    TaskState::Failed
+                }
+                None => {
+                    assert!(!result.unwrap().applied);
+                    TaskState::Skipped
+                }
+            };
+            assert_eq!(runtime.persisted_task_state(&id, 0), Some(state));
+            // No retry with another name, overwrite, or DELETE of the source.
+            server.assert_idle().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn webdav_transfer_relay_move_keeps_source_on_late_conflict() {
+        use super::webdav_loopback::*;
+
+        for directory in [false, true] {
+            let server = Loopback::new().await;
+            let temp = tempfile::tempdir().unwrap();
+            let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
+            let (location, _) =
+                webdav_transfer_listing(&runtime, &server, "Allow: PROPFIND, PUT, MKCOL\r\n").await;
+            let source = temp.path().join("source");
+            let contents = if directory {
+                std::fs::create_dir(&source).unwrap();
+                source.join("child.txt")
+            } else {
+                source.clone()
+            };
+            std::fs::write(&contents, b"source content").unwrap();
+            let item = PendingFileItem {
+                source: ObjectRef {
+                    display_path: source.to_string_lossy().into_owned(),
+                    ..runtime.object_ref_for_display_path(&source, false).unwrap()
+                },
+                destination_path: Path::new(&location.path)
+                    .join("new")
+                    .to_string_lossy()
+                    .into_owned(),
+                installed_path: None,
+                undoable: true,
+            };
+            let id = JobId(9_901_102);
+            runtime
+                .persist_pending_job(
+                    &id,
+                    "WebDAV relay conflict",
+                    std::slice::from_ref(&item),
+                    true,
+                )
+                .unwrap();
+
+            let pause = directory.then(|| install_post_resolution_pause(&id));
+            let (result, ()) = bounded(
+                Arc::clone(&runtime).apply_pending_item(
+                    id.clone(),
+                    0,
+                    item,
+                    true,
+                    ConflictResolution::Skip,
+                    0,
+                ),
+                async {
+                    webdav_preflight_stat(&server, "/new", false).await;
+                    if let Some(pause) = pause {
+                        pause.entered.notified().await;
+                        // Even with no cached negative result, do not re-probe and merge
+                        // into the collection that just appeared.
+                        let destination = Path::new(&location.path).join("new");
+                        runtime.clear_negative_path(
+                            &runtime.backend_id_for_path(&destination),
+                            &destination.to_string_lossy(),
+                        );
+                        pause.release.notify_one();
+                        let (mut socket, _) = server.accept("MKCOL /new/").await;
+                        response(&mut socket, 405, "", b"").await;
+                    } else {
+                        let (mut socket, request) = server.accept("PUT /new").await;
+                        assert_eq!(request.header("if-none-match"), Some("*"));
+                        assert_eq!(request.body(&mut socket).await, b"source content");
+                        response(&mut socket, 412, "", b"").await;
+                    }
+                },
+            )
+            .await;
+            let error = result.unwrap_err();
+            assert!(error.message().contains("conflict:"), "{error}");
+            assert_eq!(
+                runtime.persisted_task_state(&id, 0),
+                Some(TaskState::Failed)
+            );
+            assert_eq!(std::fs::read(&contents).unwrap(), b"source content");
+            server.assert_idle().await;
+        }
+    }
+
     #[tokio::test]
     async fn webdav_uncached_upload_preserves_listed_parent_wire_path() {
         use super::webdav_loopback::*;

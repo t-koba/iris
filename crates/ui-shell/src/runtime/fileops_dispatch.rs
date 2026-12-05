@@ -1173,7 +1173,12 @@ mod tests {
         let path = temp.path().join("created");
         let resolved = runtime.resolve_backend(&path);
         let object = runtime
-            .create_directory_if_missing(&resolved, &path, &runtime.backend_error_guidance())
+            .create_transfer_directory(
+                &resolved,
+                &path,
+                &ConflictResolution::Fail,
+                &runtime.backend_error_guidance(),
+            )
             .await
             .unwrap()
             .expect("directory created");
