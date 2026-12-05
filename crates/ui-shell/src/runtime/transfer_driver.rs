@@ -94,8 +94,12 @@ impl TransferExecutionContext<'_> {
             same_backend,
         )
         .ok_or_else(|| {
-            self.guidance
-                .format_backend(BackendError::Unsupported { operation: "move" })
+            if same_backend {
+                self.guidance
+                    .format_backend(BackendError::Unsupported { operation: "move" })
+            } else {
+                self.guidance.cross_backend_move_unsupported.clone()
+            }
         })
     }
 }
