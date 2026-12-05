@@ -154,8 +154,8 @@ pub fn select_copy_method(
     CopyMethod::ClientRelayCopy
 }
 
-/// Prefer native rename. Refuse copy-then-delete for ETag-capable sources without
-/// conditional removal; an unconditional delete could remove a concurrent update.
+/// Prefer native rename. Copy-delete is allowed only when the source advertises both an ETag
+/// and conditional removal; otherwise verification cannot safely precede permanent deletion.
 pub fn select_move_method(
     src_capabilities: &CapabilitySet,
     _dst_capabilities: &CapabilitySet,
@@ -165,25 +165,8 @@ pub fn select_move_method(
         return Some(MoveMethod::RenameMove);
     }
 
-    if src_capabilities.can_conditional_trash {
-        return Some(MoveMethod::ClientRelayThenDelete);
-    }
-
-    // Do not turn an ETag-capable source into an unconditional permanent delete.
-    // ETag alone is not a revision-bound delete operation; preserve the source instead.
-    if src_capabilities.can_etag {
-        return None;
-    }
-
-    if !src_capabilities.can_permanently_delete {
-        return None;
-    }
-
-    if same_backend && src_capabilities.can_server_side_copy {
-        return Some(MoveMethod::ServerSideCopyThenDelete);
-    }
-
-    Some(MoveMethod::ClientRelayThenDelete)
+    (src_capabilities.can_etag && src_capabilities.can_conditional_trash)
+        .then_some(MoveMethod::ClientRelayThenDelete)
 }
 
 #[cfg(test)]
@@ -272,6 +255,7 @@ mod tests {
     fn conditional_trash_moves_use_relay_without_permanent_delete() {
         let source = CapabilitySet {
             can_server_side_copy: true,
+            can_etag: true,
             can_conditional_trash: true,
             ..CapabilitySet::default()
         };
@@ -286,27 +270,39 @@ mod tests {
     }
 
     #[test]
-    fn etag_source_without_conditional_removal_cannot_be_moved_by_copy_delete() {
-        let caps = s3_caps();
-        assert_eq!(select_move_method(&caps, &caps, true), None);
-        assert_eq!(select_move_method(&caps, &local_caps(), false), None);
+    fn sources_without_conditional_removal_cannot_be_moved_by_copy_delete() {
+        let untagged = CapabilitySet {
+            can_server_side_copy: true,
+            can_permanently_delete: true,
+            can_etag: false,
+            ..CapabilitySet::default()
+        };
+        let tagged = s3_caps();
+        assert_eq!(select_move_method(&untagged, &untagged, true), None);
+        assert_eq!(select_move_method(&untagged, &local_caps(), false), None);
+        assert_eq!(select_move_method(&tagged, &tagged, true), None);
+        assert_eq!(select_move_method(&tagged, &local_caps(), false), None);
+    }
+
+    #[test]
+    fn conditional_trash_without_etag_cannot_be_moved_by_copy_delete() {
+        let source = CapabilitySet {
+            can_conditional_trash: true,
+            can_etag: false,
+            ..CapabilitySet::default()
+        };
+        assert_eq!(select_move_method(&source, &source, false), None);
     }
 
     #[test]
     fn test_cross_backend_move_selects_relay() {
-        let method = select_move_method(&local_caps(), &s3_caps(), false);
-        assert_eq!(method, Some(MoveMethod::ClientRelayThenDelete));
-    }
-
-    #[test]
-    fn moves_without_rename_require_permanent_delete_on_the_source() {
         let source = CapabilitySet {
-            can_server_side_copy: true,
-            can_trash: true,
+            can_etag: true,
+            can_conditional_trash: true,
             ..CapabilitySet::default()
         };
-        assert_eq!(select_move_method(&source, &source, true), None);
-        assert_eq!(select_move_method(&source, &local_caps(), false), None);
+        let method = select_move_method(&source, &local_caps(), false);
+        assert_eq!(method, Some(MoveMethod::ClientRelayThenDelete));
     }
 
     #[test]

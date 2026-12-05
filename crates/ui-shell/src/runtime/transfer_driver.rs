@@ -2826,7 +2826,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn smb_directories_without_path_markers_copy_move_and_delete_recursively() {
+    async fn smb_directory_copy_remains_available_but_untagged_move_is_refused() {
         let temp = tempfile::tempdir().unwrap();
         let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
         let backend_id = BackendId("smb:synthetic".into());
@@ -2889,7 +2889,7 @@ pub(crate) mod tests {
         );
 
         let moved = temp.path().join("moved");
-        Arc::clone(&runtime)
+        let error = Arc::clone(&runtime)
             .apply_pending_item(
                 JobId(9_100_002),
                 0,
@@ -2904,14 +2904,13 @@ pub(crate) mod tests {
                 0,
             )
             .await
-            .expect("SMB directory move should copy and recursively delete");
-        assert_eq!(
-            std::fs::read(moved.join("nested.bin")).unwrap(),
-            READ_ONLY_BYTES
+            .expect_err("untagged SMB sources cannot be deleted safely after copy");
+        assert_eq!(error, TransferFailure::Error(guidance.unsupported.clone()));
+        assert!(
+            !moved.exists(),
+            "refused move must not copy the destination"
         );
-        let deleted = deleted.lock().unwrap();
-        assert!(deleted.contains("photos/nested.bin"));
-        assert!(deleted.contains("photos"));
+        assert!(deleted.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

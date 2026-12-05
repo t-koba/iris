@@ -623,8 +623,8 @@ pub fn finish_file(progress_tx: &watch::Sender<ProgressInfo>, bytes: u64) -> Tra
     }
 }
 
-/// Only called after verification succeeded. ETag-capable sources without conditional trash
-/// are rejected because permanent deletion cannot be bound to the verified source revision.
+/// Only called after verification succeeded. Sources without conditional removal are rejected;
+/// a verified destination does not prove that the source path still names the copied revision.
 #[tracing::instrument(
     skip(src_backend, source_etag),
     fields(path_hash = %iris_core_domain::observability::path_hash(&src.display_path))
@@ -634,8 +634,6 @@ pub async fn delete_source_after_verify(
     src: &ObjectRef,
     source_etag: Option<&str>,
 ) -> Result<(), BackendError> {
-    use iris_core_domain::types::options::DeleteMode;
-
     debug!("removing source after successful verify");
     let capabilities = src_backend.capabilities();
     if capabilities.can_conditional_trash {
@@ -645,12 +643,10 @@ pub async fn delete_source_after_verify(
             },
         )?;
         src_backend.trash_if_match(src, etag).await?;
-    } else if capabilities.can_etag {
+    } else {
         return Err(BackendError::Unsupported {
             operation: "move source without conditional revision removal",
         });
-    } else {
-        src_backend.delete(src, DeleteMode::Permanent).await?;
     }
     Ok(())
 }
@@ -1386,8 +1382,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relay_move_between_file_systems_verifies_and_deletes_source() {
-        // Cross-device moves used to fail VerifyLight: the copy carried the write time.
+    async fn cross_filesystem_copy_verification_does_not_license_unconditional_source_delete() {
+        // The source may be updated immediately after verification; localfs has no atomic
+        // conditional-removal primitive, so retain the current source instead of deleting it.
         let src_root = tempdir().expect("create src tempdir");
         let dst_root = tempdir().expect("create dst tempdir");
         let src_file = src_root.path().join("clip.mov");
@@ -1408,19 +1405,37 @@ mod tests {
             files_total: None,
         });
 
-        move_via_relay_with_verify_and_control(
+        let src = make_ref("local-src", "clip.mov");
+        let dst = make_ref("local-dst", "clip.mov");
+        let copied = client_relay_copy(
             &src_backend,
-            &make_ref("local-src", "clip.mov"),
+            &src,
             &dst_backend,
-            &make_ref("local-dst", "clip.mov"),
+            &dst,
             &tx,
-            MoveRelayOptions {
-                high_risk_path: true,
-                ..MoveRelayOptions::default()
-            },
+            CopyRelayOptions::default(),
         )
         .await
-        .expect("relay move");
+        .expect("cross-filesystem copy remains available");
+        assert!(
+            verify_copy(&src_backend, &src, &dst_backend, &dst, true, true)
+                .await
+                .unwrap()
+                .is_ok()
+        );
+
+        let concurrent_update = vec![8u8; 4096];
+        fs::write(&src_file, &concurrent_update)
+            .await
+            .expect("simulate source update after destination verification");
+        let result =
+            delete_source_after_verify(&src_backend, &src, copied.source_etag.as_deref()).await;
+        assert!(matches!(
+            result,
+            Err(BackendError::Unsupported {
+                operation: "move source without conditional revision removal"
+            })
+        ));
 
         let dst_file = dst_root.path().join("clip.mov");
         assert_eq!(
@@ -1428,7 +1443,10 @@ mod tests {
             vec![7u8; 4096]
         );
         assert_eq!(file_mtime(&dst_file), source_mtime);
-        assert!(!src_file.exists(), "source is deleted after verification");
+        assert_eq!(
+            fs::read(&src_file).await.expect("read updated source"),
+            concurrent_update
+        );
     }
 
     #[tokio::test]
@@ -2409,9 +2427,17 @@ mod tests {
                 Some(payload.as_slice())
             );
         } else {
-            assert_eq!(result.unwrap().bytes_transferred, payload.len() as u64);
-            assert_eq!(src_backend.deleted_paths(), vec!["a.bin"]);
-            assert!(src_backend.get("a.bin").is_none());
+            assert!(matches!(
+                result,
+                Err(BackendError::Unsupported {
+                    operation: "move source without conditional revision removal"
+                })
+            ));
+            assert!(src_backend.deleted_paths().is_empty());
+            assert_eq!(
+                src_backend.get("a.bin").as_deref(),
+                Some(payload.as_slice())
+            );
         }
         assert_eq!(
             dst_backend.get("b.bin").as_deref(),
@@ -2432,7 +2458,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relay_move_uncancelled_verifies_before_deleting_once() {
+    async fn relay_move_uncancelled_retains_source_without_conditional_removal() {
         relay_move_with_blocked_verification(false, false).await;
     }
 
@@ -2498,6 +2524,51 @@ mod tests {
                 Some(payload.as_slice())
             );
         }
+    }
+
+    #[tokio::test]
+    async fn untagged_source_update_after_verification_is_not_deleted() {
+        let mut source = MockBackend::new("src", false);
+        source.can_etag = false;
+        source.put("a.bin", b"copied bytes");
+        let destination = MockBackend::new("dst", false);
+        let src = make_ref("src", "a.bin");
+        let dst = make_ref("dst", "b.bin");
+        let (tx, _rx) = watch::channel(ProgressInfo::single_file(0, None, false));
+
+        client_relay_copy(
+            &source,
+            &src,
+            &destination,
+            &dst,
+            &tx,
+            CopyRelayOptions::default(),
+        )
+        .await
+        .expect("copy succeeds");
+        assert!(verify_copy(&source, &src, &destination, &dst, true, false)
+            .await
+            .unwrap()
+            .is_ok());
+        source.put("a.bin", b"concurrent update");
+
+        let result = delete_source_after_verify(&source, &src, None).await;
+
+        assert!(matches!(
+            result,
+            Err(BackendError::Unsupported {
+                operation: "move source without conditional revision removal"
+            })
+        ));
+        assert!(source.deleted_paths().is_empty());
+        assert_eq!(
+            source.get("a.bin").as_deref(),
+            Some(b"concurrent update".as_slice())
+        );
+        assert_eq!(
+            destination.get("b.bin").as_deref(),
+            Some(b"copied bytes".as_slice())
+        );
     }
 
     #[tokio::test]
@@ -3129,7 +3200,7 @@ mod tests {
             };
             let succeeds = matches!(
                 scenario,
-                "copy" | "identity removed" | "owner removed" | "stage removed" | "move"
+                "copy" | "identity removed" | "owner removed" | "stage removed"
             );
             assert_eq!(result.is_ok(), succeeds, "{scenario}: {result:?}");
             if succeeds {
@@ -3661,8 +3732,17 @@ mod tests {
             )
             .await;
             if scenario == "lost completion" {
-                result.expect("unrejected completion still recovers after a lost response");
-                assert_eq!(src_backend.deleted_paths(), vec!["source.bin"]);
+                assert!(matches!(
+                    result,
+                    Err(BackendError::Unsupported {
+                        operation: "move source without conditional revision removal"
+                    })
+                ));
+                assert!(src_backend.deleted_paths().is_empty());
+                assert_eq!(
+                    src_backend.get("source.bin"),
+                    Some(vec![1; total_len as usize])
+                );
                 assert_eq!(
                     dst_backend.get("destination.bin"),
                     Some(vec![1; total_len as usize])
@@ -3690,7 +3770,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn multipart_recovery_retries_abort_before_deleting_source() {
+    async fn multipart_recovery_abort_retry_preserves_untagged_source() {
         let mut source = MockBackend::new("s3:source", false);
         // This test covers multipart recovery independently of S3 move capability.
         source.can_etag = false;
@@ -3730,7 +3810,7 @@ mod tests {
             backoff_factor: 2.0,
         };
 
-        move_via_relay_with_verify_and_control(
+        let result = move_via_relay_with_verify_and_control(
             &source,
             &make_ref("s3:source", "source.bin"),
             &destination,
@@ -3742,13 +3822,19 @@ mod tests {
                 ..MoveRelayOptions::default()
             },
         )
-        .await
-        .expect("byte-identical destination permits recovery after retryable abort");
+        .await;
+        assert!(matches!(
+            result,
+            Err(BackendError::Unsupported {
+                operation: "move source without conditional revision removal"
+            })
+        ));
 
         assert_eq!(destination.abort_call_count(), 2);
         assert_eq!(destination.created_multipart_uploads(), 1);
-        assert_eq!(destination.get("destination.bin"), Some(contents));
-        assert_eq!(source.deleted_paths(), vec!["source.bin"]);
+        assert_eq!(destination.get("destination.bin"), Some(contents.clone()));
+        assert!(source.deleted_paths().is_empty());
+        assert_eq!(source.get("source.bin"), Some(contents));
         assert!(destination.multipart_uploads.lock().unwrap().is_empty());
         assert!(store.load_multipart_upload(&job_id, 0).unwrap().is_none());
     }
@@ -4134,7 +4220,7 @@ mod tests {
                 max_delay: Duration::ZERO,
                 backoff_factor: 2.0,
             };
-            move_via_relay_with_verify_and_control(
+            let result = move_via_relay_with_verify_and_control(
                 &src_backend,
                 &src,
                 &dst_backend,
@@ -4146,9 +4232,15 @@ mod tests {
                     ..MoveRelayOptions::default()
                 },
             )
-            .await
-            .expect("exact content must recover and move");
-            assert_eq!(src_backend.deleted_paths(), vec!["source.bin"]);
+            .await;
+            assert!(matches!(
+                result,
+                Err(BackendError::Unsupported {
+                    operation: "move source without conditional revision removal"
+                })
+            ));
+            assert!(src_backend.deleted_paths().is_empty());
+            assert!(src_backend.get("source.bin").is_some());
             assert_eq!(dst_backend.abort_call_count(), 1);
             assert!(dst_backend.multipart_uploads.lock().unwrap().is_empty());
             assert!(store.load_multipart_upload(&job_id, 0).unwrap().is_none());
