@@ -1,3 +1,5 @@
+#[cfg(feature = "video")]
+use ffmpeg_next::format::context::Input;
 #[cfg(not(feature = "video"))]
 use iris_core_domain::types::thumbnail::ThumbnailResult;
 #[cfg(feature = "video")]
@@ -7,7 +9,6 @@ use std::io::{Cursor, Read, Seek, Write};
 use std::path::Path;
 #[cfg(feature = "video")]
 use std::sync::{Once, OnceLock};
-#[cfg(feature = "video")]
 use tokio_util::sync::CancellationToken;
 #[cfg(feature = "video")]
 use tracing::debug;
@@ -45,41 +46,103 @@ fn fit_dimensions(src_w: u32, src_h: u32, max_dim: u32) -> (u32, u32) {
 /// Uses the first keyframe.
 #[cfg(feature = "video")]
 pub fn extract_video_thumbnail(file_path: &Path, max_dimension: u32) -> Option<ThumbnailResult> {
+    extract_video_keyframe(open_path(file_path)?, max_dimension)
+}
+
+#[cfg(feature = "video")]
+fn open_path(file_path: &Path) -> Option<Input> {
     if !ensure_ffmpeg_init() {
         return None;
     }
-    let input = ffmpeg_next::format::input(file_path).ok()?;
-    extract_keyframe(input, max_dimension)
+    ffmpeg_next::format::input(file_path).ok()
 }
 
 #[cfg(feature = "video")]
 pub(crate) fn extract_video_thumbnail_from_reader(
     reader: impl Read + Seek + Send + 'static,
-    filename_hint: Option<&str>,
+    path: &Path,
     max_dimension: u32,
     cancel_token: CancellationToken,
 ) -> Option<ThumbnailResult> {
+    extract_video_keyframe(open_reader(reader, path, cancel_token)?, max_dimension)
+}
+
+/// Reads demux metadata without decoding a thumbnail or opening secondary inputs.
+#[cfg(feature = "video")]
+pub fn extract_video_duration(file_path: &Path, cancel_token: &CancellationToken) -> Option<u64> {
+    if cancel_token.is_cancelled() {
+        return None;
+    }
+    extract_video_duration_from_reader(
+        std::fs::File::open(file_path).ok()?,
+        file_path,
+        cancel_token.clone(),
+    )
+}
+
+#[cfg(not(feature = "video"))]
+pub fn extract_video_duration(_file_path: &Path, _cancel_token: &CancellationToken) -> Option<u64> {
+    None
+}
+
+#[cfg(feature = "video")]
+pub(crate) fn extract_video_duration_from_reader(
+    reader: impl Read + Seek + Send + 'static,
+    path: &Path,
+    cancel_token: CancellationToken,
+) -> Option<u64> {
+    let input = open_reader(reader, path, cancel_token.clone())?;
+    input.streams().best(ffmpeg_next::media::Type::Video)?;
+    if cancel_token.is_cancelled() {
+        return None;
+    }
+    duration_from_input(&input)
+}
+
+#[cfg(feature = "video")]
+fn open_reader(
+    reader: impl Read + Seek + Send + 'static,
+    path: &Path,
+    cancel_token: CancellationToken,
+) -> Option<Input> {
     use ffmpeg_next::format::{context::StreamIo, input_from_stream_with_interrupt};
 
-    if !ensure_ffmpeg_init() {
+    if cancel_token.is_cancelled() || !ensure_ffmpeg_init() {
         return None;
     }
     let stream = StreamIo::from_read_seek(reader).ok()?;
+    let filename_hint = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| format!("video.{extension}"));
     // Only the supplied object is in scope. Do not let a demuxer open secondary URLs.
     let mut options = ffmpeg_next::Dictionary::new();
     options.set("protocol_whitelist", "");
-    let input = input_from_stream_with_interrupt(stream, filename_hint, Some(options), move || {
+    input_from_stream_with_interrupt(stream, filename_hint.as_deref(), Some(options), move || {
         cancel_token.is_cancelled()
     })
-    .ok()?;
-    extract_keyframe(input, max_dimension)
+    .ok()
+}
+
+#[cfg(feature = "video")]
+fn duration_from_input(input: &Input) -> Option<u64> {
+    let duration = input.duration();
+    (duration > 0).then(|| duration as u64 / ffmpeg_next::ffi::AV_TIME_BASE as u64)
+}
+
+#[cfg(feature = "video")]
+fn extract_video_keyframe(input: Input, max_dimension: u32) -> Option<ThumbnailResult> {
+    let duration_secs = duration_from_input(&input);
+    let mut thumbnail = extract_keyframe(input, max_dimension)?;
+    thumbnail.duration_secs = duration_secs;
+    Some(thumbnail)
 }
 
 /// FFmpeg's mature still-image codecs are a fallback for variants which a
 /// format-specific decoder cannot represent (notably HDR JPEG XR and uncommon HEIF).
 #[cfg(feature = "video")]
 pub fn extract_still_thumbnail(file_path: &Path, max_dimension: u32) -> Option<ThumbnailResult> {
-    extract_video_thumbnail(file_path, max_dimension)
+    extract_keyframe(open_path(file_path)?, max_dimension)
 }
 
 #[cfg(feature = "video")]
@@ -129,10 +192,7 @@ pub const fn supports_video_thumbnails() -> bool {
 }
 
 #[cfg(feature = "video")]
-fn extract_keyframe(
-    mut ictx: ffmpeg_next::format::context::Input,
-    max_dimension: u32,
-) -> Option<ThumbnailResult> {
+fn extract_keyframe(mut ictx: Input, max_dimension: u32) -> Option<ThumbnailResult> {
     let video_stream_index = ictx
         .streams()
         .best(ffmpeg_next::media::Type::Video)?
@@ -197,6 +257,7 @@ fn extract_keyframe(
                 width: actual_w as u32,
                 height: actual_h as u32,
                 source: ThumbnailSource::PartialDecode,
+                duration_secs: None,
             });
         }
     }

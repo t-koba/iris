@@ -49,7 +49,7 @@ pub enum SourceSize {
     Current(Option<u64>),
     /// Catalog metadata was found; refresh it before using the length as EOF.
     Cached,
-    /// No metadata was available; use the full-download fallback.
+    /// No metadata was available for ranges; thumbnail generation may download the whole file.
     Unavailable,
 }
 
@@ -123,8 +123,9 @@ impl ThumbnailPipeline {
         ensure_not_cancelled(cancel_token)?;
         if backend.capabilities().can_direct_thumbnail {
             match backend.get_thumbnail(object, hint.clone()).await {
-                Ok(result) => {
+                Ok(mut result) => {
                     debug!("thumbnail via DirectThumbnail API");
+                    result.source = ThumbnailSource::DirectApi;
                     return Ok(result);
                 }
                 Err(BackendError::Unsupported { .. }) => {}
@@ -174,6 +175,7 @@ impl ThumbnailPipeline {
                             width,
                             height,
                             source: ThumbnailSource::OriginalEncoded,
+                            duration_secs: None,
                         });
                     }
                 }
@@ -259,17 +261,21 @@ impl ThumbnailPipeline {
                     current_range_size(backend.as_ref(), object, source_size, cancel_token).await?
                 {
                     let max_dimension = hint.max_dimension;
-                    return generate_from_remote_ranges(
+                    let thumbnail = with_remote_range_reader(
                         backend,
                         object,
                         len,
                         cancel_token,
-                        "pdf thumbnail generation failed",
                         move |reader, path, _| {
                             pdf::render_first_page_from_reader(reader, path, max_dimension)
                         },
                     )
-                    .await;
+                    .await?;
+                    return local_thumbnail_result(
+                        thumbnail,
+                        "pdf thumbnail generation failed",
+                        cancel_token,
+                    );
                 }
                 generate_from_downloaded_temp_path(
                     backend.as_ref(),
@@ -291,26 +297,26 @@ impl ThumbnailPipeline {
                     current_range_size(backend.as_ref(), object, source_size, cancel_token).await?
                 {
                     let max_dimension = hint.max_dimension;
-                    return generate_from_remote_ranges(
+                    let thumbnail = with_remote_range_reader(
                         backend,
                         object,
                         len,
                         cancel_token,
-                        "video thumbnail generation failed",
                         move |reader, path, token| {
-                            let filename_hint = path
-                                .extension()
-                                .and_then(|extension| extension.to_str())
-                                .map(|extension| format!("video.{extension}"));
                             video::extract_video_thumbnail_from_reader(
                                 reader,
-                                filename_hint.as_deref(),
+                                path,
                                 max_dimension,
                                 token,
                             )
                         },
                     )
-                    .await;
+                    .await?;
+                    return local_thumbnail_result(
+                        thumbnail,
+                        "video thumbnail generation failed",
+                        cancel_token,
+                    );
                 }
                 generate_from_downloaded_temp_path(
                     backend.as_ref(),
@@ -325,6 +331,40 @@ impl ThumbnailPipeline {
                 operation: "thumbnail for unknown file type",
             }),
         }
+    }
+
+    /// Probes remote video duration using only bounded range reads, with no download fallback.
+    #[cfg(feature = "video")]
+    pub async fn extract_video_duration(
+        backend: Arc<dyn BackendAdapter>,
+        object: &ObjectRef,
+        source_size: SourceSize,
+        cancel_token: &CancellationToken,
+    ) -> Result<Option<u64>, BackendError> {
+        ensure_not_cancelled(cancel_token)?;
+        let Some(len) =
+            current_range_size(backend.as_ref(), object, source_size, cancel_token).await?
+        else {
+            return Ok(None);
+        };
+        with_remote_range_reader(
+            backend,
+            object,
+            len,
+            cancel_token,
+            video::extract_video_duration_from_reader,
+        )
+        .await
+    }
+
+    #[cfg(not(feature = "video"))]
+    pub async fn extract_video_duration(
+        _backend: Arc<dyn BackendAdapter>,
+        _object: &ObjectRef,
+        _source_size: SourceSize,
+        _cancel_token: &CancellationToken,
+    ) -> Result<Option<u64>, BackendError> {
+        Ok(None)
     }
 
     pub fn generate_from_path(
@@ -598,7 +638,7 @@ async fn current_range_size(
             match metadata {
                 Ok(metadata) => metadata.size,
                 Err(error) => {
-                    debug!(%error, "could not refresh size; using full-download fallback");
+                    debug!(%error, "could not refresh size for ranged read");
                     None
                 }
             }
@@ -608,16 +648,13 @@ async fn current_range_size(
 }
 
 #[cfg(any(feature = "video", all(feature = "pdf", not(target_os = "macos"))))]
-async fn generate_from_remote_ranges(
+async fn with_remote_range_reader<T: Send + 'static>(
     backend: Arc<dyn BackendAdapter>,
     object: &ObjectRef,
     len: u64,
     cancel_token: &CancellationToken,
-    operation: &'static str,
-    decode: impl FnOnce(RemoteRangeReader, &Path, CancellationToken) -> Option<ThumbnailResult>
-        + Send
-        + 'static,
-) -> Result<ThumbnailResult, BackendError> {
+    decode: impl FnOnce(RemoteRangeReader, &Path, CancellationToken) -> T + Send + 'static,
+) -> Result<T, BackendError> {
     let path = object.display_path.clone();
     let cancel_token = cancel_token.clone();
     let source = Arc::new(RemoteWindowSource::new(
@@ -629,17 +666,17 @@ async fn generate_from_remote_ranges(
     ));
     tokio::task::spawn_blocking(move || {
         ensure_not_cancelled(&cancel_token)?;
-        let thumbnail = decode(
+        let result = decode(
             RemoteRangeReader::new(source.clone()),
             Path::new(&path),
             cancel_token.clone(),
         );
-        // Decoders can mask a callback failure or even return a thumbnail despite one.
+        // Demuxers and decoders can mask a callback failure despite returning a value.
         if let Some(error) = source.take_error() {
             return Err(error);
         }
         ensure_not_cancelled(&cancel_token)?;
-        local_thumbnail_result(thumbnail, operation, &cancel_token)
+        Ok(result)
     })
     .await
     .map_err(|error| BackendError::Internal(Box::new(io::Error::other(error.to_string()))))?

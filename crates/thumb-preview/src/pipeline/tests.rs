@@ -158,23 +158,45 @@ async fn generate_test_video(
 }
 
 #[cfg(feature = "video")]
-#[tokio::test]
-async fn remote_video_seeks_to_tail_metadata_and_decodes_first_frame_with_bounded_ranges() {
+const VIDEO_PADDING: u32 = 4 * 1024 * 1024;
+
+#[cfg(feature = "video")]
+fn video_with_tail_metadata() -> Arc<MemoryBackend> {
     // Insert a free box before the final moov, leaving the sample offsets in mdat intact.
     const MOOV_OFFSET: usize = 90;
-    const PADDING: u32 = 4 * 1024 * 1024;
     assert_eq!(&VIDEO_FIXTURE[MOOV_OFFSET + 4..MOOV_OFFSET + 8], b"moov");
     let mut bytes = VIDEO_FIXTURE[..MOOV_OFFSET].to_vec();
-    bytes.extend_from_slice(&PADDING.to_be_bytes());
+    bytes.extend_from_slice(&VIDEO_PADDING.to_be_bytes());
     bytes.extend_from_slice(b"free");
-    bytes.resize(MOOV_OFFSET + PADDING as usize, 0);
+    bytes.resize(MOOV_OFFSET + VIDEO_PADDING as usize, 0);
     bytes.extend_from_slice(&VIDEO_FIXTURE[MOOV_OFFSET..]);
-    let len = bytes.len() as u64;
-    let backend = Arc::new(MemoryBackend {
+    Arc::new(MemoryBackend {
         bytes,
         ..MemoryBackend::default()
-    });
+    })
+}
 
+#[cfg(feature = "video")]
+#[test]
+fn local_video_thumbnail_includes_duration() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/red-blue-32x16.mp4");
+    let result = ThumbnailPipeline::generate_from_path(
+        &path,
+        &ThumbnailHint {
+            max_dimension: 16,
+            preferred_formats: vec![ImageFormat::Jpeg],
+        },
+        None,
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    assert_eq!(result.duration_secs, Some(2));
+}
+
+#[cfg(feature = "video")]
+#[tokio::test]
+async fn remote_video_seeks_to_tail_metadata_and_decodes_first_frame_with_bounded_ranges() {
+    let backend = video_with_tail_metadata();
     let result = generate_test_video(
         backend.clone(),
         SourceSize::Cached,
@@ -183,6 +205,7 @@ async fn remote_video_seeks_to_tail_metadata_and_decodes_first_frame_with_bounde
     .await
     .unwrap();
     assert_eq!(result.source, ThumbnailSource::PartialDecode);
+    assert_eq!(result.duration_secs, Some(2));
     let image = image::load_from_memory_with_format(&result.data, image::ImageFormat::Jpeg)
         .unwrap()
         .into_rgb8();
@@ -192,8 +215,29 @@ async fn remote_video_seeks_to_tail_metadata_and_decodes_first_frame_with_bounde
         r > 200 && g < 50 && b < 50,
         "expected the red first frame, got {r},{g},{b}"
     );
-    assert_eq!(backend.stat_calls.load(Ordering::Relaxed), 1);
+    assert_video_tail_reads_are_bounded(&backend);
+}
 
+#[cfg(feature = "video")]
+#[tokio::test]
+async fn remote_video_duration_only_refreshes_size_and_reads_bounded_ranges() {
+    let backend = video_with_tail_metadata();
+    let duration = ThumbnailPipeline::extract_video_duration(
+        backend.clone(),
+        &object("sample.mp4"),
+        SourceSize::Cached,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(duration, Some(2));
+    assert_video_tail_reads_are_bounded(&backend);
+}
+
+#[cfg(feature = "video")]
+fn assert_video_tail_reads_are_bounded(backend: &MemoryBackend) {
+    assert_eq!(backend.stat_calls.load(Ordering::Relaxed), 1);
+    let len = backend.bytes.len() as u64;
     let reads = backend.reads.lock().unwrap();
     let transferred = backend.bytes_read.load(Ordering::Relaxed);
     assert!(
@@ -208,7 +252,7 @@ async fn remote_video_seeks_to_tail_metadata_and_decodes_first_frame_with_bounde
     assert!(reads
         .iter()
         .flatten()
-        .any(|range| range.offset >= u64::from(PADDING)));
+        .any(|range| range.offset >= u64::from(VIDEO_PADDING)));
     for read in reads.iter() {
         let range = read.as_ref().expect("no full download");
         let length = range.length.expect("bounded range");
@@ -219,7 +263,7 @@ async fn remote_video_seeks_to_tail_metadata_and_decodes_first_frame_with_bounde
 
 #[cfg(feature = "video")]
 #[tokio::test]
-async fn remote_video_downloads_only_when_ranges_or_current_size_are_unavailable() {
+async fn remote_video_falls_back_to_download_for_thumbnails_but_not_duration() {
     for disable_range_reads in [true, false] {
         let backend = Arc::new(MemoryBackend {
             bytes: VIDEO_FIXTURE.to_vec(),
@@ -232,9 +276,26 @@ async fn remote_video_downloads_only_when_ranges_or_current_size_are_unavailable
         } else {
             SourceSize::Cached
         };
-        generate_test_video(backend.clone(), size, &CancellationToken::new())
+        let duration = ThumbnailPipeline::extract_video_duration(
+            backend.clone(),
+            &object("sample.mp4"),
+            size,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(duration, None);
+        assert!(backend.reads.lock().unwrap().is_empty());
+        assert_eq!(backend.bytes_read.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            backend.stat_calls.swap(0, Ordering::Relaxed),
+            usize::from(!disable_range_reads)
+        );
+
+        let result = generate_test_video(backend.clone(), size, &CancellationToken::new())
             .await
             .unwrap();
+        assert_eq!(result.duration_secs, Some(2));
         assert_eq!(
             backend.stat_calls.load(Ordering::Relaxed),
             usize::from(!disable_range_reads)

@@ -154,6 +154,7 @@ fn existing_jpeg_thumbnail(
         width,
         height,
         source,
+        duration_secs: None,
     }
 }
 
@@ -235,6 +236,7 @@ fn finalize_fast_decoded_image(
         width: w,
         height: h,
         source: ThumbnailSource::PartialDecode,
+        duration_secs: None,
     })
 }
 

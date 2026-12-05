@@ -300,6 +300,7 @@ mod tests {
             width: rgb.width(),
             height: rgb.height(),
             source: iris_core_domain::types::thumbnail::ThumbnailSource::FullDecode,
+            duration_secs: None,
         }
     }
 

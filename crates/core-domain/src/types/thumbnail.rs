@@ -17,6 +17,7 @@ pub struct ThumbnailHint {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ThumbnailSource {
     DirectApi,
+    Cached,
     OriginalEncoded,
     EmbeddedPreview,
     PartialDecode,
@@ -30,4 +31,6 @@ pub struct ThumbnailResult {
     pub width: u32,
     pub height: u32,
     pub source: ThumbnailSource,
+    /// Duration of the source video in whole seconds, when known.
+    pub duration_secs: Option<u64>,
 }

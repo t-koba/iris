@@ -1,14 +1,17 @@
 use crate::messages::Message;
-use crate::runtime::app_runtime;
+use crate::runtime::{app_runtime, AppRuntime};
 use crate::state::{AppState, EntryCacheStamp, FolderStats, PreviewData};
 use iced::widget::image as iced_image;
 use iced::Task;
 use iris_core_domain::media::MediaFormat;
 use iris_core_domain::types::metadata::MetadataResult;
 use iris_core_domain::types::object::ObjectRef;
-use iris_core_domain::types::thumbnail::{ImageFormat, ThumbnailHint};
+use iris_core_domain::types::thumbnail::{
+    ImageFormat, ThumbnailHint, ThumbnailResult, ThumbnailSource,
+};
 use std::future::Future;
 use std::path::PathBuf;
+use tokio_util::sync::CancellationToken;
 
 const PREVIEW_JPEG_MAX_DIMENSION: u32 = 1280;
 const PREVIEW_RAW_MAX_DIMENSION: u32 = 2048;
@@ -193,21 +196,15 @@ where
     load_preview_data(object_ref, mode, cached_thumbnail, unknown_file_type, stat)
 }
 
-async fn load_preview_visual(
+async fn load_preview_thumbnail(
+    runtime: &AppRuntime,
     object_ref: &ObjectRef,
     format: MediaFormat,
-    cached_thumbnail: Option<iced_image::Handle>,
-) -> Option<iced_image::Handle> {
-    if format == MediaFormat::Video {
-        if let Some(cached_thumbnail) = cached_thumbnail {
-            return Some(cached_thumbnail);
-        }
-        if !iris_thumb_preview::video::supports_video_thumbnails() {
-            return None;
-        }
+) -> Option<ThumbnailResult> {
+    if format == MediaFormat::Video && !iris_thumb_preview::video::supports_video_thumbnails() {
+        return None;
     }
 
-    let path = &object_ref.display_path;
     let hint = ThumbnailHint {
         max_dimension: match format {
             MediaFormat::Raw => PREVIEW_RAW_MAX_DIMENSION,
@@ -216,20 +213,52 @@ async fn load_preview_visual(
         },
         preferred_formats: vec![ImageFormat::Jpeg, ImageFormat::WebP, ImageFormat::Png],
     };
-    let content_type = mime_guess::from_path(path)
+    let content_type = mime_guess::from_path(&object_ref.display_path)
         .first()
         .map(|mime| mime.to_string());
-    let generated = app_runtime()
-        .generate_thumbnail(
-            object_ref,
-            &hint,
-            content_type.as_deref(),
-            &tokio_util::sync::CancellationToken::new(),
-        )
+    let token = CancellationToken::new();
+    let _cancel_on_drop = token.clone().drop_guard();
+    runtime
+        .generate_thumbnail(object_ref, &hint, content_type.as_deref(), &token)
         .await
-        .ok()?;
+        .ok()
+}
 
-    Some(iced_image::Handle::from_bytes(generated.data))
+async fn load_video_preview(
+    runtime: &AppRuntime,
+    object: &ObjectRef,
+    mode: PreviewLoadMode,
+    cached_thumbnail: Option<iced_image::Handle>,
+) -> Option<PreviewData> {
+    let (thumbnail, mut duration_secs, probe_duration) = match (mode.wants_visual, cached_thumbnail)
+    {
+        (false, _) => (None, None, mode.wants_metadata),
+        (true, Some(handle)) => (Some(handle), None, true),
+        (true, None) => match load_preview_thumbnail(runtime, object, MediaFormat::Video).await {
+            Some(result) => (
+                Some(iced_image::Handle::from_bytes(result.data)),
+                result.duration_secs,
+                matches!(
+                    result.source,
+                    ThumbnailSource::DirectApi | ThumbnailSource::Cached
+                ),
+            ),
+            None => (None, None, false),
+        },
+    };
+    // A newly decoded video has already been probed, even if its duration is unknown.
+    if probe_duration && duration_secs.is_none() {
+        let token = CancellationToken::new();
+        let _cancel_on_drop = token.clone().drop_guard();
+        duration_secs = runtime.extract_video_duration(object, &token).await;
+    }
+    if !mode.wants_visual && duration_secs.is_none() {
+        return None;
+    }
+    Some(PreviewData::Video {
+        thumbnail,
+        duration_secs,
+    })
 }
 
 async fn load_preview_data<F>(
@@ -252,7 +281,9 @@ where
 
     if let Some(format) = format.filter(|format| format.is_image()) {
         let handle = if mode.wants_visual {
-            load_preview_visual(&object_ref, format, None).await
+            load_preview_thumbnail(app_runtime(), &object_ref, format)
+                .await
+                .map(|result| iced_image::Handle::from_bytes(result.data))
         } else {
             None
         };
@@ -288,7 +319,9 @@ where
 
     if format == Some(MediaFormat::Pdf) {
         let thumbnail = if mode.wants_visual {
-            load_preview_visual(&object_ref, MediaFormat::Pdf, None).await
+            load_preview_thumbnail(app_runtime(), &object_ref, MediaFormat::Pdf)
+                .await
+                .map(|result| iced_image::Handle::from_bytes(result.data))
         } else {
             None
         };
@@ -314,14 +347,7 @@ where
     }
 
     if format == Some(MediaFormat::Video) {
-        if !mode.wants_visual {
-            return None;
-        }
-
-        return Some(PreviewData::Video {
-            thumbnail: load_preview_visual(&object_ref, MediaFormat::Video, cached_thumbnail).await,
-            duration_secs: None,
-        });
+        return load_video_preview(app_runtime(), &object_ref, mode, cached_thumbnail).await;
     }
 
     if is_text_extension(&ext) {
@@ -410,6 +436,84 @@ mod tests {
     use super::*;
     use iris_core_domain::types::metadata::MetadataLevel;
     use iris_core_domain::types::object::{BackendId, ObjectKey, StableId};
+
+    #[cfg(feature = "video")]
+    #[tokio::test]
+    async fn generated_video_preview_and_properties_include_duration() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("generated-preview.mp4");
+        std::fs::write(
+            &path,
+            include_bytes!("../../../thumb-preview/tests/fixtures/red-blue-32x16.mp4"),
+        )
+        .unwrap();
+        let runtime = app_runtime();
+        let mut object = runtime.object_ref_for_drop_path(&path).unwrap();
+        object.display_path = path.to_str().unwrap().to_owned();
+
+        let visual = load_video_preview(
+            runtime,
+            &object,
+            PreviewLoadMode {
+                wants_visual: true,
+                wants_metadata: false,
+            },
+            None,
+        )
+        .await;
+        assert!(matches!(
+            visual,
+            Some(PreviewData::Video {
+                thumbnail: Some(_),
+                duration_secs: Some(2)
+            })
+        ));
+
+        let properties = load_video_preview(
+            runtime,
+            &object,
+            PreviewLoadMode {
+                wants_visual: false,
+                wants_metadata: true,
+            },
+            None,
+        )
+        .await;
+        assert!(matches!(
+            properties,
+            Some(PreviewData::Video {
+                thumbnail: None,
+                duration_secs: Some(2)
+            })
+        ));
+    }
+
+    #[cfg(feature = "video")]
+    #[tokio::test]
+    async fn cached_video_handle_is_reused_and_missing_duration_is_probed() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sample.mp4");
+        std::fs::write(
+            &path,
+            include_bytes!("../../../thumb-preview/tests/fixtures/red-blue-32x16.mp4"),
+        )
+        .unwrap();
+        let runtime = app_runtime();
+        let mut object = runtime.object_ref_for_drop_path(&path).unwrap();
+        // Selection entries carry absolute display paths, unlike adapter references.
+        object.display_path = path.to_str().unwrap().to_owned();
+        let cached = iced_image::Handle::from_rgba(1, 1, vec![1, 2, 3, 255]);
+        let mode = PreviewLoadMode {
+            wants_visual: true,
+            wants_metadata: false,
+        };
+        let preview = load_video_preview(runtime, &object, mode, Some(cached.clone())).await;
+        assert!(matches!(
+            preview,
+            Some(PreviewData::Video { thumbnail: Some(handle), duration_secs: Some(2) })
+                if handle == cached
+        ));
+    }
 
     #[tokio::test]
     async fn extensionless_preview_uses_the_captured_fallback_locale() {

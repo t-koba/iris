@@ -210,6 +210,7 @@ mod platform {
                 width: render_w as u32,
                 height: render_h as u32,
                 source: ThumbnailSource::FullDecode,
+                duration_secs: None,
             })
         }
     }
@@ -398,6 +399,7 @@ mod platform {
             width: rgb.width(),
             height: rgb.height(),
             source: ThumbnailSource::FullDecode,
+            duration_secs: None,
         })
     }
 

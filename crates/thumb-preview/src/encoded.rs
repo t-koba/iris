@@ -55,6 +55,7 @@ pub fn passthrough_encoded_image(
         width: info.width,
         height: info.height,
         source,
+        duration_secs: None,
     }
 }
 

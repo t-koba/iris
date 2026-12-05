@@ -175,6 +175,51 @@ impl AppRuntime {
         Ok(generated)
     }
 
+    /// Reads duration from local input or remote ranges without generating a thumbnail.
+    pub async fn extract_video_duration(
+        &self,
+        object: &ObjectRef,
+        cancel_token: &CancellationToken,
+    ) -> Option<u64> {
+        if cancel_token.is_cancelled() || !iris_thumb_preview::video::supports_video_thumbnails() {
+            return None;
+        }
+        object.ensure_operable().ok()?;
+        let path = Path::new(&object.display_path);
+        let resolved = self.resolve_backend(path);
+        if resolved.backend_id != object.key.backend_id {
+            return None;
+        }
+        if resolved.kind == VolumeKind::Local {
+            let path = path.to_path_buf();
+            let token = cancel_token.clone();
+            return tokio::task::spawn_blocking(move || {
+                iris_thumb_preview::video::extract_video_duration(&path, &token)
+            })
+            .await
+            .ok()
+            .flatten();
+        }
+        if !resolved.adapter.capabilities().can_range_read {
+            return None;
+        }
+        let (_, source_size) = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return None,
+            result = self.load_source_metadata(object, &resolved, None) => result.ok()?,
+        };
+        let source = self.source_object_ref(object, &resolved).ok()?;
+        ThumbnailPipeline::extract_video_duration(
+            resolved.adapter,
+            &source,
+            source_size,
+            cancel_token,
+        )
+        .await
+        .ok()
+        .flatten()
+    }
+
     async fn load_source_metadata(
         &self,
         object: &ObjectRef,
@@ -492,7 +537,8 @@ fn thumbnail_result_from_cached_bytes(
             format: format.unwrap_or(info.format),
             width: info.width,
             height: info.height,
-            source: ThumbnailSource::FullDecode,
+            source: ThumbnailSource::Cached,
+            duration_secs: None,
         });
     }
 
@@ -508,7 +554,8 @@ fn thumbnail_result_from_cached_bytes(
         format,
         width: decoded.width(),
         height: decoded.height(),
-        source: ThumbnailSource::FullDecode,
+        source: ThumbnailSource::Cached,
+        duration_secs: None,
     })
 }
 

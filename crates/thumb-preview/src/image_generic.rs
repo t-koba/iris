@@ -157,6 +157,7 @@ fn encode_resized_image(
         width: w,
         height: h,
         source: ThumbnailSource::FullDecode,
+        duration_secs: None,
     })
 }
 
@@ -373,6 +374,7 @@ mod macos_imageio {
                 width: w as u32,
                 height: h as u32,
                 source: ThumbnailSource::FullDecode,
+                duration_secs: None,
             })
         }
     }
@@ -729,6 +731,7 @@ mod windows_wic {
                 width: scaled_w,
                 height: scaled_h,
                 source: ThumbnailSource::FullDecode,
+                duration_secs: None,
             })
         }
     }
