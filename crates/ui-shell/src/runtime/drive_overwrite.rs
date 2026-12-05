@@ -4,6 +4,7 @@ use super::transfer_driver::DestinationWriteEvidence;
 use super::*;
 use crate::undo::UndoItem;
 use crate::undo_backup::{SnapshotLease, SnapshotStore};
+use iris_core_domain::types::metadata::is_strong_http_etag;
 use iris_core_domain::types::read_handle::ReadHandle;
 use iris_transfer::executor::{client_relay_copy_from_handle, delete_source_after_verify};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -503,6 +504,15 @@ impl AppRuntime {
                 recreated_source: Mutex::new(None),
             }))
         };
+        if !overwrite.source_etag().is_some_and(is_strong_http_etag) {
+            return Err(if saved.is_some() {
+                recovery_error(
+                    "captured source has no strong ETag, so conditional cleanup cannot be authorized",
+                )
+            } else {
+                "Drive move requires a strong ETag on the selected source before overwriting; destination was left unchanged".into()
+            });
+        }
         // Exact-ID overwrite preserving the destination ID.
         let bytes = reservation
             .apply(

@@ -2563,6 +2563,21 @@ async fn drive_overwrite_refuses_pinned_move_sources_before_writing() {
 }
 
 #[tokio::test]
+async fn drive_move_refuses_missing_or_weak_source_etags_before_overwriting() {
+    for etag in [None, Some("W/\"weak\"")] {
+        let f = Fixture::new();
+        lock(&f.drive.0).conditional_trash.as_mut().unwrap().etag = etag;
+        let evidence = DestinationWriteEvidence::default();
+        let error = f.drive_move_with_evidence(&evidence).await.unwrap_err();
+        assert!(error.contains("strong ETag"), "{error}");
+        assert_eq!(evidence.current(), TransferWriteOutcome::NoWrite);
+        f.assert_target(&f.target, BEFORE, 0);
+        f.assert_source(true, AFTER);
+        assert!(f.recovery().is_none());
+    }
+}
+
+#[tokio::test]
 async fn drive_move_refuses_permanent_delete_without_conditional_source_removal() {
     let f = Fixture::new();
     {
