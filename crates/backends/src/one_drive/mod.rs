@@ -1,3 +1,434 @@
-//! OneDrive desktop authorization. This module does not access files or store credentials.
+//! Read-only Microsoft Graph v1.0 access to the signed-in user's default OneDrive.
+//! The caller supplies access tokens; this module does not store credentials or manage login.
 
+mod adapter;
+mod download;
 pub mod oauth;
+
+pub use adapter::OneDriveAdapter;
+
+use async_trait::async_trait;
+use reqwest::{header, Client, Response, StatusCode, Url};
+use serde::{de::DeserializeOwned, Deserialize};
+use std::{fmt, time::Duration};
+
+const GRAPH_URL: &str = "https://graph.microsoft.com/v1.0/";
+const LIST_FIELDS: &str = "id,name,folder,file";
+const STAT_FIELDS: &str = "id,name,folder,file,size,lastModifiedDateTime,createdDateTime";
+
+/// Graph transport and JSON buffering limits. Timeouts do not bound token provider calls.
+#[derive(Clone, Copy)]
+pub struct GraphLimits {
+    pub connect_timeout: Duration,
+    pub read_idle_timeout: Duration,
+    pub max_json_bytes: usize,
+}
+
+impl Default for GraphLimits {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(10),
+            read_idle_timeout: Duration::from_secs(30),
+            max_json_bytes: 4 * 1024 * 1024,
+        }
+    }
+}
+
+/// Supplies a raw access token for each Graph request. Calls may overlap. The provider owns
+/// token refresh and caching; its failures can report only sanitized errors.
+#[async_trait]
+pub trait AccessTokenProvider: Send + Sync {
+    async fn access_token(&self) -> Result<String, GraphError>;
+
+    /// Called immediately before dispatch so revocation can close the token-fetch race.
+    fn ensure_request_admission(&self) -> Result<(), GraphError> {
+        Ok(())
+    }
+}
+
+/// Does not retain URLs, response bodies, headers, or underlying HTTP/JSON errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphError {
+    Client,
+    InvalidToken,
+    TokenUnavailable,
+    Timeout,
+    Transport,
+    Status(StatusCode),
+    InvalidNextLink,
+    InvalidItem,
+    JsonTooLarge,
+    InvalidJson,
+    InvalidDownloadLocation,
+    DownloadStatus(StatusCode),
+    InvalidRange,
+    InvalidDownload,
+}
+
+impl GraphError {
+    fn transport(error: reqwest::Error) -> Self {
+        if error.is_timeout() {
+            Self::Timeout
+        } else {
+            Self::Transport
+        }
+    }
+}
+
+impl fmt::Display for GraphError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Client => "could not configure the Microsoft Graph client",
+            Self::InvalidToken => "invalid Microsoft Graph access token",
+            Self::TokenUnavailable => "could not obtain a Microsoft Graph access token",
+            Self::Timeout => "OneDrive request timed out",
+            Self::Transport => "OneDrive transport failed",
+            Self::Status(status) => return write!(f, "OneDrive returned HTTP {}", status.as_u16()),
+            Self::InvalidNextLink => "invalid Microsoft Graph listing continuation",
+            Self::InvalidItem => "invalid Microsoft Graph drive item",
+            Self::JsonTooLarge => "Microsoft Graph JSON response exceeded the size limit",
+            Self::InvalidJson => "invalid Microsoft Graph JSON response",
+            Self::InvalidDownloadLocation => "invalid OneDrive download location",
+            Self::DownloadStatus(status) => {
+                return write!(f, "OneDrive download returned HTTP {}", status.as_u16())
+            }
+            Self::InvalidRange => "invalid OneDrive byte range",
+            Self::InvalidDownload => "invalid OneDrive download response",
+        })
+    }
+}
+
+impl std::error::Error for GraphError {}
+
+pub struct GraphClient {
+    http: Client,
+    base: Url,
+    token_provider: Box<dyn AccessTokenProvider>,
+    max_json_bytes: usize,
+}
+
+impl GraphClient {
+    /// Uses Graph's public HTTPS v1.0 endpoint, without following redirects automatically.
+    pub fn with_token_provider(
+        token_provider: impl AccessTokenProvider + 'static,
+        limits: GraphLimits,
+    ) -> Result<Self, GraphError> {
+        Self::build(
+            token_provider,
+            limits,
+            Url::parse(GRAPH_URL).map_err(|_| GraphError::Client)?,
+        )
+    }
+
+    fn build(
+        token_provider: impl AccessTokenProvider + 'static,
+        limits: GraphLimits,
+        base: Url,
+    ) -> Result<Self, GraphError> {
+        if limits.max_json_bytes == 0
+            || [limits.connect_timeout, limits.read_idle_timeout]
+                .into_iter()
+                .any(|d| d.is_zero() || tokio::time::Instant::now().checked_add(d).is_none())
+        {
+            return Err(GraphError::Client);
+        }
+        crate::ensure_tls_crypto_provider();
+        let http = Client::builder()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .referer(false)
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .no_zstd()
+            .connect_timeout(limits.connect_timeout)
+            .read_timeout(limits.read_idle_timeout);
+        #[cfg(test)]
+        let http = if base.scheme() == "http" && is_loopback(&base) {
+            http.https_only(false).no_proxy()
+        } else {
+            http
+        };
+        Ok(Self {
+            http: http.build().map_err(|_| GraphError::Client)?,
+            base,
+            token_provider: Box::new(token_provider),
+            max_json_bytes: limits.max_json_bytes,
+        })
+    }
+
+    async fn root(&self) -> Result<DriveItem, GraphError> {
+        let mut url = self.endpoint(&["me", "drive", "root"]);
+        url.query_pairs_mut().append_pair("$select", LIST_FIELDS);
+        let item: DriveItem = self.json(url).await?;
+        item.validate()?;
+        if item.folder.is_none() {
+            return Err(GraphError::InvalidItem);
+        }
+        Ok(item)
+    }
+
+    async fn metadata(&self, id: &str) -> Result<DriveItem, GraphError> {
+        let mut url = self.item_url(id, None)?;
+        url.query_pairs_mut().append_pair("$select", STAT_FIELDS);
+        let item: DriveItem = self.json(url).await?;
+        item.validate()?;
+        if item.id != id {
+            return Err(GraphError::InvalidItem);
+        }
+        Ok(item)
+    }
+
+    async fn children(&self, id: &str, cursor: Option<&str>) -> Result<DrivePage, GraphError> {
+        let url = if let Some(link) = cursor {
+            self.children_link(id, link)?
+        } else {
+            let mut url = self.item_url(id, Some("children"))?;
+            url.query_pairs_mut().append_pair("$select", LIST_FIELDS);
+            url
+        };
+        let page: DrivePage = self.json(url).await?;
+        for item in &page.items {
+            item.validate()?;
+        }
+        if let Some(link) = &page.next_link {
+            self.children_link(id, link)?;
+        }
+        Ok(page)
+    }
+
+    fn endpoint(&self, segments: &[&str]) -> Url {
+        let mut url = self.base.clone();
+        url.path_segments_mut()
+            .expect("Graph endpoint is hierarchical")
+            .pop_if_empty()
+            .extend(segments.iter().copied());
+        url
+    }
+
+    fn item_url(&self, id: &str, suffix: Option<&str>) -> Result<Url, GraphError> {
+        validate_id(id)?;
+        let mut url = self.endpoint(&["me", "drive", "items", id]);
+        if let Some(suffix) = suffix {
+            url.path_segments_mut().unwrap().push(suffix);
+        }
+        Ok(url)
+    }
+
+    fn children_link(&self, id: &str, link: &str) -> Result<Url, GraphError> {
+        let url = self.next_link(link)?;
+        if !children_path_matches(url.path(), id) {
+            return Err(GraphError::InvalidNextLink);
+        }
+        Ok(url)
+    }
+
+    fn next_link(&self, link: &str) -> Result<Url, GraphError> {
+        let url = absolute_url(link).ok_or(GraphError::InvalidNextLink)?;
+        // Do not normalize or reconstruct opaque server continuations. Disallow encoded
+        // routing delimiters, dot segments and control characters in their paths.
+        if url.as_str() != link
+            || url.origin() != self.base.origin()
+            || !url
+                .path()
+                .strip_prefix(self.base.path())
+                .is_some_and(continuation_path)
+        {
+            return Err(GraphError::InvalidNextLink);
+        }
+        Ok(url)
+    }
+
+    // Only call with a locally built Graph endpoint or a validated continuation.
+    async fn graph_get(&self, url: Url) -> Result<Response, GraphError> {
+        let token = self.token_provider.access_token().await?;
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(GraphError::InvalidToken);
+        }
+        let mut auth = header::HeaderValue::try_from(format!("Bearer {token}"))
+            .map_err(|_| GraphError::InvalidToken)?;
+        auth.set_sensitive(true);
+        self.token_provider.ensure_request_admission()?;
+        self.http
+            .get(url)
+            .header(header::AUTHORIZATION, auth)
+            .send()
+            .await
+            .map_err(GraphError::transport)
+    }
+
+    async fn json<T: DeserializeOwned>(&self, url: Url) -> Result<T, GraphError> {
+        let mut response = self.graph_get(url).await?;
+        if response.status() != StatusCode::OK {
+            return Err(GraphError::Status(response.status()));
+        }
+        if response
+            .content_length()
+            .is_some_and(|len| len > self.max_json_bytes as u64)
+        {
+            return Err(GraphError::JsonTooLarge);
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(GraphError::transport)? {
+            if chunk.len() > self.max_json_bytes - body.len() {
+                return Err(GraphError::JsonTooLarge);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&body).map_err(|_| GraphError::InvalidJson)
+    }
+}
+
+fn absolute_url(raw: &str) -> Option<Url> {
+    // Require a literal authority; the URL parser otherwise repairs inputs such as https:/host.
+    let authority = raw.split_once("://")?.1.split(['/', '?', '#']).next()?;
+    if authority.is_empty()
+        || authority.contains('@')
+        || raw.contains(['\\', '#'])
+        || !raw.bytes().all(|b| b.is_ascii_graphic())
+        || raw.split('%').skip(1).any(|part| hex_byte(part).is_none())
+    {
+        return None;
+    }
+    let url = Url::parse(raw).ok()?;
+    url.host().is_some().then_some(url)
+}
+
+#[cfg(test)]
+fn is_loopback(url: &Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        host.trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+    })
+}
+
+fn hex_byte(part: &str) -> Option<u8> {
+    let hex = part.get(..2)?;
+    hex.bytes()
+        .all(|b| b.is_ascii_hexdigit())
+        .then(|| u8::from_str_radix(hex, 16).ok())
+        .flatten()
+}
+
+fn continuation_path(path: &str) -> bool {
+    !path.is_empty()
+        && path
+            .split('/')
+            .all(|segment| decode_path_segment(segment).is_some())
+}
+
+fn children_path_matches(path: &str, id: &str) -> bool {
+    let Some(path) = path.strip_prefix('/') else {
+        return false;
+    };
+    let Some(segments) = path
+        .split('/')
+        .map(decode_path_segment)
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    segments.len() == 6
+        && segments[0] == b"v1.0"
+        && segments[1] == b"me"
+        && segments[2] == b"drive"
+        && segments[3] == b"items"
+        && segments[4] == id.as_bytes()
+        && segments[5] == b"children"
+}
+
+fn decode_path_segment(segment: &str) -> Option<Vec<u8>> {
+    if segment.is_empty() {
+        return None;
+    }
+    let mut decoded = Vec::with_capacity(segment.len());
+    let mut bytes = segment.bytes();
+    while let Some(byte) = bytes.next() {
+        let byte = if byte == b'%' {
+            let hi = bytes.next().and_then(|b| (b as char).to_digit(16))?;
+            let lo = bytes.next().and_then(|b| (b as char).to_digit(16))?;
+            ((hi << 4) | lo) as u8
+        } else {
+            byte
+        };
+        // Encoded path separators must not be allowed to change routing after parsing.
+        if matches!(byte, b'/' | b'\\') || byte.is_ascii_control() {
+            return None;
+        }
+        decoded.push(byte);
+    }
+    if std::str::from_utf8(&decoded).is_err() || matches!(decoded.as_slice(), b"." | b"..") {
+        return None;
+    }
+    Some(decoded)
+}
+
+fn validate_id(id: &str) -> Result<(), GraphError> {
+    // Graph defines driveItem IDs as opaque strings. Keep them as one URL path segment instead
+    // of imposing an undocumented alphabet; item_url percent-encodes the segment. Delimiters
+    // that could alter the path and control characters remain invalid.
+    if id.is_empty()
+        || matches!(id, "." | "..")
+        || id
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\'))
+    {
+        return Err(GraphError::InvalidItem);
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct DrivePage {
+    #[serde(rename = "value")]
+    items: Vec<DriveItem>,
+    #[serde(rename = "@odata.nextLink")]
+    next_link: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DriveItem {
+    id: String,
+    name: String,
+    folder: Option<FolderFacet>,
+    file: Option<FileFacet>,
+    size: Option<u64>,
+    last_modified_date_time: Option<String>,
+    created_date_time: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FolderFacet {}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileFacet {
+    mime_type: Option<String>,
+}
+
+impl DriveItem {
+    fn validate(&self) -> Result<(), GraphError> {
+        validate_id(&self.id)?;
+        if matches!(self.name.as_str(), "" | "." | "..")
+            || self.name.contains(['/', '\\'])
+            || self.name.chars().any(char::is_control)
+            || self.folder.is_some() && self.file.is_some()
+            || self.size.is_some_and(|size| size > i64::MAX as u64)
+            || self
+                .file
+                .as_ref()
+                .and_then(|file| file.mime_type.as_deref())
+                .is_some_and(|mime| {
+                    mime.chars().any(char::is_control) || mime.parse::<mime_guess::Mime>().is_err()
+                })
+        {
+            return Err(GraphError::InvalidItem);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

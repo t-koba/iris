@@ -1,0 +1,652 @@
+use super::*;
+use iris_core_domain::{
+    backend_adapter::BackendAdapter,
+    types::{
+        error::BackendError,
+        list::ListCursor,
+        metadata::MetadataLevel,
+        object::{BackendId, ObjectKey, ObjectRef, StableId},
+        options::ConflictResolution,
+        progress::ByteRange,
+    },
+};
+use std::{
+    net::SocketAddr,
+    sync::{
+        atomic::{AtomicUsize, Ordering::Relaxed},
+        Arc,
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    task::JoinHandle,
+    time::timeout,
+};
+
+const TOKEN: &str = "mock-graph-token";
+const ROOT: &str = r#"{"id":"disk!root","name":"root","folder":{}}"#;
+const FILE: &str = r#"{"id":"disk!file","name":"雪 #1.raw","file":{"mimeType":"image/example"}}"#;
+const DEADLINE: Duration = Duration::from_secs(5);
+
+#[async_trait]
+impl AccessTokenProvider for Tokens {
+    async fn access_token(&self) -> Result<String, GraphError> {
+        self.0.fetch_add(1, Relaxed);
+        Ok(TOKEN.into())
+    }
+}
+
+#[derive(Clone, Default)]
+struct Tokens(Arc<AtomicUsize>);
+
+impl Tokens {
+    fn calls(&self) -> usize {
+        self.0.load(Relaxed)
+    }
+}
+
+struct Mock(TcpListener);
+
+impl Mock {
+    async fn bind() -> Self {
+        Self(TcpListener::bind("127.0.0.1:0").await.unwrap())
+    }
+
+    fn addr(&self) -> SocketAddr {
+        self.0.local_addr().unwrap()
+    }
+
+    fn origin(&self) -> String {
+        format!("http://{}", self.addr())
+    }
+
+    fn adapter(&self, tokens: &Tokens, max_json_bytes: usize) -> OneDriveAdapter {
+        let client = GraphClient::build(
+            tokens.clone(),
+            GraphLimits {
+                connect_timeout: DEADLINE,
+                read_idle_timeout: DEADLINE,
+                max_json_bytes,
+            },
+            Url::parse(&format!("{}/v1.0/", self.origin())).unwrap(),
+        )
+        .unwrap();
+        OneDriveAdapter::new(client, BackendId("test-drive".into()))
+    }
+
+    fn serve(self, replies: Vec<String>) -> JoinHandle<Vec<String>> {
+        tokio::spawn(async move {
+            timeout(DEADLINE, async move {
+                let mut requests = Vec::new();
+                for reply in replies {
+                    let (mut socket, _) = self.0.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        assert!(request.len() < 8192, "oversized mock request");
+                        request.push(socket.read_u8().await.unwrap());
+                    }
+                    requests.push(String::from_utf8(request).unwrap());
+                    socket.write_all(reply.as_bytes()).await.unwrap();
+                }
+                requests
+            })
+            .await
+            .expect("mock HTTP deadline")
+        })
+    }
+}
+
+fn reply(status: &str, headers: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\nConnection: close\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn json(body: &str) -> String {
+    reply("200 OK", "Content-Type: application/json\r\n", body)
+}
+
+fn chunked(status: &str, headers: &str, body: &str) -> String {
+    format!("HTTP/1.1 {status}\r\nConnection: close\r\n{headers}Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n", body.len())
+}
+
+fn redirect(url: &str) -> String {
+    reply("302 Found", &format!("Location: {url}\r\n"), "")
+}
+
+fn object(id: &str) -> ObjectRef {
+    ObjectRef {
+        key: ObjectKey {
+            backend_id: BackendId("test-drive".into()),
+            stable_id: StableId(id.into()),
+        },
+        display_path: "display only".into(),
+        parent_stable_id: None,
+        local_path_is_lossy: false,
+    }
+}
+
+fn target(request: &str) -> &str {
+    let mut line = request.lines().next().unwrap().split(' ');
+    assert_eq!(line.next(), Some("GET"));
+    line.next().unwrap()
+}
+
+fn header_value<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+    request
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_once(':'))
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.trim())
+}
+
+fn graph_error<T>(result: Result<T, BackendError>, expected: GraphError) {
+    match result {
+        Err(BackendError::Internal(error)) => {
+            assert_eq!(error.downcast_ref::<GraphError>(), Some(&expected))
+        }
+        Err(error) => panic!("unexpected backend error: {error}"),
+        Ok(_) => panic!("expected {expected:?}"),
+    }
+}
+
+struct RevokedTokens;
+
+#[async_trait]
+impl AccessTokenProvider for RevokedTokens {
+    async fn access_token(&self) -> Result<String, GraphError> {
+        Ok(TOKEN.into())
+    }
+
+    fn ensure_request_admission(&self) -> Result<(), GraphError> {
+        Err(GraphError::TokenUnavailable)
+    }
+}
+
+#[tokio::test]
+async fn revoked_token_provider_denies_dispatch_after_token_retrieval() {
+    let client = GraphClient::build(
+        RevokedTokens,
+        GraphLimits::default(),
+        Url::parse("http://127.0.0.1:1/v1.0/").unwrap(),
+    )
+    .unwrap();
+    // Without the admission gate, this local port would fail with a transport error.
+    assert_eq!(
+        client.root().await.err(),
+        Some(GraphError::TokenUnavailable)
+    );
+}
+
+struct RevokedAfterGraphRequest(AtomicUsize);
+
+#[async_trait]
+impl AccessTokenProvider for RevokedAfterGraphRequest {
+    async fn access_token(&self) -> Result<String, GraphError> {
+        Ok(TOKEN.into())
+    }
+
+    fn ensure_request_admission(&self) -> Result<(), GraphError> {
+        if self.0.fetch_add(1, Relaxed) == 0 {
+            Ok(())
+        } else {
+            Err(GraphError::TokenUnavailable)
+        }
+    }
+}
+
+#[tokio::test]
+async fn revocation_after_graph_redirect_prevents_preauthenticated_download() {
+    let graph = Mock::bind().await;
+    let client = GraphClient::build(
+        RevokedAfterGraphRequest(AtomicUsize::new(0)),
+        GraphLimits::default(),
+        Url::parse(&format!("{}/v1.0/", graph.origin())).unwrap(),
+    )
+    .unwrap();
+    let server = graph.serve(vec![redirect("http://127.0.0.1:1/file")]);
+    assert_eq!(
+        client.download("disk!file", None).await.err(),
+        Some(GraphError::TokenUnavailable)
+    );
+    let requests = server.await.unwrap();
+    assert_eq!(
+        target(&requests[0]),
+        "/v1.0/me/drive/items/disk!file/content"
+    );
+}
+
+#[test]
+fn drive_item_ids_are_opaque_but_remain_single_safe_path_segments() {
+    let client = GraphClient::build(
+        Tokens::default(),
+        GraphLimits::default(),
+        Url::parse(GRAPH_URL).unwrap(),
+    )
+    .unwrap();
+    for id in ["opaque=+%2f", "opaque?#", "unicode-雪"] {
+        let url = client.item_url(id, None).unwrap();
+        assert_eq!(
+            url.path()
+                .split('/')
+                .filter(|part| !part.is_empty())
+                .count(),
+            5
+        );
+        assert!(url.path().starts_with("/v1.0/me/drive/items/"));
+        let children = client.item_url(id, Some("children")).unwrap();
+        let continuation = format!("{children}?skiptoken=next");
+        assert!(client.children_link(id, &continuation).is_ok());
+    }
+    for id in ["", ".", "..", "path/child", "path\\child", "line\nbreak"] {
+        assert_eq!(validate_id(id), Err(GraphError::InvalidItem));
+    }
+    let continuation = "https://graph.microsoft.com/v1.0/me/drive/items/opaque%3D%2B/children";
+    assert!(client.children_link("opaque=+", continuation).is_ok());
+    assert!(matches!(
+        client.children_link("other-folder", continuation),
+        Err(GraphError::InvalidNextLink)
+    ));
+    assert!(!continuation_path("me/drive/items/%2e%2e/children"));
+    assert!(!continuation_path("me/drive/items/%2f/children"));
+}
+
+#[tokio::test]
+async fn discovers_root_and_pages_with_unmodified_next_link() {
+    let mock = Mock::bind().await;
+    let tokens = Tokens::default();
+    let adapter = mock.adapter(&tokens, 4096);
+    // The opaque query contains repeated keys, literal '+' and different percent escape cases.
+    let path = "/v1.0/me/drive/items/disk%21root/children?$skiptoken=a%2fb+Y%3D&x=1&x=%2F";
+    let next = format!("{}{path}", mock.origin());
+    let server = mock.serve(vec![
+        json(ROOT), json(ROOT),
+        json(&format!(r#"{{"value":[{{"id":"disk!dir","name":"Photos","folder":{{"childCount":1}}}}],"@odata.nextLink":"{next}"}}"#)),
+        json(&format!(r#"{{"value":[{FILE}]}}"#)),
+    ]);
+    assert_eq!(adapter.connect().await.unwrap().display_name, "OneDrive");
+    let root = adapter.root().await.unwrap();
+    assert_eq!(root.key.stable_id.0, "disk!root");
+    assert!(root.parent_stable_id.is_none());
+    let first = adapter.list_names(&root, None).await.unwrap();
+    assert!(first.entries[0].name().is_dir);
+    assert_eq!(first.entries[0].name().object_ref.display_path, "Photos");
+    assert_eq!(first.next_cursor.as_ref().unwrap().0, next);
+    let last = adapter.list_names(&root, first.next_cursor).await.unwrap();
+    assert!(last.next_cursor.is_none());
+    let file = last.entries[0].name();
+    assert_eq!(file.name, "雪 #1.raw");
+    assert!(!file.is_dir);
+    assert_eq!(file.object_ref.parent_stable_id, Some(root.key.stable_id));
+    assert_eq!(
+        adapter.get_stable_id(&file.object_ref).await.unwrap().0,
+        "disk!file"
+    );
+    let requests = server.await.unwrap();
+    assert!(target(&requests[0]).starts_with("/v1.0/me/drive/root?"));
+    assert!(target(&requests[2]).starts_with("/v1.0/me/drive/items/disk!root/children?"));
+    assert_eq!(target(&requests[3]), path);
+    assert!(requests
+        .iter()
+        .all(|request| header_value(request, "authorization") == Some("Bearer mock-graph-token")));
+    assert_eq!(tokens.calls(), 4);
+}
+
+#[tokio::test]
+async fn rejects_untrusted_server_and_caller_continuations_before_bearer_dispatch() {
+    let mock = Mock::bind().await;
+    let tokens = Tokens::default();
+    let adapter = mock.adapter(&tokens, 4096);
+    let other = Mock::bind().await;
+    let host = mock.addr();
+    let invalid = [
+        format!("{}/v1.0/me/drive/root?secret=next", other.origin()),
+        format!(
+            "{}/v1.0/me/drive/items/other-folder/children?skiptoken=next",
+            mock.origin()
+        ),
+        format!("https://{host}/v1.0/me/drive/root"),
+        format!("http://@{host}/v1.0/me/drive/root"),
+        format!("http://{host}/v1.0/me/drive/root#fragment"),
+        format!("http://{host}/v1.00/me/drive/root"),
+        format!("http://{host}/v1.0/../beta/me/drive/root"),
+        format!("http://{host}/v1.0/%2e%2e%2fbeta/me/drive/root"),
+        format!("http://{host}/v1.0/%252e%252e/beta/me/drive/root"),
+        format!("http://{host}/v1.0/%5cme/drive/root"),
+        "/v1.0/me/drive/root".into(),
+    ];
+    let server = mock.serve(
+        invalid
+            .iter()
+            .map(|link| json(&format!(r#"{{"value":[],"@odata.nextLink":"{link}"}}"#)))
+            .collect(),
+    );
+    let dir = object("disk!root");
+    for (i, link) in invalid.into_iter().enumerate() {
+        graph_error(
+            adapter.list_names(&dir, None).await,
+            GraphError::InvalidNextLink,
+        );
+        graph_error(
+            adapter.list_names(&dir, Some(ListCursor(link))).await,
+            GraphError::InvalidNextLink,
+        );
+        assert_eq!(tokens.calls(), i + 1);
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn metadata_is_l1_and_checked_against_the_requested_identity() {
+    let mock = Mock::bind().await;
+    let tokens = Tokens::default();
+    let adapter = mock.adapter(&tokens, 4096);
+    let mut metadata: serde_json::Value = serde_json::from_str(FILE).unwrap();
+    metadata["size"] = 12.into();
+    metadata["lastModifiedDateTime"] = "1970-01-01T00:00:01.25Z".into();
+    metadata["createdDateTime"] = "1970-01-01T01:00:00+01:00".into();
+    let metadata = metadata.to_string();
+    let server = mock.serve(vec![
+        json(&metadata),
+        json(ROOT),
+        json(&metadata.replace("disk!file", "disk!wrong")),
+        json(&metadata.replace("1970-01-01T00:00:01.25Z", "invalid-date")),
+        json(&metadata.replace("\"size\":12", "\"size\":-12")),
+        json(&metadata.replace("image/example", "invalid-mime")),
+    ]);
+    let file = object("disk!file");
+    let stat = adapter
+        .get_metadata(&file, MetadataLevel::L3)
+        .await
+        .unwrap();
+    assert_eq!(stat.level, MetadataLevel::L1);
+    assert!(!stat.is_dir);
+    assert_eq!(stat.size, Some(12));
+    assert_eq!(stat.ctime, Some(UNIX_EPOCH));
+    assert_eq!(
+        stat.mtime,
+        SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(1250))
+    );
+    assert_eq!(stat.content_type.as_deref(), Some("image/example"));
+    assert!(adapter.stat(&object("disk!root")).await.unwrap().is_dir);
+    graph_error(adapter.stat(&file).await, GraphError::InvalidItem);
+    graph_error(adapter.stat(&file).await, GraphError::InvalidItem);
+    graph_error(adapter.stat(&file).await, GraphError::InvalidJson);
+    graph_error(adapter.stat(&file).await, GraphError::InvalidItem);
+    for id in ["", "..", "item/children", "item\\children", "line\nbreak"] {
+        graph_error(adapter.stat(&object(id)).await, GraphError::InvalidItem);
+    }
+    let mut wrong_backend = file;
+    wrong_backend.key.backend_id = BackendId("other".into());
+    graph_error(
+        adapter.get_stable_id(&wrong_backend).await,
+        GraphError::InvalidItem,
+    );
+    assert_eq!(tokens.calls(), 6);
+    assert!(target(&server.await.unwrap()[0]).starts_with("/v1.0/me/drive/items/disk!file?"));
+}
+
+#[tokio::test]
+async fn streams_full_and_range_reads_without_a_bearer_on_the_download_host() {
+    let graph = Mock::bind().await;
+    let download = Mock::bind().await;
+    let tokens = Tokens::default();
+    let adapter = graph.adapter(&tokens, 4096);
+    let location = format!("{}/blob?signature=mock%2burl", download.origin());
+    let graph = graph.serve(vec![redirect(&location); 3]);
+    let download = download.serve(vec![
+        reply("200 OK", "", "abcdef"),
+        reply(
+            "206 Partial Content",
+            "Content-Range: bytes 1-3/6\r\n",
+            "bcd",
+        ),
+        chunked(
+            "206 Partial Content",
+            "Content-Range: bytes 4-5/6\r\n",
+            "ef",
+        ),
+    ]);
+    let file = object("disk!file");
+    let cases = [
+        (None, "abcdef", None, None),
+        (
+            Some(ByteRange {
+                offset: 1,
+                length: Some(3),
+            }),
+            "bcd",
+            Some(1),
+            Some("bytes=1-3"),
+        ),
+        (
+            Some(ByteRange {
+                offset: 4,
+                length: None,
+            }),
+            "ef",
+            Some(4),
+            Some("bytes=4-"),
+        ),
+    ];
+    for (range, expected_body, offset, _) in &cases {
+        let mut read = adapter.read(&file, range.clone()).await.unwrap();
+        assert_eq!(read.content_length, Some(expected_body.len() as u64));
+        assert_eq!(read.content_range.as_ref().map(|r| r.offset), *offset);
+        assert_eq!(
+            read.content_range.and_then(|r| r.length),
+            offset.map(|_| expected_body.len() as u64)
+        );
+        let mut body = String::new();
+        read.stream.read_to_string(&mut body).await.unwrap();
+        assert_eq!(&body, expected_body);
+    }
+    for request in graph.await.unwrap() {
+        assert_eq!(target(&request), "/v1.0/me/drive/items/disk!file/content");
+        assert_eq!(
+            header_value(&request, "authorization"),
+            Some("Bearer mock-graph-token")
+        );
+        assert_eq!(header_value(&request, "range"), None);
+    }
+    for (request, (_, _, _, range_header)) in download.await.unwrap().iter().zip(cases) {
+        assert_eq!(target(request), "/blob?signature=mock%2burl");
+        assert_eq!(header_value(request, "authorization"), None);
+        assert_eq!(header_value(request, "referer"), None);
+        assert_eq!(header_value(request, "range"), range_header);
+    }
+    assert_eq!(tokens.calls(), 3);
+}
+
+#[tokio::test]
+async fn rejects_ignored_range_wrong_spans_and_invalid_body_lengths() {
+    let graph = Mock::bind().await;
+    let download = Mock::bind().await;
+    let tokens = Tokens::default();
+    let adapter = graph.adapter(&tokens, 4096);
+    let span = "Content-Range: bytes 1-3/6\r\n";
+    let partial = "206 Partial Content";
+    let invalid = [
+        reply("200 OK", "", "abcdef"),
+        reply(partial, "", "bcd"),
+        reply(partial, "Content-Range: bytes 0-2/6\r\n", "abc"),
+        reply(partial, "Content-Range: bytes 1-2/6\r\n", "bc"),
+        reply(partial, "Content-Range: bytes 1-3/3\r\n", "bcd"),
+        reply(partial, &span.repeat(2), "bcd"),
+        reply(partial, span, "bc"),
+        reply(partial, &format!("{span}Content-Encoding: gzip\r\n"), "bcd"),
+    ];
+    let location = format!("{}/signed-download", download.origin());
+    let redirects = graph.serve(vec![redirect(&location); invalid.len() + 2]);
+    let count = invalid.len();
+    let bodies = download.serve(
+        invalid
+            .into_iter()
+            .chain([chunked(partial, span, "bc"), chunked(partial, span, "bcde")])
+            .collect(),
+    );
+    let file = object("disk!file");
+    let range = Some(ByteRange {
+        offset: 1,
+        length: Some(3),
+    });
+    for _ in 0..count {
+        graph_error(
+            adapter.read(&file, range.clone()).await,
+            GraphError::InvalidDownload,
+        );
+    }
+    for _ in 0..2 {
+        let mut read = adapter.read(&file, range.clone()).await.unwrap();
+        let error = read.stream.read_to_end(&mut Vec::new()).await.unwrap_err();
+        assert_eq!(
+            error.get_ref().unwrap().downcast_ref::<GraphError>(),
+            Some(&GraphError::InvalidDownload)
+        );
+    }
+    for (offset, length) in [(0, 0), (u64::MAX, 2)] {
+        graph_error(
+            adapter
+                .read(
+                    &file,
+                    Some(ByteRange {
+                        offset,
+                        length: Some(length),
+                    }),
+                )
+                .await,
+            GraphError::InvalidRange,
+        );
+    }
+    assert_eq!(tokens.calls(), count + 2);
+    redirects.await.unwrap();
+    bodies.await.unwrap();
+}
+
+#[tokio::test]
+async fn rejects_unsafe_or_ambiguous_download_locations_and_does_not_follow_a_second_redirect() {
+    let graph = Mock::bind().await;
+    let download = Mock::bind().await;
+    let tokens = Tokens::default();
+    let adapter = graph.adapter(&tokens, 4096);
+    let valid = format!("{}/file", download.origin());
+    let invalid = [
+        reply("302 Found", "", ""),
+        redirect("/relative"),
+        redirect("https://mock-user@mock-download.invalid/file"),
+        redirect("https://mock-download.invalid/file#fragment"),
+        redirect("http://mock-download.invalid/file"),
+        reply(
+            "302 Found",
+            &format!("Location: {valid}\r\nLocation: {valid}\r\n"),
+            "",
+        ),
+    ];
+    let count = invalid.len();
+    let graph = graph.serve(invalid.into_iter().chain([redirect(&valid)]).collect());
+    // If the client follows this, it would return a transport error, not the 302 status.
+    let download = download.serve(vec![redirect(&valid)]);
+    for _ in 0..count {
+        graph_error(
+            adapter.read(&object("disk!file"), None).await,
+            GraphError::InvalidDownloadLocation,
+        );
+    }
+    graph_error(
+        adapter.read(&object("disk!file"), None).await,
+        GraphError::DownloadStatus(StatusCode::FOUND),
+    );
+    assert_eq!(tokens.calls(), count + 1);
+    graph.await.unwrap();
+    download.await.unwrap();
+}
+
+#[tokio::test]
+async fn bounds_json_validates_items_and_redacts_graph_and_download_errors() {
+    let graph = Mock::bind().await;
+    let download = Mock::bind().await;
+    let tokens = Tokens::default();
+    let adapter = graph.adapter(&tokens, 80);
+    let signed_url = format!("{}/download?signature=mock-secret", download.origin());
+    let body = format!("mock-error-body {signed_url} {TOKEN}");
+    let oversized = "x".repeat(81);
+    let graph = graph.serve(vec![
+        json("{oops"),
+        json(&oversized),
+        chunked("200 OK", "", &oversized),
+        json(r#"{"id":"bad/id","name":"root","folder":{}}"#),
+        json(r#"{"id":"id","name":"bad/name","folder":{}}"#),
+        json(ROOT),
+        json(FILE),
+        reply("401 Unauthorized", "", &body),
+        reply(
+            "503 Service Unavailable",
+            &format!("Location: {signed_url}\r\n"),
+            &body,
+        ),
+        redirect(&signed_url),
+    ]);
+    let download = download.serve(vec![reply("503 Service Unavailable", "", &body)]);
+    for expected in [
+        GraphError::InvalidJson,
+        GraphError::JsonTooLarge,
+        GraphError::JsonTooLarge,
+        GraphError::InvalidItem,
+        GraphError::InvalidItem,
+    ] {
+        graph_error(adapter.root().await, expected);
+    }
+    adapter.root().await.unwrap();
+    graph_error(adapter.root().await, GraphError::InvalidItem); // Not a folder.
+    let unauth = adapter.root().await.unwrap_err();
+    assert!(matches!(&unauth, BackendError::Auth(_)));
+    assert_eq!(
+        unauth.to_string(),
+        "authentication error: OneDrive returned HTTP 401"
+    );
+    graph_error(
+        adapter.root().await,
+        GraphError::Status(StatusCode::SERVICE_UNAVAILABLE),
+    );
+    graph_error(
+        adapter.read(&object("disk!file"), None).await,
+        GraphError::DownloadStatus(StatusCode::SERVICE_UNAVAILABLE),
+    );
+    graph.await.unwrap();
+    download.await.unwrap();
+}
+
+#[tokio::test]
+async fn is_read_only_and_rejects_streaming_writes_without_reading_the_source() {
+    let graph = Mock::bind().await;
+    let tokens = Tokens::default();
+    let adapter = graph.adapter(&tokens, 4096);
+    let caps = adapter.capabilities();
+    assert!(caps.can_range_read);
+    assert!(
+        !(caps.can_range_write
+            || caps.can_rename
+            || caps.can_clone
+            || caps.can_server_side_copy
+            || caps.can_permanently_delete
+            || caps.can_trash)
+    );
+    let (_writer, reader) = tokio::io::duplex(8);
+    let result = timeout(
+        DEADLINE,
+        adapter.write_from_reader(
+            &object("disk!file"),
+            Box::pin(reader),
+            Some(1),
+            ConflictResolution::Overwrite,
+        ),
+    )
+    .await
+    .expect("read-only backend must not consume the source");
+    assert!(matches!(result, Err(BackendError::Unsupported { .. })));
+    assert_eq!(tokens.calls(), 0);
+}

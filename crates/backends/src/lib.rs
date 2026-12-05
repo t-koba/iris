@@ -1,5 +1,5 @@
 //! `BackendAdapter` implementations: the local file system (NFS mounts included), SMB, S3,
-//! pCloud, WebDAV and Google Drive. Also provides OneDrive desktop OAuth.
+//! pCloud, WebDAV, Google Drive and read-only OneDrive.
 
 pub mod common;
 mod desktop_oauth;
