@@ -1,6 +1,6 @@
 use crate::actor::SmbConnectionActor;
 use crate::connection::SmbConnectionError;
-use crate::file::{close, open, HandleGuard, SmbHandle};
+use crate::file::{close, open, open_guarded, HandleGuard, SmbHandle};
 use crate::packet::create::{
     Smb2CreateDisposition, Smb2CreateOptions, Smb2CreateRequest, Smb2DesiredAccess,
     Smb2FileAttributes,
@@ -83,6 +83,50 @@ fn query_directory_request(handle: &SmbHandle, first: bool) -> Smb2QueryDirector
     }
 }
 
+/// Query a held handle without changing its lifetime, even at EOF.
+pub(crate) async fn query_directory_page(
+    connection: &SmbConnectionActor,
+    handle: &SmbHandle,
+    first: bool,
+) -> Result<Option<Vec<SmbDirectoryEntry>>, SmbConnectionError> {
+    let request = query_directory_request(handle, first);
+    let file_name_bytes = request.file_name.encode_utf16().count() * 2;
+    let request_credit_charge = 0;
+    let response = connection
+        .request_with_credit_charge(
+            Smb2Command::QueryDirectory,
+            request.encode()?,
+            request_credit_charge,
+        )
+        .await?;
+    if response.status() == SmbNtStatus::NO_MORE_FILES {
+        return Ok(None);
+    }
+    let status = response.status();
+    if !status.is_success() {
+        return Err(SmbConnectionError::UnexpectedQueryDirectoryStatus {
+            status: status.0,
+            message_id: response.header.message_id,
+            file_information_class: request.file_information_class.0,
+            flags: request.flags.0,
+            file_index: request.file_index,
+            file_id_persistent: request.file_id.persistent,
+            file_id_volatile: request.file_id.volatile,
+            file_name_bytes,
+            output_buffer_length: request.output_buffer_length,
+            request_credit_charge,
+            response_credits_granted: response.header.credit_request_response,
+        });
+    }
+    let page = Smb2QueryDirectoryResponse::decode_packet(&response.to_packet())?;
+    if page.output_buffer.is_empty() {
+        return Err(SmbClientError::EmptyQueryDirectoryResponse.into());
+    }
+    Ok(Some(decode_file_id_both_directory_entries(
+        &page.output_buffer,
+    )?))
+}
+
 /// Incremental enumeration tied to one actor and server directory handle.
 /// Explicitly close abandoned enumerations. Dropping an unclosed enumeration
 /// invalidates the transport synchronously, including cancellation during I/O.
@@ -106,7 +150,6 @@ impl SmbDirectoryEnumeration {
         connection: &SmbConnectionActor,
         path: impl Into<String>,
     ) -> Result<Self, SmbConnectionError> {
-        let mut guard = HandleGuard(Some(connection.clone()));
         let request = directory_request(
             path,
             Smb2DesiredAccess::FILE_READ_DATA.0
@@ -115,20 +158,7 @@ impl SmbDirectoryEnumeration {
                 | Smb2DesiredAccess::SYNCHRONIZE.0,
             Smb2CreateDisposition::Open,
         );
-        let handle = match open(connection, request).await {
-            Ok(handle) => handle,
-            Err(
-                error @ SmbConnectionError::UnexpectedStatus {
-                    command: Smb2Command::Create,
-                    ..
-                },
-            ) => {
-                guard.0 = None; // An explicit CREATE refusal cannot leave a handle.
-                return Err(error);
-            }
-            Err(error) => return Err(error),
-        };
-        guard.0 = None;
+        let handle = open_guarded(connection, request).await?;
         Ok(Self {
             connection: connection.clone(),
             handle: Some(handle),
@@ -170,43 +200,12 @@ impl SmbDirectoryEnumeration {
             let Some(handle) = self.handle.as_ref() else {
                 break;
             };
-            let request = query_directory_request(handle, self.first);
-            let file_name_bytes = request.file_name.encode_utf16().count() * 2;
-            let request_credit_charge = 0;
-            let response = self
-                .connection
-                .request_with_credit_charge(
-                    Smb2Command::QueryDirectory,
-                    request.encode()?,
-                    request_credit_charge,
-                )
-                .await?;
-            if response.status() == SmbNtStatus::NO_MORE_FILES {
+            let Some(page) = query_directory_page(&self.connection, handle, self.first).await?
+            else {
                 self.close().await?;
                 break;
-            }
-            let status = response.status();
-            if !status.is_success() {
-                return Err(SmbConnectionError::UnexpectedQueryDirectoryStatus {
-                    status: status.0,
-                    message_id: response.header.message_id,
-                    file_information_class: request.file_information_class.0,
-                    flags: request.flags.0,
-                    file_index: request.file_index,
-                    file_id_persistent: request.file_id.persistent,
-                    file_id_volatile: request.file_id.volatile,
-                    file_name_bytes,
-                    output_buffer_length: request.output_buffer_length,
-                    request_credit_charge,
-                    response_credits_granted: response.header.credit_request_response,
-                });
-            }
-            let page = Smb2QueryDirectoryResponse::decode_packet(&response.to_packet())?;
-            if page.output_buffer.is_empty() {
-                return Err(SmbClientError::EmptyQueryDirectoryResponse.into());
-            }
-            self.pending
-                .extend(decode_file_id_both_directory_entries(&page.output_buffer)?);
+            };
+            self.pending.extend(page);
             self.first = false;
         }
         Ok(entries)

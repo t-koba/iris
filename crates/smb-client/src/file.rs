@@ -74,6 +74,25 @@ impl Drop for HandleGuard {
     }
 }
 
+pub(crate) async fn open_guarded(
+    connection: &SmbConnectionActor,
+    request: Smb2CreateRequest,
+) -> Result<SmbHandle, SmbConnectionError> {
+    let mut guard = HandleGuard(Some(connection.clone()));
+    let result = open(connection, request).await;
+    if matches!(
+        result,
+        Ok(_)
+            | Err(SmbConnectionError::UnexpectedStatus {
+                command: Smb2Command::Create,
+                ..
+            })
+    ) {
+        guard.0 = None; // Success returned the handle; explicit refusal did not open one.
+    }
+    result
+}
+
 /// Read metadata for an exact file or directory, without enumerating its parent.
 /// Cancellation or an ambiguous CREATE/CLOSE invalidates this actor generation.
 pub async fn stat_path(
@@ -423,6 +442,37 @@ fn spawn_read_range(
     })
 }
 
+fn file_info_request(
+    file_id: Smb2FileId,
+    file_info_class: Smb2FileInfoClass,
+    buffer: Vec<u8>,
+) -> Smb2SetInfoRequest {
+    Smb2SetInfoRequest {
+        info_type: Smb2InfoType::File,
+        file_info_class,
+        additional_information: 0,
+        file_id,
+        buffer,
+    }
+}
+
+pub(crate) async fn mark_for_deletion(
+    connection: &SmbConnectionActor,
+    handle: &SmbHandle,
+) -> Result<(), SmbConnectionError> {
+    let request = file_info_request(
+        handle.file_id,
+        Smb2FileInfoClass::FILE_DISPOSITION_INFORMATION,
+        smb2_file_disposition_information(true),
+    );
+    let response = connection
+        .request(Smb2Command::SetInfo, request.encode()?)
+        .await?;
+    response.ensure_success(Smb2Command::SetInfo)?;
+    Smb2SetInfoResponse::decode_packet(&response.to_packet())?;
+    Ok(())
+}
+
 async fn set_info_by_path(
     connection: &SmbConnectionActor,
     create_request: Smb2CreateRequest,
@@ -439,14 +489,7 @@ async fn set_info_by_path(
             },
             SmbCompoundRequest {
                 command: Smb2Command::SetInfo,
-                body: Smb2SetInfoRequest {
-                    info_type: Smb2InfoType::File,
-                    file_info_class,
-                    additional_information: 0,
-                    file_id: RELATED_FILE_ID,
-                    buffer,
-                }
-                .encode()?,
+                body: file_info_request(RELATED_FILE_ID, file_info_class, buffer).encode()?,
                 credit_charge: 0,
                 related: true,
             },

@@ -13,12 +13,12 @@ use iris_core_domain::types::progress::ByteRange;
 use iris_core_domain::types::read_handle::ReadHandle;
 use iris_core_domain::types::session::BackendSession;
 use iris_smb_client::{
-    close, copy_file_chunks, create_directory, delete, list_directory_once, open_file_and_read,
+    close, copy_file_chunks, create_directory, delete, delete_tree, open_file_and_read,
     open_file_for_read, open_file_for_write, read_file_ranges_pipelined, rename, set_basic_info,
     stat_path, write_file_at, write_file_chunks_pipelined, Smb2CreateDisposition,
-    Smb2CreateResponse, Smb2FileAttributes, Smb2FileBasicInformation, SmbConnectionActor,
-    SmbConnectionError, SmbDirectoryEntry, SmbDirectoryEnumeration, SmbHandle, SmbNtStatus,
-    SmbReadRange, DEFAULT_READ_CHUNK_LENGTH, DEFAULT_WRITE_CHUNK_LENGTH,
+    Smb2CreateResponse, Smb2FileAttributes, Smb2FileBasicInformation, SmbClientError,
+    SmbConnectionActor, SmbConnectionError, SmbDirectoryEntry, SmbDirectoryEnumeration, SmbHandle,
+    SmbNtStatus, SmbReadRange, DEFAULT_READ_CHUNK_LENGTH, DEFAULT_WRITE_CHUNK_LENGTH,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use std::collections::HashMap;
@@ -780,49 +780,23 @@ impl SmbAdapter {
         native: &SmbNativeSession,
         object: &ObjectRef,
     ) -> Result<(), BackendError> {
-        if object.display_path.is_empty() {
+        let path = smb_relative_path(&object.display_path)?;
+        if path.is_empty() {
             return Err(BackendError::Unsupported {
                 operation: "delete SMB share root",
             });
         }
-
-        let mut stack = vec![(object.display_path.clone(), false)];
-        while let Some((display_path, visited)) = stack.pop() {
-            let object = self.object_ref_for_display_path(&display_path);
-            let metadata = self.stat_path_native(native, &object).await?;
-            let is_directory = metadata
-                .file_attributes
-                .contains(Smb2FileAttributes::DIRECTORY);
-            let is_reparse_point = metadata
-                .file_attributes
-                .contains(Smb2FileAttributes::REPARSE_POINT);
-            let smb_path = smb_relative_path(&display_path)?;
-            if is_directory && !is_reparse_point {
-                if visited {
-                    delete(&native.actor, smb_path, true)
-                        .await
-                        .map_err(|error| smb_network_error("delete directory", error))?;
-                    continue;
-                }
-
-                stack.push((display_path.clone(), true));
-                let entries = list_directory_once(&native.actor, smb_path)
-                    .await
-                    .map_err(|error| smb_network_error("list directory for delete", error))?;
-                for entry in entries
-                    .into_iter()
-                    .filter(|entry| entry.file_name != "." && entry.file_name != "..")
-                {
-                    stack.push((child_display_path(&display_path, &entry.file_name), false));
-                }
-            } else {
-                delete(&native.actor, smb_path, is_directory)
-                    .await
-                    .map_err(|error| smb_network_error("delete file", error))?;
-            }
-        }
-
-        Ok(())
+        delete_tree(&native.actor, &path)
+            .await
+            .map_err(|error| match error {
+                SmbConnectionError::UnexpectedStatus {
+                    status: 0xc000_000f | 0xc000_0034 | 0xc000_003a,
+                    ..
+                } => BackendError::NotFound {
+                    object: object.clone(),
+                },
+                error => smb_network_error("recursive delete", error),
+            })
     }
 }
 
@@ -1394,6 +1368,9 @@ fn smb_network_error(operation: &'static str, error: SmbConnectionError) -> Back
             | SmbConnectionError::UnexpectedQueryDirectoryStatus { .. }
             | SmbConnectionError::UnexpectedFsctlStatus { .. }
             | SmbConnectionError::ShortWrite { .. }
+            | SmbConnectionError::Protocol(
+                SmbClientError::InvalidDeletePath | SmbClientError::UnsafeDeleteAncestor
+            )
     ) {
         return BackendError::Internal(Box::new(std::io::Error::other(format!(
             "SMB native {operation} failed: {error}"
@@ -1450,7 +1427,7 @@ mod tests {
         DEFAULT_COPYCHUNK_CHUNK_BYTES, FSCTL_SRV_COPYCHUNK, FSCTL_SRV_REQUEST_RESUME_KEY,
         SMB2_RESUME_KEY_BYTES,
     };
-    use iris_smb_client::{Smb2FileInfoClass, Smb2InfoType};
+    use iris_smb_client::{Smb2FileInfoClass, Smb2InfoType, Smb2ShareAccess};
     use proptest::prelude::*;
     use std::io::Cursor;
     use tokio::net::TcpListener;
@@ -2248,17 +2225,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_delete_uses_smb_set_info_disposition() {
-        let (config, server_task) = start_fake_native_server(FakeNativeScenario::DeleteFile).await;
+    async fn native_recursive_delete_holds_ancestors_and_deletes_in_postorder() {
+        check_recursive_delete(RecursiveDeleteCase::Normal)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_recursive_delete_never_enumerates_a_swapped_link_target() {
+        check_recursive_delete(RecursiveDeleteCase::SwappedTarget)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_recursive_delete_of_missing_path_remains_not_found() {
+        let error = check_recursive_delete(RecursiveDeleteCase::MissingTarget)
+            .await
+            .expect_err("missing target should remain not found");
+        assert!(matches!(error, BackendError::NotFound { .. }));
+    }
+
+    #[tokio::test]
+    async fn native_recursive_delete_of_unreadable_file_remains_supported() {
+        check_recursive_delete(RecursiveDeleteCase::UnreadableTarget)
+            .await
+            .expect("delete-only access should suffice for a file");
+    }
+
+    #[tokio::test]
+    async fn native_recursive_delete_refuses_unsafe_or_unlocked_ancestors() {
+        for case in [
+            RecursiveDeleteCase::ReparseAncestor,
+            RecursiveDeleteCase::BusyAncestor,
+        ] {
+            assert!(matches!(
+                check_recursive_delete(case).await,
+                Err(BackendError::Internal(_))
+            ));
+        }
+    }
+
+    async fn check_recursive_delete(case: RecursiveDeleteCase) -> Result<(), BackendError> {
+        let (config, server_task) =
+            start_fake_native_server(FakeNativeScenario::DeleteTree(case)).await;
         let backend_id = BackendId("smb:native".to_string());
         let adapter = SmbAdapter::new(config, backend_id.clone());
-
-        adapter
-            .delete(&object_ref(&backend_id, "file.bin"), DeleteMode::Permanent)
-            .await
-            .expect("delete");
-
+        let object = object_ref(&backend_id, "parent/tree");
+        if matches!(case, RecursiveDeleteCase::SwappedTarget) {
+            assert!(adapter.stat(&object).await.unwrap().is_dir);
+        }
+        let result = adapter.delete(&object, DeleteMode::Permanent).await;
         server_task.await.expect("server task");
+        result.map(|_| ())
     }
 
     #[tokio::test]
@@ -2327,7 +2346,7 @@ mod tests {
         },
         Mkdir,
         MoveFile,
-        DeleteFile,
+        DeleteTree(RecursiveDeleteCase),
         RemoveEmptyDirectory {
             nonempty: bool,
         },
@@ -2465,20 +2484,8 @@ mod tests {
                 }
                 FakeNativeScenario::Mkdir => handle_mkdir(&mut transport).await,
                 FakeNativeScenario::MoveFile => handle_move_file(&mut transport).await,
-                FakeNativeScenario::DeleteFile => {
-                    handle_stat_found(
-                        &mut transport,
-                        "",
-                        directory_entry_record(
-                            1,
-                            "file.bin",
-                            32,
-                            0x100,
-                            Smb2FileAttributes::ARCHIVE,
-                        ),
-                    )
-                    .await;
-                    handle_disposition(&mut transport, "file.bin", false, false).await;
+                FakeNativeScenario::DeleteTree(case) => {
+                    handle_delete_tree(&mut transport, case).await
                 }
                 FakeNativeScenario::RemoveEmptyDirectory { nonempty } => {
                     handle_disposition(&mut transport, "folder", true, nonempty).await;
@@ -2730,59 +2737,281 @@ mod tests {
                 .expect("list response");
         }
 
-        handle_stat_found(transport, "", record.clone()).await;
         handle_stat_found(transport, "", record).await;
+        let root = locked_create(transport, "", false, Ok(Smb2FileAttributes::DIRECTORY)).await;
+        let link = locked_create(transport, "junction", true, Ok(attributes)).await;
+        locked_finish(transport, link, true).await;
+        locked_finish(transport, root, false).await;
+    }
 
-        // A directory reparse point is deleted as the link itself. There must be no
-        // QueryDirectory request between the fresh stat and this disposition request.
-        let request = transport.recv_packet().await.expect("delete reparse point");
-        let create_header = Smb2Header::decode(&request).expect("delete create header");
-        assert_eq!(create_header.command, Smb2Command::Create);
-        let set_info_offset = create_header.next_command as usize;
-        let set_info_header =
-            Smb2Header::decode(&request[set_info_offset..]).expect("delete set-info header");
-        assert_eq!(set_info_header.command, Smb2Command::SetInfo);
-        let close_offset = set_info_offset + set_info_header.next_command as usize;
-        let close_header =
-            Smb2Header::decode(&request[close_offset..]).expect("delete close header");
-        assert_eq!(close_header.command, Smb2Command::Close);
-        let create = Smb2CreateRequest::decode(&request[SMB2_HEADER_BYTES..set_info_offset])
-            .expect("delete create");
-        assert_eq!(create.name, "junction");
-        assert!(create
-            .create_options
-            .contains(Smb2CreateOptions::DIRECTORY_FILE));
-        assert!(create
-            .create_options
-            .contains(Smb2CreateOptions::OPEN_REPARSE_POINT));
-        let set_info =
-            Smb2SetInfoRequest::decode(&request[set_info_offset + SMB2_HEADER_BYTES..close_offset])
-                .expect("delete disposition");
-        assert_eq!(
-            set_info.file_info_class,
-            Smb2FileInfoClass::FILE_DISPOSITION_INFORMATION
-        );
-        let close = Smb2CloseRequest::decode(&request[close_offset + SMB2_HEADER_BYTES..])
-            .expect("delete close");
-        assert_eq!(close.file_id.persistent, u64::MAX);
-        assert_eq!(close.file_id.volatile, u64::MAX);
-        transport
-            .send_packet(&compound_response_packet(vec![
-                (
-                    Smb2Header::new(Smb2Command::Create, create_header.message_id),
-                    create_response_body(fake_file_id(), attributes, 0),
-                ),
-                (
-                    Smb2Header::new(Smb2Command::SetInfo, set_info_header.message_id),
-                    set_info_response_body(),
-                ),
-                (
-                    Smb2Header::new(Smb2Command::Close, close_header.message_id),
-                    close_response_body(attributes, 0),
-                ),
-            ]))
+    #[derive(Clone, Copy)]
+    enum RecursiveDeleteCase {
+        Normal,
+        SwappedTarget,
+        MissingTarget,
+        UnreadableTarget,
+        ReparseAncestor,
+        BusyAncestor,
+    }
+
+    async fn handle_delete_tree<T>(transport: &mut DirectTcpTransport<T>, case: RecursiveDeleteCase)
+    where
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let directory = Smb2FileAttributes::DIRECTORY;
+        let file = Smb2FileAttributes::ARCHIVE;
+        let junction = Smb2FileAttributes(directory.0 | Smb2FileAttributes::REPARSE_POINT.0);
+        let swapped = matches!(case, RecursiveDeleteCase::SwappedTarget);
+        if swapped {
+            // The old split stat/list path saw an ordinary directory. As soon
+            // as the stat handle closes, the fixture swaps that name to a junction.
+            handle_stat_found(
+                transport,
+                "parent",
+                directory_entry_record(0, "tree", 0, 0, directory),
+            )
+            .await;
+        }
+        let root = locked_create(transport, "", false, Ok(directory)).await;
+        let parent = locked_create(
+            transport,
+            "parent",
+            false,
+            match case {
+                RecursiveDeleteCase::BusyAncestor => Err(0xc000_0043), // STATUS_SHARING_VIOLATION
+                RecursiveDeleteCase::ReparseAncestor => Ok(junction),
+                _ => Ok(directory),
+            },
+        )
+        .await;
+        match case {
+            RecursiveDeleteCase::BusyAncestor => {
+                locked_finish(transport, root, false).await;
+                return;
+            }
+            RecursiveDeleteCase::ReparseAncestor => {
+                locked_finish(transport, parent, false).await;
+                locked_finish(transport, root, false).await;
+                return;
+            }
+            _ => {}
+        }
+
+        let tree = if matches!(case, RecursiveDeleteCase::UnreadableTarget) {
+            locked_create(
+                transport,
+                r"parent\tree",
+                true,
+                Err(0xc000_0022), // STATUS_ACCESS_DENIED when requesting FILE_READ_DATA
+            )
+            .await;
+            locked_create_with_access(
+                transport,
+                r"parent\tree",
+                Smb2DesiredAccess::DELETE.0,
+                Ok(file),
+            )
             .await
-            .expect("delete response");
+        } else {
+            locked_create(
+                transport,
+                r"parent\tree",
+                true,
+                if matches!(case, RecursiveDeleteCase::MissingTarget) {
+                    Err(0xc000_0034) // STATUS_OBJECT_NAME_NOT_FOUND
+                } else {
+                    Ok(if swapped { junction } else { directory })
+                },
+            )
+            .await
+        };
+        if matches!(case, RecursiveDeleteCase::MissingTarget) {
+            locked_finish(transport, parent, false).await;
+            locked_finish(transport, root, false).await;
+            return;
+        }
+        if matches!(case, RecursiveDeleteCase::UnreadableTarget) {
+            locked_finish(transport, tree, true).await;
+            locked_finish(transport, parent, false).await;
+            locked_finish(transport, root, false).await;
+            return;
+        }
+        if !swapped {
+            // The first query must use the same open that returned the ordinary
+            // directory attributes, with no intervening close or by-path reopen.
+            locked_queries(
+                transport,
+                tree,
+                &[("branch", directory), (".", directory), ("sibling", file)],
+            )
+            .await;
+            let branch = locked_create(transport, r"parent\tree\branch", true, Ok(directory)).await;
+            locked_queries(transport, branch, &[("child", file)]).await;
+            let child = locked_create(transport, r"parent\tree\branch\child", true, Ok(file)).await;
+            locked_finish(transport, child, true).await;
+            locked_finish(transport, branch, true).await;
+            let sibling = locked_create(transport, r"parent\tree\sibling", true, Ok(file)).await;
+            locked_finish(transport, sibling, true).await;
+        }
+        // For the swap, SET_INFO on the exact junction FID must follow CREATE;
+        // any query or open into the link target fails the wire transcript.
+        locked_finish(transport, tree, true).await;
+        locked_finish(transport, parent, false).await;
+        locked_finish(transport, root, false).await;
+    }
+
+    async fn delete_exchange<T>(
+        transport: &mut DirectTcpTransport<T>,
+        command: Smb2Command,
+        status: u32,
+        response_body: &[u8],
+        check: impl FnOnce(&[u8]),
+    ) where
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let request = transport
+            .recv_packet()
+            .await
+            .expect("recursive delete request");
+        let header = Smb2Header::decode(&request).unwrap();
+        assert_eq!(header.command, command);
+        assert_eq!(header.next_command, 0);
+        check(&request[SMB2_HEADER_BYTES..]);
+        let mut response = Smb2Header::new(command, header.message_id);
+        response.status_or_channel_sequence = status;
+        transport
+            .send_packet(&response_packet(response, response_body))
+            .await
+            .unwrap();
+    }
+
+    async fn locked_create<T>(
+        transport: &mut DirectTcpTransport<T>,
+        path: &str,
+        deleting: bool,
+        result: Result<Smb2FileAttributes, u32>,
+    ) -> Smb2FileId
+    where
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let access = if deleting {
+            Smb2DesiredAccess::DELETE.0 | Smb2DesiredAccess::FILE_READ_DATA.0
+        } else {
+            Smb2DesiredAccess::FILE_TRAVERSE.0
+        };
+        locked_create_with_access(transport, path, access, result).await
+    }
+
+    async fn locked_create_with_access<T>(
+        transport: &mut DirectTcpTransport<T>,
+        path: &str,
+        access: u32,
+        result: Result<Smb2FileAttributes, u32>,
+    ) -> Smb2FileId
+    where
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        // Distinct FIDs for each path catch queries/deletions on the wrong open.
+        let file_id = Smb2FileId {
+            persistent: path.bytes().fold(0_u64, |id, byte| {
+                id.wrapping_mul(31).wrapping_add(byte.into())
+            }),
+            volatile: 1,
+        };
+        let (status, body) = match result {
+            Ok(attributes) => (0, create_response_body(file_id, attributes, 0)),
+            Err(status) => (status, vec![9, 0, 0, 0, 0, 0, 0, 0, 0]),
+        };
+        delete_exchange(transport, Smb2Command::Create, status, &body, |body| {
+            let create = Smb2CreateRequest::decode(body).unwrap();
+            assert_eq!(create.name, path);
+            assert_eq!(create.create_disposition, Smb2CreateDisposition::Open);
+            assert_eq!(create.share_access, Smb2ShareAccess::READ);
+            assert_eq!(create.create_options, Smb2CreateOptions::OPEN_REPARSE_POINT);
+            assert_eq!(
+                create.desired_access.0,
+                Smb2DesiredAccess::FILE_READ_ATTRIBUTES.0 | access
+            );
+        })
+        .await;
+        file_id
+    }
+
+    async fn locked_queries<T>(
+        transport: &mut DirectTcpTransport<T>,
+        handle: Smb2FileId,
+        entries: &[(&str, Smb2FileAttributes)],
+    ) where
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        for index in 0..=entries.len() {
+            let (status, body) = match entries.get(index) {
+                Some(&(name, attributes)) => (
+                    0,
+                    query_directory_response_body(&directory_entry_record(
+                        index as u32,
+                        name,
+                        0,
+                        0,
+                        attributes,
+                    )),
+                ),
+                None => (SmbNtStatus::NO_MORE_FILES.0, Vec::new()),
+            };
+            delete_exchange(
+                transport,
+                Smb2Command::QueryDirectory,
+                status,
+                &body,
+                |body| {
+                    let query = Smb2QueryDirectoryRequest::decode(body).unwrap();
+                    assert_eq!(query.file_id, handle);
+                    assert_eq!(
+                        query.flags.contains(Smb2QueryDirectoryFlags::RESTART_SCANS),
+                        index == 0
+                    );
+                },
+            )
+            .await;
+        }
+    }
+
+    async fn locked_finish<T>(
+        transport: &mut DirectTcpTransport<T>,
+        handle: Smb2FileId,
+        deleting: bool,
+    ) where
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        if deleting {
+            delete_exchange(
+                transport,
+                Smb2Command::SetInfo,
+                0,
+                &set_info_response_body(),
+                |body| {
+                    let set_info = Smb2SetInfoRequest::decode(body).unwrap();
+                    assert_eq!(set_info.file_id, handle);
+                    assert_eq!(set_info.info_type, Smb2InfoType::File);
+                    assert_eq!(
+                        set_info.file_info_class,
+                        Smb2FileInfoClass::FILE_DISPOSITION_INFORMATION
+                    );
+                    assert_eq!(set_info.buffer, [1]);
+                },
+            )
+            .await;
+        }
+        delete_exchange(
+            transport,
+            Smb2Command::Close,
+            0,
+            &close_response_body(Smb2FileAttributes::default(), 0),
+            |body| {
+                assert_eq!(Smb2CloseRequest::decode(body).unwrap().file_id, handle);
+            },
+        )
+        .await;
     }
 
     async fn handle_list_root<T>(transport: &mut DirectTcpTransport<T>)

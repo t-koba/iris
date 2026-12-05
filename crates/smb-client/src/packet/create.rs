@@ -69,6 +69,7 @@ impl Smb2DesiredAccess {
     pub const FILE_READ_DATA: Self = Self(0x0000_0001);
     pub const FILE_WRITE_DATA: Self = Self(0x0000_0002);
     pub const FILE_READ_EA: Self = Self(0x0000_0008);
+    pub const FILE_TRAVERSE: Self = Self(0x0000_0020);
     pub const FILE_READ_ATTRIBUTES: Self = Self(0x0000_0080);
     pub const FILE_WRITE_ATTRIBUTES: Self = Self(0x0000_0100);
     pub const DELETE: Self = Self(0x0001_0000);

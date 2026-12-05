@@ -8,6 +8,7 @@ pub mod auth;
 pub mod connection;
 pub mod copychunk;
 pub mod crypto;
+mod delete_tree;
 pub mod dir;
 pub mod file;
 pub mod netbios;
@@ -51,6 +52,7 @@ pub use crypto::{
     verify_smb2_packet_aes_cmac, verify_smb2_packet_hmac_sha256, SmbSigningKey,
     SMB311_PREAUTH_HASH_BYTES,
 };
+pub use delete_tree::delete_tree;
 pub use dir::{
     create_directory, decode_file_id_both_directory_entries, list_directory_once,
     SmbDirectoryEntry, SmbDirectoryEnumeration, DEFAULT_DIRECTORY_OUTPUT_BUFFER_LENGTH,
@@ -110,6 +112,12 @@ pub use tree::{tree_connect_share, tree_connect_unc, unc_share_path, SmbTree, Sm
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum SmbClientError {
+    #[error("SMB recursive delete requires unambiguous share-relative path components")]
+    InvalidDeletePath,
+
+    #[error("SMB recursive delete refuses to traverse a reparse point or non-directory ancestor")]
+    UnsafeDeleteAncestor,
+
     #[error("frame is too short: expected at least {expected} bytes, got {actual}")]
     ShortFrame { expected: usize, actual: usize },
 
