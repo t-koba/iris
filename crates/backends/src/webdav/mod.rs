@@ -316,6 +316,7 @@ impl WebDavAdapter {
             },
             parent_stable_id,
             display_path: path.display(),
+            context: None,
             local_path_is_lossy: false,
         }
     }
@@ -803,19 +804,19 @@ fn status_error(status: StatusCode, object: &ObjectRef, operation: &'static str)
             is_token_expired: false,
         }),
         StatusCode::FORBIDDEN => BackendError::PermissionDenied {
-            object: object.clone(),
+            object: Box::new(object.clone()),
             operation,
         },
         StatusCode::NOT_FOUND | StatusCode::GONE => BackendError::NotFound {
-            object: object.clone(),
+            object: Box::new(object.clone()),
         },
         StatusCode::PRECONDITION_FAILED if matches!(operation, "PUT" | "COPY" | "MOVE") => {
             BackendError::Conflict {
-                object: object.clone(),
+                object: Box::new(object.clone()),
             }
         }
         StatusCode::METHOD_NOT_ALLOWED if operation == "MKCOL" => BackendError::Conflict {
-            object: object.clone(),
+            object: Box::new(object.clone()),
         }, // RFC 4918: mapped URL
         StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED => {
             BackendError::Unsupported { operation }

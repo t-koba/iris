@@ -10,6 +10,7 @@ use iced::{
 use iris_core_domain::types::{
     capability::CapabilitySet,
     list::{EntryNameOnly, ListCursor, ListPage, ListedEntry},
+    object::ObjectContext,
     operation::OperationTicket,
     progress::ByteRange,
     read_handle::ReadHandle,
@@ -84,7 +85,7 @@ impl BackendAdapter for DuplicateFolders {
                     (RootListing::FailSecondPage, false) => (&[("b", "same")], true),
                     (RootListing::FailSecondPage, true) => {
                         return Err(BackendError::PermissionDenied {
-                            object: dir.clone(),
+                            object: Box::new(dir.clone()),
                             operation: "list second page",
                         });
                     }
@@ -116,6 +117,7 @@ impl BackendAdapter for DuplicateFolders {
                                 format!("{}/{name}", dir.display_path)
                             },
                             parent_stable_id: Some(dir.key.stable_id.clone()),
+                            context: Some(ObjectContext::new(id)),
                             local_path_is_lossy: false,
                         },
                         name: name.into(),
@@ -134,6 +136,15 @@ impl BackendAdapter for DuplicateFolders {
         parent: &ObjectRef,
         name: &str,
     ) -> Result<Option<ObjectRef>, BackendError> {
+        if name == "absent" {
+            assert_eq!(
+                parent
+                    .context
+                    .as_ref()
+                    .and_then(ObjectContext::downcast_ref),
+                Some(&"b"),
+            );
+        }
         Ok(
             (parent.key.stable_id.0 == "b" && matches!(name, "leaf" | "absent")).then(|| {
                 ObjectRef {
@@ -143,6 +154,7 @@ impl BackendAdapter for DuplicateFolders {
                     },
                     display_path: format!("{}/{name}", parent.display_path),
                     parent_stable_id: Some(parent.key.stable_id.clone()),
+                    context: None,
                     local_path_is_lossy: false,
                 }
             }),
@@ -161,6 +173,7 @@ impl BackendAdapter for DuplicateFolders {
                 },
                 display_path: relative_path.into(),
                 parent_stable_id: Some(StableId("a".into())),
+                context: None,
                 local_path_is_lossy: false,
             }),
         )
@@ -680,7 +693,21 @@ async fn typed_leaf_requires_complete_unique_ancestors() {
         .read_directory_object(&survivor[0].object_ref, true, None, &guidance)
         .await
         .unwrap();
-    assert_eq!(route_leaf().unwrap().key, children[0].object_ref.key);
+    let leaf = route_leaf().unwrap();
+    assert_eq!(leaf.key, children[0].object_ref.key);
+    assert_eq!(
+        leaf.context.as_ref().and_then(ObjectContext::downcast_ref),
+        Some(&"b-child"),
+    );
+    let absent = runtime
+        .remote_directory_target(root.join("same/absent").to_str().unwrap())
+        .unwrap();
+    // The adapter observed the listed parent's context but didn't attach one to this child.
+    assert_eq!(
+        absent.parent_stable_id.as_ref(),
+        Some(&survivor[0].object_ref.key.stable_id)
+    );
+    assert!(absent.context.is_none());
 }
 
 #[tokio::test]
@@ -963,6 +990,7 @@ async fn duplicate_rename_preserves_sibling_binding_and_catalog() {
     let root_id = StableId("root".into());
 
     let relative_object = |stable_id: &str, relative: &str, parent: Option<&str>| ObjectRef {
+        context: None,
         local_path_is_lossy: false,
         key: ObjectKey {
             backend_id: backend_id.clone(),
@@ -1137,6 +1165,7 @@ async fn duplicate_mutation_with_unknown_ancestry_fails_closed() {
     let root_id = StableId("root".into());
 
     let relative_object = |stable_id: &str, relative: &str, parent: Option<&str>| ObjectRef {
+        context: None,
         local_path_is_lossy: false,
         key: ObjectKey {
             backend_id: backend_id.clone(),
@@ -1202,6 +1231,7 @@ fn seed_move_cache(runtime: &AppRuntime, resolved: &ResolvedBackend) -> ObjectRe
     let backend = &resolved.backend_id;
     let objects = MOVE_CACHE_PATHS.map(|(id, relative, parent)| {
         let mut object = ObjectRef {
+            context: None,
             local_path_is_lossy: false,
             key: ObjectKey {
                 backend_id: backend.clone(),

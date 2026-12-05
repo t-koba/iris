@@ -846,7 +846,10 @@ impl AppRuntime {
                     .map_err(|error| error.to_string())?;
                 for listed_entry in page.entries {
                     let mut entry = ListEntry::from_listed_entry(listed_entry);
-                    self.remember_remote_object(&entry.object_ref, &entry.object_ref.display_path);
+                    self.remember_listed_remote_object(
+                        &entry.object_ref,
+                        &entry.object_ref.display_path,
+                    );
                     entry.object_ref.display_path = self.absolute_display_path(
                         &resolved.backend_id,
                         &entry.object_ref.display_path,
@@ -922,6 +925,7 @@ pub(crate) async fn local_list_entry(
                 })
             };
             let object_ref = ObjectRef {
+                context: None,
                 local_path_is_lossy: full_path.to_str().is_none(),
                 key: ObjectKey {
                     backend_id: backend_id.clone(),
@@ -947,6 +951,7 @@ pub(crate) async fn local_list_entry(
                 is_inaccessible: true,
                 ..ListEntry::new(
                     ObjectRef {
+                        context: None,
                         local_path_is_lossy: full_path.to_str().is_none(),
                         key: ObjectKey {
                             backend_id: backend_id.clone(),
@@ -1105,6 +1110,7 @@ mod tests {
         symlink(&missing_target, &dst_path).expect("create dangling symlink");
 
         let source = ObjectRef {
+            context: None,
             local_path_is_lossy: false,
             key: ObjectKey {
                 backend_id: BackendId("local".to_string()),
@@ -1148,6 +1154,7 @@ mod tests {
         fs::write(&dst_path, b"existing").expect("write destination");
 
         let source = ObjectRef {
+            context: None,
             local_path_is_lossy: false,
             key: ObjectKey {
                 backend_id: BackendId("local".to_string()),
@@ -1206,6 +1213,7 @@ mod tests {
             "/__iris_remote__/google-drive:0123456789abcdef0123456789abcdef/Folder/Sales%2FEMEA"
                 .to_string();
         let drive_ref = ObjectRef {
+            context: None,
             local_path_is_lossy: false,
             key: ObjectKey {
                 backend_id: drive_backend.clone(),
@@ -1231,6 +1239,7 @@ mod tests {
             .is_err());
         // A missing final component must fail closed instead of falling back to "unknown".
         let missing = ObjectRef {
+            context: None,
             local_path_is_lossy: false,
             key: ObjectKey {
                 backend_id: drive_backend,

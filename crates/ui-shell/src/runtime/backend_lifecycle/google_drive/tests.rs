@@ -1619,6 +1619,7 @@ async fn undo_drive_folder_does_not_trash_a_child_added_after_the_empty_probe() 
         },
         parent_stable_id: Some(StableId("canonical-root".into())),
         display_path: format!("{}/folder", drive.root),
+        context: None,
         local_path_is_lossy: false,
     };
     let metadata = json!({
@@ -1856,7 +1857,7 @@ async fn exact_drive_rename_move_and_replay_preserve_the_alias_id_and_encoded_na
         url.query_pairs_mut()
             .append_pair(
                 "fields",
-                "id,name,mimeType,parents,driveId,trashed,shortcutDetails(targetMimeType)",
+                "id,name,mimeType,parents,driveId,trashed,resourceKey,shortcutDetails(targetMimeType,targetResourceKey)",
             )
             .append_pair("supportsAllDrives", "true");
         if let Some(old_parent) = old_parent {
@@ -2047,6 +2048,7 @@ impl DriveRelayFixture {
                     .join("source.bin")
                     .to_string_lossy()
                     .into_owned(),
+                context: None,
                 local_path_is_lossy: false,
             },
             destination_path: self.download_path().to_string_lossy().into_owned(),
@@ -2115,7 +2117,7 @@ impl DriveRelayFixture {
 
     async fn download_patch_response(&self, trashed: bool, response: &serde_json::Value) {
         // Pin the whole query: compensation must never add or remove a parent.
-        let fields = "id,name,mimeType,parents,size,driveId,trashed,explicitlyTrashed,headRevisionId,version";
+        let fields = "id,name,mimeType,parents,size,driveId,trashed,explicitlyTrashed,headRevisionId,version,resourceKey";
         let route = format!(
             "{DRIVE_LOCAL_SOURCE}?fields={}&supportsAllDrives=true",
             fields.replace(',', "%2C")
@@ -2590,4 +2592,48 @@ async fn drive_to_local_move_rejects_shortcut_and_nonlocal_route_before_copy() {
     assert!(result.is_err());
     assert!(!f.download_path().exists());
     assert!(receipts.is_empty());
+}
+
+#[tokio::test]
+async fn drive_path_routing_keeps_live_resource_context_until_listing_replaces_it() {
+    use serde_json::json;
+    let drive = DriveRelayFixture::new().await;
+    let runtime = &drive.runtime;
+    let guidance = runtime.backend_error_guidance();
+    let path = Path::new(&drive.destination);
+    let resolved = runtime.resolve_backend(path);
+    let mut file = DriveRelayFixture::file_metadata(1);
+    file["resourceKey"] = json!("synthetic-ui-resource-key");
+    let (drive, guidance) = (&drive, &guidance);
+    let list = |file| async move {
+        let body = json!({"files": [file]}).to_string();
+        let (entries, ()) = tokio::join!(
+            runtime.read_directory_entries(&drive.root, true, None, guidance),
+            drive.get(DRIVE_FILES, &body),
+        );
+        entries.unwrap()
+    };
+    tokio::time::timeout(StdDuration::from_secs(5), async {
+        let entries = list(file.clone()).await;
+        let listed = &entries[0].object_ref;
+        let routed = runtime.object_ref_for_path(path, &resolved).unwrap();
+        assert_eq!(routed.key, listed.key);
+        assert!(routed.context.is_some());
+        assert!(!format!("{routed:?} {:?}", routed.context).contains("synthetic-ui-resource-key"));
+
+        let renamed = resolved
+            .adapter
+            .rename_destination(&routed, "renamed.bin")
+            .unwrap()
+            .unwrap();
+        assert!(renamed.context.is_some());
+
+        file.as_object_mut().unwrap().remove("resourceKey");
+        list(file).await;
+        let routed = runtime.object_ref_for_path(path, &resolved).unwrap();
+        assert_eq!(routed.key, listed.key);
+        assert!(routed.context.is_none());
+    })
+    .await
+    .unwrap();
 }

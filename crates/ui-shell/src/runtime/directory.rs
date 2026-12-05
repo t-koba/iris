@@ -63,6 +63,7 @@ impl AppRuntime {
             .filter(|entry| path_prefix.is_none_or(|prefix| entry.display_path.starts_with(prefix)))
             .map(|entry| iris_core_domain::types::list::ListEntry {
                 object_ref: ObjectRef {
+                    context: None,
                     local_path_is_lossy: entry.local_path_is_lossy,
                     key: ObjectKey {
                         backend_id: backend_id.clone(),
@@ -403,6 +404,7 @@ impl AppRuntime {
                         },
                         display_path: self.absolute_display_path(&backend_id, &relative),
                         parent_stable_id,
+                        context: None,
                         local_path_is_lossy: false,
                     });
                 }
@@ -514,6 +516,7 @@ impl AppRuntime {
             },
             parent_stable_id: None,
             display_path: self.absolute_display_path(&backend_id, ""),
+            context: None,
             local_path_is_lossy: false,
         };
         for prefix in relative
@@ -540,7 +543,9 @@ impl AppRuntime {
             let child = paths
                 .unique_child(prefix, parent)?
                 .ok_or_else(|| format!("Remote path not found: {prefix}"))?;
-            dir.parent_stable_id = Some(std::mem::replace(&mut dir.key.stable_id, child.clone()));
+            dir.parent_stable_id =
+                Some(std::mem::replace(&mut dir.key.stable_id, child.id.clone()));
+            dir.context = child.context.cloned();
             dir.display_path = self.absolute_display_path(&backend_id, prefix);
         }
         if !relative.is_empty() {
@@ -558,6 +563,7 @@ impl AppRuntime {
             {
                 return Err(format!("Remote path changed while opening: {relative}"));
             }
+            dir.context = matched.context.cloned();
         }
         dir.display_path = path.to_owned();
         Ok(dir)
@@ -640,7 +646,10 @@ impl AppRuntime {
                         entry.object_ref.key.stable_id.clone(),
                     ));
                 }
-                self.remember_remote_object(&entry.object_ref, &entry.object_ref.display_path);
+                self.remember_listed_remote_object(
+                    &entry.object_ref,
+                    &entry.object_ref.display_path,
+                );
                 entry.object_ref.display_path = full_path.clone();
                 if !entry.metadata_pending() {
                     metadata_page.push(CachedObject {
@@ -1420,6 +1429,7 @@ mod tests {
         let parent_stable_id = runtime.stable_id_for_path(temp.path());
         let entry = iris_core_domain::types::list::ListEntry {
             object_ref: ObjectRef {
+                context: None,
                 local_path_is_lossy: false,
                 key: ObjectKey {
                     backend_id: backend_id.clone(),
@@ -1481,6 +1491,7 @@ mod tests {
         let parent_stable_id = runtime.stable_id_for_path(temp.path());
         let entry = |name: &str, stable_id: &str| iris_core_domain::types::list::ListEntry {
             object_ref: ObjectRef {
+                context: None,
                 local_path_is_lossy: false,
                 key: ObjectKey {
                     backend_id: backend_id.clone(),
@@ -1596,6 +1607,7 @@ mod tests {
             },
             parent_stable_id: Some(StableId("root".to_string())),
             display_path: "/Drive/Folder".to_string(),
+            context: None,
             local_path_is_lossy: false,
         };
         let child = CachedDirectoryEntry {
@@ -1645,6 +1657,7 @@ mod tests {
             },
             parent_stable_id: Some(StableId("root".to_string())),
             display_path: "/Drive/Empty".to_string(),
+            context: None,
             local_path_is_lossy: false,
         };
         let generation = runtime
@@ -1764,6 +1777,7 @@ mod tests {
             },
             parent_stable_id: Some(StableId("root".to_string())),
             display_path: "/Drive/Alias".to_string(),
+            context: None,
             local_path_is_lossy: false,
         };
         assert!(runtime.drive_directory_needs_revalidation(&alias_object));
@@ -1818,6 +1832,7 @@ mod tests {
             },
             parent_stable_id: Some(StableId("root".to_string())),
             display_path: "/Drive/Folder".to_string(),
+            context: None,
             local_path_is_lossy: false,
         };
         assert!(!runtime.drive_directory_needs_revalidation(&physical_object));

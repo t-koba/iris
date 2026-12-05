@@ -88,6 +88,7 @@ impl OneDriveAdapter {
             },
             parent_stable_id,
             display_path,
+            context: None,
             local_path_is_lossy: false,
         }
     }
@@ -570,7 +571,7 @@ fn child_path(parent: &str, name: &str) -> String {
 
 fn conflict(object: &ObjectRef) -> BackendError {
     BackendError::Conflict {
-        object: object.clone(),
+        object: Box::new(object.clone()),
     }
 }
 
@@ -594,10 +595,10 @@ fn object_error(error: GraphError, object: &ObjectRef, operation: &'static str) 
             conflict(object)
         }
         GraphError::Status(StatusCode::NOT_FOUND | StatusCode::GONE) => BackendError::NotFound {
-            object: object.clone(),
+            object: Box::new(object.clone()),
         },
         GraphError::Status(StatusCode::FORBIDDEN) => BackendError::PermissionDenied {
-            object: object.clone(),
+            object: Box::new(object.clone()),
             operation,
         },
         _ => error.into(),

@@ -57,6 +57,7 @@ impl MemoryBackend {
 
     fn object_ref(&self, path: &str) -> ObjectRef {
         ObjectRef {
+            context: None,
             local_path_is_lossy: false,
             key: ObjectKey {
                 backend_id: self.backend_id.clone(),
@@ -120,7 +121,7 @@ impl BackendAdapter for MemoryBackend {
             .get(&object.display_path)
             .cloned()
             .ok_or_else(|| BackendError::NotFound {
-                object: object.clone(),
+                object: Box::new(object.clone()),
             })?;
         let payload = match range {
             Some(ByteRange { offset, length }) => {

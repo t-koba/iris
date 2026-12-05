@@ -231,7 +231,7 @@ impl BackendAdapter for MemoryDrive {
         }
         if !is_dir && !is_source && !is_target && created.is_none() {
             return Err(BackendError::NotFound {
-                object: object.clone(),
+                object: Box::new(object.clone()),
             });
         }
         let size = if is_dir {
@@ -279,7 +279,7 @@ impl BackendAdapter for MemoryDrive {
             .map(|file| file.bytes.clone());
         if !is_source && !is_target && other.is_none() {
             return Err(BackendError::NotFound {
-                object: object.clone(),
+                object: Box::new(object.clone()),
             });
         }
         if is_source && drive.mutate_target_after_source_read {
@@ -382,7 +382,7 @@ impl BackendAdapter for MemoryDrive {
                     return Ok(file.object.key.stable_id.clone());
                 }
                 return Err(BackendError::NotFound {
-                    object: object.clone(),
+                    object: Box::new(object.clone()),
                 });
             }
         };
@@ -421,7 +421,7 @@ impl BackendAdapter for MemoryDrive {
                     });
                 }
                 return Err(BackendError::Conflict {
-                    object: target.clone(),
+                    object: Box::new(target.clone()),
                 });
             }
             drive.writes += 1;
@@ -465,6 +465,7 @@ impl BackendAdapter for MemoryDrive {
                 },
                 parent_stable_id: target.parent_stable_id.clone(),
                 display_path: target.display_path.clone(),
+                context: None,
                 local_path_is_lossy: false,
             };
             let id = (!matches!(drive.write_fault, WriteFault::CreateWithoutId))
@@ -543,6 +544,7 @@ impl BackendAdapter for MemoryDrive {
             },
             parent_stable_id: Some(parent.key.stable_id.clone()),
             display_path: name.into(),
+            context: None,
             local_path_is_lossy: false,
         };
         assert!(lock(&self.0)
@@ -578,7 +580,7 @@ impl BackendAdapter for MemoryDrive {
         let mut drive = lock(&self.0);
         if drive.conditional_trash.as_ref().unwrap().etag != Some(expected) {
             return Err(BackendError::Conflict {
-                object: object.clone(),
+                object: Box::new(object.clone()),
             });
         }
         if let Some(index) = drive
@@ -634,7 +636,7 @@ impl BackendAdapter for MemoryDrive {
                 });
             }
             return Err(BackendError::NotFound {
-                object: object.clone(),
+                object: Box::new(object.clone()),
             });
         }
         let (ticket, after_commit) = {
@@ -675,7 +677,7 @@ impl BackendAdapter for MemoryDrive {
             }
             if !drive.source_exists || object.key.stable_id != drive.source.object.key.stable_id {
                 return Err(BackendError::NotFound {
-                    object: object.clone(),
+                    object: Box::new(object.clone()),
                 });
             }
             if drive.delete_fault {
@@ -728,7 +730,7 @@ impl BackendAdapter for MemoryDrive {
         let mut drive = lock(&self.0);
         let Some(folder) = drive.source_directory.as_ref() else {
             return Err(BackendError::NotFound {
-                object: src.clone(),
+                object: Box::new(src.clone()),
             });
         };
         if folder.key != src.key
@@ -737,7 +739,7 @@ impl BackendAdapter for MemoryDrive {
                 .is_some_and(|name| name != src.display_path.rsplit('/').next().unwrap_or_default())
         {
             return Err(BackendError::Conflict {
-                object: src.clone(),
+                object: Box::new(src.clone()),
             });
         }
         let old_name = src
@@ -854,6 +856,7 @@ impl Fixture {
                 },
                 parent_stable_id: Some(root_id.clone()),
                 display_path: name.into(),
+                context: None,
                 local_path_is_lossy: false,
             },
             bytes: bytes.to_vec(),
@@ -1034,6 +1037,7 @@ impl Fixture {
                     },
                     parent_stable_id: Some(directory.key.stable_id.clone()),
                     display_path: format!("test-source/{name}"),
+                    context: None,
                     local_path_is_lossy: false,
                 },
                 bytes: bytes.to_vec(),

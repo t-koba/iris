@@ -72,6 +72,7 @@ fn replay_drive_folder(op: UndoableOp, undo: bool) -> Task<Message> {
         key: key.clone(),
         parent_stable_id: parent.clone(),
         display_path: item.destination_path.to_string_lossy().into_owned(),
+        context: None,
         local_path_is_lossy: false,
     };
     let guidance = app_runtime().backend_error_guidance();
@@ -512,6 +513,7 @@ fn redo_transfer_items(op: &UndoableOp) -> Vec<PendingFileItem> {
 
 fn pending_object_ref(path: &Path) -> ObjectRef {
     ObjectRef {
+        context: None,
         local_path_is_lossy: path.to_str().is_none(),
         key: iris_core_domain::types::object::ObjectKey {
             backend_id: app_runtime().backend_id_for_path(path),

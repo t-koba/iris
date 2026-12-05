@@ -423,6 +423,7 @@ mod tests {
                 },
                 parent_stable_id: None,
                 display_path: "README".into(),
+                context: None,
                 local_path_is_lossy: false,
             },
             PreviewLoadMode {

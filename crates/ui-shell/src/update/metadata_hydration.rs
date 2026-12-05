@@ -189,6 +189,7 @@ mod tests {
             metadata_level: level,
             ..ListEntry::new(
                 ObjectRef {
+                    context: None,
                     local_path_is_lossy: false,
                     key: ObjectKey {
                         backend_id: BackendId("local".to_string()),

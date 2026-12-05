@@ -232,6 +232,7 @@ impl PCloudAdapter {
         };
 
         Ok(ObjectRef {
+            context: None,
             local_path_is_lossy: false,
             key: ObjectKey {
                 backend_id: self.backend_id.clone(),
@@ -344,7 +345,8 @@ impl PCloudAdapter {
                     format!("{}/{}", parent_path, requested_name)
                 };
                 Err(BackendError::Conflict {
-                    object: ObjectRef {
+                    object: Box::new(ObjectRef {
+                        context: None,
                         local_path_is_lossy: false,
                         key: ObjectKey {
                             backend_id: self.backend_id.clone(),
@@ -352,7 +354,7 @@ impl PCloudAdapter {
                         },
                         parent_stable_id: dst.parent_stable_id.clone(),
                         display_path: conflict_path,
-                    },
+                    }),
                 })
             }
         }
@@ -1062,6 +1064,7 @@ mod tests {
             format!("http://{address}"),
         );
         let directory = ObjectRef {
+            context: None,
             local_path_is_lossy: false,
             key: ObjectKey {
                 backend_id,

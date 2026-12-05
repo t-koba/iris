@@ -110,6 +110,7 @@ impl AppRuntime {
             let relative_path = self.relative_display_path(path, resolved)?;
             if relative_path.is_empty() {
                 return Ok(ObjectRef {
+                    context: None,
                     local_path_is_lossy: false,
                     key: ObjectKey {
                         backend_id: resolved.backend_id.clone(),
@@ -123,7 +124,7 @@ impl AppRuntime {
             let (parent_relative, name) = relative_path
                 .rsplit_once('/')
                 .unwrap_or(("", &relative_path));
-            let (known_stable_id, parent_stable_id, grandparent_id) = {
+            let (known_stable_id, parent_stable_id, grandparent_id, context, parent_context) = {
                 let known = self
                     .known_remote_paths
                     .lock()
@@ -136,12 +137,15 @@ impl AppRuntime {
                     matched.id.cloned(),
                     matched.parent.clone(),
                     matched.grandparent.cloned(),
+                    matched.context.cloned(),
+                    matched.parent_context.cloned(),
                 )
             };
             // Only construct an uncached final name after proving its exact parent chain
             // and absence from that parent's complete listing (e.g. a new upload target).
             if known_stable_id.is_none() {
                 let parent = ObjectRef {
+                    context: parent_context,
                     local_path_is_lossy: false,
                     key: ObjectKey {
                         backend_id: resolved.backend_id.clone(),
@@ -150,9 +154,13 @@ impl AppRuntime {
                     parent_stable_id: grandparent_id,
                     display_path: parent_relative.to_owned(),
                 };
+                let name = resolved
+                    .adapter
+                    .decode_path_component(name)
+                    .map_err(|error| error.to_string())?;
                 let mut object = resolved
                     .adapter
-                    .object_ref_for_child(&parent, name)
+                    .object_ref_for_child(&parent, &name)
                     .map_err(|error| error.to_string())?;
                 let from_exact_parent = object.is_some();
                 if object.is_none() {
@@ -194,6 +202,7 @@ impl AppRuntime {
                 ))
             });
             return Ok(ObjectRef {
+                context,
                 local_path_is_lossy: false,
                 key: ObjectKey {
                     backend_id: resolved.backend_id.clone(),
@@ -212,6 +221,7 @@ impl AppRuntime {
             .and_then(|_| get_local_stable_id(path).ok())
             .unwrap_or_else(|| StableId(format!("pending:{}", path.to_string_lossy())));
         Ok(ObjectRef {
+            context: None,
             local_path_is_lossy: path.to_str().is_none(),
             key: ObjectKey {
                 backend_id: resolved.backend_id.clone(),

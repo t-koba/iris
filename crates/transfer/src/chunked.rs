@@ -467,7 +467,7 @@ async fn load_bound_multipart_upload(
             .0
     {
         return Err(BackendError::Conflict {
-            object: dst.clone(),
+            object: Box::new(dst.clone()),
         });
     }
     if upload.cleanup_pending {
@@ -483,7 +483,7 @@ async fn load_bound_multipart_upload(
         )
         .await?;
         return Err(BackendError::Conflict {
-            object: dst.clone(),
+            object: Box::new(dst.clone()),
         });
     }
     Ok(Some(upload))
@@ -628,6 +628,7 @@ fn multipart_session_from_persisted(upload: &PersistedMultipartUpload) -> Multip
     MultipartUploadSession {
         upload_id: upload.upload_id.clone(),
         destination: ObjectRef {
+            context: None,
             local_path_is_lossy: false,
             key: ObjectKey {
                 backend_id: BackendId(upload.destination_backend.clone()),

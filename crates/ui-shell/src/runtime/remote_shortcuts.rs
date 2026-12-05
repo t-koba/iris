@@ -529,6 +529,7 @@ mod tests {
 
     fn object_ref(display_path: &Path) -> ObjectRef {
         ObjectRef {
+            context: None,
             local_path_is_lossy: false,
             key: ObjectKey {
                 backend_id: BackendId("local".into()),

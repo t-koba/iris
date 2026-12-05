@@ -1408,6 +1408,7 @@ mod tests {
                     },
                     parent_stable_id: Some(StableId(parent.into())),
                     display_path: path.into(),
+                    context: None,
                     local_path_is_lossy: false,
                 },
                 name: name.into(),

@@ -573,6 +573,7 @@ mod tests {
             },
             parent_stable_id: None,
             display_path: path.to_str().unwrap().into(),
+            context: None,
             local_path_is_lossy: false,
         };
         // Exercise the remote metadata path with a local adapter, without a server.
@@ -628,6 +629,7 @@ mod tests {
     #[test]
     fn encrypted_session_key_tracks_source_changes() {
         let object = ObjectRef {
+            context: None,
             local_path_is_lossy: false,
             key: ObjectKey {
                 backend_id: BackendId("local".to_string()),

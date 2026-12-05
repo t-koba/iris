@@ -139,6 +139,7 @@ fn object(id: &str) -> ObjectRef {
         },
         display_path: "display only".into(),
         parent_stable_id: None,
+        context: None,
         local_path_is_lossy: false,
     }
 }

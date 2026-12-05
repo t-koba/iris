@@ -1,6 +1,6 @@
 //! Google Drive API v3 transport and adapter, with a separate desktop OAuth helper.
 //! The client takes a fixed access token or asks a caller-supplied provider for one on each
-//! request. It does not manage token refresh or send resource keys. File listing uses Drive's
+//! request. It does not manage token refresh. File listing uses Drive's
 //! default corpus unless a Shared Drive is selected.
 
 mod adapter;
@@ -22,17 +22,17 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 const FILES_URL: &str = "https://www.googleapis.com/drive/v3/files";
 const LIST_FIELDS: &str =
-    "id,name,mimeType,size,modifiedTime,driveId,shortcutDetails(targetMimeType)";
+    "id,name,mimeType,size,modifiedTime,driveId,resourceKey,shortcutDetails(targetMimeType,targetResourceKey)";
 const FILE_FIELDS: &str =
-    "id,name,mimeType,parents,size,modifiedTime,driveId,trashed,capabilities(canDownload),shortcutDetails(targetId)";
+    "id,name,mimeType,parents,size,modifiedTime,driveId,trashed,capabilities(canDownload),resourceKey,shortcutDetails(targetId,targetResourceKey)";
 const SUPPORTS_ALL_DRIVES: (&str, &str) = ("supportsAllDrives", "true");
 const MOVE_FIELDS: &str =
-    "id,name,mimeType,parents,driveId,trashed,shortcutDetails(targetMimeType)";
+    "id,name,mimeType,parents,driveId,trashed,resourceKey,shortcutDetails(targetMimeType,targetResourceKey)";
 const MOVE_METADATA_FIELDS: &str =
-    "id,name,mimeType,parents,driveId,trashed,shortcutDetails(targetMimeType,targetId)";
+    "id,name,mimeType,parents,driveId,trashed,resourceKey,shortcutDetails(targetMimeType,targetId,targetResourceKey)";
 const MOVE_SOURCE_FIELDS: &str =
-    "id,name,mimeType,parents,size,driveId,trashed,explicitlyTrashed,headRevisionId,version";
-const WRITE_FIELDS: &str = "id,name,mimeType,size,parents,trashed";
+    "id,name,mimeType,parents,size,driveId,trashed,explicitlyTrashed,headRevisionId,version,resourceKey";
+const WRITE_FIELDS: &str = "id,name,mimeType,size,parents,trashed,resourceKey";
 const FOLDER_MIME_TYPE: &str = "application/vnd.google-apps.folder";
 const SHORTCUT_MIME_TYPE: &str = "application/vnd.google-apps.shortcut";
 const NATIVE_MIME_PREFIX: &str = "application/vnd.google-apps.";
@@ -94,6 +94,7 @@ pub struct DriveFile {
     pub size: Option<String>,
     pub modified_time: Option<String>,
     pub drive_id: Option<String>,
+    resource_key: Option<String>,
     capabilities: Option<DriveFileCapabilities>,
     shortcut_details: Option<DriveShortcutDetails>,
     parents: Option<Vec<String>>,
@@ -112,6 +113,7 @@ struct MoveSourceMetadata {
     size: Option<String>,
     drive_id: Option<String>,
     head_revision_id: Option<String>,
+    resource_key: Option<String>,
     version: String,
     trashed: bool,
     explicitly_trashed: bool,
@@ -121,6 +123,7 @@ struct MoveSourceMetadata {
 #[serde(rename_all = "camelCase")]
 struct DriveShortcutDetails {
     target_id: Option<String>,
+    target_resource_key: Option<String>,
     target_mime_type: Option<String>,
 }
 
@@ -147,6 +150,7 @@ pub enum DriveError {
     InvalidToken,
     TokenUnavailable,
     InvalidFileId,
+    InvalidResourceKey,
     Timeout,
     Transport,
     Status(StatusCode),
@@ -179,6 +183,7 @@ impl fmt::Display for DriveError {
             Self::InvalidToken => "invalid Google Drive access token",
             Self::TokenUnavailable => "could not obtain a Google Drive access token",
             Self::InvalidFileId => "invalid Google Drive file ID",
+            Self::InvalidResourceKey => "invalid Google Drive resource-key entry",
             Self::Timeout => "Google Drive request timed out",
             Self::Transport => "Google Drive transport failed",
             Self::Status(status) => {
@@ -281,6 +286,68 @@ fn validate_file_id(file_id: &str) -> Result<(), DriveError> {
     }
 }
 
+// A key only addresses the ID it was supplied for. No Debug implementation.
+#[derive(Clone, Copy)]
+struct FileAccess<'a> {
+    id: &'a str,
+    key: Option<&'a str>,
+}
+
+impl<'a> FileAccess<'a> {
+    fn unkeyed(id: &'a str) -> Self {
+        Self { id, key: None }
+    }
+}
+
+impl DriveFile {
+    fn access(&self) -> FileAccess<'_> {
+        FileAccess {
+            id: &self.id,
+            key: self.resource_key.as_deref(),
+        }
+    }
+}
+
+const RESOURCE_KEYS_HEADER: &str = "x-goog-drive-resource-keys";
+
+fn with_resource_keys<'a>(
+    request: RequestBuilder,
+    files: impl IntoIterator<Item = FileAccess<'a>>,
+) -> Result<RequestBuilder, DriveError> {
+    let valid = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !matches!(b, b'/' | b','))
+    };
+    let mut entries: Vec<(&str, &str)> = Vec::new();
+    for FileAccess { id, key } in files {
+        let Some(key) = key else { continue };
+        validate_file_id(id)?;
+        if !valid(id) || !valid(key) {
+            return Err(DriveError::InvalidResourceKey);
+        }
+        if let Some((_, previous)) = entries.iter().find(|(existing, _)| *existing == id) {
+            if *previous != key {
+                return Err(DriveError::InvalidResourceKey);
+            }
+            continue;
+        }
+        entries.push((id, key));
+    }
+    if entries.is_empty() {
+        return Ok(request);
+    }
+    let value = entries
+        .into_iter()
+        .map(|(id, key)| format!("{id}/{key}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut value = HeaderValue::from_str(&value).map_err(|_| DriveError::InvalidResourceKey)?;
+    value.set_sensitive(true);
+    Ok(request.header(RESOURCE_KEYS_HEADER, value))
+}
+
 impl DriveClient {
     pub fn new(access_token: &str) -> Result<Self, DriveError> {
         Self::with_limits(access_token, DriveLimits::default())
@@ -375,7 +442,18 @@ impl DriveClient {
         page_token: Option<&str>,
         drive_id: Option<&str>,
     ) -> Result<DriveFilePage, DriveError> {
-        self.list_files_with_fields(query, page_token, drive_id, LIST_FIELDS)
+        self.list_files_with_fields(query, page_token, drive_id, LIST_FIELDS, None)
+            .await
+    }
+
+    async fn list_children(
+        &self,
+        query: &str,
+        page_token: Option<&str>,
+        drive_id: Option<&str>,
+        parent: FileAccess<'_>,
+    ) -> Result<DriveFilePage, DriveError> {
+        self.list_files_with_fields(Some(query), page_token, drive_id, LIST_FIELDS, Some(parent))
             .await
     }
 
@@ -385,6 +463,7 @@ impl DriveClient {
         page_token: Option<&str>,
         drive_id: Option<&str>,
         file_fields: &str,
+        parent: Option<FileAccess<'_>>,
     ) -> Result<DriveFilePage, DriveError> {
         let fields = format!("nextPageToken,incompleteSearch,files({file_fields})");
         let mut request = self
@@ -406,50 +485,62 @@ impl DriveClient {
                 ("includeItemsFromAllDrives", "true"),
             ]);
         }
-        self.json(request).await
+        self.json(with_resource_keys(request, parent)?).await
     }
 
     pub async fn metadata(&self, file_id: &str) -> Result<DriveFile, DriveError> {
-        let url = self.file_url(file_id, false)?;
-        self.json(
-            self.http
-                .get(url)
-                .query(&[("fields", FILE_FIELDS), SUPPORTS_ALL_DRIVES]),
-        )
-        .await
+        self.file_metadata(FileAccess::unkeyed(file_id), FILE_FIELDS)
+            .await
     }
 
-    async fn move_metadata(&self, file_id: &str) -> Result<DriveFile, DriveError> {
-        self.json(
-            self.http
-                .get(self.file_url(file_id, false)?)
-                .query(&[("fields", MOVE_METADATA_FIELDS), SUPPORTS_ALL_DRIVES]),
-        )
-        .await
+    async fn file_metadata<T: DeserializeOwned>(
+        &self,
+        file: FileAccess<'_>,
+        fields: &str,
+    ) -> Result<T, DriveError> {
+        let request = self
+            .http
+            .get(self.file_url(file.id, false)?)
+            .query(&[("fields", fields), SUPPORTS_ALL_DRIVES]);
+        self.json(with_resource_keys(request, [file])?).await
     }
 
     async fn update_location(
         &self,
-        file_id: &str,
+        file: FileAccess<'_>,
         name: Option<&str>,
-        parents: Option<(&str, &str)>,
+        old: FileAccess<'_>,
+        new: FileAccess<'_>,
     ) -> Result<DriveFile, DriveError> {
-        let (remove, add) = parents.map_or((None, None), |(old, new)| (Some(old), Some(new)));
         let body = name.map_or_else(
             || serde_json::json!({}),
             |name| serde_json::json!({"name": name}),
         );
-        self.update_file(file_id, MOVE_FIELDS, body, add, remove)
-            .await
+        let changed = old.id != new.id;
+        let keys = [
+            Some(file),
+            (changed || new.key.is_none()).then_some(old),
+            (changed || new.key.is_some()).then_some(new),
+        ];
+        self.update_file(
+            file.id,
+            MOVE_FIELDS,
+            body,
+            changed.then_some(new.id),
+            changed.then_some(old.id),
+            keys.into_iter().flatten(),
+        )
+        .await
     }
 
-    async fn update_file<T: DeserializeOwned>(
+    async fn update_file<'a, T: DeserializeOwned>(
         &self,
         id: &str,
         fields: &str,
         body: serde_json::Value,
         add_parent: Option<&str>,
         remove_parent: Option<&str>,
+        keys: impl IntoIterator<Item = FileAccess<'a>>,
     ) -> Result<T, DriveError> {
         let mut request = self
             .http
@@ -461,71 +552,64 @@ impl DriveClient {
         if let Some(parent) = remove_parent {
             request = request.query(&[("removeParents", parent)]);
         }
-        self.json(request.json(&body)).await
+        self.json(with_resource_keys(request.json(&body), keys)?)
+            .await
     }
 
     /// Moves one exact file ID to Drive's reversible trash; this never permanently deletes.
     pub async fn trash_file(&self, file_id: &str) -> Result<(), DriveError> {
-        let file: DriveFile = self
+        self.trash(FileAccess::unkeyed(file_id), None).await
+    }
+
+    async fn trash(
+        &self,
+        file: FileAccess<'_>,
+        parent: Option<FileAccess<'_>>,
+    ) -> Result<(), DriveError> {
+        let updated: DriveFile = self
             .update_file(
-                file_id,
+                file.id,
                 WRITE_FIELDS,
                 serde_json::json!({"trashed": true}),
                 None,
                 None,
+                std::iter::once(file).chain(parent),
             )
             .await?;
-        if file.id != file_id || !file.trashed {
+        if updated.id != file.id || !updated.trashed {
             return Err(DriveError::Client);
         }
         Ok(())
     }
 
-    async fn move_source_metadata(&self, id: &str) -> Result<MoveSourceMetadata, DriveError> {
-        self.json(
-            self.http
-                .get(self.file_url(id, false)?)
-                .query(&[("fields", MOVE_SOURCE_FIELDS), SUPPORTS_ALL_DRIVES]),
-        )
-        .await
-    }
-
     async fn set_move_source_trash(
         &self,
-        id: &str,
+        file: FileAccess<'_>,
         trashed: bool,
-        add_parent: Option<&str>,
+        parent: FileAccess<'_>,
+        reattach: bool,
     ) -> Result<MoveSourceMetadata, DriveError> {
         self.update_file(
-            id,
+            file.id,
             MOVE_SOURCE_FIELDS,
             serde_json::json!({"trashed": trashed}),
-            add_parent,
+            reattach.then_some(parent.id),
             None,
+            [file, parent],
         )
         .await
     }
 
-    async fn write_metadata(&self, file_id: &str) -> Result<DriveFile, DriveError> {
-        let url = self.file_url(file_id, false)?;
-        self.json(
-            self.http
-                .get(url)
-                .query(&[("fields", WRITE_FIELDS), SUPPORTS_ALL_DRIVES]),
-        )
-        .await
-    }
-
-    async fn create_folder(&self, parent: &str, name: &str) -> Result<DriveFile, DriveError> {
-        self.json(
-            self.http
-                .post(self.files_url.clone())
-                .query(&[("fields", WRITE_FIELDS), SUPPORTS_ALL_DRIVES])
-                .json(
-                    &serde_json::json!({"name": name, "parents": [parent], "mimeType": FOLDER_MIME_TYPE}),
-                ),
-        )
-        .await
+    async fn create_folder(
+        &self,
+        parent: FileAccess<'_>,
+        name: &str,
+    ) -> Result<DriveFile, DriveError> {
+        let request = self.http
+            .post(self.files_url.clone())
+            .query(&[("fields", WRITE_FIELDS), SUPPORTS_ALL_DRIVES])
+            .json(&serde_json::json!({"name": name, "parents": [parent.id], "mimeType": FOLDER_MIME_TYPE}));
+        self.json(with_resource_keys(request, [parent])?).await
     }
 
     // Keep one chunk in memory and never send the final chunk until EOF is verified.
@@ -533,9 +617,9 @@ impl DriveClient {
     // than skipping bytes or retrying a request that might already have committed.
     async fn upload(
         &self,
-        parent: &str,
+        parent: FileAccess<'_>,
         name: &str,
-        existing_id: Option<&str>,
+        existing: Option<FileAccess<'_>>,
         mut source: Pin<Box<dyn AsyncRead + Send>>,
         length: u64,
     ) -> Result<DriveFile, DriveError> {
@@ -547,7 +631,7 @@ impl DriveClient {
             .unwrap_or(mime_guess::mime::APPLICATION_OCTET_STREAM);
         let mut url = self.files_url.clone();
         url.set_path(UPLOAD_PATH);
-        let (method, metadata) = if let Some(id) = existing_id {
+        let (method, metadata) = if let Some(FileAccess { id, .. }) = existing {
             validate_file_id(id)?;
             url.path_segments_mut()
                 .map_err(|_| DriveError::Client)?
@@ -556,11 +640,11 @@ impl DriveClient {
         } else {
             (
                 Method::POST,
-                serde_json::json!({"name": name, "parents": [parent]}),
+                serde_json::json!({"name": name, "parents": [parent.id]}),
             )
         };
         let response = self
-            .send(
+            .send(with_resource_keys(
                 self.http
                     .request(method, url.clone())
                     .query(&[
@@ -571,7 +655,8 @@ impl DriveClient {
                     .header("X-Upload-Content-Type", mime.as_ref())
                     .header("X-Upload-Content-Length", length)
                     .json(&metadata),
-            )
+                existing.into_iter().chain([parent]),
+            )?)
             .await?;
         if !matches!(response.status(), StatusCode::OK | StatusCode::CREATED) {
             return Err(DriveError::Status(response.status()));
@@ -649,7 +734,14 @@ impl DriveClient {
 
     /// Downloads stored binary content (`files.get?alt=media`) and reports the media body length if known.
     pub async fn download(&self, file_id: &str) -> Result<(DriveStream, Option<u64>), DriveError> {
-        let response = self.send(self.media_request(file_id)?).await?;
+        self.download_file(FileAccess::unkeyed(file_id)).await
+    }
+
+    async fn download_file(
+        &self,
+        file: FileAccess<'_>,
+    ) -> Result<(DriveStream, Option<u64>), DriveError> {
+        let response = self.send(self.media_request(file)?).await?;
         let content_length = full_response_length(&response)?;
         Ok((response_stream(response), content_length))
     }
@@ -658,6 +750,15 @@ impl DriveClient {
     pub async fn download_range(
         &self,
         file_id: &str,
+        range: ByteRange,
+    ) -> Result<(DriveStream, ByteRange), DriveError> {
+        self.download_file_range(FileAccess::unkeyed(file_id), range)
+            .await
+    }
+
+    async fn download_file_range(
+        &self,
+        file: FileAccess<'_>,
         range: ByteRange,
     ) -> Result<(DriveStream, ByteRange), DriveError> {
         let start = range.offset;
@@ -676,7 +777,7 @@ impl DriveClient {
         };
         let response = self
             .send(
-                self.media_request(file_id)?
+                self.media_request(file)?
                     .header(header::ACCEPT_ENCODING, "identity")
                     .header(header::RANGE, range_header),
             )
@@ -708,11 +809,13 @@ impl DriveClient {
         ))
     }
 
-    fn media_request(&self, file_id: &str) -> Result<RequestBuilder, DriveError> {
-        Ok(self
-            .http
-            .get(self.file_url(file_id, false)?)
-            .query(&[("alt", "media"), SUPPORTS_ALL_DRIVES]))
+    fn media_request(&self, file: FileAccess<'_>) -> Result<RequestBuilder, DriveError> {
+        with_resource_keys(
+            self.http
+                .get(self.file_url(file.id, false)?)
+                .query(&[("alt", "media"), SUPPORTS_ALL_DRIVES]),
+            [file],
+        )
     }
 
     /// Streams a full Workspace export in the requested MIME type with its length, if known.
@@ -722,10 +825,18 @@ impl DriveClient {
         file_id: &str,
         mime_type: &str,
     ) -> Result<(DriveStream, Option<u64>), DriveError> {
-        let url = self.file_url(file_id, true)?;
-        let response = self
-            .send(self.http.get(url).query(&[("mimeType", mime_type)]))
-            .await?;
+        self.export_file(FileAccess::unkeyed(file_id), mime_type)
+            .await
+    }
+
+    async fn export_file(
+        &self,
+        file: FileAccess<'_>,
+        mime_type: &str,
+    ) -> Result<(DriveStream, Option<u64>), DriveError> {
+        let url = self.file_url(file.id, true)?;
+        let request = self.http.get(url).query(&[("mimeType", mime_type)]);
+        let response = self.send(with_resource_keys(request, [file])?).await?;
         let content_length = full_response_length(&response)?;
         if content_length.is_some_and(|length| length > EXPORT_MAX_BYTES) {
             return Err(DriveError::ExportTooLarge);

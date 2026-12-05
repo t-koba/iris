@@ -306,6 +306,7 @@ mod tests {
             size: Some(1),
             ..ListEntry::new(
                 ObjectRef {
+                    context: None,
                     local_path_is_lossy: false,
                     key: ObjectKey {
                         backend_id: BackendId("local".to_string()),

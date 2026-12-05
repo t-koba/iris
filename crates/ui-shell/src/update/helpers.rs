@@ -598,6 +598,7 @@ async fn list_entries_for_paths_with_annotations(
                 },
                 parent_stable_id: None,
                 display_path: path,
+                context: None,
                 local_path_is_lossy: true,
             };
             entries.push(ListEntry {
@@ -688,6 +689,7 @@ async fn build_local_l0_entry_safe(
     let display_path = path.to_string_lossy().to_string();
     let stable_id = StableId(iris_platform_integration::staging::encode_path(&path));
     let object_ref = ObjectRef {
+        context: None,
         local_path_is_lossy: path.to_str().is_none(),
         key: ObjectKey {
             backend_id: backend_id.clone(),
@@ -1104,6 +1106,7 @@ mod tests {
                     },
                     parent_stable_id: None,
                     display_path: "remote:/same-name".to_string(),
+                    context: None,
                     local_path_is_lossy: false,
                 },
                 "same-name".to_string(),

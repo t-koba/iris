@@ -1,14 +1,20 @@
 use super::*;
+use iris_core_domain::types::object::ObjectContext;
 
 pub(super) type KnownRemotePaths = HashMap<BackendId, RemotePaths>;
 pub(super) type RemoteChildren = HashSet<(String, StableId)>;
 
 #[derive(Default)]
 pub(super) struct RemotePaths {
-    by_path: HashMap<String, HashMap<StableId, StableId>>,
+    by_path: HashMap<String, HashMap<StableId, RemotePathEntry>>,
     by_parent: HashMap<StableId, RemoteChildren>,
     complete_parents: HashSet<StableId>,
     listing_tokens: HashMap<StableId, Arc<()>>,
+}
+
+struct RemotePathEntry {
+    parent: StableId,
+    context: Option<ObjectContext>,
 }
 
 pub(super) enum EmptyListingCache {
@@ -99,8 +105,15 @@ impl Drop for RemoteListing<'_> {
 
 pub(super) struct RemotePathLookup<'a> {
     pub(super) id: Option<&'a StableId>,
+    pub(super) context: Option<&'a ObjectContext>,
     pub(super) parent: &'a StableId,
+    pub(super) parent_context: Option<&'a ObjectContext>,
     pub(super) grandparent: Option<&'a StableId>,
+}
+
+pub(super) struct RemoteChild<'a> {
+    pub(super) id: &'a StableId,
+    pub(super) context: Option<&'a ObjectContext>,
 }
 
 #[derive(Default)]
@@ -115,19 +128,59 @@ impl RemotePaths {
     }
 
     pub(super) fn parent(&self, path: &str, id: &StableId) -> Option<&StableId> {
-        self.by_path.get(path)?.get(id)
+        Some(&self.by_path.get(path)?.get(id)?.parent)
     }
 
-    pub(super) fn remember(&mut self, path: &str, id: &StableId, parent: &StableId) {
-        if self.parent(path, id) == Some(parent) {
+    pub(super) fn remember(
+        &mut self,
+        path: &str,
+        id: &StableId,
+        parent: &StableId,
+        context: Option<&ObjectContext>,
+    ) {
+        self.remember_with_context(path, id, parent, context, false);
+    }
+
+    /// A fresh backend listing is authoritative, including when it reports no context.
+    pub(super) fn remember_listed(
+        &mut self,
+        path: &str,
+        id: &StableId,
+        parent: &StableId,
+        context: Option<&ObjectContext>,
+    ) {
+        self.remember_with_context(path, id, parent, context, true);
+    }
+
+    fn remember_with_context(
+        &mut self,
+        path: &str,
+        id: &StableId,
+        parent: &StableId,
+        context: Option<&ObjectContext>,
+        replace_context: bool,
+    ) {
+        if let Some(entry) = self
+            .by_path
+            .get_mut(path)
+            .and_then(|ids| ids.get_mut(id))
+            .filter(|entry| &entry.parent == parent)
+        {
+            // A cache or mutation observation without context cannot invalidate a live one.
+            if replace_context || context.is_some() {
+                entry.context = context.cloned();
+            }
             return;
         }
         self.remove(path, id);
         self.complete_parents.remove(parent);
-        self.by_path
-            .entry(path.to_owned())
-            .or_default()
-            .insert(id.clone(), parent.clone());
+        self.by_path.entry(path.to_owned()).or_default().insert(
+            id.clone(),
+            RemotePathEntry {
+                parent: parent.clone(),
+                context: context.cloned(),
+            },
+        );
         self.by_parent
             .entry(parent.clone())
             .or_default()
@@ -138,7 +191,7 @@ impl RemotePaths {
         let Some(ids) = self.by_path.get_mut(path) else {
             return;
         };
-        let Some(parent) = ids.remove(id) else {
+        let Some(RemotePathEntry { parent, .. }) = ids.remove(id) else {
             return;
         };
         self.complete_parents.remove(&parent);
@@ -227,7 +280,12 @@ impl RemotePaths {
         if !self.reaches_root(root, parent_path(&dst.display_path), parent) {
             return false;
         }
-        self.remember(&dst.display_path, &dst.key.stable_id, parent);
+        self.remember(
+            &dst.display_path,
+            &dst.key.stable_id,
+            parent,
+            dst.context.as_ref(),
+        );
         true
     }
 
@@ -300,7 +358,7 @@ impl RemotePaths {
             .into_iter()
             .map(|(old, id, binding)| {
                 let new = binding.map(|(path, parent)| {
-                    self.remember(&path, &id, &parent);
+                    self.remember(&path, &id, &parent, None);
                     path
                 });
                 (old, id, new)
@@ -331,20 +389,25 @@ impl RemotePaths {
         path: &str,
     ) -> Result<RemotePathLookup<'a>, String> {
         let mut parent = root;
+        let mut parent_context = None;
         let mut grandparent = None;
         for (end, _) in path.match_indices('/') {
             let prefix = &path[..end];
-            let id = self.unique_child(prefix, parent)?.ok_or_else(|| {
+            let child = self.unique_child(prefix, parent)?.ok_or_else(|| {
                 format!(
                     "Remote path ancestor not found: {prefix}. Select an item from its listing."
                 )
             })?;
             grandparent = Some(parent);
-            parent = id;
+            parent = child.id;
+            parent_context = child.context;
         }
+        let child = self.unique_child(path, parent)?;
         Ok(RemotePathLookup {
-            id: self.unique_child(path, parent)?,
+            id: child.as_ref().map(|child| child.id),
+            context: child.and_then(|child| child.context),
             parent,
+            parent_context,
             grandparent,
         })
     }
@@ -353,7 +416,7 @@ impl RemotePaths {
         &self,
         path: &str,
         parent: &StableId,
-    ) -> Result<Option<&StableId>, String> {
+    ) -> Result<Option<RemoteChild<'_>>, String> {
         if !self.is_complete(parent) {
             return Err(incomplete_listing(parent_path(path)));
         }
@@ -362,14 +425,17 @@ impl RemotePaths {
             .get(path)
             .into_iter()
             .flatten()
-            .filter_map(|(id, listed_parent)| (listed_parent == parent).then_some(id));
-        let id = ids.next();
+            .filter(|(_, entry)| &entry.parent == parent);
+        let child = ids.next();
         if ids.next().is_some() {
             return Err(format!(
                 "Ambiguous remote path: {path}. Select the intended item from its listing."
             ));
         }
-        Ok(id)
+        Ok(child.map(|(id, entry)| RemoteChild {
+            id,
+            context: entry.context.as_ref(),
+        }))
     }
 }
 
@@ -407,6 +473,7 @@ mod tests {
         parent: Option<&str>,
     ) -> ObjectRef {
         ObjectRef {
+            context: None,
             local_path_is_lossy: false,
             key: ObjectKey {
                 backend_id: backend.clone(),
@@ -422,19 +489,75 @@ mod tests {
         let root = StableId("root".into());
         let mut paths = RemotePaths::default();
         // Two folders share the display path "same"; each has a same-named child.
-        paths.remember("same", &StableId("a".into()), &root);
-        paths.remember("same", &StableId("b".into()), &root);
+        paths.remember("same", &StableId("a".into()), &root, None);
+        paths.remember("same", &StableId("b".into()), &root, None);
         paths.remember(
             "same/leaf",
             &StableId("a-child".into()),
             &StableId("a".into()),
+            None,
         );
         paths.remember(
             "same/leaf",
             &StableId("b-child".into()),
             &StableId("b".into()),
+            None,
         );
         (backend, root, paths)
+    }
+
+    #[test]
+    fn authoritative_contextless_listing_clears_old_context() {
+        let root = StableId("root".into());
+        let child = StableId("child".into());
+        let context = ObjectContext::new(String::from("stale key"));
+        let mut paths = RemotePaths::default();
+        paths.remember("file", &child, &root, Some(&context));
+        paths.complete_parents.insert(root.clone());
+
+        // An incomplete/cache-derived observation is not authoritative.
+        paths.remember("file", &child, &root, None);
+        assert!(paths
+            .unique_child("file", &root)
+            .unwrap()
+            .unwrap()
+            .context
+            .is_some());
+
+        // A new backend listing that omits context must not retain the stale value.
+        paths.remember_listed("file", &child, &root, None);
+        assert!(paths
+            .unique_child("file", &root)
+            .unwrap()
+            .unwrap()
+            .context
+            .is_none());
+    }
+
+    #[test]
+    fn stale_binding_prunes_context_for_the_whole_subtree() {
+        let (backend, root, mut paths) = duplicate_folders();
+        let root = object(&backend, &root.0, "", None);
+        let a = StableId("a".into());
+        let b = StableId("b".into());
+        let payload = Arc::new(());
+        let weak = Arc::downgrade(&payload);
+        let context = ObjectContext::new(payload);
+        paths.remember("same", &a, &root.key.stable_id, Some(&context));
+        paths.remember("same/leaf", &StableId("a-child".into()), &a, Some(&context));
+        drop(context);
+        assert!(weak.upgrade().is_some());
+
+        paths.complete_listing(&root, &HashSet::from([(String::from("same"), b.clone())]));
+        assert_eq!(
+            paths
+                .unique_child("same", &root.key.stable_id)
+                .unwrap()
+                .unwrap()
+                .id,
+            &b
+        );
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]
@@ -453,11 +576,13 @@ mod tests {
             &parent.display_path,
             &parent.key.stable_id,
             &root.key.stable_id,
+            None,
         );
         paths.remember(
             &child.display_path,
             &child.key.stable_id,
             &parent.key.stable_id,
+            None,
         );
         paths.complete_listing(
             &root,

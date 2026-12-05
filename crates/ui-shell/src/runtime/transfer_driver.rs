@@ -2564,6 +2564,7 @@ pub(crate) mod tests {
 
     fn local_ref(path: &Path) -> ObjectRef {
         ObjectRef {
+            context: None,
             local_path_is_lossy: false,
             key: ObjectKey {
                 backend_id: BackendId("local".to_string()),
@@ -2600,6 +2601,7 @@ pub(crate) mod tests {
         ) -> ListedEntry {
             ListedEntry::NameOnly(EntryNameOnly {
                 object_ref: ObjectRef {
+                    context: None,
                     local_path_is_lossy: false,
                     key: ObjectKey {
                         backend_id: dir.key.backend_id.clone(),
@@ -2787,6 +2789,7 @@ pub(crate) mod tests {
                         },
                         display_path: root.join(name).to_string_lossy().into_owned(),
                         parent_stable_id: Some(root_stable_id.clone()),
+                        context: None,
                         local_path_is_lossy: false,
                     },
                     destination_path: destination.to_string_lossy().into_owned(),
@@ -2926,6 +2929,7 @@ pub(crate) mod tests {
             source,
         );
         let root = ObjectRef {
+            context: None,
             local_path_is_lossy: false,
             key: ObjectKey {
                 backend_id: backend_id.clone(),
@@ -2935,6 +2939,7 @@ pub(crate) mod tests {
             display_path: location.path.clone(),
         };
         let photos = ObjectRef {
+            context: None,
             local_path_is_lossy: false,
             key: ObjectKey {
                 backend_id: backend_id.clone(),

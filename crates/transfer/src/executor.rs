@@ -851,6 +851,7 @@ mod tests {
 
     fn make_ref(backend_id: &str, display_path: &str) -> ObjectRef {
         ObjectRef {
+            context: None,
             local_path_is_lossy: false,
             key: ObjectKey {
                 backend_id: BackendId(backend_id.to_string()),
@@ -1712,7 +1713,7 @@ mod tests {
             let mut files = self.backend.files.lock().unwrap();
             if files.contains_key(&self.dst.display_path) {
                 return Err(BackendError::Conflict {
-                    object: self.dst.clone(),
+                    object: Box::new(self.dst.clone()),
                 });
             }
             let data = files.remove(&self.staging.display_path).expect("staging");
@@ -1850,7 +1851,7 @@ mod tests {
             let metadata = self.get_metadata(object, MetadataLevel::L1).await?;
             if metadata.etag.as_deref() != Some(etag) {
                 return Err(BackendError::Conflict {
-                    object: object.clone(),
+                    object: Box::new(object.clone()),
                 });
             }
             self.conditional_reads
@@ -1994,6 +1995,7 @@ mod tests {
             Ok(MultipartUploadSession {
                 upload_id: id.clone(),
                 destination: ObjectRef {
+                    context: None,
                     local_path_is_lossy: false,
                     key: ObjectKey {
                         backend_id: BackendId(self.backend_id.clone()),
@@ -2027,7 +2029,7 @@ mod tests {
                 uploads
                     .get(&session.upload_id)
                     .ok_or_else(|| BackendError::NotFound {
-                        object: session.destination.clone(),
+                        object: Box::new(session.destination.clone()),
                     })?;
             let mut result = parts
                 .iter()
@@ -2120,7 +2122,7 @@ mod tests {
                 && self.get(&session.destination.display_path).is_some()
             {
                 return Err(BackendError::Conflict {
-                    object: session.destination.clone(),
+                    object: Box::new(session.destination.clone()),
                 });
             }
             self.files
@@ -2160,7 +2162,7 @@ mod tests {
                 // after a crash between remote success and local removal.
                 // Only this definitive absent error is idempotent success.
                 return Err(BackendError::NotFound {
-                    object: session.destination.clone(),
+                    object: Box::new(session.destination.clone()),
                 });
             }
             if consume_failure(&self.multipart_interrupt_after_abort) {
@@ -2207,7 +2209,7 @@ mod tests {
                 .unwrap();
             if etag.as_deref() != Some(expected) {
                 return Err(BackendError::Conflict {
-                    object: object.clone(),
+                    object: Box::new(object.clone()),
                 });
             }
             self.files.lock().unwrap().remove(&object.display_path);

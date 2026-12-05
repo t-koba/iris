@@ -1,7 +1,8 @@
 use super::oauth::DriveScope;
 use super::{
-    decimal, native_mime, validate_file_id, DriveClient, DriveError, DriveFile, MoveSourceMetadata,
-    FOLDER_MIME_TYPE, MOVE_FIELDS, SHORTCUT_MIME_TYPE,
+    decimal, native_mime, validate_file_id, DriveClient, DriveError, DriveFile, FileAccess,
+    MoveSourceMetadata, FILE_FIELDS, FOLDER_MIME_TYPE, MOVE_FIELDS, MOVE_METADATA_FIELDS,
+    MOVE_SOURCE_FIELDS, SHORTCUT_MIME_TYPE, WRITE_FIELDS,
 };
 use async_trait::async_trait;
 use chrono::DateTime;
@@ -13,7 +14,7 @@ use iris_core_domain::types::list::{
     EntryNameOnly, EntryWithMeta, ListCursor, ListPage, ListedEntry,
 };
 use iris_core_domain::types::metadata::{MetadataLevel, MetadataResult};
-use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef, StableId};
+use iris_core_domain::types::object::{BackendId, ObjectContext, ObjectKey, ObjectRef, StableId};
 use iris_core_domain::types::operation::{
     ExactMove, MoveEndpoint, OperationKind, OperationTicket, TicketId, WriteOutcome,
 };
@@ -26,6 +27,7 @@ use iris_core_domain::types::session::BackendSession;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::HashSet,
     io,
     pin::Pin,
@@ -42,6 +44,54 @@ const SHARED_DRIVES_NAME: &str = "Shared Drives";
 
 /// Stable ID of the virtual Shared Drives catalog, not a Google Drive file ID.
 pub const SHARED_DRIVE_CATALOG_ROOT_ID: &str = "virtual:shared-drives";
+
+// A logical shortcut parent carries the alias key, not the physical folder's key.
+struct DriveObjectContext {
+    key: Option<String>,
+    parent_key: Option<String>,
+}
+
+fn drive_context(key: Option<String>, parent_key: Option<String>) -> Option<ObjectContext> {
+    (key.is_some() || parent_key.is_some())
+        .then(|| ObjectContext::new(DriveObjectContext { key, parent_key }))
+}
+
+fn object_context(object: &ObjectRef) -> Option<&DriveObjectContext> {
+    object.context.as_ref()?.downcast_ref()
+}
+
+fn object_access(object: &ObjectRef) -> FileAccess<'_> {
+    FileAccess {
+        id: &object.key.stable_id.0,
+        key: object_context(object).and_then(|c| c.key.as_deref()),
+    }
+}
+
+fn parent_access(object: &ObjectRef) -> Option<FileAccess<'_>> {
+    Some(FileAccess {
+        id: &object.parent_stable_id.as_ref()?.0,
+        key: object_context(object).and_then(|c| c.parent_key.as_deref()),
+    })
+}
+
+fn access_for<'a>(object: &'a ObjectRef, id: &'a str) -> FileAccess<'a> {
+    let current = object_access(object);
+    if current.id == id {
+        current
+    } else {
+        parent_access(object)
+            .filter(|parent| parent.id == id)
+            .unwrap_or_else(|| FileAccess::unkeyed(id))
+    }
+}
+
+// A response may omit a key supplied for this same, verified ID. Keep it for
+// subsequent requests in this operation, not as a substitute for a fresh listing.
+fn retain_key(file: &mut DriveFile, access: FileAccess<'_>) {
+    if file.resource_key.is_none() {
+        file.resource_key = access.key.map(str::to_owned);
+    }
+}
 
 /// Browsing, L1 metadata, binary transfers, Workspace exports, and folder creation for Drive.
 /// Object references use Drive file IDs; `root` also addresses My Drive's root.
@@ -84,6 +134,14 @@ impl DriveMoveSource {
             return Err(invalid_data("Google Drive Move source content changed"));
         }
         Ok(())
+    }
+
+    fn parent_access(&self) -> FileAccess<'_> {
+        // Capture proved that the logical parent identifies this exact folder.
+        FileAccess {
+            id: &self.parent,
+            key: parent_access(&self.object).and_then(|p| p.key),
+        }
     }
 
     pub fn object(&self) -> &ObjectRef {
@@ -177,9 +235,9 @@ impl GoogleDriveAdapter {
         if !move_id(id) {
             return Err(unsupported());
         }
-        let file = self
+        let file: MoveSourceMetadata = self
             .client
-            .move_source_metadata(id)
+            .file_metadata(object_access(object), MOVE_SOURCE_FIELDS)
             .await
             .map_err(|error| backend_error(error, object, "move"))?;
         if file.id != id || file.trashed || file.explicitly_trashed || !binary_mime(&file.mime_type)
@@ -202,7 +260,9 @@ impl GoogleDriveAdapter {
             }
         }
         let path = parent_path(&object.display_path);
-        let dir = self.object_ref(parent.clone(), None, path.to_owned());
+        let parent_key = parent_access(object).and_then(|p| p.key);
+        let mut dir = self.object_ref(parent.clone(), None, path.to_owned());
+        dir.context = drive_context(parent_key.map(str::to_owned), None);
         let query = format!(
             "{} and name = {}",
             children_query(parent),
@@ -213,7 +273,12 @@ impl GoogleDriveAdapter {
         loop {
             let page = self
                 .client
-                .list_files(Some(&query), cursor.as_deref(), file.drive_id.as_deref())
+                .list_children(
+                    &query,
+                    cursor.as_deref(),
+                    file.drive_id.as_deref(),
+                    object_access(&dir),
+                )
                 .await
                 .map_err(|error| backend_error(error, object, "move"))?;
             if page.incomplete_search {
@@ -226,8 +291,13 @@ impl GoogleDriveAdapter {
             let mut candidates = page.files.into_iter().filter(|listed| listed.id == id);
             if let Some(listed) = candidates.next() {
                 let exact_mime = listed.mime_type == file.mime_type;
-                let entries =
-                    map_drive_children(self, &dir, vec![listed], file.drive_id.as_deref())?;
+                let entries = map_drive_children(
+                    self,
+                    &dir,
+                    vec![listed],
+                    file.drive_id.as_deref(),
+                    parent_key,
+                )?;
                 let entry = entries[0].name();
                 if entry.is_symlink
                     || entry.is_dir
@@ -248,8 +318,12 @@ impl GoogleDriveAdapter {
                 Some(_) => (),
             }
         }
+        let mut object = object.clone();
+        if file.resource_key.is_some() {
+            object.context = drive_context(file.resource_key, parent_key.map(str::to_owned));
+        }
         Ok(DriveMoveSource {
-            object: object.clone(),
+            object,
             parent: parent.clone(),
             name: file.name,
             mime: file.mime_type,
@@ -302,7 +376,7 @@ impl GoogleDriveAdapter {
         }
         self.check_file_id(source_id)?;
         for destination in std::iter::once(parent).chain(merge_into) {
-            let folder = self
+            let (folder, _) = self
                 .exact_folder(self.object_id(destination)?, destination, "copy")
                 .await?;
             let root_id = folder.drive_id.as_deref().unwrap_or(ROOT_ALIAS);
@@ -314,7 +388,7 @@ impl GoogleDriveAdapter {
             let expected_drive_id = folder.drive_id.clone();
             let mut checked = HashSet::from([root.id]);
             self.check_folder_ancestry(
-                folder,
+                &folder,
                 source_id,
                 expected_drive_id.as_deref(),
                 destination,
@@ -347,11 +421,13 @@ impl GoogleDriveAdapter {
         let (name, _) = self
             .upload_target(parent, &folder, &name, None, policy)
             .await?;
-        Ok(self.object_ref(
+        let mut pending = self.object_ref(
             "pending:move".into(),
             Some(StableId(folder.id)),
             child_display_path(&parent.display_path, &drive_path_component(&name)),
-        ))
+        );
+        pending.context = drive_context(None, folder.resource_key);
+        Ok(pending)
     }
 
     /// Read stored bytes by exact ID, never following a shortcut or exporting a native file.
@@ -362,7 +438,7 @@ impl GoogleDriveAdapter {
         }
         let (body, length) = self
             .client
-            .download(id)
+            .download_file(object_access(object))
             .await
             .map_err(|error| backend_error(error, object, "read"))?;
         Ok(media_handle(body, length, None))
@@ -377,14 +453,16 @@ impl GoogleDriveAdapter {
         let child = self
             .named_child(
                 &source.object,
-                &source.parent,
+                source.parent_access(),
                 &source.name,
                 source.drive.as_deref(),
             )
             .await?;
         let file = self.move_source_metadata(source).await?;
         source.observe(&file)?;
-        if source.trashed || source.pending.is_some() || child.as_deref() != Some(file.id.as_str())
+        if source.trashed
+            || source.pending.is_some()
+            || child.as_ref().map(|child| &child.id) != Some(&file.id)
         {
             return Err(invalid_data(
                 "Google Drive Move file is not the only active entry at its destination",
@@ -397,9 +475,9 @@ impl GoogleDriveAdapter {
         &self,
         source: &DriveMoveSource,
     ) -> Result<MoveSourceMetadata, BackendError> {
-        let id = self.object_id(&source.object)?;
+        self.object_id(&source.object)?;
         self.client
-            .move_source_metadata(id)
+            .file_metadata(object_access(&source.object), MOVE_SOURCE_FIELDS)
             .await
             .map_err(|error| backend_error(error, &source.object, "move"))
     }
@@ -447,7 +525,7 @@ impl GoogleDriveAdapter {
             if self
                 .named_child(
                     &source.object,
-                    &source.parent,
+                    parent.access(),
                     &file.name,
                     source.drive.as_deref(),
                 )
@@ -455,7 +533,7 @@ impl GoogleDriveAdapter {
                 .is_some()
             {
                 return Err(BackendError::Conflict {
-                    object: source.object.clone(),
+                    object: Box::new(source.object.clone()),
                 });
             }
             // The name check is not atomic with PATCH. Refuse if the exact trashed
@@ -481,7 +559,18 @@ impl GoogleDriveAdapter {
         source.pending = Some(MoveTrashIntent::Recover(version));
         let restored = self
             .client
-            .set_move_source_trash(&file.id, false, None)
+            .set_move_source_trash(
+                FileAccess {
+                    id: &file.id,
+                    key: file
+                        .resource_key
+                        .as_deref()
+                        .or(object_access(&source.object).key),
+                },
+                false,
+                source.parent_access(),
+                false,
+            )
             .await
             .map_err(|error| backend_error(error, &source.object, "restore"))?;
         if !source.same_id(&restored)
@@ -575,7 +664,7 @@ impl GoogleDriveAdapter {
             if self
                 .named_child(
                     &source.object,
-                    &source.parent,
+                    parent.access(),
                     &source.name,
                     source.drive.as_deref(),
                 )
@@ -583,7 +672,7 @@ impl GoogleDriveAdapter {
                 .is_some()
             {
                 return Err(BackendError::Conflict {
-                    object: source.object.clone(),
+                    object: Box::new(source.object.clone()),
                 });
             }
             // Recheck the trashed ID after the folder/name preflight, just before PATCH.
@@ -596,8 +685,7 @@ impl GoogleDriveAdapter {
             }
         }
         // Only ordinary Undo of the verified revision may reattach a missing parent.
-        let add_parent =
-            (!trashed && before.parents.as_deref() == Some(&[])).then_some(source.parent.as_str());
+        let reattach = !trashed && before.parents.as_deref() == Some(&[]);
         source.pending = Some(if trashed {
             MoveTrashIntent::Trash
         } else {
@@ -605,7 +693,18 @@ impl GoogleDriveAdapter {
         });
         let patch = self
             .client
-            .set_move_source_trash(&before.id, trashed, add_parent)
+            .set_move_source_trash(
+                FileAccess {
+                    id: &before.id,
+                    key: before
+                        .resource_key
+                        .as_deref()
+                        .or(object_access(&source.object).key),
+                },
+                trashed,
+                source.parent_access(),
+                reattach,
+            )
             .await;
         let error = match patch {
             Ok(file) => {
@@ -621,11 +720,23 @@ impl GoogleDriveAdapter {
         };
         let rejected = error.as_ref().is_some_and(|error| {
             matches!(error, DriveError::Status(status) if status.is_client_error() && status.as_u16() != 408)
-                || matches!(error, DriveError::TokenUnavailable | DriveError::InvalidToken)
+                || matches!(error, DriveError::TokenUnavailable | DriveError::InvalidToken | DriveError::InvalidResourceKey)
         });
         if rejected {
             // These definitive rejections didn't enqueue a mutation.
             source.pending = None;
+        }
+        if let Some(
+            error @ (DriveError::Status(
+                StatusCode::UNAUTHORIZED
+                | StatusCode::FORBIDDEN
+                | StatusCode::NOT_FOUND
+                | StatusCode::GONE,
+            )
+            | DriveError::InvalidResourceKey),
+        ) = error
+        {
+            return Err(backend_error(error, &source.object, "move"));
         }
         if let Ok(file) = self.move_source_metadata(source).await {
             let observed = source.observe(&file);
@@ -706,37 +817,22 @@ impl GoogleDriveAdapter {
             },
             parent_stable_id,
             display_path,
+            context: None,
             local_path_is_lossy: false,
         }
     }
 
-    fn child_entry(
+    fn child_ref(
         &self,
         parent: &ObjectRef,
         id: String,
-        name: String,
-        is_dir: bool,
-    ) -> EntryNameOnly {
-        let path_component = drive_path_component(&name);
-        self.child_entry_with_component(parent, id, name, is_dir, &path_component)
-    }
-
-    fn child_entry_with_component(
-        &self,
-        parent: &ObjectRef,
-        id: String,
-        name: String,
-        is_dir: bool,
-        path_component: &str,
-    ) -> EntryNameOnly {
-        let display_path = child_display_path(&parent.display_path, path_component);
-        EntryNameOnly {
-            object_ref: self.object_ref(id, Some(parent.key.stable_id.clone()), display_path),
-            name,
-            is_dir,
-            is_symlink: false,
-            is_inaccessible: false,
-        }
+        display_path: String,
+        key: Option<String>,
+        parent_key: Option<&str>,
+    ) -> ObjectRef {
+        let mut child = self.object_ref(id, Some(parent.key.stable_id.clone()), display_path);
+        child.context = drive_context(key, parent_key.map(str::to_owned));
+        child
     }
 
     fn check_backend(&self, object: &ObjectRef) -> Result<(), BackendError> {
@@ -770,10 +866,20 @@ impl GoogleDriveAdapter {
         id: &str,
         context: &ObjectRef,
     ) -> Result<DriveFile, BackendError> {
+        self.file_metadata_with(access_for(context, id), context)
+            .await
+    }
+
+    async fn file_metadata_with(
+        &self,
+        access: FileAccess<'_>,
+        context: &ObjectRef,
+    ) -> Result<DriveFile, BackendError> {
+        let id = access.id;
         self.check_file_id(id)?;
-        let file = self
+        let mut file: DriveFile = self
             .client
-            .metadata(id)
+            .file_metadata(access, FILE_FIELDS)
             .await
             .map_err(|err| backend_error(err, context, "metadata"))?;
         if id == ROOT_ALIAS {
@@ -787,6 +893,7 @@ impl GoogleDriveAdapter {
                 "Google Drive returned metadata for a different file",
             ));
         }
+        retain_key(&mut file, access);
         Ok(file)
     }
 
@@ -796,9 +903,8 @@ impl GoogleDriveAdapter {
         shortcut: &DriveFile,
         alias: &ObjectRef,
     ) -> Result<DriveFile, BackendError> {
-        // Request no resource keys. Drive must grant this account direct access to the target.
         let target = self
-            .file_metadata(shortcut_target_id(shortcut)?, alias)
+            .file_metadata_with(shortcut_target_access(shortcut)?, alias)
             .await?;
         if target.trashed {
             return Err(invalid_data("Google Drive shortcut target is trashed"));
@@ -817,7 +923,7 @@ impl GoogleDriveAdapter {
             return Err(invalid_data("Google Drive folder shortcut crosses drives"));
         }
         self.check_folder(target)?;
-        if shortcut_target_id(shortcut)? != target.id {
+        if shortcut_target_access(shortcut)?.id != target.id {
             return Err(invalid_data("Google Drive folder shortcut target changed"));
         }
         if shortcut.drive_id.is_some() {
@@ -827,12 +933,12 @@ impl GoogleDriveAdapter {
         // My Drive files have no driveId. Prove both logical routes reach the same
         // canonical root; absence of a driveId alone also describes shared folders.
         let root = self
-            .move_metadata_for(ROOT_ALIAS, context, operation)
+            .move_metadata_for(access_for(context, ROOT_ALIAS), context, operation)
             .await?;
         self.check_folder(&root)?;
         let mut checked = HashSet::from([root.id.clone()]);
         self.check_folder_ancestry(
-            target.clone(),
+            target,
             &shortcut.id,
             shortcut.drive_id.as_deref(),
             context,
@@ -844,11 +950,11 @@ impl GoogleDriveAdapter {
         let parent = if parent_id == root.id {
             root
         } else {
-            self.move_metadata_for(parent_id, context, operation)
+            self.move_metadata_for(access_for(context, parent_id), context, operation)
                 .await?
         };
         self.check_folder_ancestry(
-            parent,
+            &parent,
             &shortcut.id,
             shortcut.drive_id.as_deref(),
             context,
@@ -900,7 +1006,7 @@ impl GoogleDriveAdapter {
             .and_then(|caps| caps.can_download);
         if can_download == Some(false) || (is_export && can_download.is_none()) {
             return Err(BackendError::PermissionDenied {
-                object: alias.clone(),
+                object: Box::new(alias.clone()),
                 operation: "read",
             });
         }
@@ -913,16 +1019,17 @@ impl GoogleDriveAdapter {
         id: &str,
         context: &ObjectRef,
         operation: &'static str,
-    ) -> Result<DriveFile, BackendError> {
+    ) -> Result<(DriveFile, Option<String>), BackendError> {
         let file = self.file_metadata(id, context).await?;
         if shortcut_mime(&file.mime_type) {
             let target = self.shortcut_target(&file, context).await?;
             self.folder_target(&file, &target, context, operation)
                 .await?;
-            Ok(target)
+            Ok((target, file.resource_key))
         } else {
             self.check_folder(&file)?;
-            Ok(file)
+            let key = file.resource_key.clone();
+            Ok((file, key))
         }
     }
 
@@ -946,13 +1053,19 @@ impl GoogleDriveAdapter {
                     ));
                 }
                 let path_component = drive_path_component(&drive.name);
-                Ok(ListedEntry::NameOnly(self.child_entry_with_component(
-                    root,
-                    drive.id,
-                    drive.name,
-                    true,
-                    &path_component,
-                )))
+                Ok(ListedEntry::NameOnly(EntryNameOnly {
+                    object_ref: self.child_ref(
+                        root,
+                        drive.id,
+                        child_display_path(&root.display_path, &path_component),
+                        None,
+                        None,
+                    ),
+                    name: drive.name,
+                    is_dir: true,
+                    is_symlink: false,
+                    is_inaccessible: false,
+                }))
             })
             .collect::<Result<_, _>>()?;
         Ok(ListPage {
@@ -966,18 +1079,22 @@ impl GoogleDriveAdapter {
     async fn named_child(
         &self,
         context: &ObjectRef,
-        parent: &str,
+        parent: FileAccess<'_>,
         name: &str,
         drive_id: Option<&str>,
-    ) -> Result<Option<String>, BackendError> {
-        let query = format!("{} and name = {}", children_query(parent), q_literal(name));
+    ) -> Result<Option<DriveFile>, BackendError> {
+        let query = format!(
+            "{} and name = {}",
+            children_query(parent.id),
+            q_literal(name)
+        );
         let mut tokens = HashSet::new();
         let mut token = None::<String>;
         let mut found = None;
         loop {
             let page = self
                 .client
-                .list_files(Some(&query), token.as_deref(), drive_id)
+                .list_children(&query, token.as_deref(), drive_id, parent)
                 .await
                 .map_err(|err| backend_error(err, context, "list_names"))?;
             if page.incomplete_search {
@@ -985,7 +1102,7 @@ impl GoogleDriveAdapter {
             }
             for file in page.files {
                 if !actual_id(&file.id)
-                    || file.id == parent
+                    || file.id == parent.id
                     || file.name != name
                     || drive_id.is_some_and(|id| file.drive_id.as_deref() != Some(id))
                 {
@@ -993,7 +1110,7 @@ impl GoogleDriveAdapter {
                         "Google Drive returned an invalid child listing",
                     ));
                 }
-                if found.replace(file.id).is_some() {
+                if found.replace(file).is_some() {
                     return Err(invalid_data(
                         "Google Drive returned an ambiguous child listing",
                     ));
@@ -1014,41 +1131,45 @@ impl GoogleDriveAdapter {
         id: &str,
         context: &ObjectRef,
     ) -> Result<DriveFile, BackendError> {
-        self.move_metadata_for(id, context, "move").await
+        self.move_metadata_for(access_for(context, id), context, "move")
+            .await
     }
 
     async fn move_metadata_for(
         &self,
-        id: &str,
+        access: FileAccess<'_>,
         context: &ObjectRef,
         operation: &'static str,
     ) -> Result<DriveFile, BackendError> {
+        let id = access.id;
         self.check_file_id(id)?;
-        let file = self
+        let mut file: DriveFile = self
             .client
-            .move_metadata(id)
+            .file_metadata(access, MOVE_METADATA_FIELDS)
             .await
             .map_err(|err| backend_error(err, context, operation))?;
         if !move_id(&file.id) || (id != ROOT_ALIAS && file.id != id) || file.trashed {
             return Err(invalid_data("Google Drive returned invalid move metadata"));
         }
+        retain_key(&mut file, access);
         Ok(file)
     }
 
     async fn move_parent(
         &self,
-        logical_id: &str,
+        access: FileAccess<'_>,
         context: &ObjectRef,
-    ) -> Result<DriveFile, BackendError> {
-        let file = self.move_metadata(logical_id, context).await?;
+    ) -> Result<(DriveFile, Option<String>), BackendError> {
+        let file = self.move_metadata_for(access, context, "move").await?;
         if shortcut_mime(&file.mime_type) {
             let target = self
-                .move_metadata(shortcut_target_id(&file)?, context)
+                .move_metadata_for(shortcut_target_access(&file)?, context, "move")
                 .await?;
             self.folder_target(&file, &target, context, "move").await?;
-            Ok(target)
+            Ok((target, file.resource_key))
         } else {
-            Ok(file)
+            let key = file.resource_key.clone();
+            Ok((file, key))
         }
     }
 
@@ -1056,15 +1177,14 @@ impl GoogleDriveAdapter {
     // Missing driveId alone does not establish My Drive membership; the walk also checks cycles.
     async fn check_folder_ancestry(
         &self,
-        start: DriveFile,
+        start: &DriveFile,
         source_id: &str,
         expected_drive_id: Option<&str>,
         context: &ObjectRef,
         checked: &mut HashSet<String>,
         operation: &'static str,
-    ) -> Result<String, BackendError> {
-        let start_id = start.id.clone();
-        let mut folder = start;
+    ) -> Result<(), BackendError> {
+        let mut folder = Cow::Borrowed(start);
         let mut chain = HashSet::new();
         let contained = || BackendError::Unsupported {
             operation: Self::DIRECTORY_CONTAINMENT_OPERATION,
@@ -1095,19 +1215,22 @@ impl GoogleDriveAdapter {
             if checked.contains(parent) {
                 break;
             }
-            folder = self.move_metadata_for(parent, context, operation).await?;
+            folder = Cow::Owned(
+                self.move_metadata_for(access_for(context, parent), context, operation)
+                    .await?,
+            );
         }
         checked.extend(chain);
-        Ok(start_id)
+        Ok(())
     }
 
     async fn move_siblings(
         &self,
         context: &ObjectRef,
-        parent: &str,
+        parent: FileAccess<'_>,
         source: &DriveFile,
     ) -> Result<Vec<(String, String)>, BackendError> {
-        let query = children_query(parent);
+        let query = children_query(parent.id);
         let mut tokens = HashSet::new();
         let mut ids = HashSet::new();
         let mut token = None;
@@ -1120,6 +1243,7 @@ impl GoogleDriveAdapter {
                     token.as_deref(),
                     source.drive_id.as_deref(),
                     MOVE_FIELDS,
+                    Some(parent),
                 )
                 .await
                 .map_err(|err| backend_error(err, context, "list_names"))?;
@@ -1127,7 +1251,7 @@ impl GoogleDriveAdapter {
                 return Err(invalid_data("Google Drive returned an incomplete listing"));
             }
             for file in page.files {
-                if !matches_child(&file, parent, &file.name)
+                if !matches_child(&file, parent.id, &file.name)
                     || file.drive_id != source.drive_id
                     || !ids.insert(file.id.clone())
                 {
@@ -1153,22 +1277,23 @@ impl GoogleDriveAdapter {
         }
     }
 
-    async fn upload_target<'a>(
+    async fn upload_target(
         &self,
-        dst: &'a ObjectRef,
+        dst: &ObjectRef,
         folder: &DriveFile,
         name: &str,
-        existing_id: Option<&'a str>,
+        existing_id: Option<&str>,
         policy: ConflictResolution,
-    ) -> Result<(String, Option<&'a str>), BackendError> {
+    ) -> Result<(String, Option<DriveFile>), BackendError> {
         let conflict = || BackendError::Conflict {
-            object: dst.clone(),
+            object: Box::new(dst.clone()),
         };
         let parent = folder.id.as_str();
         if let Some(id) = existing_id {
-            let file = self
+            let access = access_for(dst, id);
+            let mut file: DriveFile = self
                 .client
-                .write_metadata(id)
+                .file_metadata(access, WRITE_FIELDS)
                 .await
                 .map_err(|err| backend_error(err, dst, "write"))?;
             if !matches_child(&file, parent, name) || file.id != id {
@@ -1177,7 +1302,8 @@ impl GoogleDriveAdapter {
                 ));
             }
             if matches!(policy, ConflictResolution::Overwrite) && binary_mime(&file.mime_type) {
-                return Ok((file.name, Some(id)));
+                retain_key(&mut file, access);
+                return Ok((file.name.clone(), Some(file)));
             }
             if !matches!(policy, ConflictResolution::Rename) {
                 return Err(conflict());
@@ -1187,7 +1313,7 @@ impl GoogleDriveAdapter {
         let drive_id = folder.drive_id.as_deref();
         if existing_id.is_none()
             && self
-                .named_child(dst, parent, name, drive_id)
+                .named_child(dst, folder.access(), name, drive_id)
                 .await?
                 .is_none()
         {
@@ -1202,7 +1328,7 @@ impl GoogleDriveAdapter {
         for number in 1..=u32::MAX {
             let candidate = format!("{base} ({number}){extension}");
             if self
-                .named_child(dst, parent, &candidate, drive_id)
+                .named_child(dst, folder.access(), &candidate, drive_id)
                 .await?
                 .is_none()
             {
@@ -1248,66 +1374,58 @@ impl BackendAdapter for GoogleDriveAdapter {
             let raw = cursor.as_ref().map(|cursor| cursor.0.as_str());
             return self.list_catalog(dir, raw).await;
         }
-        if let Some(cursor) = cursor {
-            let bound = decode_drive_cursor(&cursor.0)?;
-            if bound.logical != id {
-                return Err(invalid_data(
-                    "Google Drive listing cursor does not match folder",
-                ));
-            }
-            // Resolve the current target before any page request so a retargeted
-            // shortcut fails closed without sending the stale page token.
-            let (physical, drive) = if id == ROOT_ALIAS {
-                if bound.physical != ROOT_ALIAS || bound.drive.is_some() {
-                    return Err(invalid_data(
-                        "Google Drive listing cursor does not match folder",
-                    ));
-                }
-                (ROOT_ALIAS.to_owned(), None)
-            } else {
-                let folder = self.exact_folder(id, dir, "list_names").await?;
-                if folder.id != bound.physical || folder.drive_id != bound.drive {
-                    return Err(invalid_data("Google Drive folder changed during listing"));
-                }
-                (folder.id, folder.drive_id)
-            };
-            let query = children_query(&physical);
-            let page = self
-                .client
-                .list_files(Some(&query), Some(&bound.token), drive.as_deref())
-                .await
-                .map_err(|err| backend_error(err, dir, "list_names"))?;
-            if page.incomplete_search {
-                return Err(invalid_data("Google Drive returned an incomplete listing"));
-            }
-            let drive_id = drive.as_deref();
-            let entries = map_drive_children(self, dir, page.files, drive_id)?;
-            return Ok(ListPage {
-                entries,
-                next_cursor: encode_drive_cursor(id, &physical, drive_id, page.next_page_token)?,
-            });
+        let bound = cursor
+            .as_ref()
+            .map(|cursor| decode_drive_cursor(&cursor.0))
+            .transpose()?;
+        if bound.as_ref().is_some_and(|bound| bound.logical != id) {
+            return Err(invalid_data(
+                "Google Drive listing cursor does not match folder",
+            ));
         }
-        // The My Drive root alias is always a folder and files.list accepts it directly.
-        let (physical, drive) = if id == ROOT_ALIAS {
-            (ROOT_ALIAS.to_owned(), None)
+        // Re-resolve shortcuts on each page. The cursor binds IDs, not resource keys.
+        let (folder, logical_key) = if id == ROOT_ALIAS {
+            (None, None)
         } else {
-            let folder = self.exact_folder(id, dir, "list_names").await?;
-            (folder.id, folder.drive_id)
+            let (folder, key) = self.exact_folder(id, dir, "list_names").await?;
+            (Some(folder), key)
         };
-        let query = children_query(&physical);
+        let parent = folder
+            .as_ref()
+            .map_or_else(|| object_access(dir), DriveFile::access);
+        let drive_id = folder
+            .as_ref()
+            .and_then(|folder| folder.drive_id.as_deref());
+        if bound
+            .as_ref()
+            .is_some_and(|bound| bound.physical != parent.id || bound.drive.as_deref() != drive_id)
+        {
+            return Err(invalid_data("Google Drive folder changed during listing"));
+        }
+        let query = children_query(parent.id);
         let page = self
             .client
-            .list_files(Some(&query), None, drive.as_deref())
+            .list_children(
+                &query,
+                bound.as_ref().map(|bound| bound.token.as_str()),
+                drive_id,
+                parent,
+            )
             .await
             .map_err(|err| backend_error(err, dir, "list_names"))?;
         if page.incomplete_search {
             return Err(invalid_data("Google Drive returned an incomplete listing"));
         }
-        let drive_id = drive.as_deref();
-        let entries = map_drive_children(self, dir, page.files, drive_id)?;
+        let entries = map_drive_children(
+            self,
+            dir,
+            page.files,
+            drive_id,
+            logical_key.as_deref().or(object_access(dir).key),
+        )?;
         Ok(ListPage {
             entries,
-            next_cursor: encode_drive_cursor(id, &physical, drive_id, page.next_page_token)?,
+            next_cursor: encode_drive_cursor(id, parent.id, drive_id, page.next_page_token)?,
         })
     }
 
@@ -1428,28 +1546,33 @@ impl BackendAdapter for GoogleDriveAdapter {
             }
             if !file
                 .capabilities
+                .as_ref()
                 .is_some_and(|caps| caps.can_download == Some(true))
             {
                 return Err(BackendError::PermissionDenied {
-                    object: object.clone(),
+                    object: Box::new(object.clone()),
                     operation: "read",
                 });
             }
             let (body, content_length) = self
                 .client
-                .export(&file.id, export_mime)
+                .export_file(file.access(), export_mime)
                 .await
                 .map_err(map_error)?;
             (body, content_length, None)
         } else if let Some(range) = range {
             let (body, actual) = self
                 .client
-                .download_range(&file.id, range)
+                .download_file_range(file.access(), range)
                 .await
                 .map_err(map_error)?;
             (body, actual.length, Some(actual))
         } else {
-            let (body, content_length) = self.client.download(&file.id).await.map_err(map_error)?;
+            let (body, content_length) = self
+                .client
+                .download_file(file.access())
+                .await
+                .map_err(map_error)?;
             (body, content_length, None)
         };
         Ok(media_handle(body, content_length, content_range))
@@ -1503,18 +1626,24 @@ impl BackendAdapter for GoogleDriveAdapter {
             .parent_stable_id
             .as_ref()
             .ok_or_else(|| invalid_data("Google Drive upload requires an exact parent ID"))?;
-        let folder = self.exact_folder(&parent_id.0, dst, "write").await?;
+        let (folder, _) = self.exact_folder(&parent_id.0, dst, "write").await?;
         let parent = folder.id.as_str();
-        let (name, existing_id) = self
+        let (name, existing) = self
             .upload_target(dst, &folder, &name, existing_id, on_conflict)
             .await?;
         let file = self
             .client
-            .upload(parent, &name, existing_id, reader, length)
+            .upload(
+                folder.access(),
+                &name,
+                existing.as_ref().map(DriveFile::access),
+                reader,
+                length,
+            )
             .await
             .map_err(|err| backend_error(err, dst, "write"))?;
         if !matches_child(&file, parent, &name)
-            || existing_id.is_some_and(|id| file.id != id)
+            || existing.is_some_and(|existing| file.id != existing.id)
             || !binary_mime(&file.mime_type)
             || file.size.as_deref().and_then(decimal) != Some(length)
         {
@@ -1535,25 +1664,27 @@ impl BackendAdapter for GoogleDriveAdapter {
     async fn mkdir(&self, parent: &ObjectRef, name: &str) -> Result<ObjectRef, BackendError> {
         let id = self.object_id(parent)?;
         validate_name(name, true)?;
-        let folder = self.exact_folder(id, parent, "mkdir").await?;
+        let (folder, logical_key) = self.exact_folder(id, parent, "mkdir").await?;
         let exact_id = folder.id.as_str();
         let path_component = drive_path_component(name);
         let display_path = child_display_path(&parent.display_path, &path_component);
-        if let Some(occupied_id) = self
-            .named_child(parent, exact_id, name, folder.drive_id.as_deref())
+        if let Some(occupied) = self
+            .named_child(parent, folder.access(), name, folder.drive_id.as_deref())
             .await?
         {
             return Err(BackendError::Conflict {
-                object: self.object_ref(
-                    occupied_id,
-                    Some(parent.key.stable_id.clone()),
+                object: Box::new(self.child_ref(
+                    parent,
+                    occupied.id,
                     display_path,
-                ),
+                    occupied.resource_key,
+                    logical_key.as_deref(),
+                )),
             });
         }
         let file = self
             .client
-            .create_folder(exact_id, name)
+            .create_folder(folder.access(), name)
             .await
             .map_err(|err| backend_error(err, parent, "mkdir"))?;
         if !matches_child(&file, exact_id, name) || file.mime_type != FOLDER_MIME_TYPE {
@@ -1561,7 +1692,13 @@ impl BackendAdapter for GoogleDriveAdapter {
                 "Google Drive returned invalid folder metadata",
             ));
         }
-        Ok(self.object_ref(file.id, Some(parent.key.stable_id.clone()), display_path))
+        Ok(self.child_ref(
+            parent,
+            file.id,
+            display_path,
+            file.resource_key,
+            logical_key.as_deref(),
+        ))
     }
 
     async fn copy(
@@ -1571,6 +1708,23 @@ impl BackendAdapter for GoogleDriveAdapter {
         _options: CopyOptions,
     ) -> Result<OperationTicket, BackendError> {
         Err(BackendError::Unsupported { operation: "copy" })
+    }
+
+    fn object_ref_for_child(
+        &self,
+        parent: &ObjectRef,
+        name: &str,
+    ) -> Result<Option<ObjectRef>, BackendError> {
+        self.object_id(parent)?;
+        let path = child_display_path(&parent.display_path, &drive_path_component(name));
+        let pending = format!("pending:{}:{path}", self.backend_id.0);
+        Ok(Some(self.child_ref(
+            parent,
+            pending,
+            path,
+            None,
+            object_access(parent).key,
+        )))
     }
 
     fn rename_destination(
@@ -1661,60 +1815,69 @@ impl BackendAdapter for GoogleDriveAdapter {
                 ))
             }
         };
-        let root = self.move_metadata(root_id, src).await?;
+        let root_access = access_for(src, root_id);
+        let root_access = if root_access.key.is_none() {
+            access_for(dst, root_id)
+        } else {
+            root_access
+        };
+        let root = self.move_metadata_for(root_access, src, "move").await?;
         if root.mime_type != FOLDER_MIME_TYPE || root.drive_id != source.drive_id || root.id == id {
             return Err(invalid_data("Google Drive move has an invalid drive root"));
         }
         let is_root = |id: &StableId| id.0 == ROOT_ALIAS || id.0 == root.id;
-        let old_parent = if is_root(old) {
-            None
+        let old_folder;
+        let (old_parent, old_key) = if is_root(old) {
+            (&root, root.resource_key.as_deref())
         } else {
-            Some(self.move_parent(&old.0, src).await?)
+            let mut access = access_for(src, &old.0);
+            if old == new && access.key.is_none() {
+                access.key = access_for(dst, &new.0).key;
+            }
+            old_folder = self.move_parent(access, src).await?;
+            (&old_folder.0, old_folder.1.as_deref())
         };
-        let old_id = old_parent
-            .as_ref()
-            .map_or(root.id.as_str(), |folder| folder.id.as_str());
-        if single_parent(&source)? != old_id {
+        if single_parent(&source)? != old_parent.id {
             return Err(invalid_data(
                 "Google Drive move source is not under its expected parent",
             ));
         }
         let mut checked = HashSet::from([root.id.clone()]);
-        let old_id = if let Some(folder) = old_parent {
-            self.check_folder_ancestry(
-                folder,
-                &source.id,
-                source.drive_id.as_deref(),
-                src,
-                &mut checked,
-                "move",
-            )
-            .await?
-        } else {
-            root.id.clone()
-        };
-        let new_id = if old == new {
-            old_id.clone()
+        self.check_folder_ancestry(
+            old_parent,
+            &source.id,
+            source.drive_id.as_deref(),
+            src,
+            &mut checked,
+            "move",
+        )
+        .await?;
+        let new_folder;
+        let (new_parent, new_key) = if old == new {
+            (old_parent, old_key)
         } else if is_root(new) {
-            root.id
+            (&root, root.resource_key.as_deref())
         } else {
-            let folder = self.move_parent(&new.0, dst).await?;
+            new_folder = self.move_parent(access_for(dst, &new.0), dst).await?;
             self.check_folder_ancestry(
-                folder,
+                &new_folder.0,
                 &source.id,
                 source.drive_id.as_deref(),
                 dst,
                 &mut checked,
                 "move",
             )
-            .await?
+            .await?;
+            (&new_folder.0, new_folder.1.as_deref())
         };
         let requested = name.unwrap_or(&source.name);
         // Keep existing Drive names, including slashes, when moving or replaying.
         if name.is_some() && expected_name.is_none() && requested != source.name {
             validate_name(requested, false)?;
         }
-        let siblings = self.move_siblings(dst, &new_id, &source).await?;
+        let siblings = self
+            .move_siblings(dst, new_parent.access(), &source)
+            .await?;
         let display = listed_name(&source, requested);
         let conflicts = siblings
             .iter()
@@ -1722,7 +1885,7 @@ impl BackendAdapter for GoogleDriveAdapter {
             .take(2)
             .count();
         let conflict = || BackendError::Conflict {
-            object: dst.clone(),
+            object: Box::new(dst.clone()),
         };
         let name = match conflicts {
             0 => requested.to_owned(),
@@ -1751,7 +1914,7 @@ impl BackendAdapter for GoogleDriveAdapter {
             }
             _ => return Err(conflict()),
         };
-        if name == source.name && old_id == new_id {
+        if name == source.name && old_parent.id == new_parent.id {
             return Ok(None);
         }
         // A complete listing is not a lock: Drive does not enforce unique names.
@@ -1759,13 +1922,14 @@ impl BackendAdapter for GoogleDriveAdapter {
         let updated = self
             .client
             .update_location(
-                id,
+                source.access(),
                 (name != source.name).then_some(name.as_str()),
-                (old_id != new_id).then_some((old_id.as_str(), new_id.as_str())),
+                old_parent.access(),
+                new_parent.access(),
             )
             .await
             .map_err(|err| backend_error(err, src, "move"))?;
-        if !matches_child(&updated, &new_id, &name)
+        if !matches_child(&updated, &new_parent.id, &name)
             || updated.id != id
             || updated.drive_id != source.drive_id
             || updated.mime_type != source.mime_type
@@ -1780,6 +1944,12 @@ impl BackendAdapter for GoogleDriveAdapter {
                 &drive_path_component(&listed_name(&updated, &name)),
             ),
             parent_stable_id: dst.parent_stable_id.clone(),
+            context: drive_context(
+                updated.resource_key.or(source.resource_key),
+                new_key
+                    .or_else(|| parent_access(dst).and_then(|p| p.key))
+                    .map(str::to_owned),
+            ),
             ..src.clone()
         };
         Ok(Some(ExactMove {
@@ -1815,7 +1985,7 @@ impl BackendAdapter for GoogleDriveAdapter {
             }
             DeleteMode::Trash => self
                 .client
-                .trash_file(file_id)
+                .trash(object_access(object), parent_access(object))
                 .await
                 .map_err(|err| backend_error(err, object, "trash"))?,
             DeleteMode::Permanent => {
@@ -1892,6 +2062,7 @@ fn map_drive_children(
     dir: &ObjectRef,
     files: Vec<DriveFile>,
     drive_id: Option<&str>,
+    parent_key: Option<&str>,
 ) -> Result<Vec<ListedEntry>, BackendError> {
     files
         .into_iter()
@@ -1909,8 +2080,21 @@ fn map_drive_children(
                 content_metadata(&file, (!is_shortcut).then_some(&file), export.is_some());
             file.name = listed_name(&file, &file.name).into_owned();
             let is_dir = display_mime(&file) == Some(FOLDER_MIME_TYPE);
-            let mut name = adapter.child_entry(dir, file.id, file.name, is_dir);
-            name.is_symlink = is_shortcut;
+            let display_path =
+                child_display_path(&dir.display_path, &drive_path_component(&file.name));
+            let name = EntryNameOnly {
+                object_ref: adapter.child_ref(
+                    dir,
+                    file.id,
+                    display_path,
+                    file.resource_key,
+                    parent_key,
+                ),
+                name: file.name,
+                is_dir,
+                is_symlink: is_shortcut,
+                is_inaccessible: false,
+            };
             Ok(ListedEntry::WithMeta(EntryWithMeta {
                 name,
                 size,
@@ -2017,16 +2201,21 @@ fn single_parent(file: &DriveFile) -> Result<&str, BackendError> {
     }
 }
 
-fn shortcut_target_id(shortcut: &DriveFile) -> Result<&str, BackendError> {
+fn shortcut_target_access(shortcut: &DriveFile) -> Result<FileAccess<'_>, BackendError> {
     if shortcut.trashed {
         return Err(invalid_data("Google Drive shortcut is trashed"));
     }
-    shortcut
-        .shortcut_details
-        .as_ref()
-        .and_then(|details| details.target_id.as_deref())
+    let invalid = || invalid_data("Google Drive shortcut has no valid target ID");
+    let details = shortcut.shortcut_details.as_ref().ok_or_else(invalid)?;
+    let id = details
+        .target_id
+        .as_deref()
         .filter(|id| actual_id(id) && !id.chars().any(char::is_whitespace) && *id != shortcut.id)
-        .ok_or_else(|| invalid_data("Google Drive shortcut has no valid target ID"))
+        .ok_or_else(invalid)?;
+    Ok(FileAccess {
+        id,
+        key: details.target_resource_key.as_deref(),
+    })
 }
 
 fn display_mime(file: &DriveFile) -> Option<&str> {
@@ -2160,11 +2349,11 @@ fn backend_error(error: DriveError, object: &ObjectRef, operation: &'static str)
             })
         }
         DriveError::Status(StatusCode::FORBIDDEN) => BackendError::PermissionDenied {
-            object: object.clone(),
+            object: Box::new(object.clone()),
             operation,
         },
         DriveError::Status(StatusCode::NOT_FOUND | StatusCode::GONE) => BackendError::NotFound {
-            object: object.clone(),
+            object: Box::new(object.clone()),
         },
         DriveError::Timeout | DriveError::Transport => BackendError::Network(NetworkErrorDetail {
             message: error.to_string(),

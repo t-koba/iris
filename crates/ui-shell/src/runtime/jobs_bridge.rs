@@ -118,6 +118,7 @@ impl AppRuntime {
 
             items.push(PendingFileItem {
                 source: ObjectRef {
+                    context: None,
                     local_path_is_lossy: false,
                     key: ObjectKey {
                         backend_id: source_backend,

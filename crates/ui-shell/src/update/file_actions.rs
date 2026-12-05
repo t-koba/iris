@@ -1254,6 +1254,7 @@ mod tests {
 
     fn object_ref(path: &str) -> ObjectRef {
         ObjectRef {
+            context: None,
             local_path_is_lossy: false,
             key: ObjectKey {
                 backend_id: BackendId("local:test".to_string()),
@@ -1365,6 +1366,7 @@ mod tests {
             key: key.clone(),
             parent_stable_id: parent.clone(),
             display_path: path.into(),
+            context: None,
             local_path_is_lossy: false,
         });
         // The user may have navigated away while mkdir was running; journal the completed path.

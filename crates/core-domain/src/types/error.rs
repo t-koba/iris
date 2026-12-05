@@ -46,11 +46,11 @@ pub enum BackendError {
     Network(NetworkErrorDetail),
 
     #[error("not found: {}", .object.display_path)]
-    NotFound { object: ObjectRef },
+    NotFound { object: Box<ObjectRef> },
 
     #[error("permission denied: {operation} on {}", .object.display_path)]
     PermissionDenied {
-        object: ObjectRef,
+        object: Box<ObjectRef>,
         operation: &'static str,
     },
 
@@ -62,7 +62,7 @@ pub enum BackendError {
 
     /// An object with the same name already exists.
     #[error("conflict: {}", .object.display_path)]
-    Conflict { object: ObjectRef },
+    Conflict { object: Box<ObjectRef> },
 
     /// Backend-specific error.
     #[error("internal error: {0}")]

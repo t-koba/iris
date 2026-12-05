@@ -418,6 +418,7 @@ impl SmbAdapter {
             .contains(Smb2FileAttributes::REPARSE_POINT);
         ListedEntry::NameOnly(EntryNameOnly {
             object_ref: ObjectRef {
+                context: None,
                 local_path_is_lossy: false,
                 key: ObjectKey {
                     backend_id: self.backend_id.clone(),
@@ -448,7 +449,7 @@ impl SmbAdapter {
                     status: 0xc000_000f | 0xc000_0034 | 0xc000_003a,
                     ..
                 } => BackendError::NotFound {
-                    object: object.clone(),
+                    object: Box::new(object.clone()),
                 },
                 error => smb_network_error("stat child", error),
             })
@@ -565,7 +566,7 @@ impl SmbAdapter {
         match on_conflict {
             ConflictResolution::Overwrite => Ok(dst.display_path.clone()),
             ConflictResolution::Fail | ConflictResolution::Skip => Err(BackendError::Conflict {
-                object: dst.clone(),
+                object: Box::new(dst.clone()),
             }),
             ConflictResolution::Rename => {
                 for attempt in 1..=u32::MAX {
@@ -606,6 +607,7 @@ impl SmbAdapter {
 
     fn object_ref_for_display_path(&self, display_path: &str) -> ObjectRef {
         ObjectRef {
+            context: None,
             local_path_is_lossy: false,
             key: ObjectKey {
                 backend_id: self.backend_id.clone(),
@@ -795,7 +797,7 @@ impl SmbAdapter {
                     status: 0xc000_000f | 0xc000_0034 | 0xc000_003a,
                     ..
                 } => BackendError::NotFound {
-                    object: object.clone(),
+                    object: Box::new(object.clone()),
                 },
                 error => smb_network_error("recursive delete", error),
             })
@@ -1118,6 +1120,7 @@ impl BackendAdapter for SmbAdapter {
         let result = close_directory_after_create(&native.actor, directory).await;
         self.finish_mutation(&native, result).await?;
         Ok(ObjectRef {
+            context: None,
             local_path_is_lossy: false,
             key: ObjectKey {
                 backend_id: self.backend_id.clone(),
@@ -1437,6 +1440,7 @@ mod tests {
 
     fn object_ref(backend_id: &BackendId, display_path: &str) -> ObjectRef {
         ObjectRef {
+            context: None,
             local_path_is_lossy: false,
             key: ObjectKey {
                 backend_id: backend_id.clone(),

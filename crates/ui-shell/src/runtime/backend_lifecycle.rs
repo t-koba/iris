@@ -913,13 +913,40 @@ impl AppRuntime {
     }
 
     pub(super) fn remember_remote_object(&self, object: &ObjectRef, relative_path: &str) {
+        self.remember_remote_object_with_context(object, relative_path, false);
+    }
+
+    pub(super) fn remember_listed_remote_object(&self, object: &ObjectRef, relative_path: &str) {
+        self.remember_remote_object_with_context(object, relative_path, true);
+    }
+
+    fn remember_remote_object_with_context(
+        &self,
+        object: &ObjectRef,
+        relative_path: &str,
+        authoritative_context: bool,
+    ) {
         if let Some(parent) = &object.parent_stable_id {
-            self.known_remote_paths
+            let mut known = self
+                .known_remote_paths
                 .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .entry(object.key.backend_id.clone())
-                .or_default()
-                .remember(relative_path, &object.key.stable_id, parent);
+                .unwrap_or_else(|error| error.into_inner());
+            let paths = known.entry(object.key.backend_id.clone()).or_default();
+            if authoritative_context {
+                paths.remember_listed(
+                    relative_path,
+                    &object.key.stable_id,
+                    parent,
+                    object.context.as_ref(),
+                );
+            } else {
+                paths.remember(
+                    relative_path,
+                    &object.key.stable_id,
+                    parent,
+                    object.context.as_ref(),
+                );
+            }
         }
     }
 }

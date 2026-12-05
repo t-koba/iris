@@ -909,17 +909,30 @@ impl AppRuntime {
                 return Err(format!("Drive move source is no longer available: {error}"));
             }
         }
-        let create_ref = ObjectRef {
-            key: ObjectKey {
-                backend_id: src.backend_id.clone(),
-                stable_id: StableId(format!(
-                    "pending:recreate:{}",
-                    overwrite.0.source.display_path
-                )),
-            },
-            parent_stable_id: overwrite.0.source.parent_stable_id.clone(),
-            display_path: overwrite.0.source.display_path.clone(),
-            local_path_is_lossy: false,
+        let create_ref = if is_drive(&overwrite.0.source) {
+            // The fresh listing above proves the slot is vacant. Use the exact
+            // parent's current context, never the removed file's resource key.
+            let pending = self.object_ref_for_path(source_path, &src)?;
+            if !pending.key.stable_id.0.starts_with("pending:")
+                || pending.parent_stable_id != overwrite.0.source.parent_stable_id
+            {
+                return Err("Drive move source parent or destination slot changed".into());
+            }
+            pending
+        } else {
+            ObjectRef {
+                key: ObjectKey {
+                    backend_id: src.backend_id.clone(),
+                    stable_id: StableId(format!(
+                        "pending:recreate:{}",
+                        overwrite.0.source.display_path
+                    )),
+                },
+                parent_stable_id: overwrite.0.source.parent_stable_id.clone(),
+                display_path: overwrite.0.source.display_path.clone(),
+                context: None,
+                local_path_is_lossy: false,
+            }
         };
         let handle = overwrite
             .0

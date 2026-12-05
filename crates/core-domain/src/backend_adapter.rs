@@ -399,6 +399,7 @@ mod tests {
 
     fn test_object(path: &str) -> ObjectRef {
         ObjectRef {
+            context: None,
             local_path_is_lossy: false,
             key: ObjectKey {
                 backend_id: BackendId("test".to_string()),

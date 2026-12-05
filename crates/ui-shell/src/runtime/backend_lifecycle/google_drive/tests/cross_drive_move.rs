@@ -100,7 +100,7 @@ impl Endpoint {
     }
 
     async fn patch(&self, trashed: bool, response: Option<Value>) {
-        let fields = "id%2Cname%2CmimeType%2Cparents%2Csize%2CdriveId%2Ctrashed%2CexplicitlyTrashed%2CheadRevisionId%2Cversion";
+        let fields = "id%2Cname%2CmimeType%2Cparents%2Csize%2CdriveId%2Ctrashed%2CexplicitlyTrashed%2CheadRevisionId%2Cversion%2CresourceKey";
         let route = format!("{}?fields={fields}&supportsAllDrives=true", self.route());
         let (socket, body) = drive_request(&self.listener, "PATCH", &route).await;
         assert_eq!(
@@ -165,6 +165,7 @@ impl Pair {
                 },
                 parent_stable_id: Some(StableId(self.src.folder.into())),
                 display_path: self.src.path(),
+                context: None,
                 local_path_is_lossy: false,
             },
             destination_path: self.dst.path(),

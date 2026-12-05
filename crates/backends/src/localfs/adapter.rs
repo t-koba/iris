@@ -234,6 +234,7 @@ impl LocalFsAdapter {
             .to_string();
         let stable_id = get_stable_id(path)?;
         Ok(ObjectRef {
+            context: None,
             local_path_is_lossy: path.to_str().is_none(),
             key: ObjectKey {
                 backend_id: self.backend_id.clone(),
@@ -338,6 +339,7 @@ impl LocalFsAdapter {
             Err(_) => {
                 return Some(ListedEntry::NameOnly(EntryNameOnly {
                     object_ref: ObjectRef {
+                        context: None,
                         local_path_is_lossy: path.to_str().is_none(),
                         key: ObjectKey {
                             backend_id: self.backend_id.clone(),
@@ -359,6 +361,7 @@ impl LocalFsAdapter {
 
         Some(ListedEntry::NameOnly(EntryNameOnly {
             object_ref: ObjectRef {
+                context: None,
                 local_path_is_lossy: path.to_str().is_none(),
                 key: ObjectKey {
                     backend_id: self.backend_id.clone(),
@@ -380,7 +383,8 @@ impl BackendAdapter for LocalFsAdapter {
     async fn connect(&self) -> Result<BackendSession, BackendError> {
         if !self.root.exists() {
             return Err(BackendError::NotFound {
-                object: ObjectRef {
+                object: Box::new(ObjectRef {
+                    context: None,
                     local_path_is_lossy: false,
                     key: ObjectKey {
                         backend_id: self.backend_id.clone(),
@@ -388,7 +392,7 @@ impl BackendAdapter for LocalFsAdapter {
                     },
                     parent_stable_id: None,
                     display_path: self.root.to_string_lossy().to_string(),
-                },
+                }),
             });
         }
 
@@ -1069,7 +1073,8 @@ fn install_with_conflict(
 
 fn conflict_for(display_path: &str) -> BackendError {
     BackendError::Conflict {
-        object: ObjectRef {
+        object: Box::new(ObjectRef {
+            context: None,
             local_path_is_lossy: false,
             key: ObjectKey {
                 backend_id: BackendId("local".to_string()),
@@ -1077,7 +1082,7 @@ fn conflict_for(display_path: &str) -> BackendError {
             },
             parent_stable_id: None,
             display_path: display_path.to_string(),
-        },
+        }),
     }
 }
 
@@ -1132,6 +1137,7 @@ mod tests {
 
     fn root_ref(backend_id: &BackendId) -> ObjectRef {
         ObjectRef {
+            context: None,
             local_path_is_lossy: false,
             key: ObjectKey {
                 backend_id: backend_id.clone(),
@@ -1220,6 +1226,7 @@ mod tests {
         let alias = root.path().join("native-\u{fffd}.txt");
         std::fs::write(&alias, b"replacement sibling B").unwrap();
         let object = ObjectRef {
+            context: None,
             local_path_is_lossy: true,
             ..file_ref(&id, "native-\u{fffd}.txt")
         };
@@ -2177,6 +2184,7 @@ mod tests {
         let adapter = LocalFsAdapter::new(temp_dir.path().to_path_buf(), backend_id.clone());
         for name in ["dir-link", "dangling"] {
             let object = ObjectRef {
+                context: None,
                 local_path_is_lossy: false,
                 key: ObjectKey {
                     backend_id: backend_id.clone(),

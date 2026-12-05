@@ -213,7 +213,8 @@ impl S3Adapter {
 
     fn conflict_error(&self, key: String) -> BackendError {
         BackendError::Conflict {
-            object: ObjectRef {
+            object: Box::new(ObjectRef {
+                context: None,
                 local_path_is_lossy: false,
                 key: ObjectKey {
                     backend_id: self.backend_id.clone(),
@@ -221,7 +222,7 @@ impl S3Adapter {
                 },
                 parent_stable_id: None,
                 display_path: key,
-            },
+            }),
         }
     }
 
@@ -334,6 +335,7 @@ impl BackendAdapter for S3Adapter {
                 entries.push(ListedEntry::WithMeta(EntryWithMeta {
                     name: EntryNameOnly {
                         object_ref: ObjectRef {
+                            context: None,
                             local_path_is_lossy: false,
                             key: ObjectKey {
                                 backend_id: self.backend_id.clone(),
@@ -369,6 +371,7 @@ impl BackendAdapter for S3Adapter {
                 entries.push(ListedEntry::WithMeta(EntryWithMeta {
                     name: EntryNameOnly {
                         object_ref: ObjectRef {
+                            context: None,
                             local_path_is_lossy: false,
                             key: ObjectKey {
                                 backend_id: self.backend_id.clone(),
@@ -549,6 +552,7 @@ impl BackendAdapter for S3Adapter {
 
         Ok(MultipartUploadSession {
             destination: ObjectRef {
+                context: None,
                 local_path_is_lossy: false,
                 key: ObjectKey {
                     backend_id: self.backend_id.clone(),
@@ -584,7 +588,7 @@ impl BackendAdapter for S3Adapter {
                         .is_some_and(|service| service.meta().code() == Some("NoSuchUpload"))
                     {
                         BackendError::NotFound {
-                            object: session.destination.clone(),
+                            object: Box::new(session.destination.clone()),
                         }
                     } else {
                         self.network_error("list_parts", error)
@@ -731,6 +735,7 @@ impl BackendAdapter for S3Adapter {
         let display_path = self.display_path_from_key(&dir_key)?;
 
         Ok(ObjectRef {
+            context: None,
             local_path_is_lossy: false,
             key: ObjectKey {
                 backend_id: self.backend_id.clone(),

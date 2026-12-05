@@ -496,6 +496,7 @@ async fn create_local_directory_if_missing(
         .parent()
         .ok_or_else(|| format!("{} has no parent", path.display()))?;
     let parent_ref = ObjectRef {
+        context: None,
         local_path_is_lossy: parent.to_str().is_none(),
         key: ObjectKey {
             backend_id: resolved.backend_id.clone(),
