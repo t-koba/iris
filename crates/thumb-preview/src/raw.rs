@@ -28,7 +28,7 @@ use structured_metadata::*;
 use tiff::*;
 use tiff_numeric::*;
 
-const RAW_CORE_EXTENSIONS: &[&str] = &["arw", "cr3", "dng", "nef"];
+const RAW_CORE_EXTENSIONS: &[&str] = &["arw", "cr3", "dng", "nef", "nrw"];
 
 const MIN_JPEG_BYTES: usize = 256;
 // Keep the measured CR3 common path to one bounded prefix read.

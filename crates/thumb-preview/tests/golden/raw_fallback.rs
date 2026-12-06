@@ -37,6 +37,11 @@ fn raw_formats_extract_expected_embedded_preview_bytes() {
             (|jpeg| bigtiff_with_jpeg(96, jpeg)) as RawBuilder,
         ),
         ("nef", jpeg(768, 576), tiff_with_strips as RawBuilder),
+        (
+            "nrw",
+            jpeg(784, 588),
+            (|jpeg| tiff_with_jpeg(64, jpeg)) as RawBuilder,
+        ),
         ("orf", jpeg(800, 600), tiff_with_strips as RawBuilder),
         ("raf", jpeg(832, 624), raf_with_jpeg as RawBuilder),
         ("rw2", jpeg(864, 648), rw2_with_jpeg as RawBuilder),
@@ -123,7 +128,7 @@ fn raw_formats_without_structured_preview_return_unsupported() {
     let cancel_token = CancellationToken::new();
 
     for extension in [
-        "arw", "cr2", "cr3", "dng", "nef", "orf", "raf", "rw2", "x3f",
+        "arw", "cr2", "cr3", "dng", "nef", "nrw", "orf", "raf", "rw2", "x3f",
     ] {
         let path = temp.path().join(format!("missing-preview.{extension}"));
         std::fs::write(&path, &disguised_jpeg).expect("write disguised raw");

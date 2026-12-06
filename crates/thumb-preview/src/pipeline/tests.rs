@@ -27,7 +27,7 @@ fn classify_raw_by_extension_case_insensitive() {
 #[test]
 fn classify_all_fr032_raw_extensions() {
     let extensions = [
-        "arw", "cr2", "cr3", "dng", "nef", "orf", "raf", "rw2", "x3f",
+        "arw", "cr2", "cr3", "dng", "nef", "nrw", "orf", "raf", "rw2", "x3f",
     ];
     for ext in extensions {
         let file = format!("/tmp/sample.{}", ext);
@@ -41,10 +41,25 @@ fn classify_all_fr032_raw_extensions() {
 }
 
 #[test]
-fn classify_nrw_as_raw_but_reject_unsupported_embedded_preview() {
+fn classify_nrw_as_raw_and_gate_preview_support_with_raw_features() {
     let file_type = classify_for_local_path(Path::new("/tmp/sample.nrw"), None);
     assert!(matches!(file_type, Some(MediaFormat::Raw)));
-    assert!(!raw::supports_raw_extension("nrw"));
+    assert_eq!(
+        raw::supports_raw_extension("nrw"),
+        raw::supports_any_raw_thumbnails()
+    );
+    assert_eq!(
+        raw::supports_raw_extension("NRW"),
+        raw::supports_any_raw_thumbnails()
+    );
+    assert!(matches!(
+        classify_content_type(Some("image/x-nikon-nrw")),
+        Some(MediaFormat::Raw)
+    ));
+    assert_eq!(
+        raw_extension_hint(Path::new("/tmp/extensionless"), Some("image/x-nikon-nrw")),
+        Some("nrw")
+    );
 }
 
 fn expected_raw_support_error() -> &'static str {
@@ -627,40 +642,45 @@ async fn generate_requests_only_the_tail_after_a_large_remote_probe() {
 
 #[tokio::test]
 async fn generate_raw_thumbnail_via_structured_range_reads() {
-    let raw_bytes = tiff_with_jpeg(64, &jpeg(96, 64));
-    let reads = Arc::new(Mutex::new(Vec::new()));
-    let backend = MemoryBackend {
-        bytes: raw_bytes,
-        reads: reads.clone(),
-        content_type: Some("image/x-adobe-dng".to_string()),
-        ..MemoryBackend::default()
-    };
-    let object = object("sample.dng");
     let hint = ThumbnailHint {
         max_dimension: 128,
         preferred_formats: vec![iris_core_domain::types::thumbnail::ImageFormat::Jpeg],
     };
 
-    let result = ThumbnailPipeline::generate(
-        Arc::new(backend),
-        &object,
-        SourceSize::Unavailable,
-        &hint,
-        Some("image/x-adobe-dng"),
-        &CancellationToken::new(),
-    )
-    .await
-    .expect("generate structured RAW thumbnail");
+    for (extension, content_type) in [("dng", Some("image/x-adobe-dng")), ("nrw", None)] {
+        let raw_bytes = tiff_with_jpeg(64, &jpeg(96, 64));
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let backend = MemoryBackend {
+            bytes: raw_bytes,
+            reads: reads.clone(),
+            content_type: content_type.map(str::to_string),
+            ..MemoryBackend::default()
+        };
+        let object = object(&format!("sample.{extension}"));
 
-    assert_eq!((result.width, result.height), (96, 64));
-    let reads = reads.lock().expect("lock reads");
-    assert!(!reads.is_empty(), "expected partial reads");
-    assert!(reads.iter().all(Option::is_some), "full read fallback used");
-    assert!(
-        reads.len() <= 2,
-        "too many RAW range reads: {}",
-        reads.len()
-    );
+        let result = ThumbnailPipeline::generate(
+            Arc::new(backend),
+            &object,
+            SourceSize::Unavailable,
+            &hint,
+            content_type,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("generate structured .{extension} RAW thumbnail: {error}"));
+
+        assert_eq!((result.width, result.height), (96, 64), ".{extension}");
+        let reads = reads.lock().expect("lock reads");
+        assert!(!reads.is_empty(), "expected partial reads for .{extension}");
+        assert!(reads.iter().all(|range| range
+            .as_ref()
+            .is_some_and(|range| range.length.is_some_and(|length| length <= 256 * 1024))));
+        assert!(
+            reads.len() <= 2,
+            "too many .{extension} RAW range reads: {}",
+            reads.len()
+        );
+    }
 }
 
 #[cfg(any(feature = "raw-core", feature = "raw-full"))]
@@ -672,6 +692,7 @@ async fn extensionless_raw_mime_previews_obey_feature_gates() {
     let cases = [
         ("image/x-canon-cr2", "cr2", tiff.clone()),
         ("image/x-nikon-nef", "nef", tiff.clone()),
+        ("image/x-nikon-nrw", "nrw", tiff.clone()),
         ("IMAGE/X-SONY-ARW; charset=binary", "arw", tiff),
         ("image/x-olympus-orf", "orf", tiff_with_jpeg(64, &preview)),
         ("image/x-panasonic-rw2", "rw2", rw2_with_jpeg(&preview)),
@@ -688,7 +709,7 @@ async fn extensionless_raw_mime_previews_obey_feature_gates() {
         let path = directory.path().join(format!("extensionless-{extension}"));
         std::fs::write(&path, &bytes).expect("write synthetic RAW");
         let expected_supported =
-            cfg!(feature = "raw-full") || matches!(extension, "arw" | "cr3" | "nef");
+            cfg!(feature = "raw-full") || matches!(extension, "arw" | "cr3" | "nef" | "nrw");
         assert_eq!(
             raw::supports_raw_extension(extension),
             expected_supported,

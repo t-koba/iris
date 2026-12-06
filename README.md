@@ -12,7 +12,7 @@ Rust と [iced](https://iced.rs) で作ったクロスプラットフォーム�
   Linux では GIO（`gio mount`・デスクトップのファイルマネージャー）でマウントした共有もボリュームに表示します
 - **高速転送**: マウント済みの SMB/NFS 共有を SSH ホストに対応付けると、SFTP / rsync で直接転送します
 - **プレビュー**: JPEG・PNG・GIF・BMP・TIFF・WebP・ICO・AVIF・JPEG 2000・JPEG XR・JPEG XL・HEIC/HEIF、
-  RAW の埋め込みプレビュー（ARW・CR3・DNG・NEF。`raw-full` では CR2・ORF・RAF・RW2・X3F も）、動画（FFmpeg）、PDF
+  RAW の埋め込みプレビュー（ARW・CR3・DNG・NEF・NRW。`raw-full` では CR2・ORF・RAF・RW2・X3F も）、動画（FFmpeg）、PDF
 - **フィルタ**: 名前のあいまい一致、種類、サイズ、日付、カメラ・レンズ、GPS 範囲（地図）、PDF の本文、サブフォルダの再帰検索
 - **ファイル操作**: コピー・移動（移動は「コピー → 検証 → 元を削除」の順）、一時停止・再開・キャンセル、
   アプリ再起動後の再開、競合時の確認、元に戻す／やり直し。
@@ -121,10 +121,8 @@ cargo build --release -p iris-ui-shell --no-default-features --features minimal
 |---|---|
 | `video` | FFmpeg による動画サムネイル（標準で有効） |
 | `pdf` | pdfium による PDF プレビュー（標準で有効） |
-| `raw-full` | RAW の埋め込みプレビュー（ARW・CR2・CR3・DNG・NEF・ORF・RAF・RW2・X3F。標準で有効） |
-| `raw-core` / `minimal` | RAW は ARW・CR3・DNG・NEF のみ。`minimal` は動画・PDF も無効 |
-
-Nikon NRW は RAW として認識しますが、埋め込みプレビュー抽出には未対応です。
+| `raw-full` | RAW の埋め込みプレビュー（ARW・CR2・CR3・DNG・NEF・NRW・ORF・RAF・RW2・X3F。標準で有効） |
+| `raw-core` / `minimal` | RAW は ARW・CR3・DNG・NEF・NRW のみ。`minimal` は動画・PDF も無効 |
 
 ## 保存先
 

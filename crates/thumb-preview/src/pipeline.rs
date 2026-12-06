@@ -26,6 +26,7 @@ const RAW_MIME_EXTENSION_HINTS: &[(&str, &str)] = &[
     ("image/x-adobe-dng", "dng"),
     ("image/x-canon-cr2", "cr2"),
     ("image/x-nikon-nef", "nef"),
+    ("image/x-nikon-nrw", "nrw"),
     ("image/x-sony-arw", "arw"),
     ("image/x-olympus-orf", "orf"),
     ("image/x-panasonic-rw2", "rw2"),
@@ -507,6 +508,7 @@ fn is_raw_content_type(ct: &str) -> bool {
     ct.contains("x-canon-cr2")
         || ct.contains("x-canon-cr3")
         || ct.contains("x-nikon-nef")
+        || ct.contains("x-nikon-nrw")
         || ct.contains("x-sony-arw")
         || ct.contains("x-fuji-raf")
         || ct.contains("x-olympus-orf")
