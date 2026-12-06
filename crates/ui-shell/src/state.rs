@@ -53,13 +53,14 @@ pub use tasks::{
 pub(crate) struct PendingSftpOpen {
     pub id: String,
     pub pane: usize,
-    pub tab_index: usize,
+    pub tab_identity: Arc<()>,
     pub current_path: String,
     pub generation: Arc<tokio_util::sync::CancellationToken>,
 }
 
 pub struct PaneTabs {
     tabs: Vec<PaneState>,
+    tab_identities: Vec<Arc<()>>,
     active: usize,
 }
 
@@ -74,6 +75,7 @@ impl Default for PaneTabs {
     fn default() -> Self {
         Self {
             tabs: vec![PaneState::default()],
+            tab_identities: vec![Arc::new(())],
             active: 0,
         }
     }
@@ -90,6 +92,10 @@ impl PaneTabs {
 
     pub fn active_index(&self) -> usize {
         self.active
+    }
+
+    pub(crate) fn active_tab_identity(&self) -> Arc<()> {
+        Arc::clone(&self.tab_identities[self.active])
     }
 
     pub fn tabs(&self) -> &[PaneState] {
@@ -368,6 +374,7 @@ impl AppState {
         let tabs = &mut self.panes[pane_idx];
         let insert_at = tabs.active + 1;
         tabs.tabs.insert(insert_at, tab);
+        tabs.tab_identities.insert(insert_at, Arc::new(()));
         tabs.active = insert_at;
         insert_at
     }
@@ -379,6 +386,7 @@ impl AppState {
         }
 
         tabs.tabs.remove(tab_idx);
+        tabs.tab_identities.remove(tab_idx);
         if tabs.active > tab_idx {
             tabs.active -= 1;
         } else if tabs.active >= tabs.tabs.len() {
@@ -413,6 +421,8 @@ impl AppState {
 
         let tab = tabs.tabs.remove(from);
         tabs.tabs.insert(to, tab);
+        let identity = tabs.tab_identities.remove(from);
+        tabs.tab_identities.insert(to, identity);
         if tabs.active == from {
             tabs.active = to;
         } else if from < tabs.active && to >= tabs.active {
@@ -444,7 +454,7 @@ impl AppState {
 
     pub(crate) fn sftp_open_context_matches(&self, pending: &PendingSftpOpen) -> bool {
         let tabs = self.pane_tabs(pending.pane);
-        tabs.active_index() == pending.tab_index
+        Arc::ptr_eq(&tabs.active_tab_identity(), &pending.tab_identity)
             && tabs.active().current_path == pending.current_path
     }
 
@@ -496,7 +506,12 @@ impl AppState {
                 })
                 .collect::<Vec<_>>();
             active = active.min(tabs.len() - 1);
-            self.panes[pane_idx] = PaneTabs { tabs, active };
+            let tab_identities = (0..tabs.len()).map(|_| Arc::new(())).collect();
+            self.panes[pane_idx] = PaneTabs {
+                tabs,
+                tab_identities,
+                active,
+            };
             restored = true;
         }
         restored

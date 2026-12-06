@@ -702,7 +702,7 @@ mod tests {
         state.pending_sftp_open = Some(PendingSftpOpen {
             id: "second".into(),
             pane: 0,
-            tab_index: 0,
+            tab_identity: state.pane_tabs(0).active_tab_identity(),
             current_path: String::new(),
             generation: Default::default(),
         });

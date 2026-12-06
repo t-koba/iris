@@ -193,7 +193,7 @@ fn open(state: &mut AppState, id: String) -> Task<Message> {
     state.pending_sftp_open = Some(PendingSftpOpen {
         id,
         pane,
-        tab_index: state.pane_tabs(pane).active_index(),
+        tab_identity: state.pane_tabs(pane).active_tab_identity(),
         current_path: state.pane(pane).current_path.clone(),
         generation: generation.clone(),
     });
@@ -512,6 +512,48 @@ mod tests {
             .into(),
         );
         assert_eq!(state.pane(0).current_path, "/tab-b");
+    }
+
+    #[test]
+    fn pending_sftp_open_is_cancelled_when_its_tab_is_closed_at_same_path() {
+        use crate::messages::TabMessage;
+        use crate::test_support::saved_sftp_location;
+        use crate::update::update;
+        use std::sync::Arc;
+
+        let location = saved_sftp_location("synthetic-close-same-path");
+        let mut state = AppState::default();
+        state.layout_restored = true;
+        state.saved_sftp_locations.push(location.clone());
+        state.pane_mut(0).current_path = "/same-path".into();
+        state.open_tab(0);
+        state.pane_mut(0).current_path = "/same-path".into();
+        state.switch_tab(0, 0);
+        assert_eq!(state.pane_tabs(0).tabs()[0].current_path, "/same-path");
+        assert_eq!(state.pane_tabs(0).tabs()[1].current_path, "/same-path");
+
+        let _open = update(&mut state, SftpMessage::Open(location.id.clone()).into());
+        let original_tab = state.pane_tabs(0).active_tab_identity();
+        let generation = state.pending_sftp_open.as_ref().unwrap().generation.clone();
+        let _close = update(&mut state, TabMessage::Close { pane: 0, tab: 0 }.into());
+        assert!(state.pending_sftp_open.is_none());
+        assert!(generation.is_cancelled());
+        assert_eq!(state.pane_tabs(0).active_index(), 0);
+        assert_eq!(state.pane(0).current_path, "/same-path");
+        assert!(!Arc::ptr_eq(
+            &state.pane_tabs(0).active_tab_identity(),
+            &original_tab
+        ));
+
+        let _late_completion = update(
+            &mut state,
+            SftpMessage::Opened {
+                generation,
+                result: Ok("/__iris_remote__/sftp:stale".into()),
+            }
+            .into(),
+        );
+        assert_eq!(state.pane(0).current_path, "/same-path");
     }
 
     #[tokio::test]
