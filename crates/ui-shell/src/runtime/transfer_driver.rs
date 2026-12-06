@@ -1370,10 +1370,61 @@ impl AppRuntime {
             tests::AdmissionStage::BeforeDriveMoveCleanup,
         )
         .await;
-        // Fail before deleting any source entry when a late child appeared after
-        // enumeration. The receipt journal holds exactly the visited children.
-        self.verify_drive_move_journal_complete(context, &journal)
+        // Check the exact journal before source cleanup; source files are not trashed until
+        // atomic empty-only probes have confirmed the directory set a second time.
+        let empty = std::collections::HashSet::new();
+        self.verify_drive_move_journal_complete(context, &journal, &empty)
             .await?;
+
+        // Establish atomic empty-only removal support before trashing copied files. The
+        // probe is safe for non-empty directories and exposes children added after listing
+        // to the second exact-set check.
+        let mut removed_directories = std::collections::HashSet::new();
+        for directory in &journal.directories {
+            if removed_directories.contains(&directory.key.stable_id) {
+                continue;
+            }
+            wait_if_paused_or_canceled(context.control).await?;
+            let resolved = self.resolve_backend(Path::new(&directory.display_path));
+            let object = self.source_object_ref(directory, &resolved)?;
+            match resolved.adapter.remove_empty_directory(&object).await {
+                Ok(true) => {
+                    let has_journaled_children = journal.files.iter().any(|file| {
+                        file.source.parent_stable_id.as_ref() == Some(&directory.key.stable_id)
+                    }) || journal.directories.iter().any(|child| {
+                        child.key.stable_id != directory.key.stable_id
+                            && !removed_directories.contains(&child.key.stable_id)
+                            && child.parent_stable_id.as_ref() == Some(&directory.key.stable_id)
+                    });
+                    self.invalidate_transfer_path(
+                        Path::new(&directory.display_path),
+                        &resolved,
+                        &object,
+                    );
+                    if has_journaled_children {
+                        return Err(format!(
+                            "Drive Move source changed before deletion: directory became empty: {}",
+                            directory.display_path
+                        ));
+                    }
+                    removed_directories.insert(directory.key.stable_id.clone());
+                }
+                Ok(false) => {
+                    self.clear_negative_path(&resolved.backend_id, &directory.display_path);
+                }
+                Err(error) => {
+                    self.clear_negative_path(&resolved.backend_id, &directory.display_path);
+                    return Err(format!(
+                        "Drive Move incomplete: could not safely remove source directory {}: {}",
+                        directory.display_path,
+                        context.guidance.format_backend(error)
+                    ));
+                }
+            }
+        }
+        self.verify_drive_move_journal_complete(context, &journal, &removed_directories)
+            .await?;
+
         for file in &journal.files {
             self.remove_drive_move_source(
                 context,
@@ -1387,6 +1438,9 @@ impl AppRuntime {
         }
         let mut removed_all = true;
         for source in &journal.directories {
+            if removed_directories.contains(&source.key.stable_id) {
+                continue;
+            }
             removed_all &= self
                 .remove_drive_move_source(context, source, None, true, None, None)
                 .await?;
@@ -1394,13 +1448,14 @@ impl AppRuntime {
         Ok(removed_all)
     }
 
-    /// Freshly compare every enumerated source directory's exact child-ID set with the
-    /// receipt journal. An extra (late unvisited) child fails before any deletion, so
-    /// unvisited objects stay untouched.
+    /// Freshly compare every remaining source directory's exact child-ID set with the
+    /// receipt journal. An extra (late unvisited) child fails before source files are
+    /// trashed, so unvisited objects stay untouched.
     async fn verify_drive_move_journal_complete(
         &self,
         context: &TransferExecutionContext<'_>,
         journal: &DriveMoveSources,
+        removed_directories: &std::collections::HashSet<StableId>,
     ) -> Result<(), String> {
         use std::collections::{HashMap, HashSet};
         let mut known: HashMap<StableId, HashSet<(StableId, String)>> = HashMap::new();
@@ -1425,6 +1480,9 @@ impl AppRuntime {
             }
         }
         for directory in &journal.directories {
+            if removed_directories.contains(&directory.key.stable_id) {
+                continue;
+            }
             if let Some(parent) = &directory.parent_stable_id {
                 known.entry(parent.clone()).or_default().insert((
                     directory.key.stable_id.clone(),

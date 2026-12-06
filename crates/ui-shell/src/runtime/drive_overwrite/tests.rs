@@ -102,7 +102,9 @@ struct DriveState {
     mutate_target_after_source_read: bool,
     replace_source_after_target_write: bool,
     supports_delete: bool,
+    can_rename: bool,
     can_pin_move_source: bool,
+    supports_remove_empty_directory: bool,
     conditional_trash: Option<ConditionalTrash>,
     source_exists: bool,
     source_at_original_path: bool,
@@ -581,11 +583,30 @@ impl BackendAdapter for MemoryDrive {
 
     async fn move_object(
         &self,
-        _: &ObjectRef,
-        _: &ObjectRef,
-        _: MoveOptions,
+        src: &ObjectRef,
+        dst: &ObjectRef,
+        options: MoveOptions,
     ) -> Result<OperationTicket, BackendError> {
-        unreachable!("exact overwrite does not move objects")
+        let source_name = src.display_path.rsplit('/').next().unwrap_or_default();
+        let destination_name = dst.display_path.rsplit('/').next().unwrap_or_default();
+        self.move_with_identity(
+            src,
+            dst,
+            ExactMoveOptions {
+                name: (source_name != destination_name).then_some(destination_name),
+                on_conflict: options.on_conflict,
+                expected_name: None,
+            },
+        )
+        .await?;
+        Ok(OperationTicket {
+            id: TicketId(999),
+            kind: OperationKind::Move,
+        })
+    }
+
+    fn move_preserves_stable_ids(&self) -> bool {
+        lock(&self.0).can_rename
     }
 
     async fn trash_if_match(
@@ -880,22 +901,26 @@ impl BackendAdapter for MemoryDrive {
         let mut drive = lock(&self.0);
         drive.remove_empty_directory_calls += 1;
         assert_eq!(object.key.stable_id.0, TEST_SOURCE_DIR);
-        assert!(drive.source_children.is_empty());
-        if let Some(child) = drive.late_source_child.take() {
-            // The empty list is already returned. Another client creates a child just
-            // before the storage system checks emptiness in the removal operation.
-            drive.source_children.push(child);
-            Ok(false)
-        } else {
-            Err(BackendError::Unsupported {
+        if !drive.supports_remove_empty_directory {
+            return Err(BackendError::Unsupported {
                 operation: "remove empty directory",
-            })
+            });
         }
+        if let Some(child) = drive.late_source_child.take() {
+            // A concurrent create races the backend's atomic emptiness check.
+            drive.source_children.push(child);
+        }
+        if !drive.source_children.is_empty() {
+            return Ok(false);
+        }
+        drive.source_directory = None;
+        Ok(true)
     }
 
     fn capabilities(&self) -> CapabilitySet {
         let drive = lock(&self.0);
         CapabilitySet {
+            can_rename: drive.can_rename,
             can_trash: true,
             can_permanently_delete: drive.supports_delete,
             can_conditional_trash: drive.conditional_trash.is_some(),
@@ -980,7 +1005,9 @@ impl Fixture {
             mutate_target_after_source_read: false,
             replace_source_after_target_write: false,
             supports_delete: true,
+            can_rename: false,
             can_pin_move_source: false,
+            supports_remove_empty_directory: false,
             conditional_trash: Some(ConditionalTrash {
                 etag: Some(ORIGINAL_REVISION),
                 edit_on_overwrite: false,
@@ -1562,21 +1589,13 @@ async fn directory_copy_reports_an_unidentified_create_without_trashing_it() {
 }
 
 #[tokio::test]
-async fn directory_move_keeps_a_local_child_added_after_enumeration() {
+async fn directory_move_keeps_a_remote_child_added_after_enumeration() {
     use crate::runtime::transfer_driver::tests::install_directory_child_pause;
 
     let fixture = Fixture::new();
-    let source = tempfile::tempdir().unwrap();
-    let copied = source.path().join("copied.bin");
-    let unvisited = source.path().join("unvisited.bin");
-    std::fs::write(&copied, AFTER).unwrap();
-    let source_ref = ObjectRef {
-        display_path: source.path().to_str().unwrap().into(),
-        ..fixture
-            .runtime
-            .object_ref_for_drop_path(source.path())
-            .unwrap()
-    };
+    let source = fixture.ordered_source_directory(&[("copied.bin", AFTER)]);
+    let (source, source_backend) = fixture.register_remote_source_backend(source);
+    lock(&fixture.drive.0).supports_remove_empty_directory = true;
     let destination = virtual_root_path(&fixture.target.key.backend_id).join("new-folder");
     let job_id = JobId(9_101_004);
     fixture
@@ -1588,7 +1607,7 @@ async fn directory_move_keeps_a_local_child_added_after_enumeration() {
         job_id.clone(),
         0,
         PendingFileItem {
-            source: source_ref,
+            source,
             destination_path: destination.to_string_lossy().into_owned(),
             installed_path: None,
             undoable: false,
@@ -1601,42 +1620,55 @@ async fn directory_move_keeps_a_local_child_added_after_enumeration() {
         () = pause.entered.notified() => {}
         result = &mut transfer => panic!("transfer did not reach its first child: {result:?}"),
     }
-    std::fs::write(&unvisited, RACED).unwrap();
+    lock(&fixture.drive.0).source_children.push(File {
+        object: ObjectRef {
+            key: ObjectKey {
+                backend_id: source_backend,
+                stable_id: StableId("late-child".into()),
+            },
+            parent_stable_id: Some(StableId(TEST_SOURCE_DIR.into())),
+            display_path: "test-source/unvisited.bin".into(),
+            context: None,
+            local_path_is_lossy: false,
+        },
+        bytes: RACED.to_vec(),
+    });
     pause.release.notify_one();
     let error = transfer.await.unwrap().unwrap_err();
 
     assert!(
-        error.message().contains("Drive Move source changed")
-            || error.message().contains("Drive Move incomplete"),
+        error.message().contains("Drive Move source changed"),
         "{error:?}"
     );
-    // Failing before any deletion keeps both the visited child and the late file.
-    assert!(source.path().is_dir());
-    assert_eq!(std::fs::read(&unvisited).unwrap(), RACED);
-    assert_eq!(std::fs::read(&copied).unwrap(), AFTER);
     let drive = lock(&fixture.drive.0);
-    let [file] = drive.created_files.as_slice() else {
-        panic!("only the enumerated child should have been copied");
-    };
-    assert_eq!(file.object.display_path, "new-folder/copied.bin");
-    assert_eq!(file.bytes, AFTER);
+    assert!(drive.source_directory.is_some());
+    assert_eq!(drive.source_children.len(), 2);
+    assert!(drive.trashed_ids.is_empty());
+    assert_eq!(drive.created_files.len(), 1);
+    assert_eq!(
+        drive.created_files[0].object.display_path,
+        "new-folder/copied.bin"
+    );
+    assert_eq!(drive.created_files[0].bytes, AFTER);
+    assert!(drive
+        .source_children
+        .iter()
+        .any(
+            |child| child.object.display_path == "test-source/unvisited.bin"
+                && child.bytes == RACED
+        ));
+    drop(drive);
     fixture.runtime.cancel_job(&job_id);
 }
 
 #[tokio::test]
-async fn directory_move_refreshes_an_empty_source_before_removing_it() {
+async fn directory_move_refreshes_an_empty_remote_source_before_removing_it() {
     use crate::runtime::transfer_driver::tests::install_drive_move_cleanup_pause;
 
     let fixture = Fixture::new();
-    let source = tempfile::tempdir().unwrap();
-    let late_file = source.path().join("late.bin");
-    let source_ref = ObjectRef {
-        display_path: source.path().to_str().unwrap().into(),
-        ..fixture
-            .runtime
-            .object_ref_for_drop_path(source.path())
-            .unwrap()
-    };
+    let source = fixture.ordered_source_directory(&[]);
+    let (source, source_backend) = fixture.register_remote_source_backend(source);
+    lock(&fixture.drive.0).supports_remove_empty_directory = true;
     let destination = virtual_root_path(&fixture.target.key.backend_id).join("empty-folder");
     let job_id = JobId(9_101_010);
     fixture
@@ -1648,7 +1680,7 @@ async fn directory_move_refreshes_an_empty_source_before_removing_it() {
         job_id.clone(),
         0,
         PendingFileItem {
-            source: source_ref,
+            source,
             destination_path: destination.to_string_lossy().into_owned(),
             installed_path: None,
             undoable: false,
@@ -1659,9 +1691,21 @@ async fn directory_move_refreshes_an_empty_source_before_removing_it() {
     ));
     tokio::select! {
         () = pause.entered.notified() => {}
-        result = &mut transfer => panic!("transfer did not reach Drive Move cleanup: {result:?}"),
+        result = &mut transfer => panic!("transfer did not reach remote source cleanup: {result:?}"),
     }
-    std::fs::write(&late_file, RACED).unwrap();
+    lock(&fixture.drive.0).source_children.push(File {
+        object: ObjectRef {
+            key: ObjectKey {
+                backend_id: source_backend,
+                stable_id: StableId("late-child".into()),
+            },
+            parent_stable_id: Some(StableId(TEST_SOURCE_DIR.into())),
+            display_path: "test-source/late.bin".into(),
+            context: None,
+            local_path_is_lossy: false,
+        },
+        bytes: RACED.to_vec(),
+    });
     pause.release.notify_one();
     let error = transfer.await.unwrap().unwrap_err();
 
@@ -1669,9 +1713,13 @@ async fn directory_move_refreshes_an_empty_source_before_removing_it() {
         error.message().contains("source changed before deletion"),
         "{error:?}"
     );
-    assert_eq!(std::fs::read(&late_file).unwrap(), RACED);
-    assert!(source.path().is_dir());
-    assert!(lock(&fixture.drive.0).created_files.is_empty());
+    let drive = lock(&fixture.drive.0);
+    assert!(drive.source_directory.is_some());
+    assert_eq!(drive.source_children.len(), 1);
+    assert!(drive.trashed_ids.is_empty());
+    assert!(drive.created_files.is_empty());
+    assert_eq!(drive.remove_empty_directory_calls, 0);
+    drop(drive);
     fixture.runtime.cancel_job(&job_id);
 }
 
@@ -1689,6 +1737,7 @@ async fn directory_move_uses_exact_identity_without_recursive_delete() {
             let mut drive = lock(&fixture.drive.0);
             drive.late_source_child = drive.source_children.pop();
         }
+        lock(&fixture.drive.0).can_rename = true;
         let destination = virtual_root_path(&fixture.target.key.backend_id).join("new-folder");
         let job_id = JobId(9_101_011);
         fixture
@@ -1747,7 +1796,7 @@ async fn directory_move_uses_exact_identity_without_recursive_delete() {
 }
 
 #[tokio::test]
-async fn remote_directory_move_preserves_late_child_and_fails_closed_on_unsupported_cleanup() {
+async fn remote_directory_move_checks_cleanup_before_trashing_children() {
     use crate::runtime::negative_cache::NegativeCacheKind;
     use crate::runtime::transfer_driver::tests::install_drive_move_cleanup_pause;
 
@@ -1769,6 +1818,7 @@ async fn remote_directory_move_preserves_late_child_and_fails_closed_on_unsuppor
         } else {
             None
         };
+        lock(&fixture.drive.0).supports_remove_empty_directory = race;
         let source_path = source.display_path.clone();
         let destination = virtual_root_path(&fixture.target.key.backend_id).join("new-folder");
         let job_id = JobId(if race { 9_101_012 } else { 9_101_013 });
@@ -1804,29 +1854,31 @@ async fn remote_directory_move_preserves_late_child_and_fails_closed_on_unsuppor
             &source_path,
             NegativeCacheKind::MissingPath,
         ));
-        // The fake source hides this child from listings until the empty-only remove call,
-        // modelling a concurrent create that races the final cleanup probe.
+        // This child is hidden from the listing until the atomic empty-only probe.
         if let Some(child) = late_child.take() {
             lock(&fixture.drive.0).late_source_child = Some(child);
         }
         pause.release.notify_one();
         let error = transfer.await.unwrap().unwrap_err();
-        let message = error.message();
-        assert!(message.contains("Drive Move incomplete"), "{error:?}");
-        assert!(
-            if race {
-                message.contains("source directory not empty")
-            } else {
-                message.contains("could not safely remove source directory")
-            },
-            "{error:?}"
-        );
+        if race {
+            assert!(
+                error.message().contains("source changed before deletion"),
+                "{error:?}"
+            );
+        } else {
+            assert!(
+                error
+                    .message()
+                    .contains("could not safely remove source directory"),
+                "{error:?}"
+            );
+        }
 
         let drive = lock(&fixture.drive.0);
         let source_directory = drive
             .source_directory
             .as_ref()
-            .expect("source directory must not be recursively deleted");
+            .expect("source directory remains after incomplete Move");
         assert_eq!(source_directory.key.backend_id, source_backend);
         assert_eq!(source_directory.display_path, source_path);
         assert_eq!(drive.remove_empty_directory_calls, 1);
@@ -1834,16 +1886,18 @@ async fn remote_directory_move_preserves_late_child_and_fails_closed_on_unsuppor
         assert_eq!(drive.created_files[0].bytes, AFTER);
         assert!(drive.created_folder.is_some());
         assert!(drive.trashed_ids.is_empty());
+        assert!(drive.late_source_child.is_none());
         if race {
-            assert!(drive.late_source_child.is_none());
-            let [child] = drive.source_children.as_slice() else {
-                panic!("the concurrently added source child must remain");
-            };
-            assert_eq!(child.object.display_path, "test-source/late.bin");
-            assert_eq!(child.bytes, RACED);
+            assert_eq!(drive.source_children.len(), 2);
+            assert!(drive.source_children.iter().any(|child| {
+                child.object.display_path == "test-source/late.bin" && child.bytes == RACED
+            }));
         } else {
-            assert!(drive.source_children.is_empty());
-            assert!(drive.late_source_child.is_none());
+            let [child] = drive.source_children.as_slice() else {
+                panic!("unsupported cleanup must not trash the copied source child");
+            };
+            assert_eq!(child.object.display_path, "test-source/copied.bin");
+            assert_eq!(child.bytes, AFTER);
         }
         drop(drive);
         assert!(!fixture.runtime.negative_cache_contains(
@@ -1856,20 +1910,12 @@ async fn remote_directory_move_preserves_late_child_and_fails_closed_on_unsuppor
 }
 
 #[tokio::test]
-async fn directory_move_deletes_local_tree_after_verified_copies() {
+async fn directory_move_deletes_remote_tree_after_verified_copies() {
     let fixture = Fixture::new();
-    let source = tempfile::tempdir().unwrap();
-    let first = source.path().join("a-first.bin");
-    let second = source.path().join("b-second.bin");
-    std::fs::write(&first, AFTER).unwrap();
-    std::fs::write(&second, AFTER).unwrap();
-    let source_ref = ObjectRef {
-        display_path: source.path().to_str().unwrap().into(),
-        ..fixture
-            .runtime
-            .object_ref_for_drop_path(source.path())
-            .unwrap()
-    };
+    let source =
+        fixture.ordered_source_directory(&[("a-first.bin", AFTER), ("b-second.bin", AFTER)]);
+    let (source, _) = fixture.register_remote_source_backend(source);
+    lock(&fixture.drive.0).supports_remove_empty_directory = true;
     let destination = virtual_root_path(&fixture.target.key.backend_id).join("new-folder");
     let job_id = JobId(9_101_007);
     fixture
@@ -1881,7 +1927,7 @@ async fn directory_move_deletes_local_tree_after_verified_copies() {
             job_id.clone(),
             0,
             PendingFileItem {
-                source: source_ref,
+                source,
                 destination_path: destination.to_string_lossy().into_owned(),
                 installed_path: None,
                 undoable: false,
@@ -1891,11 +1937,20 @@ async fn directory_move_deletes_local_tree_after_verified_copies() {
             0,
         )
         .await
-        .expect("verified copies should let the Move delete its sources");
+        .expect("verified copies and atomic empty-only cleanup complete the Move");
 
     assert!(outcome.applied);
-    assert!(!source.path().exists());
     let drive = lock(&fixture.drive.0);
+    assert!(drive.source_directory.is_none());
+    assert!(drive.source_children.is_empty());
+    assert_eq!(
+        drive.trashed_ids,
+        [
+            StableId("test-child-0".into()),
+            StableId("test-child-1".into())
+        ]
+    );
+    assert_eq!(drive.remove_empty_directory_calls, 2);
     assert_eq!(drive.created_files.len(), 2);
     let mut names = drive
         .created_files
@@ -1913,24 +1968,18 @@ async fn directory_move_deletes_local_tree_after_verified_copies() {
     for file in &drive.created_files {
         assert_eq!(file.bytes, AFTER);
     }
+    drop(drive);
     fixture.runtime.cancel_job(&job_id);
 }
 
 #[tokio::test]
-async fn directory_move_preserves_source_when_destination_changes_after_copy() {
+async fn directory_move_preserves_source_when_remote_destination_changes_after_copy() {
     use crate::runtime::transfer_driver::tests::install_drive_move_cleanup_pause;
 
     let fixture = Fixture::new();
-    let source = tempfile::tempdir().unwrap();
-    let victim = source.path().join("victim.bin");
-    std::fs::write(&victim, AFTER).unwrap();
-    let source_ref = ObjectRef {
-        display_path: source.path().to_str().unwrap().into(),
-        ..fixture
-            .runtime
-            .object_ref_for_drop_path(source.path())
-            .unwrap()
-    };
+    let source = fixture.ordered_source_directory(&[("victim.bin", AFTER)]);
+    let (source, _) = fixture.register_remote_source_backend(source);
+    lock(&fixture.drive.0).supports_remove_empty_directory = true;
     let destination = virtual_root_path(&fixture.target.key.backend_id).join("new-folder");
     let job_id = JobId(9_101_008);
     fixture
@@ -1942,7 +1991,7 @@ async fn directory_move_preserves_source_when_destination_changes_after_copy() {
         job_id.clone(),
         0,
         PendingFileItem {
-            source: source_ref,
+            source,
             destination_path: destination.to_string_lossy().into_owned(),
             installed_path: None,
             undoable: false,
@@ -1965,27 +2014,24 @@ async fn directory_move_preserves_source_when_destination_changes_after_copy() {
             || error.message().contains("Drive Move"),
         "{error:?}"
     );
-    assert!(source.path().is_dir());
-    assert_eq!(std::fs::read(&victim).unwrap(), AFTER);
-    assert_eq!(lock(&fixture.drive.0).created_files[0].bytes, RACED);
+    let drive = lock(&fixture.drive.0);
+    assert!(drive.source_directory.is_some());
+    assert_eq!(drive.source_children.len(), 1);
+    assert!(drive.trashed_ids.is_empty());
+    assert_eq!(drive.source_children[0].bytes, AFTER);
+    assert_eq!(drive.created_files[0].bytes, RACED);
+    drop(drive);
     fixture.runtime.cancel_job(&job_id);
 }
 
 #[tokio::test]
-async fn directory_move_overwrite_keeps_source_when_destination_changes_before_cleanup() {
+async fn directory_move_overwrite_keeps_remote_source_when_destination_changes_before_cleanup() {
     use crate::runtime::transfer_driver::tests::install_drive_move_cleanup_pause;
 
     let fixture = Fixture::new();
-    let source = tempfile::tempdir().unwrap();
-    let source_file = source.path().join("target.bin");
-    std::fs::write(&source_file, AFTER).unwrap();
-    let source_ref = ObjectRef {
-        display_path: source.path().to_str().unwrap().into(),
-        ..fixture
-            .runtime
-            .object_ref_for_drop_path(source.path())
-            .unwrap()
-    };
+    let source = fixture.ordered_source_directory(&[("target.bin", AFTER)]);
+    let (source, _) = fixture.register_remote_source_backend(source);
+    lock(&fixture.drive.0).supports_remove_empty_directory = true;
     let destination = virtual_root_path(&fixture.target.key.backend_id);
     let job_id = JobId(9_101_009);
     fixture
@@ -1997,7 +2043,7 @@ async fn directory_move_overwrite_keeps_source_when_destination_changes_before_c
         job_id.clone(),
         0,
         PendingFileItem {
-            source: source_ref,
+            source,
             destination_path: destination.to_string_lossy().into_owned(),
             installed_path: None,
             undoable: false,
@@ -2020,29 +2066,23 @@ async fn directory_move_overwrite_keeps_source_when_destination_changes_before_c
             .contains("destination changed before source deletion"),
         "{error:?}"
     );
-    assert!(source.path().is_dir());
-    assert_eq!(std::fs::read(&source_file).unwrap(), AFTER);
-    assert_eq!(lock(&fixture.drive.0).target.bytes, RACED);
+    let drive = lock(&fixture.drive.0);
+    assert!(drive.source_directory.is_some());
+    assert_eq!(drive.source_children.len(), 1);
+    assert!(drive.trashed_ids.is_empty());
+    assert_eq!(drive.source_children[0].bytes, AFTER);
+    assert_eq!(drive.target.bytes, RACED);
+    drop(drive);
     fixture.runtime.cancel_job(&job_id);
 }
 
 #[tokio::test]
-async fn directory_move_skip_preserves_even_the_source_child_that_was_copied() {
+async fn directory_move_skip_preserves_even_the_remote_source_child_that_was_copied() {
     use crate::runtime::transfer_driver::tests::install_directory_child_pause;
 
     let fixture = Fixture::new();
-    let source = tempfile::tempdir().unwrap();
-    let skipped = source.path().join("skipped.bin");
-    let copied = source.path().join("copied.bin");
-    std::fs::write(&skipped, AFTER).unwrap();
-    std::fs::write(&copied, AFTER).unwrap();
-    let source_ref = ObjectRef {
-        display_path: source.path().to_str().unwrap().into(),
-        ..fixture
-            .runtime
-            .object_ref_for_drop_path(source.path())
-            .unwrap()
-    };
+    let source = fixture.ordered_source_directory(&[("skipped.bin", AFTER), ("copied.bin", AFTER)]);
+    let (source, _) = fixture.register_remote_source_backend(source);
     let root = virtual_root_path(&fixture.target.key.backend_id);
     let destination = root.join("new-folder");
     let mut raced = fixture.target.clone();
@@ -2060,7 +2100,7 @@ async fn directory_move_skip_preserves_even_the_source_child_that_was_copied() {
         job_id.clone(),
         0,
         PendingFileItem {
-            source: source_ref,
+            source,
             destination_path: destination.to_string_lossy().into_owned(),
             installed_path: None,
             undoable: false,
@@ -2089,9 +2129,8 @@ async fn directory_move_skip_preserves_even_the_source_child_that_was_copied() {
         .expect("a skipped child is a successful partial operation");
 
     assert!(!outcome.applied);
-    assert_eq!(std::fs::read(&skipped).unwrap(), AFTER);
-    assert_eq!(std::fs::read(&copied).unwrap(), AFTER);
     let drive = lock(&fixture.drive.0);
+    assert_eq!(drive.source_children.len(), 2);
     assert_eq!(drive.writes, 1);
     assert_eq!(drive.created_files[0].bytes, RACED);
     assert_eq!(
@@ -2099,61 +2138,75 @@ async fn directory_move_skip_preserves_even_the_source_child_that_was_copied() {
         "new-folder/copied.bin"
     );
     assert_eq!(drive.created_files[1].bytes, AFTER);
+    drop(drive);
     fixture.runtime.cancel_job(&job_id);
 }
 
 #[tokio::test]
-async fn directory_move_overwrite_keeps_undo_for_the_removed_file() {
-    let fixture = Fixture::new();
-    let source = tempfile::tempdir().unwrap();
-    let source_file = source.path().join("target.bin");
-    std::fs::write(&source_file, AFTER).unwrap();
-    let source_ref = ObjectRef {
-        display_path: source.path().to_str().unwrap().into(),
-        ..fixture
+async fn local_directory_move_to_drive_fails_closed_before_overwrite() {
+    for (index, with_child) in [true, false].into_iter().enumerate() {
+        let fixture = Fixture::new();
+        let source = tempfile::tempdir().unwrap();
+        let source_file = source.path().join("target.bin");
+        if with_child {
+            std::fs::write(&source_file, AFTER).unwrap();
+        }
+        let source_ref = ObjectRef {
+            display_path: source.path().to_str().unwrap().into(),
+            ..fixture
+                .runtime
+                .object_ref_for_drop_path(source.path())
+                .unwrap()
+        };
+        let job_id = JobId(9_101_006 + index as u64);
+        fixture
             .runtime
-            .object_ref_for_drop_path(source.path())
-            .unwrap()
-    };
-    let job_id = JobId(9_101_006);
-    fixture
-        .runtime
-        .job_manager
-        .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
-    let (outcome, receipts) = Arc::clone(&fixture.runtime)
-        .apply_pending_item_recording(
-            job_id.clone(),
-            0,
-            (
-                PendingFileItem {
-                    source: source_ref,
-                    destination_path: virtual_root_path(&fixture.target.key.backend_id)
-                        .to_string_lossy()
-                        .into_owned(),
-                    installed_path: None,
-                    undoable: false,
-                },
-                None,
-                None,
-            ),
-            true,
-            ConflictResolution::Overwrite,
-            0,
-        )
-        .await;
-    assert!(outcome.unwrap().applied);
-    assert!(!source.path().exists());
-    fixture.assert_target(&fixture.target, AFTER, 1);
-    let [receipt] = receipts.as_slice() else {
-        panic!("expected the overwrite receipt")
-    };
-    fixture.replay(receipt, true).await.unwrap();
-    assert_eq!(std::fs::read(&source_file).unwrap(), AFTER);
-    fixture.assert_target(&fixture.target, BEFORE, 2);
-    fixture.replay(receipt, false).await.unwrap();
-    assert!(!source_file.exists());
-    fixture.assert_target(&fixture.target, AFTER, 3);
-    fixture.runtime.cancel_job(&job_id);
+            .job_manager
+            .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
+        let (outcome, receipts) = Arc::clone(&fixture.runtime)
+            .apply_pending_item_recording(
+                job_id.clone(),
+                0,
+                (
+                    PendingFileItem {
+                        source: source_ref,
+                        destination_path: virtual_root_path(&fixture.target.key.backend_id)
+                            .to_string_lossy()
+                            .into_owned(),
+                        installed_path: None,
+                        undoable: false,
+                    },
+                    None,
+                    None,
+                ),
+                true,
+                ConflictResolution::Overwrite,
+                0,
+            )
+            .await;
+        let error = outcome.expect_err("LocalFS cross-backend directory Move is unsupported");
+        assert_eq!(
+            error,
+            crate::runtime::TransferFailure::Error(
+                fixture
+                    .runtime
+                    .backend_error_guidance()
+                    .cross_backend_move_unsupported
+                    .clone(),
+            )
+        );
+        assert!(receipts.is_empty());
+        assert!(source.path().is_dir());
+        if with_child {
+            assert_eq!(std::fs::read(&source_file).unwrap(), AFTER);
+        }
+        fixture.assert_target(&fixture.target, BEFORE, 0);
+        let drive = lock(&fixture.drive.0);
+        assert!(drive.created_files.is_empty());
+        assert!(drive.trashed_ids.is_empty());
+        drop(drive);
+        fixture.runtime.cancel_job(&job_id);
+    }
 }
 
 #[tokio::test]
@@ -3168,18 +3221,22 @@ async fn drive_directory_cleanup_uses_each_copied_files_revision() {
         let f = Fixture::new();
         let source = f.ordered_source_directory(&[("copied.bin", AFTER)]);
         let (source, _) = f.register_remote_source_backend(source);
-        lock(&f.drive.0).conditional_trash = Some(ConditionalTrash {
-            etag: captured,
-            edit_on_overwrite: false,
-            omit_create_etag: false,
-        });
+        {
+            let mut state = lock(&f.drive.0);
+            state.conditional_trash = Some(ConditionalTrash {
+                etag: captured,
+                edit_on_overwrite: false,
+                omit_create_etag: false,
+            });
+            state.supports_remove_empty_directory = true;
+        }
         let destination = virtual_root_path(&f.target.key.backend_id).join("new-folder");
         let job_id = JobId(9_101_030 + index as u64);
         f.runtime
             .job_manager
             .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
         let pause = install_drive_move_cleanup_pause(&job_id);
-        let error = tokio::time::timeout(PROBE_TIMEOUT, async {
+        let outcome = tokio::time::timeout(PROBE_TIMEOUT, async {
             let transfer = Arc::clone(&f.runtime).apply_pending_item(
                 job_id.clone(),
                 0,
@@ -3200,32 +3257,43 @@ async fn drive_directory_cleanup_uses_each_copied_files_revision() {
                 state.conditional_trash.as_mut().unwrap().etag = Some(ORIGINAL_REVISION);
                 pause.release.notify_one();
             });
-            outcome.unwrap_err()
+            outcome
         })
         .await
         .expect("directory copy and cleanup should finish");
-        let message = error.message();
         let state = lock(&f.drive.0);
         assert_eq!(state.created_files[0].bytes, AFTER);
-        assert!(state.source_directory.is_some());
         match captured {
             Some(ORIGINAL_REVISION) => {
                 assert!(
-                    message.contains("could not safely remove source directory"),
-                    "{error:?}"
+                    outcome
+                        .expect("matching source ETag should allow cleanup")
+                        .applied
                 );
+                assert!(state.source_directory.is_none());
                 assert!(state.source_children.is_empty());
                 assert_eq!(state.trashed_ids.len(), 1);
             }
-            _ => {
+            Some(_) => {
+                let error = outcome.unwrap_err();
                 assert!(
-                    message.to_lowercase().contains(if captured.is_none() {
-                        "strong etag"
-                    } else {
-                        "source revision changed"
-                    }),
+                    error
+                        .message()
+                        .to_lowercase()
+                        .contains("source revision changed"),
                     "{error:?}"
                 );
+                assert!(state.source_directory.is_some());
+                assert_eq!(state.source_children[0].bytes, AFTER);
+                assert!(state.trashed_ids.is_empty());
+            }
+            None => {
+                let error = outcome.unwrap_err();
+                assert!(
+                    error.message().to_lowercase().contains("strong etag"),
+                    "{error:?}"
+                );
+                assert!(state.source_directory.is_some());
                 assert_eq!(state.source_children[0].bytes, AFTER);
                 assert!(state.trashed_ids.is_empty());
             }
