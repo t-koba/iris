@@ -2863,6 +2863,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn localfs_move_is_refused_before_copy_and_source_removal() {
+        let source_root = tempdir().expect("create source tempdir");
+        let destination_root = tempdir().expect("create destination tempdir");
+        let source_path = source_root.path().join("source.bin");
+        let destination_path = destination_root.path().join("destination.bin");
+        fs::write(&source_path, b"source bytes")
+            .await
+            .expect("write synthetic source");
+        let source = LocalFsAdapter::new(
+            source_root.path().to_path_buf(),
+            BackendId("local-source".into()),
+        );
+        let destination = LocalFsAdapter::new(
+            destination_root.path().to_path_buf(),
+            BackendId("local-destination".into()),
+        );
+        let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+
+        let error = move_via_copy_with_verify_and_control(
+            &source,
+            &make_ref("local-source", "source.bin"),
+            &destination,
+            &make_ref("local-destination", "destination.bin"),
+            &tx,
+            MoveCopyOptions::default(),
+        )
+        .await
+        .expect_err("LocalFS must not advertise identity-bound source removal");
+
+        assert!(matches!(error, BackendError::Unsupported { .. }));
+        assert_eq!(fs::read(&source_path).await.unwrap(), b"source bytes");
+        assert!(!destination_path.exists());
+        let mut entries = fs::read_dir(destination_root.path()).await.unwrap();
+        assert!(entries.next_entry().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn copy_delete_move_without_revision_removal_is_refused_before_copy() {
         let source = MockBackend::new("s3-compatible", false);
         let destination = MockBackend::new("dst", false);

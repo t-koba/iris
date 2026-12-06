@@ -1,3 +1,4 @@
+use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::windows::{
@@ -5,10 +6,12 @@ use std::os::windows::{
     io::AsRawHandle,
 };
 use std::path::Path;
+use std::ptr;
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_PRIVILEGE_NOT_HELD,
-    ERROR_SHARING_VIOLATION, GENERIC_READ,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED,
+    ERROR_PRIVILEGE_NOT_HELD, ERROR_SHARING_VIOLATION, GENERIC_READ,
 };
+
 use windows_sys::Win32::Storage::FileSystem::{
     FileAttributeTagInfo, FileDispositionInfo, FileStandardInfo, GetFileInformationByHandleEx,
     GetVolumeInformationByHandleW, SetFileInformationByHandle, DELETE, FILE_ATTRIBUTE_DIRECTORY,
@@ -16,6 +19,105 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_MODE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
 };
+
+const PAGE_READWRITE: u32 = 0x04;
+const FILE_MAP_WRITE: u32 = 0x0002;
+
+// Keep the mapping probe test-only without enabling extra dependency features.
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    #[link_name = "CreateFileMappingW"]
+    fn create_file_mapping_w(
+        file: *mut c_void,
+        attributes: *const c_void,
+        protect: u32,
+        max_size_high: u32,
+        max_size_low: u32,
+        name: *const u16,
+    ) -> *mut c_void;
+    #[link_name = "MapViewOfFile"]
+    fn map_view_of_file(
+        mapping: *mut c_void,
+        desired_access: u32,
+        offset_high: u32,
+        offset_low: u32,
+        bytes_to_map: usize,
+    ) -> *mut c_void;
+    #[link_name = "FlushViewOfFile"]
+    fn flush_view_of_file(base_address: *const c_void, bytes_to_flush: usize) -> i32;
+    #[link_name = "UnmapViewOfFile"]
+    fn unmap_view_of_file(base_address: *const c_void) -> i32;
+}
+
+struct WritableMapping {
+    mapping: *mut c_void,
+    view: *mut c_void,
+    length: usize,
+}
+
+impl WritableMapping {
+    fn new(file: &File, length: usize) -> io::Result<Self> {
+        // SAFETY: `file` owns a valid handle; a null security descriptor and name
+        // request an unnamed read/write mapping over the existing file.
+        let mapping = unsafe {
+            create_file_mapping_w(
+                file.as_raw_handle(),
+                ptr::null(),
+                PAGE_READWRITE,
+                0,
+                0,
+                ptr::null(),
+            )
+        };
+        if mapping.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `mapping` is a valid mapping handle, and `length` is bounded by
+        // the non-empty file used by this test.
+        let view = unsafe { map_view_of_file(mapping, FILE_MAP_WRITE, 0, 0, length) };
+        if view.is_null() {
+            let error = io::Error::last_os_error();
+            // SAFETY: `mapping` remains a valid handle owned by this constructor.
+            unsafe {
+                CloseHandle(mapping);
+            }
+            return Err(error);
+        }
+        Ok(Self {
+            mapping,
+            view,
+            length,
+        })
+    }
+
+    fn overwrite(&self, bytes: &[u8]) -> io::Result<()> {
+        if bytes.len() > self.length {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "mapped write exceeds the view",
+            ));
+        }
+        // SAFETY: the view is writable and `bytes.len()` is bounded by its size.
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), self.view.cast::<u8>(), bytes.len());
+        }
+        // SAFETY: the view remains mapped for its full recorded length.
+        if unsafe { flush_view_of_file(self.view, self.length) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for WritableMapping {
+    fn drop(&mut self) {
+        // SAFETY: both handles were created by this value and have not been released.
+        unsafe {
+            let _ = unmap_view_of_file(self.view);
+            let _ = CloseHandle(self.mapping);
+        }
+    }
+}
 
 fn pin(path: &Path) -> io::Result<File> {
     open_for_disposition(path, FILE_SHARE_READ)
@@ -161,6 +263,39 @@ fn assert_mutation_denied(operation: &str, error: io::Error) {
 fn temp_fixture_volume_is_ntfs() {
     let temp = tempfile::tempdir().unwrap();
     require_temp_volume_is_ntfs(&temp);
+}
+
+#[test]
+fn writable_mapping_after_origin_handle_close_refuses_file_pin() {
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let path = temp.path().join("mapped-source");
+    let initial = b"original-content";
+    fs::write(&path, initial).unwrap();
+
+    let source = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .open(&path)
+        .unwrap();
+    let mapping = WritableMapping::new(&source, initial.len()).unwrap();
+    drop(source); // The writable view, not the originating file handle, remains live.
+
+    let error = match pin(&path) {
+        Err(error) => error,
+        Ok(handle) => {
+            drop(handle);
+            panic!("a source pin must refuse while a writable mapping remains live");
+        }
+    };
+    assert_mutation_denied("pin source with a live writable mapping", error);
+
+    // Prove the mapping remains a real writer after the source handle closes and
+    // after the pin attempt; no source removal is requested by this probe.
+    mapping.overwrite(b"mapped---content").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"mapped---content");
+    assert!(path.try_exists().unwrap());
 }
 
 #[test]
