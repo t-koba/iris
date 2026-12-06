@@ -245,6 +245,7 @@ backend-error-permission = Permission denied for this operation.
 backend-error-storage-full = Storage is full.
 backend-error-unsupported = This backend does not support that operation.
 backend-error-drive-source-move-unsupported = Google Drive does not document revision-conditional source removal, so Iris cannot safely move items to another backend. Copy the items, verify the destination, then delete the originals manually if intended, or move them within the same Drive.
+backend-error-drive-existing-target-move-unsupported = Iris cannot safely complete a Move onto an existing Google Drive file. The existing destination was left unchanged. To continue, Copy the item, verify the destination, then delete the source manually if intended.
 backend-error-cross-backend-move-unsupported = Iris cannot safely remove this source after a cross-backend copy because it may have changed. Copy the items, verify the destination, then delete the originals manually if intended.
 backend-error-conflict = An item with the same name already exists.
 backend-error-internal = The backend operation failed. See the log for details.

@@ -1422,7 +1422,7 @@ async fn local_relay_move_refuses_before_drive_transfer() {
             };
             let guidance = drive.runtime.backend_error_guidance();
             let expected = if existing_size.is_some() {
-                "Moving onto an existing Google Drive file requires a strong ETag and conditional source removal; destination was left unchanged"
+                &guidance.drive_existing_target_move_unsupported
             } else {
                 &guidance.cross_backend_move_unsupported
             };

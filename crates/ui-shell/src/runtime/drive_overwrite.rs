@@ -366,14 +366,13 @@ impl AppRuntime {
         // This separate overwrite/undo path needs a reversible destination snapshot and
         // conditional source cleanup; do not let it bypass copy-delete move admission.
         let capabilities = src.adapter.capabilities();
-        if capabilities.can_pin_move_source {
-            return Err("Moving an exact-version source onto an existing Google Drive file is unsupported; destination was left unchanged".into());
-        }
-        if !(capabilities.can_etag && capabilities.can_conditional_trash) {
-            return Err(
-                "Moving onto an existing Google Drive file requires a strong ETag and conditional source removal; destination was left unchanged"
-                    .into(),
-            );
+        if capabilities.can_pin_move_source
+            || !(capabilities.can_etag && capabilities.can_conditional_trash)
+        {
+            return Err(self
+                .backend_error_guidance()
+                .drive_existing_target_move_unsupported
+                .clone());
         }
         let reservation = self.drive_overwrites.reserve(target)?;
         let saved = reservation.saved();

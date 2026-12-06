@@ -2701,7 +2701,12 @@ async fn drive_overwrite_refuses_pinned_move_sources_before_writing() {
     lock(&f.drive.0).can_pin_move_source = true;
     let evidence = DestinationWriteEvidence::default();
     let error = f.drive_move_with_evidence(&evidence).await.unwrap_err();
-    assert!(error.contains("exact-version source"), "{error}");
+    assert_eq!(
+        error,
+        f.runtime
+            .backend_error_guidance()
+            .drive_existing_target_move_unsupported
+    );
     assert_eq!(evidence.current(), TransferWriteOutcome::NoWrite);
     f.assert_target(&f.target, BEFORE, 0);
     f.assert_source(true, AFTER);
@@ -2733,9 +2738,11 @@ async fn drive_move_refuses_permanent_delete_without_conditional_source_removal(
     }
     let evidence = DestinationWriteEvidence::default();
     let error = f.drive_move_with_evidence(&evidence).await.unwrap_err();
-    assert!(
-        error.contains("strong ETag and conditional source removal"),
-        "{error}"
+    assert_eq!(
+        error,
+        f.runtime
+            .backend_error_guidance()
+            .drive_existing_target_move_unsupported
     );
     assert_eq!(evidence.current(), TransferWriteOutcome::NoWrite);
     f.assert_target(&f.target, BEFORE, 0);
