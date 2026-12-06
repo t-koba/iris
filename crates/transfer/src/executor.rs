@@ -40,6 +40,8 @@ pub struct TransferResult {
     pub bytes_transferred: u64,
     /// Exact destination returned by the write, when the adapter confirms its identity.
     pub destination: Option<ObjectRef>,
+    /// ETag returned by the destination write; cleanup consumers validate its strength.
+    pub destination_etag: Option<String>,
 }
 
 struct ProgressReader {
@@ -624,8 +626,9 @@ async fn write_relay_stream(
 
     let write_result = dst_backend
         .write_from_reader(dst, Box::pin(reader), total_bytes, on_conflict)
-        .await;
-    let destination = write_result?.stable_id.map(|id| {
+        .await?;
+    let destination_etag = write_result.etag;
+    let destination = write_result.stable_id.map(|id| {
         let mut destination = dst.clone();
         destination.key.stable_id = id;
         destination
@@ -645,6 +648,7 @@ async fn write_relay_stream(
         removed_pinned_source: false,
         bytes_transferred: total_bytes.unwrap_or(bytes_read),
         destination,
+        destination_etag,
     })
 }
 
@@ -656,6 +660,7 @@ pub fn finish_file(progress_tx: &watch::Sender<ProgressInfo>, bytes: u64) -> Tra
         removed_pinned_source: false,
         bytes_transferred: bytes,
         destination: None,
+        destination_etag: None,
     }
 }
 
@@ -787,6 +792,7 @@ async fn execute_copy_delete_move(
                 removed_pinned_source: false,
                 bytes_transferred: size,
                 destination: None,
+                destination_etag: None,
             }
         } else {
             relay_copy(

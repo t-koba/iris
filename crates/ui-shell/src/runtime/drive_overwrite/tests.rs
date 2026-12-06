@@ -8,6 +8,7 @@ use iris_core_domain::types::operation::{
 };
 use iris_core_domain::types::options::ExactMoveOptions;
 use iris_core_domain::types::session::BackendSession;
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -72,6 +73,7 @@ struct ConditionalTrash {
 }
 
 const ORIGINAL_REVISION: &str = r#""original""#;
+const CREATED_REVISION: &str = r#""created""#;
 const RECREATED_REVISION: &str = r#""recreated""#;
 const NEWER_REVISION: &str = r#""newer""#;
 
@@ -79,6 +81,7 @@ struct DriveState {
     source: File,
     target: File,
     created_files: Vec<File>,
+    created_file_etags: HashMap<StableId, String>,
     created_folder: Option<ObjectRef>,
     source_directory: Option<ObjectRef>,
     source_children: Vec<File>,
@@ -473,6 +476,16 @@ impl BackendAdapter for MemoryDrive {
             };
             let id = (!matches!(drive.write_fault, WriteFault::CreateWithoutId))
                 .then(|| object.key.stable_id.clone());
+            let etag = drive
+                .conditional_trash
+                .as_ref()
+                .filter(|conditional| !conditional.omit_create_etag)
+                .map(|_| CREATED_REVISION.to_owned());
+            if let Some(etag) = &etag {
+                drive
+                    .created_file_etags
+                    .insert(object.key.stable_id.clone(), etag.clone());
+            }
             drive.created_files.push(File { object, bytes });
             return Ok(WriteOutcome {
                 ticket: OperationTicket {
@@ -480,7 +493,7 @@ impl BackendAdapter for MemoryDrive {
                     kind: OperationKind::Copy,
                 },
                 stable_id: id,
-                etag: None,
+                etag,
             });
         }
         assert!(matches!(policy, ConflictResolution::Overwrite));
@@ -582,6 +595,29 @@ impl BackendAdapter for MemoryDrive {
     ) -> Result<OperationTicket, BackendError> {
         let (ticket, after_commit) = {
             let mut drive = lock(&self.0);
+            if let Some(index) = drive
+                .created_files
+                .iter()
+                .position(|file| file.object.key == object.key)
+            {
+                if drive
+                    .created_file_etags
+                    .get(&object.key.stable_id)
+                    .map(String::as_str)
+                    != Some(expected)
+                {
+                    return Err(BackendError::Conflict {
+                        object: Box::new(object.clone()),
+                    });
+                }
+                drive.created_files.remove(index);
+                drive.created_file_etags.remove(&object.key.stable_id);
+                drive.trashed_ids.push(object.key.stable_id.clone());
+                return Ok(OperationTicket {
+                    id: TicketId(999),
+                    kind: OperationKind::Delete,
+                });
+            }
             if drive.conditional_trash.as_ref().unwrap().etag != Some(expected) {
                 return Err(BackendError::Conflict {
                     object: Box::new(object.clone()),
@@ -661,6 +697,7 @@ impl BackendAdapter for MemoryDrive {
                 .position(|file| file.object.key.stable_id == object.key.stable_id)
             {
                 drive.created_files.remove(index);
+                drive.created_file_etags.remove(&object.key.stable_id);
                 return Ok(OperationTicket {
                     id: TicketId(999),
                     kind: OperationKind::Delete,
@@ -922,6 +959,7 @@ impl Fixture {
             source: source_file,
             target: target_file,
             created_files: Vec::new(),
+            created_file_etags: HashMap::new(),
             created_folder: None,
             source_directory: None,
             source_children: Vec::new(),
@@ -1336,6 +1374,59 @@ async fn directory_copy_preserves_late_child_added_after_empty_rollback_probe() 
     assert_eq!(drive.created_files.len(), 1);
     assert_ref(&drive.created_files[0].object, &late_child);
     assert_eq!(drive.created_files[0].bytes, RACED);
+    fixture.runtime.cancel_job(&job_id);
+}
+
+#[tokio::test]
+async fn directory_copy_preserves_created_file_when_write_has_no_etag() {
+    use crate::runtime::transfer_driver::tests::install_directory_child_pause;
+
+    let fixture = Fixture::new();
+    lock(&fixture.drive.0)
+        .conditional_trash
+        .as_mut()
+        .unwrap()
+        .omit_create_etag = true;
+    let source = fixture.ordered_source_directory(&[("a-owned.bin", AFTER), ("b-gone.bin", AFTER)]);
+    let (source, _) = fixture.register_remote_source_backend(source);
+    let destination = virtual_root_path(&fixture.target.key.backend_id).join("new-folder");
+    let job_id = JobId(9_101_014);
+    fixture
+        .runtime
+        .job_manager
+        .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
+    let child_pause = install_directory_child_pause(&job_id);
+    let mut transfer = tokio::spawn(Arc::clone(&fixture.runtime).apply_pending_item(
+        job_id.clone(),
+        0,
+        PendingFileItem {
+            source,
+            destination_path: destination.to_string_lossy().into_owned(),
+            installed_path: None,
+            undoable: false,
+        },
+        false,
+        ConflictResolution::Fail,
+        0,
+    ));
+    tokio::select! {
+        () = child_pause.entered.notified() => {}
+        result = &mut transfer => panic!("transfer did not reach its first child: {result:?}"),
+    }
+
+    lock(&fixture.drive.0).source_children.remove(1);
+    child_pause.release.notify_one();
+    let error = transfer.await.unwrap().unwrap_err();
+    assert!(
+        error.message().contains("without a strong ETag"),
+        "{error:?}"
+    );
+    let drive = lock(&fixture.drive.0);
+    assert_eq!(drive.created_files.len(), 1);
+    assert_eq!(drive.created_files[0].bytes, AFTER);
+    assert!(drive.created_file_etags.is_empty());
+    assert!(drive.trashed_ids.is_empty());
+    assert!(drive.created_folder.is_some());
     fixture.runtime.cancel_job(&job_id);
 }
 

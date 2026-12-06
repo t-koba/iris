@@ -153,6 +153,7 @@ impl DestinationWriteEvidence {
 
 struct CreatedDriveObject {
     object: ObjectRef,
+    etag: Option<String>,
     is_directory: bool,
 }
 
@@ -1209,6 +1210,7 @@ impl AppRuntime {
                     .expect("created Drive objects")
                     .push(CreatedDriveObject {
                         object,
+                        etag: None,
                         is_directory: true,
                     });
             }
@@ -1717,19 +1719,42 @@ impl AppRuntime {
                     failures.push(failure);
                     failed_objects.push(CreatedDriveObject {
                         object: entry.object.clone(),
+                        etag: entry.etag.clone(),
                         is_directory: true,
                     });
                     continue;
                 }
-                if let Err(error) = destination
-                    .adapter
-                    .delete(&entry.object, DeleteMode::Trash)
-                    .await
-                {
-                    failures.push(format!("could not trash created Drive object: {error}"));
+                let capabilities = destination.adapter.capabilities();
+                let result = if capabilities.can_conditional_trash {
+                    match entry
+                        .etag
+                        .as_deref()
+                        .filter(|etag| is_strong_http_etag(etag))
+                    {
+                        Some(etag) => {
+                            destination
+                                .adapter
+                                .trash_if_match(&entry.object, etag)
+                                .await
+                        }
+                        None => Err(iris_core_domain::types::error::BackendError::Unsupported {
+                            operation:
+                                "conditional trash of created Drive object without a strong ETag",
+                        }),
+                    }
+                } else {
+                    Err(iris_core_domain::types::error::BackendError::Unsupported {
+                        operation: "conditional trash of created Drive object",
+                    })
+                };
+                if let Err(error) = result {
+                    failures.push(format!(
+                        "could not safely trash created Drive object: {error}"
+                    ));
                     failed_objects.push(CreatedDriveObject {
                         object: entry.object.clone(),
-                        is_directory: entry.is_directory,
+                        etag: entry.etag.clone(),
+                        is_directory: false,
                     });
                 }
             }
@@ -1906,6 +1931,7 @@ impl AppRuntime {
                 .expect("created Drive objects")
                 .push(CreatedDriveObject {
                     object: object.clone(),
+                    etag: result.destination_etag.clone(),
                     is_directory: false,
                 });
         }
