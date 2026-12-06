@@ -409,7 +409,7 @@ async fn save_config_at(
     let _lock = lock_config(dir).await?;
     let path = dir.join(CONNECTIONS_FILE_NAME);
     let mut connections = read_connections_for_update(&path).await?;
-    replace_sftp_locations(&mut connections, config.saved_sftp_locations, None)?;
+    // Saved SFTP locations have dedicated locked mutations; a layout snapshot may be stale.
 
     let settings = SettingsFile {
         schema_version: SCHEMA_VERSION,
@@ -459,9 +459,19 @@ async fn save_config_at(
     commit_connections(&path, &mut connections, store).await
 }
 
-/// Saves one location without changing the mount mappings or other settings. A supplied secret
-/// gets a fresh reference; without one, the location can only retain its existing reference or
-/// use an auth method that needs none. Use the returned location in subsequent config snapshots.
+/// Removes one saved location. Credential cleanup is journaled when the store is unavailable.
+/// Returns whether the identifier matched an existing location.
+#[tracing::instrument(name = "config.remove_sftp_location", skip_all)]
+pub async fn remove_sftp_location(id: String) -> Result<bool, String> {
+    let dir = config_dir().ok_or("configuration directory is unavailable")?;
+    tokio::spawn(async move { remove_sftp_location_at(&dir, &id, &OsCredentialStore).await })
+        .await
+        .map_err(|_| "saved SFTP location removal task failed")?
+}
+
+/// Saves or replaces one location without changing mount mappings or other settings. A supplied
+/// secret gets a fresh reference; without one, the location can only retain its existing reference
+/// or use an auth method that needs none. Use the returned location in subsequent config snapshots.
 #[tracing::instrument(name = "config.save_sftp_location", skip_all)]
 pub async fn save_sftp_location(
     location: SavedSftpLocation,
@@ -537,6 +547,25 @@ async fn save_sftp_location_at(
     }
     commit_connections(&path, &mut updated, store).await?;
     Ok(location)
+}
+
+async fn remove_sftp_location_at(
+    dir: &Path,
+    id: &str,
+    store: &dyn CredentialStore,
+) -> Result<bool, String> {
+    let _lock = lock_config(dir).await?;
+    let path = dir.join(CONNECTIONS_FILE_NAME);
+    let mut connections = read_connections_for_update(&path).await?;
+    let mut locations = connections.saved_sftp_locations.clone();
+    let original_len = locations.len();
+    locations.retain(|location| location.id != id);
+    let removed = locations.len() != original_len;
+    if removed {
+        replace_sftp_locations(&mut connections, locations, None)?;
+    }
+    commit_connections(&path, &mut connections, store).await?;
+    Ok(removed)
 }
 
 fn replace_sftp_locations(

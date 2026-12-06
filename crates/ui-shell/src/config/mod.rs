@@ -9,7 +9,7 @@ mod sftp_credentials;
 
 pub use io::{
     config_dir_for_storage, delete_remote_transport_secret, load_config, parse_config_files,
-    save_config, save_sftp_location,
+    remove_sftp_location, save_config, save_sftp_location,
 };
 pub use model::{
     LayoutConfig, LocaleChoice, PaneTabConfig, PdfTextSearchSettings, RemoteTransportSecretWarning,

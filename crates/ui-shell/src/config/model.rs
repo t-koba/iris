@@ -195,6 +195,7 @@ pub struct LayoutConfig {
     pub properties_position: PropertiesPosition,
     pub sidebar_groups: Vec<SidebarGroupConfig>,
     pub tabs: Vec<PaneTabConfig>,
+    /// Loaded SFTP-location snapshot; mutations use the dedicated save/remove APIs.
     pub saved_sftp_locations: Vec<SavedSftpLocation>,
     pub remote_transport_mappings: Vec<RemoteTransportMapping>,
     pub remote_transport_secret_warnings: Vec<RemoteTransportSecretWarning>,

@@ -125,6 +125,43 @@ async fn sftp_credential_round_trip_preserves_mount_mappings() {
 }
 
 #[tokio::test]
+async fn stale_layout_save_cannot_remove_a_new_sftp_location_or_credential() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = MemoryStore::default();
+    let mut stale_layout = LayoutConfig::default();
+    let saved = save_sftp_location_at(
+        dir.path(),
+        password_location(),
+        Some("synthetic-password".into()),
+        &store,
+    )
+    .await
+    .unwrap();
+    stale_layout.show_hidden_files = true;
+
+    save_config_at(dir.path(), stale_layout, &store)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        connections(dir.path()).await.saved_sftp_locations,
+        std::slice::from_ref(&saved)
+    );
+    assert_eq!(
+        load_sftp_credential_with(&saved, &store)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("synthetic-password")
+    );
+    assert!(
+        load_config_at(Some(dir.path()), &store)
+            .await
+            .show_hidden_files
+    );
+}
+
+#[tokio::test]
 async fn missing_and_unavailable_credentials_do_not_drop_locations_or_block_config_save() {
     let dir = tempfile::tempdir().unwrap();
     let store = MemoryStore::default();
@@ -233,12 +270,11 @@ async fn changed_and_removed_refs_retry_cleanup_on_save_and_load() {
         file.pending_sftp_credential_deletions,
         [old.credential_ref.clone().unwrap()].into()
     );
-    let mut config = load_config_at(Some(dir.path()), &store).await;
+    let config = load_config_at(Some(dir.path()), &store).await;
     assert_eq!(store.0.lock().unwrap().delete_attempts, 2);
-    config.saved_sftp_locations.clear();
-    save_config_at(dir.path(), config.clone(), &store)
+    assert!(remove_sftp_location_at(dir.path(), &saved.id, &store)
         .await
-        .unwrap();
+        .unwrap());
     let file = connections(dir.path()).await;
     assert!(file.saved_sftp_locations.is_empty());
     assert_eq!(file.pending_sftp_credential_deletions.len(), 2);
@@ -251,10 +287,9 @@ async fn changed_and_removed_refs_retry_cleanup_on_save_and_load() {
         state.fail_deletes = false;
     }
     save_config_at(dir.path(), config, &store).await.unwrap();
-    assert!(connections(dir.path())
-        .await
-        .pending_sftp_credential_deletions
-        .is_empty());
+    let file = connections(dir.path()).await;
+    assert!(file.saved_sftp_locations.is_empty());
+    assert!(file.pending_sftp_credential_deletions.is_empty());
     assert!(store.0.lock().unwrap().credentials.is_empty());
 }
 
