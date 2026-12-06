@@ -1228,13 +1228,9 @@ impl AppRuntime {
             let mut all_children_applied = true;
             for child in children {
                 // SFTP stat follows links; use only a known, non-link type from this listing.
-                let remote_is_directory = if is_drive_source {
-                    Some(child.is_dir)
-                } else if is_sftp_source && child.is_type_known && !child.is_symlink {
-                    Some(child.is_dir)
-                } else {
-                    None
-                };
+                let remote_is_directory = (is_drive_source
+                    || (is_sftp_source && child.is_type_known && !child.is_symlink))
+                    .then_some(child.is_dir);
                 let outcome =
                     match self.transfer_destination_for_source(destination, &child.object_ref) {
                         Ok(child_dst) => {
@@ -3018,22 +3014,23 @@ pub(crate) mod tests {
                 is_inaccessible: false,
             },
         ];
-        let mut catalog = runtime.catalog.lock().unwrap();
-        let generation = catalog
-            .begin_snapshot_generation(&backend_id.0, &root_stable_id.0)
-            .expect("begin exact SFTP parent snapshot");
-        catalog
-            .append_snapshot_entries(
-                &backend_id.0,
-                &root_stable_id.0,
-                generation,
-                &snapshot_entries,
-            )
-            .expect("write exact SFTP parent snapshot");
-        catalog
-            .complete_snapshot_generation(&backend_id.0, &root_stable_id.0, generation)
-            .expect("complete exact SFTP parent snapshot");
-        drop(catalog);
+        {
+            let mut catalog = runtime.catalog.lock().unwrap();
+            let generation = catalog
+                .begin_snapshot_generation(&backend_id.0, &root_stable_id.0)
+                .expect("begin exact SFTP parent snapshot");
+            catalog
+                .append_snapshot_entries(
+                    &backend_id.0,
+                    &root_stable_id.0,
+                    generation,
+                    &snapshot_entries,
+                )
+                .expect("write exact SFTP parent snapshot");
+            catalog
+                .complete_snapshot_generation(&backend_id.0, &root_stable_id.0, generation)
+                .expect("complete exact SFTP parent snapshot");
+        }
 
         let apply = |job, name: &str, stable_id: &str, destination: &Path, is_move| {
             Arc::clone(&runtime).apply_pending_item(
