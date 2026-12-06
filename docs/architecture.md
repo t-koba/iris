@@ -306,11 +306,17 @@ Copy-delete moves from S3 pin the selected object's non-null `VersionId` before
 writing. This is supported only on the default AWS endpoint. Source HEAD and GET
 (including range reads) address that version. Same-bucket Copy keeps the one-call
 CopyObject path for listed sources at or below 5 GB. The size hint is advisory;
-a stale small hint keeps CopyObject and its error is not retried as multipart. On
-the default AWS endpoint, large or size-unknown copies HEAD the source before
-writing. If HEAD finds a small source, ordinary CopyObject remains unpinned;
-only copy-delete Moves carry a captured version through CopyObject. Custom
-endpoints retain the CopyObject route.
+a stale small hint keeps CopyObject and its error is not retried as multipart.
+AWS documents the over-5-GB rejection under `InvalidRequest`, which also covers
+unrelated causes; its error `Message` is for humans, not a stable typed subcode.
+CopyObject can also return errors inside HTTP 200 responses. Iris therefore
+preserves the CopyObject error instead of risking a fallback ([AWS error codes](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/ErrorResponses.html),
+[CopyObject API](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html)).
+On the default AWS endpoint, refresh the listing before retrying if the source may
+have grown. Large or size-unknown copies HEAD the source before writing. If
+HEAD finds a small source, ordinary CopyObject remains unpinned; only copy-delete
+Moves carry a captured version through CopyObject. Custom endpoints retain the
+CopyObject route.
 
 Above 5 GB, a non-null `VersionId` selects server-side multipart copy. Each
 `UploadPartCopy` names that version and an inclusive byte range, and its response

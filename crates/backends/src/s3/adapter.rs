@@ -984,9 +984,10 @@ impl BackendAdapter for S3Adapter {
         let probe_source =
             move_version.is_some() || (self.config.endpoint_url.is_none() && !listed_small);
         let copy_version = if !probe_source {
-            // A listing can be stale: keep the single-request copy route, but
-            // never fall back to multipart based on a CopyObject error. Custom
-            // endpoints also retain their existing CopyObject behavior.
+            // A listing can be stale: keep the single-request copy route. AWS
+            // reports the >5 GB limit as InvalidRequest, which has other causes,
+            // so no CopyObject error safely identifies a size-only fallback.
+            // Custom endpoints also retain their existing CopyObject behavior.
             None
         } else {
             let head = self.head_key(&src_key, move_version).await?;
