@@ -360,6 +360,8 @@ pub struct AppRuntime {
     negative_path_cache: Mutex<NegativePathCache>,
     /// User-configured remote transfer mappings (SMB/NFS mount -> SSH/rsync).
     remote_transport_mappings: Mutex<Vec<crate::remote_transport::RemoteTransportMapping>>,
+    #[cfg(test)]
+    _test_data_dir: Option<tempfile::TempDir>,
 }
 
 impl AppRuntime {
@@ -614,6 +616,7 @@ fn resolve_destination_path(
     }
 }
 
+#[cfg(not(test))]
 fn runtime_data_dir() -> PathBuf {
     dirs_next::data_local_dir()
         .or_else(dirs_next::config_dir)

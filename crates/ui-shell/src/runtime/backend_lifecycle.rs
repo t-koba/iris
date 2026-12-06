@@ -13,7 +13,21 @@ use std::future::Future;
 impl AppRuntime {
     /// The GUI initializes the runtime on the UI thread before launching its startup tasks.
     pub(super) fn initialize() -> Arc<Self> {
+        #[cfg(test)]
+        let runtime = {
+            let data_dir = tempfile::tempdir().unwrap_or_else(|error| {
+                panic!("failed to create isolated test runtime directory: {error}")
+            });
+            let mut runtime = Self::initialize_in(data_dir.path());
+            Arc::get_mut(&mut runtime)
+                .expect("new test runtime should be uniquely owned")
+                ._test_data_dir = Some(data_dir);
+            runtime
+        };
+        #[cfg(not(test))]
         let runtime = Self::initialize_in(&runtime_data_dir());
+
+        #[cfg(not(test))]
         runtime.refresh_mounted_backends();
         runtime
     }
@@ -111,6 +125,8 @@ impl AppRuntime {
             known_remote_paths: Mutex::new(HashMap::new()),
             negative_path_cache: Mutex::new(NegativePathCache::default()),
             remote_transport_mappings: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            _test_data_dir: None,
         })
     }
 
@@ -1012,6 +1028,39 @@ mod webdav_loopback;
 mod tests {
     use super::*;
     use crate::i18n::{initialize, tr};
+
+    #[test]
+    fn test_runtime_initializers_use_isolated_temporary_storage() {
+        let first = AppRuntime::initialize();
+        let second = AppRuntime::initialize();
+        let first_dir = first
+            ._test_data_dir
+            .as_ref()
+            .expect("test runtime owns its temporary data directory");
+        let second_dir = second
+            ._test_data_dir
+            .as_ref()
+            .expect("test runtime owns its temporary data directory");
+        assert_ne!(first_dir.path(), second_dir.path());
+        assert!(first.cloud_accounts_path.starts_with(first_dir.path()));
+        assert!(first
+            .cache_directories()
+            .iter()
+            .all(|path| path.starts_with(first_dir.path())));
+
+        let singleton = app_runtime();
+        let singleton_dir = singleton
+            ._test_data_dir
+            .as_ref()
+            .expect("test singleton owns its temporary data directory");
+        assert!(singleton
+            .cloud_accounts_path
+            .starts_with(singleton_dir.path()));
+        assert!(singleton
+            .cache_directories()
+            .iter()
+            .all(|path| path.starts_with(singleton_dir.path())));
+    }
 
     #[tokio::test]
     async fn webdav_rejects_unsafe_input_before_network_or_persistence() {
