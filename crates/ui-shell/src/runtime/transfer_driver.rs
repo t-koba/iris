@@ -2958,8 +2958,12 @@ pub(crate) mod tests {
                 0,
             )
         };
-        let unsupported =
-            TransferFailure::Error(runtime.backend_error_guidance().unsupported.clone());
+        let cross_backend_move_unsupported = TransferFailure::Error(
+            runtime
+                .backend_error_guidance()
+                .cross_backend_move_unsupported
+                .clone(),
+        );
         let file = temp.path().join("target.bin");
         let original = b"\x80\x00original\xfe";
         std::fs::write(&file, original).unwrap();
@@ -2967,14 +2971,14 @@ pub(crate) mod tests {
             .await
             .expect_err("source cannot be permanently deleted");
         assert_eq!(std::fs::read(&file).unwrap(), original);
-        assert_eq!(error, unsupported);
+        assert_eq!(error, cross_backend_move_unsupported);
 
         let folder = temp.path().join("target-folder");
         let error = apply(2, "source-folder", "folder:source", &folder, true)
             .await
             .expect_err("source folder cannot be permanently deleted");
         assert!(!folder.exists());
-        assert_eq!(error, unsupported);
+        assert_eq!(error, cross_backend_move_unsupported);
 
         apply(3, "source.bin", "file", &file, false)
             .await
@@ -3141,7 +3145,10 @@ pub(crate) mod tests {
             )
             .await
             .expect_err("untagged SMB sources cannot be deleted safely after copy");
-        assert_eq!(error, TransferFailure::Error(guidance.unsupported.clone()));
+        assert_eq!(
+            error,
+            TransferFailure::Error(guidance.cross_backend_move_unsupported.clone())
+        );
         assert!(
             !moved.exists(),
             "refused move must not copy the destination"
