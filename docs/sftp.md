@@ -1,0 +1,28 @@
+# Browse files over SFTP
+
+Iris can browse an SFTP server directly, without mounting it in your operating system. This read-only connection is separate from the SSH mapping used for accelerated transfers from mounted SMB/NFS shares.
+
+## Save and open a location
+
+1. Open **Settings → Connections** and find **Saved SFTP locations**.
+2. Enter the host (without a URL scheme or port), port, username, and an absolute path on the server. Port 22 is the usual default; leaving the username blank uses your local username.
+3. Choose an authentication method:
+   - **SSH Agent** uses your running SSH agent.
+   - **Default private key** searches the default key files under `~/.ssh`; enter its passphrase if required.
+   - **Identity file** uses a private key at an absolute local path; enter its passphrase if required.
+   - **Password** uses the server account password.
+4. Save the location. Saving only records the settings; it does not connect to the server. The location then appears under **SFTP** in the sidebar. Select it to connect and open the server-resolved root. Use **Cancel** beside the connecting row to stop an in-progress open.
+
+When editing a saved location, leave the secret field blank to keep the existing credential for the same authentication method. Changing the authentication method may require entering a new password or key passphrase. Editing or removing a location closes its active session; tabs that were viewing that session return to Home.
+
+## Security and credentials
+
+Iris verifies the SSH host key against the SSH `known_hosts` trust source. Unknown or changed keys are rejected; Iris does not automatically accept a host key. Verify the key through a trusted channel and add it using your normal SSH tooling before trying again. SSH host-certificate CA trust is not supported.
+
+Passwords and private-key passphrases are stored only in the operating system's credential store. The saved connection configuration contains non-secret settings and an opaque credential reference, not the secret itself. If saved credentials cannot be read, the connection remains saved but cannot authenticate. Restore access to the OS credential store, or enter a replacement credential after the store is available.
+
+## Browse and copy out
+
+SFTP locations use Iris's normal paginated listing and file preview. Use the regular Copy operation to copy files or folders from SFTP to a local destination. Iris does not write to an SFTP server: uploads, delete, rename, and Move are unavailable.
+
+A failed connection may indicate incorrect saved settings or credentials, an unavailable server, or an untrusted SSH host key. Iris shows a general error rather than exposing connection details or credentials.
