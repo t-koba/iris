@@ -756,6 +756,9 @@ jobs:
       - name: Windows local filesystem mutation regressions
         run: "cargo test -p iris-backends --lib common::tests:: --locked"
 
+      - name: Windows LocalFS handle and stable-ID probes
+        run: cargo test -p iris-backends --lib --locked -- localfs::windows_handle_tests:: localfs::stable_id::tests::stable_id_survives_rename_and_distinguishes_files --show-output
+
       - name: Windows local path normalization regression
         shell: bash
         run: |
