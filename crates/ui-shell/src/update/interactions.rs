@@ -332,10 +332,13 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                     update(state, Message::TogglePropertiesPanel)
                 }
                 AppMenuCommand::ToggleHiddenFiles => update(state, Message::ToggleHiddenFiles),
-                AppMenuCommand::OpenHelp => Task::perform(
-                    async { super::open_help_document() },
-                    Message::OpenHelpCompleted,
-                ),
+                AppMenuCommand::OpenHelp => {
+                    let is_japanese = crate::i18n::is_japanese_locale();
+                    Task::perform(
+                        async move { super::open_help_document(is_japanese) },
+                        Message::OpenHelpCompleted,
+                    )
+                }
             };
         }
         Message::OpenHelpCompleted(Err(error)) => {

@@ -1,0 +1,248 @@
+[日本語](README.md) | **English**
+
+# Iris
+
+Iris is a cross-platform file manager built with Rust and [iced](https://iced.rs). It brings local disks, NFS/SMB
+shares, S3, pCloud, and HTTPS WebDAV into one workspace, with a focus on fast browsing and previews
+of photos, RAW images, video, and PDFs.
+
+## Features
+
+- **Browse:** two panes, tabs, list and grid views, virtual scrolling for directories with up to
+  100,000 entries, breadcrumbs, and path autocomplete.
+- **Connections:** local disks, NFS mounts, a native SMB2/3 client that does not rely on OS mounts,
+  SFTP, S3, pCloud, Google Drive, OneDrive, and HTTPS WebDAV. See the [Google Drive guides](docs/google-drive.md) for OAuth scopes
+  and limits, the [OneDrive guide](docs/onedrive.md), the [WebDAV guide](docs/webdav.md), and the [SFTP guide](docs/sftp.md). On Linux, shares mounted through
+  GIO (`gio mount` or the desktop file manager) also appear as volumes.
+- **Fast transfers:** associate an SSH host with a mounted SMB/NFS share to transfer directly with
+  SFTP or rsync.
+- **Previews:** JPEG, PNG, GIF, BMP, TIFF, WebP, ICO, AVIF, JPEG 2000, JPEG XR, JPEG XL, and
+  HEIC/HEIF; embedded RAW previews for ARW, CR3, DNG, NEF, and NRW (CR2, ORF, RAF, RW2, and X3F are
+  also available with `raw-full`); video thumbnails through FFmpeg; and PDFs.
+- **Filters:** fuzzy name matching, type, size, date, camera and lens, GPS bounds on a map, PDF
+  text, and recursive subfolder search.
+- **File operations:** copy and move (move is copy, verify, then delete the source),
+  pause/resume/cancel, resume after restart, conflict handling, undo, and redo. S3 file moves are
+  supported only on standard AWS endpoints when the source has a nonempty, non-`null`
+  `VersionId`; Iris verifies the destination before deleting only that source version. An earlier
+  version may then become visible, and this move cannot be undone. Within the same S3 connection,
+  normal copies up to 5 GB use `CopyObject`. On default AWS endpoints, larger copies use
+  version-pinned multipart `UploadPartCopy` up to 48.8 TiB when a non-`null` `VersionId` exists.
+  Without one, Iris relays a single full `GetObject` response through the client into a multipart
+  upload, up to 5 TB; this uses the client's network and may incur normal S3 data-transfer charges.
+  A versionless copy over 5 TB fails. Copy-delete moves require a non-`null` `VersionId` at any
+  size; custom endpoints retain the 5 GB `CopyObject` limit. Custom-endpoint copies, S3 folder moves,
+  and overwriting an existing Google Drive file from S3 are not supported. Iris refuses copy-delete
+  moves when it cannot bind deletion to the exact source copied (for example, local-path to another
+  backend or a move from Drive). SMB regular-file moves bind reading and deletion to the same open
+  handle; folder moves are not supported. Copy, explicit delete, and native moves within a
+  connection remain available. Destination modification times match the source except where a
+  destination such as S3 or pCloud cannot preserve them. Symbolic links are copied as links; if the
+  destination cannot create links, Iris copies the link target's contents and does not follow links
+  pointing to a parent folder.
+- **Other:** command palette, configurable shortcuts, English/Japanese UI, and light/dark themes.
+
+## Supported systems
+
+| OS | Release build |
+|---|---|
+| macOS 14 or later | Includes the standard preview features |
+| Linux (Wayland/X11) | Built with standard features; release packages include a verified PDFium library |
+| Windows | Validated product stage includes verified FFmpeg/PDFium; video and PDF previews enabled |
+
+The Rust version for source builds is pinned in `rust-toolchain.toml` (1.99.0).
+
+### Standard source build requirements
+
+Standard features are `video`, `pdf`, and `raw-full`. Video previews require FFmpeg
+development libraries and `pkg-config`.
+
+- macOS: `brew install ffmpeg pkg-config`
+- Ubuntu: `sudo apt-get install pkg-config clang libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev libavdevice-dev libswscale-dev libswresample-dev`
+
+The report-only macOS FFmpeg candidate build is separate from the normal build. It temporarily
+builds static liblzma from the pinned XZ Utils 5.8.4 source, signature, and 0BSD license document;
+it does not substitute Homebrew/SDK liblzma, retains only size-limited JSON, and removes the source,
+key, library, app, and Cargo work area when finished. This does not approve a license or change the
+release path. See [candidate build inputs and evidence scope](packaging/macos/ffmpeg-README.md).
+
+Outside macOS, PDF previews need the PDFium shared library at runtime. Iris searches in this order:
+next to the executable, the installation's `lib/iris` directory (for example `/usr/lib/iris`), the
+working directory, then the system library path. Without it, PDF thumbnails are not shown.
+
+## Download and install releases
+
+Choose the file for your OS from [GitHub Releases](https://github.com/t-koba/iris/releases) and verify it against the `.sha256` file in the same
+release. The `v<version>` tag must match the workspace version in the root `Cargo.toml` and point to a
+commit on `main`. Before publishing, all OS artifacts, checksums, and product runtimes are
+verified; incomplete releases for only some OSes are not published.
+
+**Important trust note:** releases are unsigned by default. An ad-hoc signature on the macOS app
+does not identify its publisher; PKG installers and Windows setup installers are also unsigned by
+default. If a tagged release selects the optional signing mode, the macOS app and PKG receive
+Developer ID signing and notarization, and the Windows setup receives Authenticode signing.
+`Iris.exe` inside the Windows ZIP and Linux artifacts remain unsigned in either mode. Check the
+release title and description. SHA-256 confirms file equality, not safety or publisher identity.
+
+For warnings and safe verification before installation, see the [English release guide](docs/release.md).
+
+### macOS
+
+- `Iris-macos.zip`: extract it and move `Iris.app` to `/Applications`.
+- `Iris-macos.pkg`: run the installer to install `Iris.app` in `/Applications`.
+
+macOS 14 or later is required. If Gatekeeper warns about an unsigned `Iris.app`, Apple's
+app-specific procedure in the guide may be available after verifying the official release and
+SHA-256. That procedure is for apps and may not apply to a blocked `.pkg`. If the PKG is
+blocked, use the ZIP; do not proceed if a warning indicates malware or corruption. Iris's actual
+first-run warning from an ordinary download has not been confirmed.
+
+### Linux
+
+Official Linux artifacts are built and launch-tested on Ubuntu 24.04 LTS (amd64). This is the
+minimum verified environment; other distributions and releases have not been tested.
+
+- `iris_<version>_<arch>.deb`: on Debian/Ubuntu, install the downloaded file with:
+
+  ```bash
+  sudo apt install ./iris_<version>_<arch>.deb
+  ```
+
+  Remove it with `sudo apt remove iris`. The `.deb` declares both linked shared libraries and the
+  runtime-loaded X11 keyboard library `libxkbcommon-x11-0` as dependencies.
+- `Iris-linux-appdir.tar.gz`: extract it and run `Iris.AppDir/AppRun`. This is an AppDir archive,
+  not an AppImage, and requires host shared libraries. The package list is in
+  `Iris.AppDir/usr/share/doc/iris/system-dependencies.txt`; on Debian/Ubuntu X11, also install
+  `libxkbcommon-x11-0` with `sudo apt install libxkbcommon-x11-0`.
+
+Linux release builds are configured to include the PDFium shared library for PDF previews (currently
+pinned to 159.0.8138.0) and its license documents. It is installed at
+`Iris.AppDir/usr/lib/iris/libpdfium.so` in the AppDir or `/usr/lib/iris/libpdfium.so` in the `.deb`.
+Iris searches next to the executable, the installation's `lib/iris`, the working directory, then
+the system library path.
+
+### Windows
+
+- `Iris-windows.zip`: extract it and run `Iris.exe`.
+- `Iris-windows-setup.exe`: installs per user, without administrator rights, to `%LOCALAPPDATA%\Programs\Iris`; it adds a Start menu
+  entry and offers a desktop shortcut. Uninstall it from Windows' installed-app list.
+
+The Windows build is x64 only. Both the ZIP and setup installer require Microsoft's supported
+**Visual C++ Redistributable for Visual Studio 2015–2022 (x64)**. Iris does not bundle or download
+it. The setup installer stops if any required runtime DLL is missing. See Microsoft's [redistribution guidance](https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files?view=msvc-170) and
+[latest supported package](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170), as well as the [English release guide](docs/release.md#windows).
+
+Windows may warn that unsigned downloads are unrecognized in SmartScreen. Even if `More info` /
+`Run anyway` appears, proceed only after obtaining the file from the official release and verifying
+its SHA-256. Smart App Control does not offer a per-app exception when it blocks an app. Do not
+disable Smart App Control, SmartScreen, Defender, or other system protections; do not run Iris on
+that device if blocked.
+
+### Verify checksums
+
+Before installing, compare the artifact's SHA-256 with its matching `.sha256` file. On Linux use
+`sha256sum -c Iris-linux-appdir.tar.gz.sha256`; on macOS use `shasum -a 256 -c Iris-macos.zip.sha256`. In Windows PowerShell, compare `Get-FileHash -Algorithm SHA256 .\Iris-windows.zip` with the hash at the
+beginning of `Iris-windows.zip.sha256`.
+
+## Build and run
+
+Fonts and icons are embedded in the executable.
+
+```bash
+cargo run -p iris-ui-shell
+```
+
+Pass a folder to open it in a new window (the “Open in New Window” action uses the same method):
+
+```bash
+cargo run -p iris-ui-shell -- ~/Pictures
+```
+
+A release executable is written to `target/release/Iris`:
+
+```bash
+cargo build --release -p iris-ui-shell
+```
+
+A minimal build without FFmpeg or PDFium is also available:
+
+```bash
+cargo build --release -p iris-ui-shell --no-default-features --features minimal
+```
+
+| Feature | Contents |
+|---|---|
+| `video` | FFmpeg video thumbnails (enabled by default) |
+| `pdf` | PDF previews through PDFium (enabled by default) |
+| `raw-full` | Embedded RAW previews for ARW, CR2, CR3, DNG, NEF, NRW, ORF, RAF, RW2, and X3F (enabled by default) |
+| `raw-core` / `minimal` | RAW previews for ARW, CR3, DNG, NEF, and NRW; `minimal` also disables video and PDF |
+
+## Storage locations
+
+| Data | Location |
+|---|---|
+| Settings (`settings.json`, `layout.json`, `connections.json`) | OS settings directory (for example, `~/Library/Application Support/iris` on macOS) |
+| Cache index and transfer jobs (SQLite) | `iris/` in the OS local-data directory |
+| Logs | `iris/logs/` in the OS data directory |
+| Help | `iris/help/` in the OS local-data directory; the guide matching the selected UI language is written there |
+| Passwords and tokens | OS credential store (such as Keychain) |
+
+If a settings file or database version differs from the current version, old data is not loaded.
+Settings files are renamed with a `.corrupt-<time>` suffix, Iris starts with defaults and shows a startup
+notice, and the cache index and interrupted jobs are rebuilt. Settings and tabs are also saved when
+a window closes.
+
+### PDF text-search limits
+
+You can edit `pdf_text_search` in `settings.json` after closing Iris. Omitted values use these defaults, and
+existing settings files continue to load:
+
+```json
+"pdf_text_search": {
+  "input_bytes": 8388608,
+  "decoded_bytes": 16777216,
+  "text_bytes": 1048576
+}
+```
+
+For each PDF, at most 8 MiB of input is read, 16 MiB total decoded stream data is processed, and 1
+MiB of whitespace-normalized extracted text is retained as UTF-8. These defaults preserve ordinary
+text search while limiting memory use from files or compressed data. Each recursive search uses up
+to four workers; concurrent searches add their own workers. In addition to the input buffer, decoded
+data for only one stream is retained at a time. String parsing workspace and allocator capacity also
+use memory, so these are not process-wide memory limits. Consider concurrency before increasing the
+values. `0` stops processing at that budget; it does not mean unlimited.
+
+A PDF stopped by a limit, read error, or unsupported/corrupt stream remains in the search results
+with the annotation “PDF text scan incomplete.” A match in extracted partial text shows a snippet;
+otherwise Iris reports that it cannot determine whether there is a match. Reaching an input or
+decoded-data budget exactly is also conservatively treated as incomplete so that no extra read
+exceeds the limit.
+
+Text search uses a simple stream parser. It does not provide page selection or a count of scanned
+pages (`pages_scanned` is always `None`), fully interpret encryption, complex fonts/character
+mappings, or unsupported filters, or perform OCR. Even a result that stays within the budgets does
+not guarantee complete text extraction. These settings do not affect PDF preview or thumbnail
+rendering.
+
+## Development
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+| Task | Command |
+|---|---|
+| Fuzzing (requires nightly and `cargo-fuzz`) | `FUZZ_RUNS=1000 ./scripts/fuzz-all.sh` |
+| SFTP/SMB integration tests (requires Docker) | `./scripts/perf-transfer-containers.sh` |
+| Dependency vulnerability audit (requires `cargo-audit`) | `./scripts/audit-dependencies.sh` |
+| Package builds | `./scripts/package-macos-app.sh`, `./scripts/package-linux-appdir.sh`, `./scripts/package-windows.ps1` |
+
+GitHub Actions workflows:
+
+- `ci.yml`: formatting, lint, tests, and builds on every push and pull request, plus weekly.
+- `release.yml`: verifies archives, installers, and SHA-256 checksums for all three OSes from a
+  matching `v<version>` tag on `main`, then attaches them to a GitHub Release.
+- `fuzz-long.yml`: long-running fuzz tests weekly.

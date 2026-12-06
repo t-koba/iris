@@ -45,20 +45,39 @@ use std::time::Duration;
 use thumbnail::*;
 
 /// Bundled so Help works in installed builds, where the source tree does not exist.
-const HELP_DOCUMENT: &str = include_str!("../../../../README.md");
+const HELP_DOCUMENT_EN: &str = include_str!("../../../../README.en.md");
+const HELP_DOCUMENT_JA: &str = include_str!("../../../../README.md");
+
+fn help_document_for_locale(is_japanese: bool) -> &'static str {
+    if is_japanese {
+        HELP_DOCUMENT_JA
+    } else {
+        HELP_DOCUMENT_EN
+    }
+}
+
+fn write_help_document(path: &Path, document: &str) -> Result<(), String> {
+    if std::fs::read_to_string(path).ok().as_deref() != Some(document) {
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        std::fs::write(path, document).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
 
 /// Writes the bundled help next to the app's other data (plain text, which every OS can show)
 /// and opens it.
-fn open_help_document() -> Result<(), String> {
+fn open_help_document(is_japanese: bool) -> Result<(), String> {
     let dir = dirs_next::data_local_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("iris")
         .join("help");
     let path = dir.join("Iris-Help.txt");
-    if std::fs::read_to_string(&path).ok().as_deref() != Some(HELP_DOCUMENT) {
-        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-        std::fs::write(&path, HELP_DOCUMENT).map_err(|error| error.to_string())?;
-    }
+    write_help_document(&path, help_document_for_locale(is_japanese))?;
     open::that(&path).map_err(|error| error.to_string())
 }
 
@@ -4093,6 +4112,46 @@ mod tests {
         assert_eq!(
             std::fs::read(merged.join("sentinel.txt")).unwrap(),
             b"keep this file"
+        );
+    }
+}
+
+#[cfg(test)]
+mod help_document_tests {
+    use super::{
+        help_document_for_locale, write_help_document, HELP_DOCUMENT_EN, HELP_DOCUMENT_JA,
+    };
+
+    #[test]
+    fn help_document_matches_the_resolved_locale() {
+        assert!(HELP_DOCUMENT_EN.contains("Iris is a cross-platform file manager"));
+        assert_ne!(HELP_DOCUMENT_EN, HELP_DOCUMENT_JA);
+        assert_eq!(help_document_for_locale(false), HELP_DOCUMENT_EN);
+        assert_eq!(help_document_for_locale(true), HELP_DOCUMENT_JA);
+    }
+
+    #[test]
+    fn changing_the_help_locale_rewrites_one_generated_file() {
+        let temp = tempfile::tempdir().expect("temporary help directory");
+        let path = temp.path().join("help").join("Iris-Help.txt");
+
+        write_help_document(&path, help_document_for_locale(true)).expect("write Japanese help");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read Japanese help"),
+            HELP_DOCUMENT_JA
+        );
+
+        write_help_document(&path, help_document_for_locale(false)).expect("write English help");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read English help"),
+            HELP_DOCUMENT_EN
+        );
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap())
+                .expect("read help directory")
+                .count(),
+            1,
+            "language changes refresh the same help file"
         );
     }
 }
