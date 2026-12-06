@@ -577,13 +577,18 @@ fn replace_sftp_locations(
     let previous: HashMap<_, _> = connections
         .saved_sftp_locations
         .iter()
-        .filter_map(|location| Some((location.credential_ref.as_deref()?, location.id.as_str())))
+        .filter_map(|location| Some((location.credential_ref.as_deref()?, location)))
         .collect();
     let mut active = HashSet::new();
     for location in &locations {
         if let Some(reference) = location.credential_ref.as_deref() {
-            if Some(reference) != new_reference
-                && previous.get(reference) != Some(&location.id.as_str())
+            if new_reference == Some(reference) {
+                if previous.contains_key(reference) {
+                    return Err("new SFTP credential reference is already in use".into());
+                }
+            } else if !previous
+                .get(reference)
+                .is_some_and(|old| old.id == location.id && old.same_credential_binding(location))
             {
                 return Err("saved SFTP credential must be stored before use".into());
             }

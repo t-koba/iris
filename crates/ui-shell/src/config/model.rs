@@ -453,6 +453,14 @@ impl std::fmt::Debug for SavedSftpLocation {
 }
 
 impl SavedSftpLocation {
+    pub(crate) fn same_credential_binding(&self, other: &Self) -> bool {
+        self.host == other.host
+            && self.port == other.port
+            && self.username == other.username
+            && self.auth == other.auth
+            && self.identity_file == other.identity_file
+    }
+
     pub(crate) fn display_name(&self) -> String {
         let host = if self.host.contains(':') {
             format!("[{}]", self.host)

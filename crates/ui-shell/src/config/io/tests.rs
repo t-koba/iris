@@ -387,3 +387,99 @@ async fn failed_config_commit_keeps_old_location_and_retries_new_key_cleanup() {
         Some("synthetic-old")
     );
 }
+
+#[tokio::test]
+async fn saved_sftp_credential_cannot_follow_a_changed_login_identity() {
+    for change in ["host", "port", "username"] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::default();
+        let old = save_sftp_location_at(
+            dir.path(),
+            password_location(),
+            Some("synthetic-password".into()),
+            &store,
+        )
+        .await
+        .unwrap();
+        let mut updated = old.clone();
+        match change {
+            "host" => updated.host = "other.example.test".into(),
+            "port" => updated.port = 2223,
+            "username" => updated.username = "other-user".into(),
+            _ => unreachable!(),
+        }
+
+        assert_eq!(
+            save_sftp_location_at(dir.path(), updated, None, &store)
+                .await
+                .unwrap_err(),
+            "saved SFTP credential must be stored before use",
+            "a stored password cannot follow a changed {change}"
+        );
+        assert_eq!(
+            connections(dir.path()).await.saved_sftp_locations,
+            std::slice::from_ref(&old)
+        );
+        assert_eq!(
+            load_sftp_credential_with(&old, &store)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("synthetic-password")
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = MemoryStore::default();
+    let mut key = password_location();
+    key.auth = SshAuthKind::IdentityFile;
+    key.identity_file = std::env::current_dir()
+        .unwrap()
+        .join("first-key")
+        .to_string_lossy()
+        .into_owned();
+    let old = save_sftp_location_at(dir.path(), key, Some("synthetic-passphrase".into()), &store)
+        .await
+        .unwrap();
+    let mut changed_key = old.clone();
+    changed_key.identity_file = std::env::current_dir()
+        .unwrap()
+        .join("second-key")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(
+        save_sftp_location_at(dir.path(), changed_key, None, &store)
+            .await
+            .unwrap_err(),
+        "saved SFTP credential must be stored before use"
+    );
+    assert_eq!(connections(dir.path()).await.saved_sftp_locations, [old]);
+}
+
+#[tokio::test]
+async fn saved_sftp_credential_survives_a_base_path_only_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = MemoryStore::default();
+    let old = save_sftp_location_at(
+        dir.path(),
+        password_location(),
+        Some("synthetic-password".into()),
+        &store,
+    )
+    .await
+    .unwrap();
+    let mut updated = old.clone();
+    updated.base_path = "/another/path".into();
+
+    let saved = save_sftp_location_at(dir.path(), updated, None, &store)
+        .await
+        .unwrap();
+    assert_eq!(saved.credential_ref, old.credential_ref);
+    assert_eq!(
+        load_sftp_credential_with(&saved, &store)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("synthetic-password")
+    );
+}

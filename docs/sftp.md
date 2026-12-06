@@ -13,7 +13,7 @@ Iris can browse an SFTP server directly, without mounting it in your operating s
    - **Password** uses the server account password.
 4. Save the location. Saving only records the settings; it does not connect to the server. The location then appears under **SFTP** in the sidebar. Select it to connect and open the server-resolved root. Use **Cancel** beside the connecting row to stop an in-progress open.
 
-When editing a saved location, leave the secret field blank to keep the existing credential for the same authentication method. Changing the authentication method may require entering a new password or key passphrase. Editing or removing a location closes its active session; tabs that were viewing that session return to Home.
+When editing a saved location, a blank secret field keeps the existing credential only when its login identity is unchanged: host, port, username, authentication method and, for **IdentityFile**, the key path. A base-path-only change does not change the login identity. Changing a password login requires entering its new password; changing the identity-file path drops the old key passphrase, which must be entered again if the new key is encrypted. Editing or removing a location closes its active session; tabs that were viewing that session return to Home.
 
 ## Security and credentials
 

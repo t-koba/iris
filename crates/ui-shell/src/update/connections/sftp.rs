@@ -283,13 +283,7 @@ fn location_for_save(
         .filter(|&port| port > 0)
         .ok_or("connections-sftp-invalid-port")?;
     let has_secret = form.auth != SshAuthKind::Agent && !form.secret.as_str().is_empty();
-    let credential_ref = previous
-        .filter(|old| old.auth == form.auth && !has_secret)
-        .and_then(|old| old.credential_ref.clone());
     let new_password = form.auth == SshAuthKind::Password && has_secret;
-    if form.auth == SshAuthKind::Password && !new_password && credential_ref.is_none() {
-        return Err("connections-sftp-password-required");
-    }
     let id = match previous {
         Some(old) => old.id.clone(),
         None if form.edit_id.is_none() => {
@@ -313,12 +307,16 @@ fn location_for_save(
         },
         // Validate a pending password using a well-formed placeholder. The save API creates
         // the real credential reference; the placeholder never leaves this function.
-        credential_ref: if new_password {
-            Some("pending".into())
-        } else {
-            credential_ref
-        },
+        credential_ref: new_password.then(|| "pending".into()),
     };
+    if !has_secret && form.auth != SshAuthKind::Agent {
+        location.credential_ref = previous
+            .filter(|old| old.same_credential_binding(&location))
+            .and_then(|old| old.credential_ref.clone());
+    }
+    if form.auth == SshAuthKind::Password && !new_password && location.credential_ref.is_none() {
+        return Err("connections-sftp-password-required");
+    }
     location
         .validate()
         .map_err(|_| "connections-sftp-invalid-location")?;
@@ -409,6 +407,66 @@ mod tests {
                 .unwrap()
                 .credential_ref,
             None
+        );
+    }
+
+    #[test]
+    fn sftp_form_preserves_a_secret_only_for_the_same_login_identity() {
+        let mut old = location_for_save(&new_form(), None).unwrap();
+        old.auth = SshAuthKind::Password;
+        old.credential_ref = Some("test-credential".into());
+
+        let unchanged = SftpLocationForm::from(&old);
+        assert_eq!(
+            location_for_save(&unchanged, Some(&old))
+                .unwrap()
+                .credential_ref,
+            old.credential_ref
+        );
+        let mut base_path = unchanged.clone();
+        base_path.base_path = "/different".into();
+        assert_eq!(
+            location_for_save(&base_path, Some(&old))
+                .unwrap()
+                .credential_ref,
+            old.credential_ref
+        );
+
+        for change in ["host", "port", "username"] {
+            let mut changed = unchanged.clone();
+            match change {
+                "host" => changed.host = "other.example.invalid".into(),
+                "port" => changed.port = "2223".into(),
+                "username" => changed.username = "other-user".into(),
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                location_for_save(&changed, Some(&old)),
+                Err("connections-sftp-password-required"),
+                "changing {change} must require a new password"
+            );
+        }
+
+        let mut key = old;
+        key.auth = SshAuthKind::IdentityFile;
+        key.identity_file = std::env::current_dir()
+            .unwrap()
+            .join("first-key")
+            .to_string_lossy()
+            .into_owned();
+        let form = SftpLocationForm::from(&key);
+        let mut changed_key = form;
+        changed_key.identity_file = std::env::current_dir()
+            .unwrap()
+            .join("second-key")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            location_for_save(&changed_key, Some(&key))
+                .unwrap()
+                .credential_ref,
+            None,
+            "a new key must not inherit the previous key passphrase"
         );
     }
 
