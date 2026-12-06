@@ -3,7 +3,10 @@ use super::{
     S3_MULTIPART_COPY_VERSION_REQUIRED,
 };
 use aws_sdk_s3::config::interceptors::AfterDeserializationInterceptorContextRef;
+use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::config::{ConfigBag, Intercept, RuntimeComponents};
+use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
+use aws_sdk_s3::operation::complete_multipart_upload::builders::CompleteMultipartUploadFluentBuilder;
 use aws_sdk_s3::operation::create_multipart_upload::builders::CreateMultipartUploadFluentBuilder;
 use aws_sdk_s3::operation::get_object_tagging::GetObjectTaggingOutput;
 use aws_sdk_s3::operation::head_object::HeadObjectOutput;
@@ -12,6 +15,7 @@ use aws_sdk_s3::types::{CompletedPart, Tag};
 use bytes::{BufMut, BytesMut};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use futures_util::Future;
+use iris_core_domain::backend_adapter::CopyControl;
 use iris_core_domain::types::error::BackendError;
 use iris_core_domain::types::options::ConflictResolution;
 use std::pin::Pin;
@@ -107,10 +111,12 @@ impl S3Adapter {
         src_key: &str,
         head: HeadObjectOutput,
         size: u64,
-        requested_key: &str,
-        mut key: String,
+        destination: (&str, String),
         on_conflict: &ConflictResolution,
+        control: Option<&dyn CopyControl>,
     ) -> Result<(), BackendError> {
+        let (requested_key, mut key) = destination;
+        check_copy_cancelled(control)?;
         self.require_conditional_writes(on_conflict)?;
         let version = head
             .version_id
@@ -164,23 +170,26 @@ impl S3Adapter {
         let copy_source = self.versioned_copy_source(src_key, version);
 
         for retry in 0..=CONDITIONAL_WRITE_RETRIES {
+            check_copy_cancelled(control)?;
             let mut upload = self.start_copy_upload(client, &key, create.clone()).await?;
 
             let result = async {
                 let parts = self
-                    .copy_pinned_parts(&upload, &copy_source, version, size)
+                    .copy_pinned_parts(&upload, &copy_source, version, size, control)
                     .await?;
-                self.complete_multipart_upload_attempt(&key, &upload.id, parts, on_conflict)
+                check_copy_cancelled(control)?;
+                self.complete_pinned_copy(&mut upload, parts, on_conflict)
                     .await
             }
             .await;
             match result {
-                Ok(()) => {
-                    upload.id.clear();
-                    return Ok(());
-                }
+                Ok(()) => return Ok(()),
                 Err(failure) => {
+                    if upload.id.is_empty() {
+                        return Err(*failure.error); // Completion may have installed the object.
+                    }
                     upload.abort().await;
+                    check_copy_cancelled(control)?;
                     match self
                         .multipart_retry_key(
                             requested_key,
@@ -410,6 +419,7 @@ impl S3Adapter {
         copy_source: &str,
         version: &str,
         size: u64,
+        control: Option<&dyn CopyControl>,
     ) -> Result<Vec<CompletedPart>, BackendError> {
         let count = size.div_ceil(COPY_PART_MAX_BYTES);
         if count > MULTIPART_MAX_PARTS {
@@ -433,6 +443,7 @@ impl S3Adapter {
                 .checked_sub(1)
                 .filter(|end| *end >= start)
                 .ok_or_else(invalid_range)?;
+            check_copy_cancelled(control)?;
             let response = upload
                 .client
                 .upload_part_copy()
@@ -443,8 +454,10 @@ impl S3Adapter {
                 .copy_source(copy_source)
                 .copy_source_range(format!("bytes={start}-{end}"))
                 .send()
-                .await
-                .map_err(|error| self.network_error("upload_part_copy", error))?;
+                .await;
+            check_copy_cancelled(control)?;
+            let response =
+                response.map_err(|error| self.network_error("upload_part_copy", error))?;
             self.verify_source_version(
                 "upload_part_copy",
                 Some(version),
@@ -553,20 +566,77 @@ impl S3Adapter {
             .map_err(|failure| *failure.error)
     }
 
-    async fn complete_multipart_upload_attempt(
+    async fn complete_pinned_copy(
         &self,
-        key: &str,
-        upload_id: &str,
+        upload: &mut PendingCopyUpload,
         parts: Vec<CompletedPart>,
         on_conflict: &ConflictResolution,
     ) -> Result<(), MultipartFailure> {
-        self.require_conditional_writes(on_conflict)?;
-        self.client()
-            .await?
-            .complete_multipart_upload()
-            .set_if_none_match(
-                (!matches!(on_conflict, ConflictResolution::Overwrite)).then(|| "*".into()),
+        // Once completion starts, only a definitive rejection makes it safe to abort.
+        // Disarm the drop guard and disable SDK retries so a lost response cannot be
+        // followed by another completion (whose response could mask the first outcome).
+        let id = std::mem::take(&mut upload.id);
+        let conditional = !matches!(on_conflict, ConflictResolution::Overwrite);
+        let operation = "complete_multipart_upload";
+        let error = match self
+            .complete_request(&upload.client, &upload.key, &id, parts, conditional)
+            .customize()
+            .config_override(
+                aws_sdk_s3::config::Builder::new().retry_config(RetryConfig::disabled()),
             )
+            .send()
+            .await
+        {
+            // A successfully parsed completion response is authoritative; the executor's
+            // strong verification, not an optional ETag, proves the copied content.
+            Ok(_) => return Ok(()),
+            Err(error) => error,
+        };
+        let status = error
+            .raw_response()
+            .map(|response| response.status().as_u16());
+        let code = error
+            .as_service_error()
+            .and_then(ProvideErrorMetadata::code);
+        let conflict = match (status, code) {
+            (Some(409), Some("ConditionalRequestConflict"))
+            | (Some(412), Some("PreconditionFailed")) => status,
+            _ => None,
+        };
+        if matches!(error, SdkError::ConstructionFailure(_))
+            || (matches!(status, Some(400..=499))
+                && status != Some(408)
+                && code.is_some_and(|code| code != "RequestTimeout"))
+        {
+            upload.id = id;
+            Err(MultipartFailure {
+                status: conflict,
+                error: Box::new(self.write_error(
+                    operation,
+                    &upload.key,
+                    conditional,
+                    conflict,
+                    error,
+                )),
+            })
+        } else {
+            Err(self
+                .network_error(operation, format!("completion outcome is unknown: {error}"))
+                .into())
+        }
+    }
+
+    fn complete_request(
+        &self,
+        client: &S3Client,
+        key: &str,
+        upload_id: &str,
+        parts: Vec<CompletedPart>,
+        conditional: bool,
+    ) -> CompleteMultipartUploadFluentBuilder {
+        client
+            .complete_multipart_upload()
+            .set_if_none_match(conditional.then(|| "*".into()))
             .bucket(&self.config.bucket)
             .key(key)
             .upload_id(upload_id)
@@ -575,6 +645,18 @@ impl S3Adapter {
                     .set_parts(Some(parts))
                     .build(),
             )
+    }
+
+    async fn complete_multipart_upload_attempt(
+        &self,
+        key: &str,
+        upload_id: &str,
+        parts: Vec<CompletedPart>,
+        on_conflict: &ConflictResolution,
+    ) -> Result<(), MultipartFailure> {
+        self.require_conditional_writes(on_conflict)?;
+        let conditional = !matches!(on_conflict, ConflictResolution::Overwrite);
+        self.complete_request(self.client().await?, key, upload_id, parts, conditional)
             .send()
             .await
             .map_err(|error| {
@@ -586,7 +668,7 @@ impl S3Adapter {
                     error: Box::new(self.write_error(
                         "complete_multipart_upload",
                         key,
-                        !matches!(on_conflict, ConflictResolution::Overwrite),
+                        conditional,
                         status,
                         error,
                     )),
@@ -874,6 +956,10 @@ impl Intercept for CompleteTagSet {
             Err("incomplete S3 tag set".into())
         }
     }
+}
+
+fn check_copy_cancelled(control: Option<&dyn CopyControl>) -> Result<(), BackendError> {
+    control.map_or(Ok(()), CopyControl::check_cancelled)
 }
 
 fn check_single_get_copy_size(size: u64) -> Result<(), BackendError> {

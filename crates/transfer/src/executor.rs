@@ -7,7 +7,7 @@ use crate::chunked::{
 use crate::error_handler::RetryPolicy;
 use crate::method_selector::recommended_workers_for_backend;
 use crate::verify::verify_copy;
-use iris_core_domain::backend_adapter::BackendAdapter;
+use iris_core_domain::backend_adapter::{BackendAdapter, CopyControl};
 use iris_core_domain::types::error::BackendError;
 use iris_core_domain::types::metadata::{is_strong_http_etag, MetadataResult};
 use iris_core_domain::types::object::ObjectRef;
@@ -275,6 +275,16 @@ impl TransferControl {
 
     pub fn cancel_token(&self) -> CancellationToken {
         self.cancel_token.clone()
+    }
+}
+
+impl CopyControl for TransferControl {
+    fn check_cancelled(&self) -> Result<(), BackendError> {
+        if self.cancel_token.is_cancelled() {
+            transfer_canceled()
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -783,9 +793,15 @@ async fn execute_copy_delete_move(
                 )
                 .await?;
             }
-            // Do not interrupt an issued copy; verification is cancellable and must finish before cleanup.
+            // The adapter may stop at safe boundaries and return our cancellation error.
+            // Await the copy so an issued request can settle before verification or cleanup.
             src_backend
-                .copy(source, dst, CopyOptions { on_conflict })
+                .copy_with_control(
+                    source,
+                    dst,
+                    CopyOptions { on_conflict },
+                    control.map(|control| control as &dyn CopyControl),
+                )
                 .await?;
             TransferResult {
                 source_etag: None,
@@ -844,8 +860,8 @@ async fn execute_copy_delete_move(
 
         // Cancellation can arrive in the same poll that completes verification. Keep both
         // copies unless deletion has already begun; never interrupt an issued delete.
-        if control.is_some_and(|control| control.cancel_token().is_cancelled()) {
-            return transfer_canceled();
+        if let Some(control) = control {
+            control.check_cancelled()?;
         }
         if let Some(source_pin) = pinned.as_ref() {
             src_backend.delete_pinned_move_source(source_pin).await?;
@@ -1697,6 +1713,7 @@ mod tests {
         can_etag: bool,
         conditional_trash_etag: Option<Mutex<Option<String>>>,
         versioned: bool,
+        cancel_during_server_copy: Option<TransferControl>,
         removed_revision: Mutex<Option<Vec<u8>>>,
         pin_release_calls: AtomicU32,
         require_content_length: bool,
@@ -1747,6 +1764,7 @@ mod tests {
                 can_etag: true,
                 conditional_trash_etag: None,
                 versioned: false,
+                cancel_during_server_copy: None,
                 removed_revision: Mutex::new(None),
                 pin_release_calls: AtomicU32::new(0),
                 require_content_length: false,
@@ -2408,6 +2426,24 @@ mod tests {
             })
         }
 
+        async fn copy_with_control(
+            &self,
+            src: &ObjectRef,
+            dst: &ObjectRef,
+            options: CopyOptions,
+            control: Option<&dyn CopyControl>,
+        ) -> Result<OperationTicket, BackendError> {
+            if let Some(cancel) = &self.cancel_during_server_copy {
+                assert!(pinned_bytes(src).is_some());
+                let control = control.expect("server-side Move must pass its control");
+                control.check_cancelled()?;
+                cancel.cancel();
+                control.check_cancelled()?;
+                panic!("adapter did not observe the transfer cancellation");
+            }
+            self.copy(src, dst, options).await
+        }
+
         async fn move_object(
             &self,
             _src: &ObjectRef,
@@ -2698,6 +2734,49 @@ mod tests {
             );
             assert!(backend.deleted_paths().is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn server_move_adapter_observes_transfer_control_and_keeps_pinned_source() {
+        let control = TransferControl::new();
+        let mut backend = MockBackend::new("versioned", false);
+        backend.versioned = true;
+        backend.cancel_during_server_copy = Some(control.clone());
+        let src = make_ref("versioned", "a.bin");
+        let mut dst = make_ref("versioned", "b.bin");
+        dst.key.stable_id = StableId("b.bin".into());
+        backend.put(&src.display_path, b"original revision");
+        let (tx, rx) = watch::channel(ProgressInfo::single_file(0, None, false));
+        let result = move_via_copy_with_verify_and_control(
+            &backend,
+            &src,
+            &backend,
+            &dst,
+            &tx,
+            MoveCopyOptions {
+                server_side: true,
+                control: Some(&control),
+                ..MoveCopyOptions::default()
+            },
+        )
+        .await;
+        let Err(BackendError::Internal(error)) = result else {
+            panic!("expected transfer cancellation, got {result:?}");
+        };
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::Interrupted
+        );
+        assert_eq!(error.to_string(), "transfer canceled");
+        assert_eq!(
+            backend.get(&src.display_path).unwrap(),
+            b"original revision"
+        );
+        assert!(backend.get(&dst.display_path).is_none());
+        assert!(backend.removed_revision.lock().unwrap().is_none());
+        assert!(backend.deleted_paths().is_empty());
+        assert_eq!(backend.pin_release_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(rx.borrow().files_completed, 0);
     }
 
     #[tokio::test]

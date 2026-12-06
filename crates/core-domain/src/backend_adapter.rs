@@ -59,6 +59,12 @@ pub trait RangeWriteSession: Send + Sync {
     async fn complete(self: Box<Self>) -> Result<(), BackendError>;
 }
 
+/// Cooperative cancellation for a copy that can stop between backend requests.
+pub trait CopyControl: Sync {
+    /// Returns the caller's cancellation error if cancellation has been requested.
+    fn check_cancelled(&self) -> Result<(), BackendError>;
+}
+
 /// Common trait implemented by every storage backend.
 #[async_trait]
 pub trait BackendAdapter: Send + Sync + std::any::Any {
@@ -307,6 +313,19 @@ pub trait BackendAdapter: Send + Sync + std::any::Any {
         dst: &ObjectRef,
         options: CopyOptions,
     ) -> Result<OperationTicket, BackendError>;
+
+    /// Copy with optional cancellation at adapter-defined safe boundaries. The default
+    /// preserves ordinary copy behavior. Callers must await issued requests, not drop
+    /// the copy future on cancellation.
+    async fn copy_with_control(
+        &self,
+        src: &ObjectRef,
+        dst: &ObjectRef,
+        options: CopyOptions,
+        _control: Option<&dyn CopyControl>,
+    ) -> Result<OperationTicket, BackendError> {
+        self.copy(src, dst, options).await
+    }
 
     /// Construct a child reference from the known parent's exact identity and one decoded name.
     /// `None` leaves resolution to the caller; this does not look up or create the child.

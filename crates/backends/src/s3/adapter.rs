@@ -9,7 +9,7 @@ mod multipart;
 #[cfg(test)]
 mod tests;
 
-use iris_core_domain::backend_adapter::BackendAdapter;
+use iris_core_domain::backend_adapter::{BackendAdapter, CopyControl};
 use iris_core_domain::types::capability::CapabilitySet;
 use iris_core_domain::types::error::{BackendError, NetworkErrorDetail};
 use iris_core_domain::types::list::{
@@ -904,6 +904,16 @@ impl BackendAdapter for S3Adapter {
         dst: &ObjectRef,
         options: CopyOptions,
     ) -> Result<OperationTicket, BackendError> {
+        self.copy_with_control(src, dst, options, None).await
+    }
+
+    async fn copy_with_control(
+        &self,
+        src: &ObjectRef,
+        dst: &ObjectRef,
+        options: CopyOptions,
+        control: Option<&dyn CopyControl>,
+    ) -> Result<OperationTicket, BackendError> {
         let src_key = self.object_key(src);
         let move_version = self.move_version(src, &src_key)?;
         let requested_dst_key = self.object_key(dst);
@@ -947,9 +957,9 @@ impl BackendAdapter for S3Adapter {
                         &src_key,
                         head,
                         size,
-                        &requested_dst_key,
-                        dst_key,
+                        (&requested_dst_key, dst_key),
                         &options.on_conflict,
+                        control,
                     )
                     .await?;
                 }
