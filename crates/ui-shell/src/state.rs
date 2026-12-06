@@ -5,7 +5,7 @@ mod selection;
 mod settings;
 mod tasks;
 
-use crate::config::{PaneTabConfig, ShortcutOverride, ThemeChoice};
+use crate::config::{PaneTabConfig, SavedSftpLocation, ShortcutOverride, ThemeChoice};
 use crate::input::dnd::{DndState, DndTarget};
 use crate::remote_transport::RemoteTransportMapping;
 use crate::undo::UndoJournal;
@@ -188,6 +188,8 @@ pub struct AppState {
     pub focused_folder_stats: Option<FolderStats>,
     pub focused_folder_stats_path: Option<String>,
 
+    // Retained for config snapshots; not used for connection handling here.
+    pub(crate) saved_sftp_locations: Vec<SavedSftpLocation>,
     pub remote_transport_mappings: Vec<RemoteTransportMapping>,
     pub remote_transport_edit_buffer: Option<RemoteTransportMapping>,
 }
@@ -278,6 +280,7 @@ impl Default for AppState {
             preview_failed: false,
             focused_folder_stats: None,
             focused_folder_stats_path: None,
+            saved_sftp_locations: Vec::new(),
             remote_transport_mappings: Vec::new(),
             remote_transport_edit_buffer: None,
         }

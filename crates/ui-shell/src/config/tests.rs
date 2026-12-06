@@ -5,6 +5,7 @@ use super::io::{
 use super::model::*;
 use crate::remote_transport::{RemoteTransportKind, RemoteTransportMapping, SshAuthKind};
 use crate::state::{ListColumnKind, ListColumnSpec};
+use serde_json::{json, Value};
 
 #[test]
 fn settings_roundtrip_preserves_total_memory_budget() {
@@ -305,13 +306,21 @@ fn serde_connections_do_not_persist_plain_ssh_passwords() {
     let file = ConnectionsFile {
         schema_version: SCHEMA_VERSION,
         remote_transport_mappings: vec![RemoteTransportMappingFile::from(&original)],
+        ..ConnectionsFile::default()
     };
 
     let serialized = serde_json::to_string_pretty(&file).expect("serialize connections");
     assert!(!serialized.contains("daemon-secret"));
     assert!(serialized.contains("ssh_secret_ref"));
 
-    let parsed: ConnectionsFile = serde_json::from_str(&serialized).expect("parse connections");
+    // Existing connections files do not have a saved SFTP list.
+    let mut legacy: Value = serde_json::from_str(&serialized).unwrap();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("saved_sftp_locations");
+    let parsed = parse_segment::<ConnectionsFile>(&legacy.to_string()).expect("parse connections");
+    assert!(parsed.saved_sftp_locations.is_empty());
     let mapping = parsed.remote_transport_mappings[0]
         .clone()
         .into_mapping()
@@ -320,6 +329,154 @@ fn serde_connections_do_not_persist_plain_ssh_passwords() {
     assert_eq!(mapping.transport, RemoteTransportKind::RsyncSsh);
     assert_eq!(mapping.auth, SshAuthKind::Password);
     assert!(mapping.ssh_password.is_empty());
+}
+
+fn saved_sftp_json() -> Value {
+    json!({
+        "id": "archive-1",
+        "host": "files.example.test",
+        "port": 2222,
+        "username": "sample-user",
+        "base_path": "/files/Photo Archive",
+        "auth": "Password",
+        "credential_ref": "ref_A1",
+    })
+}
+
+fn example_identity_file() -> Value {
+    if cfg!(windows) {
+        json!(r"C:\example\id_ed25519")
+    } else {
+        json!("/example/id_ed25519")
+    }
+}
+
+fn parse_saved_sftp(locations: Vec<Value>) -> Result<ConnectionsFile, String> {
+    parse_segment(
+        &json!({
+            "schema_version": SCHEMA_VERSION,
+            "remote_transport_mappings": [],
+            "saved_sftp_locations": locations,
+        })
+        .to_string(),
+    )
+}
+
+#[test]
+fn saved_sftp_connections_round_trip_without_secret_fields() {
+    let mut location = saved_sftp_json();
+    location["auth"] = json!("IdentityFile");
+    location["identity_file"] = example_identity_file();
+    let parsed = parse_saved_sftp(vec![location.clone()]).unwrap();
+    let model = &parsed.saved_sftp_locations[0];
+    assert_eq!(model.auth, SshAuthKind::IdentityFile);
+    assert_eq!(
+        serde_json::to_value(&parsed).unwrap()["saved_sftp_locations"],
+        json!([location])
+    );
+
+    let debug = format!("{model:?}");
+    for field in [
+        "id",
+        "host",
+        "username",
+        "base_path",
+        "identity_file",
+        "credential_ref",
+    ] {
+        assert!(!debug.contains(location[field].as_str().unwrap()));
+    }
+    for field in ["password", "passphrase", "ssh_password"] {
+        let mut with_secret = location.clone();
+        with_secret[field] = json!("not-a-credential-reference");
+        assert!(parse_saved_sftp(vec![with_secret])
+            .unwrap_err()
+            .contains("unknown field"));
+    }
+}
+
+#[test]
+fn saved_sftp_connections_reject_invalid_fields_and_auth() {
+    for (field, value, reason) in [
+        ("id", json!(""), "invalid id"),
+        ("id", json!("../archive"), "invalid id"),
+        ("id", json!("a".repeat(129)), "invalid id"),
+        ("credential_ref", json!(""), "invalid credential_ref"),
+        ("credential_ref", json!("bad ref"), "invalid credential_ref"),
+        ("port", json!(0), "port must be nonzero"),
+        ("port", json!(65536), "invalid value"),
+        ("host", json!(" "), "invalid host"),
+        ("host", json!("sftp://files.example.test"), "invalid host"),
+        ("host", json!("files.example.test:2222"), "invalid host"),
+        ("username", json!("sample\nuser"), "invalid username"),
+        ("base_path", json!(""), "base_path"),
+        ("base_path", json!("relative"), "base_path"),
+        ("base_path", json!("/nul\0"), "base_path"),
+        ("credential_ref", Value::Null, "Password auth requires"),
+        ("auth", json!("Agent"), "Agent auth forbids"),
+        (
+            "auth",
+            json!("KeyboardInteractive"),
+            "unknown saved SFTP auth",
+        ),
+    ] {
+        let mut location = saved_sftp_json();
+        location[field] = value;
+        let error = parse_saved_sftp(vec![location]).unwrap_err();
+        assert!(error.contains(reason), "{field}: {error}");
+    }
+    let mut location = saved_sftp_json();
+    location["auth"] = json!("IdentityFile");
+    for path in ["", "relative"] {
+        location["identity_file"] = json!(path);
+        assert!(parse_saved_sftp(vec![location.clone()])
+            .unwrap_err()
+            .contains("absolute identity_file"));
+    }
+}
+
+#[test]
+fn saved_sftp_connections_accept_optional_key_passphrase_refs() {
+    for (auth, credential_ref) in [
+        ("Agent", None),
+        ("DefaultKey", None),
+        ("DefaultKey", Some("ref_A1")),
+        ("IdentityFile", None),
+        ("IdentityFile", Some("ref_A1")),
+    ] {
+        let mut location = saved_sftp_json();
+        location["auth"] = json!(auth);
+        location["host"] = json!("::1");
+        if auth == "IdentityFile" {
+            location["identity_file"] = example_identity_file();
+        }
+        match credential_ref {
+            Some(reference) => location["credential_ref"] = json!(reference),
+            None => {
+                location.as_object_mut().unwrap().remove("credential_ref");
+            }
+        }
+        let parsed = parse_saved_sftp(vec![location]).unwrap();
+        assert_eq!(
+            parsed.saved_sftp_locations[0].credential_ref.as_deref(),
+            credential_ref
+        );
+    }
+}
+
+#[test]
+fn saved_sftp_connections_reject_duplicate_ids_and_refs() {
+    let first = saved_sftp_json();
+    let (mut second, mut third) = (first.clone(), first.clone());
+    second["credential_ref"] = json!("ref_B2");
+    third["id"] = json!("archive-2");
+    for (other, reason) in [
+        (second, "duplicate id"),
+        (third, "duplicate credential_ref"),
+    ] {
+        let error = parse_saved_sftp(vec![first.clone(), other]).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
 }
 
 #[test]
@@ -426,6 +583,7 @@ fn remote_transport_config_rejects_unknown_transport_and_auth() {
     let file = ConnectionsFile {
         schema_version: SCHEMA_VERSION,
         remote_transport_mappings: vec![RemoteTransportMappingFile::from(&mapping)],
+        ..ConnectionsFile::default()
     };
 
     let mut invalid_transport = serde_json::to_value(&file).expect("connections json");

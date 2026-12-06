@@ -87,6 +87,7 @@ pub(super) fn layout_config_snapshot(state: &AppState) -> LayoutConfig {
                 kind: group.kind,
             })
             .collect(),
+        saved_sftp_locations: state.saved_sftp_locations.clone(),
         remote_transport_mappings: state.remote_transport_mappings.clone(),
         remote_transport_secret_warnings: Vec::new(),
         quarantined_files: Vec::new(),
@@ -425,6 +426,7 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             if !config.sidebar_groups.is_empty() {
                 restore_sidebar_groups(state, &config.sidebar_groups);
             }
+            state.saved_sftp_locations = config.saved_sftp_locations;
             state.remote_transport_mappings = config.remote_transport_mappings;
             app_runtime().set_remote_transport_mappings(state.remote_transport_mappings.clone());
             if !config.quarantined_files.is_empty() {
@@ -542,6 +544,34 @@ mod layout_reload_tests {
             Message::LayoutConfigLoaded(config_with_tab("/other-window")),
         );
         assert_eq!(state.pane(0).current_path, "/browsing");
+    }
+
+    #[test]
+    fn loaded_saved_sftp_locations_survive_layout_snapshots() {
+        let mut state = AppState::default();
+        let location = crate::config::SavedSftpLocation {
+            id: "archive".into(),
+            host: "files.example.test".into(),
+            port: 22,
+            username: "sample-user".into(),
+            base_path: "/files".into(),
+            auth: crate::remote_transport::SshAuthKind::Agent,
+            identity_file: String::new(),
+            credential_ref: None,
+        };
+
+        let _ = update(
+            &mut state,
+            Message::LayoutConfigLoaded(LayoutConfig {
+                saved_sftp_locations: vec![location.clone()],
+                ..LayoutConfig::default()
+            }),
+        );
+
+        assert_eq!(
+            layout_config_snapshot(&state).saved_sftp_locations,
+            vec![location]
+        );
     }
 
     #[test]

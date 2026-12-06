@@ -6,6 +6,8 @@ use crate::state::{
 };
 use serde::de;
 use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::{BTreeSet, HashSet};
+use std::path::Path;
 
 /// Files with any other schema version are quarantined and replaced by defaults.
 pub(crate) const SCHEMA_VERSION: u32 = 1;
@@ -193,6 +195,7 @@ pub struct LayoutConfig {
     pub properties_position: PropertiesPosition,
     pub sidebar_groups: Vec<SidebarGroupConfig>,
     pub tabs: Vec<PaneTabConfig>,
+    pub saved_sftp_locations: Vec<SavedSftpLocation>,
     pub remote_transport_mappings: Vec<RemoteTransportMapping>,
     pub remote_transport_secret_warnings: Vec<RemoteTransportSecretWarning>,
     /// Files that could not be read and were set aside, so their settings are back to defaults.
@@ -239,6 +242,7 @@ impl Default for LayoutConfig {
             properties_position: PropertiesPosition::BelowPreview,
             sidebar_groups: Vec::new(),
             tabs: Vec::new(),
+            saved_sftp_locations: Vec::new(),
             remote_transport_mappings: Vec::new(),
             remote_transport_secret_warnings: Vec::new(),
             quarantined_files: Vec::new(),
@@ -383,11 +387,187 @@ impl Default for LayoutFile {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ConnectionsFile {
     pub(crate) schema_version: u32,
     pub(crate) remote_transport_mappings: Vec<RemoteTransportMappingFile>,
+    #[serde(default, deserialize_with = "deserialize_saved_sftp_locations")]
+    pub(crate) saved_sftp_locations: Vec<SavedSftpLocation>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeSet::is_empty",
+        deserialize_with = "deserialize_pending_sftp_deletions"
+    )]
+    pub(crate) pending_sftp_credential_deletions: BTreeSet<String>,
+}
+
+impl std::fmt::Debug for ConnectionsFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionsFile")
+            .field("schema_version", &self.schema_version)
+            .finish_non_exhaustive()
+    }
+}
+
+fn deserialize_pending_sftp_deletions<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeSet<String>, D::Error> {
+    let invalid = || de::Error::custom("invalid pending SFTP credential deletions");
+    let references = BTreeSet::<String>::deserialize(deserializer).map_err(|_| invalid())?;
+    if references.iter().any(|r| !valid_sftp_token(r)) {
+        return Err(invalid());
+    }
+    Ok(references)
+}
+
+/// A saved SFTP endpoint, independent of mount mappings. This holds no password or passphrase.
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedSftpLocation {
+    /// Stable, case-sensitive identifier, independent of the endpoint and credential reference.
+    pub id: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    /// Absolute path on the SFTP server, with `/` separators on every platform.
+    pub base_path: String,
+    #[serde(with = "saved_sftp_auth")]
+    pub auth: SshAuthKind,
+    /// Native absolute path when using `IdentityFile` authentication.
+    #[serde(default)]
+    pub identity_file: String,
+    /// Opaque identifier for a password or key passphrase, never the secret itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_ref: Option<String>,
+}
+
+impl std::fmt::Debug for SavedSftpLocation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SavedSftpLocation")
+            .field("port", &self.port)
+            .field("auth", &self.auth)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SavedSftpLocation {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !valid_sftp_token(&self.id) {
+            return Err("invalid id");
+        }
+        if self
+            .credential_ref
+            .as_deref()
+            .is_some_and(|r| !valid_sftp_token(r))
+        {
+            return Err("invalid credential_ref");
+        }
+        if self.port == 0 {
+            return Err("port must be nonzero");
+        }
+        if self.username.chars().any(char::is_control) {
+            return Err("invalid username");
+        }
+        if !valid_sftp_host(&self.host) {
+            return Err("invalid host");
+        }
+        if !self.base_path.starts_with('/') || self.base_path.contains('\0') {
+            return Err("base_path must be an absolute SFTP path without NUL");
+        }
+        match (self.auth, &self.credential_ref) {
+            (SshAuthKind::Password, None) => Err("Password auth requires a credential_ref"),
+            (SshAuthKind::Agent, Some(_)) => Err("Agent auth forbids a credential_ref"),
+            (SshAuthKind::IdentityFile, _)
+                if !Path::new(&self.identity_file).is_absolute()
+                    || self.identity_file.contains('\0') =>
+            {
+                Err("IdentityFile auth requires an absolute identity_file path without NUL")
+            }
+            (SshAuthKind::IdentityFile, _) => Ok(()),
+            (_, _) if !self.identity_file.is_empty() => {
+                Err("identity_file is only valid with IdentityFile auth")
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+// Identifiers are nonempty ASCII tokens; their contents have no meaning in the config.
+pub(super) fn valid_sftp_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn valid_sftp_host(host: &str) -> bool {
+    if host.is_empty()
+        || host.contains(['/', '\\', '@', '[', ']', '?', '#'])
+        || host.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    // A port is supplied separately. Colons only occur in bare (possibly scoped) IPv6 addresses.
+    match host.split_once('%') {
+        Some((addr, scope)) => {
+            !scope.is_empty()
+                && !scope.contains(['%', ':'])
+                && addr.parse::<std::net::Ipv6Addr>().is_ok()
+        }
+        None => !host.contains(':') || host.parse::<std::net::Ipv6Addr>().is_ok(),
+    }
+}
+
+pub(super) fn validate_saved_sftp_locations(locations: &[SavedSftpLocation]) -> Result<(), String> {
+    let mut ids = HashSet::new();
+    let mut refs = HashSet::new();
+    for (index, location) in locations.iter().enumerate() {
+        let error = |reason| format!("saved_sftp_locations[{index}]: {reason}");
+        location.validate().map_err(error)?;
+        if !ids.insert(location.id.as_str()) {
+            return Err(error("duplicate id"));
+        }
+        if location
+            .credential_ref
+            .as_deref()
+            .is_some_and(|r| !refs.insert(r))
+        {
+            return Err(error("duplicate credential_ref"));
+        }
+    }
+    Ok(())
+}
+
+fn deserialize_saved_sftp_locations<'de, D>(
+    deserializer: D,
+) -> Result<Vec<SavedSftpLocation>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let locations = Vec::deserialize(deserializer)?;
+    validate_saved_sftp_locations(&locations).map_err(de::Error::custom)?;
+    Ok(locations)
+}
+
+mod saved_sftp_auth {
+    use super::SshAuthKind;
+    use serde::{de, Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        auth: &SshAuthKind,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(auth.as_config_str())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<SshAuthKind, D::Error> {
+        SshAuthKind::from_config_str(&String::deserialize(deserializer)?)
+            .ok_or_else(|| de::Error::custom("unknown saved SFTP auth"))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

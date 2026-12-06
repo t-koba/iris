@@ -1,17 +1,45 @@
 use super::model::*;
+use super::sftp_credentials::{CredentialStore, SftpCredentialError};
 use crate::remote_transport::RemoteTransportMapping;
 use crate::state::{ListColumnKind, ListColumnSpec};
 use iris_platform_integration::credential_store::OsCredentialStore;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
+use tokio::sync::{Mutex, MutexGuard};
 
 const SETTINGS_FILE_NAME: &str = "settings.json";
 const LAYOUT_FILE_NAME: &str = "layout.json";
 const CONNECTIONS_FILE_NAME: &str = "connections.json";
 const SSH_CREDENTIAL_SERVICE: &str = "iris-ssh";
+
+static CONFIG_IO: Mutex<()> = Mutex::const_new(());
+
+async fn lock_config(dir: &Path) -> Result<(File, MutexGuard<'static, ()>), String> {
+    // Queue local callers asynchronously rather than tying up blocking threads on the OS lock.
+    let local = CONFIG_IO.lock().await;
+    let dir = dir.to_owned();
+    // Lock a persistent sibling, never the JSON file that is atomically replaced.
+    let file = tokio::task::spawn_blocking(move || -> std::io::Result<File> {
+        std::fs::create_dir_all(&dir)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("config.lock"))?;
+        file.lock()?;
+        Ok(file)
+    })
+    .await
+    .map_err(|_| "configuration lock task failed")?
+    .map_err(|_| "could not lock configuration")?;
+    Ok((file, local))
+}
 
 fn config_dir() -> Option<PathBuf> {
     dirs_next::config_dir().map(|d| d.join("iris"))
@@ -21,18 +49,42 @@ pub fn config_dir_for_storage() -> Option<PathBuf> {
     config_dir()
 }
 
-fn file_path(file_name: &str) -> Option<PathBuf> {
-    config_dir().map(|dir| dir.join(file_name))
-}
-
 /// Returns defaults when the files do not exist.
 #[tracing::instrument(name = "config.load", skip_all)]
 pub async fn load_config() -> LayoutConfig {
+    let dir = config_dir();
+    // Finish any in-flight cleanup even if the caller stops waiting for the config.
+    tokio::spawn(async move { load_config_at(dir.as_deref(), &OsCredentialStore).await })
+        .await
+        .unwrap_or_else(|_| {
+            tracing::warn!("configuration load task failed");
+            LayoutConfig::default()
+        })
+}
+
+async fn load_config_at(dir: Option<&Path>, store: &dyn CredentialStore) -> LayoutConfig {
     let mut quarantined_files = Vec::new();
-    let settings = load_segment::<SettingsFile>(SETTINGS_FILE_NAME, &mut quarantined_files).await;
-    let layout = load_segment::<LayoutFile>(LAYOUT_FILE_NAME, &mut quarantined_files).await;
-    let connections =
-        load_segment::<ConnectionsFile>(CONNECTIONS_FILE_NAME, &mut quarantined_files).await;
+    let (settings, layout, connections) = {
+        let lock = match dir {
+            Some(dir) => lock_config(dir)
+                .await
+                .map_err(|error| tracing::warn!("{error}"))
+                .ok(),
+            None => None,
+        };
+        let mut quarantine = lock.as_ref().map(|_| &mut quarantined_files);
+        let settings =
+            load_segment::<SettingsFile>(dir, SETTINGS_FILE_NAME, quarantine.as_deref_mut()).await;
+        let layout =
+            load_segment::<LayoutFile>(dir, LAYOUT_FILE_NAME, quarantine.as_deref_mut()).await;
+        let mut connections =
+            load_segment::<ConnectionsFile>(dir, CONNECTIONS_FILE_NAME, quarantine).await;
+        if let (Some(dir), Some(_lock)) = (dir, lock) {
+            retry_pending_sftp_deletions(&dir.join(CONNECTIONS_FILE_NAME), &mut connections, store)
+                .await;
+        }
+        (settings, layout, connections)
+    };
     let notification_timeout_secs = settings.normalized_notification_timeout_secs();
     let (remote_transport_mappings, remote_transport_secret_warnings) =
         load_remote_transport_mappings(connections.remote_transport_mappings).await;
@@ -68,6 +120,7 @@ pub async fn load_config() -> LayoutConfig {
         properties_position: layout.properties_position,
         sidebar_groups: layout.sidebar_groups,
         tabs: layout.tabs,
+        saved_sftp_locations: connections.saved_sftp_locations,
         remote_transport_mappings,
         remote_transport_secret_warnings,
         quarantined_files,
@@ -179,13 +232,16 @@ pub(crate) fn apply_ssh_secret_load_result(
     }
 }
 
-/// Reads one config file; a file that cannot be used is set aside, named in `quarantined`, and
-/// replaced by defaults.
-async fn load_segment<T>(file_name: &str, quarantined: &mut Vec<String>) -> T
+/// Reads one config file, using defaults for unreadable files and quarantining them when locked.
+async fn load_segment<T>(
+    dir: Option<&Path>,
+    file_name: &str,
+    quarantined: Option<&mut Vec<String>>,
+) -> T
 where
-    T: Default + for<'de> Deserialize<'de> + Serialize,
+    T: Default + for<'de> Deserialize<'de>,
 {
-    let Some(path) = file_path(file_name) else {
+    let Some(path) = dir.map(|dir| dir.join(file_name)) else {
         tracing::warn!(
             config_file = file_name,
             "configuration directory is unavailable"
@@ -215,8 +271,22 @@ where
     match parse_segment(&content) {
         Ok(config) => config,
         Err(reason) => {
-            quarantine_config_file(&path, &reason).await;
-            quarantined.push(file_name.to_string());
+            // Deserialization diagnostics can contain arbitrary input from connections.json.
+            let reason = if file_name == CONNECTIONS_FILE_NAME {
+                "invalid connections configuration"
+            } else {
+                &reason
+            };
+            if let Some(quarantined) = quarantined {
+                quarantine_config_file(&path, reason).await;
+                quarantined.push(file_name.to_string());
+            } else {
+                tracing::warn!(
+                    config_file = file_name,
+                    reason,
+                    "could not quarantine unreadable config file"
+                );
+            }
             T::default()
         }
     }
@@ -325,12 +395,21 @@ fn corrupt_sort_key(file_name: &str) -> Option<u64> {
 
 #[tracing::instrument(name = "config.save", skip_all)]
 pub async fn save_config(config: LayoutConfig) -> Result<(), String> {
-    let Some(dir) = config_dir() else {
-        return Err("configuration directory is unavailable".to_string());
-    };
-    tokio::fs::create_dir_all(&dir)
+    let dir = config_dir().ok_or("configuration directory is unavailable")?;
+    tokio::spawn(async move { save_config_at(&dir, config, &OsCredentialStore).await })
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|_| "configuration save task failed")?
+}
+
+async fn save_config_at(
+    dir: &Path,
+    config: LayoutConfig,
+    store: &dyn CredentialStore,
+) -> Result<(), String> {
+    let _lock = lock_config(dir).await?;
+    let path = dir.join(CONNECTIONS_FILE_NAME);
+    let mut connections = read_connections_for_update(&path).await?;
+    replace_sftp_locations(&mut connections, config.saved_sftp_locations, None)?;
 
     let settings = SettingsFile {
         schema_version: SCHEMA_VERSION,
@@ -369,19 +448,191 @@ pub async fn save_config(config: LayoutConfig) -> Result<(), String> {
         tabs: config.tabs,
     };
     persist_remote_transport_secrets(&config.remote_transport_mappings).await?;
-    let connections = ConnectionsFile {
-        schema_version: SCHEMA_VERSION,
-        remote_transport_mappings: config
-            .remote_transport_mappings
-            .iter()
-            .map(RemoteTransportMappingFile::from)
-            .collect(),
-    };
+    connections.remote_transport_mappings = config
+        .remote_transport_mappings
+        .iter()
+        .map(RemoteTransportMappingFile::from)
+        .collect();
 
     atomic_write_json(&dir.join(SETTINGS_FILE_NAME), &settings).await?;
     atomic_write_json(&dir.join(LAYOUT_FILE_NAME), &layout).await?;
-    atomic_write_json(&dir.join(CONNECTIONS_FILE_NAME), &connections).await?;
+    commit_connections(&path, &mut connections, store).await
+}
+
+/// Saves one location without changing the mount mappings or other settings. A supplied secret
+/// gets a fresh reference; without one, the location can only retain its existing reference or
+/// use an auth method that needs none. Use the returned location in subsequent config snapshots.
+#[tracing::instrument(name = "config.save_sftp_location", skip_all)]
+pub async fn save_sftp_location(
+    location: SavedSftpLocation,
+    secret: Option<String>,
+) -> Result<SavedSftpLocation, String> {
+    let dir = config_dir().ok_or("configuration directory is unavailable")?;
+    // A caller cancellation must not release the lock while a blocking keyring write is running.
+    tokio::spawn(
+        async move { save_sftp_location_at(&dir, location, secret, &OsCredentialStore).await },
+    )
+    .await
+    .map_err(|_| "saved SFTP location save task failed")?
+}
+
+async fn save_sftp_location_at(
+    dir: &Path,
+    mut location: SavedSftpLocation,
+    secret: Option<String>,
+    store: &dyn CredentialStore,
+) -> Result<SavedSftpLocation, String> {
+    let _lock = lock_config(dir).await?;
+    let path = dir.join(CONNECTIONS_FILE_NAME);
+    let mut previous = read_connections_for_update(&path).await?;
+    let new_credential = if let Some(secret) = secret {
+        if secret.is_empty() {
+            return Err("saved SFTP credential must not be empty".into());
+        }
+        let mut random = [0; 16];
+        getrandom::fill(&mut random)
+            .map_err(|_| "could not generate a saved SFTP credential reference")?;
+        let reference = format!("{:032x}", u128::from_be_bytes(random));
+        if previous
+            .pending_sftp_credential_deletions
+            .contains(&reference)
+            || previous
+                .saved_sftp_locations
+                .iter()
+                .any(|saved| saved.credential_ref.as_ref() == Some(&reference))
+        {
+            return Err("could not reserve a saved SFTP credential reference".into());
+        }
+        location.credential_ref = Some(reference.clone());
+        Some((reference, secret))
+    } else {
+        None
+    };
+    let mut locations = previous.saved_sftp_locations.clone();
+    if let Some(saved) = locations.iter_mut().find(|saved| saved.id == location.id) {
+        *saved = location.clone();
+    } else {
+        locations.push(location.clone());
+    }
+    let mut updated = previous.clone();
+    replace_sftp_locations(
+        &mut updated,
+        locations,
+        new_credential
+            .as_ref()
+            .map(|(reference, _)| reference.as_str()),
+    )?;
+
+    if let Some((reference, secret)) = new_credential {
+        // Journal the new key before touching the store. If the write or final commit fails,
+        // the old location remains intact and the uncommitted key can be collected on load/save.
+        previous
+            .pending_sftp_credential_deletions
+            .insert(reference.clone());
+        write_connections(&path, &mut previous).await?;
+        store
+            .store(&reference, secret)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    commit_connections(&path, &mut updated, store).await?;
+    Ok(location)
+}
+
+fn replace_sftp_locations(
+    connections: &mut ConnectionsFile,
+    locations: Vec<SavedSftpLocation>,
+    new_reference: Option<&str>,
+) -> Result<(), String> {
+    validate_saved_sftp_locations(&locations)?;
+    let previous: HashMap<_, _> = connections
+        .saved_sftp_locations
+        .iter()
+        .filter_map(|location| Some((location.credential_ref.as_deref()?, location.id.as_str())))
+        .collect();
+    let mut active = HashSet::new();
+    for location in &locations {
+        if let Some(reference) = location.credential_ref.as_deref() {
+            if Some(reference) != new_reference
+                && previous.get(reference) != Some(&location.id.as_str())
+            {
+                return Err("saved SFTP credential must be stored before use".into());
+            }
+            active.insert(reference);
+        }
+    }
+    connections.pending_sftp_credential_deletions.extend(
+        previous
+            .keys()
+            .filter(|reference| !active.contains(*reference))
+            .map(|reference| (*reference).to_owned()),
+    );
+    connections.saved_sftp_locations = locations;
     Ok(())
+}
+
+async fn read_connections_for_update(path: &Path) -> Result<ConnectionsFile, String> {
+    match tokio::fs::read_to_string(path).await {
+        Ok(content) => {
+            parse_segment(&content).map_err(|_| "invalid connections configuration".into())
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(ConnectionsFile::default()),
+        Err(_) => Err("could not read connections configuration".into()),
+    }
+}
+
+async fn write_connections(path: &Path, connections: &mut ConnectionsFile) -> Result<(), String> {
+    connections.schema_version = SCHEMA_VERSION;
+    atomic_write_json(path, connections)
+        .await
+        .map_err(|_| "could not write connections configuration".into())
+}
+
+async fn commit_connections(
+    path: &Path,
+    connections: &mut ConnectionsFile,
+    store: &dyn CredentialStore,
+) -> Result<(), String> {
+    // Only delete old keys after the locations that used them have been durably replaced.
+    write_connections(path, connections).await?;
+    retry_pending_sftp_deletions(path, connections, store).await;
+    Ok(())
+}
+
+async fn retry_pending_sftp_deletions(
+    path: &Path,
+    connections: &mut ConnectionsFile,
+    store: &dyn CredentialStore,
+) {
+    if connections.pending_sftp_credential_deletions.is_empty() {
+        return;
+    }
+    let active: HashSet<_> = connections
+        .saved_sftp_locations
+        .iter()
+        .filter_map(|location| location.credential_ref.as_deref())
+        .collect();
+    let pending = std::mem::take(&mut connections.pending_sftp_credential_deletions);
+    let before = pending.len();
+    for reference in pending {
+        // A malformed or manually edited file must not cause deletion of a live key.
+        if active.contains(reference.as_str()) {
+            continue;
+        }
+        match store.delete(&reference).await {
+            Ok(()) | Err(SftpCredentialError::NotFound) => continue,
+            Err(error) => tracing::warn!("saved SFTP credential deletion deferred: {error}"),
+        }
+        connections
+            .pending_sftp_credential_deletions
+            .insert(reference);
+    }
+    if before != connections.pending_sftp_credential_deletions.len()
+        && write_connections(path, connections).await.is_err()
+    {
+        // The on-disk entries still own their cleanup. A later NotFound counts as success.
+        tracing::warn!("could not record saved SFTP credential deletions");
+    }
 }
 
 async fn persist_remote_transport_secrets(
@@ -470,18 +721,11 @@ where
 
 #[cfg(target_os = "windows")]
 async fn rename_replacing(tmp_path: &Path, path: &Path) -> Result<(), String> {
+    // Windows rename already requests replacement. Never unlink the old configuration first.
     let mut last_error = None;
     for _ in 0..5 {
         match tokio::fs::rename(tmp_path, path).await {
             Ok(()) => return Ok(()),
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                if let Err(remove_error) = tokio::fs::remove_file(path).await {
-                    if remove_error.kind() != ErrorKind::NotFound {
-                        return Err(remove_error.to_string());
-                    }
-                }
-                last_error = Some(error);
-            }
             Err(error) => last_error = Some(error),
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -514,13 +758,4 @@ async fn sync_parent_dir(parent: &Path) {
 async fn sync_parent_dir(_parent: &Path) {}
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn corrupt_sort_key_parses_timestamp_suffix() {
-        assert_eq!(corrupt_sort_key("settings.json.corrupt-123"), Some(123));
-        assert_eq!(corrupt_sort_key("settings.json"), None);
-        assert_eq!(corrupt_sort_key("settings.json.corrupt-nope"), None);
-    }
-}
+mod tests;
