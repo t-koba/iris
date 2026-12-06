@@ -702,6 +702,8 @@ mod tests {
         state.pending_sftp_open = Some(PendingSftpOpen {
             id: "second".into(),
             pane: 0,
+            tab_index: 0,
+            current_path: String::new(),
             generation: Default::default(),
         });
         assert_eq!(count(&state), 4, "one additional progress/cancel row");

@@ -53,6 +53,8 @@ pub use tasks::{
 pub(crate) struct PendingSftpOpen {
     pub id: String,
     pub pane: usize,
+    pub tab_index: usize,
+    pub current_path: String,
     pub generation: Arc<tokio_util::sync::CancellationToken>,
 }
 
@@ -438,6 +440,12 @@ impl AppState {
 
     pub(crate) fn can_open_saved_sftp(&self) -> bool {
         self.layout_restored && !self.sftp_mutation_pending && self.pending_sftp_open.is_none()
+    }
+
+    pub(crate) fn sftp_open_context_matches(&self, pending: &PendingSftpOpen) -> bool {
+        let tabs = self.pane_tabs(pending.pane);
+        tabs.active_index() == pending.tab_index
+            && tabs.active().current_path == pending.current_path
     }
 
     pub fn pane_tab_configs(&self) -> Vec<PaneTabConfig> {

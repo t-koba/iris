@@ -28,6 +28,10 @@ pub(super) fn handle(state: &mut AppState, message: SftpMessage) -> Task<Message
             else {
                 return Task::none();
             };
+            if !state.sftp_open_context_matches(&pending) {
+                app_runtime().cancel_sftp_connection(&pending.id, &pending.generation);
+                return Task::none();
+            }
             if let Ok(root) = result {
                 return super::super::helpers::navigate_to_target(state, pending.pane, root.into());
             }
@@ -185,9 +189,12 @@ fn open(state: &mut AppState, id: String) -> Task<Message> {
         return Task::none();
     };
     let generation = Arc::new(CancellationToken::new());
+    let pane = state.active_pane;
     state.pending_sftp_open = Some(PendingSftpOpen {
         id,
-        pane: state.active_pane,
+        pane,
+        tab_index: state.pane_tabs(pane).active_index(),
+        current_path: state.pane(pane).current_path.clone(),
         generation: generation.clone(),
     });
     Task::perform(
@@ -471,6 +478,40 @@ mod tests {
         );
         assert!(state.pending_sftp_open.is_none());
         assert!(into_stream(handle(&mut state, SftpMessage::Open(location.id))).is_none());
+    }
+
+    #[test]
+    fn pending_sftp_open_is_cancelled_when_its_tab_changes() {
+        use crate::messages::TabMessage;
+        use crate::test_support::saved_sftp_location;
+        use crate::update::update;
+
+        let location = saved_sftp_location("synthetic-tab-switch");
+        let mut state = AppState::default();
+        state.layout_restored = true;
+        state.saved_sftp_locations.push(location.clone());
+        state.pane_mut(0).current_path = "/tab-a".into();
+        state.open_tab(0);
+        state.pane_mut(0).current_path = "/tab-b".into();
+        state.switch_tab(0, 0);
+
+        let _open = update(&mut state, SftpMessage::Open(location.id.clone()).into());
+        let generation = state.pending_sftp_open.as_ref().unwrap().generation.clone();
+        let _switch = update(&mut state, TabMessage::Switch { pane: 0, tab: 1 }.into());
+        assert!(state.pending_sftp_open.is_none());
+        assert!(generation.is_cancelled());
+        assert_eq!(state.pane_tabs(0).active_index(), 1);
+        assert_eq!(state.pane(0).current_path, "/tab-b");
+
+        let _late_completion = update(
+            &mut state,
+            SftpMessage::Opened {
+                generation,
+                result: Ok("/__iris_remote__/sftp:stale".into()),
+            }
+            .into(),
+        );
+        assert_eq!(state.pane(0).current_path, "/tab-b");
     }
 
     #[tokio::test]

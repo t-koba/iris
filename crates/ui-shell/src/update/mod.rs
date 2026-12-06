@@ -68,10 +68,23 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
     let saves_tabs = !matches!(message, Message::LayoutConfigLoaded(..));
     let tabs_before = state.tab_layout_fingerprint();
     let task = dispatch(state, message);
+    cancel_stale_sftp_open(state);
     if saves_tabs && state.tab_layout_fingerprint() != tabs_before {
         return Task::batch([task, Task::done(Message::SaveLayoutConfig)]);
     }
     task
+}
+
+fn cancel_stale_sftp_open(state: &mut AppState) {
+    let stale = state
+        .pending_sftp_open
+        .as_ref()
+        .filter(|pending| !state.sftp_open_context_matches(pending))
+        .map(|pending| (pending.id.clone(), pending.generation.clone()));
+    if let Some((id, generation)) = stale {
+        state.pending_sftp_open = None;
+        app_runtime().cancel_sftp_connection(&id, &generation);
+    }
 }
 
 fn dispatch(state: &mut AppState, message: Message) -> Task<Message> {
