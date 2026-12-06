@@ -26,14 +26,24 @@ pub(super) const MULTIPART_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 const MULTIPART_UPLOAD_CONCURRENCY: usize = 8;
 
 // AWS S3 limits: CopyObject caps at 5 GB; multipart copy has at most 10,000
-// parts of up to 5 GiB (48.8 TiB total). Only the final part may be under 5 MiB.
+// parts of up to 5 GiB (48.8 TiB by part arithmetic), but the object maximum is 50 TB.
+// Use the smaller object cap: https://docs.aws.amazon.com/AmazonS3/latest/userguide/download-objects.html
+// and https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html. Only the final part may
+// be under 5 MiB.
 pub(super) const COPY_OBJECT_MAX_BYTES: u64 = 5_000_000_000;
 pub(super) const COPY_PART_MAX_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const MULTIPART_MAX_PARTS: u64 = 10_000;
+const MULTIPART_PARTS_MAX_BYTES: u64 = MULTIPART_MAX_PARTS * COPY_PART_MAX_BYTES;
+const S3_MAX_OBJECT_BYTES: u64 = 50_000_000_000_000;
 const STREAMED_COPY_TARGET_PARTS: u64 = 1_000;
 // GetObject serves at most 5 TB in one request, independently of multipart limits.
 pub(super) const SINGLE_GET_MAX_BYTES: u64 = 5_000_000_000_000;
-pub(super) const MULTIPART_MAX_OBJECT_BYTES: u64 = MULTIPART_MAX_PARTS * COPY_PART_MAX_BYTES;
+pub(super) const MULTIPART_MAX_OBJECT_BYTES: u64 =
+    if S3_MAX_OBJECT_BYTES < MULTIPART_PARTS_MAX_BYTES {
+        S3_MAX_OBJECT_BYTES
+    } else {
+        MULTIPART_PARTS_MAX_BYTES
+    };
 
 type MultipartUploadFuture<'a> =
     Pin<Box<dyn Future<Output = Result<(i32, CompletedPart), BackendError>> + Send + 'a>>;

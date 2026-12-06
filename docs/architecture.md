@@ -314,15 +314,22 @@ endpoints retain the CopyObject route.
 
 Above 5 GB, a non-null `VersionId` selects server-side multipart copy. Each
 `UploadPartCopy` names that version and an inclusive byte range, and its response
-must identify the same source version. AWS allows up to 10,000 parts of 5 GiB
-([multipart limits](https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html)).
+must identify the same source version. AWS allows 10,000 parts of up to 5 GiB, but
+its 50 TB object maximum is lower than that 48.8 TiB part-arithmetic total; Iris
+uses the smaller object cap ([multipart limits](https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html),
+[object limit](https://docs.aws.amazon.com/AmazonS3/latest/userguide/download-objects.html)).
 Without a non-null version, ordinary Copy relays a single whole-object
 `GetObject` response through Iris into sequential `UploadPart` requests, using
 client bandwidth and normal S3 data-transfer charges where applicable. AWS returns either
 the old or new object for a GET concurrent with an overwrite, never a mix
 ([consistency model](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html#ConsistencyModel)).
 Iris does not issue range GETs or resume a partial response, and it never treats
-an ETag as a revision or checksum. A retryable destination conflict aborts the
+an ETag as a revision or checksum. Multipart SHA-256 can be a composite over
+part checksums, and Iris does not pin the copied destination version for comparison,
+so Move verification remains a byte-hash read. S3-source Moves above the 5 TB
+single-GET verification limit are refused before copying; oversized or unknown-length
+full GetObject responses are rejected before their streams are exposed. A retryable
+destination conflict aborts the
 upload and starts a fresh whole-object GET for the next attempt, which may observe
 a newer current object. The route is limited to 5 TB per GET; 16 MiB stream
 buffers stay bounded while part sizes grow toward a 1,000-part target, below

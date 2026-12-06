@@ -27,11 +27,13 @@ of photos, RAW images, video, and PDFs.
   `VersionId`; Iris verifies the destination before deleting only that source version. An earlier
   version may then become visible, and this move cannot be undone. Within the same S3 connection,
   normal copies up to 5 GB use `CopyObject`. On default AWS endpoints, larger copies use
-  version-pinned multipart `UploadPartCopy` up to 48.8 TiB when a non-`null` `VersionId` exists.
-  Without one, Iris relays a single full `GetObject` response through the client into a multipart
-  upload, up to 5 TB; this uses the client's network and may incur normal S3 data-transfer charges.
-  A versionless copy over 5 TB fails. Copy-delete moves require a non-`null` `VersionId` at any
-  size; custom endpoints retain the 5 GB `CopyObject` limit. Custom-endpoint copies, S3 folder moves,
+  version-pinned multipart `UploadPartCopy` up to AWS's 50 TB object maximum when a non-`null`
+  `VersionId` exists (lower than the 48.8 TiB part-arithmetic limit). Without one, Iris relays a
+  single full `GetObject` response through the client into a multipart upload, up to 5 TB; this uses
+  the client's network and may incur normal S3 data-transfer charges. A versionless copy over 5 TB
+  fails. Copy-delete moves from S3 require a non-`null` `VersionId` and are limited to 5 TB so Iris
+  can verify the full bytes before deleting; larger S3-source moves are refused before copying.
+  Custom endpoints retain the 5 GB `CopyObject` limit. Custom-endpoint copies, S3 folder moves,
   and overwriting an existing Google Drive file from S3 are not supported. Iris refuses copy-delete
   moves when it cannot bind deletion to the exact source copied (for example, local-path to another
   backend or a move from Drive). SMB regular-file moves bind reading and deletion to the same open

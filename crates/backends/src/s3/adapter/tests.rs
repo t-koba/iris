@@ -1334,10 +1334,10 @@ async fn move_source_version_is_used_for_head_get_copy_and_delete() {
         .insert("x-amz-copy-source-version-id", version);
     let (mut adapter, http) = adapter_with_prefix(
         vec![
+            sized_head(Some(version), 3),
             version_response(response(200, ""), Some(version)),
-            version_response(response(200, ""), Some(version)),
-            version_response(response(200, "abc"), Some(version)),
-            version_response(response(206, "b"), Some(version)),
+            sized_response(200, "abc", Some(version), 3),
+            sized_response(206, "b", Some(version), 1),
             response(404, ""), // Exact destination preflight, not authorization to replace.
             sized_head(Some(version), COPY_OBJECT_MAX_BYTES),
             Ok(copy_response),
@@ -1434,6 +1434,67 @@ async fn move_source_version_is_used_for_head_get_copy_and_delete() {
 }
 
 #[tokio::test]
+async fn move_source_rejects_objects_over_single_get_limit_before_copy() {
+    let (mut adapter, http) = adapter(vec![sized_head(
+        Some("large-version"),
+        SINGLE_GET_MAX_BYTES + 1,
+    )]);
+    adapter.config.endpoint_url = None;
+
+    assert!(matches!(
+        adapter.pin_move_source(&object("large.bin")).await,
+        Err(BackendError::Unsupported {
+            operation: S3_MOVE_VERIFY_SIZE_LIMIT
+        })
+    ));
+    assert_eq!(http.requests.lock().unwrap().len(), 1);
+    assert_eq!(http.requests.lock().unwrap()[0].0, "HEAD");
+    assert!(http.copy_sources.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn full_unranged_get_rejects_oversize_or_unknown_response_before_exposing_stream() {
+    for (response, expected) in [
+        (
+            sized_response(200, "synthetic", None, SINGLE_GET_MAX_BYTES + 1),
+            S3_GET_SIZE_LIMIT,
+        ),
+        (response(200, "synthetic"), S3_GET_SIZE_UNKNOWN),
+    ] {
+        let (mut adapter, http) = adapter(vec![response]);
+        adapter.config.endpoint_url = None;
+        assert!(matches!(
+            adapter.read(&object("large.bin"), None).await,
+            Err(BackendError::Unsupported { operation }) if operation == expected
+        ));
+        let requests = http.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, "GET");
+    }
+}
+
+#[tokio::test]
+async fn explicit_ranges_over_single_get_limit_are_rejected_before_request() {
+    let (mut adapter, http) = adapter(vec![]);
+    adapter.config.endpoint_url = None;
+    assert!(matches!(
+        adapter
+            .read(
+                &object("large.bin"),
+                Some(ByteRange {
+                    offset: 0,
+                    length: Some(SINGLE_GET_MAX_BYTES + 1),
+                }),
+            )
+            .await,
+        Err(BackendError::Unsupported {
+            operation: S3_GET_SIZE_LIMIT
+        })
+    ));
+    assert!(http.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn move_source_rejects_missing_null_and_custom_versions() {
     let object = object("file.txt");
     for version in [None, Some(""), Some("null")] {
@@ -1463,7 +1524,7 @@ async fn move_source_rejects_missing_null_and_custom_versions() {
 #[tokio::test]
 async fn move_source_rejects_another_object_or_a_different_response_version() {
     let (mut adapter, http) = adapter(vec![
-        version_response(response(200, ""), Some("old")),
+        sized_head(Some("old"), 3),
         version_response(response(200, ""), Some("new")),
         version_response(response(200, "new"), Some("new")),
         sized_head(Some("old"), 3),
@@ -1514,6 +1575,19 @@ fn sized_head(version: Option<&str>, size: u64) -> MockResponse {
     Ok(head)
 }
 
+fn sized_response(
+    status: u16,
+    body: impl Into<SdkBody>,
+    version: Option<&str>,
+    size: u64,
+) -> MockResponse {
+    let mut response = version_response(response(status, body), version)?;
+    response
+        .headers_mut()
+        .insert("content-length", size.to_string());
+    Ok(response)
+}
+
 fn tagging(version: Option<&str>, tag_xml: &str) -> MockResponse {
     version_response(
         response(
@@ -1542,7 +1616,7 @@ fn pinned_parts() -> [MockResponse; 2] {
 
 async fn pinned_copy_adapter(responses: Vec<MockResponse>) -> (S3Adapter, MockHttp, ObjectRef) {
     let (mut adapter, http) = adapter_with_prefix(
-        [version_response(response(200, ""), Some(COPY_VERSION))]
+        [sized_head(Some(COPY_VERSION), 1)]
             .into_iter()
             .chain(responses)
             .collect(),
@@ -1592,6 +1666,54 @@ async fn copy_source(adapter: &S3Adapter, listed_size: Option<u64>) -> ObjectRef
     };
     assert_eq!(entry.size, Some(size));
     entry.name.object_ref.clone()
+}
+
+#[tokio::test]
+async fn ordinary_multipart_copy_uses_the_50_tb_object_ceiling_not_part_arithmetic() {
+    const {
+        assert!(MULTIPART_MAX_OBJECT_BYTES == 50_000_000_000_000);
+        assert!(MULTIPART_MAX_OBJECT_BYTES < 10_000 * COPY_PART_MAX_BYTES);
+    };
+
+    let (mut at_limit_adapter, http) = adapter(vec![
+        response(404, ""),
+        sized_head(Some(COPY_VERSION), MULTIPART_MAX_OBJECT_BYTES),
+        tagging(Some(COPY_VERSION), ""),
+        start_upload(1),
+        copied_part(Some(COPY_VERSION), "<ETag>first</ETag>"),
+        copied_part(Some("different"), "<ETag>second</ETag>"),
+        response(204, ""),
+    ]);
+    at_limit_adapter.config.endpoint_url = None;
+    assert!(copy_to_target(
+        &at_limit_adapter,
+        &object("source.txt"),
+        ConflictResolution::Fail
+    )
+    .await
+    .is_err());
+    {
+        let requests = http.requests.lock().unwrap();
+        assert_eq!(requests.len(), 7);
+        assert_eq!(requests[3].0, "POST");
+        assert_eq!(requests[6].0, "DELETE");
+        assert!(http.completion_bodies.lock().unwrap().is_empty());
+    }
+
+    let (mut adapter, http) = adapter(vec![
+        response(404, ""),
+        sized_head(Some(COPY_VERSION), MULTIPART_MAX_OBJECT_BYTES + 1),
+    ]);
+    adapter.config.endpoint_url = None;
+    assert!(matches!(
+        copy_to_target(&adapter, &object("source.txt"), ConflictResolution::Fail).await,
+        Err(BackendError::Unsupported {
+            operation: "S3 copy exceeds the multipart object size limit"
+        })
+    ));
+    let requests = http.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(http.create_headers.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -2186,10 +2308,7 @@ async fn pinned_copy_requires_exact_metadata_and_tags_and_rejects_oversize_objec
         vec![sized_head(Some("different"), big)],
         vec![version_response(response(200, ""), Some(COPY_VERSION))], // Missing length.
         vec![Ok(incomplete)],
-        vec![sized_head(
-            Some(COPY_VERSION),
-            MULTIPART_MAX_OBJECT_BYTES + 1,
-        )],
+        vec![sized_head(Some(COPY_VERSION), SINGLE_GET_MAX_BYTES + 1)],
         vec![
             sized_head(Some(COPY_VERSION), big),
             tagging(Some("different"), ""),
@@ -2212,10 +2331,10 @@ async fn pinned_copy_requires_exact_metadata_and_tags_and_rejects_oversize_objec
 }
 
 #[tokio::test]
-async fn pinned_copy_accepts_documented_maximum_and_aborts_on_bad_parts() {
+async fn pinned_copy_at_single_get_limit_aborts_on_bad_parts() {
     const {
-        assert!(MULTIPART_MAX_OBJECT_BYTES == 10_000 * COPY_PART_MAX_BYTES);
-        assert!(MULTIPART_MAX_OBJECT_BYTES > 50_000_000_000_000);
+        assert!(MULTIPART_MAX_OBJECT_BYTES == 50_000_000_000_000);
+        assert!(MULTIPART_MAX_OBJECT_BYTES < 10_000 * COPY_PART_MAX_BYTES);
     };
     for bad_part in [
         copied_part(None, "<ETag>token</ETag>"),
@@ -2230,7 +2349,7 @@ async fn pinned_copy_accepts_documented_maximum_and_aborts_on_bad_parts() {
     ] {
         let (adapter, http, source) = pinned_copy_adapter(vec![
             response(404, ""),
-            sized_head(Some(COPY_VERSION), MULTIPART_MAX_OBJECT_BYTES), // At the AWS maximum.
+            sized_head(Some(COPY_VERSION), SINGLE_GET_MAX_BYTES), // Largest strongly verifiable Move.
             tagging(Some(COPY_VERSION), ""),
             start_upload(1),
             copied_part(Some(COPY_VERSION), "<ETag>first</ETag>"),

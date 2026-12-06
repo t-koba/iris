@@ -25,7 +25,10 @@ use iris_core_domain::types::options::{ConflictResolution, CopyOptions, DeleteMo
 use iris_core_domain::types::progress::ByteRange;
 use iris_core_domain::types::read_handle::ReadHandle;
 use iris_core_domain::types::session::BackendSession;
-use multipart::{COPY_OBJECT_MAX_BYTES, MULTIPART_CHUNK_BYTES, SINGLE_PART_UPLOAD_MAX_BYTES};
+use multipart::{
+    COPY_OBJECT_MAX_BYTES, MULTIPART_CHUNK_BYTES, SINGLE_GET_MAX_BYTES,
+    SINGLE_PART_UPLOAD_MAX_BYTES,
+};
 use std::borrow::Cow;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -53,6 +56,11 @@ pub struct S3Config {
 
 /// S3-compatible adapter: range GETs for partial reads and server-side copy within a bucket.
 /// Copy-delete moves on the AWS endpoint remove only the captured non-null object version.
+/// Strong verification remains byte-hash based; multipart SHA-256 checksums can be composite over
+/// part boundaries, and this adapter does not pin the copied destination version for comparison.
+/// Pinned S3-source Moves above 5 TB are refused before copying; full-object reads over the
+/// single-GetObject limit are rejected before their bytes are exposed, even though multipart copy
+/// supports larger objects.
 ///
 /// Non-overwrite writes require the endpoint to honor `If-None-Match: *` on
 /// PutObject, CopyObject, and CompleteMultipartUpload. AWS documents these
@@ -82,6 +90,10 @@ const S3_MULTIPART_COPY_VERSION_REQUIRED: &str =
     "S3 multipart copy requires a non-null source VersionId";
 const S3_MOVE_VERSION_REQUIRED: &str = "S3 move requires a non-null source VersionId";
 const S3_MOVE_CUSTOM_ENDPOINT: &str = "S3 move requires the default AWS endpoint";
+const S3_MOVE_VERIFY_SIZE_LIMIT: &str =
+    "S3 move source exceeds the 5 TB single-GetObject verification limit";
+const S3_GET_SIZE_LIMIT: &str = "S3 GetObject response exceeds the 5 TB single-request limit";
+const S3_GET_SIZE_UNKNOWN: &str = "S3 GetObject response has no known length for the 5 TB limit";
 
 impl S3Adapter {
     async fn client(&self) -> Result<&S3Client, BackendError> {
@@ -552,6 +564,17 @@ impl BackendAdapter for S3Adapter {
             .key(&key)
             .set_version_id(version.map(str::to_owned));
 
+        if self.config.endpoint_url.is_none()
+            && range
+                .as_ref()
+                .and_then(|range| range.length)
+                .is_some_and(|length| length > SINGLE_GET_MAX_BYTES)
+        {
+            return Err(BackendError::Unsupported {
+                operation: S3_GET_SIZE_LIMIT,
+            });
+        }
+
         if let Some(ref r) = range {
             let range_str = match r.length {
                 Some(len) => {
@@ -576,7 +599,26 @@ impl BackendAdapter for S3Adapter {
         })?;
 
         self.verify_source_version("move", version, response.version_id())?;
-        let content_length = response.content_length().map(|l| l as u64);
+        let content_length = response
+            .content_length()
+            .and_then(|length| u64::try_from(length).ok());
+        // Check before returning the stream so strong verification never reads an oversized
+        // response; ranges remain capped by the same per-request service limit.
+        if self.config.endpoint_url.is_none() {
+            match content_length {
+                Some(size) if size <= SINGLE_GET_MAX_BYTES => {}
+                Some(_) => {
+                    return Err(BackendError::Unsupported {
+                        operation: S3_GET_SIZE_LIMIT,
+                    });
+                }
+                None => {
+                    return Err(BackendError::Unsupported {
+                        operation: S3_GET_SIZE_UNKNOWN,
+                    });
+                }
+            }
+        }
         let body = response.body.into_async_read();
 
         Ok(ReadHandle {
@@ -599,6 +641,8 @@ impl BackendAdapter for S3Adapter {
         }
         let key = self.object_key(source);
         if self.move_version(source, &key)?.is_some() {
+            // This adapter can create MoveSourceVersion only after validating the exact version's
+            // size, so an existing pin already satisfies the verification limit.
             return Ok(source.clone());
         }
         let response = self.head_key(&key, None).await?;
@@ -608,6 +652,16 @@ impl BackendAdapter for S3Adapter {
             .ok_or(BackendError::Unsupported {
                 operation: S3_MOVE_VERSION_REQUIRED,
             })?;
+        let size = response
+            .content_length()
+            .and_then(|length| u64::try_from(length).ok())
+            .filter(|_| response.delete_marker() != Some(true))
+            .ok_or_else(|| self.network_error("move", "invalid source length or delete marker"))?;
+        if size > SINGLE_GET_MAX_BYTES {
+            return Err(BackendError::Unsupported {
+                operation: S3_MOVE_VERIFY_SIZE_LIMIT,
+            });
+        }
         Ok(ObjectRef {
             context: Some(ObjectContext::new(MoveSourceVersion {
                 object: source.key.clone(),
@@ -942,6 +996,11 @@ impl BackendAdapter for S3Adapter {
                 .ok_or_else(|| {
                     self.network_error("copy", "invalid source length or delete marker")
                 })?;
+            if move_version.is_some() && size > SINGLE_GET_MAX_BYTES {
+                return Err(BackendError::Unsupported {
+                    operation: S3_MOVE_VERIFY_SIZE_LIMIT,
+                });
+            }
             if size > COPY_OBJECT_MAX_BYTES {
                 if move_version.is_none() && matches!(head.version_id(), None | Some("" | "null")) {
                     self.copy_streamed_multipart(
