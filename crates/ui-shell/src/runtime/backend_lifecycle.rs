@@ -1,6 +1,7 @@
 pub(super) mod google_drive;
 pub(super) mod oauth;
 pub(super) mod one_drive;
+pub(super) mod sftp;
 pub(super) mod sharepoint;
 
 use super::*;
@@ -82,6 +83,8 @@ impl AppRuntime {
             registry: Mutex::new(registry),
             backend_error_guidance: Mutex::new(Arc::new(BackendErrorGuidance::localized())),
             registered_backends: Mutex::new(Vec::new()),
+            sftp_connection_generations: Mutex::new(HashMap::new()),
+            next_sftp_connection_generation: AtomicU64::new(1),
             cloud_accounts_path: data_dir.join("cloud-accounts.json"),
             cloud_accounts_lock: tokio::sync::Mutex::new(()),
             drive_secrets,

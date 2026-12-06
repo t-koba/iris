@@ -334,6 +334,8 @@ pub struct AppRuntime {
     registry: Mutex<BackendRegistry>,
     backend_error_guidance: Mutex<Arc<BackendErrorGuidance>>,
     registered_backends: Mutex<Vec<RegisteredBackend>>,
+    sftp_connection_generations: Mutex<HashMap<String, u64>>,
+    next_sftp_connection_generation: AtomicU64,
     cloud_accounts_path: PathBuf,
     drive_secrets: Arc<dyn OAuthSecretStore<GoogleDriveSecret>>,
     one_drive_secrets: Arc<dyn OAuthSecretStore<OneDriveSecret>>,
