@@ -1391,10 +1391,19 @@ mod tests {
         use super::webdav_loopback::*;
         use ConflictResolution::{Rename, Skip};
 
-        // Include COPY-then-delete: a rejected COPY must not proceed to source deletion.
-        for (resolution, requested, target, can_move, is_move, method) in [
-            (Skip, "taken.txt", "", true, true, None),
-            (Skip, "new.txt", "/new.txt", true, true, Some(("MOVE", 412))),
+        // Rejected native mutations never alter the source. Move without conditional
+        // source removal is refused before trying a COPY fallback.
+        for (resolution, requested, target, can_move, is_move, method, unsupported_move) in [
+            (Skip, "taken.txt", "", true, true, None, false),
+            (
+                Skip,
+                "new.txt",
+                "/new.txt",
+                true,
+                true,
+                Some(("MOVE", 412)),
+                false,
+            ),
             (
                 Rename,
                 "taken.txt",
@@ -1402,6 +1411,7 @@ mod tests {
                 true,
                 false,
                 Some(("COPY", 412)),
+                false,
             ),
             (
                 Rename,
@@ -1409,7 +1419,8 @@ mod tests {
                 "/taken%20%281%29.txt",
                 false,
                 true,
-                Some(("COPY", 412)),
+                None,
+                true,
             ),
             (
                 Rename,
@@ -1418,6 +1429,7 @@ mod tests {
                 true,
                 true,
                 Some(("MOVE", 201)),
+                false,
             ),
         ] {
             let server = Loopback::new().await;
@@ -1466,8 +1478,10 @@ mod tests {
                     if requested == "taken.txt" {
                         webdav_preflight_stat(&server, "/taken.txt", true).await;
                     }
-                    if let Some((method, status)) = method {
+                    if !target.is_empty() {
                         webdav_preflight_stat(&server, target, false).await;
+                    }
+                    if let Some((method, status)) = method {
                         let (mut socket, request) =
                             server.accept(&format!("{method} /source.txt")).await;
                         let destination = format!("{}{target}", server.origin);
@@ -1496,6 +1510,14 @@ mod tests {
                     assert!(error.message().contains("conflict:"), "{error}");
                     TaskState::Failed
                 }
+                None if unsupported_move => {
+                    let error = result.unwrap_err();
+                    assert!(
+                        error.message().contains("does not support that operation"),
+                        "{error}"
+                    );
+                    TaskState::Failed
+                }
                 None => {
                     assert!(!result.unwrap().applied);
                     TaskState::Skipped
@@ -1508,10 +1530,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn webdav_transfer_relay_move_keeps_source_on_late_conflict() {
+    async fn webdav_local_moves_fail_closed_and_copies_keep_source_on_late_conflict() {
         use super::webdav_loopback::*;
 
-        for directory in [false, true] {
+        for (directory, is_move) in [(false, true), (true, true), (false, false)] {
             let server = Loopback::new().await;
             let temp = tempfile::tempdir().unwrap();
             let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
@@ -1541,36 +1563,26 @@ mod tests {
             runtime
                 .persist_pending_job(
                     &id,
-                    "WebDAV relay conflict",
+                    "WebDAV transfer conflict",
                     std::slice::from_ref(&item),
-                    true,
+                    is_move,
                 )
                 .unwrap();
 
-            let pause = directory.then(|| install_post_resolution_pause(&id));
+            let resolution = ConflictResolution::Skip;
             let (result, ()) = bounded(
                 Arc::clone(&runtime).apply_pending_item(
                     id.clone(),
                     0,
                     item,
-                    true,
-                    ConflictResolution::Skip,
+                    is_move,
+                    resolution,
                     0,
                 ),
                 async {
                     webdav_preflight_stat(&server, "/new", false).await;
-                    if let Some(pause) = pause {
-                        pause.entered.notified().await;
-                        // Even with no cached negative result, do not re-probe and merge
-                        // into the collection that just appeared.
-                        let destination = Path::new(&location.path).join("new");
-                        runtime.clear_negative_path(
-                            &runtime.backend_id_for_path(&destination),
-                            &destination.to_string_lossy(),
-                        );
-                        pause.release.notify_one();
-                        let (mut socket, _) = server.accept("MKCOL /new/").await;
-                        response(&mut socket, 405, "", b"").await;
+                    if is_move {
+                        server.assert_idle().await;
                     } else {
                         let (mut socket, request) = server.accept("PUT /new").await;
                         assert_eq!(request.header("if-none-match"), Some("*"));
@@ -1581,7 +1593,15 @@ mod tests {
             )
             .await;
             let error = result.unwrap_err();
-            assert!(error.message().contains("conflict:"), "{error}");
+            assert!(
+                if is_move {
+                    error.message().contains("does not support")
+                        || error.message().contains("cannot safely remove this source")
+                } else {
+                    error.message().contains("conflict:")
+                },
+                "{error}"
+            );
             assert_eq!(
                 runtime.persisted_task_state(&id, 0),
                 Some(TaskState::Failed)
