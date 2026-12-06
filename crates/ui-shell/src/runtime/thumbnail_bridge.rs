@@ -620,6 +620,152 @@ mod tests {
     use super::*;
     use std::time::{Duration, SystemTime};
 
+    #[cfg(not(target_os = "macos"))]
+    #[derive(Default)]
+    struct PdfReadProbe {
+        stat_calls: std::sync::atomic::AtomicUsize,
+        stat_sizes: Mutex<Vec<Option<u64>>>,
+        full_reads: std::sync::atomic::AtomicUsize,
+        reads: Mutex<Vec<Option<ByteRange>>>,
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    struct PdfProbeAdapter {
+        inner: Arc<LocalFsAdapter>,
+        probe: Arc<PdfReadProbe>,
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[async_trait::async_trait]
+    impl BackendAdapter for PdfProbeAdapter {
+        async fn connect(
+            &self,
+        ) -> Result<iris_core_domain::types::session::BackendSession, BackendError> {
+            self.inner.connect().await
+        }
+
+        async fn list_names(
+            &self,
+            dir: &ObjectRef,
+            cursor: Option<iris_core_domain::types::list::ListCursor>,
+        ) -> Result<iris_core_domain::types::list::ListPage, BackendError> {
+            self.inner.list_names(dir, cursor).await
+        }
+
+        async fn stat(&self, object: &ObjectRef) -> Result<MetadataResult, BackendError> {
+            self.probe
+                .stat_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let metadata = self.inner.stat(object).await?;
+            self.probe.stat_sizes.lock().unwrap().push(metadata.size);
+            Ok(metadata)
+        }
+
+        async fn read(
+            &self,
+            object: &ObjectRef,
+            range: Option<ByteRange>,
+        ) -> Result<iris_core_domain::types::read_handle::ReadHandle, BackendError> {
+            if range.is_none() {
+                self.probe
+                    .full_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.probe.reads.lock().unwrap().push(range.clone());
+            self.inner.read(object, range).await
+        }
+
+        async fn write_object(
+            &self,
+            dst: &ObjectRef,
+            data: Vec<u8>,
+            on_conflict: ConflictResolution,
+        ) -> Result<iris_core_domain::types::operation::OperationTicket, BackendError> {
+            self.inner.write_object(dst, data, on_conflict).await
+        }
+
+        async fn mkdir(&self, parent: &ObjectRef, name: &str) -> Result<ObjectRef, BackendError> {
+            self.inner.mkdir(parent, name).await
+        }
+
+        async fn copy(
+            &self,
+            src: &ObjectRef,
+            dst: &ObjectRef,
+            options: CopyOptions,
+        ) -> Result<iris_core_domain::types::operation::OperationTicket, BackendError> {
+            self.inner.copy(src, dst, options).await
+        }
+
+        async fn move_object(
+            &self,
+            src: &ObjectRef,
+            dst: &ObjectRef,
+            options: MoveOptions,
+        ) -> Result<iris_core_domain::types::operation::OperationTicket, BackendError> {
+            self.inner.move_object(src, dst, options).await
+        }
+
+        async fn delete(
+            &self,
+            object: &ObjectRef,
+            mode: DeleteMode,
+        ) -> Result<iris_core_domain::types::operation::OperationTicket, BackendError> {
+            self.inner.delete(object, mode).await
+        }
+
+        async fn get_metadata(
+            &self,
+            object: &ObjectRef,
+            level: MetadataLevel,
+        ) -> Result<MetadataResult, BackendError> {
+            self.inner.get_metadata(object, level).await
+        }
+
+        async fn get_stable_id(&self, object: &ObjectRef) -> Result<StableId, BackendError> {
+            self.inner.get_stable_id(object).await
+        }
+
+        fn capabilities(&self) -> iris_core_domain::types::capability::CapabilitySet {
+            self.inner.capabilities()
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn valid_pdf_with_large_stream() -> Vec<u8> {
+        use std::io::Write;
+
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (index, object) in [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Resources << >> >>",
+        ]
+        .iter()
+        .enumerate()
+        {
+            offsets.push(pdf.len());
+            writeln!(pdf, "{} 0 obj\n{object}\nendobj", index + 1).unwrap();
+        }
+        offsets.push(pdf.len());
+        let padding = 2 * 1024 * 1024;
+        writeln!(pdf, "4 0 obj\n<< /Length {padding} >>\nstream").unwrap();
+        pdf.resize(pdf.len() + padding, b' ');
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        let xref = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 5\n0000000000 65535 f \n");
+        for offset in offsets {
+            writeln!(pdf, "{offset:010} 00000 n ").unwrap();
+        }
+        writeln!(
+            pdf,
+            "trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF"
+        )
+        .unwrap();
+        pdf
+    }
+
     fn test_cached_object(size: Option<u64>, mtime: Option<SystemTime>) -> CachedObject {
         CachedObject {
             backend_id: "local".to_string(),
@@ -650,6 +796,120 @@ mod tests {
             source_mtime,
             source_etag: Some("etag-1".to_string()),
         }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn stale_catalog_pdf_thumbnail_refreshes_size_and_uses_bounded_ranges() {
+        use iris_thumb_preview::pipeline::SourceSize;
+        use std::sync::atomic::Ordering;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("remote");
+        std::fs::create_dir_all(&root).unwrap();
+        let pdf_path = root.join("sample.pdf");
+        let pdf = valid_pdf_with_large_stream();
+        std::fs::write(&pdf_path, &pdf).unwrap();
+        if iris_thumb_preview::pdf::pdf_page_count(&pdf_path).is_none() {
+            eprintln!("skipping ranged PDF thumbnail regression: PDFium is unavailable");
+            return;
+        }
+
+        let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
+        let backend_id = BackendId("pdf-range-probe".into());
+        let probe = Arc::new(PdfReadProbe::default());
+        let adapter = Arc::new(PdfProbeAdapter {
+            inner: Arc::new(LocalFsAdapter::new(root.clone(), backend_id.clone())),
+            probe: probe.clone(),
+        });
+        runtime
+            .registry
+            .lock()
+            .unwrap()
+            .register(backend_id.clone(), adapter);
+        runtime
+            .registered_backends
+            .lock()
+            .unwrap()
+            .push(RegisteredBackend {
+                oauth_client: None,
+                oauth_token_revoker: None,
+                backend_id: backend_id.clone(),
+                root_path: root.clone(),
+                kind: VolumeKind::OtherNetwork,
+                display_name: "synthetic PDF backend".into(),
+                root_stable_id: StableId("root".into()),
+            });
+        let object = ObjectRef {
+            key: ObjectKey {
+                backend_id: backend_id.clone(),
+                stable_id: StableId("sample".into()),
+            },
+            parent_stable_id: Some(StableId("root".into())),
+            display_path: pdf_path.to_string_lossy().into_owned(),
+            context: None,
+            local_path_is_lossy: false,
+        };
+        let stale_metadata = CachedObject {
+            backend_id: backend_id.0.clone(),
+            stable_id: object.key.stable_id.0.clone(),
+            display_path: object.display_path.clone(),
+            size: Some(4),
+            mtime: Some(SystemTime::UNIX_EPOCH),
+            content_type: Some("application/pdf".into()),
+            etag: None,
+            cached_level: MetadataLevel::L1,
+            last_accessed: SystemTime::now(),
+        };
+        runtime
+            .catalog
+            .lock()
+            .unwrap()
+            .upsert_object(&stale_metadata)
+            .unwrap();
+
+        let resolved = runtime.resolve_backend(Path::new(&object.display_path));
+        let (cached, source_size) = runtime
+            .load_source_metadata(&object, &resolved, Some("application/pdf"))
+            .await
+            .unwrap();
+        assert_eq!(source_size, SourceSize::Cached);
+        assert_eq!(
+            cached.size,
+            Some(4),
+            "the catalog size is intentionally stale"
+        );
+        let thumbnail = runtime
+            .generate_thumbnail(
+                &object,
+                &ThumbnailHint {
+                    max_dimension: 64,
+                    preferred_formats: vec![ImageFormat::Jpeg],
+                },
+                Some("application/pdf"),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!((thumbnail.width, thumbnail.height), (64, 32));
+        assert_eq!(thumbnail.page_count, Some(1));
+        assert_eq!(probe.stat_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            probe.stat_sizes.lock().unwrap().as_slice(),
+            &[Some(pdf.len() as u64)]
+        );
+        assert_eq!(probe.full_reads.load(Ordering::SeqCst), 0);
+
+        let reads = probe.reads.lock().unwrap();
+        assert!(!reads.is_empty());
+        assert!(reads.iter().all(|range| range
+            .as_ref()
+            .is_some_and(|range| range.length.is_some_and(|length| length <= 256 * 1024))));
+        let read_bytes = reads
+            .iter()
+            .filter_map(|range| range.as_ref()?.length)
+            .sum::<u64>();
+        assert!(read_bytes < pdf.len() as u64);
     }
 
     #[tokio::test]
