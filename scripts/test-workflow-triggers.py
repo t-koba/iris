@@ -594,6 +594,16 @@ def windows_path_regression_contract():
     )
 
 
+def windows_localfs_move_probes_contract():
+    """Native LocalFS probes use separate, valid cargo test filters."""
+    handle = ci_step_block("Windows LocalFS handle probes", "windows-minimal")
+    stable_id = ci_step_block("Windows LocalFS stable-ID rename regression", "windows-minimal")
+    return (
+        'run: "cargo test -p iris-backends --lib --locked localfs::windows_handle_tests:: -- --show-output"' in handle
+        and 'run: "cargo test -p iris-backends --lib --locked localfs::stable_id::tests::stable_id_survives_rename_and_distinguishes_files -- --exact --show-output"' in stable_id
+    )
+
+
 def pinned_actionlint_contract():
     """The workflow-contracts job pins actionlint and diffs a sorted baseline."""
     job = ci_job_block("workflow-contracts")
@@ -1272,6 +1282,7 @@ permissions:
     "Windows vcpkg retries are opt-in and limited to download timeouts":
         windows_vcpkg_timeout_contract(),
     "Windows path regressions execute exact Windows-only lib tests": windows_path_regression_contract(),
+    "Windows LocalFS handle and stable-ID probes use separate targeted test filters": windows_localfs_move_probes_contract(),
     "Pinned actionlint findings are baseline-compared without ignored rules": pinned_actionlint_contract(),
     "Product-CI macOS evidence comes from the exact production stage before its audit": (
         in_order(macos_product_step, "./scripts/package-macos-app.sh",
