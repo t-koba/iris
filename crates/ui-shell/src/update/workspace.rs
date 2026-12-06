@@ -426,7 +426,8 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             if !config.sidebar_groups.is_empty() {
                 restore_sidebar_groups(state, &config.sidebar_groups);
             }
-            state.saved_sftp_locations = config.saved_sftp_locations;
+            let sftp_task =
+                super::connections::reload_saved_sftp_locations(state, config.saved_sftp_locations);
             state.remote_transport_mappings = config.remote_transport_mappings;
             app_runtime().set_remote_transport_mappings(state.remote_transport_mappings.clone());
             if !config.quarantined_files.is_empty() {
@@ -459,7 +460,7 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             } else {
                 Task::none()
             };
-            let mut tasks = vec![preview_task, window_task];
+            let mut tasks = vec![preview_task, window_task, sftp_task];
             // Start-up listings were read before the saved hidden-files setting was known.
             if restored_tabs || hidden_files_changed {
                 tasks.extend((0..2).map(|pane_idx| load_current_directory(state, pane_idx)));

@@ -453,6 +453,20 @@ impl std::fmt::Debug for SavedSftpLocation {
 }
 
 impl SavedSftpLocation {
+    pub(crate) fn display_name(&self) -> String {
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        let user = if self.username.is_empty() {
+            String::new()
+        } else {
+            format!("{}@", self.username)
+        };
+        format!("{user}{host}:{}{}", self.port, self.base_path)
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         if !valid_sftp_token(&self.id) {
             return Err("invalid id");

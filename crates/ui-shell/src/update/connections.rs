@@ -1,6 +1,8 @@
 mod sftp;
 mod sharepoint;
 
+pub(super) use sftp::reload_saved_sftp_locations;
+
 use super::helpers::navigate_pane_to_path;
 use super::helpers::navigate_to_path;
 use crate::i18n::{capture_locale, tr, tr_with, tr_with_locale};

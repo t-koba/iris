@@ -334,8 +334,7 @@ pub struct AppRuntime {
     registry: Mutex<BackendRegistry>,
     backend_error_guidance: Mutex<Arc<BackendErrorGuidance>>,
     registered_backends: Mutex<Vec<RegisteredBackend>>,
-    sftp_connection_generations: Mutex<HashMap<String, u64>>,
-    next_sftp_connection_generation: AtomicU64,
+    sftp_connection_generations: Mutex<HashMap<String, Arc<CancellationToken>>>,
     cloud_accounts_path: PathBuf,
     drive_secrets: Arc<dyn OAuthSecretStore<GoogleDriveSecret>>,
     one_drive_secrets: Arc<dyn OAuthSecretStore<OneDriveSecret>>,
@@ -853,7 +852,17 @@ fn backend_type_from_id(backend_id: &BackendId) -> String {
         .to_string()
 }
 
+const SFTP_BACKEND_PREFIX: &str = "sftp:";
 const REMOTE_ROOT_MARKER: &str = "__iris_remote__";
+
+/// Saved locations reconnect on demand; their runtime paths cannot be restored from layout.
+pub(crate) fn is_sftp_display_path(path: &str) -> bool {
+    use std::path::Component::{Normal, RootDir};
+    let mut components = Path::new(path).components();
+    components.next() == Some(RootDir)
+        && components.next() == Some(Normal(REMOTE_ROOT_MARKER.as_ref()))
+        && matches!(components.next(), Some(Normal(id)) if id.to_str().is_some_and(|id| id.starts_with(SFTP_BACKEND_PREFIX)))
+}
 
 fn virtual_root_path(backend_id: &BackendId) -> PathBuf {
     PathBuf::from("/")

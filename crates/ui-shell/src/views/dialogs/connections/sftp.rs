@@ -37,24 +37,9 @@ pub(super) fn card<'a>(
     ]
     .spacing(8);
     for location in locations {
-        let host = if location.host.contains(':') {
-            format!("[{}]", location.host)
-        } else {
-            location.host.clone()
-        };
-        let user = if location.username.is_empty() {
-            String::new()
-        } else {
-            format!("{}@", location.username)
-        };
         content = content.push(
             row![
-                text(format!(
-                    "{user}{host}:{}{}",
-                    location.port, location.base_path
-                ))
-                .size(12)
-                .width(Length::Fill),
+                text(location.display_name()).size(12).width(Length::Fill),
                 button(text(tr("common-edit")).size(11))
                     .on_press_maybe(action(SftpMessage::Edit(location.id.clone())))
                     .style(button::secondary),

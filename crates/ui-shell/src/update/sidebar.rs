@@ -21,7 +21,7 @@ pub fn handle(state: &mut AppState, message: SidebarMessage) -> Task<Message> {
         }
         SidebarMessage::AddCurrentPathToGroup(group_idx) => {
             let path = state.active_pane().current_path.clone();
-            if !path.is_empty() {
+            if !path.is_empty() && !crate::runtime::is_sftp_display_path(&path) {
                 if let Some(group) = state.sidebar_groups.get_mut(group_idx) {
                     let already = group.items.iter().any(|item| item.path == path);
                     if !already {
@@ -43,7 +43,7 @@ pub fn handle(state: &mut AppState, message: SidebarMessage) -> Task<Message> {
         }
         SidebarMessage::AddCurrentPathToFavorites => {
             let path = state.active_pane().current_path.clone();
-            if !path.is_empty() {
+            if !path.is_empty() && !crate::runtime::is_sftp_display_path(&path) {
                 let index = match state
                     .sidebar_groups
                     .iter()

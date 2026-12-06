@@ -12,7 +12,7 @@ enum SftpConnectionStart<'a> {
 struct PendingSftpConnection<'a> {
     runtime: &'a AppRuntime,
     location: &'a SavedSftpLocation,
-    generation: u64,
+    generation: Arc<CancellationToken>,
 }
 
 impl PendingSftpConnection<'_> {
@@ -26,7 +26,10 @@ impl PendingSftpConnection<'_> {
             .sftp_connection_generations
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if generations.get(&self.location.id) != Some(&self.generation) {
+        if !generations
+            .get(&self.location.id)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.generation))
+        {
             return Err("saved SFTP location connection was superseded".into());
         }
         let result = self
@@ -45,7 +48,10 @@ impl Drop for PendingSftpConnection<'_> {
             .sftp_connection_generations
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if generations.get(&self.location.id) == Some(&self.generation) {
+        if generations
+            .get(&self.location.id)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.generation))
+        {
             generations.remove(&self.location.id);
         }
     }
@@ -57,47 +63,66 @@ impl AppRuntime {
     pub async fn connect_sftp_location(
         &self,
         location: SavedSftpLocation,
+        generation: Arc<CancellationToken>,
     ) -> Result<CloudSidebarLocation, String> {
         location
             .validate()
             .map_err(|error| format!("invalid saved SFTP location: {error}"))?;
-        let pending = match self.begin_sftp_connection(&location)? {
+        let pending = match self.begin_sftp_connection(&location, generation.clone())? {
             SftpConnectionStart::Reuse(existing) => return Ok(existing),
             SftpConnectionStart::Connect(pending) => pending,
         };
-        let password = load_sftp_credential(&location)
-            .await
-            .map_err(|error| error.to_string())?;
-        let options = connection_options(&location, password)?;
-        let adapter = Arc::new(
-            SftpAdapter::new(
-                sftp_backend_id(&location),
-                options,
-                location.base_path.clone(),
-            )
-            .map_err(|error| error.to_string())?,
-        );
-        adapter.connect().await.map_err(|error| error.to_string())?;
-        let root_stable_id = adapter
-            .root_ref()
-            .map_err(|error| error.to_string())?
-            .key
-            .stable_id;
+        let (root_stable_id, adapter) = tokio::select! {
+            biased;
+            _ = generation.cancelled() => return Err("saved SFTP location connection was superseded".into()),
+            result = connect_sftp_backend(&location) => result?,
+        };
         pending.finish(root_stable_id, adapter)
     }
 
-    /// Unregisters an active session for a saved location without touching its saved config.
-    pub fn unregister_sftp_location(&self, location: &SavedSftpLocation) -> bool {
-        if location.validate().is_err() {
-            return false;
-        }
+    /// Cancel just this open attempt, without unregistering an active session.
+    pub(crate) fn cancel_sftp_connection(&self, id: &str, generation: &Arc<CancellationToken>) {
         let mut generations = self
             .sftp_connection_generations
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let invalidated_connection = generations.remove(&location.id).is_some();
-        let removed_session = self.remove_sftp_backend_locked(&sftp_backend_id(location));
-        removed_session || invalidated_connection
+        generation.cancel();
+        if generations
+            .get(id)
+            .is_some_and(|current| Arc::ptr_eq(current, generation))
+        {
+            generations.remove(id);
+        }
+    }
+
+    /// Invalidates any pending connection and returns the root of the removed session, if any.
+    pub fn unregister_sftp_location(&self, location: &SavedSftpLocation) -> Option<PathBuf> {
+        location.validate().ok()?;
+        let mut generations = self
+            .sftp_connection_generations
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(pending) = generations.remove(&location.id) {
+            pending.cancel();
+        }
+        let backend_id = sftp_backend_id(location);
+        let mut backends = self
+            .registered_backends
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let index = backends
+            .iter()
+            .position(|backend| backend.backend_id == backend_id)?;
+        let removed = backends.remove(index);
+        self.registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&backend_id);
+        self.known_remote_paths
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&backend_id);
+        Some(removed.root_path)
     }
 
     /// Look up an active session or reserve a new attempt in the same critical section used
@@ -105,19 +130,24 @@ impl AppRuntime {
     fn begin_sftp_connection<'a>(
         &'a self,
         location: &'a SavedSftpLocation,
+        generation: Arc<CancellationToken>,
     ) -> Result<SftpConnectionStart<'a>, String> {
-        self.begin_sftp_connection_with_hook(location, || {})
+        self.begin_sftp_connection_with_hook(location, generation, || {})
     }
 
     fn begin_sftp_connection_with_hook<'a>(
         &'a self,
         location: &'a SavedSftpLocation,
+        generation: Arc<CancellationToken>,
         before_generation_insert: impl FnOnce(),
     ) -> Result<SftpConnectionStart<'a>, String> {
         let mut generations = self
             .sftp_connection_generations
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        if generation.is_cancelled() {
+            return Err("saved SFTP location connection was superseded".into());
+        }
         if generations.contains_key(&location.id) {
             return Err("saved SFTP location connection is already in progress".into());
         }
@@ -136,36 +166,12 @@ impl AppRuntime {
         }
         // Tests pause between the active-session lookup and inserting the pending generation.
         before_generation_insert();
-        let generation = self
-            .next_sftp_connection_generation
-            .fetch_add(1, Ordering::Relaxed);
-        generations.insert(location.id.clone(), generation);
+        generations.insert(location.id.clone(), generation.clone());
         Ok(SftpConnectionStart::Connect(PendingSftpConnection {
             runtime: self,
             location,
             generation,
         }))
-    }
-
-    /// Caller holds `sftp_connection_generations`, serializing registry changes with generation
-    /// invalidation and successful registration.
-    fn remove_sftp_backend_locked(&self, backend_id: &BackendId) -> bool {
-        let mut backends = self
-            .registered_backends
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let Some(index) = backends
-            .iter()
-            .position(|backend| backend.backend_id == *backend_id)
-        else {
-            return false;
-        };
-        backends.remove(index);
-        self.registry
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(backend_id);
-        true
     }
 
     fn register_sftp_backend(
@@ -176,7 +182,7 @@ impl AppRuntime {
     ) -> CloudSidebarLocation {
         self.register_remote_backend(
             sftp_backend_id(location),
-            sftp_display_name(location),
+            location.display_name(),
             root_stable_id,
             VolumeKind::OtherNetwork,
             adapter,
@@ -184,15 +190,36 @@ impl AppRuntime {
     }
 }
 
+async fn connect_sftp_backend(
+    location: &SavedSftpLocation,
+) -> Result<(StableId, Arc<SftpAdapter>), &'static str> {
+    let password = load_sftp_credential(location)
+        .await
+        .map_err(|_| "saved SFTP credential is unavailable")?;
+    let adapter = Arc::new(
+        SftpAdapter::new(
+            sftp_backend_id(location),
+            connection_options(location, password)?,
+            location.base_path.clone(),
+        )
+        .map_err(|_| "invalid saved SFTP connection options")?,
+    );
+    adapter
+        .connect()
+        .await
+        .map_err(|_| "saved SFTP connection failed")?;
+    let root = adapter
+        .root_ref()
+        .map_err(|_| "saved SFTP root is unavailable")?;
+    Ok((root.key.stable_id, adapter))
+}
+
 fn connection_options(
     location: &SavedSftpLocation,
     password: Option<String>,
-) -> Result<SftpConnectionOptions, String> {
-    location
-        .validate()
-        .map_err(|error| format!("invalid saved SFTP location: {error}"))?;
+) -> Result<SftpConnectionOptions, &'static str> {
     if location.auth == SshAuthKind::Password && password.as_deref().is_none_or(str::is_empty) {
-        return Err("saved SFTP password is unavailable".into());
+        return Err("saved SFTP password is unavailable");
     }
     Ok(SftpConnectionOptions {
         host: location.host.clone(),
@@ -205,11 +232,7 @@ fn connection_options(
 }
 
 fn sftp_backend_id(location: &SavedSftpLocation) -> BackendId {
-    BackendId(format!("sftp:{}", location.id))
-}
-
-fn sftp_display_name(location: &SavedSftpLocation) -> String {
-    format!("{}:{}{}", location.host, location.port, location.base_path)
+    BackendId(format!("{SFTP_BACKEND_PREFIX}{}", location.id))
 }
 
 #[cfg(test)]
@@ -270,8 +293,9 @@ mod tests {
     fn connect_without_io(
         runtime: &AppRuntime,
         location: SavedSftpLocation,
+        generation: Arc<CancellationToken>,
     ) -> Result<CloudSidebarLocation, String> {
-        let mut connect = pin!(runtime.connect_sftp_location(location));
+        let mut connect = pin!(runtime.connect_sftp_location(location, generation));
         match connect
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()))
@@ -290,14 +314,14 @@ mod tests {
         let adapter: Arc<dyn BackendAdapter> =
             Arc::new(LocalFsAdapter::new(data.path().to_path_buf(), backend_id));
         let root = StableId("/canonical-root".into());
-        let registered = pending(runtime.begin_sftp_connection(&location))
+        let registered = pending(runtime.begin_sftp_connection(&location, Arc::default()))
             .finish(root.clone(), adapter.clone())
             .unwrap();
 
         // The saved ID, not the request's display details, identifies the active session.
         for base_path in ["/root", "/updated-root"] {
             location.base_path = base_path.into();
-            let reused = connect_without_io(&runtime, location.clone()).unwrap();
+            let reused = connect_without_io(&runtime, location.clone(), Arc::default()).unwrap();
             assert_eq!(reused.name, registered.name);
             assert_eq!(reused.path, registered.path);
             let resolved = runtime.resolve_backend(Path::new(&reused.path));
@@ -306,28 +330,116 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn sftp_sidebar_reuses_canonical_root_and_removes_open_tabs_from_it() {
+        use crate::messages::{Message, PaneMessage, SftpMessage, SidebarMessage};
+        use crate::state::{AppState, DirectoryTarget};
+        use crate::test_support::saved_sftp_location;
+        use crate::update::update;
+        use iced::futures::StreamExt;
+        use iced_runtime::{task::into_stream, Action};
+
+        let data = tempfile::tempdir().unwrap();
+        let runtime = app_runtime();
+        let location = saved_sftp_location("sftp-sidebar-reuse-fixture");
+        let backend_id = sftp_backend_id(&location);
+        let canonical = StableId("/server-resolved-root".into());
+        let root = runtime
+            .register_sftp_backend(
+                &location,
+                canonical.clone(),
+                Arc::new(LocalFsAdapter::new(data.path().into(), backend_id.clone())),
+            )
+            .path;
+        let mut state = AppState::default();
+        state.layout_restored = true;
+        state.dual_pane_enabled = true;
+        state.active_pane = 1;
+        state.saved_sftp_locations.push(location.clone());
+
+        let mut open = into_stream(update(
+            &mut state,
+            SftpMessage::Open(location.id.clone()).into(),
+        ))
+        .unwrap();
+        let Some(Action::Output(opened)) = open.next().await else {
+            panic!("expected SFTP open completion");
+        };
+        let mut navigation = into_stream(update(&mut state, opened)).unwrap();
+        assert_eq!(state.pane(1).current_path, root);
+        assert!(state.pane(0).current_path.is_empty());
+        while let Some(action) = navigation.next().await {
+            if let Action::Output(
+                message @ Message::Pane(1, PaneMessage::RemotePathResolved { .. }),
+            ) = action
+            {
+                let _ = update(&mut state, message);
+            }
+        }
+        let DirectoryTarget::Object(directory) = state.pane(1).directory_target() else {
+            panic!("expected a resolved SFTP directory");
+        };
+        assert_eq!(directory.key.stable_id, canonical);
+        assert!(
+            state.pane_tab_configs().is_empty(),
+            "SFTP paths are session-only"
+        );
+        let _ = update(&mut state, SidebarMessage::AddCurrentPathToFavorites.into());
+        assert!(state
+            .sidebar_groups
+            .iter()
+            .all(|group| group.items.iter().all(|item| item.path != root)));
+
+        state.pane_mut(0).current_path = Path::new(&root)
+            .join("nested")
+            .to_string_lossy()
+            .into_owned();
+        state.open_tab(0);
+        let other = format!("{root}-different");
+        state.pane_mut(0).current_path = other.clone();
+        // Reloading unchanged settings while the session is active doesn't retire it.
+        let _ = update(
+            &mut state,
+            Message::LayoutConfigLoaded(crate::config::LayoutConfig {
+                saved_sftp_locations: vec![location],
+                ..Default::default()
+            }),
+        );
+        assert_eq!(state.pane(1).current_path, root);
+        let _ = update(
+            &mut state,
+            Message::LayoutConfigLoaded(crate::config::LayoutConfig::default()),
+        );
+        let home = dirs_next::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+        assert_eq!(Path::new(&state.pane_tabs(0).tabs()[0].current_path), home);
+        assert_eq!(state.pane(0).current_path, other);
+        assert_eq!(Path::new(&state.pane(1).current_path), home);
+        assert!(matches!(
+            state.pane(1).directory_target(),
+            DirectoryTarget::Path(_)
+        ));
+        assert!(state.saved_sftp_locations.is_empty());
+        assert!(runtime.registry.lock().unwrap().get(&backend_id).is_none());
+    }
+
     #[test]
     fn duplicate_sftp_connection_fails_without_replacing_the_pending_attempt() {
         let data = tempfile::tempdir().unwrap();
         let runtime = AppRuntime::initialize_in(data.path());
         let location = saved_location(SshAuthKind::Agent, None);
-        let first = pending(runtime.begin_sftp_connection(&location));
+        let first = pending(runtime.begin_sftp_connection(&location, Arc::default()));
 
         assert_eq!(
-            connect_without_io(&runtime, location.clone()).unwrap_err(),
+            connect_without_io(&runtime, location.clone(), Arc::default()).unwrap_err(),
             "saved SFTP location connection is already in progress"
         );
-        assert_eq!(
-            runtime
-                .sftp_connection_generations
-                .lock()
-                .unwrap()
-                .get(&location.id),
-            Some(&first.generation)
-        );
+        assert!(Arc::ptr_eq(
+            &runtime.sftp_connection_generations.lock().unwrap()[&location.id],
+            &first.generation,
+        ));
         // Cancelling the original attempt releases its reservation for a retry.
         drop(first);
-        let _retry = pending(runtime.begin_sftp_connection(&location));
+        let _retry = pending(runtime.begin_sftp_connection(&location, Arc::default()));
     }
 
     #[test]
@@ -340,15 +452,55 @@ mod tests {
             data.path().to_path_buf(),
             backend_id.clone(),
         ));
-        let first = pending(runtime.begin_sftp_connection(&location));
-        assert!(runtime.unregister_sftp_location(&location));
-        let second = pending(runtime.begin_sftp_connection(&location));
+        let first = pending(runtime.begin_sftp_connection(&location, Arc::default()));
+        assert!(runtime.unregister_sftp_location(&location).is_none());
+        assert!(first.generation.is_cancelled());
+        let second = pending(runtime.begin_sftp_connection(&location, Arc::default()));
 
         assert!(first
             .finish(StableId("/stale".into()), adapter.clone())
             .is_err());
         assert!(runtime.registry.lock().unwrap().get(&backend_id).is_none());
         second.finish(StableId("/current".into()), adapter).unwrap();
+    }
+
+    #[test]
+    fn sftp_cancel_invalidates_only_its_generation_and_preserves_reuse() {
+        let data = tempfile::tempdir().unwrap();
+        let runtime = AppRuntime::initialize_in(data.path());
+        let location = saved_location(SshAuthKind::Agent, None);
+        let before_poll = Arc::default();
+        runtime.cancel_sftp_connection(&location.id, &before_poll);
+        assert!(connect_without_io(&runtime, location.clone(), before_poll).is_err());
+
+        let first = pending(runtime.begin_sftp_connection(&location, Arc::default()));
+        let cancelled = first.generation.clone();
+        runtime.cancel_sftp_connection(&location.id, &cancelled);
+        let retry = pending(runtime.begin_sftp_connection(&location, Arc::default()));
+        runtime.cancel_sftp_connection(&location.id, &cancelled);
+        let adapter = Arc::new(LocalFsAdapter::new(
+            data.path().into(),
+            sftp_backend_id(&location),
+        ));
+        assert!(first
+            .finish(StableId("/stale".into()), adapter.clone())
+            .is_err());
+        let current = retry.finish(StableId("/current".into()), adapter).unwrap();
+
+        let reuse = Arc::new(CancellationToken::new());
+        assert_eq!(
+            connect_without_io(&runtime, location.clone(), reuse.clone())
+                .unwrap()
+                .path,
+            current.path
+        );
+        runtime.cancel_sftp_connection(&location.id, &reuse);
+        assert_eq!(
+            connect_without_io(&runtime, location, Arc::default())
+                .unwrap()
+                .path,
+            current.path
+        );
     }
 
     #[test]
@@ -365,12 +517,14 @@ mod tests {
         let attempt = thread::scope(|scope| {
             let (starting_runtime, starting_location) = (&runtime, &location);
             let start = scope.spawn(move || {
-                pending(
-                    starting_runtime.begin_sftp_connection_with_hook(starting_location, || {
+                pending(starting_runtime.begin_sftp_connection_with_hook(
+                    starting_location,
+                    Arc::default(),
+                    || {
                         paused_tx.send(()).unwrap();
                         resume_rx.recv().unwrap();
-                    }),
-                )
+                    },
+                ))
             });
             paused_rx.recv().unwrap();
 
@@ -389,7 +543,8 @@ mod tests {
 
             let attempt = start.join().unwrap();
             assert!(lock_is_held);
-            assert!(remove.join().unwrap());
+            assert!(remove.join().unwrap().is_none());
+            assert!(attempt.generation.is_cancelled());
             attempt
         });
         assert!(attempt
@@ -449,8 +604,8 @@ mod tests {
             1
         );
 
-        assert!(runtime.unregister_sftp_location(&location));
-        assert!(!runtime.unregister_sftp_location(&location));
+        assert_eq!(runtime.unregister_sftp_location(&location), Some(path));
+        assert!(runtime.unregister_sftp_location(&location).is_none());
         assert!(runtime.registry.lock().unwrap().get(&backend_id).is_none());
     }
 }

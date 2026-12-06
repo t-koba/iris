@@ -184,6 +184,12 @@ pub enum ConnectionMessage {
 
 #[derive(Debug, Clone)]
 pub enum SftpMessage {
+    Open(String),
+    CancelOpen(Arc<tokio_util::sync::CancellationToken>),
+    Opened {
+        generation: Arc<tokio_util::sync::CancellationToken>,
+        result: Result<String, ()>,
+    },
     HostChanged(String),
     PortChanged(String),
     UsernameChanged(String),
@@ -196,7 +202,10 @@ pub enum SftpMessage {
     Save,
     Remove(String),
     Saved(Result<SavedSftpLocation, ()>),
-    Removed { id: String, result: Result<(), ()> },
+    Removed {
+        id: String,
+        result: Result<(), ()>,
+    },
 }
 
 impl From<SftpMessage> for Message {

@@ -14,6 +14,7 @@ use iris_core_domain::types::object::ObjectKey;
 use iris_thumb_preview::scheduler::ThumbnailScheduler;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub use cache::{
@@ -48,6 +49,12 @@ pub use tasks::{
     NotificationAction, NotificationSeverity, PendingFileItem, PendingFileOperation,
     PendingUndoAction,
 };
+
+pub(crate) struct PendingSftpOpen {
+    pub id: String,
+    pub pane: usize,
+    pub generation: Arc<tokio_util::sync::CancellationToken>,
+}
 
 pub struct PaneTabs {
     tabs: Vec<PaneState>,
@@ -191,6 +198,7 @@ pub struct AppState {
 
     pub(crate) saved_sftp_locations: Vec<SavedSftpLocation>,
     pub(crate) sftp_mutation_pending: bool,
+    pub(crate) pending_sftp_open: Option<PendingSftpOpen>,
     pub remote_transport_mappings: Vec<RemoteTransportMapping>,
     pub remote_transport_edit_buffer: Option<RemoteTransportMapping>,
 }
@@ -283,6 +291,7 @@ impl Default for AppState {
             focused_folder_stats_path: None,
             saved_sftp_locations: Vec::new(),
             sftp_mutation_pending: false,
+            pending_sftp_open: None,
             remote_transport_mappings: Vec::new(),
             remote_transport_edit_buffer: None,
         }
@@ -427,6 +436,10 @@ impl AppState {
         hasher.finish()
     }
 
+    pub(crate) fn can_open_saved_sftp(&self) -> bool {
+        self.layout_restored && !self.sftp_mutation_pending && self.pending_sftp_open.is_none()
+    }
+
     pub fn pane_tab_configs(&self) -> Vec<PaneTabConfig> {
         self.panes
             .iter()
@@ -435,7 +448,10 @@ impl AppState {
                 tabs.tabs
                     .iter()
                     .enumerate()
-                    .filter(|(_, tab)| !tab.current_path.is_empty())
+                    .filter(|(_, tab)| {
+                        !tab.current_path.is_empty()
+                            && !crate::runtime::is_sftp_display_path(&tab.current_path)
+                    })
                     .map(move |(tab_idx, tab)| PaneTabConfig {
                         pane: pane_idx,
                         path: tab.current_path.clone(),

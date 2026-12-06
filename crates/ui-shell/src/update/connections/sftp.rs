@@ -4,53 +4,80 @@ use crate::messages::{Message, SftpMessage};
 use crate::remote_transport::SshAuthKind;
 use crate::runtime::app_runtime;
 use crate::state::{
-    AppState, DialogState, NotificationSeverity, SettingsSection, SftpLocationForm,
+    AppState, DialogState, NotificationSeverity, PendingSftpOpen, SettingsSection, SftpLocationForm,
 };
 use iced::Task;
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 pub(super) fn handle(state: &mut AppState, message: SftpMessage) -> Task<Message> {
-    // Completion can arrive after the dialog is closed. Only one mutation can be in flight.
+    // Opens and completions do not depend on Settings being visible.
     let message = match message {
-        SftpMessage::Saved(result) => {
-            if let Ok(location) = result {
-                if let Some(old) = state
-                    .saved_sftp_locations
-                    .iter_mut()
-                    .find(|old| old.id == location.id)
-                {
-                    app_runtime().unregister_sftp_location(old);
-                    *old = location;
-                } else {
-                    state.saved_sftp_locations.push(location);
-                }
-                if let Some(form) = settings_form(&mut state.active_dialog) {
-                    *form = SftpLocationForm::default();
-                }
-            } else {
-                notify_failure(state, "connections-sftp-save-failed");
+        SftpMessage::Open(id) => return open(state, id),
+        SftpMessage::CancelOpen(generation) => {
+            cancel_open(state, |pending| {
+                Arc::ptr_eq(&pending.generation, &generation)
+            });
+            return Task::none();
+        }
+        SftpMessage::Opened { generation, result } => {
+            let Some(pending) = state
+                .pending_sftp_open
+                .take_if(|pending| Arc::ptr_eq(&pending.generation, &generation))
+            else {
+                return Task::none();
+            };
+            if let Ok(root) = result {
+                return super::super::helpers::navigate_to_target(state, pending.pane, root.into());
             }
+            state.add_notification(
+                NotificationSeverity::Error,
+                tr("connections-sftp-open-failed"),
+                tr("connections-sftp-open-failed-help"),
+                vec![],
+            );
+            return Task::none();
+        }
+        SftpMessage::Saved(result) => {
             state.sftp_mutation_pending = false;
+            let Ok(location) = result else {
+                notify_failure(state, "connections-sftp-save-failed");
+                return Task::none();
+            };
+            if let Some(form) = settings_form(&mut state.active_dialog) {
+                *form = SftpLocationForm::default();
+            }
+            if let Some(old) = state
+                .saved_sftp_locations
+                .iter_mut()
+                .find(|old| old.id == location.id)
+            {
+                let old = std::mem::replace(old, location);
+                return retire_locations(state, [&old]);
+            }
+            state.saved_sftp_locations.push(location);
             return Task::none();
         }
         SftpMessage::Removed { id, result } => {
-            if result.is_ok() {
-                if let Some(index) = state
-                    .saved_sftp_locations
-                    .iter()
-                    .position(|old| old.id == id)
-                {
-                    let old = state.saved_sftp_locations.remove(index);
-                    app_runtime().unregister_sftp_location(&old);
-                }
-                if let Some(form) = settings_form(&mut state.active_dialog) {
-                    if form.edit_id.as_deref() == Some(&id) {
-                        *form = SftpLocationForm::default();
-                    }
-                }
-            } else {
-                notify_failure(state, "connections-sftp-remove-failed");
-            }
             state.sftp_mutation_pending = false;
+            if result.is_err() {
+                notify_failure(state, "connections-sftp-remove-failed");
+                return Task::none();
+            }
+            if let Some(form) = settings_form(&mut state.active_dialog) {
+                if form.edit_id.as_deref() == Some(&id) {
+                    *form = SftpLocationForm::default();
+                }
+            }
+            if let Some(index) = state
+                .saved_sftp_locations
+                .iter()
+                .position(|old| old.id == id)
+            {
+                let old = state.saved_sftp_locations.remove(index);
+                return retire_locations(state, [&old]);
+            }
             return Task::none();
         }
         message => message,
@@ -105,6 +132,7 @@ pub(super) fn handle(state: &mut AppState, message: SftpMessage) -> Task<Message
                 }
             };
             let secret = std::mem::take(&mut form.secret);
+            cancel_open(state, |pending| pending.id == location.id);
             state.sftp_mutation_pending = true;
             return Task::perform(
                 async move {
@@ -120,6 +148,7 @@ pub(super) fn handle(state: &mut AppState, message: SftpMessage) -> Task<Message
         }
         SftpMessage::Remove(id) => {
             if locations.iter().any(|location| location.id == id) {
+                cancel_open(state, |pending| pending.id == id);
                 state.sftp_mutation_pending = true;
                 return Task::perform(
                     async move {
@@ -134,9 +163,89 @@ pub(super) fn handle(state: &mut AppState, message: SftpMessage) -> Task<Message
                 );
             }
         }
-        SftpMessage::Saved(_) | SftpMessage::Removed { .. } => unreachable!(),
+        SftpMessage::Open(_)
+        | SftpMessage::CancelOpen(_)
+        | SftpMessage::Opened { .. }
+        | SftpMessage::Saved(_)
+        | SftpMessage::Removed { .. } => unreachable!(),
     }
     Task::none()
+}
+
+fn open(state: &mut AppState, id: String) -> Task<Message> {
+    if !state.can_open_saved_sftp() {
+        return Task::none();
+    }
+    let Some(location) = state
+        .saved_sftp_locations
+        .iter()
+        .find(|location| location.id == id)
+        .cloned()
+    else {
+        return Task::none();
+    };
+    let generation = Arc::new(CancellationToken::new());
+    state.pending_sftp_open = Some(PendingSftpOpen {
+        id,
+        pane: state.active_pane,
+        generation: generation.clone(),
+    });
+    Task::perform(
+        async move {
+            let result = app_runtime()
+                .connect_sftp_location(location, generation.clone())
+                .await
+                .map(|root| root.path)
+                .map_err(|_| ());
+            SftpMessage::Opened { generation, result }
+        },
+        Message::from,
+    )
+}
+
+fn cancel_open(state: &mut AppState, mut matches: impl FnMut(&PendingSftpOpen) -> bool) {
+    if let Some(pending) = state.pending_sftp_open.take_if(|pending| matches(pending)) {
+        app_runtime().cancel_sftp_connection(&pending.id, &pending.generation);
+    }
+}
+
+/// A layout reload can also observe changed connections from another window.
+pub(in crate::update) fn reload_saved_sftp_locations(
+    state: &mut AppState,
+    locations: Vec<SavedSftpLocation>,
+) -> Task<Message> {
+    if state.saved_sftp_locations == locations {
+        return Task::none();
+    }
+    let by_id: HashMap<_, _> = locations
+        .iter()
+        .map(|location| (location.id.as_str(), location))
+        .collect();
+    let previous = std::mem::take(&mut state.saved_sftp_locations);
+    let retired = previous
+        .iter()
+        .filter(|old| by_id.get(old.id.as_str()).copied() != Some(*old));
+    let task = retire_locations(state, retired);
+    state.saved_sftp_locations = locations;
+    task
+}
+
+fn retire_locations<'a>(
+    state: &mut AppState,
+    locations: impl IntoIterator<Item = &'a SavedSftpLocation>,
+) -> Task<Message> {
+    let roots: Vec<_> = locations
+        .into_iter()
+        .filter_map(|location| {
+            cancel_open(state, |pending| pending.id == location.id);
+            app_runtime().unregister_sftp_location(location)
+        })
+        .collect();
+    if roots.is_empty() {
+        return Task::none();
+    }
+    let roots: Vec<_> = roots.iter().map(|root| root.as_path()).collect();
+    super::leave_disconnected_roots(state, &roots)
 }
 
 fn settings_form(dialog: &mut Option<DialogState>) -> Option<&mut SftpLocationForm> {
@@ -294,6 +403,116 @@ mod tests {
                 .credential_ref,
             None
         );
+    }
+
+    #[test]
+    fn sftp_open_ignores_stale_completions_and_cancels_after_edit_or_remove() {
+        use crate::messages::SettingsMessage;
+        use crate::test_support::saved_sftp_location;
+        use crate::update::update;
+        use iced_runtime::task::into_stream;
+
+        let location = saved_sftp_location("synthetic-open-race");
+        let mut state = AppState::default();
+        state.layout_restored = true;
+        state.saved_sftp_locations.push(location.clone());
+        let start = |state: &mut AppState| {
+            assert!(into_stream(handle(state, SftpMessage::Open(location.id.clone()))).is_some());
+            state.pending_sftp_open.as_ref().unwrap().generation.clone()
+        };
+        let complete = |state: &mut AppState, generation, result| {
+            assert!(
+                into_stream(handle(state, SftpMessage::Opened { generation, result })).is_none()
+            );
+            assert!(state.pane(0).current_path.is_empty());
+            assert!(state.notifications.is_empty());
+        };
+
+        let first = start(&mut state);
+        assert!(into_stream(handle(&mut state, SftpMessage::Open(location.id.clone()))).is_none());
+        let _ = handle(&mut state, SftpMessage::CancelOpen(first.clone()));
+        assert!(first.is_cancelled());
+        let edited = start(&mut state);
+        let _ = handle(&mut state, SftpMessage::CancelOpen(first.clone()));
+        complete(&mut state, first, Ok("/__iris_remote__/sftp:stale".into()));
+        assert!(Arc::ptr_eq(
+            &state.pending_sftp_open.as_ref().unwrap().generation,
+            &edited
+        ));
+        assert!(!edited.is_cancelled());
+
+        let _ = update(&mut state, SettingsMessage::Open.into());
+        let _ = update(
+            &mut state,
+            SettingsMessage::SelectSection(SettingsSection::Connections).into(),
+        );
+        let _ = handle(&mut state, SftpMessage::Edit(location.id.clone()));
+        assert!(into_stream(handle(&mut state, SftpMessage::Save)).is_some());
+        assert!(edited.is_cancelled());
+        complete(&mut state, edited, Err(()));
+        let _ = handle(&mut state, SftpMessage::Saved(Ok(location.clone())));
+
+        let removed = start(&mut state);
+        assert!(
+            into_stream(handle(&mut state, SftpMessage::Remove(location.id.clone()))).is_some()
+        );
+        assert!(removed.is_cancelled());
+        let _ = handle(
+            &mut state,
+            SftpMessage::Removed {
+                id: location.id.clone(),
+                result: Ok(()),
+            },
+        );
+        complete(
+            &mut state,
+            removed,
+            Ok("/__iris_remote__/sftp:removed".into()),
+        );
+        assert!(state.pending_sftp_open.is_none());
+        assert!(into_stream(handle(&mut state, SftpMessage::Open(location.id))).is_none());
+    }
+
+    #[tokio::test]
+    async fn sftp_open_failure_only_surfaces_generic_localized_text() {
+        use crate::test_support::saved_sftp_location;
+        use iced::futures::StreamExt;
+        use iced_runtime::{task::into_stream, Action};
+
+        let mut location = saved_sftp_location("synthetic-failure");
+        // Invalid before any credential lookup or I/O.
+        location.port = 0;
+        let mut state = AppState::default();
+        state.layout_restored = true;
+        state.saved_sftp_locations.push(location.clone());
+        for (locale, title) in [
+            ("en", "Could not open the SFTP location"),
+            ("ja", "SFTP 接続先を開けませんでした"),
+        ] {
+            crate::i18n::initialize(Some(locale));
+            let mut task =
+                into_stream(handle(&mut state, SftpMessage::Open(location.id.clone()))).unwrap();
+            let Some(Action::Output(Message::Connection(
+                crate::messages::ConnectionMessage::Sftp(
+                    message @ SftpMessage::Opened {
+                        result: Err(()), ..
+                    },
+                ),
+            ))) = task.next().await
+            else {
+                panic!("expected a generic SFTP open failure");
+            };
+            let _ = handle(&mut state, message);
+            let notification = state.notifications.pop().unwrap();
+            assert_eq!(notification.title, title);
+            assert_eq!(
+                notification.message,
+                tr("connections-sftp-open-failed-help")
+            );
+            assert!(state.pending_sftp_open.is_none());
+            assert!(state.pane(0).current_path.is_empty());
+        }
+        crate::i18n::initialize(None);
     }
 
     #[test]

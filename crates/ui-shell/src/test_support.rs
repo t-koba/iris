@@ -40,3 +40,17 @@ pub(crate) fn synthetic_remote_entry(path: &str, stable_id: &str) -> ListEntry {
     };
     entry
 }
+
+/// A saved location without a credential or an external endpoint.
+pub(crate) fn saved_sftp_location(id: &str) -> crate::config::SavedSftpLocation {
+    crate::config::SavedSftpLocation {
+        id: id.into(),
+        host: "127.0.0.1".into(),
+        port: 2222,
+        username: "synthetic-user".into(),
+        base_path: "/configured-root".into(),
+        auth: crate::remote_transport::SshAuthKind::Agent,
+        identity_file: String::new(),
+        credential_ref: None,
+    }
+}

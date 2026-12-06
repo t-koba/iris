@@ -1114,6 +1114,7 @@ impl AppRuntime {
             }
 
             let is_drive_source = is_google_drive_backend_id(&src_resolved.backend_id);
+            let is_sftp_source = src_resolved.backend_id.0.starts_with("sftp:");
             if is_move && is_drive_source {
                 return Err(context.guidance.drive_source_move_unsupported.clone());
             }
@@ -1226,6 +1227,14 @@ impl AppRuntime {
             let mut total_bytes = 0u64;
             let mut all_children_applied = true;
             for child in children {
+                // SFTP stat follows links; use only a known, non-link type from this listing.
+                let remote_is_directory = if is_drive_source {
+                    Some(child.is_dir)
+                } else if is_sftp_source && child.is_type_known && !child.is_symlink {
+                    Some(child.is_dir)
+                } else {
+                    None
+                };
                 let outcome =
                     match self.transfer_destination_for_source(destination, &child.object_ref) {
                         Ok(child_dst) => {
@@ -1240,7 +1249,7 @@ impl AppRuntime {
                                 &child_context,
                                 TransferPathRequest {
                                     source: &child.object_ref,
-                                    remote_is_directory: is_drive_source.then_some(child.is_dir),
+                                    remote_is_directory,
                                     destination: &child_dst_string,
                                     is_move: false,
                                     resolution: resolution.clone(),
@@ -2652,6 +2661,7 @@ pub(crate) mod tests {
         read_calls: Arc<std::sync::atomic::AtomicUsize>,
         unknown_metadata: bool,
         sftp_unknown_directory_link: bool,
+        sftp_copy_tree: bool,
         can_permanently_delete: bool,
         can_pin_move_source: bool,
         has_version: std::sync::atomic::AtomicBool,
@@ -2730,6 +2740,44 @@ pub(crate) mod tests {
                     }
                     _ => {}
                 }
+            }
+            if self.sftp_copy_tree {
+                let child_path = |name: &str| {
+                    Path::new(&dir.display_path)
+                        .join(name)
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                let entries = match dir.key.stable_id.0.as_str() {
+                    "sftp-root" => vec![
+                        Self::listed_entry(
+                            dir,
+                            "file",
+                            &child_path("source.bin"),
+                            "source.bin",
+                            false,
+                        ),
+                        Self::listed_entry(
+                            dir,
+                            "folder:source",
+                            &child_path("source-folder"),
+                            "source-folder",
+                            true,
+                        ),
+                    ],
+                    "folder:source" => vec![Self::listed_entry(
+                        dir,
+                        "nested-file",
+                        &child_path("nested.bin"),
+                        "nested.bin",
+                        false,
+                    )],
+                    _ => Vec::new(),
+                };
+                return Ok(ListPage {
+                    entries,
+                    next_cursor: None,
+                });
             }
             let deleted = self.deleted.lock().unwrap();
             let entries = match dir.key.stable_id.0.as_str() {
@@ -2909,17 +2957,21 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn read_only_source_moves_are_rejected_before_destination_mutation() {
+    async fn read_only_sftp_source_copies_out_but_refuses_moves() {
         let temp = tempfile::tempdir().unwrap();
         let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
-        let backend_id = BackendId("test-read-only".into());
+        let backend_id = BackendId("sftp:synthetic".into());
         let root = virtual_root_path(&backend_id);
-        let root_stable_id = StableId("root".into());
+        let root_stable_id = StableId("sftp-root".into());
+        let adapter = Arc::new(SyntheticSource {
+            sftp_copy_tree: true,
+            ..SyntheticSource::default()
+        });
         runtime
             .registry
             .lock()
             .unwrap()
-            .register(backend_id.clone(), Arc::new(SyntheticSource::default()));
+            .register(backend_id.clone(), adapter.clone());
         runtime
             .registered_backends
             .lock()
@@ -2930,9 +2982,58 @@ pub(crate) mod tests {
                 backend_id: backend_id.clone(),
                 root_path: root.clone(),
                 kind: VolumeKind::OtherNetwork,
-                display_name: "Read-only test source".into(),
+                display_name: "Read-only SFTP test source".into(),
                 root_stable_id: root_stable_id.clone(),
             });
+
+        let snapshot_entries = [
+            iris_catalog::repository::CachedDirectoryEntry {
+                local_path_is_lossy: false,
+                stable_id: "file".into(),
+                display_path: root.join("source.bin").to_string_lossy().into_owned(),
+                name: "source.bin".into(),
+                is_dir: false,
+                is_type_known: true,
+                metadata_level: iris_core_domain::types::metadata::MetadataLevel::L1,
+                size: Some(READ_ONLY_BYTES.len() as u64),
+                mtime: None,
+                ctime: None,
+                is_symlink: false,
+                symlink_target: None,
+                is_inaccessible: false,
+            },
+            iris_catalog::repository::CachedDirectoryEntry {
+                local_path_is_lossy: false,
+                stable_id: "folder:source".into(),
+                display_path: root.join("source-folder").to_string_lossy().into_owned(),
+                name: "source-folder".into(),
+                is_dir: true,
+                is_type_known: true,
+                metadata_level: iris_core_domain::types::metadata::MetadataLevel::L1,
+                size: None,
+                mtime: None,
+                ctime: None,
+                is_symlink: false,
+                symlink_target: None,
+                is_inaccessible: false,
+            },
+        ];
+        let mut catalog = runtime.catalog.lock().unwrap();
+        let generation = catalog
+            .begin_snapshot_generation(&backend_id.0, &root_stable_id.0)
+            .expect("begin exact SFTP parent snapshot");
+        catalog
+            .append_snapshot_entries(
+                &backend_id.0,
+                &root_stable_id.0,
+                generation,
+                &snapshot_entries,
+            )
+            .expect("write exact SFTP parent snapshot");
+        catalog
+            .complete_snapshot_generation(&backend_id.0, &root_stable_id.0, generation)
+            .expect("complete exact SFTP parent snapshot");
+        drop(catalog);
 
         let apply = |job, name: &str, stable_id: &str, destination: &Path, is_move| {
             Arc::clone(&runtime).apply_pending_item(
@@ -2984,6 +3085,24 @@ pub(crate) mod tests {
             .await
             .expect("copy does not require source deletion");
         assert_eq!(std::fs::read(&file).unwrap(), READ_ONLY_BYTES);
+
+        let tree = temp.path().join("tree-copy");
+        apply(4, "", "sftp-root", &tree, false)
+            .await
+            .expect("known SFTP directory trees copy out recursively");
+        assert_eq!(
+            std::fs::read(tree.join("source.bin")).unwrap(),
+            READ_ONLY_BYTES
+        );
+        assert_eq!(
+            std::fs::read(tree.join("source-folder/nested.bin")).unwrap(),
+            READ_ONLY_BYTES
+        );
+        assert_eq!(
+            adapter.read_calls.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "copy-out reads known files while refused Moves do not"
+        );
     }
 
     struct PinnedTestRevision;

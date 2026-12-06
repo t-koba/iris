@@ -78,7 +78,10 @@ fn view_pane_breadcrumb_bar(state: &AppState, pane_idx: usize) -> Element<'_, Me
             .style(button::text)
     } else {
         button(theme::icon("\u{E598}").size(14))
-            .on_press(SidebarMessage::AddCurrentPathToFavorites.into())
+            .on_press_maybe(
+                (!crate::runtime::is_sftp_display_path(&pane.current_path))
+                    .then_some(SidebarMessage::AddCurrentPathToFavorites.into()),
+            )
             .padding([2, 4])
             .style(button::text)
     };

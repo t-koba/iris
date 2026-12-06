@@ -1,16 +1,17 @@
-//! System section (places, volumes) and user groups. User groups can be renamed, collapsed
+//! System section (places, volumes, connections) and user groups. User groups can be renamed, collapsed
 //! and reordered by drag and drop; the running jobs are listed at the bottom.
 
 use crate::format::truncate_with_ellipsis;
 use crate::i18n::{tr, tr_with};
 use crate::messages::{
-    ConnectionMessage, JobMessage, Message, PaneMessage, SettingsMessage, SidebarMessage,
+    ConnectionMessage, JobMessage, Message, PaneMessage, SettingsMessage, SftpMessage,
+    SidebarMessage,
 };
 use crate::state::JobDisplayInfo;
 use crate::state::{AppState, SidebarDropTarget};
 use crate::views::theme;
 use iced::widget::{
-    button, container, mouse_area, scrollable, space, text, text_input, Column, Row,
+    button, container, mouse_area, scrollable, space, text, text_input, tooltip, Column, Row,
 };
 use iced::{Color, Element, Length};
 use iris_core_domain::types::transfer::JobState;
@@ -91,6 +92,9 @@ pub fn view_sidebar(state: &AppState) -> Element<'_, Message> {
         }
     }
 
+    if let Some(group) = saved_sftp_group(state, muted) {
+        content = content.push(group);
+    }
     content = content.push(iced::widget::Space::new().height(theme::SECTION_SPACING));
 
     let user_groups: Vec<(usize, &crate::state::SidebarGroup)> = state
@@ -369,6 +373,58 @@ pub fn view_sidebar(state: &AppState) -> Element<'_, Message> {
     .into()
 }
 
+fn saved_sftp_group(state: &AppState, muted: Color) -> Option<Column<'_, Message>> {
+    if state.saved_sftp_locations.is_empty() {
+        return None;
+    }
+    let mut group = Column::new()
+        .spacing(2)
+        .push(container(text(tr("sidebar-group-sftp")).size(11).color(muted)).padding([2, 12]));
+    for location in &state.saved_sftp_locations {
+        let name = location.display_name();
+        let open = button(text(truncate_with_ellipsis(&name, 24)).size(13))
+            .on_press_maybe(
+                state
+                    .can_open_saved_sftp()
+                    .then(|| SftpMessage::Open(location.id.clone()).into()),
+            )
+            .width(Length::Fill)
+            .height(Length::Fixed(theme::SIDEBAR_ROW_HEIGHT))
+            .padding([6, 10])
+            .style(button::text);
+        group = group.push(tooltip(
+            open,
+            container(text(name).size(11))
+                .padding([4, 8])
+                .style(theme::tooltip_style),
+            tooltip::Position::Right,
+        ));
+        if let Some(pending) = state
+            .pending_sftp_open
+            .as_ref()
+            .filter(|pending| pending.id == location.id)
+        {
+            let progress = Row::new()
+                .align_y(iced::Alignment::Center)
+                .spacing(4)
+                .push(
+                    text(tr("connections-sftp-opening"))
+                        .size(11)
+                        .color(muted)
+                        .width(Length::Fill),
+                )
+                .push(
+                    button(text(tr("common-cancel")).size(11))
+                        .on_press(SftpMessage::CancelOpen(pending.generation.clone()).into())
+                        .padding([2, 4])
+                        .style(button::secondary),
+                );
+            group = group.push(container(progress).padding([2, 10]));
+        }
+    }
+    Some(group)
+}
+
 fn view_sidebar_jobs(state: &AppState) -> Element<'_, Message> {
     let muted = theme::muted_color(&crate::app::theme(state));
 
@@ -619,5 +675,38 @@ fn user_item_row<'a>(
                 item: item_idx,
             })
             .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::PendingSftpOpen;
+    use crate::test_support::saved_sftp_location;
+    use iced::advanced::Widget;
+
+    #[test]
+    fn saved_sftp_sidebar_renders_only_saved_locations_and_pending_status() {
+        let mut state = AppState::default();
+        assert!(saved_sftp_group(&state, Color::BLACK).is_none());
+        state.layout_restored = true;
+        state.saved_sftp_locations =
+            vec![saved_sftp_location("first"), saved_sftp_location("second")];
+        let count = |state: &AppState| {
+            saved_sftp_group(state, Color::BLACK)
+                .unwrap()
+                .children()
+                .len()
+        };
+        assert_eq!(count(&state), 3, "header and two saved locations");
+        state.pending_sftp_open = Some(PendingSftpOpen {
+            id: "second".into(),
+            pane: 0,
+            generation: Default::default(),
+        });
+        assert_eq!(count(&state), 4, "one additional progress/cancel row");
+        let _ = view_sidebar(&state);
+        state.saved_sftp_locations.clear();
+        assert!(saved_sftp_group(&state, Color::BLACK).is_none());
     }
 }
