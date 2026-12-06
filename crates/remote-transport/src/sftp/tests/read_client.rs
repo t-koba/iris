@@ -1,0 +1,368 @@
+use super::*;
+use tokio::sync::{mpsc, Notify};
+
+const CONTENT: &[u8] = b"0123456789";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Request {
+    OpenDir,
+    ReadDir,
+    Read(u64, u32),
+    Close(String),
+}
+
+struct ReadServer {
+    requests: mpsc::UnboundedSender<Request>,
+    pause: Option<Request>,
+    resume: Arc<Notify>,
+    handles: HashMap<String, Option<usize>>,
+    next_handle: usize,
+}
+
+impl ReadServer {
+    async fn record(&mut self, request: Request) {
+        let pause = self.pause.as_ref() == Some(&request);
+        self.requests.send(request).unwrap();
+        if pause {
+            self.pause = None;
+            self.resume.notified().await;
+        }
+    }
+
+    fn allocate(&mut self, id: u32, page: Option<usize>) -> Handle {
+        self.next_handle += 1;
+        let handle = format!("opaque-{}", self.next_handle);
+        self.handles.insert(handle.clone(), page);
+        Handle { id, handle }
+    }
+}
+
+fn attributes(name: &str) -> FileAttributes {
+    let mut attrs = FileAttributes::empty();
+    if name == "link" {
+        attrs.permissions = Some(0o120777);
+    } else {
+        attrs.permissions = Some(0o100644);
+        attrs.size = Some(CONTENT.len() as u64);
+    }
+    attrs
+}
+
+impl russh_sftp::server::Handler for ReadServer {
+    type Error = StatusReply;
+
+    fn unimplemented(&self) -> Self::Error {
+        StatusCode::OpUnsupported.into()
+    }
+
+    async fn init(
+        &mut self,
+        version: u32,
+        _: HashMap<String, String>,
+    ) -> Result<Version, Self::Error> {
+        assert_eq!(version, VERSION);
+        Ok(Version::new())
+    }
+
+    async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
+        assert_eq!(path, ".");
+        Ok(Name {
+            id,
+            files: vec![File::new("/root", FileAttributes::empty())],
+        })
+    }
+
+    async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+        assert_eq!(path, "/root/link");
+        Ok(Attrs {
+            id,
+            attrs: attributes("target"),
+        })
+    }
+
+    async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+        if path == "/root/link" {
+            Ok(Attrs {
+                id,
+                attrs: attributes("link"),
+            })
+        } else {
+            Err(StatusCode::NoSuchFile.into())
+        }
+    }
+
+    async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+        assert_eq!(path, "/root");
+        let handle = self.allocate(id, Some(0));
+        self.record(Request::OpenDir).await;
+        Ok(handle)
+    }
+
+    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+        self.record(Request::ReadDir).await;
+        let page = self.handles.get_mut(&handle).unwrap().as_mut().unwrap();
+        let names: &[&str] = match *page {
+            0 => &[".", ".."],
+            1 => &["a", "link", ".hidden"],
+            2 => &["z"],
+            _ => return Err(StatusCode::Eof.into()),
+        };
+        *page += 1;
+        Ok(Name {
+            id,
+            files: names
+                .iter()
+                .map(|name| File::new(*name, attributes(name)))
+                .collect(),
+        })
+    }
+
+    async fn open(
+        &mut self,
+        id: u32,
+        filename: String,
+        flags: OpenFlags,
+        _: FileAttributes,
+    ) -> Result<Handle, Self::Error> {
+        assert_eq!(filename, "/root/a");
+        assert_eq!(flags.bits(), OpenFlags::READ.bits());
+        Ok(self.allocate(id, None))
+    }
+
+    async fn read(
+        &mut self,
+        id: u32,
+        handle: String,
+        offset: u64,
+        len: u32,
+    ) -> Result<Data, Self::Error> {
+        assert_eq!(self.handles[&handle], None);
+        assert!((1..=SFTP_READ_CHUNK_BYTES as u32).contains(&len));
+        self.record(Request::Read(offset, len)).await;
+        if offset >= CONTENT.len() as u64 {
+            return Err(StatusCode::Eof.into());
+        }
+        let offset = offset as usize;
+        let end = CONTENT.len().min(offset + (len as usize).min(3));
+        Ok(Data {
+            id,
+            data: CONTENT[offset..end].to_vec(),
+        })
+    }
+
+    async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
+        assert!(
+            self.handles.remove(&handle).is_some(),
+            "duplicate or unknown CLOSE"
+        );
+        self.record(Request::Close(handle)).await;
+        Ok(memory_ok(id))
+    }
+}
+
+struct Wire {
+    requests: mpsc::UnboundedReceiver<Request>,
+    resume: Arc<Notify>,
+}
+
+impl Wire {
+    async fn next(&mut self) -> Request {
+        tokio::time::timeout(Duration::from_secs(5), self.requests.recv())
+            .await
+            .expect("missing SFTP request")
+            .expect("SFTP server stopped")
+    }
+
+    async fn closed(&mut self, id: usize) {
+        assert_eq!(self.next().await, Request::Close(format!("opaque-{id}")));
+    }
+}
+
+async fn connect(pause: Option<Request>) -> (SftpClient, Wire) {
+    let (client, server) = tokio::io::duplex(4096);
+    let (sender, requests) = mpsc::unbounded_channel();
+    let resume = Arc::new(Notify::new());
+    russh_sftp::server::run(
+        server,
+        ReadServer {
+            requests: sender,
+            pause,
+            resume: resume.clone(),
+            handles: Default::default(),
+            next_handle: 0,
+        },
+    )
+    .await;
+    (
+        SftpClient::init(client, None).await.unwrap(),
+        Wire { requests, resume },
+    )
+}
+
+#[test]
+fn connection_options_reject_invalid_fields_before_connecting() {
+    let mapping = mapping_with_auth(SshAuthKind::Agent);
+    let mut options = SftpConnectionOptions::from(&mapping);
+    assert!(options.validate().is_ok());
+
+    options.host.clear();
+    assert_eq!(options.validate().unwrap_err(), "SSH host is empty");
+    options.host = mapping.host.clone();
+    options.port = 0;
+    assert_eq!(
+        options.validate().unwrap_err(),
+        "SSH port must be at least 1"
+    );
+
+    options.port = mapping.ssh_port;
+    options.auth = SshAuthKind::IdentityFile;
+    options.identity_file.clear();
+    assert_eq!(
+        options.validate().unwrap_err(),
+        "SSH identity file must be an absolute path"
+    );
+    options.identity_file = "relative/key".into();
+    assert_eq!(
+        options.validate().unwrap_err(),
+        "SSH identity file must be an absolute path"
+    );
+
+    options.auth = SshAuthKind::Password;
+    options.password.clear();
+    assert_eq!(options.validate().unwrap_err(), "SSH password is empty");
+}
+
+#[tokio::test]
+async fn pages_are_bounded_and_lazy_and_keep_link_attributes() {
+    let (client, mut wire) = connect(None).await;
+    assert_eq!(client.canonicalize(".").await.unwrap(), "/root");
+    let mut dir = client.open_dir("/root").await.unwrap();
+    assert_eq!(wire.next().await, Request::OpenDir);
+    assert!(wire.requests.try_recv().is_err());
+
+    let limit = NonZeroUsize::new(2).unwrap();
+    let page = dir.next_page(limit).await.unwrap().unwrap();
+    assert_eq!(
+        page.iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "link"]
+    );
+    assert!(page[1].metadata.is_symlink());
+    assert_eq!(wire.next().await, Request::ReadDir); // dot-only packet
+    assert_eq!(wire.next().await, Request::ReadDir);
+    assert!(wire.requests.try_recv().is_err());
+
+    assert_eq!(
+        dir.next_page(limit).await.unwrap().unwrap()[0].name,
+        ".hidden"
+    );
+    assert!(wire.requests.try_recv().is_err()); // drain buffered packet before requesting another
+    assert_eq!(dir.next_page(limit).await.unwrap().unwrap()[0].name, "z");
+    assert_eq!(wire.next().await, Request::ReadDir);
+    assert!(dir.next_page(limit).await.unwrap().is_none());
+    assert_eq!(wire.next().await, Request::ReadDir); // EOF
+    wire.closed(1).await;
+    assert!(dir.next_page(limit).await.unwrap().is_none());
+    dir.close().await.unwrap();
+
+    assert!(client.stat("/root/link").await.unwrap().is_regular());
+    assert!(client.lstat("/root/link").await.unwrap().is_symlink());
+    assert!(matches!(client.lstat("/root/missing").await,
+        Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile));
+    let dir = client.open_dir("/root").await.unwrap();
+    assert_eq!(wire.next().await, Request::OpenDir);
+    dir.close().await.unwrap();
+    wire.closed(2).await;
+}
+
+#[tokio::test]
+async fn dropped_open_closes_late_handle() {
+    let (client, mut wire) = connect(Some(Request::OpenDir)).await;
+    let mut opening = Box::pin(client.open_dir("/root"));
+    tokio::select! {
+        _ = &mut opening => panic!("OPENDIR replied while paused"),
+        request = wire.next() => assert_eq!(request, Request::OpenDir),
+    }
+    drop(opening);
+    drop(client);
+    wire.resume.notify_one();
+    wire.closed(1).await;
+}
+
+#[tokio::test]
+async fn canceled_page_can_resume_and_dropped_cursor_closes() {
+    let (client, mut wire) = connect(Some(Request::ReadDir)).await;
+    let mut dir = client.open_dir("/root").await.unwrap();
+    drop(client);
+    assert_eq!(wire.next().await, Request::OpenDir);
+    let limit = NonZeroUsize::new(1).unwrap();
+    let mut paging = Box::pin(dir.next_page(limit));
+    tokio::select! {
+        _ = &mut paging => panic!("READDIR replied while paused"),
+        request = wire.next() => assert_eq!(request, Request::ReadDir),
+    }
+    drop(paging);
+    wire.resume.notify_one();
+    let page = dir.next_page(limit).await.unwrap().unwrap();
+    assert_eq!(page[0].name, "a");
+    assert_eq!(wire.next().await, Request::ReadDir); // only one more request
+    drop(dir);
+    wire.closed(1).await;
+}
+
+#[tokio::test]
+async fn read_covers_short_range_and_eof_without_overreading() {
+    let (client, mut wire) = connect(None).await;
+    let mut buffer = vec![0; 2 * SFTP_READ_CHUNK_BYTES];
+    let mut reader = client.open_read("/root/a", 2, Some(5)).await.unwrap();
+    assert_eq!(reader.read(&mut buffer).await.unwrap(), 3);
+    assert_eq!(&buffer[..3], b"234");
+    assert_eq!(wire.next().await, Request::Read(2, 5));
+    assert_eq!(reader.read(&mut buffer).await.unwrap(), 2);
+    assert_eq!(&buffer[..2], b"56");
+    assert_eq!(wire.next().await, Request::Read(5, 2));
+    assert_eq!(reader.read(&mut buffer).await.unwrap(), 0);
+    wire.closed(1).await;
+    drop(reader);
+
+    let mut reader = client
+        .open_read("/root/a", 8, Some(buffer.len() as u64))
+        .await
+        .unwrap();
+    assert_eq!(reader.read(&mut buffer).await.unwrap(), 2);
+    assert_eq!(&buffer[..2], b"89");
+    assert_eq!(
+        wire.next().await,
+        Request::Read(8, SFTP_READ_CHUNK_BYTES as u32)
+    );
+    assert_eq!(reader.read(&mut buffer).await.unwrap(), 0);
+    assert_eq!(
+        wire.next().await,
+        Request::Read(10, SFTP_READ_CHUNK_BYTES as u32)
+    );
+    wire.closed(2).await;
+}
+
+#[tokio::test]
+async fn canceled_read_can_resume_with_a_smaller_buffer() {
+    let (client, mut wire) = connect(Some(Request::Read(0, SFTP_READ_CHUNK_BYTES as u32))).await;
+    let mut reader = client.open_read("/root/a", 0, None).await.unwrap();
+    let mut buffer = [0; 8];
+    let mut reading = Box::pin(reader.read(&mut buffer));
+    tokio::select! {
+        _ = &mut reading => panic!("READ replied while paused"),
+        request = wire.next() => assert_eq!(
+            request,
+            Request::Read(0, SFTP_READ_CHUNK_BYTES as u32)
+        ),
+    }
+    drop(reading);
+    wire.resume.notify_one();
+    assert_eq!(reader.read(&mut buffer[..1]).await.unwrap(), 1);
+    assert_eq!(buffer[0], b'0');
+    assert_eq!(reader.read(&mut buffer).await.unwrap(), 2);
+    assert_eq!(&buffer[..2], b"12");
+    drop(reader);
+    wire.closed(1).await;
+}

@@ -1,4 +1,4 @@
-//! Remote transfer mappings: a user-editable table linking SMB/NFS mount points to SSH hosts.
+//! Read-only SFTP access and transfer mappings linking SMB/NFS mount points to SSH hosts.
 //!
 //! Copying through a mount is much slower than SFTP / rsync over SSH to the same server.
 //! Auto-detection from the OS mount table only seeds suggestions; the user-edited table is the
@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 mod sftp;
 
 pub use sftp::{
-    execute_sftp_plan, SftpConnectionOptions, SftpTransferDirection, SftpTransferEntry,
-    SftpTransferPlan, DEFAULT_SFTP_PIPELINE_DEPTH, MAX_SFTP_PIPELINE_DEPTH,
+    execute_sftp_plan, SftpClient, SftpConnectionOptions, SftpDirCursor, SftpDirEntry, SftpError,
+    SftpMetadata, SftpStatusCode, SftpTransferDirection, SftpTransferEntry, SftpTransferPlan,
+    DEFAULT_SFTP_PIPELINE_DEPTH, MAX_SFTP_PIPELINE_DEPTH,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
