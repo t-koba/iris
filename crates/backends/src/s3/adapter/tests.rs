@@ -1975,7 +1975,9 @@ async fn streamed_copy_aborts_on_length_mismatch_or_nonretryable_conflict() {
             start_upload(1),
             uploaded_part("token"),
         ]);
-        responses.extend(status.map(|status| response(status, "")));
+        responses.extend(
+            status.map(|status| response(status, "<Error><Code>PreconditionFailed</Code></Error>")),
+        );
         responses.push(response(204, ""));
         let count = responses.len();
         let (s3, http, source) = streamed_copy_adapter(responses);
@@ -2021,7 +2023,14 @@ async fn streamed_copy_retries_completion_conflicts_with_a_fresh_get() {
             tagging(None, ""),
             start_upload(1),
             uploaded_part("old-token"),
-            response(status, ""),
+            response(
+                status,
+                if status == 409 {
+                    "<Error><Code>ConditionalRequestConflict</Code></Error>"
+                } else {
+                    "<Error><Code>PreconditionFailed</Code></Error>"
+                },
+            ),
             response(204, ""), // Abort the first upload before resolving again.
             response(404, ""), // Destination check for the retry.
             Ok(copy_get("new", Some("3"))),
@@ -2421,7 +2430,7 @@ impl CopyControl for TestCopyControl {
     }
 }
 
-fn assert_copy_cancelled(result: Result<OperationTicket, BackendError>) {
+fn assert_copy_cancelled<T: std::fmt::Debug>(result: Result<T, BackendError>) {
     let Err(BackendError::Internal(error)) = result else {
         panic!("expected cancellation, got {result:?}");
     };
@@ -2466,6 +2475,207 @@ async fn cancel_pinned_copy_during(
 }
 
 #[tokio::test]
+async fn ordinary_copyobject_does_not_retry_an_ambiguous_outcome() {
+    let (mut adapter, http, source) = streamed_copy_adapter(vec![
+        sized_head(None, 3),
+        Err(ConnectorError::timeout(
+            "synthetic CopyObject timeout".into(),
+        )),
+    ]);
+    let client = adapter.client.take().unwrap();
+    adapter
+        .client
+        .set(S3Client::from_conf(
+            client
+                .config()
+                .to_builder()
+                .retry_config(aws_sdk_s3::config::retry::RetryConfig::standard())
+                .build(),
+        ))
+        .unwrap();
+
+    assert!(
+        copy_to_target(&adapter, &source, ConflictResolution::Overwrite)
+            .await
+            .is_err()
+    );
+    let requests = http.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2); // Source HEAD and one CopyObject only.
+    assert!(requests[1].1.contains("x-id=CopyObject"));
+}
+
+#[tokio::test]
+async fn ordinary_copyobject_cancellation_awaits_issued_request() {
+    let (adapter, http, source) =
+        streamed_copy_adapter(vec![sized_head(None, 3), copy_with_source_version(None)]);
+    let (started_tx, started) = oneshot::channel();
+    let (resume, resume_rx) = oneshot::channel();
+    *http.gate.lock().unwrap() = Some((1, started_tx, resume_rx));
+    let control = TestCopyControl::default();
+    let dst = object(COPY_DST);
+    let mut copy = std::pin::pin!(adapter.copy_with_control(
+        &source,
+        &dst,
+        CopyOptions {
+            on_conflict: ConflictResolution::Overwrite,
+        },
+        Some(&control),
+    ));
+    let timeout = std::time::Duration::from_secs(5);
+    tokio::select! {
+        result = &mut copy => panic!("copy returned before gated CopyObject: {result:?}"),
+        ready = tokio::time::timeout(timeout, started) => ready.unwrap().unwrap(),
+    }
+    control.0.store(true, Ordering::Relaxed);
+    assert!(futures_util::poll!(&mut copy).is_pending());
+    resume.send(()).expect("issued CopyObject must settle");
+    tokio::time::timeout(timeout, copy).await.unwrap().unwrap();
+    let requests = http.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].1.contains("x-id=CopyObject"));
+}
+
+#[tokio::test]
+async fn ordinary_copy_cancelled_during_head_does_not_issue_copy_object() {
+    let (adapter, http, source) = streamed_copy_adapter(vec![sized_head(None, 3)]);
+    let (started_tx, started) = oneshot::channel();
+    let (resume, resume_rx) = oneshot::channel();
+    *http.gate.lock().unwrap() = Some((0, started_tx, resume_rx));
+    let control = TestCopyControl::default();
+    let dst = object(COPY_DST);
+    let mut copy = std::pin::pin!(adapter.copy_with_control(
+        &source,
+        &dst,
+        CopyOptions {
+            on_conflict: ConflictResolution::Overwrite,
+        },
+        Some(&control),
+    ));
+    let timeout = std::time::Duration::from_secs(5);
+    tokio::select! {
+        result = &mut copy => panic!("copy returned before gated HEAD: {result:?}"),
+        ready = tokio::time::timeout(timeout, started) => ready.unwrap().unwrap(),
+    }
+    control.0.store(true, Ordering::Relaxed);
+    resume.send(()).expect("issued HEAD must settle");
+    assert_copy_cancelled(tokio::time::timeout(timeout, copy).await.unwrap());
+    assert_eq!(http.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn streamed_copy_cancelled_during_part_aborts_without_later_parts_or_completion() {
+    let source_body = vec![b'a'; MULTIPART_CHUNK_BYTES + 1];
+    let size = source_body.len() as u64;
+    let size_header = size.to_string();
+    let (adapter, http) = adapter(vec![
+        Ok(copy_get(source_body, Some(&size_header))),
+        tagging(None, ""),
+        start_upload(1),
+        uploaded_part("part-one"),
+        response(204, ""),
+    ]);
+    let (started_tx, started) = oneshot::channel();
+    let (resume, resume_rx) = oneshot::channel();
+    *http.gate.lock().unwrap() = Some((3, started_tx, resume_rx));
+    let control = TestCopyControl::default();
+    let mut copy = std::pin::pin!(adapter.copy_streamed_multipart(
+        "source.txt",
+        size,
+        COPY_DST,
+        COPY_DST.to_owned(),
+        &ConflictResolution::Overwrite,
+        Some(&control),
+    ));
+    let timeout = std::time::Duration::from_secs(5);
+    tokio::select! {
+        result = &mut copy => panic!("copy returned before gated UploadPart: {result:?}"),
+        ready = tokio::time::timeout(timeout, started) => ready.unwrap().unwrap(),
+    }
+    control.0.store(true, Ordering::Relaxed);
+    resume.send(()).expect("issued part must settle");
+    assert_copy_cancelled(tokio::time::timeout(timeout, copy).await.unwrap());
+
+    let requests = http.requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    assert_eq!(requests[3].0, "PUT");
+    assert!(requests[3].1.contains("partNumber=1"));
+    assert_eq!(http.bodies.lock().unwrap()[3].0, MULTIPART_CHUNK_BYTES);
+    assert!(requests[4].0 == "DELETE" && requests[4].1.contains("AbortMultipartUpload"));
+    assert!(http.completion_bodies.lock().unwrap().is_empty());
+    assert_eq!(http.copy_sources.lock().unwrap().len(), 0);
+    assert!(http.responses.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn streamed_copy_completion_waits_for_success_or_unknown_outcome_without_abort() {
+    for (completion, expect_success) in [
+        (completed_upload(), true),
+        (
+            Err(ConnectorError::timeout(
+                "synthetic completion timeout".into(),
+            )),
+            false,
+        ),
+        (response(409, ""), false), // A bare conflict is not definitive.
+    ] {
+        let (mut adapter, http) = adapter(vec![
+            Ok(copy_get("abc", Some("3"))),
+            tagging(None, ""),
+            start_upload(1),
+            uploaded_part("part-one"),
+            completion,
+        ]);
+        let client = adapter.client.take().unwrap();
+        adapter
+            .client
+            .set(S3Client::from_conf(
+                client
+                    .config()
+                    .to_builder()
+                    .retry_config(aws_sdk_s3::config::retry::RetryConfig::standard())
+                    .build(),
+            ))
+            .unwrap();
+        let completion_index = 4;
+        let (started_tx, started) = oneshot::channel();
+        let (resume, resume_rx) = oneshot::channel();
+        *http.gate.lock().unwrap() = Some((completion_index, started_tx, resume_rx));
+        let control = TestCopyControl::default();
+        let mut copy = std::pin::pin!(adapter.copy_streamed_multipart(
+            "source.txt",
+            3,
+            COPY_DST,
+            COPY_DST.to_owned(),
+            &ConflictResolution::Overwrite,
+            Some(&control),
+        ));
+        let timeout = std::time::Duration::from_secs(5);
+        tokio::select! {
+            result = &mut copy => panic!("copy returned before gated completion: {result:?}"),
+            ready = tokio::time::timeout(timeout, started) => ready.unwrap().unwrap(),
+        }
+        control.0.store(true, Ordering::Relaxed);
+        resume.send(()).expect("issued completion must settle");
+        let result = tokio::time::timeout(timeout, copy).await.unwrap();
+        if expect_success {
+            result.unwrap();
+        } else {
+            assert!(matches!(
+                result,
+                Err(BackendError::Network(detail))
+                    if detail.message.contains("completion outcome is unknown")
+            ));
+        }
+        let requests = http.requests.lock().unwrap();
+        assert_eq!(requests.len(), completion_index + 1);
+        assert_eq!(http.completion_bodies.lock().unwrap().len(), 1);
+        assert!(!requests
+            .iter()
+            .any(|(method, uri)| method == "DELETE" && uri.contains("AbortMultipartUpload")));
+    }
+}
+
+#[tokio::test]
 async fn pinned_copy_cancelled_before_create_does_not_start_upload() {
     let (adapter, http, source) = pinned_copy_adapter(vec![sized_head(
         Some(COPY_VERSION),
@@ -2485,7 +2695,7 @@ async fn pinned_copy_cancelled_before_create_does_not_start_upload() {
             )
             .await,
     );
-    assert_eq!(http.requests.lock().unwrap().len(), 2); // Only source HEADs.
+    assert_eq!(http.requests.lock().unwrap().len(), 1); // Only the source pin HEAD.
 }
 
 #[tokio::test]

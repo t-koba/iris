@@ -188,7 +188,7 @@ impl S3Adapter {
                     .copy_pinned_parts(&upload, &copy_source, version, size, control)
                     .await?;
                 check_copy_cancelled(control)?;
-                self.complete_pinned_copy(&mut upload, parts, on_conflict)
+                self.complete_multipart_copy(&mut upload, parts, on_conflict)
                     .await
             }
             .await;
@@ -226,12 +226,15 @@ impl S3Adapter {
         requested_key: &str,
         mut key: String,
         on_conflict: &ConflictResolution,
+        control: Option<&dyn CopyControl>,
     ) -> Result<(), BackendError> {
+        check_copy_cancelled(control)?;
         self.require_conditional_writes(on_conflict)?;
         check_single_get_copy_size(head_size)?;
         let client = self.client().await?;
 
         for retry in 0..=CONDITIONAL_WRITE_RETRIES {
+            check_copy_cancelled(control)?;
             // Each attempt streams one complete response. A destination conflict
             // starts a new GET; partial streams are never resumed or mixed.
             let source = client
@@ -243,6 +246,7 @@ impl S3Adapter {
                 .send()
                 .await
                 .map_err(|error| self.network_error("get_object", error))?;
+            check_copy_cancelled(control)?;
             let size = source
                 .content_length()
                 .and_then(|length| u64::try_from(length).ok())
@@ -276,6 +280,7 @@ impl S3Adapter {
                 .send()
                 .await
                 .map_err(|error| self.network_error("get_object_tagging", error))?;
+            check_copy_cancelled(control)?;
             if version
                 != tags
                     .version_id()
@@ -300,14 +305,17 @@ impl S3Adapter {
                 .set_website_redirect_location(source.website_redirect_location)
                 .set_expires(expires)
                 .set_tagging(copy_tagging(tags.tag_set()));
+            check_copy_cancelled(control)?;
             let mut upload = self.start_copy_upload(client, &key, create).await?;
             let parts_result: Result<Vec<CompletedPart>, BackendError> = async {
+                check_copy_cancelled(control)?;
                 let part_size = streamed_copy_part_size(size);
                 let count = size.div_ceil(part_size).max(1) as i32;
                 let mut reader = source.body.into_async_read();
                 let mut parts = Vec::with_capacity(count as usize);
                 let mut remaining = size;
                 for number in 1..=count {
+                    check_copy_cancelled(control)?;
                     let length = remaining.min(part_size);
                     let (body, mut returned) = copy_part_body(reader, length);
                     let response = client
@@ -328,6 +336,7 @@ impl S3Adapter {
                         .send()
                         .await
                         .map_err(|error| self.network_error("upload_part", error))?;
+                    check_copy_cancelled(control)?;
                     reader = returned.try_recv().map_err(|_| {
                         self.network_error(
                             "upload_part",
@@ -356,12 +365,17 @@ impl S3Adapter {
                         self.network_error("get_object", "source body exceeds its content length")
                     );
                 }
+                check_copy_cancelled(control)?;
                 Ok(parts)
             }
             .await;
             let result = match parts_result {
                 Ok(parts) => {
-                    self.complete_multipart_upload_attempt(&key, &upload.id, parts, on_conflict)
+                    if let Err(error) = check_copy_cancelled(control) {
+                        upload.abort().await;
+                        return Err(error);
+                    }
+                    self.complete_multipart_copy(&mut upload, parts, on_conflict)
                         .await
                 }
                 Err(error) => Err(MultipartFailure::from(error)),
@@ -372,7 +386,11 @@ impl S3Adapter {
                     return Ok(());
                 }
                 Err(failure) => {
+                    if upload.id.is_empty() {
+                        return Err(*failure.error); // Completion outcome is ambiguous.
+                    }
                     upload.abort().await;
+                    check_copy_cancelled(control)?;
                     match self
                         .multipart_retry_key(
                             requested_key,
@@ -576,7 +594,7 @@ impl S3Adapter {
             .map_err(|failure| *failure.error)
     }
 
-    async fn complete_pinned_copy(
+    async fn complete_multipart_copy(
         &self,
         upload: &mut PendingCopyUpload,
         parts: Vec<CompletedPart>,
@@ -597,8 +615,8 @@ impl S3Adapter {
             .send()
             .await
         {
-            // A successfully parsed completion response is authoritative; the executor's
-            // strong verification, not an optional ETag, proves the copied content.
+            // A successfully parsed completion response is authoritative. Part ETags are
+            // opaque write tokens and are never treated as source-content proof.
             Ok(_) => return Ok(()),
             Err(error) => error,
         };
@@ -968,7 +986,7 @@ impl Intercept for CompleteTagSet {
     }
 }
 
-fn check_copy_cancelled(control: Option<&dyn CopyControl>) -> Result<(), BackendError> {
+pub(super) fn check_copy_cancelled(control: Option<&dyn CopyControl>) -> Result<(), BackendError> {
     control.map_or(Ok(()), CopyControl::check_cancelled)
 }
 

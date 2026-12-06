@@ -135,7 +135,7 @@ impl AppRuntime {
             Some(control),
         )
         .await
-        .map_err(relay_move_error)?;
+        .map_err(relay_transfer_error)?;
         let created = result
             .destination
             .filter(|object| {

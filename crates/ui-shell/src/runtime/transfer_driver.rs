@@ -1904,15 +1904,16 @@ impl AppRuntime {
                 CopyMethod::CloneCopy | CopyMethod::ServerSideCopy => {
                     src_resolved
                         .adapter
-                        .copy(
+                        .copy_with_control(
                             &src_ref,
                             &dst_ref,
                             CopyOptions {
                                 on_conflict: resolution,
                             },
+                            Some(control),
                         )
                         .await
-                        .map_err(|error| error.to_string())?;
+                        .map_err(relay_transfer_error)?;
                     return self
                         .finish_server_side_transfer(
                             (dst, &dst_ref),
@@ -1945,7 +1946,7 @@ impl AppRuntime {
                 },
             )
             .await
-            .map_err(relay_move_error)
+            .map_err(relay_transfer_error)
         } else {
             client_relay_copy(
                 src_resolved.adapter.as_ref(),
@@ -2719,6 +2720,106 @@ pub(crate) mod tests {
         assert!(!has_active_transfer(&job_id));
     }
 
+    #[tokio::test]
+    async fn ordinary_server_side_copy_cancellation_stops_after_delayed_part() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
+        let backend_id = BackendId("s3:synthetic-copy".into());
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let copy_state = Arc::new(SyntheticCopyState {
+            release_part: std::sync::Mutex::new(Some(release_rx)),
+            ..SyntheticCopyState::default()
+        });
+        let adapter = Arc::new(SyntheticSource {
+            can_server_side_copy: true,
+            copy_state: Some(Arc::clone(&copy_state)),
+            ..SyntheticSource::default()
+        });
+        let location = runtime.register_remote_backend(
+            backend_id.clone(),
+            "Synthetic S3 copy".into(),
+            StableId("root".into()),
+            VolumeKind::OtherNetwork,
+            adapter.clone(),
+        );
+        let source = ObjectRef {
+            context: None,
+            local_path_is_lossy: false,
+            key: ObjectKey {
+                backend_id,
+                stable_id: StableId("source.bin".into()),
+            },
+            parent_stable_id: None,
+            display_path: Path::new(&location.path)
+                .join("source.bin")
+                .to_string_lossy()
+                .into_owned(),
+        };
+        let destination_path = Path::new(&location.path)
+            .join("destination.bin")
+            .to_string_lossy()
+            .into_owned();
+        let job_id = JobId(9_100_060);
+        runtime
+            .job_manager
+            .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
+
+        let pending = tokio::spawn(Arc::clone(&runtime).apply_pending_item(
+            job_id.clone(),
+            0,
+            PendingFileItem {
+                source,
+                destination_path,
+                installed_path: None,
+                undoable: false,
+            },
+            false,
+            ConflictResolution::Overwrite,
+            0,
+        ));
+        tokio::time::timeout(
+            StdDuration::from_secs(10),
+            copy_state.part_started.notified(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            copy_state
+                .part_requests
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        runtime.cancel_job(&job_id);
+        release_tx.send(()).expect("delayed part must settle");
+        let failure = tokio::time::timeout(StdDuration::from_secs(10), pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .expect_err("canceled server copy must not complete");
+        assert!(matches!(
+            failure,
+            TransferFailure::Canceled(TransferWriteOutcome::MayHaveWritten)
+        ));
+        assert_eq!(
+            copy_state
+                .later_parts
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(
+            copy_state
+                .completions
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(
+            copy_state.aborts.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(adapter.deleted.lock().unwrap().is_empty());
+        runtime.cancel_job(&job_id);
+    }
+
     fn local_ref(path: &Path) -> ObjectRef {
         ObjectRef {
             context: None,
@@ -2735,6 +2836,16 @@ pub(crate) mod tests {
     const READ_ONLY_BYTES: &[u8] = b"\x00\xff\x80\x01";
 
     #[derive(Default)]
+    struct SyntheticCopyState {
+        part_started: tokio::sync::Notify,
+        release_part: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        part_requests: std::sync::atomic::AtomicUsize,
+        later_parts: std::sync::atomic::AtomicUsize,
+        completions: std::sync::atomic::AtomicUsize,
+        aborts: std::sync::atomic::AtomicUsize,
+    }
+
+    #[derive(Default)]
     struct SyntheticSource {
         deleted: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
         stat_calls: Arc<std::sync::atomic::AtomicUsize>,
@@ -2744,6 +2855,8 @@ pub(crate) mod tests {
         sftp_copy_tree: bool,
         can_permanently_delete: bool,
         can_pin_move_source: bool,
+        can_server_side_copy: bool,
+        copy_state: Option<Arc<SyntheticCopyState>>,
         has_version: std::sync::atomic::AtomicBool,
         pinned_reads: std::sync::atomic::AtomicUsize,
     }
@@ -2971,7 +3084,50 @@ pub(crate) mod tests {
             _: &ObjectRef,
             _: CopyOptions,
         ) -> Result<OperationTicket, BackendError> {
-            unreachable!("fixture does not support server-side copy")
+            unreachable!("server-side copy must receive the job control")
+        }
+
+        async fn copy_with_control(
+            &self,
+            _: &ObjectRef,
+            _: &ObjectRef,
+            _: CopyOptions,
+            control: Option<&dyn iris_core_domain::backend_adapter::CopyControl>,
+        ) -> Result<OperationTicket, BackendError> {
+            let state = self
+                .copy_state
+                .as_ref()
+                .expect("synthetic controlled copy state");
+            let control = control.expect("job copy control");
+            control.check_cancelled()?;
+            state
+                .part_requests
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            state.part_started.notify_one();
+            let release = state
+                .release_part
+                .lock()
+                .unwrap()
+                .take()
+                .expect("single delayed synthetic part");
+            let _ = release.await;
+            if let Err(error) = control.check_cancelled() {
+                state
+                    .aborts
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Err(error);
+            }
+            state
+                .later_parts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            control.check_cancelled()?;
+            state
+                .completions
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(OperationTicket {
+                id: TicketId(1),
+                kind: OperationKind::Copy,
+            })
         }
 
         async fn move_object(
@@ -3031,6 +3187,7 @@ pub(crate) mod tests {
             CapabilitySet {
                 can_permanently_delete: self.can_permanently_delete,
                 can_pin_move_source: self.can_pin_move_source,
+                can_server_side_copy: self.can_server_side_copy,
                 ..CapabilitySet::default()
             }
         }

@@ -26,7 +26,7 @@ use iris_core_domain::types::progress::ByteRange;
 use iris_core_domain::types::read_handle::ReadHandle;
 use iris_core_domain::types::session::BackendSession;
 use multipart::{
-    COPY_OBJECT_MAX_BYTES, MULTIPART_CHUNK_BYTES, SINGLE_GET_MAX_BYTES,
+    check_copy_cancelled, COPY_OBJECT_MAX_BYTES, MULTIPART_CHUNK_BYTES, SINGLE_GET_MAX_BYTES,
     SINGLE_PART_UPLOAD_MAX_BYTES,
 };
 use std::borrow::Cow;
@@ -968,12 +968,14 @@ impl BackendAdapter for S3Adapter {
         options: CopyOptions,
         control: Option<&dyn CopyControl>,
     ) -> Result<OperationTicket, BackendError> {
+        check_copy_cancelled(control)?;
         let src_key = self.object_key(src);
         let move_version = self.move_version(src, &src_key)?;
         let requested_dst_key = self.object_key(dst);
         let mut dst_key = self
             .resolve_write_key(requested_dst_key.clone(), &options.on_conflict)
             .await?;
+        check_copy_cancelled(control)?;
         let listed_small = src
             .context
             .as_ref()
@@ -1009,6 +1011,7 @@ impl BackendAdapter for S3Adapter {
                         &requested_dst_key,
                         dst_key,
                         &options.on_conflict,
+                        control,
                     )
                     .await?;
                 } else {
@@ -1042,6 +1045,7 @@ impl BackendAdapter for S3Adapter {
         };
         let conditional = !matches!(options.on_conflict, ConflictResolution::Overwrite);
         for retry in 0..=CONDITIONAL_WRITE_RETRIES {
+            check_copy_cancelled(control)?;
             let error = match self
                 .client()
                 .await?
@@ -1050,6 +1054,11 @@ impl BackendAdapter for S3Adapter {
                 .copy_source(&copy_source)
                 .key(&dst_key)
                 .set_if_none_match(conditional.then(|| "*".into()))
+                .customize()
+                .config_override(
+                    aws_sdk_s3::config::Builder::new()
+                        .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled()),
+                )
                 .send()
                 .await
             {
@@ -1070,6 +1079,7 @@ impl BackendAdapter for S3Adapter {
                 && matches!(options.on_conflict, ConflictResolution::Rename)
                 && retry < CONDITIONAL_WRITE_RETRIES
             {
+                check_copy_cancelled(control)?;
                 dst_key = self
                     .resolve_write_key_excluding(
                         requested_dst_key.clone(),

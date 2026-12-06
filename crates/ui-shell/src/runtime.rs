@@ -550,9 +550,9 @@ async fn verify_before_move_delete<T>(
     Ok(verified)
 }
 
-fn relay_move_error(error: BackendError) -> String {
+fn relay_transfer_error(error: BackendError) -> String {
     // BackendError's Display prefixes Internal errors, while the job driver recognizes
-    // this bare cancellation marker. Normalize only the copy path's exact representation.
+    // this bare cancellation marker. Normalize only the adapter's exact representation.
     if let BackendError::Internal(inner) = &error {
         if inner.downcast_ref::<std::io::Error>().is_some_and(|error| {
             error.kind() == std::io::ErrorKind::Interrupted
@@ -1041,7 +1041,7 @@ mod move_cancellation_tests {
     use super::*;
 
     #[test]
-    fn relay_move_cancellation_maps_to_driver_marker_only() {
+    fn relay_transfer_cancellation_maps_to_driver_marker_only() {
         for (kind, message, expected) in [
             (
                 std::io::ErrorKind::Interrupted,
@@ -1060,7 +1060,7 @@ mod move_cancellation_tests {
             ),
         ] {
             let error = BackendError::Internal(Box::new(std::io::Error::new(kind, message)));
-            assert_eq!(relay_move_error(error), expected);
+            assert_eq!(relay_transfer_error(error), expected);
         }
     }
 
