@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 mod sftp;
 
 pub use sftp::{
-    execute_sftp_plan, SftpTransferDirection, SftpTransferEntry, SftpTransferPlan,
-    DEFAULT_SFTP_PIPELINE_DEPTH, MAX_SFTP_PIPELINE_DEPTH,
+    execute_sftp_plan, SftpConnectionOptions, SftpTransferDirection, SftpTransferEntry,
+    SftpTransferPlan, DEFAULT_SFTP_PIPELINE_DEPTH, MAX_SFTP_PIPELINE_DEPTH,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -164,7 +164,7 @@ impl std::fmt::Display for RemoteTransportValidationError {
 impl std::error::Error for RemoteTransportValidationError {}
 
 /// Maps a local mount path to a remote SSH / rsync target.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RemoteTransportMapping {
     /// Stable id used by the UI to edit or delete the mapping.
     pub id: String,
@@ -188,6 +188,19 @@ pub struct RemoteTransportMapping {
     pub auto_detected: bool,
     /// Free-form note, e.g. the NAS model.
     pub notes: String,
+}
+
+impl std::fmt::Debug for RemoteTransportMapping {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteTransportMapping")
+            .field("ssh_port", &self.ssh_port)
+            .field("transport", &self.transport)
+            .field("auth", &self.auth)
+            .field("ssh_password", &"[redacted]")
+            .field("enabled", &self.enabled)
+            .field("auto_detected", &self.auto_detected)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RemoteTransportMapping {

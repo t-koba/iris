@@ -29,6 +29,58 @@ const DEFAULT_KEY_CANDIDATES: [&str; 2] = ["id_ed25519", "id_ecdsa"];
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 type SshHandle = client::Handle<KnownHostsHandler>;
 
+/// SSH connection settings for SFTP, independent of a local mount or remote base path.
+#[derive(Clone)]
+pub struct SftpConnectionOptions {
+    pub host: String,
+    pub port: u16,
+    /// Login name. Empty or whitespace-only uses `USER`, then `USERNAME`.
+    pub username: String,
+    pub auth: SshAuthKind,
+    /// Path to the private key for `IdentityFile` authentication.
+    pub identity_file: String,
+    /// Password for `Password` authentication, or key passphrase for `IdentityFile`.
+    pub password: String,
+}
+
+impl From<&RemoteTransportMapping> for SftpConnectionOptions {
+    fn from(mapping: &RemoteTransportMapping) -> Self {
+        Self {
+            host: mapping.host.clone(),
+            port: mapping.ssh_port,
+            username: if mapping.ssh_username.trim().is_empty() {
+                String::new()
+            } else {
+                mapping.ssh_username.clone()
+            },
+            auth: mapping.auth,
+            identity_file: mapping.ssh_identity_file.clone(),
+            password: mapping.ssh_password.clone(),
+        }
+    }
+}
+
+impl SftpConnectionOptions {
+    fn resolved_username(&self) -> Result<String, String> {
+        if !self.username.trim().is_empty() {
+            return Ok(self.username.clone());
+        }
+        std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .map_err(|_| "failed to resolve local SSH username from environment".to_string())
+    }
+}
+
+impl std::fmt::Debug for SftpConnectionOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SftpConnectionOptions")
+            .field("port", &self.port)
+            .field("auth", &self.auth)
+            .field("password", &"[redacted]")
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SftpTransferDirection {
     Upload,
@@ -222,7 +274,7 @@ impl Drop for RemoteStagingFile {
     }
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Eq, Hash, PartialEq)]
 struct SftpPoolKey {
     host: String,
     port: u16,
@@ -312,9 +364,10 @@ pub async fn execute_sftp_plan(plan: &SftpTransferPlan) -> Result<(), String> {
         "sftp.execute_plan"
     );
 
-    let mut lease = match test_lease(&plan.mapping, false) {
+    let options = SftpConnectionOptions::from(&plan.mapping);
+    let mut lease = match test_lease(&options, false) {
         Some(lease) => lease?,
-        None => SftpConnectionLease::checkout(&plan.mapping).await?,
+        None => SftpConnectionLease::checkout(&options, &plan.mapping.id).await?,
     };
     let pipeline_depth = normalize_pipeline_depth(plan.pipeline_depth);
     let mut progress = SftpPlanProgress::default();
@@ -331,9 +384,9 @@ pub async fn execute_sftp_plan(plan: &SftpTransferPlan) -> Result<(), String> {
         .is_err_and(|error| progress.can_retry(lease.reused, error))
     {
         lease.close().await;
-        lease = match test_lease(&plan.mapping, true) {
+        lease = match test_lease(&options, true) {
             Some(lease) => lease?,
-            None => SftpConnectionLease::fresh(&plan.mapping).await?,
+            None => SftpConnectionLease::fresh(&options, &plan.mapping.id).await?,
         };
         result = execute_sftp_entries(
             plan,
@@ -371,37 +424,30 @@ fn normalize_pipeline_depth(requested: usize) -> usize {
     requested.clamp(DEFAULT_SFTP_PIPELINE_DEPTH, MAX_SFTP_PIPELINE_DEPTH)
 }
 
-async fn connect_sftp(mapping: &RemoteTransportMapping) -> Result<ConnectedSftp, String> {
-    debug!(
-        mapping_id_hash = %iris_core_domain::observability::path_hash(&mapping.id),
-        host_hash = %iris_core_domain::observability::path_hash(&mapping.host),
-        port = mapping.ssh_port,
-        auth = ?mapping.auth,
-        "sftp.connect_start"
-    );
+async fn connect_sftp(
+    options: &SftpConnectionOptions,
+    username: &str,
+) -> Result<ConnectedSftp, String> {
     let config = ssh_client_config();
     let handler = KnownHostsHandler {
-        host: mapping.host.clone(),
-        port: mapping.ssh_port,
+        host: options.host.clone(),
+        port: options.port,
     };
     let mut handle = client::connect(
         Arc::new(config),
-        (mapping.host.as_str(), mapping.ssh_port),
+        (options.host.as_str(), options.port),
         handler,
     )
     .await
     .map_err(|error| format!("failed to connect SSH session: {error}"))?;
 
-    let username = resolved_ssh_username(mapping)?;
-    match mapping.auth {
-        SshAuthKind::Agent => authenticate_with_agent(&mut handle, &username).await?,
-        SshAuthKind::DefaultKey => authenticate_with_default_key(&mut handle, &username).await?,
+    match options.auth {
+        SshAuthKind::Agent => authenticate_with_agent(&mut handle, username).await?,
+        SshAuthKind::DefaultKey => authenticate_with_default_key(&mut handle, username).await?,
         SshAuthKind::IdentityFile => {
-            authenticate_with_identity_file(&mut handle, &username, mapping).await?
+            authenticate_with_identity_file(&mut handle, username, options).await?
         }
-        SshAuthKind::Password => {
-            authenticate_with_password(&mut handle, &username, mapping).await?
-        }
+        SshAuthKind::Password => authenticate_with_password(&mut handle, username, options).await?,
     }
 
     let channel = handle
@@ -432,11 +478,6 @@ async fn connect_sftp(mapping: &RemoteTransportMapping) -> Result<ConnectedSftp,
         .await
         .map_err(|error| format!("failed to initialize SFTP transfer session: {error}"))?;
 
-    debug!(
-        mapping_id_hash = %iris_core_domain::observability::path_hash(&mapping.id),
-        auth = ?mapping.auth,
-        "sftp.connect_complete"
-    );
     Ok(ConnectedSftp {
         #[cfg(not(test))]
         _handle: handle,
@@ -458,8 +499,8 @@ fn ssh_client_config() -> client::Config {
 }
 
 impl SftpConnectionLease {
-    async fn checkout(mapping: &RemoteTransportMapping) -> Result<Self, String> {
-        let key = sftp_pool_key(mapping)?;
+    async fn checkout(options: &SftpConnectionOptions, mapping_id: &str) -> Result<Self, String> {
+        let key = sftp_pool_key(options)?;
         let pooled = {
             let mut pool = sftp_pool()
                 .lock()
@@ -474,11 +515,11 @@ impl SftpConnectionLease {
             if !alive {
                 let _ = connected.session.close().await;
                 let _ = connected.transfer_session.close_session();
-                return Self::fresh(mapping).await;
+                return Self::fresh(options, mapping_id).await;
             }
             debug!(
-                mapping_id_hash = %iris_core_domain::observability::path_hash(&mapping.id),
-                host_hash = %iris_core_domain::observability::path_hash(&mapping.host),
+                mapping_id_hash = %iris_core_domain::observability::path_hash(mapping_id),
+                host_hash = %iris_core_domain::observability::path_hash(&options.host),
                 auth = key.auth,
                 "sftp.pool_reuse"
             );
@@ -489,12 +530,24 @@ impl SftpConnectionLease {
             });
         }
 
-        Self::fresh(mapping).await
+        Self::fresh(options, mapping_id).await
     }
 
-    async fn fresh(mapping: &RemoteTransportMapping) -> Result<Self, String> {
-        let key = sftp_pool_key(mapping)?;
-        let connected = connect_sftp(mapping).await?;
+    async fn fresh(options: &SftpConnectionOptions, mapping_id: &str) -> Result<Self, String> {
+        let key = sftp_pool_key(options)?;
+        debug!(
+            mapping_id_hash = %iris_core_domain::observability::path_hash(mapping_id),
+            host_hash = %iris_core_domain::observability::path_hash(&options.host),
+            port = options.port,
+            auth = ?options.auth,
+            "sftp.connect_start"
+        );
+        let connected = connect_sftp(options, &key.username).await?;
+        debug!(
+            mapping_id_hash = %iris_core_domain::observability::path_hash(mapping_id),
+            auth = ?options.auth,
+            "sftp.connect_complete"
+        );
         Ok(Self {
             key,
             connected: Some(connected),
@@ -542,7 +595,7 @@ impl SftpConnectionLease {
 // orchestration; tests replace only the network checkout with memory sessions.
 #[cfg(test)]
 type TestLeaseFactory =
-    Box<dyn Fn(&RemoteTransportMapping, bool) -> Result<SftpConnectionLease, String>>;
+    Box<dyn Fn(&SftpConnectionOptions, bool) -> Result<SftpConnectionLease, String>>;
 
 #[cfg(test)]
 std::thread_local! {
@@ -551,7 +604,7 @@ std::thread_local! {
 
 #[cfg(not(test))]
 fn test_lease(
-    _mapping: &RemoteTransportMapping,
+    _options: &SftpConnectionOptions,
     _fresh: bool,
 ) -> Option<Result<SftpConnectionLease, String>> {
     None
@@ -559,13 +612,13 @@ fn test_lease(
 
 #[cfg(test)]
 fn test_lease(
-    mapping: &RemoteTransportMapping,
+    options: &SftpConnectionOptions,
     fresh: bool,
 ) -> Option<Result<SftpConnectionLease, String>> {
     TEST_LEASE_FACTORY.with(|slot| {
         slot.borrow()
             .as_ref()
-            .map(|factory| factory(mapping, fresh))
+            .map(|factory| factory(options, fresh))
     })
 }
 
@@ -581,7 +634,7 @@ impl Drop for TestLeaseFactoryGuard {
 
 #[cfg(test)]
 fn install_test_lease_factory(
-    factory: impl Fn(&RemoteTransportMapping, bool) -> Result<SftpConnectionLease, String> + 'static,
+    factory: impl Fn(&SftpConnectionOptions, bool) -> Result<SftpConnectionLease, String> + 'static,
 ) -> TestLeaseFactoryGuard {
     TEST_LEASE_FACTORY.with(|slot| {
         assert!(slot.borrow().is_none(), "lease factory already installed");
@@ -640,25 +693,25 @@ fn sftp_pool() -> &'static Mutex<SftpPool> {
     POOL.get_or_init(|| Mutex::new(SftpPool::default()))
 }
 
-fn sftp_pool_key(mapping: &RemoteTransportMapping) -> Result<SftpPoolKey, String> {
+fn sftp_pool_key(options: &SftpConnectionOptions) -> Result<SftpPoolKey, String> {
     Ok(SftpPoolKey {
-        host: mapping.host.clone(),
-        port: mapping.ssh_port,
-        username: resolved_ssh_username(mapping)?,
-        auth: mapping.auth.as_config_str(),
-        auth_detail: sftp_pool_auth_detail(mapping),
+        host: options.host.clone(),
+        port: options.port,
+        username: options.resolved_username()?,
+        auth: options.auth.as_config_str(),
+        auth_detail: sftp_pool_auth_detail(options),
     })
 }
 
-fn sftp_pool_auth_detail(mapping: &RemoteTransportMapping) -> String {
-    match mapping.auth {
+fn sftp_pool_auth_detail(options: &SftpConnectionOptions) -> String {
+    match options.auth {
         SshAuthKind::IdentityFile => format!(
             "{}:{}",
-            mapping.ssh_identity_file,
-            iris_core_domain::observability::stable_hash(mapping.ssh_password.as_bytes())
+            options.identity_file,
+            iris_core_domain::observability::stable_hash(options.password.as_bytes())
         ),
         SshAuthKind::Password => {
-            iris_core_domain::observability::stable_hash(mapping.ssh_password.as_bytes())
+            iris_core_domain::observability::stable_hash(options.password.as_bytes())
         }
         SshAuthKind::Agent | SshAuthKind::DefaultKey => String::new(),
     }
@@ -854,15 +907,15 @@ async fn try_private_key(
 async fn authenticate_with_identity_file(
     handle: &mut SshHandle,
     username: &str,
-    mapping: &RemoteTransportMapping,
+    options: &SftpConnectionOptions,
 ) -> Result<(), String> {
-    let key_path = Path::new(mapping.ssh_identity_file.trim());
-    if mapping.ssh_identity_file.trim().is_empty() {
+    let key_path = Path::new(options.identity_file.trim());
+    if options.identity_file.trim().is_empty() {
         return Err("identity file is not configured".into());
     }
 
     let preferred_hash = preferred_rsa_hash(handle).await?;
-    let passphrase = (!mapping.ssh_password.is_empty()).then_some(mapping.ssh_password.as_str());
+    let passphrase = (!options.password.is_empty()).then_some(options.password.as_str());
     if try_private_key(handle, username, key_path, passphrase, preferred_hash).await? {
         return Ok(());
     }
@@ -877,14 +930,14 @@ async fn authenticate_with_identity_file(
 async fn authenticate_with_password(
     handle: &mut SshHandle,
     username: &str,
-    mapping: &RemoteTransportMapping,
+    options: &SftpConnectionOptions,
 ) -> Result<(), String> {
-    if mapping.ssh_password.is_empty() {
+    if options.password.is_empty() {
         return Err("SSH password is not configured".into());
     }
 
     let result = handle
-        .authenticate_password(username.to_string(), mapping.ssh_password.clone())
+        .authenticate_password(username.to_string(), options.password.clone())
         .await
         .map_err(|error| format!("password authentication failed: {error}"))?;
     if result.success() {
@@ -912,15 +965,6 @@ fn rsa_hash_for_algorithm(algorithm: Algorithm, preferred: Option<HashAlg>) -> O
     } else {
         None
     }
-}
-
-fn resolved_ssh_username(mapping: &RemoteTransportMapping) -> Result<String, String> {
-    if !mapping.ssh_username.trim().is_empty() {
-        return Ok(mapping.ssh_username.clone());
-    }
-    std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .map_err(|_| "failed to resolve local SSH username from environment".to_string())
 }
 
 fn default_private_key_paths() -> Vec<PathBuf> {
@@ -2192,9 +2236,55 @@ mod tests {
     }
 
     #[test]
+    fn sftp_connection_options_copy_ssh_settings_from_mapping() {
+        let mut mapping = mapping_with_auth(SshAuthKind::IdentityFile);
+        mapping.ssh_username = " alice ".into();
+        let options = SftpConnectionOptions::from(&mapping);
+
+        assert_eq!(options.host, mapping.host);
+        assert_eq!(options.port, mapping.ssh_port);
+        assert_eq!(options.username, mapping.ssh_username);
+        assert_eq!(options.resolved_username().as_deref(), Ok(" alice "));
+        assert_eq!(options.auth, mapping.auth);
+        assert_eq!(options.identity_file, mapping.ssh_identity_file);
+        assert!(options.password == mapping.ssh_password);
+    }
+
+    #[test]
+    fn sftp_connection_options_default_blank_mapping_username() {
+        let mut mapping = mapping_with_auth(SshAuthKind::Agent);
+        let expected = std::env::var("USER").or_else(|_| std::env::var("USERNAME"));
+
+        for blank in ["", " \t"] {
+            mapping.ssh_username = blank.into();
+            let options = SftpConnectionOptions::from(&mapping);
+            assert!(options.username.is_empty());
+            assert_eq!(
+                sftp_pool_key(&options).map(|key| key.username),
+                expected
+                    .clone()
+                    .map_err(|_| "failed to resolve local SSH username from environment".into())
+            );
+        }
+    }
+
+    #[test]
+    fn sftp_connection_debug_redacts_password_and_passphrase() {
+        for auth in [SshAuthKind::Password, SshAuthKind::IdentityFile] {
+            let mapping = mapping_with_auth(auth);
+            let options = SftpConnectionOptions::from(&mapping);
+            for output in [format!("{options:?}"), format!("{mapping:?}")] {
+                assert!(output.contains("[redacted]"));
+                assert!(!output.contains(&mapping.ssh_password));
+                assert!(!output.contains(&mapping.ssh_identity_file));
+            }
+        }
+    }
+
+    #[test]
     fn sftp_pool_key_hashes_password_without_storing_secret() {
         let mapping = mapping_with_auth(SshAuthKind::Password);
-        let key = sftp_pool_key(&mapping).expect("pool key");
+        let key = sftp_pool_key(&SftpConnectionOptions::from(&mapping)).expect("pool key");
 
         assert_eq!(key.host, "nas.local");
         assert_eq!(key.port, 2222);
@@ -2211,7 +2301,7 @@ mod tests {
     #[test]
     fn sftp_pool_key_includes_identity_file_and_hashed_passphrase() {
         let mapping = mapping_with_auth(SshAuthKind::IdentityFile);
-        let key = sftp_pool_key(&mapping).expect("pool key");
+        let key = sftp_pool_key(&SftpConnectionOptions::from(&mapping)).expect("pool key");
 
         assert_eq!(key.auth, "IdentityFile");
         assert!(key.auth_detail.contains("/Users/alice/.ssh/id_ed25519"));
@@ -2259,7 +2349,7 @@ mod tests {
                 pipeline_depth: DEFAULT_SFTP_PIPELINE_DEPTH,
                 entries: entries.to_vec(),
             };
-            let key = sftp_pool_key(&plan.mapping).expect("pool key");
+            let key = sftp_pool_key(&SftpConnectionOptions::from(&plan.mapping)).expect("pool key");
             let leases = Arc::new(Mutex::new(VecDeque::from([
                 SftpConnectionLease {
                     key: key.clone(),
@@ -2282,7 +2372,7 @@ mod tests {
             ])));
             let fresh_calls = Arc::new(Mutex::new(Vec::new()));
             let calls = Arc::clone(&fresh_calls);
-            let _factory_guard = install_test_lease_factory(move |_mapping, fresh| {
+            let _factory_guard = install_test_lease_factory(move |_options, fresh| {
                 calls.lock().unwrap().push(fresh);
                 leases
                     .lock()
