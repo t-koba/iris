@@ -9,11 +9,18 @@ pub(in crate::sftp) const MTIME: u32 = 1_700_000_000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::sftp) enum Request {
-    OpenDir,
+    OpenDir(String),
+    Lstat(String),
     ReadDir,
     Read(u64, u32),
     Close(String),
 }
+
+const SPARSE_PAGE: usize = 20;
+const CLOSE_FAILURE_PAGE: usize = 30;
+const OFFLINE_PAGE: usize = 40;
+const OFFLINE_DIR_PAGE: usize = 41;
+const BADMSG_PAGE: usize = 42;
 
 struct ReadServer {
     requests: mpsc::UnboundedSender<Request>,
@@ -77,7 +84,13 @@ impl russh_sftp::server::Handler for ReadServer {
         let resolved = match path.as_str() {
             "." | "/alias" => "/root",
             "/alias-replacement" => REPLACEMENT_ROOT,
-            "/root/a" => "/root/a",
+            "/root/a"
+            | "/root/sparse"
+            | "/root/sparse/denied"
+            | "/root/sparse/bad-close"
+            | "/root/offline"
+            | "/root/offline-dir"
+            | "/root/bad-protocol" => &path,
             _ => return Err(StatusCode::NoSuchFile.into()),
         };
         Ok(Name {
@@ -96,11 +109,20 @@ impl russh_sftp::server::Handler for ReadServer {
             _ if path.as_str() == REPLACEMENT_ROOT => REPLACEMENT_ROOT,
             _ if path.strip_prefix("/root/mixed/") == Some("ok") => "ok",
             _ if path.strip_prefix("/root/mixed/") == Some(REPLACEMENT_NAME) => REPLACEMENT_NAME,
-            "/root/omitted" => {
+            "/root/omitted" | "/root/sparse" | "/root/sparse/denied" => {
                 return Ok(Attrs {
                     id,
                     attrs: FileAttributes::empty(),
                 })
+            }
+            "/root/sparse/ambiguous" => {
+                return Ok(Attrs {
+                    id,
+                    attrs: FileAttributes {
+                        permissions: Some(0o644),
+                        ..FileAttributes::empty()
+                    },
+                });
             }
             _ if path.strip_prefix("/root/") == Some(UTF8_NAME) => UTF8_NAME,
             _ => return Err(StatusCode::NoSuchFile.into()),
@@ -112,26 +134,39 @@ impl russh_sftp::server::Handler for ReadServer {
     }
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-        if path == "/root/link" {
-            Ok(Attrs {
-                id,
-                attrs: attributes("link"),
-            })
-        } else {
-            Err(StatusCode::NoSuchFile.into())
-        }
+        self.record(Request::Lstat(path.clone())).await;
+        let attrs = match path.as_str() {
+            "/root/link" | "/root/sparse/omitted-link" => attributes("link"),
+            "/root/sparse/omitted-dir" => attributes("folder"),
+            "/root/sparse/omitted-file" => attributes("a"),
+            "/root/sparse/probed-dir" | "/root/sparse/ambiguous" => FileAttributes::empty(),
+            "/root/sparse/denied" => return Err(StatusCode::PermissionDenied.into()),
+            "/root/offline/offline" => return Err(StatusCode::ConnectionLost.into()),
+            "/root/offline-dir/probed-offline" => FileAttributes::empty(),
+            "/root/bad-protocol/badmsg" => return Err(StatusCode::BadMessage.into()),
+            _ => return Err(StatusCode::NoSuchFile.into()),
+        };
+        Ok(Attrs { id, attrs })
     }
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
         let page = match path.as_str() {
-            "/root" => 0,
-            "/root/folder" => 4,
-            "/root/mixed" => 10,
-            _ => return Err(StatusCode::NoSuchFile.into()),
+            "/root" => Ok(0),
+            "/root/folder" => Ok(4),
+            "/root/mixed" => Ok(10),
+            "/root/sparse" => Ok(SPARSE_PAGE),
+            "/root/sparse/bad-close" => Ok(CLOSE_FAILURE_PAGE),
+            "/root/sparse/probed-dir" => Ok(31),
+            "/root/sparse/denied" => Err(StatusCode::PermissionDenied),
+            "/root/a" | "/root/sparse/ambiguous" => Err(StatusCode::Failure),
+            "/root/offline" => Ok(OFFLINE_PAGE),
+            "/root/offline-dir" => Ok(OFFLINE_DIR_PAGE),
+            "/root/offline-dir/probed-offline" => Err(StatusCode::ConnectionLost),
+            "/root/bad-protocol" => Ok(BADMSG_PAGE),
+            _ => Err(StatusCode::NoSuchFile),
         };
-        let handle = self.allocate(id, Some(page));
-        self.record(Request::OpenDir).await;
-        Ok(handle)
+        self.record(Request::OpenDir(path)).await;
+        Ok(self.allocate(id, Some(page?)))
     }
 
     async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
@@ -143,14 +178,38 @@ impl russh_sftp::server::Handler for ReadServer {
             2 => &[UTF8_NAME],
             4 => &["../outside"],
             10 => &["ok", REPLACEMENT_NAME],
+            SPARSE_PAGE => &[
+                "omitted-dir",
+                "a",
+                "omitted-file",
+                "omitted-link",
+                "probed-dir",
+                "ambiguous",
+                "denied",
+                "gone",
+            ],
+            OFFLINE_PAGE => &["offline"],
+            OFFLINE_DIR_PAGE => &["probed-offline"],
+            BADMSG_PAGE => &["badmsg"],
             _ => return Err(StatusCode::Eof.into()),
         };
+        let sparse = matches!(
+            *page,
+            SPARSE_PAGE | OFFLINE_PAGE | OFFLINE_DIR_PAGE | BADMSG_PAGE
+        );
         *page += 1;
         Ok(Name {
             id,
             files: names
                 .iter()
-                .map(|name| File::new(*name, attributes(name)))
+                .map(|name| {
+                    let attrs = if sparse && *name != "a" {
+                        FileAttributes::empty()
+                    } else {
+                        attributes(name)
+                    };
+                    File::new(*name, attrs)
+                })
                 .collect(),
         })
     }
@@ -195,11 +254,14 @@ impl russh_sftp::server::Handler for ReadServer {
     }
 
     async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
-        assert!(
-            self.handles.remove(&handle).is_some(),
-            "duplicate or unknown CLOSE"
-        );
+        let page = self
+            .handles
+            .remove(&handle)
+            .expect("duplicate or unknown CLOSE");
         self.record(Request::Close(handle)).await;
+        if page == Some(CLOSE_FAILURE_PAGE) {
+            return Err(StatusCode::Failure.into());
+        }
         Ok(memory_ok(id))
     }
 }
@@ -305,7 +367,7 @@ async fn pages_are_bounded_and_lazy_and_keep_link_attributes() {
     let (client, mut wire) = connect(None).await;
     assert_eq!(client.canonicalize(".").await.unwrap(), "/root");
     let mut dir = client.open_dir("/root").await.unwrap();
-    assert_eq!(wire.next().await, Request::OpenDir);
+    assert_eq!(wire.next().await, Request::OpenDir("/root".into()));
     assert!(wire.requests.try_recv().is_err());
 
     let limit = NonZeroUsize::new(2).unwrap();
@@ -339,21 +401,23 @@ async fn pages_are_bounded_and_lazy_and_keep_link_attributes() {
 
     assert!(client.stat("/root/link").await.unwrap().is_regular());
     assert!(client.lstat("/root/link").await.unwrap().is_symlink());
+    assert_eq!(wire.next().await, Request::Lstat("/root/link".into()));
     assert!(matches!(client.lstat("/root/missing").await,
         Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile));
+    assert_eq!(wire.next().await, Request::Lstat("/root/missing".into()));
     let dir = client.open_dir("/root").await.unwrap();
-    assert_eq!(wire.next().await, Request::OpenDir);
+    assert_eq!(wire.next().await, Request::OpenDir("/root".into()));
     dir.close().await.unwrap();
     wire.closed(2).await;
 }
 
 #[tokio::test]
 async fn dropped_open_closes_late_handle() {
-    let (client, mut wire) = connect(Some(Request::OpenDir)).await;
+    let (client, mut wire) = connect(Some(Request::OpenDir("/root".into()))).await;
     let mut opening = Box::pin(client.open_dir("/root"));
     tokio::select! {
         _ = &mut opening => panic!("OPENDIR replied while paused"),
-        request = wire.next() => assert_eq!(request, Request::OpenDir),
+        request = wire.next() => assert_eq!(request, Request::OpenDir("/root".into())),
     }
     drop(opening);
     drop(client);
@@ -366,7 +430,7 @@ async fn canceled_page_can_resume_and_dropped_cursor_closes() {
     let (client, mut wire) = connect(Some(Request::ReadDir)).await;
     let mut dir = client.open_dir("/root").await.unwrap();
     drop(client);
-    assert_eq!(wire.next().await, Request::OpenDir);
+    assert_eq!(wire.next().await, Request::OpenDir("/root".into()));
     let limit = NonZeroUsize::new(1).unwrap();
     let mut paging = Box::pin(dir.next_page(limit));
     tokio::select! {

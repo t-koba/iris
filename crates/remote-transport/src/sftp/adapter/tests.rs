@@ -24,10 +24,12 @@ fn new_adapter(root: &str) -> Result<SftpAdapter, BackendError> {
 }
 
 async fn adapter(pause: Option<Request>) -> (SftpAdapter, ObjectRef, Wire) {
-    let (client, wire) = connect(pause).await;
+    let (client, mut wire) = connect(pause).await;
     let adapter = new_adapter("/alias").unwrap();
     assert!(adapter.root_ref().is_err());
     let session = adapter.connect_with(async { Ok(client) }).await.unwrap();
+    assert_eq!(wire.next().await, Request::OpenDir("/root".into()));
+    wire.closed(1).await;
     let root = adapter.root_ref().unwrap();
     assert_eq!(session.backend_id, root.key.backend_id);
     assert_eq!(session.display_name, "SFTP: memory.invalid:22/root");
@@ -36,7 +38,7 @@ async fn adapter(pause: Option<Request>) -> (SftpAdapter, ObjectRef, Wire) {
 
 async fn new_page(adapter: &SftpAdapter, root: &ObjectRef, wire: &mut Wire) -> ListPage {
     let page = adapter.list_names(root, None).await.unwrap();
-    assert_eq!(wire.next().await, Request::OpenDir);
+    assert_eq!(wire.next().await, Request::OpenDir("/root".into()));
     assert_eq!(wire.next().await, Request::ReadDir); // dot-only reply
     assert_eq!(wire.next().await, Request::ReadDir);
     page
@@ -46,10 +48,269 @@ async fn new_page(adapter: &SftpAdapter, root: &ObjectRef, wire: &mut Wire) -> L
 async fn canonical_root_required_to_be_a_directory() {
     assert!(new_adapter("relative").is_err());
     assert!(new_adapter("/contains\0nul").is_err());
-    let (client, _wire) = connect(None).await;
-    let adapter = new_adapter("/root/a").unwrap();
-    assert!(adapter.connect_with(async { Ok(client) }).await.is_err());
-    assert!(adapter.root_ref().is_err());
+    for (path, permission_denied, opened) in [
+        ("/root/a", false, false),
+        ("/root/sparse/denied", true, false),
+        ("/root/sparse/bad-close", false, true),
+    ] {
+        let (client, mut wire) = connect(None).await;
+        let adapter = new_adapter(path).unwrap();
+        let error = adapter
+            .connect_with(async { Ok(client) })
+            .await
+            .unwrap_err();
+        if permission_denied {
+            assert!(matches!(error, BackendError::PermissionDenied { .. }));
+        } else {
+            assert!(matches!(error, BackendError::Internal(_)));
+        }
+        assert!(adapter.root_ref().is_err());
+        assert_eq!(wire.next().await, Request::OpenDir(path.into()));
+        if opened {
+            wire.closed(1).await;
+        }
+        assert!(wire.requests.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn omitted_modes_are_probed_without_assuming_file_type() {
+    let (client, mut wire) = connect(None).await;
+    let adapter = new_adapter("/root/sparse").unwrap();
+    assert!(client
+        .stat("/root/sparse")
+        .await
+        .unwrap()
+        .permissions
+        .is_none());
+    adapter.connect_with(async { Ok(client) }).await.unwrap();
+    assert_eq!(wire.next().await, Request::OpenDir("/root/sparse".into()));
+    wire.closed(1).await;
+    let root = adapter.root_ref().unwrap();
+    let metadata = adapter.stat(&root).await.unwrap();
+    assert!(metadata.is_dir);
+    assert_eq!((metadata.size, metadata.mtime), (None, None));
+    assert_eq!(wire.next().await, Request::OpenDir("/root/sparse".into()));
+    wire.closed(2).await;
+
+    let page = adapter.list_names(&root, None).await.unwrap();
+    assert_eq!(wire.next().await, Request::OpenDir("/root/sparse".into()));
+    assert_eq!(wire.next().await, Request::ReadDir);
+    let expected = [
+        ("omitted-dir", true, false, false),
+        ("a", false, false, false),
+        ("omitted-file", false, false, false),
+        ("omitted-link", false, true, false),
+        ("probed-dir", true, false, false),
+        ("ambiguous", false, false, true),
+        ("denied", false, false, true),
+        ("gone", false, false, true),
+    ];
+    assert_eq!(page.entries.len(), expected.len());
+    for (entry, expected) in page.entries.iter().map(ListedEntry::name).zip(expected) {
+        let name = entry.name.as_str();
+        assert_eq!(
+            (name, entry.is_dir, entry.is_symlink, entry.is_inaccessible),
+            expected
+        );
+    }
+    // Probes run in server order in chunks of MAX_LISTING_PROBES, but requests
+    // within a chunk are concurrent, so LSTAT order within a chunk is not
+    // deterministic. `"a"` needs no probe. Chunk 1 covers the first four
+    // unknown entries; chunk 2 covers the remaining three.
+    fn sorted(mut requests: Vec<Request>) -> Vec<Request> {
+        requests.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+        requests
+    }
+    let chunk = vec![
+        wire.next().await,
+        wire.next().await,
+        wire.next().await,
+        wire.next().await,
+    ];
+    assert_eq!(
+        sorted(chunk),
+        sorted(vec![
+            Request::Lstat("/root/sparse/omitted-dir".into()),
+            Request::Lstat("/root/sparse/omitted-file".into()),
+            Request::Lstat("/root/sparse/omitted-link".into()),
+            Request::Lstat("/root/sparse/probed-dir".into()),
+        ])
+    );
+    assert_eq!(
+        wire.next().await,
+        Request::OpenDir("/root/sparse/probed-dir".into())
+    );
+    wire.closed(4).await;
+    let chunk = vec![wire.next().await, wire.next().await, wire.next().await];
+    assert_eq!(
+        sorted(chunk),
+        sorted(vec![
+            Request::Lstat("/root/sparse/ambiguous".into()),
+            Request::Lstat("/root/sparse/denied".into()),
+            Request::Lstat("/root/sparse/gone".into()),
+        ])
+    );
+    assert_eq!(
+        wire.next().await,
+        Request::OpenDir("/root/sparse/ambiguous".into())
+    );
+    let end = adapter.list_names(&root, page.next_cursor).await.unwrap();
+    assert!(end.entries.is_empty() && end.next_cursor.is_none());
+    assert_eq!(wire.next().await, Request::ReadDir);
+    wire.closed(3).await;
+
+    for (name, denied) in [("ambiguous", false), ("denied", true)] {
+        let entry = adapter.object_ref_for_child(&root, name).unwrap().unwrap();
+        let error = adapter
+            .get_metadata(&entry, MetadataLevel::L1)
+            .await
+            .unwrap_err();
+        if denied {
+            assert!(matches!(error, BackendError::PermissionDenied { .. }));
+        } else {
+            assert!(matches!(error, BackendError::Internal(_)));
+        }
+        assert_eq!(wire.next().await, Request::OpenDir(entry.key.stable_id.0));
+    }
+    assert!(wire.requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn listing_propagates_network_and_protocol_failures() {
+    // LSTAT connection loss must abort the page as Network, not hide the entry
+    // as inaccessible.
+    let (client, mut wire) = connect(None).await;
+    let adapter = new_adapter("/root/offline").unwrap();
+    adapter.connect_with(async { Ok(client) }).await.unwrap();
+    assert_eq!(wire.next().await, Request::OpenDir("/root/offline".into()));
+    wire.closed(1).await;
+    let root = adapter.root_ref().unwrap();
+    let error = adapter.list_names(&root, None).await.unwrap_err();
+    assert!(
+        matches!(error, BackendError::Network(_)),
+        "LSTAT ConnectionLost should propagate as Network, got {error:?}"
+    );
+    assert_eq!(wire.next().await, Request::OpenDir("/root/offline".into()));
+    assert_eq!(wire.next().await, Request::ReadDir);
+    assert_eq!(
+        wire.next().await,
+        Request::Lstat("/root/offline/offline".into())
+    );
+    // The unreturned listing cursor is dropped and its handle closed.
+    wire.closed(2).await;
+    assert!(wire.requests.try_recv().is_err());
+
+    // An untyped LSTAT followed by a failed OPENDIR with connection loss must
+    // also abort the page as Network.
+    let (client, mut wire) = connect(None).await;
+    let adapter = new_adapter("/root/offline-dir").unwrap();
+    adapter.connect_with(async { Ok(client) }).await.unwrap();
+    assert_eq!(
+        wire.next().await,
+        Request::OpenDir("/root/offline-dir".into())
+    );
+    wire.closed(1).await;
+    let root = adapter.root_ref().unwrap();
+    let error = adapter.list_names(&root, None).await.unwrap_err();
+    assert!(
+        matches!(error, BackendError::Network(_)),
+        "OPENDIR ConnectionLost should propagate as Network, got {error:?}"
+    );
+    assert_eq!(
+        wire.next().await,
+        Request::OpenDir("/root/offline-dir".into())
+    );
+    assert_eq!(wire.next().await, Request::ReadDir);
+    assert_eq!(
+        wire.next().await,
+        Request::Lstat("/root/offline-dir/probed-offline".into())
+    );
+    assert_eq!(
+        wire.next().await,
+        Request::OpenDir("/root/offline-dir/probed-offline".into())
+    );
+    wire.closed(2).await;
+    assert!(wire.requests.try_recv().is_err());
+
+    // Protocol failures other than per-object status also propagate instead of
+    // becoming inaccessible entries.
+    let (client, mut wire) = connect(None).await;
+    let adapter = new_adapter("/root/bad-protocol").unwrap();
+    adapter.connect_with(async { Ok(client) }).await.unwrap();
+    assert_eq!(
+        wire.next().await,
+        Request::OpenDir("/root/bad-protocol".into())
+    );
+    wire.closed(1).await;
+    let root = adapter.root_ref().unwrap();
+    let error = adapter.list_names(&root, None).await.unwrap_err();
+    assert!(
+        matches!(error, BackendError::Internal(_)),
+        "LSTAT BadMessage should propagate as Internal, got {error:?}"
+    );
+    assert_eq!(
+        wire.next().await,
+        Request::OpenDir("/root/bad-protocol".into())
+    );
+    assert_eq!(wire.next().await, Request::ReadDir);
+    assert_eq!(
+        wire.next().await,
+        Request::Lstat("/root/bad-protocol/badmsg".into())
+    );
+    wire.closed(2).await;
+    assert!(wire.requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn listing_probe_bound_is_structural_and_fast_path_needs_no_io() {
+    // The bound is structural: at most four unknown-type probes are ever in
+    // flight per page/connection, preserving server order while holding only
+    // one chunk's futures at once. Timing-based concurrency assertions would be
+    // flaky on the loopback harness, so the bound is tested here by constant
+    // and semaphore permits, and exercised by the seven-probe sparse page
+    // above (which requires two chunks).
+    assert_eq!(MAX_LISTING_PROBES, 4);
+    let (adapter, root, mut wire) = adapter(None).await;
+    assert_eq!(
+        adapter
+            .connected()
+            .unwrap()
+            .listing_probes
+            .available_permits(),
+        MAX_LISTING_PROBES
+    );
+    // Fast path: entries with known READDIR types need zero extra I/O and never
+    // touch the probe semaphore.
+    let page = new_page(&adapter, &root, &mut wire).await;
+    assert_eq!(page.entries.len(), 4);
+    assert!(wire.requests.try_recv().is_err());
+    assert_eq!(
+        adapter
+            .connected()
+            .unwrap()
+            .listing_probes
+            .available_permits(),
+        MAX_LISTING_PROBES
+    );
+    // Order is preserved: the loopback page order matches server order.
+    assert_eq!(
+        page.entries
+            .iter()
+            .map(|entry| entry.name().name.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "link", ".hidden", "folder"]
+    );
+    assert!(page
+        .entries
+        .iter()
+        .all(|entry| !entry.name().is_inaccessible));
+    let end = adapter.list_names(&root, page.next_cursor).await.unwrap();
+    assert_eq!(end.entries.len(), 1);
+    // The second page needed one READDIR for the remaining name, but no
+    // LSTAT/OPENDIR probes for its known type.
+    assert_eq!(wire.next().await, Request::ReadDir);
+    assert!(wire.requests.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -114,7 +375,7 @@ async fn paged_listing_round_trips_names_and_refs_to_stat_and_read() {
     let end = adapter.list_names(&root, second.next_cursor).await.unwrap();
     assert!(end.entries.is_empty() && end.next_cursor.is_none());
     assert_eq!(wire.next().await, Request::ReadDir);
-    wire.closed(1).await;
+    wire.closed(2).await;
     let attrs = adapter.get_metadata(file, MetadataLevel::L3).await.unwrap();
     assert_eq!(attrs.level, MetadataLevel::L1);
     assert!(!attrs.is_dir);
@@ -125,12 +386,6 @@ async fn paged_listing_round_trips_names_and_refs_to_stat_and_read() {
     );
     assert_eq!(attrs.ctime, None);
     assert_eq!(attrs.etag, None);
-    let omitted = adapter
-        .object_ref_for_child(&root, "omitted")
-        .unwrap()
-        .unwrap();
-    let attrs = adapter.stat(&omitted).await.unwrap();
-    assert_eq!((attrs.size, attrs.mtime), (None, None));
     let missing = adapter
         .object_ref_for_child(&root, "missing")
         .unwrap()
@@ -184,7 +439,7 @@ async fn ranges_are_streamed_at_the_requested_offset_and_stop_at_eof() {
                 assert!(matches!(wire.next().await, Request::Read(10, _)));
             }
         }
-        wire.closed(index + 1).await;
+        wire.closed(index + 2).await;
     }
 
     let omitted = adapter
@@ -207,7 +462,7 @@ async fn ranges_are_streamed_at_the_requested_offset_and_stop_at_eof() {
     assert_eq!(bytes, b"2345");
     assert_eq!(wire.next().await, Request::Read(2, 4));
     assert_eq!(wire.next().await, Request::Read(5, 1));
-    wire.closed(6).await;
+    wire.closed(7).await;
 }
 
 #[tokio::test]
@@ -258,9 +513,9 @@ async fn invalid_refs_and_server_names_fail_before_they_can_escape() {
         .unwrap()
         .unwrap();
     assert!(adapter.list_names(&bad_listing, None).await.is_err());
-    assert_eq!(wire.next().await, Request::OpenDir);
+    assert_eq!(wire.next().await, Request::OpenDir("/root/folder".into()));
     assert_eq!(wire.next().await, Request::ReadDir);
-    wire.closed(1).await;
+    wire.closed(2).await;
 }
 
 #[tokio::test]
@@ -274,9 +529,9 @@ async fn idle_cursors_expire_evict_lru_and_close_on_drop() {
         .open_dir(path)
         .await
         .unwrap();
-    assert_eq!(wire.next().await, Request::OpenDir);
+    assert_eq!(wire.next().await, Request::OpenDir("/root".into()));
     let expired = adapter.cursors.insert(path, dir, Instant::now());
-    wire.closed(1).await; // No other adapter call is needed to expire the cursor.
+    wire.closed(2).await; // No other adapter call is needed to expire the cursor.
     assert!(adapter.list_names(&root, Some(expired)).await.is_err());
 
     let mut tokens = VecDeque::new();
@@ -293,7 +548,7 @@ async fn idle_cursors_expire_evict_lru_and_close_on_drop() {
     assert!(refreshed.next_cursor.is_some());
     assert_eq!(wire.next().await, Request::ReadDir);
     new_page(&adapter, &root, &mut wire).await;
-    wire.closed(3).await;
+    wire.closed(4).await;
     assert!(adapter.list_names(&root, tokens.pop_front()).await.is_err());
     drop(adapter);
     let mut handles = std::collections::HashSet::new();
@@ -309,7 +564,7 @@ async fn idle_cursors_expire_evict_lru_and_close_on_drop() {
 async fn canceled_listing_closes_unreturned_handle() {
     let (adapter, root, mut wire) = adapter(Some(Request::ReadDir)).await;
     let mut listing = adapter.list_names(&root, None);
-    for expected in [Request::OpenDir, Request::ReadDir] {
+    for expected in [Request::OpenDir("/root".into()), Request::ReadDir] {
         tokio::select! {
             _ = &mut listing => panic!("listing replied while paused"),
             request = wire.next() => assert_eq!(request, expected),
@@ -317,7 +572,7 @@ async fn canceled_listing_closes_unreturned_handle() {
     }
     drop(listing);
     wire.resume.notify_one();
-    wire.closed(1).await;
+    wire.closed(2).await;
     assert!(adapter.cursors.0.lock().unwrap().is_empty());
 }
 
@@ -392,7 +647,7 @@ async fn replacement_character_entries_are_inaccessible_and_fail_closed() {
         .unwrap();
     assert_eq!(mixed.key.stable_id.0, "/root/mixed");
     let page = adapter.list_names(&mixed, None).await.unwrap();
-    assert_eq!(wire.next().await, Request::OpenDir);
+    assert_eq!(wire.next().await, Request::OpenDir("/root/mixed".into()));
     assert_eq!(wire.next().await, Request::ReadDir);
     assert_eq!(page.entries.len(), 2);
     let valid = page.entries[0].name();
@@ -461,7 +716,7 @@ async fn replacement_character_entries_are_inaccessible_and_fail_closed() {
     let end = adapter.list_names(&mixed, page.next_cursor).await.unwrap();
     assert!(end.entries.is_empty() && end.next_cursor.is_none());
     assert_eq!(wire.next().await, Request::ReadDir);
-    wire.closed(1).await;
+    wire.closed(2).await;
 }
 
 #[tokio::test]

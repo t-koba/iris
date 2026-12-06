@@ -18,17 +18,19 @@ use iris_core_domain::types::options::{ConflictResolution, CopyOptions, DeleteMo
 use iris_core_domain::types::progress::ByteRange;
 use iris_core_domain::types::read_handle::ReadHandle;
 use iris_core_domain::types::session::BackendSession;
+use russh_sftp::protocol::FileType;
 use tokio::io::AsyncRead;
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, Semaphore};
 use tokio::task::AbortHandle;
 use tokio::time::{sleep_until, Instant};
 
 use super::{
     join_remote_path, remote_parent, SftpClient, SftpConnectionOptions, SftpDirCursor, SftpError,
-    SftpStatusCode,
+    SftpMetadata, SftpStatusCode,
 };
 
 const PAGE_SIZE: NonZeroUsize = NonZeroUsize::new(256).unwrap();
+const MAX_LISTING_PROBES: usize = 4;
 const MAX_IDLE_CURSORS: usize = 16;
 const CURSOR_TTL: Duration = Duration::from_secs(30);
 
@@ -45,6 +47,14 @@ const CURSOR_TTL: Duration = Duration::from_secs(30);
 /// every other operation rejects such paths before any network I/O. `local_path_is_lossy`
 /// stays `false` (it describes local filesystem paths) and is not used for this check.
 ///
+/// Entries whose READDIR attributes lack a recognized type are checked with LSTAT and,
+/// if still untyped, OPENDIR and CLOSE. Only per-object status failures that leave the
+/// type genuinely unknowable (NoSuchFile, PermissionDenied, Failure) surface as
+/// `is_inaccessible`; network and protocol failures propagate as [`BackendError`].
+/// Unknown-type probes run with at most four concurrent entries per page, preserving
+/// server order while holding only one chunk's futures at once. Known types need no
+/// extra I/O and never touch the probe semaphore.
+///
 /// List cursors are single-use and bound to their directory. At most 16 idle cursors are
 /// retained per adapter, for up to 30 seconds since their last page. A final page may be empty
 /// when the server returns EOF separately from the last batch of names.
@@ -59,6 +69,70 @@ pub struct SftpAdapter {
 struct Connected {
     client: SftpClient,
     root: String,
+    listing_probes: Semaphore,
+}
+
+impl Connected {
+    /// Resolve the type of an entry whose READDIR attributes were untyped.
+    ///
+    /// `Ok(None)` means a per-object status failure left the type genuinely
+    /// unknowable; the caller surfaces the entry as `is_inaccessible`.
+    /// Network and protocol failures return `Err` and abort the page.
+    async fn probe_listed_kind(
+        &self,
+        object: &ObjectRef,
+    ) -> Result<Option<FileType>, BackendError> {
+        let _permit = self
+            .listing_probes
+            .acquire()
+            .await
+            .map_err(|_| internal(io::Error::other("SFTP listing probes shut down")))?;
+        let path = &object.key.stable_id.0;
+        // LSTAT preserves link identity. Do not probe a path after failed LSTAT:
+        // it may be inaccessible or already gone.
+        let kind = match self.client.lstat(path).await {
+            Ok(attrs) => attrs.file_type(),
+            Err(error) => return probe_untyped_error(error, object),
+        };
+        if !kind.is_other() {
+            return Ok(Some(kind));
+        }
+        // READDIR gave no type, so only a successful OPENDIR proves a directory.
+        // A failed OPENDIR leaves the type unknowable; a failed CLOSE after a
+        // successful OPENDIR propagates because the type is known but the handle
+        // did not close cleanly.
+        let cursor = match self.client.open_dir(path).await {
+            Ok(cursor) => cursor,
+            Err(error) => return probe_untyped_error(error, object),
+        };
+        cursor
+            .close()
+            .await
+            .map_err(|error| protocol_error(error, object, "determine listed entry type"))?;
+        Ok(Some(FileType::Dir))
+    }
+}
+
+/// Map a failed unknown-type probe: per-object status failures that leave the type
+/// genuinely unknowable become `Ok(None)` (inaccessible); every other failure,
+/// including connection loss and timeouts, propagates as [`BackendError`].
+fn probe_untyped_error(
+    error: SftpError,
+    object: &ObjectRef,
+) -> Result<Option<FileType>, BackendError> {
+    match &error {
+        SftpError::Status(status)
+            if matches!(
+                status.status_code,
+                SftpStatusCode::NoSuchFile
+                    | SftpStatusCode::PermissionDenied
+                    | SftpStatusCode::Failure
+            ) =>
+        {
+            Ok(None)
+        }
+        _ => Err(protocol_error(error, object, "determine listed entry type")),
+    }
 }
 
 impl SftpAdapter {
@@ -113,14 +187,14 @@ impl SftpAdapter {
                 if relative_to_root("/", &root).is_none() {
                     return Err(invalid_input("SFTP server returned a non-canonical root"));
                 }
-                let attrs = client
-                    .stat(&root)
+                probe_directory(&client, &root)
                     .await
-                    .map_err(|error| protocol_error(error, &configured, "stat root"))?;
-                if !attrs.file_type().is_dir() {
-                    return Err(invalid_input("SFTP root is not a directory"));
-                }
-                Ok(Connected { client, root })
+                    .map_err(|error| protocol_error(error, &configured, "verify root directory"))?;
+                Ok(Connected {
+                    client,
+                    root,
+                    listing_probes: Semaphore::new(MAX_LISTING_PROBES),
+                })
             })
             .await?;
         Ok(BackendSession {
@@ -259,39 +333,126 @@ impl BackendAdapter for SftpAdapter {
                     next_cursor: None,
                 });
             };
-            let entries = entries
+            struct PendingEntry {
+                object_ref: ObjectRef,
+                name: String,
+                kind: FileType,
+                ambiguous: bool,
+            }
+            let mut pending: Vec<PendingEntry> = Vec::with_capacity(entries.len());
+            let mut probe_positions: Vec<usize> = Vec::new();
+            for entry in entries {
+                let ambiguous_name = entry.name.contains('\u{FFFD}');
+                let object_ref = if ambiguous_name {
+                    // Surface the name for display only. `resolve` rejects the
+                    // embedded path before I/O; `local_path_is_lossy` stays false.
+                    self.make_ref(
+                        &join_remote_path(path, &entry.name),
+                        &join_remote_path(relative, &entry.name),
+                        Some(StableId(path.to_owned())),
+                    )
+                } else {
+                    self.child_ref(path, relative, &entry.name)?
+                };
+                let kind = entry.metadata.file_type();
+                if kind.is_other() && !ambiguous_name {
+                    probe_positions.push(pending.len());
+                }
+                pending.push(PendingEntry {
+                    object_ref,
+                    name: entry.name,
+                    kind,
+                    ambiguous: ambiguous_name,
+                });
+            }
+            // Unknown-type probes run with at most MAX_LISTING_PROBES entries in
+            // flight per page (and per connection via the probe semaphore),
+            // preserving server order. Only one chunk's futures exist at once, so
+            // no unbounded queue of tasks or futures is ever held. Known types
+            // take the fast path above with zero extra I/O.
+            for chunk in probe_positions.chunks(MAX_LISTING_PROBES) {
+                match chunk {
+                    [a] => {
+                        let resolved = connected.probe_listed_kind(&pending[*a].object_ref).await?;
+                        if let Some(kind) = resolved {
+                            pending[*a].kind = kind;
+                        }
+                    }
+                    [a, b] => {
+                        let (first, second) = tokio::join!(
+                            connected.probe_listed_kind(&pending[*a].object_ref),
+                            connected.probe_listed_kind(&pending[*b].object_ref)
+                        );
+                        let first = first?;
+                        let second = second?;
+                        if let Some(kind) = first {
+                            pending[*a].kind = kind;
+                        }
+                        if let Some(kind) = second {
+                            pending[*b].kind = kind;
+                        }
+                    }
+                    [a, b, c] => {
+                        let (first, second, third) = tokio::join!(
+                            connected.probe_listed_kind(&pending[*a].object_ref),
+                            connected.probe_listed_kind(&pending[*b].object_ref),
+                            connected.probe_listed_kind(&pending[*c].object_ref)
+                        );
+                        let first = first?;
+                        let second = second?;
+                        let third = third?;
+                        if let Some(kind) = first {
+                            pending[*a].kind = kind;
+                        }
+                        if let Some(kind) = second {
+                            pending[*b].kind = kind;
+                        }
+                        if let Some(kind) = third {
+                            pending[*c].kind = kind;
+                        }
+                    }
+                    [a, b, c, d] => {
+                        let (first, second, third, fourth) = tokio::join!(
+                            connected.probe_listed_kind(&pending[*a].object_ref),
+                            connected.probe_listed_kind(&pending[*b].object_ref),
+                            connected.probe_listed_kind(&pending[*c].object_ref),
+                            connected.probe_listed_kind(&pending[*d].object_ref)
+                        );
+                        let first = first?;
+                        let second = second?;
+                        let third = third?;
+                        let fourth = fourth?;
+                        if let Some(kind) = first {
+                            pending[*a].kind = kind;
+                        }
+                        if let Some(kind) = second {
+                            pending[*b].kind = kind;
+                        }
+                        if let Some(kind) = third {
+                            pending[*c].kind = kind;
+                        }
+                        if let Some(kind) = fourth {
+                            pending[*d].kind = kind;
+                        }
+                    }
+                    _ => unreachable!("chunks are bounded by MAX_LISTING_PROBES"),
+                }
+            }
+            let listed = pending
                 .into_iter()
                 .map(|entry| {
-                    let kind = entry.metadata.file_type();
-                    if entry.name.contains('\u{FFFD}') {
-                        // Fail closed without addressing the ambiguous name: surface it
-                        // only as inaccessible. `resolve` rejects the embedded path
-                        // before any I/O, and `local_path_is_lossy` stays `false`.
-                        let object_ref = self.make_ref(
-                            &join_remote_path(path, &entry.name),
-                            &join_remote_path(relative, &entry.name),
-                            Some(StableId(path.to_owned())),
-                        );
-                        return Ok(ListedEntry::NameOnly(EntryNameOnly {
-                            object_ref,
-                            name: entry.name,
-                            is_dir: kind.is_dir(),
-                            is_symlink: kind.is_symlink(),
-                            is_inaccessible: true,
-                        }));
-                    }
-                    let object_ref = self.child_ref(path, relative, &entry.name)?;
-                    Ok(ListedEntry::NameOnly(EntryNameOnly {
-                        object_ref,
+                    let is_inaccessible = entry.ambiguous || entry.kind.is_other();
+                    ListedEntry::NameOnly(EntryNameOnly {
+                        object_ref: entry.object_ref,
                         name: entry.name,
-                        is_dir: kind.is_dir(),
-                        is_symlink: kind.is_symlink(),
-                        is_inaccessible: false,
-                    }))
+                        is_dir: entry.kind.is_dir(),
+                        is_symlink: entry.kind.is_symlink(),
+                        is_inaccessible,
+                    })
                 })
-                .collect::<Result<_, BackendError>>()?;
+                .collect();
             Ok(ListPage {
-                entries,
+                entries: listed,
                 next_cursor: Some(
                     self.cursors
                         .insert(path, cursor, Instant::now() + CURSOR_TTL),
@@ -324,8 +485,10 @@ impl BackendAdapter for SftpAdapter {
     {
         Box::pin(async move {
             let (connected, path, _) = self.resolve(object)?;
-            let metadata = metadata(&connected.client, path, object).await?;
-            if metadata.is_dir {
+            // STAT provides a size hint. Missing type bits don't prevent trying
+            // a read-only OPEN; the server decides whether the path can be opened.
+            let attrs = stat_attributes(&connected.client, path, object).await?;
+            if attrs.file_type().is_dir() {
                 return Err(invalid_input("cannot read an SFTP directory as a file"));
             }
             let offset = range.as_ref().map_or(0, |range| range.offset);
@@ -339,7 +502,7 @@ impl BackendAdapter for SftpAdapter {
                 stream: Box::pin(stream),
                 // The size is a snapshot, not a revision pin. The stream stops at the
                 // requested length or the server's actual EOF, whichever comes first.
-                content_length: match (metadata.size, length) {
+                content_length: match (attrs.size, length) {
                     (Some(size), requested) => {
                         let available = size.saturating_sub(offset);
                         Some(available.min(requested.unwrap_or(available)))
@@ -420,16 +583,37 @@ impl BackendAdapter for SftpAdapter {
     }
 }
 
+async fn probe_directory(client: &SftpClient, path: &str) -> Result<(), SftpError> {
+    client.open_dir(path).await?.close().await
+}
+
+async fn stat_attributes(
+    client: &SftpClient,
+    path: &str,
+    object: &ObjectRef,
+) -> Result<SftpMetadata, BackendError> {
+    client
+        .stat(path)
+        .await
+        .map_err(|error| protocol_error(error, object, "stat"))
+}
+
 async fn metadata(
     client: &SftpClient,
     path: &str,
     object: &ObjectRef,
 ) -> Result<MetadataResult, BackendError> {
-    let attrs = client
-        .stat(path)
-        .await
-        .map_err(|error| protocol_error(error, object, "stat"))?;
-    let is_dir = attrs.file_type().is_dir();
+    let attrs = stat_attributes(client, path, object).await?;
+    let kind = attrs.file_type();
+    let is_dir = if kind.is_other() {
+        // OPENDIR success proves a directory; failure doesn't prove a file.
+        probe_directory(client, path).await.map_err(|error| {
+            protocol_error(error, object, "determine type by opening directory")
+        })?;
+        true
+    } else {
+        kind.is_dir()
+    };
     Ok(MetadataResult {
         level: MetadataLevel::L1,
         is_dir,
