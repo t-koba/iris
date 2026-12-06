@@ -311,7 +311,15 @@ fn location_for_save(
     };
     if !has_secret && form.auth != SshAuthKind::Agent {
         location.credential_ref = previous
-            .filter(|old| old.same_credential_binding(&location))
+            .filter(|old| {
+                old.same_binding_as_form(
+                    &form.host,
+                    &form.port,
+                    &form.username,
+                    form.auth,
+                    &form.identity_file,
+                )
+            })
             .and_then(|old| old.credential_ref.clone());
     }
     if form.auth == SshAuthKind::Password && !new_password && location.credential_ref.is_none() {

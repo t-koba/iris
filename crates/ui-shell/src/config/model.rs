@@ -461,6 +461,32 @@ impl SavedSftpLocation {
             && self.identity_file == other.identity_file
     }
 
+    /// Normalized login/key-binding comparison shared by save logic and the save hint.
+    /// Host is trimmed, the port text must parse to a nonzero port, and the identity
+    /// file only matters for `IdentityFile` auth. The base path never affects binding.
+    pub(crate) fn same_binding_as_form(
+        &self,
+        host: &str,
+        port: &str,
+        username: &str,
+        auth: SshAuthKind,
+        identity_file: &str,
+    ) -> bool {
+        let Some(port) = port.trim().parse::<u16>().ok().filter(|&port| port > 0) else {
+            return false;
+        };
+        let identity_file = if auth == SshAuthKind::IdentityFile {
+            identity_file
+        } else {
+            ""
+        };
+        self.host == host.trim()
+            && self.port == port
+            && self.username == username
+            && self.auth == auth
+            && self.identity_file == identity_file
+    }
+
     pub(crate) fn display_name(&self) -> String {
         let host = if self.host.contains(':') {
             format!("[{}]", self.host)

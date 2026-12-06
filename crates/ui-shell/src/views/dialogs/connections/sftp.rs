@@ -118,11 +118,7 @@ pub(super) fn card<'a>(
         ));
     }
     if form.auth != SshAuthKind::Agent {
-        let retained = locations.iter().any(|location| {
-            form.edit_id.as_deref() == Some(location.id.as_str())
-                && location.auth == form.auth
-                && location.credential_ref.is_some()
-        });
+        let retained = retains_saved_credential(form, locations);
         let hint = if retained {
             tr("connections-sftp-keep-secret")
         } else if form.auth == SshAuthKind::Password {
@@ -165,4 +161,137 @@ pub(super) fn card<'a>(
         .padding(16)
         .style(theme::dialog_card_style)
         .into()
+}
+
+/// Whether the form still matches the saved login/key binding, so a blank secret
+/// field keeps the stored credential. Uses the same normalized decision as save
+/// logic: host (trimmed), port, username, auth kind and identity-file path. A
+/// base-path-only edit preserves the binding.
+pub(super) fn retains_saved_credential(
+    form: &SftpLocationForm,
+    locations: &[SavedSftpLocation],
+) -> bool {
+    locations.iter().any(|location| {
+        form.edit_id.as_deref() == Some(location.id.as_str())
+            && location.credential_ref.is_some()
+            && location.same_binding_as_form(
+                &form.host,
+                &form.port,
+                &form.username,
+                form.auth,
+                &form.identity_file,
+            )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::SavedSftpLocation;
+
+    fn saved_location() -> SavedSftpLocation {
+        SavedSftpLocation {
+            id: "synthetic-sftp".into(),
+            host: "sftp.example.invalid".into(),
+            port: 22,
+            username: "test-user".into(),
+            base_path: "/remote".into(),
+            auth: SshAuthKind::Password,
+            identity_file: String::new(),
+            credential_ref: Some("synthetic-credential".into()),
+        }
+    }
+
+    fn editing_form(saved: &SavedSftpLocation) -> SftpLocationForm {
+        SftpLocationForm::from(saved)
+    }
+
+    #[test]
+    fn sftp_hint_retains_credential_for_base_path_only_edit() {
+        let saved = saved_location();
+        let locations = std::slice::from_ref(&saved);
+        let unchanged = editing_form(&saved);
+        assert!(retains_saved_credential(&unchanged, locations));
+        let mut base_path = unchanged.clone();
+        base_path.base_path = "/different".into();
+        assert!(
+            retains_saved_credential(&base_path, locations),
+            "a base-path-only edit must keep the saved-credential hint",
+        );
+        let mut whitespace_host = unchanged.clone();
+        whitespace_host.host = format!("  {}  ", unchanged.host);
+        assert!(
+            retains_saved_credential(&whitespace_host, locations),
+            "surrounding host whitespace is trimmed by save logic",
+        );
+    }
+
+    #[test]
+    fn sftp_hint_drops_credential_for_changed_login_or_key() {
+        let mut saved = saved_location();
+        saved.auth = SshAuthKind::IdentityFile;
+        saved.identity_file = "synthetic-first-key".into();
+        let locations = std::slice::from_ref(&saved);
+        let unchanged = editing_form(&saved);
+        assert!(retains_saved_credential(&unchanged, locations));
+
+        let mut changed_host = unchanged.clone();
+        changed_host.host = "other.example.invalid".into();
+        assert!(
+            !retains_saved_credential(&changed_host, locations),
+            "a changed host must not promise the saved credential",
+        );
+
+        let mut changed_port = unchanged.clone();
+        changed_port.port = "2223".into();
+        assert!(
+            !retains_saved_credential(&changed_port, locations),
+            "a changed port must not promise the saved credential",
+        );
+
+        let mut changed_user = unchanged.clone();
+        changed_user.username = "other-user".into();
+        assert!(
+            !retains_saved_credential(&changed_user, locations),
+            "a changed username must not promise the saved credential",
+        );
+
+        let mut changed_auth = unchanged.clone();
+        changed_auth.auth = SshAuthKind::Password;
+        assert!(
+            !retains_saved_credential(&changed_auth, locations),
+            "a changed auth kind must not promise the saved credential",
+        );
+
+        let mut changed_key = unchanged.clone();
+        changed_key.identity_file = "synthetic-second-key".into();
+        assert!(
+            !retains_saved_credential(&changed_key, locations),
+            "a new key must not inherit the previous key passphrase",
+        );
+
+        let mut invalid_port = unchanged.clone();
+        invalid_port.port = "not-a-port".into();
+        assert!(
+            !retains_saved_credential(&invalid_port, locations),
+            "an invalid port must not promise the saved credential",
+        );
+    }
+
+    #[test]
+    fn sftp_hint_requires_matching_id_and_stored_credential() {
+        let saved = saved_location();
+        let locations = std::slice::from_ref(&saved);
+        let mut form = editing_form(&saved);
+        form.edit_id = Some("other-id".into());
+        assert!(!retains_saved_credential(&form, locations));
+
+        let mut unstored = saved.clone();
+        unstored.credential_ref = None;
+        let unstored_locations = std::slice::from_ref(&unstored);
+        assert!(!retains_saved_credential(
+            &editing_form(&saved),
+            unstored_locations
+        ));
+    }
 }
