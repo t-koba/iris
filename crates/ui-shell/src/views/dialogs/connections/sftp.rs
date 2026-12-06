@@ -70,7 +70,7 @@ pub(super) fn card<'a>(
         text(AuthChoice(form.auth).to_string()).size(12).into()
     } else {
         pick_list(
-            auth_choices_for(form.auth),
+            auth_choices_for(form.auth, editing),
             Some(AuthChoice(form.auth)),
             |choice| SftpMessage::AuthChanged(choice.0).into(),
         )
@@ -175,19 +175,19 @@ pub(super) fn card<'a>(
 /// Auth choices offered during setup on this platform, in [`SshAuthKind::ALL`] order.
 /// A saved `Agent` choice being edited stays visible where unavailable so existing
 /// settings are preserved; saving is still allowed and the form shows an explicit note.
-fn auth_choices_for(current: SshAuthKind) -> Vec<AuthChoice> {
-    auth_choices_on(cfg!(unix), current)
+fn auth_choices_for(current: SshAuthKind, editing: bool) -> Vec<AuthChoice> {
+    auth_choices_on(cfg!(unix), current, editing)
 }
 
-/// Test hook for [`auth_choices_for`]: `unix` stands in for `cfg!(unix)` so tests
-/// can exercise the unsupported branch on any host.
-fn auth_choices_on(unix: bool, current: SshAuthKind) -> Vec<AuthChoice> {
+/// Test hook: `unix` stands in for `cfg!(unix)`; only an edited saved location
+/// retains its current method when unavailable on this platform.
+fn auth_choices_on(unix: bool, current: SshAuthKind, editing: bool) -> Vec<AuthChoice> {
     let mut choices = SshAuthKind::available_on(unix)
         .iter()
         .copied()
         .map(AuthChoice)
         .collect::<Vec<_>>();
-    if !current.is_available_on(unix) && !choices.contains(&AuthChoice(current)) {
+    if editing && !current.is_available_on(unix) && !choices.contains(&AuthChoice(current)) {
         choices.insert(0, AuthChoice(current));
     }
     choices
@@ -321,17 +321,47 @@ mod tests {
     }
 
     #[test]
+    fn new_sftp_form_uses_available_default_and_saved_agent_stays_visible() {
+        assert_eq!(
+            SftpLocationForm::new_for_platform(true).auth,
+            SshAuthKind::Agent
+        );
+        let new_form = SftpLocationForm::new_for_platform(false);
+        assert!(new_form.edit_id.is_none());
+        assert_eq!(new_form.auth, SshAuthKind::DefaultKey);
+        assert!(new_form.auth.is_available_on(false));
+        let new_choices: Vec<SshAuthKind> = auth_choices_on(false, new_form.auth, false)
+            .iter()
+            .map(|choice| choice.0)
+            .collect();
+        assert_eq!(new_choices, SshAuthKind::WITHOUT_AGENT.to_vec());
+        assert!(!new_choices.contains(&SshAuthKind::Agent));
+
+        let mut saved = saved_location();
+        saved.auth = SshAuthKind::Agent;
+        let editing = editing_form(&saved);
+        assert!(editing.edit_id.is_some());
+        assert_eq!(editing.auth, SshAuthKind::Agent);
+        let edit_choices: Vec<SshAuthKind> = auth_choices_on(false, editing.auth, true)
+            .iter()
+            .map(|choice| choice.0)
+            .collect();
+        assert!(edit_choices.contains(&SshAuthKind::Agent));
+        assert_eq!(edit_choices[0], SshAuthKind::Agent);
+    }
+
+    #[test]
     fn sftp_auth_choices_make_agent_availability_explicit() {
         // Synthetic platform switch: `false` stands in for a non-Unix build so the
         // unsupported branch is exercisable on the host without a live agent.
-        let unix_all: Vec<SshAuthKind> = auth_choices_on(true, SshAuthKind::Password)
+        let unix_all: Vec<SshAuthKind> = auth_choices_on(true, SshAuthKind::Password, false)
             .iter()
             .map(|choice| choice.0)
             .collect();
         assert_eq!(unix_all, SshAuthKind::ALL.to_vec());
         assert!(agent_unavailable_note_on(true).is_none());
 
-        let off_unix: Vec<SshAuthKind> = auth_choices_on(false, SshAuthKind::Password)
+        let off_unix: Vec<SshAuthKind> = auth_choices_on(false, SshAuthKind::Password, false)
             .iter()
             .map(|choice| choice.0)
             .collect();
@@ -344,7 +374,7 @@ mod tests {
 
         // A saved Agent location being edited stays visible where unavailable so
         // existing settings are preserved; the explicit note still shows.
-        let editing_agent: Vec<SshAuthKind> = auth_choices_on(false, SshAuthKind::Agent)
+        let editing_agent: Vec<SshAuthKind> = auth_choices_on(false, SshAuthKind::Agent, true)
             .iter()
             .map(|choice| choice.0)
             .collect();
