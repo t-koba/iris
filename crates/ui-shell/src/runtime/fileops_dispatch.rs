@@ -643,17 +643,25 @@ impl AppRuntime {
         if object_ref.key.stable_id == resolved.root_stable_id {
             return Ok(true);
         }
+        // SFTP `stat` follows links, so it cannot safely recover a missing or
+        // unknown parent-listing type for transfer classification.
+        if resolved.backend_id.0.starts_with("sftp:") {
+            return Err("object type is unknown; refusing to copy or recurse".into());
+        }
         // pCloud encodes folders in the stable ID. Other backends (including SMB) must
         // establish type from metadata when no exact parent snapshot is available.
         if object_ref.key.stable_id.0.starts_with("folder:") {
             return Ok(true);
         }
-        resolved
+        let metadata = resolved
             .adapter
             .stat(&object_ref)
             .await
-            .map(|metadata| metadata.is_dir)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        if !metadata.is_type_known {
+            return Err("object type is unknown; refusing to copy or recurse".into());
+        }
+        Ok(metadata.is_dir)
     }
 
     pub(super) async fn materialize_object_for_open(

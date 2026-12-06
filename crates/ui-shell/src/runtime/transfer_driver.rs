@@ -2649,6 +2649,9 @@ pub(crate) mod tests {
     struct SyntheticSource {
         deleted: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
         stat_calls: Arc<std::sync::atomic::AtomicUsize>,
+        read_calls: Arc<std::sync::atomic::AtomicUsize>,
+        unknown_metadata: bool,
+        sftp_unknown_directory_link: bool,
         can_permanently_delete: bool,
         can_pin_move_source: bool,
         has_version: std::sync::atomic::AtomicBool,
@@ -2701,6 +2704,33 @@ pub(crate) mod tests {
             dir: &ObjectRef,
             _: Option<ListCursor>,
         ) -> Result<ListPage, BackendError> {
+            if self.sftp_unknown_directory_link {
+                match dir.key.stable_id.0.as_str() {
+                    "sftp-root" => {
+                        let mut listed = Self::listed_entry(
+                            dir,
+                            "sftp-root/link-to-root",
+                            "sftp-root/link-to-root",
+                            "link-to-root",
+                            true,
+                        );
+                        let ListedEntry::NameOnly(entry) = &mut listed else {
+                            unreachable!()
+                        };
+                        entry.is_type_known = false;
+                        return Ok(ListPage {
+                            entries: vec![listed],
+                            next_cursor: None,
+                        });
+                    }
+                    "sftp-root/link-to-root" => {
+                        return Err(BackendError::Internal(Box::new(std::io::Error::other(
+                            "synthetic directory link was traversed",
+                        ))));
+                    }
+                    _ => {}
+                }
+            }
             let deleted = self.deleted.lock().unwrap();
             let entries = match dir.key.stable_id.0.as_str() {
                 "smb-root" if !deleted.contains("photos") => {
@@ -2737,6 +2767,8 @@ pub(crate) mod tests {
             range: Option<ByteRange>,
         ) -> Result<ReadHandle, BackendError> {
             assert!(range.is_none(), "the binary fixture fits a single read");
+            self.read_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self.can_pin_move_source {
                 assert!(source
                     .context
@@ -2846,12 +2878,15 @@ pub(crate) mod tests {
             object: &ObjectRef,
             level: MetadataLevel,
         ) -> Result<MetadataResult, BackendError> {
-            let is_dir = matches!(object.key.stable_id.0.as_str(), "smb-root" | "photos")
-                || object.key.stable_id.0.starts_with("folder:");
+            let stable_id = object.key.stable_id.0.as_str();
+            let is_dir = matches!(stable_id, "smb-root" | "photos" | "sftp-root")
+                || (self.sftp_unknown_directory_link && stable_id == "sftp-root/link-to-root")
+                || self.unknown_metadata
+                || stable_id.starts_with("folder:");
             Ok(MetadataResult {
                 level,
                 is_dir,
-                is_type_known: true,
+                is_type_known: !self.unknown_metadata,
                 size: (!is_dir).then_some(READ_ONLY_BYTES.len() as u64),
                 mtime: None,
                 ctime: None,
@@ -3112,6 +3147,95 @@ pub(crate) mod tests {
             "refused move must not copy the destination"
         );
         assert!(deleted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unknown_sftp_directory_link_cannot_enter_copy_recursion() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
+        let backend_id = BackendId("sftp:synthetic".into());
+        let source = Arc::new(SyntheticSource {
+            sftp_unknown_directory_link: true,
+            ..SyntheticSource::default()
+        });
+        let stat_calls = Arc::clone(&source.stat_calls);
+        let read_calls = Arc::clone(&source.read_calls);
+        let location = runtime.register_remote_backend(
+            backend_id,
+            "Synthetic SFTP".into(),
+            StableId("sftp-root".into()),
+            VolumeKind::OtherNetwork,
+            source,
+        );
+        let guidance = runtime.backend_error_guidance();
+        let entries = runtime
+            .read_directory_entries(&location.path, true, None, &guidance)
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].is_dir);
+        assert!(!entries[0].is_type_known);
+        stat_calls.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        let destination = temp.path().join("copy");
+        let error = Arc::clone(&runtime)
+            .apply_pending_item(
+                JobId(9_100_003),
+                0,
+                PendingFileItem {
+                    source: entries[0].object_ref.clone(),
+                    destination_path: destination.to_string_lossy().into_owned(),
+                    installed_path: None,
+                    undoable: true,
+                },
+                false,
+                ConflictResolution::Overwrite,
+                0,
+            )
+            .await
+            .expect_err("unknown SFTP type must not be copied or recursively traversed");
+        assert!(error.message().contains("object type is unknown"));
+        assert!(!destination.exists());
+        assert_eq!(stat_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(read_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn unknown_metadata_is_not_classified_as_a_regular_file_or_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
+        let backend_id = BackendId("test-unknown-type".into());
+        let source = Arc::new(SyntheticSource {
+            unknown_metadata: true,
+            ..SyntheticSource::default()
+        });
+        let stat_calls = Arc::clone(&source.stat_calls);
+        let location = runtime.register_remote_backend(
+            backend_id.clone(),
+            "Unknown type fixture".into(),
+            StableId("root".into()),
+            VolumeKind::OtherNetwork,
+            source,
+        );
+        let object = ObjectRef {
+            context: None,
+            local_path_is_lossy: false,
+            key: ObjectKey {
+                backend_id,
+                stable_id: StableId("unknown".into()),
+            },
+            parent_stable_id: None,
+            display_path: Path::new(&location.path)
+                .join("unknown")
+                .to_string_lossy()
+                .into_owned(),
+        };
+        let error = runtime
+            .is_directory_object(&object)
+            .await
+            .expect_err("unknown metadata cannot authorize file or directory transfers");
+        assert!(error.contains("object type is unknown"));
+        assert_eq!(stat_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
