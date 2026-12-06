@@ -81,6 +81,10 @@ pub enum SshAuthKind {
     Password,
 }
 
+/// Shared unsupported-agent error so setup, open-time and transport layers report the same cause.
+pub const SSH_AGENT_UNSUPPORTED_MESSAGE: &str =
+    "SSH agent authentication is not supported on this platform";
+
 impl SshAuthKind {
     pub const ALL: [SshAuthKind; 4] = [
         SshAuthKind::Agent,
@@ -88,6 +92,39 @@ impl SshAuthKind {
         SshAuthKind::IdentityFile,
         SshAuthKind::Password,
     ];
+
+    /// Auth choices without the SSH agent, for platforms without agent support.
+    pub const WITHOUT_AGENT: [SshAuthKind; 3] = [
+        SshAuthKind::DefaultKey,
+        SshAuthKind::IdentityFile,
+        SshAuthKind::Password,
+    ];
+
+    /// Platform rule: `unix` stands in for `cfg!(unix)` so the unsupported
+    /// branch can be tested on any host.
+    pub fn is_available_on(self, unix: bool) -> bool {
+        match self {
+            SshAuthKind::Agent => unix,
+            SshAuthKind::DefaultKey | SshAuthKind::IdentityFile | SshAuthKind::Password => true,
+        }
+    }
+
+    /// Auth choices offered during setup on the current platform, in [`SshAuthKind::ALL`] order.
+    /// Saved `Agent` locations are preserved and still load; they are just not offered as a
+    /// new choice where unavailable.
+    pub fn available() -> &'static [SshAuthKind] {
+        Self::available_on(cfg!(unix))
+    }
+
+    /// Test hook for [`SshAuthKind::available`]: `unix` stands in for
+    /// `cfg!(unix)` so tests can exercise the unsupported branch on any host.
+    pub fn available_on(unix: bool) -> &'static [SshAuthKind] {
+        if unix {
+            &Self::ALL
+        } else {
+            &Self::WITHOUT_AGENT
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {

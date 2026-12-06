@@ -70,7 +70,7 @@ pub(super) fn card<'a>(
         text(AuthChoice(form.auth).to_string()).size(12).into()
     } else {
         pick_list(
-            SshAuthKind::ALL.map(AuthChoice).to_vec(),
+            auth_choices_for(form.auth),
             Some(AuthChoice(form.auth)),
             |choice| SftpMessage::AuthChanged(choice.0).into(),
         )
@@ -139,6 +139,15 @@ pub(super) fn card<'a>(
             .secure(true),
         ));
     }
+    if agent_unavailable_note().is_some() {
+        fields = fields.push(labeled(
+            String::new(),
+            100.0,
+            text(tr("connections-sftp-agent-unsupported"))
+                .size(10)
+                .color(iced::Color::from_rgb(0.95, 0.55, 0.4)),
+        ));
+    }
     content = content.push(fields);
     if let Some(key) = form.error_key {
         content = content.push(error_card(tr(key)));
@@ -161,6 +170,39 @@ pub(super) fn card<'a>(
         .padding(16)
         .style(theme::dialog_card_style)
         .into()
+}
+
+/// Auth choices offered during setup on this platform, in [`SshAuthKind::ALL`] order.
+/// A saved `Agent` choice being edited stays visible where unavailable so existing
+/// settings are preserved; saving is still allowed and the form shows an explicit note.
+fn auth_choices_for(current: SshAuthKind) -> Vec<AuthChoice> {
+    auth_choices_on(cfg!(unix), current)
+}
+
+/// Test hook for [`auth_choices_for`]: `unix` stands in for `cfg!(unix)` so tests
+/// can exercise the unsupported branch on any host.
+fn auth_choices_on(unix: bool, current: SshAuthKind) -> Vec<AuthChoice> {
+    let mut choices = SshAuthKind::available_on(unix)
+        .iter()
+        .copied()
+        .map(AuthChoice)
+        .collect::<Vec<_>>();
+    if !current.is_available_on(unix) && !choices.contains(&AuthChoice(current)) {
+        choices.insert(0, AuthChoice(current));
+    }
+    choices
+}
+
+/// Whether the setup form must show the explicit unsupported-agent note.
+fn agent_unavailable_note() -> Option<&'static str> {
+    agent_unavailable_note_on(cfg!(unix))
+}
+
+/// Test hook: `unix` stands in for `cfg!(unix)` so tests can exercise the
+/// unsupported branch on any host. The note is shown during setup even when
+/// Agent is not the selected method, so users know why it is not offered.
+fn agent_unavailable_note_on(unix: bool) -> Option<&'static str> {
+    (!unix).then_some("connections-sftp-agent-unsupported")
 }
 
 /// Whether the form still matches the saved login/key binding, so a blank secret
@@ -276,6 +318,38 @@ mod tests {
             !retains_saved_credential(&invalid_port, locations),
             "an invalid port must not promise the saved credential",
         );
+    }
+
+    #[test]
+    fn sftp_auth_choices_make_agent_availability_explicit() {
+        // Synthetic platform switch: `false` stands in for a non-Unix build so the
+        // unsupported branch is exercisable on the host without a live agent.
+        let unix_all: Vec<SshAuthKind> = auth_choices_on(true, SshAuthKind::Password)
+            .iter()
+            .map(|choice| choice.0)
+            .collect();
+        assert_eq!(unix_all, SshAuthKind::ALL.to_vec());
+        assert!(agent_unavailable_note_on(true).is_none());
+
+        let off_unix: Vec<SshAuthKind> = auth_choices_on(false, SshAuthKind::Password)
+            .iter()
+            .map(|choice| choice.0)
+            .collect();
+        assert_eq!(off_unix, SshAuthKind::WITHOUT_AGENT.to_vec());
+        assert!(!off_unix.contains(&SshAuthKind::Agent));
+        assert_eq!(
+            agent_unavailable_note_on(false),
+            Some("connections-sftp-agent-unsupported")
+        );
+
+        // A saved Agent location being edited stays visible where unavailable so
+        // existing settings are preserved; the explicit note still shows.
+        let editing_agent: Vec<SshAuthKind> = auth_choices_on(false, SshAuthKind::Agent)
+            .iter()
+            .map(|choice| choice.0)
+            .collect();
+        assert!(editing_agent.contains(&SshAuthKind::Agent));
+        assert_eq!(editing_agent[0], SshAuthKind::Agent);
     }
 
     #[test]

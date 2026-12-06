@@ -190,3 +190,34 @@ fn configured_rsync_ssh_name_parses() {
     );
     assert_eq!(RemoteTransportKind::from_config_str("Rsync"), None);
 }
+
+#[test]
+fn ssh_auth_availability_is_explicit_per_platform() {
+    // Synthetic platform switch: `false` stands in for a non-Unix build so the
+    // unsupported branch is exercisable on the host without a live agent.
+    for auth in SshAuthKind::ALL {
+        assert!(
+            auth.is_available_on(true),
+            "{auth:?} must stay available on Unix"
+        );
+    }
+    assert!(!SshAuthKind::Agent.is_available_on(false));
+    for auth in [
+        SshAuthKind::DefaultKey,
+        SshAuthKind::IdentityFile,
+        SshAuthKind::Password,
+    ] {
+        assert!(
+            auth.is_available_on(false),
+            "{auth:?} must stay available off Unix"
+        );
+    }
+    assert_eq!(SshAuthKind::available_on(true), SshAuthKind::ALL.as_slice());
+    assert_eq!(
+        SshAuthKind::available_on(false),
+        SshAuthKind::WITHOUT_AGENT.as_slice()
+    );
+    assert!(!SshAuthKind::available_on(false).contains(&SshAuthKind::Agent));
+    // Order is preserved for the remaining methods.
+    assert_eq!(SshAuthKind::available_on(false), &SshAuthKind::ALL[1..]);
+}

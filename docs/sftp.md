@@ -11,6 +11,7 @@ Iris can browse an SFTP server directly, without mounting it in your operating s
    - **Default private key** searches the default key files under `~/.ssh`; enter its passphrase if required.
    - **Identity file** uses a private key at an absolute local path; enter its passphrase if required.
    - **Password** uses the server account password.
+   On Windows, SSH agent authentication is not supported: the setup list omits it for new locations, and opening a saved location that uses it shows an explicit message. The saved location is kept unchanged; edit the location and choose another authentication method to open it there.
 4. Save the location. Saving only records the settings; it does not connect to the server. The location then appears under **SFTP** in the sidebar. Select it to connect and open the server-resolved root. Use **Cancel** beside the connecting row to stop an in-progress open.
 
 When editing a saved location, a blank secret field keeps the existing credential only when its login identity is unchanged: host, port, username, authentication method and, for **IdentityFile**, the key path. A base-path-only change does not change the login identity. Changing a password login requires entering its new password; changing the identity-file path drops the old key passphrase, which must be entered again if the new key is encrypted. Editing or removing a location closes its active session; tabs that were viewing that session return to Home.

@@ -176,7 +176,20 @@ pub(super) fn handle(state: &mut AppState, message: SftpMessage) -> Task<Message
     Task::none()
 }
 
+/// Whether opening `auth` must fail fast with the explicit unsupported-agent
+/// message instead of starting a connection. Saved settings are never deleted
+/// or mutated; this only reports before any network I/O.
+pub(crate) fn agent_open_blocked_on(unix: bool, auth: SshAuthKind) -> bool {
+    auth == SshAuthKind::Agent && !auth.is_available_on(unix)
+}
+
 fn open(state: &mut AppState, id: String) -> Task<Message> {
+    open_on(state, id, cfg!(unix))
+}
+
+/// Test hook for [`open`]: `unix` stands in for `cfg!(unix)` so tests can
+/// exercise the unsupported branch on any host without a live agent.
+fn open_on(state: &mut AppState, id: String, unix: bool) -> Task<Message> {
     if !state.can_open_saved_sftp() {
         return Task::none();
     }
@@ -188,6 +201,15 @@ fn open(state: &mut AppState, id: String) -> Task<Message> {
     else {
         return Task::none();
     };
+    if agent_open_blocked_on(unix, location.auth) {
+        state.add_notification(
+            NotificationSeverity::Error,
+            tr("connections-sftp-open-failed"),
+            tr("connections-sftp-agent-unsupported-help"),
+            vec![],
+        );
+        return Task::none();
+    }
     let generation = Arc::new(CancellationToken::new());
     let pane = state.active_pane;
     state.pending_sftp_open = Some(PendingSftpOpen {
@@ -337,6 +359,59 @@ fn location_for_save(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_open_reports_explicit_help_without_starting_a_connection() {
+        // Synthetic platform switch: `false` stands in for a non-Unix build so the
+        // unsupported branch is exercisable on the host without a live agent.
+        assert!(agent_open_blocked_on(false, SshAuthKind::Agent));
+        assert!(!agent_open_blocked_on(true, SshAuthKind::Agent));
+        for auth in [
+            SshAuthKind::DefaultKey,
+            SshAuthKind::IdentityFile,
+            SshAuthKind::Password,
+        ] {
+            assert!(!agent_open_blocked_on(false, auth));
+            assert!(!agent_open_blocked_on(true, auth));
+        }
+        assert!(super::agent_open_blocked_on(false, SshAuthKind::Agent));
+    }
+
+    #[test]
+    fn opening_saved_agent_location_off_unix_is_explicit_and_keeps_settings() {
+        use crate::test_support::saved_sftp_location;
+        use iced_runtime::task::into_stream;
+
+        let mut location = saved_sftp_location("synthetic-agent-open");
+        location.auth = SshAuthKind::Agent;
+        let mut state = AppState::default();
+        state.layout_restored = true;
+        state.saved_sftp_locations.push(location.clone());
+        for locale in ["en", "ja"] {
+            crate::i18n::initialize(Some(locale));
+            state.pending_sftp_open = None;
+            state.notifications.clear();
+            let task = open_on(&mut state, location.id.clone(), false);
+            assert!(
+                into_stream(task).is_none(),
+                "unsupported agent must not start a connection task"
+            );
+            assert!(
+                state.pending_sftp_open.is_none(),
+                "unsupported agent must not reserve a connection"
+            );
+            let notification = state.notifications.pop().expect("explicit failure");
+            assert_eq!(notification.title, tr("connections-sftp-open-failed"));
+            assert_eq!(
+                notification.message,
+                tr("connections-sftp-agent-unsupported-help")
+            );
+            // Saved settings are preserved, not deleted or mutated.
+            assert_eq!(state.saved_sftp_locations, std::slice::from_ref(&location));
+            assert!(state.pane(0).current_path.is_empty());
+        }
+        crate::i18n::initialize(None);
+    }
 
     fn new_form() -> SftpLocationForm {
         SftpLocationForm {

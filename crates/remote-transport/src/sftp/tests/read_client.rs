@@ -352,6 +352,43 @@ fn connection_options_reject_invalid_fields_before_connecting() {
     assert_eq!(options.validate().unwrap_err(), "SSH password is empty");
 }
 
+#[test]
+fn agent_options_fail_fast_off_unix_without_touching_other_fields() {
+    use crate::SSH_AGENT_UNSUPPORTED_MESSAGE;
+
+    let mapping = mapping_with_auth(SshAuthKind::Agent);
+    let options = SftpConnectionOptions::from(&mapping);
+    // Synthetic platform switch: `false` stands in for a non-Unix build so the
+    // unsupported branch is exercisable on the host without a live agent.
+    assert_eq!(
+        options.validate_on(false).unwrap_err(),
+        SSH_AGENT_UNSUPPORTED_MESSAGE
+    );
+    // Working methods keep validating on every platform.
+    for auth in [
+        SshAuthKind::DefaultKey,
+        SshAuthKind::IdentityFile,
+        SshAuthKind::Password,
+    ] {
+        let mut working = options.clone();
+        working.auth = auth;
+        if auth == SshAuthKind::IdentityFile {
+            working.identity_file = std::env::temp_dir().to_string_lossy().into_owned();
+        }
+        if auth == SshAuthKind::Password {
+            working.password = "synthetic-secret".into();
+        }
+        assert!(
+            working.validate_on(false).is_ok(),
+            "{auth:?} must stay usable off Unix"
+        );
+        assert!(
+            working.validate_on(true).is_ok(),
+            "{auth:?} must stay usable on Unix"
+        );
+    }
+}
+
 #[tokio::test]
 async fn ambiguous_paths_are_rejected_by_the_low_level_client() {
     let (client, mut wire) = connect(None).await;

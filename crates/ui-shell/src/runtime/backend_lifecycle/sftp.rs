@@ -68,6 +68,9 @@ impl AppRuntime {
         location
             .validate()
             .map_err(|error| format!("invalid saved SFTP location: {error}"))?;
+        if let Some(unsupported) = agent_unsupported_error_on(cfg!(unix), location.auth) {
+            return Err(unsupported);
+        }
         let pending = match self.begin_sftp_connection(&location, generation.clone())? {
             SftpConnectionStart::Reuse(existing) => return Ok(existing),
             SftpConnectionStart::Connect(pending) => pending,
@@ -190,6 +193,15 @@ impl AppRuntime {
     }
 }
 
+/// Explicit unsupported-agent error for a saved location on this platform.
+/// `unix` stands in for `cfg!(unix)` so tests can exercise the unsupported branch
+/// on any host. Saved settings are never deleted or mutated; this only fails the
+/// open attempt before any network I/O, preserving host-key verification.
+pub(crate) fn agent_unsupported_error_on(unix: bool, auth: SshAuthKind) -> Option<String> {
+    (!auth.is_available_on(unix))
+        .then(|| crate::remote_transport::SSH_AGENT_UNSUPPORTED_MESSAGE.into())
+}
+
 async fn connect_sftp_backend(
     location: &SavedSftpLocation,
 ) -> Result<(StableId, Arc<SftpAdapter>), &'static str> {
@@ -238,6 +250,26 @@ fn sftp_backend_id(location: &SavedSftpLocation) -> BackendId {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remote_transport::SSH_AGENT_UNSUPPORTED_MESSAGE;
+
+    #[test]
+    fn agent_saved_location_fails_fast_off_unix_without_network() {
+        // Synthetic platform switch: `false` stands in for a non-Unix build so the
+        // unsupported branch is exercisable on the host without a live agent.
+        assert_eq!(
+            agent_unsupported_error_on(false, SshAuthKind::Agent).as_deref(),
+            Some(SSH_AGENT_UNSUPPORTED_MESSAGE)
+        );
+        assert!(agent_unsupported_error_on(true, SshAuthKind::Agent).is_none());
+        for auth in [
+            SshAuthKind::DefaultKey,
+            SshAuthKind::IdentityFile,
+            SshAuthKind::Password,
+        ] {
+            assert!(agent_unsupported_error_on(false, auth).is_none());
+        }
+    }
+
     use iris_backends::localfs::adapter::LocalFsAdapter;
     use std::future::Future;
     use std::pin::pin;

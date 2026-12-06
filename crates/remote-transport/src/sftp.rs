@@ -21,7 +21,7 @@ use tokio::runtime::Handle as RuntimeHandle;
 use tokio::task::JoinSet;
 use tracing::debug;
 
-use crate::{RemoteTransportMapping, SshAuthKind};
+use crate::{RemoteTransportMapping, SshAuthKind, SSH_AGENT_UNSUPPORTED_MESSAGE};
 
 mod adapter;
 pub use adapter::SftpAdapter;
@@ -75,6 +75,16 @@ impl From<&RemoteTransportMapping> for SftpConnectionOptions {
 
 impl SftpConnectionOptions {
     fn validate(&self) -> Result<(), String> {
+        self.validate_on(cfg!(unix))
+    }
+
+    /// Test hook for [`SftpConnectionOptions::validate`]: `unix` stands in for
+    /// `cfg!(unix)` so tests can exercise the unsupported-agent branch on any host.
+    /// Saved settings are never rewritten here; this only fails the connection attempt.
+    fn validate_on(&self, unix: bool) -> Result<(), String> {
+        if self.auth == SshAuthKind::Agent && !SshAuthKind::Agent.is_available_on(unix) {
+            return Err(SSH_AGENT_UNSUPPORTED_MESSAGE.into());
+        }
         if self.host.trim().is_empty() {
             return Err("SSH host is empty".into());
         }
@@ -1197,7 +1207,7 @@ async fn authenticate_with_agent(handle: &mut SshHandle, username: &str) -> Resu
 
 #[cfg(not(unix))]
 async fn authenticate_with_agent(_handle: &mut SshHandle, _username: &str) -> Result<(), String> {
-    Err("SSH agent authentication is not supported on this platform".into())
+    Err(SSH_AGENT_UNSUPPORTED_MESSAGE.into())
 }
 
 async fn authenticate_with_default_key(
