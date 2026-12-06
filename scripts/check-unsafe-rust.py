@@ -7,6 +7,9 @@ import re
 import sys
 from pathlib import Path
 
+# Every first-party Rust source root is scanned; keep this list in sync with new roots.
+AUDIT_ROOTS = ("crates", "prototype/windows-ffmpeg/preview-smoke/src")
+
 # Reviewed low-level boundaries only: filesystem/handle operations, preview
 # ABIs, the block ABI facade, and the macOS menu bridge. The video boundary keeps
 # AVFrame.format raw; the PDF parity smoke uses GetModuleHandleW/GetModuleFileNameW;
@@ -244,10 +247,11 @@ def _self_test() -> None:
             raise AssertionError(f"unsafe scanner self-test: expected {expected}, got {actual}: {source!r}")
 
 
-def audit(root: Path) -> int:
+def audit(roots: list[Path]) -> int:
     repo_root = Path(__file__).resolve().parents[1]
     files_with_unsafe: dict[str, int] = {}
-    for path in sorted(root.rglob("*.rs")):
+    paths = {path for root in roots for path in root.rglob("*.rs")}
+    for path in sorted(paths):
         count = unsafe_token_count(path.read_text(encoding="utf-8"))
         if count:
             files_with_unsafe[path.relative_to(repo_root).as_posix()] = count
@@ -281,14 +285,16 @@ def main() -> int:
         print(error, file=sys.stderr)
         return 1
     repo_root = Path(__file__).resolve().parents[1]
-    root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("crates")
-    if not root.is_absolute():
-        root = repo_root / root
-    root = root.resolve()
-    if not root.is_dir():
-        print(f"Rust source directory does not exist: {root}", file=sys.stderr)
-        return 2
-    return audit(root)
+    root_args = sys.argv[1:] or AUDIT_ROOTS
+    roots = [
+        (Path(root) if Path(root).is_absolute() else repo_root / root).resolve()
+        for root in root_args
+    ]
+    for root in roots:
+        if not root.is_dir():
+            print(f"Rust source directory does not exist: {root}", file=sys.stderr)
+            return 2
+    return audit(roots)
 
 
 if __name__ == "__main__":
