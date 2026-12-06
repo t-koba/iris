@@ -834,7 +834,7 @@ async fn generate_unsupported_remote_raw_extension_fails_before_io() {
 
     let result = ThumbnailPipeline::generate(
         Arc::new(backend),
-        &object("unsupported.nrw"),
+        &object("unsupported.srw"),
         SourceSize::Unavailable,
         &hint,
         Some("image/x-adobe-dng"),
