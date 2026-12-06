@@ -303,8 +303,6 @@ jobs:
       - name: Source safety policy
         if: matrix.os == 'ubuntu-latest'
         run: |
-          command -v rg >/dev/null 2>&1 || { echo "required command is missing: rg" >&2; exit 1; }
-          test -z "$(rg -U -n '#!?\[\s*allow\s*\([^]]*\bunsafe_code\b' crates prototype/windows-ffmpeg/preview-smoke/src --glob '*.rs' || true)"
           python3 scripts/check-unsafe-rust.py
 
       - name: Package Linux AppDir and Debian installer

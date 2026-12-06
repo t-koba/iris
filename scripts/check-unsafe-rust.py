@@ -33,6 +33,7 @@ ALLOWED_FILES = frozenset(
 # reviewed source-token baseline; growth needs explicit review.
 MAX_UNSAFE_TOKENS = 125
 UNSAFE_TOKEN = re.compile(r"\bunsafe\b")
+UNSAFE_CODE_ALLOW = re.compile(r"#\s*!?\s*\[\s*allow\s*\([^]]*\bunsafe_code\b")
 
 
 def _identifier_start(char: str) -> bool:
@@ -245,6 +246,18 @@ def _self_test() -> None:
         actual = unsafe_token_count(source)
         if actual != expected:
             raise AssertionError(f"unsafe scanner self-test: expected {expected}, got {actual}: {source!r}")
+    allow_cases = [
+        ("#[allow(deprecated)] fn legacy() {}", False),
+        ("#[allow(unsafe_code)] fn blocked() {}", True),
+        ("#![allow(\n    unsafe_code,\n)]", True),
+        ('// #[allow(unsafe_code)]\nlet text = "#![allow(unsafe_code)]";', False),
+    ]
+    for source, expected in allow_cases:
+        actual = bool(UNSAFE_CODE_ALLOW.search(code_without_comments_or_literals(source)))
+        if actual != expected:
+            raise AssertionError(
+                f"unsafe allow self-test: expected {expected}, got {actual}: {source!r}"
+            )
 
 
 def audit(roots: list[Path]) -> int:
@@ -252,9 +265,15 @@ def audit(roots: list[Path]) -> int:
     files_with_unsafe: dict[str, int] = {}
     paths = {path for root in roots for path in root.rglob("*.rs")}
     for path in sorted(paths):
-        count = unsafe_token_count(path.read_text(encoding="utf-8"))
+        source = path.read_text(encoding="utf-8")
+        code = code_without_comments_or_literals(source)
+        relative_path = path.relative_to(repo_root).as_posix()
+        if UNSAFE_CODE_ALLOW.search(code):
+            print(f"unsafe-code lint suppression found in: {relative_path}", file=sys.stderr)
+            return 1
+        count = len(UNSAFE_TOKEN.findall(code))
         if count:
-            files_with_unsafe[path.relative_to(repo_root).as_posix()] = count
+            files_with_unsafe[relative_path] = count
 
     unexpected = sorted(set(files_with_unsafe) - ALLOWED_FILES)
     if unexpected:
