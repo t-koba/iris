@@ -52,7 +52,7 @@ pub struct SftpConnectionOptions {
     pub auth: SshAuthKind,
     /// Path to the private key for `IdentityFile` authentication.
     pub identity_file: String,
-    /// Password for `Password` authentication, or key passphrase for `IdentityFile`.
+    /// Password for `Password` auth, or a key passphrase for `DefaultKey`/`IdentityFile` auth.
     pub password: String,
 }
 
@@ -782,7 +782,9 @@ async fn connect_ssh(options: &SftpConnectionOptions, username: &str) -> Result<
 
     match options.auth {
         SshAuthKind::Agent => authenticate_with_agent(&mut handle, username).await?,
-        SshAuthKind::DefaultKey => authenticate_with_default_key(&mut handle, username).await?,
+        SshAuthKind::DefaultKey => {
+            authenticate_with_default_key(&mut handle, username, options).await?
+        }
         SshAuthKind::IdentityFile => {
             authenticate_with_identity_file(&mut handle, username, options).await?
         }
@@ -1201,6 +1203,7 @@ async fn authenticate_with_agent(_handle: &mut SshHandle, _username: &str) -> Re
 async fn authenticate_with_default_key(
     handle: &mut SshHandle,
     username: &str,
+    options: &SftpConnectionOptions,
 ) -> Result<(), String> {
     let key_paths = default_private_key_paths();
     if key_paths.is_empty() {
@@ -1208,8 +1211,9 @@ async fn authenticate_with_default_key(
     }
 
     let preferred_hash = preferred_rsa_hash(handle).await?;
+    let passphrase = key_passphrase(options);
     for key_path in key_paths {
-        if try_private_key(handle, username, &key_path, None, preferred_hash).await? {
+        if try_private_key(handle, username, &key_path, passphrase, preferred_hash).await? {
             return Ok(());
         }
     }
@@ -1255,6 +1259,10 @@ async fn try_private_key(
     Ok(accepted)
 }
 
+fn key_passphrase(options: &SftpConnectionOptions) -> Option<&str> {
+    (!options.password.is_empty()).then_some(options.password.as_str())
+}
+
 async fn authenticate_with_identity_file(
     handle: &mut SshHandle,
     username: &str,
@@ -1266,8 +1274,15 @@ async fn authenticate_with_identity_file(
     }
 
     let preferred_hash = preferred_rsa_hash(handle).await?;
-    let passphrase = (!options.password.is_empty()).then_some(options.password.as_str());
-    if try_private_key(handle, username, key_path, passphrase, preferred_hash).await? {
+    if try_private_key(
+        handle,
+        username,
+        key_path,
+        key_passphrase(options),
+        preferred_hash,
+    )
+    .await?
+    {
         return Ok(());
     }
 
@@ -2021,6 +2036,49 @@ mod tests {
     use russh_sftp::protocol::{Attrs, Data, File, Handle, Name, Status, Version};
     use russh_sftp::server::StatusReply;
     use tokio::sync::Mutex as TokioMutex;
+
+    #[test]
+    fn default_key_auth_uses_the_configured_passphrase() {
+        let passphrase = "synthetic-default-key-passphrase";
+        let key = russh::keys::PrivateKey::new(
+            russh::keys::ssh_key::private::KeypairData::Ed25519(
+                russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[0x5a; 32]),
+            ),
+            "synthetic-test-key",
+        )
+        .expect("synthetic private key");
+        let encrypted = key
+            .encrypt_with(
+                russh::keys::ssh_key::Cipher::Aes256Ctr,
+                russh::keys::ssh_key::Kdf::Bcrypt {
+                    salt: vec![7; 16],
+                    rounds: 1,
+                },
+                0x1234_5678,
+                passphrase,
+            )
+            .expect("encrypt synthetic key");
+        let temp = tempfile::tempdir().expect("temporary key directory");
+        let path = temp.path().join("id_ed25519");
+        encrypted
+            .write_openssh_file(&path, russh::keys::ssh_key::LineEnding::LF)
+            .expect("write encrypted key");
+        let options = SftpConnectionOptions {
+            host: "localhost".into(),
+            port: 22,
+            username: "synthetic-user".into(),
+            auth: SshAuthKind::DefaultKey,
+            identity_file: String::new(),
+            password: passphrase.into(),
+        };
+
+        let mut without_passphrase = options.clone();
+        without_passphrase.password.clear();
+        assert!(russh::keys::load_secret_key(&path, key_passphrase(&without_passphrase)).is_err());
+        assert!(russh::keys::load_secret_key(&path, Some("wrong-passphrase")).is_err());
+        assert!(russh::keys::load_secret_key(&path, key_passphrase(&options)).is_ok());
+        assert!(!format!("{options:?}").contains(passphrase));
+    }
 
     #[test]
     fn default_private_key_candidates_exclude_rsa() {
