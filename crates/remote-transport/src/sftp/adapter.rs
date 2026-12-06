@@ -1,0 +1,545 @@
+use std::collections::VecDeque;
+use std::future::{ready, Future};
+use std::io;
+use std::num::NonZeroUsize;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use iris_core_domain::backend_adapter::BackendAdapter;
+use iris_core_domain::types::capability::CapabilitySet;
+use iris_core_domain::types::error::{BackendError, NetworkErrorDetail};
+use iris_core_domain::types::list::{EntryNameOnly, ListCursor, ListPage, ListedEntry};
+use iris_core_domain::types::metadata::{MetadataLevel, MetadataResult};
+use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef, StableId};
+use iris_core_domain::types::operation::{OperationTicket, WriteOutcome};
+use iris_core_domain::types::options::{ConflictResolution, CopyOptions, DeleteMode, MoveOptions};
+use iris_core_domain::types::progress::ByteRange;
+use iris_core_domain::types::read_handle::ReadHandle;
+use iris_core_domain::types::session::BackendSession;
+use tokio::io::AsyncRead;
+use tokio::sync::OnceCell;
+use tokio::task::AbortHandle;
+use tokio::time::{sleep_until, Instant};
+
+use super::{
+    join_remote_path, remote_parent, SftpClient, SftpConnectionOptions, SftpDirCursor, SftpError,
+    SftpStatusCode,
+};
+
+const PAGE_SIZE: NonZeroUsize = NonZeroUsize::new(256).unwrap();
+const MAX_IDLE_CURSORS: usize = 16;
+const CURSOR_TTL: Duration = Duration::from_secs(30);
+
+/// Read-only SFTP backend. Call [`BackendAdapter::connect`] before using [`Self::root_ref`].
+/// Object keys are absolute remote paths; display paths are relative to the canonical root.
+/// The root restricts references lexically, not through server-side symlinks.
+///
+/// Paths use `/` separators on every platform. UTF-8 names are not normalized or rewritten.
+/// Any name containing U+FFFD is unsupported: `russh-sftp` decodes filename bytes with
+/// `String::from_utf8(...).unwrap_or_else(|_| String::from_utf8_lossy(...))`, so invalid
+/// bytes and a literal U+FFFD are indistinguishable after decoding. The adapter fails
+/// closed and never addresses such names on the wire: a canonical root containing U+FFFD
+/// is rejected, listed entries containing it are surfaced only as `is_inaccessible`, and
+/// every other operation rejects such paths before any network I/O. `local_path_is_lossy`
+/// stays `false` (it describes local filesystem paths) and is not used for this check.
+///
+/// List cursors are single-use and bound to their directory. At most 16 idle cursors are
+/// retained per adapter, for up to 30 seconds since their last page. A final page may be empty
+/// when the server returns EOF separately from the last batch of names.
+pub struct SftpAdapter {
+    backend_id: BackendId,
+    options: SftpConnectionOptions,
+    remote_root: String,
+    connected: OnceCell<Connected>,
+    cursors: CursorRegistry,
+}
+
+struct Connected {
+    client: SftpClient,
+    root: String,
+}
+
+impl SftpAdapter {
+    /// Configure an absolute remote root. Call `connect` to resolve it and verify that
+    /// it is a directory before constructing or using references.
+    pub fn new(
+        backend_id: BackendId,
+        options: SftpConnectionOptions,
+        remote_root: impl Into<String>,
+    ) -> Result<Self, BackendError> {
+        let remote_root = remote_root.into();
+        if !remote_root.starts_with('/')
+            || remote_root.contains('\0')
+            || remote_root.contains('\u{FFFD}')
+        {
+            return Err(invalid_input("SFTP root must be an absolute remote path"));
+        }
+        Ok(Self {
+            backend_id,
+            options,
+            remote_root,
+            connected: OnceCell::new(),
+            cursors: CursorRegistry::default(),
+        })
+    }
+
+    /// Return the connected backend's root reference (with an empty display path).
+    pub fn root_ref(&self) -> Result<ObjectRef, BackendError> {
+        Ok(self.make_ref(&self.connected()?.root, "", None))
+    }
+
+    async fn connect_with(
+        &self,
+        client: impl Future<Output = Result<SftpClient, String>>,
+    ) -> Result<BackendSession, BackendError> {
+        let connected = self
+            .connected
+            .get_or_try_init(|| async {
+                let client = client
+                    .await
+                    .map_err(|error| internal(io::Error::other(error)))?;
+                let configured = self.make_ref(&self.remote_root, &self.remote_root, None);
+                let root = client
+                    .canonicalize(&self.remote_root)
+                    .await
+                    .map_err(|error| protocol_error(error, &configured, "canonicalize"))?;
+                if root.contains('\u{FFFD}') {
+                    return Err(invalid_input(
+                        "SFTP root contains an unsupported U+FFFD character",
+                    ));
+                }
+                if relative_to_root("/", &root).is_none() {
+                    return Err(invalid_input("SFTP server returned a non-canonical root"));
+                }
+                let attrs = client
+                    .stat(&root)
+                    .await
+                    .map_err(|error| protocol_error(error, &configured, "stat root"))?;
+                if !attrs.file_type().is_dir() {
+                    return Err(invalid_input("SFTP root is not a directory"));
+                }
+                Ok(Connected { client, root })
+            })
+            .await?;
+        Ok(BackendSession {
+            backend_id: self.backend_id.clone(),
+            display_name: format!(
+                "SFTP: {}:{}{}",
+                self.options.host, self.options.port, connected.root
+            ),
+        })
+    }
+
+    fn connected(&self) -> Result<&Connected, BackendError> {
+        self.connected.get().ok_or_else(|| {
+            internal(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "SFTP adapter is not connected",
+            ))
+        })
+    }
+
+    fn resolve<'a>(
+        &self,
+        object: &'a ObjectRef,
+    ) -> Result<(&Connected, &'a str, &'a str), BackendError> {
+        if object.key.backend_id != self.backend_id {
+            return Err(invalid_input("SFTP reference belongs to another backend"));
+        }
+        object.ensure_operable()?;
+        let path = &object.key.stable_id.0;
+        if path.contains('\u{FFFD}') {
+            return Err(invalid_input(
+                "SFTP path contains an unsupported U+FFFD character",
+            ));
+        }
+        let connected = self.connected()?;
+        let relative = relative_to_root(&connected.root, path).ok_or_else(|| {
+            invalid_input("SFTP reference is not a canonical path within the root")
+        })?;
+        Ok((connected, path, relative))
+    }
+
+    fn make_ref(
+        &self,
+        path: &str,
+        relative: &str,
+        parent_stable_id: Option<StableId>,
+    ) -> ObjectRef {
+        ObjectRef {
+            key: ObjectKey {
+                backend_id: self.backend_id.clone(),
+                stable_id: StableId(path.to_owned()),
+            },
+            display_path: relative.to_owned(),
+            parent_stable_id,
+            context: None,
+            local_path_is_lossy: false,
+        }
+    }
+
+    fn child_ref(&self, path: &str, relative: &str, name: &str) -> Result<ObjectRef, BackendError> {
+        if !valid_name(name) {
+            return Err(invalid_input("invalid SFTP child name"));
+        }
+        Ok(self.make_ref(
+            &join_remote_path(path, name),
+            &join_remote_path(relative, name),
+            Some(StableId(path.to_owned())),
+        ))
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.contains(['/', '\0']) && !name.contains('\u{FFFD}')
+}
+
+fn relative_to_root<'a>(root: &str, path: &'a str) -> Option<&'a str> {
+    if path == root {
+        return Some("");
+    }
+    let relative = path
+        .strip_prefix(root.trim_end_matches('/'))?
+        .strip_prefix('/')?;
+    relative.split('/').all(valid_name).then_some(relative)
+}
+
+// Match BackendAdapter's boxed futures without a proc-macro dependency.
+type BackendFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, BackendError>> + Send + 'a>>;
+
+// Reject required mutation methods immediately, including the default buffering write.
+macro_rules! unsupported_operations {
+    ($(fn $op:ident [$($borrow:lifetime),+] ($($arg:ident: $ty:ty),*) -> $out:ty;)*) => {$(
+        fn $op<'s, $($borrow,)+ 'a>(&'s self, $($arg: $ty),*) -> BackendFuture<'a, $out>
+        where 's: 'a, $($borrow: 'a,)+ Self: 'a,
+        {
+            Box::pin(ready(Err(BackendError::Unsupported { operation: stringify!($op) })))
+        }
+    )*};
+}
+
+impl BackendAdapter for SftpAdapter {
+    fn connect<'s, 'a>(&'s self) -> BackendFuture<'a, BackendSession>
+    where
+        's: 'a,
+        Self: 'a,
+    {
+        Box::pin(self.connect_with(SftpClient::connect(&self.options)))
+    }
+
+    fn list_names<'s, 'o, 'a>(
+        &'s self,
+        dir: &'o ObjectRef,
+        cursor: Option<ListCursor>,
+    ) -> BackendFuture<'a, ListPage>
+    where
+        's: 'a,
+        'o: 'a,
+        Self: 'a,
+    {
+        Box::pin(async move {
+            let (connected, path, relative) = self.resolve(dir)?;
+            let mut cursor = match cursor {
+                Some(token) => self.cursors.take(token, path)?,
+                None => connected
+                    .client
+                    .open_dir(path)
+                    .await
+                    .map_err(|error| protocol_error(error, dir, "open directory"))?,
+            };
+            let Some(entries) = cursor
+                .next_page(PAGE_SIZE)
+                .await
+                .map_err(|error| protocol_error(error, dir, "read directory"))?
+            else {
+                return Ok(ListPage {
+                    entries: Vec::new(),
+                    next_cursor: None,
+                });
+            };
+            let entries = entries
+                .into_iter()
+                .map(|entry| {
+                    let kind = entry.metadata.file_type();
+                    if entry.name.contains('\u{FFFD}') {
+                        // Fail closed without addressing the ambiguous name: surface it
+                        // only as inaccessible. `resolve` rejects the embedded path
+                        // before any I/O, and `local_path_is_lossy` stays `false`.
+                        let object_ref = self.make_ref(
+                            &join_remote_path(path, &entry.name),
+                            &join_remote_path(relative, &entry.name),
+                            Some(StableId(path.to_owned())),
+                        );
+                        return Ok(ListedEntry::NameOnly(EntryNameOnly {
+                            object_ref,
+                            name: entry.name,
+                            is_dir: kind.is_dir(),
+                            is_symlink: kind.is_symlink(),
+                            is_inaccessible: true,
+                        }));
+                    }
+                    let object_ref = self.child_ref(path, relative, &entry.name)?;
+                    Ok(ListedEntry::NameOnly(EntryNameOnly {
+                        object_ref,
+                        name: entry.name,
+                        is_dir: kind.is_dir(),
+                        is_symlink: kind.is_symlink(),
+                        is_inaccessible: false,
+                    }))
+                })
+                .collect::<Result<_, BackendError>>()?;
+            Ok(ListPage {
+                entries,
+                next_cursor: Some(
+                    self.cursors
+                        .insert(path, cursor, Instant::now() + CURSOR_TTL),
+                ),
+            })
+        })
+    }
+
+    fn stat<'s, 'o, 'a>(&'s self, object: &'o ObjectRef) -> BackendFuture<'a, MetadataResult>
+    where
+        's: 'a,
+        'o: 'a,
+        Self: 'a,
+    {
+        Box::pin(async move {
+            let (connected, path, _) = self.resolve(object)?;
+            metadata(&connected.client, path, object).await
+        })
+    }
+
+    fn read<'s, 'o, 'a>(
+        &'s self,
+        object: &'o ObjectRef,
+        range: Option<ByteRange>,
+    ) -> BackendFuture<'a, ReadHandle>
+    where
+        's: 'a,
+        'o: 'a,
+        Self: 'a,
+    {
+        Box::pin(async move {
+            let (connected, path, _) = self.resolve(object)?;
+            let metadata = metadata(&connected.client, path, object).await?;
+            if metadata.is_dir {
+                return Err(invalid_input("cannot read an SFTP directory as a file"));
+            }
+            let offset = range.as_ref().map_or(0, |range| range.offset);
+            let length = range.as_ref().and_then(|range| range.length);
+            let stream = connected
+                .client
+                .open_read(path, offset, length)
+                .await
+                .map_err(|error| protocol_error(error, object, "open for read"))?;
+            Ok(ReadHandle {
+                stream: Box::pin(stream),
+                // The size is a snapshot, not a revision pin. The stream stops at the
+                // requested length or the server's actual EOF, whichever comes first.
+                content_length: match (metadata.size, length) {
+                    (Some(size), requested) => {
+                        let available = size.saturating_sub(offset);
+                        Some(available.min(requested.unwrap_or(available)))
+                    }
+                    (None, Some(requested)) => Some(requested),
+                    (None, None) => None,
+                },
+                content_range: range,
+            })
+        })
+    }
+
+    fn object_ref_for_child(
+        &self,
+        parent: &ObjectRef,
+        name: &str,
+    ) -> Result<Option<ObjectRef>, BackendError> {
+        let (_, path, relative) = self.resolve(parent)?;
+        self.child_ref(path, relative, name).map(Some)
+    }
+
+    fn object_ref_for_relative_path(
+        &self,
+        relative: &str,
+    ) -> Result<Option<ObjectRef>, BackendError> {
+        if relative.is_empty() {
+            return self.root_ref().map(Some);
+        }
+        if !relative.split('/').all(valid_name) {
+            return Err(invalid_input("invalid SFTP relative path"));
+        }
+        let path = join_remote_path(&self.connected()?.root, relative);
+        Ok(Some(self.make_ref(
+            &path,
+            relative,
+            remote_parent(&path).map(StableId),
+        )))
+    }
+
+    fn get_metadata<'s, 'o, 'a>(
+        &'s self,
+        object: &'o ObjectRef,
+        _level: MetadataLevel,
+    ) -> BackendFuture<'a, MetadataResult>
+    where
+        's: 'a,
+        'o: 'a,
+        Self: 'a,
+    {
+        self.stat(object)
+    }
+
+    fn get_stable_id<'s, 'o, 'a>(&'s self, object: &'o ObjectRef) -> BackendFuture<'a, StableId>
+    where
+        's: 'a,
+        'o: 'a,
+        Self: 'a,
+    {
+        Box::pin(ready(
+            self.resolve(object).map(|_| object.key.stable_id.clone()),
+        ))
+    }
+
+    fn capabilities(&self) -> CapabilitySet {
+        CapabilitySet {
+            can_range_read: true,
+            ..CapabilitySet::default()
+        }
+    }
+
+    unsupported_operations! {
+        fn write_object ['o] (_dst: &'o ObjectRef, _data: Vec<u8>, _on_conflict: ConflictResolution) -> OperationTicket;
+        fn write_from_reader ['o] (_dst: &'o ObjectRef, _reader: Pin<Box<dyn AsyncRead + Send>>, _length: Option<u64>, _on_conflict: ConflictResolution) -> WriteOutcome;
+        fn mkdir ['o, 'n] (_parent: &'o ObjectRef, _name: &'n str) -> ObjectRef;
+        fn copy ['src, 'dst] (_src: &'src ObjectRef, _dst: &'dst ObjectRef, _options: CopyOptions) -> OperationTicket;
+        fn move_object ['src, 'dst] (_src: &'src ObjectRef, _dst: &'dst ObjectRef, _options: MoveOptions) -> OperationTicket;
+        fn delete ['o] (_object: &'o ObjectRef, _mode: DeleteMode) -> OperationTicket;
+    }
+}
+
+async fn metadata(
+    client: &SftpClient,
+    path: &str,
+    object: &ObjectRef,
+) -> Result<MetadataResult, BackendError> {
+    let attrs = client
+        .stat(path)
+        .await
+        .map_err(|error| protocol_error(error, object, "stat"))?;
+    let is_dir = attrs.file_type().is_dir();
+    Ok(MetadataResult {
+        level: MetadataLevel::L1,
+        is_dir,
+        size: if is_dir { None } else { attrs.size },
+        mtime: attrs.modified().ok(),
+        ctime: None,
+        content_type: None,
+        etag: None,
+    })
+}
+
+#[derive(Default)]
+struct CursorRegistry(Arc<Mutex<VecDeque<IdleCursor>>>);
+
+struct IdleCursor {
+    id: u64,
+    path: String,
+    cursor: SftpDirCursor,
+    deadline: Instant,
+    _expiry: AbortOnDrop,
+}
+
+struct AbortOnDrop(AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl CursorRegistry {
+    fn insert(&self, path: &str, cursor: SftpDirCursor, deadline: Instant) -> ListCursor {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let mut idle = self.0.lock().unwrap();
+        if idle.len() == MAX_IDLE_CURSORS {
+            idle.pop_front();
+        }
+        // Hold the lock until registered. The timer cannot keep the adapter's registry alive.
+        let registry = Arc::downgrade(&self.0);
+        let expiry = tokio::spawn(async move {
+            sleep_until(deadline).await;
+            if let Some(registry) = registry.upgrade() {
+                registry.lock().unwrap().retain(|entry| entry.id != id);
+            }
+        });
+        idle.push_back(IdleCursor {
+            id,
+            path: path.to_owned(),
+            cursor,
+            deadline,
+            _expiry: AbortOnDrop(expiry.abort_handle()),
+        });
+        ListCursor(format!("sftp:{id}"))
+    }
+
+    fn take(&self, token: ListCursor, path: &str) -> Result<SftpDirCursor, BackendError> {
+        let invalid = || invalid_input("invalid, expired or consumed SFTP list cursor");
+        let id = token
+            .0
+            .strip_prefix("sftp:")
+            .and_then(|id| id.parse::<u64>().ok())
+            .ok_or_else(invalid)?;
+        let mut idle = self.0.lock().unwrap();
+        let idx = idle
+            .iter()
+            .position(|entry| entry.id == id && entry.path == path)
+            .ok_or_else(invalid)?;
+        let entry = idle.remove(idx).unwrap();
+        if Instant::now() >= entry.deadline {
+            return Err(invalid());
+        }
+        Ok(entry.cursor)
+    }
+}
+
+fn internal(error: impl std::error::Error + Send + Sync + 'static) -> BackendError {
+    BackendError::Internal(Box::new(error))
+}
+
+fn invalid_input(message: &'static str) -> BackendError {
+    internal(io::Error::new(io::ErrorKind::InvalidInput, message))
+}
+
+fn protocol_error(error: SftpError, object: &ObjectRef, operation: &'static str) -> BackendError {
+    match error {
+        SftpError::Status(ref status) => match status.status_code {
+            SftpStatusCode::NoSuchFile => BackendError::NotFound {
+                object: Box::new(object.clone()),
+            },
+            SftpStatusCode::PermissionDenied => BackendError::PermissionDenied {
+                object: Box::new(object.clone()),
+                operation,
+            },
+            SftpStatusCode::OpUnsupported => BackendError::Unsupported { operation },
+            SftpStatusCode::NoConnection | SftpStatusCode::ConnectionLost => {
+                BackendError::Network(NetworkErrorDetail {
+                    message: error.to_string(),
+                    is_timeout: false,
+                })
+            }
+            _ => internal(error),
+        },
+        SftpError::Timeout | SftpError::IO(_) => BackendError::Network(NetworkErrorDetail {
+            message: error.to_string(),
+            is_timeout: matches!(error, SftpError::Timeout),
+        }),
+        _ => internal(error),
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -2,7 +2,7 @@
 name = "iris-remote-transport"
 version.workspace = true
 edition = "2021"
-description = "Direct SFTP and rsync transfers for mounted SMB/NFS shares."
+description = "Read-only SFTP browsing and direct transfers for mounted SMB/NFS shares."
 publish = false
 
 [dependencies]

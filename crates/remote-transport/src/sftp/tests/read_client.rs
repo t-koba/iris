@@ -1,10 +1,14 @@
 use super::*;
 use tokio::sync::{mpsc, Notify};
 
-const CONTENT: &[u8] = b"0123456789";
+pub(in crate::sftp) const CONTENT: &[u8] = b"0123456789";
+pub(in crate::sftp) const UTF8_NAME: &str = "cafe\u{301}\\写真 %.raw";
+pub(in crate::sftp) const REPLACEMENT_NAME: &str = "bad\u{FFFD}name";
+pub(in crate::sftp) const REPLACEMENT_ROOT: &str = "/root\u{FFFD}";
+pub(in crate::sftp) const MTIME: u32 = 1_700_000_000;
 
 #[derive(Debug, PartialEq, Eq)]
-enum Request {
+pub(in crate::sftp) enum Request {
     OpenDir,
     ReadDir,
     Read(u64, u32),
@@ -39,12 +43,17 @@ impl ReadServer {
 
 fn attributes(name: &str) -> FileAttributes {
     let mut attrs = FileAttributes::empty();
-    if name == "link" {
-        attrs.permissions = Some(0o120777);
-    } else {
-        attrs.permissions = Some(0o100644);
-        attrs.size = Some(CONTENT.len() as u64);
-    }
+    attrs.permissions = Some(match name {
+        "link" => 0o120777,
+        "folder" | "/root" | "/root/mixed" => 0o040755,
+        _ if name == REPLACEMENT_ROOT => 0o040755,
+        _ => {
+            attrs.size = Some(CONTENT.len() as u64);
+            0o100644
+        }
+    });
+    attrs.atime = Some(MTIME - 1);
+    attrs.mtime = Some(MTIME);
     attrs
 }
 
@@ -65,18 +74,40 @@ impl russh_sftp::server::Handler for ReadServer {
     }
 
     async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
-        assert_eq!(path, ".");
+        let resolved = match path.as_str() {
+            "." | "/alias" => "/root",
+            "/alias-replacement" => REPLACEMENT_ROOT,
+            "/root/a" => "/root/a",
+            _ => return Err(StatusCode::NoSuchFile.into()),
+        };
         Ok(Name {
             id,
-            files: vec![File::new("/root", FileAttributes::empty())],
+            files: vec![File::new(resolved, FileAttributes::empty())],
         })
     }
 
     async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-        assert_eq!(path, "/root/link");
+        let name = match path.as_str() {
+            "/root/link" => "target",
+            "/root" => "/root",
+            "/root/a" => "a",
+            "/root/folder" => "folder",
+            "/root/mixed" => "/root/mixed",
+            _ if path.as_str() == REPLACEMENT_ROOT => REPLACEMENT_ROOT,
+            _ if path.strip_prefix("/root/mixed/") == Some("ok") => "ok",
+            _ if path.strip_prefix("/root/mixed/") == Some(REPLACEMENT_NAME) => REPLACEMENT_NAME,
+            "/root/omitted" => {
+                return Ok(Attrs {
+                    id,
+                    attrs: FileAttributes::empty(),
+                })
+            }
+            _ if path.strip_prefix("/root/") == Some(UTF8_NAME) => UTF8_NAME,
+            _ => return Err(StatusCode::NoSuchFile.into()),
+        };
         Ok(Attrs {
             id,
-            attrs: attributes("target"),
+            attrs: attributes(name),
         })
     }
 
@@ -92,8 +123,13 @@ impl russh_sftp::server::Handler for ReadServer {
     }
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
-        assert_eq!(path, "/root");
-        let handle = self.allocate(id, Some(0));
+        let page = match path.as_str() {
+            "/root" => 0,
+            "/root/folder" => 4,
+            "/root/mixed" => 10,
+            _ => return Err(StatusCode::NoSuchFile.into()),
+        };
+        let handle = self.allocate(id, Some(page));
         self.record(Request::OpenDir).await;
         Ok(handle)
     }
@@ -103,8 +139,10 @@ impl russh_sftp::server::Handler for ReadServer {
         let page = self.handles.get_mut(&handle).unwrap().as_mut().unwrap();
         let names: &[&str] = match *page {
             0 => &[".", ".."],
-            1 => &["a", "link", ".hidden"],
-            2 => &["z"],
+            1 => &["a", "link", ".hidden", "folder"],
+            2 => &[UTF8_NAME],
+            4 => &["../outside"],
+            10 => &["ok", REPLACEMENT_NAME],
             _ => return Err(StatusCode::Eof.into()),
         };
         *page += 1;
@@ -124,7 +162,13 @@ impl russh_sftp::server::Handler for ReadServer {
         flags: OpenFlags,
         _: FileAttributes,
     ) -> Result<Handle, Self::Error> {
-        assert_eq!(filename, "/root/a");
+        assert!(
+            matches!(filename.strip_prefix("/root/"), Some("a" | UTF8_NAME))
+                || filename == "/root/mixed/ok"
+                || filename == "/root/omitted"
+                || filename.strip_prefix("/root/mixed/") == Some(REPLACEMENT_NAME),
+            "unexpected OPEN for {filename}"
+        );
         assert_eq!(flags.bits(), OpenFlags::READ.bits());
         Ok(self.allocate(id, None))
     }
@@ -160,25 +204,25 @@ impl russh_sftp::server::Handler for ReadServer {
     }
 }
 
-struct Wire {
-    requests: mpsc::UnboundedReceiver<Request>,
-    resume: Arc<Notify>,
+pub(in crate::sftp) struct Wire {
+    pub(in crate::sftp) requests: mpsc::UnboundedReceiver<Request>,
+    pub(in crate::sftp) resume: Arc<Notify>,
 }
 
 impl Wire {
-    async fn next(&mut self) -> Request {
+    pub(in crate::sftp) async fn next(&mut self) -> Request {
         tokio::time::timeout(Duration::from_secs(5), self.requests.recv())
             .await
             .expect("missing SFTP request")
             .expect("SFTP server stopped")
     }
 
-    async fn closed(&mut self, id: usize) {
+    pub(in crate::sftp) async fn closed(&mut self, id: usize) {
         assert_eq!(self.next().await, Request::Close(format!("opaque-{id}")));
     }
 }
 
-async fn connect(pause: Option<Request>) -> (SftpClient, Wire) {
+pub(in crate::sftp) async fn connect(pause: Option<Request>) -> (SftpClient, Wire) {
     let (client, server) = tokio::io::duplex(4096);
     let (sender, requests) = mpsc::unbounded_channel();
     let resume = Arc::new(Notify::new());
@@ -233,6 +277,30 @@ fn connection_options_reject_invalid_fields_before_connecting() {
 }
 
 #[tokio::test]
+async fn ambiguous_paths_are_rejected_by_the_low_level_client() {
+    let (client, mut wire) = connect(None).await;
+    let ambiguous = format!("/root/mixed/{REPLACEMENT_NAME}");
+    for result in [
+        client.canonicalize(&ambiguous).await.map(|_| ()),
+        client.stat(&ambiguous).await.map(|_| ()),
+        client.lstat(&ambiguous).await.map(|_| ()),
+        client.open_dir(&ambiguous).await.map(|_| ()),
+        client.open_read(&ambiguous, 0, None).await.map(|_| ()),
+        client.stat("/root/\0bad").await.map(|_| ()),
+    ] {
+        assert!(matches!(
+            result,
+            Err(SftpError::UnexpectedBehavior(message)) if message.contains("unsupported NUL or U+FFFD")
+        ));
+    }
+    assert!(matches!(
+        client.canonicalize("/alias-replacement").await,
+        Err(SftpError::UnexpectedBehavior(message)) if message.contains("unsupported NUL or U+FFFD")
+    ));
+    assert!(wire.requests.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn pages_are_bounded_and_lazy_and_keep_link_attributes() {
     let (client, mut wire) = connect(None).await;
     assert_eq!(client.canonicalize(".").await.unwrap(), "/root");
@@ -258,7 +326,10 @@ async fn pages_are_bounded_and_lazy_and_keep_link_attributes() {
         ".hidden"
     );
     assert!(wire.requests.try_recv().is_err()); // drain buffered packet before requesting another
-    assert_eq!(dir.next_page(limit).await.unwrap().unwrap()[0].name, "z");
+    assert_eq!(
+        dir.next_page(limit).await.unwrap().unwrap()[0].name,
+        UTF8_NAME
+    );
     assert_eq!(wire.next().await, Request::ReadDir);
     assert!(dir.next_page(limit).await.unwrap().is_none());
     assert_eq!(wire.next().await, Request::ReadDir); // EOF

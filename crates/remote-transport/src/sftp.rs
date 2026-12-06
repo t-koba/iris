@@ -23,6 +23,9 @@ use tracing::debug;
 
 use crate::{RemoteTransportMapping, SshAuthKind};
 
+mod adapter;
+pub use adapter::SftpAdapter;
+
 pub use russh_sftp::client::error::Error as SftpError;
 pub use russh_sftp::protocol::{FileAttributes as SftpMetadata, StatusCode as SftpStatusCode};
 
@@ -117,6 +120,15 @@ impl std::fmt::Debug for SftpConnectionOptions {
 #[derive(Clone)]
 pub struct SftpClient(Arc<SftpReadSession>);
 
+fn validate_sftp_path(path: &str) -> Result<(), SftpError> {
+    if path.contains('\0') || path.contains('\u{FFFD}') {
+        return Err(SftpError::UnexpectedBehavior(
+            "SFTP path contains an unsupported NUL or U+FFFD character".into(),
+        ));
+    }
+    Ok(())
+}
+
 struct SftpReadSession {
     raw: RawSftpSession,
     _ssh: Option<SshHandle>,
@@ -155,25 +167,31 @@ impl SftpClient {
 
     /// Resolve a path on the server (including symbolic links).
     pub async fn canonicalize(&self, path: &str) -> Result<String, SftpError> {
+        validate_sftp_path(path)?;
         let mut files = self.0.raw.realpath(path).await?.files.into_iter();
-        match (files.next(), files.next()) {
-            (Some(file), None) => Ok(file.filename),
-            _ => Err(SftpError::UnexpectedPacket),
-        }
+        let file = match (files.next(), files.next()) {
+            (Some(file), None) => file,
+            _ => return Err(SftpError::UnexpectedPacket),
+        };
+        validate_sftp_path(&file.filename)?;
+        Ok(file.filename)
     }
 
     /// Fetch metadata, following the final symbolic link.
     pub async fn stat(&self, path: &str) -> Result<SftpMetadata, SftpError> {
+        validate_sftp_path(path)?;
         Ok(self.0.raw.stat(path).await?.attrs)
     }
 
     /// Fetch metadata without following a symbolic link in the final path component.
     pub async fn lstat(&self, path: &str) -> Result<SftpMetadata, SftpError> {
+        validate_sftp_path(path)?;
         Ok(self.0.raw.lstat(path).await?.attrs)
     }
 
     /// Open an opaque cursor. No directory entries are fetched until `next_page`.
     pub async fn open_dir(&self, path: &str) -> Result<SftpDirCursor, SftpError> {
+        validate_sftp_path(path)?;
         Ok(SftpDirCursor {
             handle: self.open_handle(path, true).await?,
             pending: None,
@@ -190,6 +208,7 @@ impl SftpClient {
         offset: u64,
         length: Option<u64>,
     ) -> Result<impl AsyncRead + Unpin + Send + 'static, SftpError> {
+        validate_sftp_path(path)?;
         Ok(SftpReader {
             handle: Some(self.open_handle(path, false).await?),
             offset,
@@ -252,6 +271,11 @@ impl Drop for SftpReadHandle {
 }
 
 /// A child name and the attributes supplied by READDIR, without a following STAT.
+///
+/// `russh-sftp` decodes invalid UTF-8 filename bytes with replacement characters. Any name
+/// containing U+FFFD is ambiguous and must not be used to address the server; [`SftpClient`]
+/// rejects paths containing it. The higher-level [`SftpAdapter`] exposes such entries only
+/// as inaccessible.
 #[derive(Debug)]
 pub struct SftpDirEntry {
     pub name: String,
@@ -1990,7 +2014,7 @@ fn join_remote_path(base: &str, segment: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    mod read_client;
+    pub(super) mod read_client;
 
     use super::*;
     use crate::RemoteTransportKind;

@@ -44,12 +44,14 @@ graph TD
 | `catalog` | 一覧とサムネイルのキャッシュ索引（SQLite）と、セッション限りの暗号化キャッシュ |
 | `thumb-preview` | サムネイルとプレビューの生成、EXIF などのメタデータ抽出 |
 | `search` | フィルタと再帰検索。ファイル一覧のセグメント、Bloom フィルタによる本文の候補絞り込み、あいまい一致 |
-| `remote-transport` | マウント済みの SMB/NFS 共有と SSH ホストの対応表、SFTP / rsync による直接転送 |
+| `remote-transport` | 読み取り専用の `SftpAdapter`、マウント済みの SMB/NFS 共有と SSH ホストの対応表、SFTP / rsync による直接転送 |
 | `subscription-manager` | フォルダの変更・ボリュームの抜き差し・クラウド接続の変化を監視して UI に知らせる |
 | `path-service` | パスの正規化、表示用パス、URL の解析 |
 | `auth` | pCloud のアクセストークン、Google Drive / OneDrive のリフレッシュ トークン、WebDAV の資格情報を OS の資格情報ストアに保存する |
 | `platform-integration` | OS ごとの機能。マウント一覧、ごみ箱、資格情報ストア、ファイル監視、更新日時の設定、既定アプリ |
 | `ui-shell` | アプリ本体（実行ファイル `Iris`）。画面、状態、設定、i18n と、各クレートをつなぐ `AppRuntime` |
+
+`SftpAdapter` は `SftpClient` と SSH 認証を共有します。サーバーで解決したルートを起点に、ページ付き一覧、基本メタデータ、全体・範囲のストリーミング読み取りを提供します。`russh-sftp` の UTF-8 デコードは不正なバイト列を U+FFFD に置き換えるため、リテラル文字との区別がつかない U+FFFD を含む名前は表示のみで操作不可とし、ルートに含まれる場合は拒否します。ルートの検査はパスの字句上の範囲に限り、サーバー上のシンボリックリンクは隔離しません。このアダプターはクレートの API であり、UI や転送方式には接続していません。
 
 描画に使う metal-rs 0.32 と wgpu-hal 27 が依存する `block` 0.1.6 は、`crates/block-compat` の Iris 所有の ABI glue で提供します。サードパーティーのフォークは固定せず、リリース済みの block2 0.6.2 から実行時 FFI シンボル `_NSConcreteStackBlock`、`_Block_copy`、`_Block_release` だけを使います。Iris 内にコピーしたソースは置きません（metal がこのクレートを使わなくなれば不要になります）。
 
