@@ -89,6 +89,7 @@ async fn omitted_modes_are_probed_without_assuming_file_type() {
     let root = adapter.root_ref().unwrap();
     let metadata = adapter.stat(&root).await.unwrap();
     assert!(metadata.is_dir);
+    assert!(!metadata.is_type_known, "OPENDIR cannot rule out a symlink");
     assert_eq!((metadata.size, metadata.mtime), (None, None));
     assert_eq!(wire.next().await, Request::OpenDir("/root/sparse".into()));
     wire.closed(2).await;
@@ -97,21 +98,43 @@ async fn omitted_modes_are_probed_without_assuming_file_type() {
     assert_eq!(wire.next().await, Request::OpenDir("/root/sparse".into()));
     assert_eq!(wire.next().await, Request::ReadDir);
     let expected = [
-        ("omitted-dir", true, false, false),
-        ("a", false, false, false),
-        ("omitted-file", false, false, false),
-        ("omitted-link", false, true, false),
-        ("probed-dir", true, false, false),
-        ("ambiguous", false, false, true),
-        ("denied", false, false, true),
-        ("gone", false, false, true),
+        ("omitted-dir", true, false, true, false),
+        ("a", false, false, true, false),
+        ("omitted-file", false, false, true, false),
+        ("omitted-link", false, true, true, false),
+        // OPENDIR proves navigability, not that the path is not a symlink.
+        ("probed-link-dir", true, false, false, false),
+        ("ambiguous", false, false, false, false),
+        ("denied", false, false, false, false),
+        ("gone", false, false, false, false),
     ];
     assert_eq!(page.entries.len(), expected.len());
     for (entry, expected) in page.entries.iter().map(ListedEntry::name).zip(expected) {
         let name = entry.name.as_str();
         assert_eq!(
-            (name, entry.is_dir, entry.is_symlink, entry.is_inaccessible),
+            (
+                name,
+                entry.is_dir,
+                entry.is_symlink,
+                entry.is_type_known,
+                entry.is_inaccessible,
+            ),
             expected
+        );
+    }
+    for name in ["ambiguous", "denied"] {
+        let entry = page
+            .entries
+            .iter()
+            .find(|entry| entry.name().name == name)
+            .unwrap();
+        let ListedEntry::WithMeta(entry) = entry else {
+            panic!("unknown type should preserve available READDIR metadata")
+        };
+        assert_eq!(entry.size, Some(CONTENT.len() as u64));
+        assert_eq!(
+            entry.mtime,
+            Some(UNIX_EPOCH + Duration::from_secs(u64::from(MTIME)))
         );
     }
     // Probes run in server order in chunks of MAX_LISTING_PROBES, but requests
@@ -134,12 +157,12 @@ async fn omitted_modes_are_probed_without_assuming_file_type() {
             Request::Lstat("/root/sparse/omitted-dir".into()),
             Request::Lstat("/root/sparse/omitted-file".into()),
             Request::Lstat("/root/sparse/omitted-link".into()),
-            Request::Lstat("/root/sparse/probed-dir".into()),
+            Request::Lstat("/root/sparse/probed-link-dir".into()),
         ])
     );
     assert_eq!(
         wire.next().await,
-        Request::OpenDir("/root/sparse/probed-dir".into())
+        Request::OpenDir("/root/sparse/probed-link-dir".into())
     );
     wire.closed(4).await;
     let chunk = vec![wire.next().await, wire.next().await, wire.next().await];
@@ -160,19 +183,47 @@ async fn omitted_modes_are_probed_without_assuming_file_type() {
     assert_eq!(wire.next().await, Request::ReadDir);
     wire.closed(3).await;
 
-    for (name, denied) in [("ambiguous", false), ("denied", true)] {
+    for name in ["ambiguous", "denied"] {
         let entry = adapter.object_ref_for_child(&root, name).unwrap().unwrap();
-        let error = adapter
+        let metadata = adapter
             .get_metadata(&entry, MetadataLevel::L1)
             .await
-            .unwrap_err();
-        if denied {
-            assert!(matches!(error, BackendError::PermissionDenied { .. }));
-        } else {
-            assert!(matches!(error, BackendError::Internal(_)));
+            .unwrap();
+        assert!(!metadata.is_type_known);
+        assert!(!metadata.is_dir);
+        if name == "ambiguous" {
+            assert_eq!(metadata.size, Some(CONTENT.len() as u64));
+            assert_eq!(
+                metadata.mtime,
+                Some(UNIX_EPOCH + Duration::from_secs(u64::from(MTIME)))
+            );
         }
         assert_eq!(wire.next().await, Request::OpenDir(entry.key.stable_id.0));
     }
+
+    // An unknown type remains explicitly previewable through a bounded read-only
+    // range; it is not promoted to a regular file or blocked as inaccessible.
+    let unknown = adapter
+        .object_ref_for_child(&root, "ambiguous")
+        .unwrap()
+        .unwrap();
+    let mut preview = adapter
+        .read(
+            &unknown,
+            Some(ByteRange {
+                offset: 2,
+                length: Some(4),
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preview.content_length, Some(4));
+    let mut bytes = Vec::new();
+    preview.stream.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes, b"2345");
+    assert_eq!(wire.next().await, Request::Read(2, 4));
+    assert_eq!(wire.next().await, Request::Read(5, 1));
+    wire.closed(5).await;
     assert!(wire.requests.try_recv().is_err());
 }
 

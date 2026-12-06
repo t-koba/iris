@@ -69,6 +69,7 @@ pub struct CachedDirectoryEntry {
     pub display_path: String,
     pub name: String,
     pub is_dir: bool,
+    pub is_type_known: bool,
     pub metadata_level: MetadataLevel,
     pub size: Option<u64>,
     pub mtime: Option<SystemTime>,
@@ -279,6 +280,7 @@ mod tests {
             display_path: "/root/first.txt".to_string(),
             name: "first.txt".to_string(),
             is_dir: false,
+            is_type_known: true,
             metadata_level: MetadataLevel::L1,
             size: Some(10),
             mtime: None,
@@ -320,6 +322,7 @@ mod tests {
             display_path: "/root/second".to_string(),
             name: "second".to_string(),
             is_dir: true,
+            is_type_known: true,
             metadata_level: MetadataLevel::L0,
             size: None,
             mtime: None,
@@ -356,6 +359,42 @@ mod tests {
     }
 
     #[test]
+    fn snapshots_preserve_unknown_entry_types_without_trusting_cached_kind() {
+        let mut repo = CatalogRepository::open_in_memory().unwrap();
+        let entry = CachedDirectoryEntry {
+            local_path_is_lossy: false,
+            stable_id: "unknown-id".into(),
+            display_path: "/root/unknown".into(),
+            name: "unknown".into(),
+            is_dir: true,
+            is_type_known: false,
+            metadata_level: MetadataLevel::L1,
+            size: Some(24),
+            mtime: None,
+            ctime: None,
+            is_symlink: false,
+            symlink_target: None,
+            is_inaccessible: false,
+        };
+        let generation = repo.begin_snapshot_generation("remote", "root").unwrap();
+        repo.append_snapshot_entries("remote", "root", generation, std::slice::from_ref(&entry))
+            .unwrap();
+        repo.complete_snapshot_generation("remote", "root", generation)
+            .unwrap();
+
+        let cached = repo
+            .get_snapshot_entries("remote", "root")
+            .unwrap()
+            .unwrap();
+        assert_eq!(cached, [entry]);
+        assert_eq!(
+            repo.snapshot_entry_kind("remote", "root", "unknown-id", "/root/unknown")
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
     fn abandoned_generation_is_reclaimed_without_losing_the_committed_listing() {
         let mut repo = CatalogRepository::open_in_memory().unwrap();
         let entry = |name: &str| CachedDirectoryEntry {
@@ -364,6 +403,7 @@ mod tests {
             display_path: format!("/root/{name}"),
             name: name.to_string(),
             is_dir: false,
+            is_type_known: true,
             metadata_level: MetadataLevel::L1,
             size: Some(1),
             mtime: None,
@@ -427,6 +467,7 @@ mod tests {
                 display_path: format!("/root/{name}"),
                 name: name.to_string(),
                 is_dir: false,
+                is_type_known: true,
                 metadata_level: MetadataLevel::L1,
                 size: None,
                 mtime: None,
@@ -572,6 +613,7 @@ mod tests {
             display_path: "/root/staged".to_string(),
             name: "staged".to_string(),
             is_dir: false,
+            is_type_known: true,
             metadata_level: MetadataLevel::L1,
             size: Some(7),
             mtime: None,
@@ -651,6 +693,7 @@ mod tests {
             display_path: "/root/staged".to_string(),
             name: "staged".to_string(),
             is_dir: false,
+            is_type_known: true,
             metadata_level: MetadataLevel::L1,
             size: None,
             mtime: None,
@@ -721,6 +764,7 @@ mod tests {
             display_path: format!("/root/{name}"),
             name: name.to_string(),
             is_dir: false,
+            is_type_known: true,
             metadata_level: MetadataLevel::L1,
             size: Some(1),
             mtime: None,
@@ -837,6 +881,7 @@ mod tests {
             display_path: format!("/root/{name}"),
             name: name.to_string(),
             is_dir: false,
+            is_type_known: true,
             metadata_level: MetadataLevel::L0,
             size: None,
             mtime: None,
@@ -1115,6 +1160,7 @@ mod tests {
                     display_path: format!("/virtual/{dir_stable_id}/leaf"),
                     name: "leaf".to_string(),
                     is_dir: true,
+                    is_type_known: true,
                     metadata_level: MetadataLevel::L1,
                     size: None,
                     mtime: None,
@@ -1148,6 +1194,7 @@ mod tests {
                 display_path: "/virtual/same/leaf".to_string(),
                 name: "leaf".to_string(),
                 is_dir: true,
+                is_type_known: true,
                 metadata_level: MetadataLevel::L1,
                 size: None,
                 mtime: None,
@@ -1189,6 +1236,7 @@ mod tests {
             display_path: path.to_string(),
             name: path.rsplit('/').next().unwrap().to_string(),
             is_dir,
+            is_type_known: true,
             metadata_level: MetadataLevel::L1,
             size: None,
             mtime: None,

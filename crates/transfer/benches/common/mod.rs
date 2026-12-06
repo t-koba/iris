@@ -100,6 +100,7 @@ impl BackendAdapter for MemoryBackend {
         Ok(MetadataResult {
             level: MetadataLevel::L1,
             is_dir: false,
+            is_type_known: true,
             size,
             mtime: None,
             ctime: None,

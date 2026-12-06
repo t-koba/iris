@@ -122,6 +122,7 @@ impl BackendAdapter for DuplicateFolders {
                         },
                         name: name.into(),
                         is_dir: true,
+                        is_type_known: true,
                         is_symlink: false,
                         is_inaccessible: false,
                     })
@@ -1378,6 +1379,7 @@ fn cached_entry(
         display_path,
         name: name.into(),
         is_dir,
+        is_type_known: true,
         metadata_level: iris_core_domain::types::metadata::MetadataLevel::L1,
         size: None,
         mtime: None,

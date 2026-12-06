@@ -573,6 +573,7 @@ impl BackendAdapter for WebDavAdapter {
                         object_ref,
                         name,
                         is_dir: meta.is_dir,
+                        is_type_known: true,
                         is_symlink: false,
                         is_inaccessible: false,
                     },

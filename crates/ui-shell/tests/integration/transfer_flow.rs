@@ -148,6 +148,7 @@ impl BackendAdapter for SlowReadBackend {
         Ok(MetadataResult {
             level: MetadataLevel::L1,
             is_dir: false,
+            is_type_known: true,
             size: Some(self.len as u64),
             mtime: None,
             ctime: None,
@@ -236,6 +237,7 @@ impl BackendAdapter for SlowReadBackend {
         Ok(MetadataResult {
             level,
             is_dir: false,
+            is_type_known: true,
             size: Some(self.len as u64),
             mtime: None,
             ctime: None,

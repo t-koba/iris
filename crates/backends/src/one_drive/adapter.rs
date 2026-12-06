@@ -225,6 +225,7 @@ impl BackendAdapter for OneDriveAdapter {
                     ),
                     name: item.name,
                     is_dir: item.folder.is_some(),
+                    is_type_known: true,
                     is_symlink: false,
                     is_inaccessible: item.folder.is_none() && item.file.is_none(),
                 })
@@ -249,6 +250,7 @@ impl BackendAdapter for OneDriveAdapter {
         Ok(MetadataResult {
             level: MetadataLevel::L1,
             is_dir,
+            is_type_known: true,
             size: item.size,
             mtime: timestamp(item.last_modified_date_time.as_deref())?,
             ctime: timestamp(item.created_date_time.as_deref())?,

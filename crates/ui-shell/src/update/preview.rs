@@ -642,6 +642,7 @@ mod tests {
                 Ok(MetadataResult {
                     level: MetadataLevel::L1,
                     is_dir: false,
+                    is_type_known: true,
                     size: Some(42),
                     mtime: None,
                     ctime: None,

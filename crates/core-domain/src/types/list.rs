@@ -14,6 +14,8 @@ pub struct EntryNameOnly {
     pub name: String,
     pub is_dir: bool,
     pub is_symlink: bool,
+    /// Whether file/directory/link identity is known, not merely operationally inferred.
+    pub is_type_known: bool,
     pub is_inaccessible: bool,
 }
 
@@ -65,6 +67,8 @@ pub struct ListEntry {
     pub mtime: Option<SystemTime>,
     pub ctime: Option<SystemTime>,
     pub is_symlink: bool,
+    /// Whether file/directory/link identity is known; unknown entries may still be navigable.
+    pub is_type_known: bool,
     /// Symlink target, when readable.
     pub symlink_target: Option<String>,
     /// Metadata could not be read (e.g. permission denied); is_dir / size / mtime may be inaccurate.
@@ -87,6 +91,7 @@ impl ListEntry {
             mtime: None,
             ctime: None,
             is_symlink: false,
+            is_type_known: true,
             symlink_target: None,
             is_inaccessible: false,
             annotation: None,
@@ -106,10 +111,12 @@ impl ListEntry {
             name,
             is_dir,
             is_symlink,
+            is_type_known,
             is_inaccessible,
         } = entry;
         Self {
             is_symlink,
+            is_type_known,
             is_inaccessible,
             ..Self::new(object_ref, name, is_dir)
         }
@@ -178,6 +185,7 @@ mod tests {
             name: path.to_string(),
             is_dir,
             is_symlink: false,
+            is_type_known: true,
             is_inaccessible: false,
         }
     }
@@ -192,6 +200,25 @@ mod tests {
         assert_eq!(entry.size, None);
         assert_eq!(entry.sort_name_key, "image.jpg");
         assert_eq!(entry.sort_extension_key, "jpg");
+    }
+
+    #[test]
+    fn unknown_type_with_metadata_stays_uncertain_and_accessible() {
+        let mtime = SystemTime::UNIX_EPOCH;
+        let mut name = name_entry("permissionless.jpg", false);
+        name.is_type_known = false;
+        let entry = ListEntry::from_listed_entry(ListedEntry::WithMeta(EntryWithMeta {
+            name,
+            size: Some(17),
+            mtime: Some(mtime),
+            ctime: None,
+        }));
+
+        assert!(!entry.is_type_known);
+        assert!(!entry.is_inaccessible);
+        assert!(!entry.metadata_pending());
+        assert_eq!(entry.size, Some(17));
+        assert_eq!(entry.mtime, Some(mtime));
     }
 
     #[test]

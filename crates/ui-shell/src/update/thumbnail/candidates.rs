@@ -70,7 +70,7 @@ fn prefetch_candidates(state: &AppState) -> Vec<(usize, EntryIndex, usize, Thumb
             let Some(entry) = pane.entry(index) else {
                 continue;
             };
-            if entry.is_dir || !is_thumbnail_candidate(&entry.name) {
+            if !entry.is_type_known || entry.is_dir || !is_thumbnail_candidate(&entry.name) {
                 continue;
             }
             let distance = distance_to_visible(visible_position, visible_start, visible_end);
@@ -239,6 +239,20 @@ mod tests {
         assert!(!desired
             .iter()
             .any(|key| key.path() == "/tmp/hidden-photo.jpg"));
+    }
+
+    #[test]
+    fn unknown_type_entries_are_not_background_thumbnail_candidates() {
+        let mut state = AppState::default();
+        state.window_height = 400.0;
+        let pane = state.pane_mut(0);
+        pane.view_mode = ViewMode::Grid;
+        let mut unknown = image_entry("/remote/permissionless.jpg");
+        unknown.is_type_known = false;
+        pane.entries.push(unknown);
+
+        assert!(collect_missing_candidates(&state).is_empty());
+        assert!(collect_desired_paths(&state).is_empty());
     }
 
     #[test]

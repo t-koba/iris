@@ -404,6 +404,7 @@ impl BackendAdapter for PCloudAdapter {
                         object_ref: obj_ref,
                         name,
                         is_dir: item.is_folder,
+                        is_type_known: true,
                         is_symlink: false,
                         is_inaccessible: false,
                     },
@@ -428,6 +429,7 @@ impl BackendAdapter for PCloudAdapter {
             return Ok(MetadataResult {
                 level: MetadataLevel::L1,
                 is_dir: true,
+                is_type_known: true,
                 size: None,
                 mtime: None,
                 ctime: None,
@@ -440,6 +442,7 @@ impl BackendAdapter for PCloudAdapter {
         Ok(MetadataResult {
             level: MetadataLevel::L1,
             is_dir: false,
+            is_type_known: true,
             size: metadata.size,
             mtime: None,
             ctime: None,

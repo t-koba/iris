@@ -17,6 +17,8 @@ pub enum MetadataLevel {
 pub struct MetadataResult {
     pub level: MetadataLevel,
     pub is_dir: bool,
+    /// Whether `is_dir` reflects a known object type rather than incomplete protocol evidence.
+    pub is_type_known: bool,
     pub size: Option<u64>,
     pub mtime: Option<SystemTime>,
     pub ctime: Option<SystemTime>,

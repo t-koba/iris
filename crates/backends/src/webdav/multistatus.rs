@@ -91,6 +91,7 @@ fn metadata(
     let mut meta = MetadataResult {
         level: MetadataLevel::L1,
         is_dir: false,
+        is_type_known: true,
         size: None,
         mtime: None,
         ctime: None,

@@ -50,6 +50,7 @@ fn listed_object(object: &ObjectRef, is_dir: bool) -> ListedEntry {
         object_ref: object.clone(),
         name: object.display_path.rsplit('/').next().unwrap().into(),
         is_dir,
+        is_type_known: true,
         is_symlink: false,
         is_inaccessible: false,
     })
@@ -252,6 +253,7 @@ impl BackendAdapter for MemoryDrive {
         Ok(MetadataResult {
             level,
             is_dir,
+            is_type_known: true,
             size,
             mtime: None,
             ctime: None,

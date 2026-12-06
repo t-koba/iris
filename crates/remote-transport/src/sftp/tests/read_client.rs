@@ -119,7 +119,10 @@ impl russh_sftp::server::Handler for ReadServer {
                 return Ok(Attrs {
                     id,
                     attrs: FileAttributes {
+                        size: Some(CONTENT.len() as u64),
                         permissions: Some(0o644),
+                        atime: Some(MTIME - 1),
+                        mtime: Some(MTIME),
                         ..FileAttributes::empty()
                     },
                 });
@@ -139,7 +142,7 @@ impl russh_sftp::server::Handler for ReadServer {
             "/root/link" | "/root/sparse/omitted-link" => attributes("link"),
             "/root/sparse/omitted-dir" => attributes("folder"),
             "/root/sparse/omitted-file" => attributes("a"),
-            "/root/sparse/probed-dir" | "/root/sparse/ambiguous" => FileAttributes::empty(),
+            "/root/sparse/probed-link-dir" | "/root/sparse/ambiguous" => FileAttributes::empty(),
             "/root/sparse/denied" => return Err(StatusCode::PermissionDenied.into()),
             "/root/offline/offline" => return Err(StatusCode::ConnectionLost.into()),
             "/root/offline-dir/probed-offline" => FileAttributes::empty(),
@@ -156,7 +159,7 @@ impl russh_sftp::server::Handler for ReadServer {
             "/root/mixed" => Ok(10),
             "/root/sparse" => Ok(SPARSE_PAGE),
             "/root/sparse/bad-close" => Ok(CLOSE_FAILURE_PAGE),
-            "/root/sparse/probed-dir" => Ok(31),
+            "/root/sparse/probed-link-dir" => Ok(31),
             "/root/sparse/denied" => Err(StatusCode::PermissionDenied),
             "/root/a" | "/root/sparse/ambiguous" => Err(StatusCode::Failure),
             "/root/offline" => Ok(OFFLINE_PAGE),
@@ -183,7 +186,7 @@ impl russh_sftp::server::Handler for ReadServer {
                 "a",
                 "omitted-file",
                 "omitted-link",
-                "probed-dir",
+                "probed-link-dir",
                 "ambiguous",
                 "denied",
                 "gone",
@@ -204,7 +207,16 @@ impl russh_sftp::server::Handler for ReadServer {
                 .iter()
                 .map(|name| {
                     let attrs = if sparse && *name != "a" {
-                        FileAttributes::empty()
+                        if matches!(*name, "ambiguous" | "denied") {
+                            FileAttributes {
+                                size: Some(CONTENT.len() as u64),
+                                atime: Some(MTIME - 1),
+                                mtime: Some(MTIME),
+                                ..FileAttributes::empty()
+                            }
+                        } else {
+                            FileAttributes::empty()
+                        }
                     } else {
                         attributes(name)
                     };
@@ -225,6 +237,8 @@ impl russh_sftp::server::Handler for ReadServer {
             matches!(filename.strip_prefix("/root/"), Some("a" | UTF8_NAME))
                 || filename == "/root/mixed/ok"
                 || filename == "/root/omitted"
+                || filename == "/root/sparse/denied"
+                || filename == "/root/sparse/ambiguous"
                 || filename.strip_prefix("/root/mixed/") == Some(REPLACEMENT_NAME),
             "unexpected OPEN for {filename}"
         );

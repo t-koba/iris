@@ -5,12 +5,14 @@ use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use iris_core_domain::backend_adapter::BackendAdapter;
 use iris_core_domain::types::capability::CapabilitySet;
 use iris_core_domain::types::error::{BackendError, NetworkErrorDetail};
-use iris_core_domain::types::list::{EntryNameOnly, ListCursor, ListPage, ListedEntry};
+use iris_core_domain::types::list::{
+    EntryNameOnly, EntryWithMeta, ListCursor, ListPage, ListedEntry,
+};
 use iris_core_domain::types::metadata::{MetadataLevel, MetadataResult};
 use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef, StableId};
 use iris_core_domain::types::operation::{OperationTicket, WriteOutcome};
@@ -48,9 +50,9 @@ const CURSOR_TTL: Duration = Duration::from_secs(30);
 /// stays `false` (it describes local filesystem paths) and is not used for this check.
 ///
 /// Entries whose READDIR attributes lack a recognized type are checked with LSTAT and,
-/// if still untyped, OPENDIR and CLOSE. Only per-object status failures that leave the
-/// type genuinely unknowable (NoSuchFile, PermissionDenied, Failure) surface as
-/// `is_inaccessible`; network and protocol failures propagate as [`BackendError`].
+/// if still untyped, OPENDIR and CLOSE. Per-object status failures that leave type
+/// genuinely unknown (NoSuchFile, PermissionDenied, Failure) do not make the entry
+/// inaccessible; network and protocol failures propagate as [`BackendError`].
 /// Unknown-type probes run with at most four concurrent entries per page, preserving
 /// server order while holding only one chunk's futures at once. Known types need no
 /// extra I/O and never touch the probe semaphore.
@@ -73,53 +75,54 @@ struct Connected {
 }
 
 impl Connected {
-    /// Resolve the type of an entry whose READDIR attributes were untyped.
+    /// Resolve directory navigability for an entry whose READDIR attributes were untyped.
     ///
-    /// `Ok(None)` means a per-object status failure left the type genuinely
-    /// unknowable; the caller surfaces the entry as `is_inaccessible`.
-    /// Network and protocol failures return `Err` and abort the page.
+    /// `is_type_known` remains false after OPENDIR succeeds: it proves the target
+    /// is navigable as a directory but cannot distinguish a directory from a
+    /// symlink to one. Per-object status failures leave both facts uncertain;
+    /// network and protocol failures abort the page.
     async fn probe_listed_kind(
         &self,
         object: &ObjectRef,
-    ) -> Result<Option<FileType>, BackendError> {
+    ) -> Result<(FileType, bool), BackendError> {
         let _permit = self
             .listing_probes
             .acquire()
             .await
             .map_err(|_| internal(io::Error::other("SFTP listing probes shut down")))?;
         let path = &object.key.stable_id.0;
-        // LSTAT preserves link identity. Do not probe a path after failed LSTAT:
-        // it may be inaccessible or already gone.
-        let kind = match self.client.lstat(path).await {
-            Ok(attrs) => attrs.file_type(),
-            Err(error) => return probe_untyped_error(error, object),
+        // LSTAT preserves link identity whenever the server reports type bits.
+        let attrs = match self.client.lstat(path).await {
+            Ok(attrs) => attrs,
+            Err(error) => {
+                check_untyped_status(error, object)?;
+                return Ok((FileType::Other, false));
+            }
         };
+        let kind = attrs.file_type();
         if !kind.is_other() {
-            return Ok(Some(kind));
+            return Ok((kind, true));
         }
-        // READDIR gave no type, so only a successful OPENDIR proves a directory.
-        // A failed OPENDIR leaves the type unknowable; a failed CLOSE after a
-        // successful OPENDIR propagates because the type is known but the handle
-        // did not close cleanly.
+        // READDIR/LSTAT gave no type. OPENDIR success proves navigability but
+        // cannot rule out a symlink; a status failure proves neither type nor access.
         let cursor = match self.client.open_dir(path).await {
             Ok(cursor) => cursor,
-            Err(error) => return probe_untyped_error(error, object),
+            Err(error) => {
+                check_untyped_status(error, object)?;
+                return Ok((FileType::Other, false));
+            }
         };
         cursor
             .close()
             .await
             .map_err(|error| protocol_error(error, object, "determine listed entry type"))?;
-        Ok(Some(FileType::Dir))
+        Ok((FileType::Dir, false))
     }
 }
 
-/// Map a failed unknown-type probe: per-object status failures that leave the type
-/// genuinely unknowable become `Ok(None)` (inaccessible); every other failure,
-/// including connection loss and timeouts, propagates as [`BackendError`].
-fn probe_untyped_error(
-    error: SftpError,
-    object: &ObjectRef,
-) -> Result<Option<FileType>, BackendError> {
+/// Status failures cannot establish a type. Every other failure, including
+/// connection loss and protocol errors, propagates as [`BackendError`].
+fn check_untyped_status(error: SftpError, object: &ObjectRef) -> Result<(), BackendError> {
     match &error {
         SftpError::Status(status)
             if matches!(
@@ -129,7 +132,7 @@ fn probe_untyped_error(
                     | SftpStatusCode::Failure
             ) =>
         {
-            Ok(None)
+            Ok(())
         }
         _ => Err(protocol_error(error, object, "determine listed entry type")),
     }
@@ -337,6 +340,9 @@ impl BackendAdapter for SftpAdapter {
                 object_ref: ObjectRef,
                 name: String,
                 kind: FileType,
+                type_known: bool,
+                size: Option<u64>,
+                mtime: Option<SystemTime>,
                 ambiguous: bool,
             }
             let mut pending: Vec<PendingEntry> = Vec::with_capacity(entries.len());
@@ -355,13 +361,17 @@ impl BackendAdapter for SftpAdapter {
                     self.child_ref(path, relative, &entry.name)?
                 };
                 let kind = entry.metadata.file_type();
-                if kind.is_other() && !ambiguous_name {
+                let type_known = !kind.is_other();
+                if !type_known && !ambiguous_name {
                     probe_positions.push(pending.len());
                 }
                 pending.push(PendingEntry {
                     object_ref,
                     name: entry.name,
                     kind,
+                    type_known,
+                    size: entry.metadata.size,
+                    mtime: entry.metadata.modified().ok(),
                     ambiguous: ambiguous_name,
                 });
             }
@@ -373,10 +383,10 @@ impl BackendAdapter for SftpAdapter {
             for chunk in probe_positions.chunks(MAX_LISTING_PROBES) {
                 match chunk {
                     [a] => {
-                        let resolved = connected.probe_listed_kind(&pending[*a].object_ref).await?;
-                        if let Some(kind) = resolved {
-                            pending[*a].kind = kind;
-                        }
+                        let (kind, type_known) =
+                            connected.probe_listed_kind(&pending[*a].object_ref).await?;
+                        pending[*a].kind = kind;
+                        pending[*a].type_known = type_known;
                     }
                     [a, b] => {
                         let (first, second) = tokio::join!(
@@ -385,12 +395,10 @@ impl BackendAdapter for SftpAdapter {
                         );
                         let first = first?;
                         let second = second?;
-                        if let Some(kind) = first {
-                            pending[*a].kind = kind;
-                        }
-                        if let Some(kind) = second {
-                            pending[*b].kind = kind;
-                        }
+                        pending[*a].kind = first.0;
+                        pending[*a].type_known = first.1;
+                        pending[*b].kind = second.0;
+                        pending[*b].type_known = second.1;
                     }
                     [a, b, c] => {
                         let (first, second, third) = tokio::join!(
@@ -401,15 +409,12 @@ impl BackendAdapter for SftpAdapter {
                         let first = first?;
                         let second = second?;
                         let third = third?;
-                        if let Some(kind) = first {
-                            pending[*a].kind = kind;
-                        }
-                        if let Some(kind) = second {
-                            pending[*b].kind = kind;
-                        }
-                        if let Some(kind) = third {
-                            pending[*c].kind = kind;
-                        }
+                        pending[*a].kind = first.0;
+                        pending[*a].type_known = first.1;
+                        pending[*b].kind = second.0;
+                        pending[*b].type_known = second.1;
+                        pending[*c].kind = third.0;
+                        pending[*c].type_known = third.1;
                     }
                     [a, b, c, d] => {
                         let (first, second, third, fourth) = tokio::join!(
@@ -422,18 +427,14 @@ impl BackendAdapter for SftpAdapter {
                         let second = second?;
                         let third = third?;
                         let fourth = fourth?;
-                        if let Some(kind) = first {
-                            pending[*a].kind = kind;
-                        }
-                        if let Some(kind) = second {
-                            pending[*b].kind = kind;
-                        }
-                        if let Some(kind) = third {
-                            pending[*c].kind = kind;
-                        }
-                        if let Some(kind) = fourth {
-                            pending[*d].kind = kind;
-                        }
+                        pending[*a].kind = first.0;
+                        pending[*a].type_known = first.1;
+                        pending[*b].kind = second.0;
+                        pending[*b].type_known = second.1;
+                        pending[*c].kind = third.0;
+                        pending[*c].type_known = third.1;
+                        pending[*d].kind = fourth.0;
+                        pending[*d].type_known = fourth.1;
                     }
                     _ => unreachable!("chunks are bounded by MAX_LISTING_PROBES"),
                 }
@@ -441,14 +442,29 @@ impl BackendAdapter for SftpAdapter {
             let listed = pending
                 .into_iter()
                 .map(|entry| {
-                    let is_inaccessible = entry.ambiguous || entry.kind.is_other();
-                    ListedEntry::NameOnly(EntryNameOnly {
+                    let is_inaccessible = entry.ambiguous;
+                    let name = EntryNameOnly {
                         object_ref: entry.object_ref,
                         name: entry.name,
                         is_dir: entry.kind.is_dir(),
                         is_symlink: entry.kind.is_symlink(),
+                        is_type_known: entry.type_known,
                         is_inaccessible,
-                    })
+                    };
+                    if entry.type_known {
+                        ListedEntry::NameOnly(name)
+                    } else {
+                        // READDIR metadata is useful even when type flags and the
+                        // bounded probes cannot establish whether this is a file,
+                        // directory, or symlink. Do not trigger background reads
+                        // or label it inaccessible merely because type is unknown.
+                        ListedEntry::WithMeta(EntryWithMeta {
+                            name,
+                            size: entry.size,
+                            mtime: entry.mtime,
+                            ctime: None,
+                        })
+                    }
                 })
                 .collect();
             Ok(ListPage {
@@ -605,19 +621,33 @@ async fn metadata(
 ) -> Result<MetadataResult, BackendError> {
     let attrs = stat_attributes(client, path, object).await?;
     let kind = attrs.file_type();
-    let is_dir = if kind.is_other() {
-        // OPENDIR success proves a directory; failure doesn't prove a file.
-        probe_directory(client, path).await.map_err(|error| {
-            protocol_error(error, object, "determine type by opening directory")
-        })?;
-        true
+    let (is_dir, is_type_known) = if kind.is_other() {
+        // OPENDIR success proves a directory; a per-object status failure does
+        // not prove either a regular file or that it cannot be read.
+        match client.open_dir(path).await {
+            Ok(cursor) => {
+                cursor.close().await.map_err(|error| {
+                    protocol_error(error, object, "determine type by opening directory")
+                })?;
+                (true, false)
+            }
+            Err(error) => {
+                check_untyped_status(error, object)?;
+                (false, false)
+            }
+        }
     } else {
-        kind.is_dir()
+        (kind.is_dir(), true)
     };
     Ok(MetadataResult {
         level: MetadataLevel::L1,
         is_dir,
-        size: if is_dir { None } else { attrs.size },
+        is_type_known,
+        size: if is_dir && is_type_known {
+            None
+        } else {
+            attrs.size
+        },
         mtime: attrs.modified().ok(),
         ctime: None,
         content_type: None,

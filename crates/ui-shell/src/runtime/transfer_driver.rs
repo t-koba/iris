@@ -2683,6 +2683,7 @@ pub(crate) mod tests {
                 },
                 name: name.into(),
                 is_dir,
+                is_type_known: true,
                 is_symlink: false,
                 is_inaccessible: false,
             })
@@ -2850,6 +2851,7 @@ pub(crate) mod tests {
             Ok(MetadataResult {
                 level,
                 is_dir,
+                is_type_known: true,
                 size: (!is_dir).then_some(READ_ONLY_BYTES.len() as u64),
                 mtime: None,
                 ctime: None,

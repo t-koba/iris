@@ -349,6 +349,7 @@ mod tests {
         MetadataResult {
             level: MetadataLevel::L1,
             is_dir: false,
+            is_type_known: true,
             size: Some(size),
             mtime: Some(mtime),
             ctime: None,
@@ -420,6 +421,7 @@ mod tests {
             metadata: MetadataResult {
                 level: MetadataLevel::L1,
                 is_dir: false,
+                is_type_known: true,
                 size: Some(123),
                 mtime: Some(base),
                 ctime: None,
@@ -431,6 +433,7 @@ mod tests {
             metadata: MetadataResult {
                 level: MetadataLevel::L1,
                 is_dir: false,
+                is_type_known: true,
                 size: Some(123),
                 mtime: Some(base + Duration::from_secs(1)),
                 ctime: None,

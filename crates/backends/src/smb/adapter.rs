@@ -533,6 +533,7 @@ impl SmbAdapter {
                 .file_attributes
                 .contains(Smb2FileAttributes::DIRECTORY)
                 && !is_reparse_point,
+            is_type_known: true,
             is_symlink: is_reparse_point,
             is_inaccessible: false,
         })
@@ -566,6 +567,7 @@ impl SmbAdapter {
             return Ok(MetadataResult {
                 level,
                 is_dir: true,
+                is_type_known: true,
                 size: None,
                 mtime: None,
                 ctime: None,
@@ -585,6 +587,7 @@ impl SmbAdapter {
         Ok(MetadataResult {
             level,
             is_dir,
+            is_type_known: true,
             size: if is_dir {
                 None
             } else {
@@ -1418,6 +1421,7 @@ impl BackendAdapter for SmbAdapter {
             return Ok(MetadataResult {
                 level,
                 is_dir: false,
+                is_type_known: true,
                 size: Some(pin.active_size().await?),
                 mtime: None,
                 ctime: None,

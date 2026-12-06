@@ -63,20 +63,24 @@ pub(crate) fn apply_metadata_hydration(
             match update.result {
                 Ok(metadata) => {
                     let old_kind = list_entry_kind(entry);
-                    let old_is_dir = entry.is_dir;
+                    let old_is_dir = entry.is_dir || !entry.is_type_known;
                     let old_size = entry.size;
                     let was_dir = entry.is_dir;
                     apply_metadata_to_entry(entry, metadata);
                     let new_kind = list_entry_kind(entry);
-                    let new_is_dir = entry.is_dir;
+                    let new_is_dir = entry.is_dir || !entry.is_type_known;
                     let new_size = entry.size;
                     app_runtime().cache_list_entry_metadata(
                         &entry.object_ref,
-                        if entry.is_dir { None } else { entry.size },
+                        if entry.is_dir && entry.is_type_known {
+                            None
+                        } else {
+                            entry.size
+                        },
                         entry.mtime,
                         None,
                     );
-                    if was_dir != entry.is_dir {
+                    if was_dir != entry.is_dir || old_kind != new_kind {
                         kind_changed = true;
                     }
                     changed = true;
@@ -172,7 +176,12 @@ async fn hydrate_metadata(
 fn apply_metadata_to_entry(entry: &mut ListEntry, metadata: MetadataResult) {
     entry.metadata_level = metadata.level.max(MetadataLevel::L1);
     entry.is_dir = metadata.is_dir;
-    entry.size = if metadata.is_dir { None } else { metadata.size };
+    entry.is_type_known = metadata.is_type_known;
+    entry.size = if metadata.is_dir && metadata.is_type_known {
+        None
+    } else {
+        metadata.size
+    };
     entry.mtime = metadata.mtime;
     entry.ctime = metadata.ctime;
 }
@@ -202,6 +211,30 @@ mod tests {
                 false,
             )
         }
+    }
+
+    #[test]
+    fn unknown_metadata_updates_keep_available_file_data_and_uncertainty() {
+        let mut entry = entry("/remote/unknown.jpg", 0, MetadataLevel::L0);
+        apply_metadata_to_entry(
+            &mut entry,
+            MetadataResult {
+                level: MetadataLevel::L1,
+                is_dir: false,
+                is_type_known: false,
+                size: Some(23),
+                mtime: Some(std::time::SystemTime::UNIX_EPOCH),
+                ctime: None,
+                content_type: None,
+                etag: None,
+            },
+        );
+
+        assert!(!entry.is_type_known);
+        assert!(!entry.is_inaccessible);
+        assert_eq!(entry.size, Some(23));
+        assert_eq!(entry.mtime, Some(std::time::SystemTime::UNIX_EPOCH));
+        assert!(!entry.metadata_pending());
     }
 
     #[test]
@@ -253,6 +286,7 @@ mod tests {
                 result: Ok(MetadataResult {
                     level: MetadataLevel::L1,
                     is_dir: false,
+                    is_type_known: true,
                     size: Some(size),
                     mtime: None,
                     ctime: None,
@@ -291,6 +325,7 @@ mod tests {
                 result: Ok(MetadataResult {
                     level: MetadataLevel::L1,
                     is_dir: false,
+                    is_type_known: true,
                     size: Some(20),
                     mtime: None,
                     ctime: None,
@@ -319,6 +354,7 @@ mod tests {
                 result: Ok(MetadataResult {
                     level: MetadataLevel::L1,
                     is_dir: true,
+                    is_type_known: true,
                     size: Some(20),
                     mtime: None,
                     ctime: None,

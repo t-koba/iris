@@ -286,7 +286,8 @@ fn view_list_entry<'a>(context: ListEntryViewContext<'a, '_>) -> Element<'a, Mes
     let pane = state.pane(pane_idx);
     let is_selected = pane.selected_indices.contains(&index);
     let is_focused = pane.focused_index == Some(index);
-    let is_drop_target = entry.is_dir
+    let is_drop_target = entry.is_type_known
+        && entry.is_dir
         && state.dnd_state.target()
             == Some(DndTarget::Entry {
                 pane: pane_idx,
@@ -303,6 +304,8 @@ fn view_list_entry<'a>(context: ListEntryViewContext<'a, '_>) -> Element<'a, Mes
                 a: 1.0,
             })
             .into()
+    } else if !entry.is_type_known {
+        text("?").size(14).color(muted).into()
     } else {
         theme::file_icon_ex(entry.is_dir, entry.is_symlink, &crate::app::theme(state))
     };
@@ -459,7 +462,7 @@ fn view_list_column_cell<'a>(
             }
         }
         ListColumnKind::Size => {
-            let size_str = if context.entry.is_dir {
+            let size_str = if context.entry.is_dir && context.entry.is_type_known {
                 "-".to_string()
             } else if context.entry.metadata_pending() {
                 "...".to_string()
@@ -692,7 +695,8 @@ fn build_grid_rows(
                 };
                 let is_selected = pane.selected_indices.contains(&index);
                 let is_focused = pane.focused_index == Some(index);
-                let is_drop_target = entry.is_dir
+                let is_drop_target = entry.is_type_known
+                    && entry.is_dir
                     && state.dnd_state.target()
                         == Some(DndTarget::Entry {
                             pane: pane_idx,
@@ -720,12 +724,17 @@ fn build_grid_rows(
                 } else {
                     entry.name.clone()
                 };
+                let folder_icon: Element<'_, Message> = if entry.is_type_known {
+                    theme::icon("\u{E2C7}").size(16).into()
+                } else {
+                    text("?").size(14).color(muted).into()
+                };
                 let mut folder_content = iced::widget::row![
-                    theme::icon("\u{E2C7}").size(16),
+                    folder_icon,
                     text(display_name).size(11).width(Length::Fill)
                 ]
                 .spacing(4);
-                if entry.is_symlink {
+                if entry.is_type_known && entry.is_symlink {
                     folder_content =
                         folder_content.push(theme::icon("\u{E157}").size(10).color(muted));
                 }
@@ -822,6 +831,18 @@ fn build_grid_rows(
                     r: 0.55,
                     g: 0.35,
                     b: 0.35,
+                    a: 1.0,
+                }))
+                .width(Length::Fixed(theme::GRID_THUMB_SIZE))
+                .height(Length::Fixed(theme::GRID_THUMB_SIZE))
+                .center_x(Length::Fixed(theme::GRID_THUMB_SIZE))
+                .center_y(Length::Fixed(theme::GRID_THUMB_SIZE))
+                .into()
+            } else if !entry.is_type_known {
+                container(text("?").size(30).color(Color {
+                    r: 0.55,
+                    g: 0.55,
+                    b: 0.55,
                     a: 1.0,
                 }))
                 .width(Length::Fixed(theme::GRID_THUMB_SIZE))

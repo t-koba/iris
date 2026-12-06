@@ -3,7 +3,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS cached_objects (
@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS directory_snapshot_entries (
     display_path      TEXT NOT NULL COLLATE IRIS_PATH_IDENTITY,
     name              TEXT NOT NULL,
     is_dir            INTEGER NOT NULL,
+    is_type_known     INTEGER NOT NULL DEFAULT 1,
     metadata_level    INTEGER NOT NULL,
     size              INTEGER,
     mtime_secs        INTEGER,

@@ -45,6 +45,7 @@ pub fn metadata_result(
     MetadataResult {
         level,
         is_dir: metadata.is_dir(),
+        is_type_known: true,
         size: metadata.is_file().then_some(metadata.len()),
         mtime: metadata.modified().ok(),
         ctime: metadata.created().ok(),
@@ -350,6 +351,7 @@ impl LocalFsAdapter {
                     },
                     name,
                     is_dir: false,
+                    is_type_known: true,
                     is_symlink: false,
                     is_inaccessible: true,
                 }));
@@ -372,6 +374,7 @@ impl LocalFsAdapter {
             },
             name,
             is_dir,
+            is_type_known: true,
             is_symlink,
             is_inaccessible: false,
         }))

@@ -446,6 +446,7 @@ impl BackendAdapter for S3Adapter {
                         },
                         name,
                         is_dir: true,
+                        is_type_known: true,
                         is_symlink: false,
                         is_inaccessible: false,
                     },
@@ -483,6 +484,7 @@ impl BackendAdapter for S3Adapter {
                         },
                         name,
                         is_dir: false,
+                        is_type_known: true,
                         is_symlink: false,
                         is_inaccessible: false,
                     },
@@ -525,6 +527,7 @@ impl BackendAdapter for S3Adapter {
         Ok(MetadataResult {
             level: MetadataLevel::L1,
             is_dir: false,
+            is_type_known: true,
             size: response.content_length().map(|l| l as u64),
             mtime,
             ctime: None,

@@ -15,6 +15,7 @@ CREATE TEMP TABLE IF NOT EXISTS iris_snapshot_staging (
     display_path        TEXT NOT NULL COLLATE IRIS_PATH_IDENTITY,
     name                TEXT NOT NULL,
     is_dir              INTEGER NOT NULL,
+    is_type_known       INTEGER NOT NULL DEFAULT 1,
     metadata_level      INTEGER NOT NULL,
     size                INTEGER,
     mtime_secs          INTEGER,
@@ -276,10 +277,10 @@ impl CatalogRepository {
             let mut statement = transaction.prepare(
                 "INSERT OR REPLACE INTO iris_snapshot_staging (
                     backend_id, dir_stable_id, generation, stable_id, display_path, name,
-                    is_dir, metadata_level, size, mtime_secs, mtime_nanos, ctime_secs,
+                    is_dir, is_type_known, metadata_level, size, mtime_secs, mtime_nanos, ctime_secs,
                     ctime_nanos, is_symlink, symlink_target, is_inaccessible, local_path_is_lossy
                  ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18
                  )",
             )?;
             for entry in entries {
@@ -293,6 +294,7 @@ impl CatalogRepository {
                     entry.display_path,
                     entry.name,
                     entry.is_dir as i32,
+                    entry.is_type_known as i32,
                     metadata_level_to_i32(&entry.metadata_level),
                     entry.size.map(|size| size as i64),
                     mtime_secs,
@@ -371,11 +373,11 @@ impl CatalogRepository {
         transaction.execute(
             "INSERT INTO directory_snapshot_entries (
                 backend_id, dir_stable_id, generation, stable_id, display_path, name,
-                is_dir, metadata_level, size, mtime_secs, mtime_nanos, ctime_secs,
+                is_dir, is_type_known, metadata_level, size, mtime_secs, mtime_nanos, ctime_secs,
                 ctime_nanos, is_symlink, symlink_target, is_inaccessible, local_path_is_lossy
              )
              SELECT backend_id, dir_stable_id, generation, stable_id, display_path, name,
-                    is_dir, metadata_level, size, mtime_secs, mtime_nanos, ctime_secs,
+                    is_dir, is_type_known, metadata_level, size, mtime_secs, mtime_nanos, ctime_secs,
                     ctime_nanos, is_symlink, symlink_target, is_inaccessible, local_path_is_lossy
              FROM iris_snapshot_staging
              WHERE backend_id = ?1 AND dir_stable_id = ?2 AND generation = ?3
@@ -405,16 +407,25 @@ impl CatalogRepository {
         Ok(self
             .conn
             .query_row(
-                "SELECT e.is_dir, e.is_symlink
+                "SELECT e.is_dir, e.is_symlink, e.is_type_known
              FROM directory_snapshots s JOIN directory_snapshot_entries e
                ON e.backend_id = s.backend_id AND e.dir_stable_id = s.dir_stable_id
                  AND e.generation = s.generation
              WHERE s.backend_id = ?1 AND s.dir_stable_id = ?2 AND s.is_complete = 1
                AND e.stable_id = ?3 AND e.display_path = ?4",
                 rusqlite::params![backend_id, parent_id, stable_id, display_path],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| {
+                    if row.get::<_, i32>(2)? == 0 {
+                        return Ok(None);
+                    }
+                    Ok(Some((
+                        row.get::<_, i32>(0)? != 0,
+                        row.get::<_, i32>(1)? != 0,
+                    )))
+                },
             )
-            .optional()?)
+            .optional()?
+            .flatten())
     }
 
     pub fn get_snapshot_entries(
@@ -431,7 +442,7 @@ impl CatalogRepository {
         let mut statement = self.conn.prepare(
             "SELECT stable_id, display_path, name, is_dir, metadata_level, size,
                     mtime_secs, mtime_nanos, ctime_secs, ctime_nanos, is_symlink,
-                    symlink_target, is_inaccessible, local_path_is_lossy
+                    symlink_target, is_inaccessible, local_path_is_lossy, is_type_known
              FROM directory_snapshot_entries
              WHERE backend_id = ?1 AND dir_stable_id = ?2 AND generation = ?3
              ORDER BY rowid",
@@ -454,6 +465,7 @@ impl CatalogRepository {
                     is_symlink: row.get::<_, i32>(10)? != 0,
                     symlink_target: row.get(11)?,
                     is_inaccessible: row.get::<_, i32>(12)? != 0,
+                    is_type_known: row.get::<_, i32>(14)? != 0,
                 })
             },
         )?;

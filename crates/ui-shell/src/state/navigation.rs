@@ -239,7 +239,11 @@ impl FacetCounts {
     }
 
     fn add_entry(&mut self, entry: &ListEntry) {
-        self.add_values(list_entry_kind(entry), entry.is_dir, entry.size);
+        self.add_values(
+            list_entry_kind(entry),
+            entry.is_dir || !entry.is_type_known,
+            entry.size,
+        );
     }
 }
 
@@ -1079,5 +1083,9 @@ fn entry_matches_model(entry: &ListEntry, model: &FilterModel) -> bool {
 }
 
 pub(crate) fn list_entry_kind(entry: &ListEntry) -> IndexedKind {
-    IndexedKind::for_path(&entry.name, entry.is_dir)
+    if entry.is_type_known {
+        IndexedKind::for_path(&entry.name, entry.is_dir)
+    } else {
+        IndexedKind::Other
+    }
 }

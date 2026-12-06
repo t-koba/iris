@@ -2476,6 +2476,7 @@ mod tests {
             Ok(MetadataResult {
                 level,
                 is_dir: false,
+                is_type_known: true,
                 size: self
                     .metadata_has_size
                     .then_some(self.metadata_size_override.unwrap_or(len)),

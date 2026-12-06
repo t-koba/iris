@@ -327,6 +327,7 @@ impl BackendAdapter for MemoryBackend {
         Ok(MetadataResult {
             level: MetadataLevel::L1,
             is_dir: false,
+            is_type_known: true,
             size: self.stat_size.unwrap_or(Some(self.bytes.len() as u64)),
             mtime: None,
             ctime: None,

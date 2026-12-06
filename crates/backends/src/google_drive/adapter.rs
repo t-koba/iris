@@ -1063,6 +1063,7 @@ impl GoogleDriveAdapter {
                     ),
                     name: drive.name,
                     is_dir: true,
+                    is_type_known: true,
                     is_symlink: false,
                     is_inaccessible: false,
                 }))
@@ -1435,6 +1436,7 @@ impl BackendAdapter for GoogleDriveAdapter {
             return Ok(MetadataResult {
                 level: MetadataLevel::L1,
                 is_dir: true,
+                is_type_known: true,
                 size: None,
                 mtime: None,
                 ctime: None,
@@ -1472,6 +1474,7 @@ impl BackendAdapter for GoogleDriveAdapter {
         Ok(MetadataResult {
             level: MetadataLevel::L1,
             is_dir: content.is_some_and(|file| file.mime_type == FOLDER_MIME_TYPE),
+            is_type_known: true,
             size,
             mtime,
             ctime: None,
@@ -2092,6 +2095,7 @@ fn map_drive_children(
                 ),
                 name: file.name,
                 is_dir,
+                is_type_known: true,
                 is_symlink: is_shortcut,
                 is_inaccessible: false,
             };
