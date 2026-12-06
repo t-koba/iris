@@ -38,8 +38,9 @@ pub use settings::{
     normalize_notification_timeout_secs, notification_timeout_input_from_secs,
     parse_notification_timeout_input_secs, parse_smb_port_input, CacheEncryptionPolicy,
     CloudConnectFormState, CloudProvider, NetworkConnectFormState, NetworkProtocol,
-    SettingsSection, SidebarDropTarget, SidebarGroup, SidebarGroupKind, SidebarItem, WebDavInput,
-    DEFAULT_NOTIFICATION_TIMEOUT_SECS, MAX_NOTIFICATION_TIMEOUT_SECS,
+    SettingsSection, SftpLocationForm, SftpSecret, SidebarDropTarget, SidebarGroup,
+    SidebarGroupKind, SidebarItem, WebDavInput, DEFAULT_NOTIFICATION_TIMEOUT_SECS,
+    MAX_NOTIFICATION_TIMEOUT_SECS,
 };
 pub use tasks::{
     BatchRenameDialogState, BatchRenameEntry, BatchRenameMode, BatchRenamePreviewItem,
@@ -188,8 +189,8 @@ pub struct AppState {
     pub focused_folder_stats: Option<FolderStats>,
     pub focused_folder_stats_path: Option<String>,
 
-    // Retained for config snapshots; not used for connection handling here.
     pub(crate) saved_sftp_locations: Vec<SavedSftpLocation>,
+    pub(crate) sftp_mutation_pending: bool,
     pub remote_transport_mappings: Vec<RemoteTransportMapping>,
     pub remote_transport_edit_buffer: Option<RemoteTransportMapping>,
 }
@@ -281,6 +282,7 @@ impl Default for AppState {
             focused_folder_stats: None,
             focused_folder_stats_path: None,
             saved_sftp_locations: Vec::new(),
+            sftp_mutation_pending: false,
             remote_transport_mappings: Vec::new(),
             remote_transport_edit_buffer: None,
         }

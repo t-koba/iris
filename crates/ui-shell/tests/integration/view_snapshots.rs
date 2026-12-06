@@ -132,6 +132,20 @@ fn major_views_render_stable_snapshots() {
         ),
     ] {
         let state = state_with_settings_dialog(section);
+        let saved_sftp_locations = if section == SettingsSection::Connections {
+            vec![iris_ui_shell::config::SavedSftpLocation {
+                id: "00000000000000000000000000000001".into(),
+                host: "sftp.example.invalid".into(),
+                port: 2222,
+                username: "synthetic-user".into(),
+                base_path: "/photos".into(),
+                auth: iris_ui_shell::remote_transport::SshAuthKind::Agent,
+                identity_file: String::new(),
+                credential_ref: None,
+            }]
+        } else {
+            Vec::new()
+        };
         if let Some(DialogState::Settings {
             selected_section,
             cache_encryption_policy,
@@ -149,6 +163,7 @@ fn major_views_render_stable_snapshots() {
             storage_usage,
             network_form,
             cloud_form,
+            sftp_form,
         }) = &state.active_dialog
         {
             let _ = dialogs::view_settings_dialog(dialogs::SettingsDialogView {
@@ -171,6 +186,9 @@ fn major_views_render_stable_snapshots() {
                 storage_usage: storage_usage.clone(),
                 network_form,
                 cloud_form: cloud_form.as_ref(),
+                sftp_form,
+                saved_sftp_locations: &saved_sftp_locations,
+                sftp_busy: false,
                 remote_transport_mappings: &state.remote_transport_mappings,
                 remote_transport_edit_buffer: state.remote_transport_edit_buffer.as_ref(),
             });

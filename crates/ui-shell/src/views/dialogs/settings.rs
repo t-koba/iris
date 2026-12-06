@@ -8,13 +8,13 @@ use sections::{
     build_diagnostics_settings_section, build_shortcuts_settings_section,
 };
 
-use crate::config::{LocaleChoice, ThemeChoice};
+use crate::config::{LocaleChoice, SavedSftpLocation, ThemeChoice};
 use crate::i18n::tr;
 use crate::messages::{DialogMessage, Message, SettingsMessage};
 use crate::remote_transport::RemoteTransportMapping;
 use crate::state::{
     CacheEncryptionPolicy, CloudConnectFormState, NetworkConnectFormState, PreviewPosition,
-    PropertiesPosition, SettingsSection, StorageUsage,
+    PropertiesPosition, SettingsSection, SftpLocationForm, StorageUsage,
 };
 use crate::views::theme;
 use iced::widget::{button, column, container, row, scrollable, text};
@@ -40,6 +40,9 @@ pub struct SettingsDialogView<'a> {
     pub storage_usage: Option<StorageUsage>,
     pub network_form: &'a NetworkConnectFormState,
     pub cloud_form: &'a CloudConnectFormState,
+    pub sftp_form: &'a SftpLocationForm,
+    pub saved_sftp_locations: &'a [SavedSftpLocation],
+    pub sftp_busy: bool,
     pub remote_transport_mappings: &'a [RemoteTransportMapping],
     pub remote_transport_edit_buffer: Option<&'a RemoteTransportMapping>,
 }
@@ -65,6 +68,9 @@ pub fn view_settings_dialog<'a>(view: SettingsDialogView<'a>) -> Element<'a, Mes
         storage_usage,
         network_form,
         cloud_form,
+        sftp_form,
+        saved_sftp_locations,
+        sftp_busy,
         remote_transport_mappings,
         remote_transport_edit_buffer,
     } = view;
@@ -109,7 +115,13 @@ pub fn view_settings_dialog<'a>(view: SettingsDialogView<'a>) -> Element<'a, Mes
             SettingsSection::Connections => (
                 tr("settings-section-connections"),
                 tr("settings-connections-description"),
-                build_connections_settings_section(network_form, cloud_form),
+                build_connections_settings_section(
+                    network_form,
+                    cloud_form,
+                    sftp_form,
+                    saved_sftp_locations,
+                    sftp_busy,
+                ),
             ),
             SettingsSection::RemoteTransfer => (
                 tr("settings-section-remote-transfer"),

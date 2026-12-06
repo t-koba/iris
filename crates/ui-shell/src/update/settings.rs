@@ -22,12 +22,14 @@ pub fn handle(state: &mut AppState, message: SettingsMessage) -> Task<Message> {
                 selected_section,
                 storage_usage,
                 cloud_form,
+                sftp_form,
                 ..
             }) = &mut state.active_dialog
             {
                 *selected_section = section;
                 if section != SettingsSection::Connections {
                     cloud_form.clear_oauth();
+                    sftp_form.secret = Default::default();
                 }
                 if section == SettingsSection::Cache && storage_usage.is_none() {
                     return Task::perform(async { calculate_storage_usage().await }, |usage| {
@@ -93,12 +95,14 @@ pub fn open_settings_dialog(state: &mut AppState, section: SettingsSection) -> T
     if let Some(DialogState::Settings {
         selected_section,
         cloud_form,
+        sftp_form,
         ..
     }) = &mut state.active_dialog
     {
         *selected_section = section;
         if section != SettingsSection::Connections {
             cloud_form.clear_oauth();
+            sftp_form.secret = Default::default();
         }
     } else {
         state.active_dialog = Some(DialogState::Settings {
@@ -124,6 +128,7 @@ pub fn open_settings_dialog(state: &mut AppState, section: SettingsSection) -> T
             storage_usage: None,
             network_form: crate::state::NetworkConnectFormState::default(),
             cloud_form: Box::new(crate::state::CloudConnectFormState::default()),
+            sftp_form: Box::default(),
         });
     }
 

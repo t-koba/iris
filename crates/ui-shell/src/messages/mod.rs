@@ -2,15 +2,17 @@ pub mod pane;
 
 pub use pane::{EntryMetadataUpdate, PaneMessage};
 
-use crate::config::{LayoutConfig, LocaleChoice, ThemeChoice};
+use crate::config::{LayoutConfig, LocaleChoice, SavedSftpLocation, ThemeChoice};
 use crate::input::dnd::DndTarget;
+use crate::remote_transport::SshAuthKind;
 use crate::runtime::{
     CloudSidebarLocation, ConflictMetadata, SharePointDiscovery, SharePointPage,
     SharePointPickerSession, TransferFailure,
 };
 use crate::state::{
     BatchRenameMode, CacheEncryptionPolicy, CloudProvider, NetworkProtocol, PreviewData,
-    PreviewPosition, ResizeTarget, SettingsSection, SidebarItem, ThumbnailCacheKey, WebDavInput,
+    PreviewPosition, ResizeTarget, SettingsSection, SftpSecret, SidebarItem, ThumbnailCacheKey,
+    WebDavInput,
 };
 use crate::undo::{UndoItem, UndoOpKind};
 use iced::keyboard;
@@ -127,6 +129,7 @@ pub enum SidebarMessage {
 
 #[derive(Debug, Clone)]
 pub enum ConnectionMessage {
+    Sftp(SftpMessage),
     SetNetworkProtocol(NetworkProtocol),
     SetCloudProvider(CloudProvider),
     NetworkServerChanged(String),
@@ -177,6 +180,29 @@ pub enum ConnectionMessage {
         result: Result<String, String>,
         failure_title: String,
     },
+}
+
+#[derive(Debug, Clone)]
+pub enum SftpMessage {
+    HostChanged(String),
+    PortChanged(String),
+    UsernameChanged(String),
+    BasePathChanged(String),
+    AuthChanged(SshAuthKind),
+    IdentityFileChanged(String),
+    SecretChanged(SftpSecret),
+    Edit(String),
+    CancelEdit,
+    Save,
+    Remove(String),
+    Saved(Result<SavedSftpLocation, ()>),
+    Removed { id: String, result: Result<(), ()> },
+}
+
+impl From<SftpMessage> for Message {
+    fn from(message: SftpMessage) -> Self {
+        ConnectionMessage::Sftp(message).into()
+    }
 }
 
 #[derive(Debug, Clone)]

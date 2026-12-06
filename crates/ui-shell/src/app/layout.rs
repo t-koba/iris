@@ -137,6 +137,7 @@ fn view_with_dialog<'a>(
             storage_usage,
             network_form,
             cloud_form,
+            sftp_form,
         } => dialogs::view_settings_dialog(dialogs::SettingsDialogView {
             viewport_width: state.window_width,
             viewport_height: state.window_height,
@@ -157,6 +158,9 @@ fn view_with_dialog<'a>(
             storage_usage: storage_usage.clone(),
             network_form,
             cloud_form: cloud_form.as_ref(),
+            sftp_form,
+            saved_sftp_locations: &state.saved_sftp_locations,
+            sftp_busy: !state.layout_restored || state.sftp_mutation_pending,
             remote_transport_mappings: &state.remote_transport_mappings,
             remote_transport_edit_buffer: state.remote_transport_edit_buffer.as_ref(),
         }),

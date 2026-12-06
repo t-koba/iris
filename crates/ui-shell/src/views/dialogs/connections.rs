@@ -1,8 +1,11 @@
+mod sftp;
+
+use crate::config::SavedSftpLocation;
 use crate::i18n::tr;
 use crate::messages::{ConnectionMessage, DialogMessage, Message, SharePointMessage};
 use crate::state::{
     CloudConnectFormState, CloudProvider, NetworkConnectFormState, NetworkProtocol,
-    SharePointPicker,
+    SftpLocationForm, SharePointPicker,
 };
 use crate::views::theme;
 use iced::widget::{button, checkbox, column, container, pick_list, row, text, text_input};
@@ -12,6 +15,9 @@ use iris_backends::google_drive::oauth::DriveScope;
 pub(super) fn build_connections_settings_section<'a>(
     network_form: &'a NetworkConnectFormState,
     cloud_form: &'a CloudConnectFormState,
+    sftp_form: &SftpLocationForm,
+    saved_sftp_locations: &[SavedSftpLocation],
+    sftp_busy: bool,
 ) -> Element<'a, Message> {
     let network_can_connect = network_form.can_connect();
 
@@ -42,6 +48,7 @@ pub(super) fn build_connections_settings_section<'a>(
         )
         .padding(16)
         .style(theme::dialog_card_style),
+        sftp::card(sftp_form, saved_sftp_locations, sftp_busy),
         container(
             column![
                 text(tr("connections-cloud-title")).size(14),
@@ -689,7 +696,7 @@ fn labeled<'a>(
     .align_y(iced::Alignment::Center)
 }
 
-fn error_card(error: &str) -> Element<'_, Message> {
+fn error_card<'a>(error: impl iced::widget::text::IntoFragment<'a>) -> Element<'a, Message> {
     container(
         text(error)
             .size(11)

@@ -1,3 +1,5 @@
+use crate::config::SavedSftpLocation;
+use crate::remote_transport::SshAuthKind;
 use crate::runtime::{SharePointChoice, SharePointPage, SharePointPickerSession};
 use iris_backends::google_drive::oauth::DriveScope;
 use std::sync::Arc;
@@ -264,6 +266,77 @@ impl NetworkConnectFormState {
             || !self.smb_password.is_empty();
         (has_identity && !self.username.trim().is_empty() && !self.smb_password.is_empty())
             || (!has_identity && self.smb_allow_guest)
+    }
+}
+
+/// Input for the OS credential store, not part of a saved location or log message.
+#[derive(Clone, Default)]
+pub struct SftpSecret(String);
+
+impl From<String> for SftpSecret {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl SftpSecret {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub(crate) fn into_nonempty(self) -> Option<String> {
+        (!self.0.is_empty()).then_some(self.0)
+    }
+}
+
+impl std::fmt::Debug for SftpSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SftpLocationForm {
+    pub(crate) edit_id: Option<String>,
+    pub(crate) host: String,
+    pub(crate) port: String,
+    pub(crate) username: String,
+    pub(crate) base_path: String,
+    pub(crate) auth: SshAuthKind,
+    pub(crate) identity_file: String,
+    pub(crate) secret: SftpSecret,
+    pub(crate) error_key: Option<&'static str>,
+}
+
+impl Default for SftpLocationForm {
+    fn default() -> Self {
+        Self {
+            edit_id: None,
+            host: String::new(),
+            port: "22".into(),
+            username: String::new(),
+            base_path: "/".into(),
+            auth: SshAuthKind::Agent,
+            identity_file: String::new(),
+            secret: SftpSecret::default(),
+            error_key: None,
+        }
+    }
+}
+
+impl From<&SavedSftpLocation> for SftpLocationForm {
+    fn from(location: &SavedSftpLocation) -> Self {
+        Self {
+            edit_id: Some(location.id.clone()),
+            host: location.host.clone(),
+            port: location.port.to_string(),
+            username: location.username.clone(),
+            base_path: location.base_path.clone(),
+            auth: location.auth,
+            identity_file: location.identity_file.clone(),
+            secret: SftpSecret::default(),
+            error_key: None,
+        }
     }
 }
 

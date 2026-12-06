@@ -1,3 +1,4 @@
+mod sftp;
 mod sharepoint;
 
 use super::helpers::navigate_pane_to_path;
@@ -51,6 +52,7 @@ fn unmount_completion_task(
 
 pub fn handle(state: &mut AppState, message: ConnectionMessage) -> Task<Message> {
     match message {
+        ConnectionMessage::Sftp(message) => sftp::handle(state, message),
         ConnectionMessage::SetNetworkProtocol(protocol) => {
             set_network_protocol(state, protocol);
             Task::none()

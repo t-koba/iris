@@ -390,6 +390,7 @@ pub fn state_with_settings_dialog(section: SettingsSection) -> AppState {
         }),
         network_form: sample_network_form(),
         cloud_form: Box::new(sample_cloud_form()),
+        sftp_form: Box::default(),
     });
     state
 }

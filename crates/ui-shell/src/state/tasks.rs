@@ -4,6 +4,7 @@ use crate::undo::UndoableOp;
 use super::layout::{PreviewPosition, PropertiesPosition};
 use super::settings::{
     CacheEncryptionPolicy, CloudConnectFormState, NetworkConnectFormState, SettingsSection,
+    SftpLocationForm,
 };
 use super::StorageUsage;
 use iris_core_domain::types::object::ObjectRef;
@@ -61,6 +62,7 @@ pub enum DialogState {
         storage_usage: Option<StorageUsage>,
         network_form: NetworkConnectFormState,
         cloud_form: Box<CloudConnectFormState>,
+        sftp_form: Box<SftpLocationForm>,
     },
     ConnectNetwork {
         form: NetworkConnectFormState,
