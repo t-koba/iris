@@ -568,10 +568,7 @@ mod tests {
         let mut state = AppState::default();
         state.layout_restored = true;
         state.saved_sftp_locations.push(location.clone());
-        for (locale, title) in [
-            ("en", "Could not open the SFTP location"),
-            ("ja", "SFTP 接続先を開けませんでした"),
-        ] {
+        for locale in ["en", "ja"] {
             crate::i18n::initialize(Some(locale));
             let mut task =
                 into_stream(handle(&mut state, SftpMessage::Open(location.id.clone()))).unwrap();
@@ -587,7 +584,7 @@ mod tests {
             };
             let _ = handle(&mut state, message);
             let notification = state.notifications.pop().unwrap();
-            assert_eq!(notification.title, title);
+            assert_eq!(notification.title, tr("connections-sftp-open-failed"));
             assert_eq!(
                 notification.message,
                 tr("connections-sftp-open-failed-help")
