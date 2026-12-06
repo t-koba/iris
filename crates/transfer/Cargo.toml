@@ -21,6 +21,7 @@ tracing = { workspace = true }
 criterion = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+iris-backends = { workspace = true, features = ["s3-test-support"] }
 
 [[bench]]
 name = "relay_copy"

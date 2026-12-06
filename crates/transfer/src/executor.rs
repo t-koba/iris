@@ -5284,4 +5284,223 @@ mod tests {
             .expect("load completed upload")
             .is_none());
     }
+
+    // Synthetic integrated Move cancellation against the real S3Adapter.
+    // Blocks the first UploadPartCopy response, cancels with the real
+    // TransferControl, then asserts no later part/complete, abort, no source
+    // delete, and pin release. Uses only synthetic mock HTTP (no live S3).
+    #[tokio::test]
+    async fn s3_server_move_cancel_during_part_aborts_without_completing_or_deleting() {
+        use iris_backends::s3::test_support::pinned_move_cancel;
+
+        const VERSION: &str = "move-version-1";
+        // COPY_PART_MAX_BYTES + 1 forces a two-part pinned multipart copy
+        // (>5 GB CopyObject limit) so cancelling during part 1 can prove
+        // part 2 is never issued.
+        const SIZE: u64 = 5 * 1024 * 1024 * 1024 + 1;
+
+        // Wrapper observes pin lifecycle; S3 release itself is a no-op
+        // in-memory version binding, so the executor's call is the signal.
+        struct S3PinObserver {
+            inner: Arc<iris_backends::s3::adapter::S3Adapter>,
+            release_calls: AtomicU32,
+            delete_calls: AtomicU32,
+        }
+
+        #[async_trait]
+        impl BackendAdapter for S3PinObserver {
+            async fn connect(&self) -> Result<BackendSession, BackendError> {
+                self.inner.connect().await
+            }
+            async fn list_names(
+                &self,
+                dir: &ObjectRef,
+                cursor: Option<iris_core_domain::types::list::ListCursor>,
+            ) -> Result<iris_core_domain::types::list::ListPage, BackendError> {
+                self.inner.list_names(dir, cursor).await
+            }
+            async fn stat(&self, object: &ObjectRef) -> Result<MetadataResult, BackendError> {
+                self.inner.stat(object).await
+            }
+            async fn read(
+                &self,
+                object: &ObjectRef,
+                range: Option<ByteRange>,
+            ) -> Result<ReadHandle, BackendError> {
+                self.inner.read(object, range).await
+            }
+            async fn pin_move_source(&self, source: &ObjectRef) -> Result<ObjectRef, BackendError> {
+                self.inner.pin_move_source(source).await
+            }
+            async fn delete_pinned_move_source(
+                &self,
+                source: &ObjectRef,
+            ) -> Result<(), BackendError> {
+                self.delete_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.delete_pinned_move_source(source).await
+            }
+            async fn release_move_source_pin(
+                &self,
+                source: &ObjectRef,
+            ) -> Result<(), BackendError> {
+                self.release_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.release_move_source_pin(source).await
+            }
+            async fn write_object(
+                &self,
+                dst: &ObjectRef,
+                data: Vec<u8>,
+                on_conflict: ConflictResolution,
+            ) -> Result<OperationTicket, BackendError> {
+                self.inner.write_object(dst, data, on_conflict).await
+            }
+            async fn mkdir(
+                &self,
+                parent: &ObjectRef,
+                name: &str,
+            ) -> Result<ObjectRef, BackendError> {
+                self.inner.mkdir(parent, name).await
+            }
+            async fn copy(
+                &self,
+                src: &ObjectRef,
+                dst: &ObjectRef,
+                options: CopyOptions,
+            ) -> Result<OperationTicket, BackendError> {
+                self.inner.copy(src, dst, options).await
+            }
+            async fn copy_with_control(
+                &self,
+                src: &ObjectRef,
+                dst: &ObjectRef,
+                options: CopyOptions,
+                control: Option<&dyn CopyControl>,
+            ) -> Result<OperationTicket, BackendError> {
+                self.inner
+                    .copy_with_control(src, dst, options, control)
+                    .await
+            }
+            async fn move_object(
+                &self,
+                src: &ObjectRef,
+                dst: &ObjectRef,
+                options: MoveOptions,
+            ) -> Result<OperationTicket, BackendError> {
+                self.inner.move_object(src, dst, options).await
+            }
+            async fn delete(
+                &self,
+                object: &ObjectRef,
+                mode: DeleteMode,
+            ) -> Result<OperationTicket, BackendError> {
+                self.inner.delete(object, mode).await
+            }
+            async fn get_metadata(
+                &self,
+                object: &ObjectRef,
+                level: MetadataLevel,
+            ) -> Result<MetadataResult, BackendError> {
+                self.inner.get_metadata(object, level).await
+            }
+            async fn get_stable_id(&self, object: &ObjectRef) -> Result<StableId, BackendError> {
+                self.inner.get_stable_id(object).await
+            }
+            fn capabilities(&self) -> CapabilitySet {
+                self.inner.capabilities()
+            }
+        }
+
+        let (adapter, handle) = pinned_move_cancel(VERSION, SIZE);
+        // Production policy is unchanged: default endpoint allows pinning.
+        assert!(adapter.capabilities().can_pin_move_source);
+        let observed = S3PinObserver {
+            inner: Arc::new(adapter),
+            release_calls: AtomicU32::new(0),
+            delete_calls: AtomicU32::new(0),
+        };
+
+        let src = make_ref("s3:test", "source.txt");
+        let mut dst = make_ref("s3:test", "target.txt");
+        // make_ref reuses one stable id; an immutable-source move needs
+        // distinct exact keys.
+        dst.key.stable_id = StableId("target.txt".into());
+        let control = TransferControl::new();
+        let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+
+        // Block the first UploadPartCopy so cancellation lands while the part
+        // is issued, then let it settle.
+        let (started, resume_tx) = handle.hold_part_one();
+        // Await the issued part; never drop the copy future on cancellation.
+        let mut pending = Box::pin(move_via_copy_with_verify_and_control(
+            &observed,
+            &src,
+            &observed,
+            &dst,
+            &tx,
+            MoveCopyOptions {
+                server_side: true,
+                on_conflict: ConflictResolution::Fail,
+                control: Some(&control),
+                ..MoveCopyOptions::default()
+            },
+        ));
+        let timeout = std::time::Duration::from_secs(5);
+        tokio::select! {
+            result = &mut pending => panic!("move returned before gated UploadPartCopy: {result:?}"),
+            ready = tokio::time::timeout(timeout, started) => ready.unwrap().unwrap(),
+        };
+        control.cancel();
+        assert!(
+            futures_util::poll!(&mut pending).is_pending(),
+            "issued part must settle"
+        );
+        resume_tx.send(()).expect("issued part must not be dropped");
+        let result = tokio::time::timeout(timeout, pending).await.unwrap();
+        let Err(BackendError::Internal(error)) = result else {
+            panic!("expected transfer cancellation, got {result:?}");
+        };
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::Interrupted
+        );
+        assert_eq!(error.to_string(), "transfer canceled");
+
+        let requests = handle.requests();
+        // Pin + stat + dst preflight + probe + tagging + create + part 1 + abort.
+        assert_eq!(requests.len(), 8, "{requests:?}");
+        assert_eq!(requests[6].0, "PUT");
+        assert!(requests[6].1.contains("partNumber=1"));
+        assert!(requests[6].1.contains("uploadId=first"));
+        let copy_sources = handle.copy_sources();
+        assert_eq!(copy_sources.len(), 1);
+        assert!(copy_sources[0].contains("versionId=move-version-1"));
+        // No later part and no completion after the issued part settles.
+        assert!(!requests
+            .iter()
+            .any(|(method, uri)| { method == "PUT" && uri.contains("partNumber=2") }));
+        assert!(!requests
+            .iter()
+            .any(|(method, uri)| method == "POST" && uri.contains("uploadId=")));
+        assert_eq!(handle.pending_responses(), 0);
+        // The multipart upload is aborted, not completed.
+        assert_eq!(requests[7].0, "DELETE");
+        assert!(requests[7].1.contains("AbortMultipartUpload"));
+        assert!(requests[7].1.contains("uploadId=first"));
+        // The pinned source is not deleted: the only DELETE is the abort.
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(method, _)| *method == "DELETE")
+                .count(),
+            1
+        );
+        assert!(!requests
+            .iter()
+            .any(|(method, uri)| { method == "DELETE" && uri.contains("source.txt") }));
+        assert_eq!(observed.delete_calls.load(Ordering::Relaxed), 0);
+        // The executor releases the move pin even after cancellation.
+        // Caveat: S3 release is a no-op version binding, so this counter
+        // proves the executor called release; there is no S3-side effect.
+        assert_eq!(observed.release_calls.load(Ordering::Relaxed), 1);
+    }
 }

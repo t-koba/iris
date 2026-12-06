@@ -1,143 +1,11 @@
 use super::multipart::{COPY_PART_MAX_BYTES, MULTIPART_MAX_OBJECT_BYTES, SINGLE_GET_MAX_BYTES};
 use super::*;
-use aws_sdk_s3::config::http::{HttpRequest, HttpResponse};
-use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
+use crate::s3::test_support::{body_signature, mock_http, response, synthetic_client, MockHttp};
+use aws_sdk_s3::config::http::HttpResponse;
 use aws_sdk_s3::primitives::SdkBody;
-use aws_smithy_runtime_api::client::http::{
-    HttpClient, HttpConnector, HttpConnectorFuture, HttpConnectorSettings, SharedHttpConnector,
-};
 use aws_smithy_runtime_api::client::result::ConnectorError;
-use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
-use aws_smithy_runtime_api::http::Headers;
-use std::collections::VecDeque;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::AtomicBool;
-use std::sync::Mutex;
-use tokio::sync::{oneshot, Notify};
-
-type ResponseGate = (usize, oneshot::Sender<()>, oneshot::Receiver<()>);
-
-#[derive(Clone, Debug)]
-struct MockHttp {
-    responses: Arc<Mutex<VecDeque<Result<HttpResponse, ConnectorError>>>>,
-    requests: Arc<Mutex<Vec<(String, String)>>>,
-    conditions: Arc<Mutex<Vec<Option<String>>>>,
-    bodies: Arc<Mutex<Vec<(usize, u64)>>>,
-    copy_sources: Arc<Mutex<Vec<String>>>,
-    ranges: Arc<Mutex<Vec<String>>>,
-    copy_ranges: Arc<Mutex<Vec<String>>>,
-    create_headers: Arc<Mutex<Vec<Headers>>>,
-    completion_bodies: Arc<Mutex<Vec<String>>>,
-    gate: Arc<Mutex<Option<ResponseGate>>>,
-    request_sent: Arc<Notify>,
-}
-
-impl HttpClient for MockHttp {
-    fn http_connector(
-        &self,
-        _: &HttpConnectorSettings,
-        _: &RuntimeComponents,
-    ) -> SharedHttpConnector {
-        SharedHttpConnector::new(self.clone())
-    }
-}
-
-impl HttpConnector for MockHttp {
-    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
-        self.conditions
-            .lock()
-            .unwrap()
-            .push(request.headers().get("if-none-match").map(str::to_owned));
-        if let Some(source) = request.headers().get("x-amz-copy-source") {
-            self.copy_sources.lock().unwrap().push(source.to_owned());
-        }
-        if let Some(range) = request.headers().get("range") {
-            self.ranges.lock().unwrap().push(range.to_owned());
-        }
-        if let Some(range) = request.headers().get("x-amz-copy-source-range") {
-            self.copy_ranges.lock().unwrap().push(range.to_owned());
-        }
-        let uri = request.uri().to_string();
-        if uri.contains("?uploads") {
-            self.create_headers
-                .lock()
-                .unwrap()
-                .push(request.headers().clone());
-        }
-        let completion = request.method() == "POST" && uri.contains("uploadId=");
-        let index = {
-            let mut requests = self.requests.lock().unwrap();
-            let index = requests.len();
-            requests.push((request.method().to_string(), uri));
-            index
-        };
-        let gate = self.gate.lock().unwrap().take_if(|gate| gate.0 == index);
-        self.request_sent.notify_one();
-        let response = self
-            .responses
-            .lock()
-            .unwrap()
-            .pop_front()
-            .expect("unexpected S3 request (possibly a write after a failed HEAD)");
-        let bodies = self.bodies.clone();
-        let aws_chunked = request
-            .headers()
-            .get("x-amz-decoded-content-length")
-            .is_some();
-        let completion_bodies = self.completion_bodies.clone();
-        HttpConnectorFuture::new(async move {
-            let body = aws_sdk_s3::primitives::ByteStream::new(request.into_body())
-                .collect()
-                .await
-                .map_err(|err| ConnectorError::io(Box::new(err)))?
-                .into_bytes();
-            let signature = if aws_chunked {
-                body_signature(&decode_aws_chunks(&body))
-            } else {
-                body_signature(&body)
-            };
-            bodies.lock().unwrap().push(signature);
-            if completion {
-                completion_bodies
-                    .lock()
-                    .unwrap()
-                    .push(std::str::from_utf8(&body).unwrap().to_owned());
-            }
-            if let Some((_, started, resume)) = gate {
-                let _ = started.send(());
-                let _ = resume.await;
-            }
-            response
-        })
-    }
-}
-
-// UploadPart can use an SDK-generated checksum trailer for streaming request bodies.
-fn decode_aws_chunks(mut body: &[u8]) -> Vec<u8> {
-    let mut data = Vec::new();
-    loop {
-        let newline = body.windows(2).position(|w| w == b"\r\n").unwrap();
-        let size =
-            usize::from_str_radix(std::str::from_utf8(&body[..newline]).unwrap(), 16).unwrap();
-        if size == 0 {
-            return data;
-        }
-        body = &body[newline + 2..];
-        data.extend_from_slice(&body[..size]);
-        assert_eq!(&body[size..size + 2], b"\r\n");
-        body = &body[size + 2..];
-    }
-}
-
-fn body_signature(body: &[u8]) -> (usize, u64) {
-    let mut hash = DefaultHasher::new();
-    body.hash(&mut hash);
-    (body.len(), hash.finish())
-}
-
-fn response(status: u16, body: impl Into<SdkBody>) -> Result<HttpResponse, ConnectorError> {
-    Ok(HttpResponse::new(status.try_into().unwrap(), body.into()))
-}
+use tokio::sync::oneshot;
 
 fn adapter(responses: Vec<Result<HttpResponse, ConnectorError>>) -> (S3Adapter, MockHttp) {
     adapter_with_prefix(responses, None)
@@ -147,35 +15,9 @@ fn adapter_with_prefix(
     responses: Vec<Result<HttpResponse, ConnectorError>>,
     prefix: Option<&str>,
 ) -> (S3Adapter, MockHttp) {
-    let http = MockHttp {
-        responses: Arc::new(Mutex::new(responses.into())),
-        requests: Default::default(),
-        conditions: Default::default(),
-        bodies: Default::default(),
-        copy_sources: Default::default(),
-        ranges: Default::default(),
-        copy_ranges: Default::default(),
-        create_headers: Default::default(),
-        completion_bodies: Default::default(),
-        gate: Default::default(),
-        request_sent: Default::default(),
-    };
-    let config = aws_sdk_s3::Config::builder()
-        .behavior_version(BehaviorVersion::latest())
-        .region(Region::new("us-east-1"))
-        .credentials_provider(Credentials::new(
-            "synthetic-key",
-            "synthetic-secret",
-            None,
-            None,
-            "test",
-        ))
-        .endpoint_url("https://s3.test")
-        .force_path_style(true)
-        .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
-        .http_client(http.clone())
-        .build();
-    let adapter = S3Adapter::new(
+    let http = mock_http(responses);
+    let client = synthetic_client(http.clone());
+    let adapter = S3Adapter::with_test_client(
         S3Config {
             bucket: "archive".into(),
             prefix: prefix.map(str::to_owned),
@@ -184,8 +26,8 @@ fn adapter_with_prefix(
             region: "us-east-1".into(),
         },
         BackendId("s3:test".into()),
+        client,
     );
-    adapter.client.set(S3Client::from_conf(config)).unwrap();
     (adapter, http)
 }
 

@@ -50,6 +50,22 @@ fn build_tuned_http_client() -> aws_sdk_s3::config::SharedHttpClient {
         .build_https()
 }
 
+#[cfg(any(test, feature = "s3-test-support"))]
+#[doc(hidden)]
+impl S3Adapter {
+    /// Test-only injection of a prebuilt client with synthetic transport.
+    /// Production keeps building its client from `S3Config`; this never
+    /// changes endpoint policy, it only avoids network access in tests.
+    pub fn with_test_client(config: S3Config, backend_id: BackendId, client: S3Client) -> Self {
+        let adapter = Self::new(config, backend_id);
+        adapter
+            .client
+            .set(client)
+            .expect("test S3 client must be unset");
+        adapter
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
