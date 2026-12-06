@@ -148,8 +148,25 @@ struct SftpReadSession {
 impl SftpClient {
     /// Authenticate and open one SFTP subsystem, using the same known_hosts check as transfers.
     pub async fn connect(options: &SftpConnectionOptions) -> Result<Self, String> {
+        Self::connect_with_paths(options, None, None).await
+    }
+
+    /// Private test seam sharing the exact production connection path.
+    /// `None` preserves production defaults (standard known_hosts and `~/.ssh`
+    /// lookup); tests inject isolated synthetic paths.
+    async fn connect_with_paths(
+        options: &SftpConnectionOptions,
+        known_hosts_path: Option<&Path>,
+        home_override: Option<&Path>,
+    ) -> Result<Self, String> {
         options.validate()?;
-        let ssh = connect_ssh(options, &options.resolved_username()?).await?;
+        let ssh = connect_ssh_with(
+            options,
+            &options.resolved_username()?,
+            known_hosts_path,
+            home_override,
+        )
+        .await?;
         let stream = open_sftp_channel(&ssh).await?;
         Self::init(stream, Some(ssh))
             .await
@@ -466,6 +483,7 @@ pub struct SftpTransferPlan {
 struct KnownHostsHandler {
     host: String,
     port: u16,
+    known_hosts_path: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -693,7 +711,13 @@ impl client::Handler for KnownHostsHandler {
     ) -> Result<bool, Self::Error> {
         // Host certificates are matched by their underlying key; CA trust is not supported.
         let server_public_key = server_key.public_key();
-        keys::check_known_hosts(&self.host, self.port, &server_public_key).map_err(|error| {
+        let checked = match &self.known_hosts_path {
+            Some(path) => {
+                keys::check_known_hosts_path(&self.host, self.port, &server_public_key, path)
+            }
+            None => keys::check_known_hosts(&self.host, self.port, &server_public_key),
+        };
+        checked.map_err(|error| {
             SftpHandlerError(format!(
                 "known_hosts validation failed for {}:{}: {error}",
                 self.host, self.port
@@ -777,10 +801,20 @@ fn normalize_pipeline_depth(requested: usize) -> usize {
 }
 
 async fn connect_ssh(options: &SftpConnectionOptions, username: &str) -> Result<SshHandle, String> {
+    connect_ssh_with(options, username, None, None).await
+}
+
+async fn connect_ssh_with(
+    options: &SftpConnectionOptions,
+    username: &str,
+    known_hosts_path: Option<&Path>,
+    home_override: Option<&Path>,
+) -> Result<SshHandle, String> {
     let config = ssh_client_config();
     let handler = KnownHostsHandler {
         host: options.host.clone(),
         port: options.port,
+        known_hosts_path: known_hosts_path.map(Path::to_path_buf),
     };
     let mut handle = client::connect(
         Arc::new(config),
@@ -793,7 +827,7 @@ async fn connect_ssh(options: &SftpConnectionOptions, username: &str) -> Result<
     match options.auth {
         SshAuthKind::Agent => authenticate_with_agent(&mut handle, username).await?,
         SshAuthKind::DefaultKey => {
-            authenticate_with_default_key(&mut handle, username, options).await?
+            authenticate_with_default_key(&mut handle, username, options, home_override).await?
         }
         SshAuthKind::IdentityFile => {
             authenticate_with_identity_file(&mut handle, username, options).await?
@@ -1214,8 +1248,13 @@ async fn authenticate_with_default_key(
     handle: &mut SshHandle,
     username: &str,
     options: &SftpConnectionOptions,
+    home_override: Option<&Path>,
 ) -> Result<(), String> {
-    let key_paths = default_private_key_paths();
+    let key_paths = match home_override {
+        Some(home) => default_private_key_paths_with(Some(home)),
+        // Preserve the production helper as the default-key source of truth.
+        None => default_private_key_paths(),
+    };
     if key_paths.is_empty() {
         return Err("no default SSH private keys were found under ~/.ssh".into());
     }
@@ -1344,7 +1383,11 @@ fn rsa_hash_for_algorithm(algorithm: Algorithm, preferred: Option<HashAlg>) -> O
 }
 
 fn default_private_key_paths() -> Vec<PathBuf> {
-    let Some(home) = home_dir() else {
+    default_private_key_paths_with(None)
+}
+
+fn default_private_key_paths_with(home_override: Option<&Path>) -> Vec<PathBuf> {
+    let Some(home) = home_dir_with(home_override) else {
         return Vec::new();
     };
     let ssh_dir = home.join(".ssh");
@@ -1355,7 +1398,10 @@ fn default_private_key_paths() -> Vec<PathBuf> {
         .collect()
 }
 
-fn home_dir() -> Option<PathBuf> {
+fn home_dir_with(home_override: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = home_override {
+        return Some(path.to_path_buf());
+    }
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
@@ -3523,5 +3569,343 @@ mod tests {
             payload
         );
         session.close_session().expect("close memory SFTP");
+    }
+
+    fn synthetic_ed25519(seed_byte: u8, comment: &str) -> russh::keys::PrivateKey {
+        russh::keys::PrivateKey::new(
+            russh::keys::ssh_key::private::KeypairData::Ed25519(
+                russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[seed_byte; 32]),
+            ),
+            comment,
+        )
+        .expect("synthetic ed25519 key")
+    }
+
+    #[derive(Clone)]
+    struct LoopbackSshHandler {
+        expected_user: String,
+        expected_key: russh::keys::ssh_key::PublicKey,
+        offered: Arc<std::sync::atomic::AtomicUsize>,
+        verified: Arc<std::sync::atomic::AtomicUsize>,
+        password: Arc<std::sync::atomic::AtomicUsize>,
+        sftp: MemorySftpServer,
+        channels: Arc<TokioMutex<HashMap<russh::ChannelId, russh::Channel<russh::server::Msg>>>>,
+    }
+
+    impl russh::server::Handler for LoopbackSshHandler {
+        type Error = SftpHandlerError;
+
+        async fn auth_publickey_offered(
+            &mut self,
+            _user: &str,
+            _offer: russh::server::PublicKeyOffer<'_>,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            self.offered
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(russh::server::Auth::Accept)
+        }
+
+        async fn auth_publickey(
+            &mut self,
+            user: &str,
+            key: russh::server::VerifiedPublicKey<'_>,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            self.verified
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Comments are not part of key identity; compare key material only.
+            if user == self.expected_user
+                && key.public_key.key_data() == self.expected_key.key_data()
+            {
+                Ok(russh::server::Auth::Accept)
+            } else {
+                Ok(russh::server::Auth::reject())
+            }
+        }
+
+        async fn auth_password(
+            &mut self,
+            _user: &str,
+            _password: &str,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            self.password
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(russh::server::Auth::reject())
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            channel: russh::Channel<russh::server::Msg>,
+            reply: russh::server::ChannelOpenHandle,
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            self.channels.lock().await.insert(channel.id(), channel);
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn channel_eof(
+            &mut self,
+            channel: russh::ChannelId,
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            session.close(channel)?;
+            Ok(())
+        }
+
+        async fn subsystem_request(
+            &mut self,
+            channel_id: russh::ChannelId,
+            name: &str,
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            if name != "sftp" {
+                session.channel_failure(channel_id)?;
+                return Ok(());
+            }
+            let channel = self
+                .channels
+                .lock()
+                .await
+                .remove(&channel_id)
+                .expect("sftp channel must be tracked");
+            session.channel_success(channel_id)?;
+            russh_sftp::server::run(channel.into_stream(), self.sftp.clone()).await;
+            Ok(())
+        }
+    }
+
+    async fn start_loopback_ssh(
+        host_key: russh::keys::PrivateKey,
+        handler: LoopbackSshHandler,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback SSH");
+        let port = listener.local_addr().expect("loopback port").port();
+        let config = Arc::new(russh::server::Config {
+            auth_rejection_time: Duration::ZERO,
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            keys: vec![host_key],
+            ..Default::default()
+        });
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let config = Arc::clone(&config);
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    if let Ok(session) = russh::server::run_stream(config, socket, handler).await {
+                        let _ = session.await;
+                    }
+                });
+            }
+        });
+        (port, task)
+    }
+
+    /// Synthetic trust/authentication regression through the real SFTP client
+    /// boundary: `SftpClient::connect_with_paths` shares the exact production
+    /// path used by `SftpClient::connect` (`connect` delegates to it with
+    /// `None` overrides). Isolated temp paths stand in for `known_hosts` and
+    /// `~/.ssh` without touching process-global `HOME` or real known hosts.
+    #[tokio::test]
+    async fn sftp_connect_enforces_known_hosts_before_auth_and_default_key_passphrase() {
+        use std::sync::atomic::Ordering;
+        use tokio::io::AsyncReadExt;
+
+        let passphrase = "synthetic-loopback-passphrase";
+        let client_key = synthetic_ed25519(0x33, "synthetic-client");
+        let client_public = client_key.public_key().clone();
+        let host_key = synthetic_ed25519(0x11, "synthetic-host");
+        let host_public = host_key.public_key().clone();
+        let other_host_key = synthetic_ed25519(0x77, "synthetic-other-host");
+        let other_public = other_host_key.public_key().clone();
+
+        // Isolated `~/.ssh` containing only the encrypted synthetic default key.
+        let home = tempfile::tempdir().expect("isolated home");
+        let ssh_dir = home.path().join(".ssh");
+        std::fs::create_dir_all(&ssh_dir).expect("isolated .ssh");
+        client_key
+            .encrypt_with(
+                russh::keys::ssh_key::Cipher::Aes256Ctr,
+                russh::keys::ssh_key::Kdf::Bcrypt {
+                    salt: vec![7; 16],
+                    rounds: 1,
+                },
+                0x1234_5678,
+                passphrase,
+            )
+            .expect("encrypt synthetic client key")
+            .write_openssh_file(
+                ssh_dir.join("id_ed25519"),
+                russh::keys::ssh_key::LineEnding::LF,
+            )
+            .expect("write synthetic client key");
+
+        // Reuse the protocol fixture backend for SFTP reads/paging/cleanup.
+        let sftp_backend = MemorySftpServer::default();
+        sftp_backend
+            .files
+            .lock()
+            .await
+            .insert("/root/hello".into(), b"hello-loopback".to_vec());
+
+        let offered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let verified = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let password = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handler = LoopbackSshHandler {
+            expected_user: "synthetic-user".into(),
+            expected_key: client_public,
+            offered: Arc::clone(&offered),
+            verified: Arc::clone(&verified),
+            password: Arc::clone(&password),
+            sftp: sftp_backend.clone(),
+            channels: Arc::new(TokioMutex::new(HashMap::new())),
+        };
+        let (port, server_task) = start_loopback_ssh(host_key, handler).await;
+
+        let known_hosts_dir = tempfile::tempdir().expect("isolated known_hosts dir");
+        let known_good = known_hosts_dir.path().join("known_hosts_good");
+        russh::keys::known_hosts::learn_known_hosts_path(
+            "127.0.0.1",
+            port,
+            &host_public,
+            &known_good,
+        )
+        .expect("record synthetic host key");
+        let known_empty = known_hosts_dir.path().join("known_hosts_empty");
+        std::fs::write(&known_empty, b"").expect("empty known_hosts");
+        let known_wrong = known_hosts_dir.path().join("known_hosts_wrong");
+        russh::keys::known_hosts::learn_known_hosts_path(
+            "127.0.0.1",
+            port,
+            &other_public,
+            &known_wrong,
+        )
+        .expect("record mismatched host key");
+
+        let options_with = |password_value: &str| SftpConnectionOptions {
+            host: "127.0.0.1".into(),
+            port,
+            username: "synthetic-user".into(),
+            auth: SshAuthKind::DefaultKey,
+            identity_file: String::new(),
+            password: password_value.into(),
+        };
+        let reset_probes = || {
+            offered.store(0, Ordering::Relaxed);
+            verified.store(0, Ordering::Relaxed);
+            password.store(0, Ordering::Relaxed);
+        };
+        let probe_counts = || {
+            (
+                offered.load(Ordering::Relaxed),
+                verified.load(Ordering::Relaxed),
+                password.load(Ordering::Relaxed),
+            )
+        };
+        async fn bounded_connect(
+            options: &SftpConnectionOptions,
+            known_hosts: &Path,
+            home: &Path,
+        ) -> Result<SftpClient, String> {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                SftpClient::connect_with_paths(options, Some(known_hosts), Some(home)),
+            )
+            .await
+            .expect("loopback SSH stays bounded")
+        }
+
+        // Matching host key proceeds to the intended public-key path and
+        // completes SFTP initialization (canonicalize, paged list, read).
+        reset_probes();
+        let client = bounded_connect(&options_with(passphrase), &known_good, home.path())
+            .await
+            .expect("matching known host proceeds to authentication");
+        assert!(
+            verified.load(Ordering::Relaxed) >= 1,
+            "matching host must reach public-key authentication"
+        );
+        assert_eq!(password.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            client
+                .canonicalize("/root/hello")
+                .await
+                .expect("canonicalize over loopback SFTP")
+                .as_str(),
+            "/root/hello"
+        );
+        let mut cursor = client.open_dir("/root").await.expect("open loopback dir");
+        let page = cursor
+            .next_page(NonZeroUsize::new(8).expect("page limit"))
+            .await
+            .expect("paged read over loopback SFTP")
+            .expect("one directory page");
+        assert!(page.iter().any(|entry| entry.name == "hello"));
+        cursor.close().await.expect("close loopback dir");
+        let mut reader = client
+            .open_read("/root/hello", 0, None)
+            .await
+            .expect("open loopback file");
+        let mut contents = Vec::new();
+        reader
+            .read_to_end(&mut contents)
+            .await
+            .expect("read loopback file");
+        assert_eq!(contents, b"hello-loopback");
+
+        // Unknown host key is rejected before the server sees credentials.
+        // `check_known_hosts_path` reports no match as `Ok(false)`, which russh
+        // surfaces as "Unknown server key" without contacting authentication.
+        reset_probes();
+        let error =
+            match bounded_connect(&options_with(passphrase), &known_empty, home.path()).await {
+                Err(error) => error,
+                Ok(_) => panic!("unknown host key must be rejected"),
+            };
+        assert!(
+            error.contains("Unknown server key") || error.contains("known_hosts"),
+            "{error}"
+        );
+        assert_eq!(probe_counts(), (0, 0, 0));
+
+        // Mismatched host key is rejected before the server sees credentials.
+        reset_probes();
+        let error =
+            match bounded_connect(&options_with(passphrase), &known_wrong, home.path()).await {
+                Err(error) => error,
+                Ok(_) => panic!("mismatched host key must be rejected"),
+            };
+        assert!(error.contains("known_hosts"), "{error}");
+        assert_eq!(probe_counts(), (0, 0, 0));
+
+        // Encrypted default key refuses a wrong passphrase without contacting auth.
+        reset_probes();
+        let error = match bounded_connect(
+            &options_with("wrong-passphrase"),
+            &known_good,
+            home.path(),
+        )
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("wrong passphrase must fail"),
+        };
+        assert!(error.contains("failed to load SSH key"), "{error}");
+        assert_eq!(probe_counts(), (0, 0, 0));
+
+        // Encrypted default key refuses a missing passphrase without contacting auth.
+        reset_probes();
+        let error = match bounded_connect(&options_with(""), &known_good, home.path()).await {
+            Err(error) => error,
+            Ok(_) => panic!("missing passphrase must fail"),
+        };
+        assert!(error.contains("failed to load SSH key"), "{error}");
+        assert_eq!(probe_counts(), (0, 0, 0));
+
+        server_task.abort();
     }
 }
