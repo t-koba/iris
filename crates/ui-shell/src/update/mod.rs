@@ -44,16 +44,137 @@ use std::path::Path;
 use std::time::Duration;
 use thumbnail::*;
 
-/// Bundled so Help works in installed builds, where the source tree does not exist.
+/// Source guides are bundled so Help works in installed builds, where the source tree does not exist.
 const HELP_DOCUMENT_EN: &str = include_str!("../../../../README.en.md");
 const HELP_DOCUMENT_JA: &str = include_str!("../../../../README.md");
+const GOOGLE_DRIVE_EN: &str = include_str!("../../../../docs/google-drive.md");
+const GOOGLE_DRIVE_JA: &str = include_str!("../../../../docs/google-drive-ja.md");
+const ONEDRIVE_EN: &str = include_str!("../../../../docs/onedrive.md");
+const ONEDRIVE_JA: &str = include_str!("../../../../docs/onedrive-ja.md");
+const WEBDAV_EN: &str = include_str!("../../../../docs/webdav.md");
+const WEBDAV_JA: &str = include_str!("../../../../docs/webdav-ja.md");
+const SFTP_EN: &str = include_str!("../../../../docs/sftp.md");
+const SFTP_JA: &str = include_str!("../../../../docs/sftp-ja.md");
+const RELEASE_EN: &str = include_str!("../../../../docs/release.md");
+const RELEASE_JA: &str = include_str!("../../../../docs/release-ja.md");
+const FFMPEG_CANDIDATE_GUIDE: &str = include_str!("../../../../packaging/macos/ffmpeg-README.md");
 
-fn help_document_for_locale(is_japanese: bool) -> &'static str {
-    if is_japanese {
-        HELP_DOCUMENT_JA
+const HELP_GUIDES_EN: &[(&str, &str)] = &[
+    ("Google Drive", GOOGLE_DRIVE_EN),
+    ("OneDrive", ONEDRIVE_EN),
+    ("WebDAV", WEBDAV_EN),
+    ("SFTP", SFTP_EN),
+    ("Release guide", RELEASE_EN),
+    ("FFmpeg candidate build", FFMPEG_CANDIDATE_GUIDE),
+];
+const HELP_GUIDES_JA: &[(&str, &str)] = &[
+    ("Google Drive (日本語)", GOOGLE_DRIVE_JA),
+    ("Google Drive (English)", GOOGLE_DRIVE_EN),
+    ("OneDrive (日本語)", ONEDRIVE_JA),
+    ("OneDrive (English)", ONEDRIVE_EN),
+    ("WebDAV (日本語)", WEBDAV_JA),
+    ("WebDAV (English)", WEBDAV_EN),
+    ("SFTP (日本語)", SFTP_JA),
+    ("SFTP (English)", SFTP_EN),
+    ("リリースガイド (日本語)", RELEASE_JA),
+    ("Release guide (English)", RELEASE_EN),
+    ("FFmpeg candidate build", FFMPEG_CANDIDATE_GUIDE),
+];
+
+const HELP_LINK_REWRITES_EN: &[(&str, &str)] = &[
+    ("[日本語](README.md)", "To see Japanese, change Iris's display language to Japanese."),
+    (
+        "[Google Drive guides](docs/google-drive.md)",
+        "Google Drive guides (included below; search for \"Google Drive\")",
+    ),
+    (
+        "[OneDrive guide](docs/onedrive.md)",
+        "OneDrive guide (included below; search for \"OneDrive\")",
+    ),
+    (
+        "[WebDAV guide](docs/webdav.md)",
+        "WebDAV guide (included below; search for \"WebDAV\")",
+    ),
+    (
+        "[SFTP guide](docs/sftp.md)",
+        "SFTP guide (included below; search for \"SFTP\")",
+    ),
+    (
+        "[candidate build inputs and evidence scope](packaging/macos/ffmpeg-README.md)",
+        "candidate build inputs and evidence scope (included below; search for \"FFmpeg candidate build\")",
+    ),
+    (
+        "[English release guide](docs/release.md#windows)",
+        "English release guide (included below; see its Windows section)",
+    ),
+    (
+        "[English release guide](docs/release.md)",
+        "English release guide (included below; search for \"Release guide\")",
+    ),
+];
+const HELP_LINK_REWRITES_JA: &[(&str, &str)] = &[
+    (
+        "[English](README.en.md)",
+        "English 版は Iris の表示言語を English にすると表示されます。",
+    ),
+    (
+        "[日本語ガイド](docs/google-drive-ja.md) / [English guide](docs/google-drive.md)",
+        "Google Drive の日本語・English ガイドをこの Help の末尾に収録しています。",
+    ),
+    (
+        "[日本語ガイド](docs/onedrive-ja.md) / [English guide](docs/onedrive.md)",
+        "OneDrive の日本語・English ガイドをこの Help の末尾に収録しています。",
+    ),
+    (
+        "[日本語ガイド](docs/webdav-ja.md) / [English guide](docs/webdav.md)",
+        "WebDAV の日本語・English ガイドをこの Help の末尾に収録しています。",
+    ),
+    (
+        "[日本語ガイド](docs/sftp-ja.md) / [English guide](docs/sftp.md)",
+        "SFTP の日本語・English ガイドをこの Help の末尾に収録しています。",
+    ),
+    (
+        "[候補のビルド入力と証拠範囲](packaging/macos/ffmpeg-README.md)",
+        "候補のビルド入力と証拠範囲は、この Help の FFmpeg candidate build 節に収録しています。",
+    ),
+    (
+        "[日本語ガイド](docs/release-ja.md#windows) / [English guide](docs/release.md#windows)",
+        "Windows の説明は、末尾に収録した日本語・English リリースガイドを参照してください。",
+    ),
+    (
+        "[日本語リリースガイド](docs/release-ja.md) / [English release guide](docs/release.md)",
+        "日本語・English のリリースガイドをこの Help の末尾に収録しています。",
+    ),
+];
+
+fn help_document_for_locale(is_japanese: bool) -> String {
+    let (source, rewrites, guides, guide_note) = if is_japanese {
+        (
+            HELP_DOCUMENT_JA,
+            HELP_LINK_REWRITES_JA,
+            HELP_GUIDES_JA,
+            "\n\n## 同梱ガイド\n\nこの Help はテキストファイルです。リンク先のガイドは末尾に収録しています。表示ソフトの検索機能でガイド名を探してください。\n",
+        )
     } else {
-        HELP_DOCUMENT_EN
+        (
+            HELP_DOCUMENT_EN,
+            HELP_LINK_REWRITES_EN,
+            HELP_GUIDES_EN,
+            "\n\n## Bundled guides\n\nThis Help is a plain-text file. Referenced local guides are included at the end; use your viewer's Find command to search for a guide title.\n",
+        )
+    };
+    let mut document = source.to_owned();
+    for (link, reference) in rewrites {
+        document = document.replace(link, reference);
     }
+    document.push_str(guide_note);
+    for (title, guide) in guides {
+        document.push_str("\n\n---\n\n## ");
+        document.push_str(title);
+        document.push_str("\n\n");
+        document.push_str(guide.trim());
+    }
+    document
 }
 
 fn write_help_document(path: &Path, document: &str) -> Result<(), String> {
@@ -77,7 +198,8 @@ fn open_help_document(is_japanese: bool) -> Result<(), String> {
         .join("iris")
         .join("help");
     let path = dir.join("Iris-Help.txt");
-    write_help_document(&path, help_document_for_locale(is_japanese))?;
+    let document = help_document_for_locale(is_japanese);
+    write_help_document(&path, &document)?;
     open::that(&path).map_err(|error| error.to_string())
 }
 
@@ -4118,16 +4240,32 @@ mod tests {
 
 #[cfg(test)]
 mod help_document_tests {
-    use super::{
-        help_document_for_locale, write_help_document, HELP_DOCUMENT_EN, HELP_DOCUMENT_JA,
-    };
+    use super::{help_document_for_locale, write_help_document, HELP_GUIDES_EN, HELP_GUIDES_JA};
 
     #[test]
-    fn help_document_matches_the_resolved_locale() {
-        assert!(HELP_DOCUMENT_EN.contains("Iris is a cross-platform file manager"));
-        assert_ne!(HELP_DOCUMENT_EN, HELP_DOCUMENT_JA);
-        assert_eq!(help_document_for_locale(false), HELP_DOCUMENT_EN);
-        assert_eq!(help_document_for_locale(true), HELP_DOCUMENT_JA);
+    fn help_document_includes_every_local_guide_without_source_tree_links() {
+        let english = help_document_for_locale(false);
+        let japanese = help_document_for_locale(true);
+
+        assert!(english.contains("Iris is a cross-platform file manager"));
+        assert!(japanese.contains("クロスプラットフォームのファイルマネージャー"));
+        assert_ne!(english, japanese);
+        for (_, guide) in HELP_GUIDES_EN {
+            assert!(english.contains(guide.trim()));
+        }
+        for (_, guide) in HELP_GUIDES_JA {
+            assert!(japanese.contains(guide.trim()));
+        }
+        for document in [&english, &japanese] {
+            for stale_link in ["](docs/", "](packaging/", "](README"] {
+                assert!(
+                    !document.contains(stale_link),
+                    "installed Help must not point into the absent source tree: {stale_link}"
+                );
+            }
+        }
+        assert!(english.contains("included below; search for"));
+        assert!(japanese.contains("末尾に収録しています"));
     }
 
     #[test]
@@ -4135,16 +4273,18 @@ mod help_document_tests {
         let temp = tempfile::tempdir().expect("temporary help directory");
         let path = temp.path().join("help").join("Iris-Help.txt");
 
-        write_help_document(&path, help_document_for_locale(true)).expect("write Japanese help");
+        let japanese = help_document_for_locale(true);
+        write_help_document(&path, &japanese).expect("write Japanese help");
         assert_eq!(
             std::fs::read_to_string(&path).expect("read Japanese help"),
-            HELP_DOCUMENT_JA
+            japanese
         );
 
-        write_help_document(&path, help_document_for_locale(false)).expect("write English help");
+        let english = help_document_for_locale(false);
+        write_help_document(&path, &english).expect("write English help");
         assert_eq!(
             std::fs::read_to_string(&path).expect("read English help"),
-            HELP_DOCUMENT_EN
+            english
         );
         assert_eq!(
             std::fs::read_dir(path.parent().unwrap())
