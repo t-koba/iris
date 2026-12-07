@@ -50,11 +50,38 @@ fn status_bar_help_message() -> Message {
     Message::AppMenuCommand(AppMenuCommand::OpenHelp)
 }
 
-fn status_bar_help_button() -> Element<'static, Message> {
+const STATUS_BAR_HELP_WIDTH: f32 = 52.0;
+
+fn status_bar_help_button<'a, Renderer>() -> Element<'a, Message, iced::Theme, Renderer>
+where
+    Renderer: iced::advanced::text::Renderer + 'a,
+    iced::Theme: button::Catalog,
+{
     button(text(tr("help-open")).size(10))
         .on_press(status_bar_help_message())
         .padding([2, 6])
+        .width(Length::Fixed(STATUS_BAR_HELP_WIDTH))
         .style(button::text)
+        .into()
+}
+
+fn status_bar_row<'a, Renderer>(
+    left: impl Into<Element<'a, Message, iced::Theme, Renderer>>,
+    right: impl Into<Element<'a, Message, iced::Theme, Renderer>>,
+) -> Element<'a, Message, iced::Theme, Renderer>
+where
+    Renderer: iced::advanced::text::Renderer + 'a,
+    iced::Theme: button::Catalog,
+{
+    // Reserve the Help control before variable-width status and filename text.
+    let help = status_bar_help_button::<Renderer>();
+    let left: Element<'a, Message, iced::Theme, Renderer> = left.into();
+    let right: Element<'a, Message, iced::Theme, Renderer> = right.into();
+    row![help, left, space::horizontal(), right]
+        .spacing(8)
+        .align_y(iced::Alignment::Center)
+        .height(Length::Shrink)
+        .width(Length::Fill)
         .into()
 }
 
@@ -467,24 +494,23 @@ pub(super) fn view_status_bar(state: &AppState) -> Element<'_, Message> {
         text("").size(11).into()
     };
 
-    container(
-        row![left, space::horizontal(), right, status_bar_help_button()]
-            .spacing(8)
-            .align_y(iced::Alignment::Center)
-            .height(Length::Shrink),
-    )
-    .style(theme::sunken_panel_style)
-    .padding([3, theme::ZONE_PADDING as u16])
-    .width(Length::Fill)
-    .height(Length::Fixed(theme::STATUS_BAR_HEIGHT))
-    .into()
+    container(status_bar_row(left, right))
+        .style(theme::sunken_panel_style)
+        .padding([3, theme::ZONE_PADDING as u16])
+        .width(Length::Fill)
+        .height(Length::Fixed(theme::STATUS_BAR_HEIGHT))
+        .into()
 }
 
 #[cfg(test)]
 mod status_bar_help_tests {
-    use super::{status_bar_help_message, view_status_bar};
+    use super::{status_bar_help_message, status_bar_row, view_status_bar, STATUS_BAR_HELP_WIDTH};
     use crate::messages::{AppMenuCommand, Message};
     use crate::state::AppState;
+    use iced::advanced::widget::Tree;
+    use iced::advanced::{layout, Layout};
+    use iced::widget::text;
+    use iced::{Element, Length, Size, Theme};
 
     #[test]
     fn shared_status_bar_builds_with_help_action_for_both_pane_modes() {
@@ -497,5 +523,39 @@ mod status_bar_help_tests {
                 Message::AppMenuCommand(AppMenuCommand::OpenHelp)
             ));
         }
+    }
+
+    #[test]
+    fn minimum_width_layout_reserves_help_before_long_cjk_status_text() {
+        let left: Element<'_, Message, Theme, ()> = text("100 items | 56 selected")
+            .size(11)
+            .width(Length::Fixed(240.0))
+            .into();
+        let right: Element<'_, Message, Theme, ()> = text("界".repeat(56))
+            .size(11)
+            // Model 56 wide glyphs without depending on a platform font.
+            .width(Length::Fixed(616.0))
+            .into();
+        let mut row = status_bar_row::<()>(left, right);
+        let mut tree = Tree::new(&row);
+        let renderer = ();
+        let available = crate::app::resolved_layout::MIN_WINDOW_WIDTH
+            - 2.0 * crate::views::theme::ZONE_PADDING as f32;
+        let node = row.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(
+                Size::ZERO,
+                Size::new(available, crate::views::theme::STATUS_BAR_HEIGHT),
+            ),
+        );
+        let help_bounds = Layout::new(&node)
+            .children()
+            .next()
+            .expect("Help is the first reserved status-bar child")
+            .bounds();
+
+        assert_eq!(help_bounds.x, 0.0);
+        assert_eq!(help_bounds.width, STATUS_BAR_HELP_WIDTH);
     }
 }
