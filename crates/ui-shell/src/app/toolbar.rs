@@ -531,7 +531,8 @@ mod status_bar_help_tests {
             .size(11)
             .width(Length::Fixed(240.0))
             .into();
-        let right: Element<'_, Message, Theme, ()> = text("界".repeat(56))
+        let wide_glyph = char::from_u32(0x754c).expect("valid CJK test glyph");
+        let right: Element<'_, Message, Theme, ()> = text(wide_glyph.to_string().repeat(56))
             .size(11)
             // Model 56 wide glyphs without depending on a platform font.
             .width(Length::Fixed(616.0))

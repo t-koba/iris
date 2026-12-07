@@ -333,9 +333,9 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                 }
                 AppMenuCommand::ToggleHiddenFiles => update(state, Message::ToggleHiddenFiles),
                 AppMenuCommand::OpenHelp => {
-                    let is_japanese = crate::i18n::is_japanese_locale();
+                    let locale = crate::i18n::capture_locale();
                     Task::perform(
-                        async move { super::open_help_document(is_japanese) },
+                        async move { super::open_help_document(locale) },
                         Message::OpenHelpCompleted,
                     )
                 }

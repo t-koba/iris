@@ -19,7 +19,7 @@ pub(crate) mod undo_ops;
 mod workspace;
 
 use crate::config::LayoutConfig;
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_with_locale, LocaleSnapshot};
 use crate::input::dnd::{DndState, DndTarget};
 use crate::messages::{
     AppMenuCommand, Message, NavigationMessage, PaneMessage, SettingsMessage, SidebarMessage,
@@ -60,121 +60,129 @@ const RELEASE_JA: &str = include_str!("../../../../docs/release-ja.md");
 const FFMPEG_CANDIDATE_GUIDE: &str = include_str!("../../../../packaging/macos/ffmpeg-README.md");
 
 const HELP_GUIDES_EN: &[(&str, &str)] = &[
-    ("Google Drive", GOOGLE_DRIVE_EN),
-    ("OneDrive", ONEDRIVE_EN),
-    ("WebDAV", WEBDAV_EN),
-    ("SFTP", SFTP_EN),
-    ("Release guide", RELEASE_EN),
-    ("FFmpeg candidate build", FFMPEG_CANDIDATE_GUIDE),
+    ("help-guide-google-drive", GOOGLE_DRIVE_EN),
+    ("help-guide-onedrive", ONEDRIVE_EN),
+    ("help-guide-webdav", WEBDAV_EN),
+    ("help-guide-sftp", SFTP_EN),
+    ("help-guide-release", RELEASE_EN),
+    ("help-guide-ffmpeg", FFMPEG_CANDIDATE_GUIDE),
 ];
 const HELP_GUIDES_JA: &[(&str, &str)] = &[
-    ("Google Drive (日本語)", GOOGLE_DRIVE_JA),
-    ("Google Drive (English)", GOOGLE_DRIVE_EN),
-    ("OneDrive (日本語)", ONEDRIVE_JA),
-    ("OneDrive (English)", ONEDRIVE_EN),
-    ("WebDAV (日本語)", WEBDAV_JA),
-    ("WebDAV (English)", WEBDAV_EN),
-    ("SFTP (日本語)", SFTP_JA),
-    ("SFTP (English)", SFTP_EN),
-    ("リリースガイド (日本語)", RELEASE_JA),
-    ("Release guide (English)", RELEASE_EN),
-    ("FFmpeg candidate build", FFMPEG_CANDIDATE_GUIDE),
+    ("help-guide-google-drive-japanese", GOOGLE_DRIVE_JA),
+    ("help-guide-google-drive-english", GOOGLE_DRIVE_EN),
+    ("help-guide-onedrive-japanese", ONEDRIVE_JA),
+    ("help-guide-onedrive-english", ONEDRIVE_EN),
+    ("help-guide-webdav-japanese", WEBDAV_JA),
+    ("help-guide-webdav-english", WEBDAV_EN),
+    ("help-guide-sftp-japanese", SFTP_JA),
+    ("help-guide-sftp-english", SFTP_EN),
+    ("help-guide-release-japanese", RELEASE_JA),
+    ("help-guide-release-english", RELEASE_EN),
+    ("help-guide-ffmpeg", FFMPEG_CANDIDATE_GUIDE),
 ];
 
-const HELP_LINK_REWRITES_EN: &[(&str, &str)] = &[
-    ("[日本語](README.md)", "To see Japanese, change Iris's display language to Japanese."),
-    (
-        "[Google Drive guides](docs/google-drive.md)",
-        "Google Drive guides (included below; search for \"Google Drive\")",
-    ),
-    (
-        "[OneDrive guide](docs/onedrive.md)",
-        "OneDrive guide (included below; search for \"OneDrive\")",
-    ),
-    (
-        "[WebDAV guide](docs/webdav.md)",
-        "WebDAV guide (included below; search for \"WebDAV\")",
-    ),
-    (
-        "[SFTP guide](docs/sftp.md)",
-        "SFTP guide (included below; search for \"SFTP\")",
-    ),
-    (
-        "[candidate build inputs and evidence scope](packaging/macos/ffmpeg-README.md)",
-        "candidate build inputs and evidence scope (included below; search for \"FFmpeg candidate build\")",
-    ),
-    (
-        "[English release guide](docs/release.md#windows)",
-        "English release guide (included below; see its Windows section)",
-    ),
-    (
-        "[English release guide](docs/release.md)",
-        "English release guide (included below; search for \"Release guide\")",
-    ),
-];
-const HELP_LINK_REWRITES_JA: &[(&str, &str)] = &[
-    (
-        "[English](README.en.md)",
-        "English 版は Iris の表示言語を English にすると表示されます。",
-    ),
-    (
-        "[日本語ガイド](docs/google-drive-ja.md) / [English guide](docs/google-drive.md)",
-        "Google Drive の日本語・English ガイドをこの Help の末尾に収録しています。",
-    ),
-    (
-        "[日本語ガイド](docs/onedrive-ja.md) / [English guide](docs/onedrive.md)",
-        "OneDrive の日本語・English ガイドをこの Help の末尾に収録しています。",
-    ),
-    (
-        "[日本語ガイド](docs/webdav-ja.md) / [English guide](docs/webdav.md)",
-        "WebDAV の日本語・English ガイドをこの Help の末尾に収録しています。",
-    ),
-    (
-        "[日本語ガイド](docs/sftp-ja.md) / [English guide](docs/sftp.md)",
-        "SFTP の日本語・English ガイドをこの Help の末尾に収録しています。",
-    ),
-    (
-        "[候補のビルド入力と証拠範囲](packaging/macos/ffmpeg-README.md)",
-        "候補のビルド入力と証拠範囲は、この Help の FFmpeg candidate build 節に収録しています。",
-    ),
-    (
-        "[日本語ガイド](docs/release-ja.md#windows) / [English guide](docs/release.md#windows)",
-        "Windows の説明は、末尾に収録した日本語・English リリースガイドを参照してください。",
-    ),
-    (
-        "[日本語リリースガイド](docs/release-ja.md) / [English release guide](docs/release.md)",
-        "日本語・English のリリースガイドをこの Help の末尾に収録しています。",
-    ),
+const HELP_LINK_REWRITE_TARGETS: &[(&str, &str)] = &[
+    ("README.md", "help-link-readme"),
+    ("README.en.md", "help-link-readme"),
+    ("docs/google-drive-ja.md", "help-link-google-drive"),
+    ("docs/google-drive.md", "help-link-google-drive"),
+    ("docs/onedrive-ja.md", "help-link-onedrive"),
+    ("docs/onedrive.md", "help-link-onedrive"),
+    ("docs/webdav-ja.md", "help-link-webdav"),
+    ("docs/webdav.md", "help-link-webdav"),
+    ("docs/sftp-ja.md", "help-link-sftp"),
+    ("docs/sftp.md", "help-link-sftp"),
+    ("packaging/macos/ffmpeg-README.md", "help-link-ffmpeg"),
+    ("docs/release-ja.md#windows", "help-link-release-windows"),
+    ("docs/release.md#windows", "help-link-release-windows"),
+    ("docs/release-ja.md", "help-link-release"),
+    ("docs/release.md", "help-link-release"),
 ];
 
-fn help_document_for_locale(is_japanese: bool) -> String {
-    let (source, rewrites, guides, guide_note) = if is_japanese {
-        (
-            HELP_DOCUMENT_JA,
-            HELP_LINK_REWRITES_JA,
-            HELP_GUIDES_JA,
-            "\n\n## 同梱ガイド\n\nこの Help はテキストファイルです。リンク先のガイドは末尾に収録しています。表示ソフトの検索機能でガイド名を探してください。\n",
-        )
+fn help_document_for_locale(locale: LocaleSnapshot) -> String {
+    let (source, guides) = if locale.is_japanese() {
+        (HELP_DOCUMENT_JA, HELP_GUIDES_JA)
     } else {
-        (
-            HELP_DOCUMENT_EN,
-            HELP_LINK_REWRITES_EN,
-            HELP_GUIDES_EN,
-            "\n\n## Bundled guides\n\nThis Help is a plain-text file. Referenced local guides are included at the end; use your viewer's Find command to search for a guide title.\n",
-        )
+        (HELP_DOCUMENT_EN, HELP_GUIDES_EN)
     };
-    let mut document = source.to_owned();
-    for (link, reference) in rewrites {
-        document = document.replace(link, reference);
-    }
-    document.push_str(guide_note);
-    for (title, guide) in guides {
+    let mut document = rewrite_help_links(source, locale);
+    document.push_str("\n\n## ");
+    document.push_str(&tr_with_locale(locale, "help-bundled-guides-title", &[]));
+    document.push_str("\n\n");
+    document.push_str(&tr_with_locale(locale, "help-bundled-guides-note", &[]));
+    document.push('\n');
+    for (title_key, guide) in guides {
         document.push_str("\n\n---\n\n## ");
-        document.push_str(title);
+        document.push_str(&tr_with_locale(locale, title_key, &[]));
         document.push_str("\n\n");
         document.push_str(guide.trim());
     }
     document
+}
+
+fn rewrite_help_links(source: &str, locale: LocaleSnapshot) -> String {
+    let mut document = String::with_capacity(source.len());
+    for line in source.split_inclusive('\n') {
+        let (content, ending) = if let Some(content) = line.strip_suffix("\r\n") {
+            (content, "\r\n")
+        } else if let Some(content) = line.strip_suffix('\n') {
+            (content, "\n")
+        } else {
+            (line, "")
+        };
+        document.push_str(&rewrite_help_link_line(content, locale));
+        document.push_str(ending);
+    }
+    document
+}
+
+fn rewrite_help_link_line(line: &str, locale: LocaleSnapshot) -> String {
+    let mut rewritten = String::with_capacity(line.len());
+    let mut cursor = 0;
+    while let Some(open_offset) = line[cursor..].find('[') {
+        let start = cursor + open_offset;
+        let Some((end, target)) = markdown_link_at(line, start) else {
+            rewritten.push_str(&line[cursor..=start]);
+            cursor = start + 1;
+            continue;
+        };
+        let key = HELP_LINK_REWRITE_TARGETS
+            .iter()
+            .find(|(known_target, _)| *known_target == target)
+            .map(|(_, key)| *key);
+        let Some(key) = key else {
+            rewritten.push_str(&line[cursor..end]);
+            cursor = end;
+            continue;
+        };
+        let replacement_end = if line[end..].starts_with(" / ") {
+            let second_start = end + " / ".len();
+            markdown_link_at(line, second_start)
+                .filter(|(second_end, second_target)| {
+                    second_end > &second_start
+                        && HELP_LINK_REWRITE_TARGETS
+                            .iter()
+                            .any(|(known_target, known_key)| {
+                                *known_target == *second_target && *known_key == key
+                            })
+                })
+                .map_or(end, |(second_end, _)| second_end)
+        } else {
+            end
+        };
+        rewritten.push_str(&line[cursor..start]);
+        rewritten.push_str(&tr_with_locale(locale, key, &[]));
+        cursor = replacement_end;
+    }
+    rewritten.push_str(&line[cursor..]);
+    rewritten
+}
+
+fn markdown_link_at(line: &str, start: usize) -> Option<(usize, &str)> {
+    let label_end = start + line.get(start..)?.find("](")?;
+    let target_start = label_end + 2;
+    let target_end = target_start + line.get(target_start..)?.find(')')?;
+    Some((target_end + 1, &line[target_start..target_end]))
 }
 
 fn write_help_document(path: &Path, document: &str) -> Result<(), String> {
@@ -192,13 +200,13 @@ fn write_help_document(path: &Path, document: &str) -> Result<(), String> {
 
 /// Writes the bundled help next to the app's other data (plain text, which every OS can show)
 /// and opens it.
-fn open_help_document(is_japanese: bool) -> Result<(), String> {
+fn open_help_document(locale: LocaleSnapshot) -> Result<(), String> {
     let dir = dirs_next::data_local_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("iris")
         .join("help");
     let path = dir.join("Iris-Help.txt");
-    let document = help_document_for_locale(is_japanese);
+    let document = help_document_for_locale(locale);
     write_help_document(&path, &document)?;
     open::that(&path).map_err(|error| error.to_string())
 }
@@ -4240,20 +4248,51 @@ mod tests {
 
 #[cfg(test)]
 mod help_document_tests {
-    use super::{help_document_for_locale, write_help_document, HELP_GUIDES_EN, HELP_GUIDES_JA};
+    use super::{
+        help_document_for_locale, write_help_document, HELP_DOCUMENT_EN, HELP_DOCUMENT_JA,
+        HELP_GUIDES_EN, HELP_GUIDES_JA,
+    };
+    use crate::i18n::{capture_locale, initialize, tr_with_locale};
 
     #[test]
     fn help_document_includes_every_local_guide_without_source_tree_links() {
-        let english = help_document_for_locale(false);
-        let japanese = help_document_for_locale(true);
+        initialize(Some("en-US"));
+        let english_locale = capture_locale();
+        let english = help_document_for_locale(english_locale);
+        initialize(Some("ja-JP"));
+        let japanese_locale = capture_locale();
+        let japanese = help_document_for_locale(japanese_locale);
 
         assert!(english.contains("Iris is a cross-platform file manager"));
-        assert!(japanese.contains("クロスプラットフォームのファイルマネージャー"));
+        assert!(japanese.contains("\n# Iris\n"));
+        for (document, source) in [(&english, HELP_DOCUMENT_EN), (&japanese, HELP_DOCUMENT_JA)] {
+            let source_header = source.lines().next().expect("README has a language header");
+            let header_suffix = source_header
+                .split_once(')')
+                .expect("language header contains a link")
+                .1;
+            assert!(document
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .ends_with(header_suffix));
+        }
+        let linked_paragraph = HELP_DOCUMENT_JA
+            .lines()
+            .find(|line| line.contains("docs/google-drive-ja.md"))
+            .expect("README contains the Google Drive guide paragraph");
+        let paragraph_prefix = linked_paragraph
+            .split('[')
+            .next()
+            .expect("paragraph has a link");
+        assert!(japanese.contains(paragraph_prefix));
         assert_ne!(english, japanese);
-        for (_, guide) in HELP_GUIDES_EN {
+        for (title_key, guide) in HELP_GUIDES_EN {
+            assert!(english.contains(&tr_with_locale(english_locale, title_key, &[])));
             assert!(english.contains(guide.trim()));
         }
-        for (_, guide) in HELP_GUIDES_JA {
+        for (title_key, guide) in HELP_GUIDES_JA {
+            assert!(japanese.contains(&tr_with_locale(japanese_locale, title_key, &[])));
             assert!(japanese.contains(guide.trim()));
         }
         for document in [&english, &japanese] {
@@ -4264,23 +4303,28 @@ mod help_document_tests {
                 );
             }
         }
-        assert!(english.contains("included below; search for"));
-        assert!(japanese.contains("末尾に収録しています"));
+        for (document, locale) in [(&english, english_locale), (&japanese, japanese_locale)] {
+            for key in ["help-link-google-drive", "help-bundled-guides-note"] {
+                assert!(document.contains(&tr_with_locale(locale, key, &[])));
+            }
+        }
+        initialize(None);
     }
 
     #[test]
     fn changing_the_help_locale_rewrites_one_generated_file() {
+        initialize(Some("ja-JP"));
+        let japanese = help_document_for_locale(capture_locale());
         let temp = tempfile::tempdir().expect("temporary help directory");
         let path = temp.path().join("help").join("Iris-Help.txt");
-
-        let japanese = help_document_for_locale(true);
         write_help_document(&path, &japanese).expect("write Japanese help");
         assert_eq!(
             std::fs::read_to_string(&path).expect("read Japanese help"),
             japanese
         );
 
-        let english = help_document_for_locale(false);
+        initialize(Some("en-US"));
+        let english = help_document_for_locale(capture_locale());
         write_help_document(&path, &english).expect("write English help");
         assert_eq!(
             std::fs::read_to_string(&path).expect("read English help"),
@@ -4293,5 +4337,6 @@ mod help_document_tests {
             1,
             "language changes refresh the same help file"
         );
+        initialize(None);
     }
 }

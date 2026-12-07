@@ -59,6 +59,12 @@ pub fn tr_with(key: &str, args: &[(&'static str, FluentValue<'_>)]) -> String {
 #[derive(Clone, Copy)]
 pub(crate) struct LocaleSnapshot(Locale);
 
+impl LocaleSnapshot {
+    pub(crate) fn is_japanese(self) -> bool {
+        self.0 == Locale::Ja
+    }
+}
+
 pub(crate) fn capture_locale() -> LocaleSnapshot {
     I18N.with(|i18n| LocaleSnapshot(i18n.borrow().locale))
 }
