@@ -116,6 +116,10 @@ async fn abort_upload(client: &S3Client, bucket: &str, key: &str, id: &str) -> b
 }
 
 impl S3Adapter {
+    // Shared server-side copy helper. Returns the committed destination key and,
+    // when the same CompleteMultipartUpload response exposes one, its version id.
+    // A missing version means the caller must use an unpinned destination ref so
+    // checksum verification falls back to streaming; no later HEAD is consulted.
     pub(super) async fn copy_pinned_multipart(
         &self,
         src_key: &str,
@@ -124,7 +128,7 @@ impl S3Adapter {
         destination: (&str, String),
         on_conflict: &ConflictResolution,
         control: Option<&dyn CopyControl>,
-    ) -> Result<(), BackendError> {
+    ) -> Result<(String, Option<String>), BackendError> {
         let (requested_key, mut key) = destination;
         check_copy_cancelled(control)?;
         self.require_conditional_writes(on_conflict)?;
@@ -193,7 +197,7 @@ impl S3Adapter {
             }
             .await;
             match result {
-                Ok(()) => return Ok(()),
+                Ok(version) => return Ok((key, version)),
                 Err(failure) => {
                     if upload.id.is_empty() {
                         return Err(*failure.error); // Completion may have installed the object.
@@ -219,6 +223,8 @@ impl S3Adapter {
         unreachable!("bounded multipart copy loop always returns")
     }
 
+    // Shared helper for versionless sources. Returns the committed destination key
+    // and, when the same completion response exposes one, its version id.
     pub(super) async fn copy_streamed_multipart(
         &self,
         src_key: &str,
@@ -227,7 +233,7 @@ impl S3Adapter {
         mut key: String,
         on_conflict: &ConflictResolution,
         control: Option<&dyn CopyControl>,
-    ) -> Result<(), BackendError> {
+    ) -> Result<(String, Option<String>), BackendError> {
         check_copy_cancelled(control)?;
         self.require_conditional_writes(on_conflict)?;
         check_single_get_copy_size(head_size)?;
@@ -381,9 +387,9 @@ impl S3Adapter {
                 Err(error) => Err(MultipartFailure::from(error)),
             };
             match result {
-                Ok(()) => {
+                Ok(version) => {
                     upload.id.clear();
-                    return Ok(());
+                    return Ok((key, version));
                 }
                 Err(failure) => {
                     if upload.id.is_empty() {
@@ -599,14 +605,14 @@ impl S3Adapter {
         upload: &mut PendingCopyUpload,
         parts: Vec<CompletedPart>,
         on_conflict: &ConflictResolution,
-    ) -> Result<(), MultipartFailure> {
+    ) -> Result<Option<String>, MultipartFailure> {
         // Once completion starts, only a definitive rejection makes it safe to abort.
         // Disarm the drop guard and disable SDK retries so a lost response cannot be
         // followed by another completion (whose response could mask the first outcome).
         let id = std::mem::take(&mut upload.id);
         let conditional = !matches!(on_conflict, ConflictResolution::Overwrite);
         let operation = "complete_multipart_upload";
-        let error = match self
+        let output = match self
             .complete_request(&upload.client, &upload.key, &id, parts, conditional)
             .customize()
             .config_override(
@@ -617,9 +623,17 @@ impl S3Adapter {
         {
             // A successfully parsed completion response is authoritative. Part ETags are
             // opaque write tokens and are never treated as source-content proof.
-            Ok(_) => return Ok(()),
+            // The committed destination version, when exposed, is returned so the
+            // caller can pin the copied revision without another lookup.
+            Ok(output) => {
+                return Ok(output
+                    .version_id()
+                    .filter(|id| !id.is_empty() && *id != "null")
+                    .map(str::to_owned));
+            }
             Err(error) => error,
         };
+        let error = output;
         let status = error
             .raw_response()
             .map(|response| response.status().as_u16());

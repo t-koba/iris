@@ -793,21 +793,38 @@ async fn execute_copy_delete_move(
                 )
                 .await?;
             }
-            // The adapter may stop at safe boundaries and return our cancellation error.
-            // Await the copy so an issued request can settle before verification or cleanup.
-            src_backend
-                .copy_with_control(
+            // Pinned server-side copies may return the exact committed destination
+            // revision; otherwise fall back to the ordinary copy path. Await the
+            // copy so an issued request can settle before verification or cleanup.
+            let pinned_destination = src_backend
+                .copy_pinned_move(
                     source,
                     dst,
-                    CopyOptions { on_conflict },
+                    CopyOptions {
+                        on_conflict: on_conflict.clone(),
+                    },
                     control.map(|control| control as &dyn CopyControl),
                 )
                 .await?;
+            let destination = if pinned_destination.is_some() {
+                pinned_destination
+            } else {
+                // The adapter may stop at safe boundaries and return our cancellation error.
+                src_backend
+                    .copy_with_control(
+                        source,
+                        dst,
+                        CopyOptions { on_conflict },
+                        control.map(|control| control as &dyn CopyControl),
+                    )
+                    .await?;
+                None
+            };
             TransferResult {
                 source_etag: None,
                 removed_pinned_source: false,
                 bytes_transferred: size,
-                destination: None,
+                destination,
                 destination_etag: None,
             }
         } else {
@@ -1736,6 +1753,12 @@ mod tests {
         multipart_interrupted: tokio::sync::Notify,
         corrupt_writes: bool,
         verification_read_gate: Option<Arc<VerificationReadGate>>,
+        pinned_proof: Mutex<Option<[u8; 32]>>,
+        pinned_proof_error: AtomicU32,
+        copy_pinned_calls: AtomicU32,
+        copy_calls: AtomicU32,
+        hook_unhandled: AtomicU32,
+        checksum_calls: AtomicU32,
     }
 
     impl MockBackend {
@@ -1787,6 +1810,12 @@ mod tests {
                 multipart_interrupted: tokio::sync::Notify::new(),
                 corrupt_writes,
                 verification_read_gate: None,
+                pinned_proof: Mutex::new(None),
+                pinned_proof_error: AtomicU32::new(0),
+                copy_pinned_calls: AtomicU32::new(0),
+                copy_calls: AtomicU32::new(0),
+                hook_unhandled: AtomicU32::new(0),
+                checksum_calls: AtomicU32::new(0),
             }
         }
 
@@ -2397,12 +2426,63 @@ mod tests {
             Ok(())
         }
 
+        async fn copy_pinned_move(
+            &self,
+            src: &ObjectRef,
+            dst: &ObjectRef,
+            options: CopyOptions,
+            control: Option<&dyn CopyControl>,
+        ) -> Result<Option<ObjectRef>, BackendError> {
+            self.copy_pinned_calls.fetch_add(1, Ordering::Relaxed);
+            if self.hook_unhandled.load(Ordering::Relaxed) != 0 {
+                return Ok(None);
+            }
+            if !self.versioned {
+                return Ok(None);
+            }
+            // Mirror the ordinary server copy, then pin the destination for the
+            // checksum hook. A missing destination pin would fall back to streaming.
+            self.copy_with_control(src, dst, options, control).await?;
+            let proof = *self.pinned_proof.lock().unwrap();
+            if proof.is_none() && self.pinned_proof_error.load(Ordering::Relaxed) == 0 {
+                // No proof configured: return an unpinned destination so the
+                // move still completes via streaming verification.
+                return Ok(Some(dst.clone()));
+            }
+            Ok(Some(ObjectRef {
+                context: Some(ObjectContext::new(self.get(&dst.display_path).unwrap())),
+                ..dst.clone()
+            }))
+        }
+
+        async fn verify_pinned_move_checksum(
+            &self,
+            src: &ObjectRef,
+            dst: &ObjectRef,
+        ) -> Result<Option<[u8; 32]>, BackendError> {
+            self.checksum_calls.fetch_add(1, Ordering::Relaxed);
+            if !self.versioned {
+                return Ok(None);
+            }
+            // Both revisions must be pinned; otherwise fall back to streaming.
+            if pinned_bytes(src).is_none() || pinned_bytes(dst).is_none() {
+                return Ok(None);
+            }
+            if self.pinned_proof_error.load(Ordering::Relaxed) != 0 {
+                return Err(BackendError::Internal(Box::new(std::io::Error::other(
+                    "pinned checksum mismatch",
+                ))));
+            }
+            Ok(*self.pinned_proof.lock().unwrap())
+        }
+
         async fn copy(
             &self,
             src: &ObjectRef,
             dst: &ObjectRef,
             options: CopyOptions,
         ) -> Result<OperationTicket, BackendError> {
+            self.copy_calls.fetch_add(1, Ordering::Relaxed);
             if !self.versioned {
                 return Err(BackendError::Unsupported { operation: "copy" });
             }
@@ -5417,6 +5497,24 @@ mod tests {
                     .copy_with_control(src, dst, options, control)
                     .await
             }
+            async fn copy_pinned_move(
+                &self,
+                src: &ObjectRef,
+                dst: &ObjectRef,
+                options: CopyOptions,
+                control: Option<&dyn CopyControl>,
+            ) -> Result<Option<ObjectRef>, BackendError> {
+                self.inner
+                    .copy_pinned_move(src, dst, options, control)
+                    .await
+            }
+            async fn verify_pinned_move_checksum(
+                &self,
+                src: &ObjectRef,
+                dst: &ObjectRef,
+            ) -> Result<Option<[u8; 32]>, BackendError> {
+                self.inner.verify_pinned_move_checksum(src, dst).await
+            }
             async fn move_object(
                 &self,
                 src: &ObjectRef,
@@ -5539,5 +5637,136 @@ mod tests {
         // Caveat: S3 release is a no-op version binding, so this counter
         // proves the executor called release; there is no S3-side effect.
         assert_eq!(observed.release_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn server_move_pinned_checksum_proof_skips_body_reads() {
+        let mut backend = MockBackend::new("versioned", false);
+        backend.versioned = true;
+        *backend.pinned_proof.lock().unwrap() = Some([7u8; 32]);
+        let original = b"pinned bytes".to_vec();
+        backend.put("a.bin", &original);
+        let src = make_ref("versioned", "a.bin");
+        let mut dst = make_ref("versioned", "b.bin");
+        dst.key.stable_id = StableId("b.bin".into());
+        let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+        let result = move_via_copy_with_verify_and_control(
+            &backend,
+            &src,
+            &backend,
+            &dst,
+            &tx,
+            MoveCopyOptions {
+                server_side: true,
+                ..MoveCopyOptions::default()
+            },
+        )
+        .await
+        .expect("pinned proof must verify");
+        assert!(result.destination.is_some());
+        assert_eq!(backend.copy_pinned_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(backend.copy_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(backend.checksum_calls.load(Ordering::Relaxed), 1);
+        // A strong proof skips streaming body GETs entirely.
+        assert!(backend.read_ranges().is_empty());
+        assert_eq!(
+            *backend.removed_revision.lock().unwrap(),
+            Some(original.clone())
+        );
+        assert_eq!(backend.get("b.bin").as_deref(), Some(original.as_slice()));
+    }
+
+    #[tokio::test]
+    async fn server_move_without_pinned_proof_falls_back_to_streaming() {
+        let mut backend = MockBackend::new("versioned", false);
+        backend.versioned = true;
+        backend.put("a.bin", b"streamed bytes");
+        let src = make_ref("versioned", "a.bin");
+        let mut dst = make_ref("versioned", "b.bin");
+        dst.key.stable_id = StableId("b.bin".into());
+        let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+        move_via_copy_with_verify_and_control(
+            &backend,
+            &src,
+            &backend,
+            &dst,
+            &tx,
+            MoveCopyOptions {
+                server_side: true,
+                ..MoveCopyOptions::default()
+            },
+        )
+        .await
+        .expect("streaming fallback must verify");
+        // The pinned hook performed the single server-side copy; no proof means
+        // fallback streaming SHA-256 reads of both revisions.
+        assert_eq!(backend.copy_pinned_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(backend.copy_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(backend.read_ranges().len(), 2);
+        assert!(backend.removed_revision.lock().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn server_move_pinned_checksum_mismatch_keeps_source() {
+        let mut backend = MockBackend::new("versioned", false);
+        backend.versioned = true;
+        backend.pinned_proof_error.store(1, Ordering::Relaxed);
+        backend.put("a.bin", b"pinned bytes");
+        let src = make_ref("versioned", "a.bin");
+        let mut dst = make_ref("versioned", "b.bin");
+        dst.key.stable_id = StableId("b.bin".into());
+        let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+        let result = move_via_copy_with_verify_and_control(
+            &backend,
+            &src,
+            &backend,
+            &dst,
+            &tx,
+            MoveCopyOptions {
+                server_side: true,
+                ..MoveCopyOptions::default()
+            },
+        )
+        .await;
+        assert!(result.is_err(), "mismatch must fail verification");
+        // The single pinned copy still happened exactly once before verification.
+        assert_eq!(backend.copy_pinned_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(backend.copy_calls.load(Ordering::Relaxed), 1);
+        // Fail-closed: the pinned source is never deleted and no body fallback
+        // is needed to establish the mismatch.
+        assert!(backend.removed_revision.lock().unwrap().is_none());
+        assert!(backend.deleted_paths().is_empty());
+        assert!(backend.read_ranges().is_empty());
+        assert_eq!(backend.pin_release_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn server_move_hook_unhandled_falls_back_to_single_ordinary_copy() {
+        // When the hook cannot handle the pinned source the executor must call
+        // ordinary copy exactly once and still verify via streaming fallback.
+        let mut backend = MockBackend::new("versioned", false);
+        backend.versioned = true;
+        backend.hook_unhandled.store(1, Ordering::Relaxed);
+        backend.put("a.bin", b"fallback bytes");
+        let src = make_ref("versioned", "a.bin");
+        let mut dst = make_ref("versioned", "b.bin");
+        dst.key.stable_id = StableId("b.bin".into());
+        let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+        move_via_copy_with_verify_and_control(
+            &backend,
+            &src,
+            &backend,
+            &dst,
+            &tx,
+            MoveCopyOptions {
+                server_side: true,
+                ..MoveCopyOptions::default()
+            },
+        )
+        .await
+        .expect("ordinary fallback must verify via streaming");
+        assert_eq!(backend.copy_pinned_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(backend.copy_calls.load(Ordering::Relaxed), 1);
+        assert!(backend.removed_revision.lock().unwrap().is_some());
     }
 }

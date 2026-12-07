@@ -1,8 +1,10 @@
 use crate::s3::capabilities::s3_capabilities;
 use async_trait::async_trait;
+use aws_sdk_s3::operation::get_object_attributes::GetObjectAttributesOutput;
 use aws_sdk_s3::operation::head_object::HeadObjectOutput;
-use aws_sdk_s3::types::EncodingType;
+use aws_sdk_s3::types::{ChecksumType, EncodingType, ObjectAttributes};
 use aws_sdk_s3::Client as S3Client;
+use base64::{prelude::BASE64_STANDARD, Engine as _};
 
 mod client_builder;
 mod multipart;
@@ -56,11 +58,13 @@ pub struct S3Config {
 
 /// S3-compatible adapter: range GETs for partial reads and server-side copy within a bucket.
 /// Copy-delete moves on the AWS endpoint remove only the captured non-null object version.
-/// Strong verification remains byte-hash based; multipart SHA-256 checksums can be composite over
-/// part boundaries, and this adapter does not pin the copied destination version for comparison.
-/// Pinned S3-source Moves above 5 TB are refused before copying; full-object reads over the
-/// single-GetObject limit are rejected before their bytes are exposed, even though multipart copy
-/// supports larger objects.
+/// Pinned Moves capture the exact destination version from `CopyObject` or
+/// `CompleteMultipartUpload` and may skip body
+/// GETs when AWS returns comparable full-object SHA-256 checksums for the exact pinned
+/// source and destination revisions; composite, missing, or unavailable checksums fall back
+/// to streaming SHA-256, and definite mismatches fail closed. Pinned S3-source Moves above
+/// 5 TB are refused before copying; full-object reads over the single-GetObject limit are
+/// rejected before their bytes are exposed, even though multipart copy supports larger objects.
 ///
 /// Non-overwrite writes require the endpoint to honor `If-None-Match: *` on
 /// PutObject, CopyObject, and CompleteMultipartUpload. AWS documents these
@@ -80,6 +84,16 @@ pub struct S3Adapter {
 // The version belongs to a specific bucket and request key, not just the displayed name
 // or an ETag. Keep it out of persisted refs and debug output.
 struct MoveSourceVersion {
+    object: ObjectKey,
+    bucket: String,
+    key: String,
+    id: String,
+}
+
+// Exact destination revision committed by a pinned server-side copy. Like the source
+// pin, it binds a key in this bucket to one immutable version for reads and checksum
+// verification; only the source pin may authorize deletion.
+struct MoveDestinationVersion {
     object: ObjectKey,
     bucket: String,
     key: String,
@@ -138,6 +152,117 @@ impl S3Adapter {
         Ok(Some(&version.id))
     }
 
+    fn destination_version<'a>(
+        &self,
+        object: &'a ObjectRef,
+        key: &str,
+    ) -> Result<Option<&'a str>, BackendError> {
+        let Some(version) = object
+            .context
+            .as_ref()
+            .and_then(|ctx| ctx.downcast_ref::<MoveDestinationVersion>())
+        else {
+            return Ok(None);
+        };
+        if self.config.endpoint_url.is_some() {
+            return Err(BackendError::Unsupported {
+                operation: S3_MOVE_CUSTOM_ENDPOINT,
+            });
+        }
+        if version.object != object.key
+            || object.key.backend_id != self.backend_id
+            || version.bucket != self.config.bucket
+            || version.key != key
+        {
+            return Err(BackendError::Unsupported {
+                operation: "S3 move destination version belongs to a different object",
+            });
+        }
+        Ok(Some(&version.id))
+    }
+
+    /// Exact pinned revision for fallback streaming reads: the source pin when
+    /// present, otherwise the destination pin captured by a pinned copy.
+    fn pinned_revision<'a>(
+        &self,
+        object: &'a ObjectRef,
+        key: &str,
+    ) -> Result<Option<&'a str>, BackendError> {
+        if let Some(version) = self.move_version(object, key)? {
+            return Ok(Some(version));
+        }
+        self.destination_version(object, key)
+    }
+
+    fn pinned_destination_ref(
+        &self,
+        dst: &ObjectRef,
+        dst_key: &str,
+        version: Option<&str>,
+    ) -> Result<ObjectRef, BackendError> {
+        let display_path = self.display_path_from_key(dst_key)?;
+        let mut destination = ObjectRef {
+            context: None,
+            local_path_is_lossy: false,
+            key: ObjectKey {
+                backend_id: self.backend_id.clone(),
+                stable_id: StableId(dst_key.to_owned()),
+            },
+            parent_stable_id: dst.parent_stable_id.clone(),
+            display_path,
+        };
+        if let Some(id) = version.filter(|id| !id.is_empty() && *id != "null") {
+            destination.context = Some(ObjectContext::new(MoveDestinationVersion {
+                object: destination.key.clone(),
+                bucket: self.config.bucket.clone(),
+                key: dst_key.to_owned(),
+                id: id.to_owned(),
+            }));
+        }
+        Ok(destination)
+    }
+
+    async fn get_object_attributes(
+        &self,
+        key: &str,
+        version: &str,
+    ) -> Result<GetObjectAttributesOutput, BackendError> {
+        self.client()
+            .await?
+            .get_object_attributes()
+            .bucket(&self.config.bucket)
+            .key(key)
+            .version_id(version)
+            .object_attributes(ObjectAttributes::Checksum)
+            .object_attributes(ObjectAttributes::ObjectSize)
+            .send()
+            .await
+            .map_err(|e| self.network_error("get_object_attributes", e))
+    }
+
+    /// Exact 32-byte SHA-256 for a full object, or `None` when AWS offers no
+    /// comparable evidence. Only `ChecksumType::FullObject` with valid Base64
+    /// and a valid length counts; composite, unknown, missing, or malformed
+    /// checksums are not evidence. ETags are never used.
+    fn full_object_sha256(output: &GetObjectAttributesOutput) -> Option<([u8; 32], i64)> {
+        let checksum = output.checksum()?;
+        if checksum.checksum_type() != Some(&ChecksumType::FullObject) {
+            return None;
+        }
+        let encoded = checksum.checksum_sha256()?;
+        let decoded = BASE64_STANDARD.decode(encoded).ok()?;
+        if decoded.len() != 32 {
+            return None;
+        }
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(&decoded);
+        let size = output.object_size()?;
+        if size < 0 {
+            return None;
+        }
+        Some((digest, size))
+    }
+
     // Encode the key and opaque version separately so neither can change the query.
     fn versioned_copy_source(&self, key: &str, version: &str) -> String {
         format!(
@@ -146,6 +271,160 @@ impl S3Adapter {
             encode_s3_component(key, true),
             encode_s3_component(version, false),
         )
+    }
+
+    // One S3 server-side copy used by both ordinary copies and the pinned-Move
+    // hook. Resolves the destination, probes the source when required, and
+    // performs the single-part CopyObject loop or a multipart copy. Returns the
+    // committed destination key with the version id from the same CopyObject or
+    // CompleteMultipartUpload response when usable (`Some` only for non-empty,
+    // non-`"null"` ids); otherwise returns `None` so callers fall back to an
+    // unpinned destination ref. Cancellation, stale-listing guidance,
+    // conflict retries, custom-endpoint behavior, and multipart semantics match
+    // the long-standing ordinary copy path.
+    async fn copy_object_shared(
+        &self,
+        src: &ObjectRef,
+        dst: &ObjectRef,
+        options: &CopyOptions,
+        control: Option<&dyn CopyControl>,
+    ) -> Result<(String, Option<String>), BackendError> {
+        check_copy_cancelled(control)?;
+        let src_key = self.object_key(src);
+        let move_version = self.move_version(src, &src_key)?;
+        let requested_dst_key = self.object_key(dst);
+        let mut dst_key = self
+            .resolve_write_key(requested_dst_key.clone(), &options.on_conflict)
+            .await?;
+        check_copy_cancelled(control)?;
+        let listed_small = src
+            .context
+            .as_ref()
+            .and_then(|ctx| ctx.downcast_ref::<ObjectSizeHint>())
+            .is_some_and(|size| size.0 <= COPY_OBJECT_MAX_BYTES);
+        let stale_small_hint =
+            self.config.endpoint_url.is_none() && move_version.is_none() && listed_small;
+        let probe_source =
+            move_version.is_some() || (self.config.endpoint_url.is_none() && !listed_small);
+        let copy_version = if !probe_source {
+            // A listing can be stale: keep the single-request copy route. AWS
+            // reports the >5 GB limit as InvalidRequest, which has other causes,
+            // so no CopyObject error safely identifies a size-only fallback.
+            // Custom endpoints also retain their existing CopyObject behavior.
+            None
+        } else {
+            let head = self.head_key(&src_key, move_version).await?;
+            self.verify_source_version("copy", move_version, head.version_id())?;
+            let size = head
+                .content_length()
+                .and_then(|size| u64::try_from(size).ok())
+                .filter(|_| head.delete_marker() != Some(true))
+                .ok_or_else(|| {
+                    self.network_error("copy", "invalid source length or delete marker")
+                })?;
+            if move_version.is_some() && size > SINGLE_GET_MAX_BYTES {
+                return Err(BackendError::Unsupported {
+                    operation: S3_MOVE_VERIFY_SIZE_LIMIT,
+                });
+            }
+            if size > COPY_OBJECT_MAX_BYTES {
+                if move_version.is_none() && matches!(head.version_id(), None | Some("" | "null")) {
+                    return self
+                        .copy_streamed_multipart(
+                            &src_key,
+                            size,
+                            &requested_dst_key,
+                            dst_key,
+                            &options.on_conflict,
+                            control,
+                        )
+                        .await;
+                } else {
+                    return self
+                        .copy_pinned_multipart(
+                            &src_key,
+                            head,
+                            size,
+                            (&requested_dst_key, dst_key),
+                            &options.on_conflict,
+                            control,
+                        )
+                        .await;
+                }
+            }
+            // Ordinary small copies retain current-object CopyObject permissions;
+            // only a Move must carry its previously captured source version here.
+            if move_version.is_some() {
+                head.version_id.filter(|id| !id.is_empty())
+            } else {
+                None
+            }
+        };
+        let copy_source = match copy_version.as_deref() {
+            Some(id) => self.versioned_copy_source(&src_key, id),
+            None => format!(
+                "{}/{}",
+                self.config.bucket,
+                encode_s3_component(&src_key, true),
+            ),
+        };
+        let conditional = !matches!(options.on_conflict, ConflictResolution::Overwrite);
+        for retry in 0..=CONDITIONAL_WRITE_RETRIES {
+            check_copy_cancelled(control)?;
+            let error = match self
+                .client()
+                .await?
+                .copy_object()
+                .bucket(&self.config.bucket)
+                .copy_source(&copy_source)
+                .key(&dst_key)
+                .set_if_none_match(conditional.then(|| "*".into()))
+                .customize()
+                .config_override(
+                    aws_sdk_s3::config::Builder::new()
+                        .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled()),
+                )
+                .send()
+                .await
+            {
+                Ok(output) => {
+                    self.verify_source_version(
+                        "copy",
+                        copy_version.as_deref(),
+                        output.copy_source_version_id(),
+                    )?;
+                    let version = output
+                        .version_id()
+                        .filter(|id| !id.is_empty() && *id != "null")
+                        .map(str::to_owned);
+                    return Ok((dst_key, version));
+                }
+                Err(error) => error,
+            };
+            let status = error
+                .raw_response()
+                .map(|response| response.status().as_u16());
+            if status == Some(412)
+                && matches!(options.on_conflict, ConflictResolution::Rename)
+                && retry < CONDITIONAL_WRITE_RETRIES
+            {
+                check_copy_cancelled(control)?;
+                dst_key = self
+                    .resolve_write_key_excluding(
+                        requested_dst_key.clone(),
+                        &options.on_conflict,
+                        Some(&dst_key),
+                    )
+                    .await?;
+            } else if stale_small_hint && status == Some(400) {
+                return Err(BackendError::SourceListingMayBeStale {
+                    detail: error.to_string(),
+                });
+            } else {
+                return Err(self.write_error("copy", &dst_key, conditional, status, error));
+            }
+        }
+        unreachable!("bounded copy loop always returns")
     }
 
     fn verify_source_version(
@@ -525,7 +804,7 @@ impl BackendAdapter for S3Adapter {
     async fn stat(&self, object: &ObjectRef) -> Result<MetadataResult, BackendError> {
         let key = self.object_key(object);
 
-        let version = self.move_version(object, &key)?;
+        let version = self.pinned_revision(object, &key)?;
         let response = self.head_key(&key, version).await?;
         self.verify_source_version("move", version, response.version_id())?;
 
@@ -554,7 +833,7 @@ impl BackendAdapter for S3Adapter {
         range: Option<ByteRange>,
     ) -> Result<ReadHandle, BackendError> {
         let key = self.object_key(object);
-        let version = self.move_version(object, &key)?;
+        let version = self.pinned_revision(object, &key)?;
 
         let mut request = self
             .client()
@@ -968,137 +1247,98 @@ impl BackendAdapter for S3Adapter {
         options: CopyOptions,
         control: Option<&dyn CopyControl>,
     ) -> Result<OperationTicket, BackendError> {
+        // Single shared implementation: ordinary and pinned-Move copies stay in
+        // lockstep on destination resolution, cancellation, conflict retries,
+        // and multipart semantics. The committed destination version is ignored
+        // here; only the pinned-Move hook exposes it.
+        self.copy_object_shared(src, dst, &options, control)
+            .await
+            .map(|_| self.next_ticket(OperationKind::Copy))
+    }
+
+    async fn copy_pinned_move(
+        &self,
+        src: &ObjectRef,
+        dst: &ObjectRef,
+        options: CopyOptions,
+        control: Option<&dyn CopyControl>,
+    ) -> Result<Option<ObjectRef>, BackendError> {
         check_copy_cancelled(control)?;
         let src_key = self.object_key(src);
-        let move_version = self.move_version(src, &src_key)?;
-        let requested_dst_key = self.object_key(dst);
-        let mut dst_key = self
-            .resolve_write_key(requested_dst_key.clone(), &options.on_conflict)
-            .await?;
-        check_copy_cancelled(control)?;
-        let listed_small = src
-            .context
-            .as_ref()
-            .and_then(|ctx| ctx.downcast_ref::<ObjectSizeHint>())
-            .is_some_and(|size| size.0 <= COPY_OBJECT_MAX_BYTES);
-        let stale_small_hint =
-            self.config.endpoint_url.is_none() && move_version.is_none() && listed_small;
-        let probe_source =
-            move_version.is_some() || (self.config.endpoint_url.is_none() && !listed_small);
-        let copy_version = if !probe_source {
-            // A listing can be stale: keep the single-request copy route. AWS
-            // reports the >5 GB limit as InvalidRequest, which has other causes,
-            // so no CopyObject error safely identifies a size-only fallback.
-            // Custom endpoints also retain their existing CopyObject behavior.
-            None
-        } else {
-            let head = self.head_key(&src_key, move_version).await?;
-            self.verify_source_version("copy", move_version, head.version_id())?;
-            let size = head
-                .content_length()
-                .and_then(|size| u64::try_from(size).ok())
-                .filter(|_| head.delete_marker() != Some(true))
-                .ok_or_else(|| {
-                    self.network_error("copy", "invalid source length or delete marker")
-                })?;
-            if move_version.is_some() && size > SINGLE_GET_MAX_BYTES {
-                return Err(BackendError::Unsupported {
-                    operation: S3_MOVE_VERIFY_SIZE_LIMIT,
-                });
-            }
-            if size > COPY_OBJECT_MAX_BYTES {
-                if move_version.is_none() && matches!(head.version_id(), None | Some("" | "null")) {
-                    self.copy_streamed_multipart(
-                        &src_key,
-                        size,
-                        &requested_dst_key,
-                        dst_key,
-                        &options.on_conflict,
-                        control,
-                    )
-                    .await?;
-                } else {
-                    self.copy_pinned_multipart(
-                        &src_key,
-                        head,
-                        size,
-                        (&requested_dst_key, dst_key),
-                        &options.on_conflict,
-                        control,
-                    )
-                    .await?;
-                }
-                return Ok(self.next_ticket(OperationKind::Copy));
-            }
-            // Ordinary small copies retain current-object CopyObject permissions;
-            // only a Move must carry its previously captured source version here.
-            if move_version.is_some() {
-                head.version_id.filter(|id| !id.is_empty())
-            } else {
-                None
-            }
-        };
-        let copy_source = match copy_version.as_deref() {
-            Some(id) => self.versioned_copy_source(&src_key, id),
-            None => format!(
-                "{}/{}",
-                self.config.bucket,
-                encode_s3_component(&src_key, true),
-            ),
-        };
-        let conditional = !matches!(options.on_conflict, ConflictResolution::Overwrite);
-        for retry in 0..=CONDITIONAL_WRITE_RETRIES {
-            check_copy_cancelled(control)?;
-            let error = match self
-                .client()
-                .await?
-                .copy_object()
-                .bucket(&self.config.bucket)
-                .copy_source(&copy_source)
-                .key(&dst_key)
-                .set_if_none_match(conditional.then(|| "*".into()))
-                .customize()
-                .config_override(
-                    aws_sdk_s3::config::Builder::new()
-                        .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled()),
-                )
-                .send()
-                .await
-            {
-                Ok(output) => {
-                    self.verify_source_version(
-                        "copy",
-                        copy_version.as_deref(),
-                        output.copy_source_version_id(),
-                    )?;
-                    return Ok(self.next_ticket(OperationKind::Copy));
-                }
-                Err(error) => error,
-            };
-            let status = error
-                .raw_response()
-                .map(|response| response.status().as_u16());
-            if status == Some(412)
-                && matches!(options.on_conflict, ConflictResolution::Rename)
-                && retry < CONDITIONAL_WRITE_RETRIES
-            {
-                check_copy_cancelled(control)?;
-                dst_key = self
-                    .resolve_write_key_excluding(
-                        requested_dst_key.clone(),
-                        &options.on_conflict,
-                        Some(&dst_key),
-                    )
-                    .await?;
-            } else if stale_small_hint && status == Some(400) {
-                return Err(BackendError::SourceListingMayBeStale {
-                    detail: error.to_string(),
-                });
-            } else {
-                return Err(self.write_error("copy", &dst_key, conditional, status, error));
-            }
+        if self.move_version(src, &src_key)?.is_none() {
+            return Ok(None);
         }
-        unreachable!("bounded copy loop always returns")
+        if dst.key.backend_id != self.backend_id {
+            return Ok(None);
+        }
+        // Delegate to the shared copy so an S3 pinned source is copied exactly
+        // once with the same behavior as an ordinary copy. The returned ref is
+        // pinned only when the same Copy/CompleteMultipart response yields a
+        // usable version id; otherwise it stays unpinned so verification falls
+        // back to streaming. No later HEAD is consulted for the revision.
+        let (final_key, version) = self.copy_object_shared(src, dst, &options, control).await?;
+        Ok(Some(self.pinned_destination_ref(
+            dst,
+            &final_key,
+            version.as_deref(),
+        )?))
+    }
+
+    async fn verify_pinned_move_checksum(
+        &self,
+        src: &ObjectRef,
+        dst: &ObjectRef,
+    ) -> Result<Option<[u8; 32]>, BackendError> {
+        let src_key = self.object_key(src);
+        let Some(src_version) = self.move_version(src, &src_key)? else {
+            return Ok(None);
+        };
+        let src_version = src_version.to_owned();
+        let dst_key = self.object_key(dst);
+        let Some(dst_version) = self.destination_version(dst, &dst_key)? else {
+            return Ok(None);
+        };
+        let dst_version = dst_version.to_owned();
+        if src.key.backend_id != self.backend_id || dst.key.backend_id != self.backend_id {
+            return Ok(None);
+        }
+        let src_output = match self.get_object_attributes(&src_key, &src_version).await {
+            Ok(output) => output,
+            Err(_) => return Ok(None),
+        };
+        if src_output.version_id() != Some(src_version.as_str()) {
+            return Err(self.network_error(
+                "verify",
+                "response did not identify the pinned source version",
+            ));
+        }
+        let dst_output = match self.get_object_attributes(&dst_key, &dst_version).await {
+            Ok(output) => output,
+            Err(_) => return Ok(None),
+        };
+        if dst_output.version_id() != Some(dst_version.as_str()) {
+            return Err(self.network_error(
+                "verify",
+                "response did not identify the pinned destination version",
+            ));
+        }
+        if src_output.delete_marker() == Some(true) || dst_output.delete_marker() == Some(true) {
+            return Err(BackendError::Internal(Box::new(std::io::Error::other(
+                "pinned revision is a delete marker",
+            ))));
+        }
+        let (Some((src_digest, src_size)), Some((dst_digest, dst_size))) = (
+            Self::full_object_sha256(&src_output),
+            Self::full_object_sha256(&dst_output),
+        ) else {
+            return Ok(None);
+        };
+        if src_digest == dst_digest && src_size == dst_size {
+            return Ok(Some(src_digest));
+        }
+        Err(BackendError::Internal(Box::new(std::io::Error::other(
+            "pinned checksum mismatch",
+        ))))
     }
 
     async fn move_object(

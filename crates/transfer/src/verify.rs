@@ -81,12 +81,46 @@ pub async fn verify_strong(
     )
 }
 
+/// Server-side checksum proof for one exact pinned revision pair on the same backend.
+/// Returns `Some(digest)` only when an adapter proves equality without body reads;
+/// `None` falls back to streaming SHA-256. An `Err` fails closed.
+async fn pinned_checksum_proof(
+    src_backend: &dyn BackendAdapter,
+    src: &ObjectRef,
+    dst_backend: &dyn BackendAdapter,
+    dst: &ObjectRef,
+) -> Result<Option<[u8; 32]>, BackendError> {
+    if src.key.backend_id != dst.key.backend_id {
+        return Ok(None);
+    }
+    if let Some(digest) = src_backend.verify_pinned_move_checksum(src, dst).await? {
+        debug!(
+            "VerifyStrong pinned checksum proof for {:?}",
+            dst.display_path
+        );
+        return Ok(Some(digest));
+    }
+    if !std::ptr::eq(src_backend, dst_backend) {
+        if let Some(digest) = dst_backend.verify_pinned_move_checksum(src, dst).await? {
+            debug!(
+                "VerifyStrong pinned checksum proof for {:?}",
+                dst.display_path
+            );
+            return Ok(Some(digest));
+        }
+    }
+    Ok(None)
+}
+
 async fn verified_sha256(
     src_backend: &dyn BackendAdapter,
     src: &ObjectRef,
     dst_backend: &dyn BackendAdapter,
     dst: &ObjectRef,
 ) -> Result<Result<[u8; 32], String>, BackendError> {
+    if let Some(proof) = pinned_checksum_proof(src_backend, src, dst_backend, dst).await? {
+        return Ok(Ok(proof));
+    }
     let src_hash = read_sha256(src_backend.read(src, None).await?.stream)
         .await
         .map_err(|error| BackendError::Internal(Box::new(error)))?;

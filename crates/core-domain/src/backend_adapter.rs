@@ -327,6 +327,36 @@ pub trait BackendAdapter: Send + Sync + std::any::Any {
         self.copy(src, dst, options).await
     }
 
+    /// Server-side copy for a pinned Move that may return the exact destination
+    /// revision. `Some(destination)` means this hook performed the copy; the
+    /// returned ref is the final destination, pinned to its exact committed
+    /// version when the adapter could capture one and unpinned otherwise.
+    /// `None` means this backend did not handle the copy and the caller must
+    /// fall back to `copy_with_control`. The default preserves ordinary behavior.
+    async fn copy_pinned_move(
+        &self,
+        _src: &ObjectRef,
+        _dst: &ObjectRef,
+        _options: CopyOptions,
+        _control: Option<&dyn CopyControl>,
+    ) -> Result<Option<ObjectRef>, BackendError> {
+        Ok(None)
+    }
+
+    /// Checksum proof for an exact pinned source/destination pair. `Some(digest)`
+    /// proves the two pinned revisions hold identical bytes; `None` means no
+    /// proof is available and the caller must fall back to streaming SHA-256.
+    /// An `Err` fails verification fail-closed (definite digest/length mismatch
+    /// or an exact-version response mismatch) so the source is never deleted.
+    /// The default offers no proof; existing backends are unchanged.
+    async fn verify_pinned_move_checksum(
+        &self,
+        _src: &ObjectRef,
+        _dst: &ObjectRef,
+    ) -> Result<Option<[u8; 32]>, BackendError> {
+        Ok(None)
+    }
+
     /// Construct a child reference from the known parent's exact identity and one decoded name.
     /// `None` leaves resolution to the caller; this does not look up or create the child.
     fn object_ref_for_child(
