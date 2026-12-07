@@ -13,11 +13,12 @@ use windows_sys::Win32::Foundation::{
 };
 
 use windows_sys::Win32::Storage::FileSystem::{
-    FileAttributeTagInfo, FileDispositionInfo, FileStandardInfo, GetFileInformationByHandleEx,
-    GetVolumeInformationByHandleW, SetFileInformationByHandle, DELETE, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_MODE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
+    FileAttributeTagInfo, FileDispositionInfo, FileDispositionInfoEx, FileStandardInfo,
+    GetFileInformationByHandleEx, GetVolumeInformationByHandleW, SetFileInformationByHandle,
+    DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+    FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
+    FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
 };
 
 const PAGE_READWRITE: u32 = 0x04;
@@ -185,6 +186,26 @@ fn mark_for_deletion(pin: &File) -> io::Result<()> {
             FileDispositionInfo,
             (&raw const info).cast(),
             size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn mark_for_posix_deletion(pin: &File) -> io::Result<()> {
+    let info = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    };
+    // SAFETY: the File owns a live DELETE-capable handle, and FileDispositionInfoEx
+    // matches the input buffer.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            pin.as_raw_handle(),
+            FileDispositionInfoEx,
+            (&raw const info).cast(),
+            size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
         )
     };
     if ok == 0 {
@@ -409,6 +430,33 @@ fn hard_link_creation_while_pinned_is_observable() {
         }
     }
     assert_eq!(fs::read(&alias).unwrap(), b"linked");
+}
+
+#[test]
+fn posix_disposition_removes_only_pinned_link_after_late_hard_link() {
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let path = temp.path().join("original");
+    let alias = temp.path().join("late-alias");
+    fs::write(&path, b"linked").unwrap();
+
+    let held = pin(&path).unwrap();
+    require_single_link(link_count(&held)).unwrap();
+    fs::hard_link(&path, &alias).unwrap();
+    assert_eq!(link_count(&held), 2);
+
+    mark_for_posix_deletion(&held).unwrap();
+    drop(held);
+
+    assert!(
+        !path.try_exists().unwrap(),
+        "the pinned link should be removed"
+    );
+    assert_eq!(
+        fs::read(&alias).unwrap(),
+        b"linked",
+        "the concurrently created hard link must remain intact"
+    );
 }
 
 #[test]
