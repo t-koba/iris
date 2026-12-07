@@ -1,7 +1,7 @@
 use crate::format::{format_size, truncate_with_ellipsis};
 use crate::i18n::{tr, tr_with};
 use crate::input::dnd::DndState;
-use crate::messages::{Message, NavigationMessage, PaneMessage, SidebarMessage};
+use crate::messages::{AppMenuCommand, Message, NavigationMessage, PaneMessage, SidebarMessage};
 use crate::runtime::app_runtime;
 use crate::state::{AppState, ClipboardContent, SortKey, SortOrder, ViewMode};
 use crate::update::file_ops::current_dnd_operation;
@@ -36,6 +36,41 @@ pub(super) fn toolbar_icon_with_tip<'a>(
     tooltip(
         toolbar_icon_btn(label, message),
         container(text(tip.into()).size(11))
+            .padding([4, 8])
+            .style(theme::tooltip_style),
+        tooltip::Position::Bottom,
+    )
+    .gap(2)
+    .snap_within_viewport(true)
+    .into()
+}
+
+/// Message sent by the always-visible title-bar Help action.
+///
+/// The existing locale-aware `AppMenuCommand::OpenHelp` handler writes the
+/// matching localized guide next to the app data and opens it; the macOS Help
+/// menu keeps sending the same message.
+pub(super) fn title_bar_help_message() -> Message {
+    Message::AppMenuCommand(AppMenuCommand::OpenHelp)
+}
+
+fn toolbar_help_button() -> Element<'static, Message> {
+    use crate::views::theme;
+    use iced::widget::tooltip;
+
+    // Plain-text "?" uses the default UI font so no new Material Symbols glyph
+    // (and no font-subset regeneration) is needed for this cross-platform action.
+    let help_btn = button(
+        container(text("?").size(16).center())
+            .center_x(Length::Fixed(theme::TOOLBAR_ICON_BTN))
+            .center_y(Length::Fixed(theme::TOOLBAR_ICON_BTN)),
+    )
+    .padding(0)
+    .style(theme::toolbar_icon_button_style)
+    .on_press(title_bar_help_message());
+    tooltip(
+        help_btn,
+        container(text(tr("toolbar-help")).size(11))
             .padding([4, 8])
             .style(theme::tooltip_style),
         tooltip::Position::Bottom,
@@ -106,6 +141,7 @@ pub(super) fn view_title_bar_controls(state: &AppState) -> Element<'_, Message> 
             tr("toolbar-properties"),
             Some(Message::TogglePropertiesPanel)
         ),
+        toolbar_help_button(),
     ]
     .spacing(4)
     .align_y(iced::Alignment::Center);
@@ -464,4 +500,20 @@ pub(super) fn view_status_bar(state: &AppState) -> Element<'_, Message> {
     .width(Length::Fill)
     .height(Length::Fixed(theme::STATUS_BAR_HEIGHT))
     .into()
+}
+
+#[cfg(test)]
+mod toolbar_help_tests {
+    use super::title_bar_help_message;
+    use crate::messages::{AppMenuCommand, Message};
+
+    #[test]
+    fn title_bar_help_action_dispatches_open_help_without_starting_help_task() {
+        // Only checks the dispatched message; never calls `update`, so the
+        // async help-document task is not created and no host viewer launches.
+        assert!(matches!(
+            title_bar_help_message(),
+            Message::AppMenuCommand(AppMenuCommand::OpenHelp)
+        ));
+    }
 }

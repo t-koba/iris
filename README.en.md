@@ -186,7 +186,7 @@ cargo build --release -p iris-ui-shell --no-default-features --features minimal
 | Settings (`settings.json`, `layout.json`, `connections.json`) | OS settings directory (for example, `~/Library/Application Support/iris` on macOS) |
 | Cache index and transfer jobs (SQLite) | `iris/` in the OS local-data directory |
 | Logs | `iris/logs/` in the OS data directory |
-| Help | `iris/help/` in the OS local-data directory; the guide matching the selected UI language is written there |
+| Help | Title-bar Help button on all platforms (macOS Help menu unchanged); writes the guide matching the selected UI language to `iris/help/` as a text file and opens it |
 | Passwords and tokens | OS credential store (such as Keychain) |
 
 If a settings file or database version differs from the current version, old data is not loaded.

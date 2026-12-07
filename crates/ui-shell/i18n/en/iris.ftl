@@ -190,6 +190,7 @@ toolbar-new-folder = New Folder
 toolbar-sort-order = Toggle sort order
 toolbar-view-mode = Toggle view
 toolbar-hidden-files = Show hidden files
+toolbar-help = Help
 tab-new = New tab
 tab-close = Close tab
 tab-switch = Switch to { $name }
