@@ -42,6 +42,7 @@ pub(crate) fn synthetic_remote_entry(path: &str, stable_id: &str) -> ListEntry {
 }
 
 /// A saved location without a credential or an external endpoint.
+/// General fixtures use portable auth; Agent-specific tests select Agent explicitly.
 pub(crate) fn saved_sftp_location(id: &str) -> crate::config::SavedSftpLocation {
     crate::config::SavedSftpLocation {
         id: id.into(),
@@ -49,7 +50,7 @@ pub(crate) fn saved_sftp_location(id: &str) -> crate::config::SavedSftpLocation 
         port: 2222,
         username: "synthetic-user".into(),
         base_path: "/configured-root".into(),
-        auth: crate::remote_transport::SshAuthKind::Agent,
+        auth: crate::remote_transport::SshAuthKind::DefaultKey,
         identity_file: String::new(),
         credential_ref: None,
     }

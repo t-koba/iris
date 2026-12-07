@@ -378,6 +378,29 @@ mod tests {
     }
 
     #[test]
+    fn shared_saved_location_fixture_can_open_when_agent_is_unavailable() {
+        use crate::test_support::saved_sftp_location;
+        use iced_runtime::task::into_stream;
+
+        let location = saved_sftp_location("synthetic-portable-open");
+        let mut state = AppState::default();
+        state.layout_restored = true;
+        state.saved_sftp_locations.push(location.clone());
+
+        let task = open_on(&mut state, location.id.clone(), false);
+        assert!(into_stream(task).is_some());
+        let generation = state
+            .pending_sftp_open
+            .as_ref()
+            .expect("portable fixture must reserve the open")
+            .generation
+            .clone();
+        let _ = handle(&mut state, SftpMessage::CancelOpen(generation.clone()));
+        assert!(state.pending_sftp_open.is_none());
+        assert!(generation.is_cancelled());
+    }
+
+    #[test]
     fn opening_saved_agent_location_off_unix_is_explicit_and_keeps_settings() {
         use crate::test_support::saved_sftp_location;
         use iced_runtime::task::into_stream;
