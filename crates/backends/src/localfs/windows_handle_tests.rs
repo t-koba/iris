@@ -644,3 +644,51 @@ fn directory_pin_opens_the_reparse_point_not_its_target() {
     assert_ne!(tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT, 0);
     assert_eq!(tag.ReparseTag, IO_REPARSE_TAG_SYMLINK);
 }
+
+#[test]
+fn open_reparse_point_traverses_intermediate_directory_symlink() {
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let root = temp.path().join("root");
+    let target = temp.path().join("target");
+    let expected = b"via-intermediate-symlink";
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("child"), expected).unwrap();
+    let link = root.join("link");
+    if let Err(error) = symlink_dir(&target, &link) {
+        match error.raw_os_error().map(|code| code as u32) {
+            Some(
+                ERROR_PRIVILEGE_NOT_HELD
+                | ERROR_ACCESS_DENIED
+                | ERROR_NOT_SUPPORTED
+                | ERROR_INVALID_FUNCTION,
+            ) => {
+                println!("synthetic directory symlink unavailable: {error}");
+                return;
+            }
+            _ => panic!("create synthetic directory symlink: {error}"),
+        }
+    }
+
+    // `pin` passes `FILE_FLAG_OPEN_REPARSE_POINT`, yet it must still open the
+    // link itself here to report the reparse point.
+    let held = pin(&link).unwrap();
+    assert_ne!(
+        attribute_tag(&held).FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT,
+        0
+    );
+    drop(held);
+
+    // The same flag applies only to the final component, so traversal through
+    // the intermediate directory symlink must still reach the outside file.
+    let mut through = pin(&link.join("child")).unwrap();
+    assert_eq!(
+        attribute_tag(&through).FileAttributes
+            & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY),
+        0
+    );
+    let mut bytes = Vec::new();
+    through.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, expected);
+}
