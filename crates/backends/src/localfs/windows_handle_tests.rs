@@ -18,7 +18,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
     FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
     FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
+    FILE_INFO_BY_HANDLE_CLASS, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_STANDARD_INFO,
 };
 
 const PAGE_READWRITE: u32 = 0x04;
@@ -177,41 +178,49 @@ fn require_single_link(links: u32) -> io::Result<()> {
     Ok(())
 }
 
-fn mark_for_deletion(pin: &File) -> io::Result<()> {
-    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
-    // SAFETY: the File owns a live handle, and FileDispositionInfo matches the input buffer.
-    let ok = unsafe {
-        SetFileInformationByHandle(
-            pin.as_raw_handle(),
-            FileDispositionInfo,
-            (&raw const info).cast(),
-            size_of::<FILE_DISPOSITION_INFO>() as u32,
-        )
-    };
+enum FileDisposition<'a> {
+    Legacy(&'a FILE_DISPOSITION_INFO),
+    Posix(&'a FILE_DISPOSITION_INFO_EX),
+}
+
+impl FileDisposition<'_> {
+    fn parts(&self) -> (FILE_INFO_BY_HANDLE_CLASS, *const c_void, u32) {
+        match self {
+            Self::Legacy(info) => (
+                FileDispositionInfo,
+                (&raw const **info).cast(),
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            ),
+            Self::Posix(info) => (
+                FileDispositionInfoEx,
+                (&raw const **info).cast(),
+                size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+            ),
+        }
+    }
+}
+
+fn set_file_disposition(pin: &File, disposition: FileDisposition<'_>) -> io::Result<()> {
+    let (class, info, info_size) = disposition.parts();
+    // SAFETY: `pin` owns a live handle, and the private typed variants pair each
+    // information class with a pointer and size for its matching disposition struct.
+    let ok = unsafe { SetFileInformationByHandle(pin.as_raw_handle(), class, info, info_size) };
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
 }
 
+fn mark_for_deletion(pin: &File) -> io::Result<()> {
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    set_file_disposition(pin, FileDisposition::Legacy(&info))
+}
+
 fn mark_for_posix_deletion(pin: &File) -> io::Result<()> {
     let info = FILE_DISPOSITION_INFO_EX {
         Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     };
-    // SAFETY: the File owns a live DELETE-capable handle, and FileDispositionInfoEx
-    // matches the input buffer.
-    let ok = unsafe {
-        SetFileInformationByHandle(
-            pin.as_raw_handle(),
-            FileDispositionInfoEx,
-            (&raw const info).cast(),
-            size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    set_file_disposition(pin, FileDisposition::Posix(&info))
 }
 
 fn mark_file_for_deletion(pin: &File) -> io::Result<()> {
