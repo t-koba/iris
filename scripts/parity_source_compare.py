@@ -17,7 +17,7 @@ applies the configured magnitude/t criteria; curvature can leave a systematic
 residual and cause a false slowdown report. Every round repeats full
 correctness/output validation. This script writes a bounded JSON report, never
 uploads bytes, changes release policy or asserts parity. Baseline dependencies
-may need network; run with CARGO_NET_OFFLINE=1 only when both dependency sets
+may need network; run with CARGO_NET_OFFLINE=true only when both dependency sets
 are already cached.
 """
 

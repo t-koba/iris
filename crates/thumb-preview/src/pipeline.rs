@@ -424,7 +424,7 @@ impl ThumbnailPipeline {
                     return Err(error);
                 }
 
-                let result = raw::extract_raw_thumbnail(
+                let result = raw::extract_raw_thumbnail_with_hint(
                     file_path,
                     extension_hint,
                     hint.max_dimension,

@@ -141,8 +141,19 @@ pub(crate) struct StructuredRawMetadata {
 /// Returns `None` when there is no embedded preview (the UI shows a fallback icon).
 ///
 /// The container structure is parsed directly; there is no brute-force JPEG marker scan.
-/// `extension_hint` is used only when the path has no extension; an explicit path extension wins.
+/// This path-based entry point is also used by the paired-source parity harness, so its
+/// signature must stay compatible with older baseline revisions.
 pub fn extract_raw_thumbnail(
+    file_path: &Path,
+    max_dimension: u32,
+    cancel_token: &CancellationToken,
+) -> Option<ThumbnailResult> {
+    extract_raw_thumbnail_with_hint(file_path, None, max_dimension, cancel_token)
+}
+
+/// Same as [`extract_raw_thumbnail`], with an extension hint for extensionless paths.
+/// `extension_hint` is used only when the path has no extension; an explicit path extension wins.
+pub fn extract_raw_thumbnail_with_hint(
     file_path: &Path,
     extension_hint: Option<&str>,
     max_dimension: u32,
