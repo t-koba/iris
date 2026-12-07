@@ -1370,7 +1370,7 @@ permissions:
             for step in (
                 "Package Linux AppDir and Debian installer",
                 "Build PDFium smoke test",
-                "Clean-installed Debian PDFium thumbnail smoke",
+                "Clean-installed and ranged PDFium regression tests",
             )
         )
     ),
