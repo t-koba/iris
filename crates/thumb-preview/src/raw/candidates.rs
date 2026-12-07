@@ -75,6 +75,10 @@ pub(super) fn candidate_from_range(
 
     let probe_len = len.min(JPEG_PROBE_BYTES);
     let mut probe = source.read_range(start, probe_len)?;
+    // A RAW sample without JPEG SOI cannot contain a late SOF; avoid reading its full payload.
+    if !probe.starts_with(&[0xFF, 0xD8]) {
+        return None;
+    }
     let (width, height) = match crate::jpeg::jpeg_dimensions(&probe) {
         Some(dimensions) => dimensions,
         None if probe_len < len => {
@@ -207,6 +211,18 @@ mod tests {
             .into_bytes(source)
             .expect("read selected JPEG range");
         assert_eq!(Sha256::digest(&extracted), expected);
+    }
+
+    #[test]
+    fn non_jpeg_sample_stops_after_the_initial_prefix() {
+        let len = 2 * 1024 * 1024;
+        let source = RecordingSource {
+            data: vec![0; len],
+            reads: RefCell::new(Vec::new()),
+        };
+
+        assert!(candidate_from_range(&source, 0, len).is_none());
+        assert_eq!(source.reads.borrow().as_slice(), &[(0, JPEG_PROBE_BYTES)]);
     }
 
     #[test]
