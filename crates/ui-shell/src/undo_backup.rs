@@ -563,7 +563,10 @@ fn without_path(error: io::Error) -> io::Error {
 // shared, so scope the namespace by the owner of a file we just created and verify
 // its ownership and privacy before using it. Windows uses the user's temp ACLs.
 fn private_root(base: &Path) -> io::Result<PathBuf> {
+    #[cfg(unix)]
     let mut builder = fs::DirBuilder::new();
+    #[cfg(not(unix))]
+    let builder = fs::DirBuilder::new();
     #[cfg(unix)]
     let (root, uid) = {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt};
