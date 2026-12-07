@@ -77,7 +77,7 @@ fn local_unsupported_raw_inputs_report_feature_or_extension_error() {
         preferred_formats: vec![iris_core_domain::types::thumbnail::ImageFormat::Jpeg],
     };
     for (path, content_type) in [
-        ("/tmp/sample.nrw", Some("image/x-adobe-dng")),
+        ("/tmp/sample.unknown", Some("image/x-adobe-dng")), // MIME selects RAW; suffix is unsupported.
         ("/tmp/extensionless", Some("image/x-raw")),
     ] {
         let result = ThumbnailPipeline::generate_from_path(
