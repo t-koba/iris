@@ -332,11 +332,22 @@ client bandwidth and normal S3 data-transfer charges where applicable. AWS retur
 the old or new object for a GET concurrent with an overwrite, never a mix
 ([consistency model](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html#ConsistencyModel)).
 Iris does not issue range GETs or resume a partial response, and it never treats
-an ETag as a revision or checksum. Multipart SHA-256 can be a composite over
-part checksums, and Iris does not pin the copied destination version for comparison,
-so Move verification remains a byte-hash read. S3-source Moves above the 5 TB
-single-GET verification limit are refused before copying; oversized or unknown-length
-full GetObject responses are rejected before their streams are exposed. A retryable
+an ETag as a revision or checksum. A same-bucket S3 Move captures the destination
+`VersionId` returned by `CopyObject` or `CompleteMultipartUpload`. When both exact
+versions expose valid `ChecksumType::FullObject` SHA-256 values and matching sizes,
+`GetObjectAttributes` proves their bytes without downloading either object. Composite,
+missing, malformed, or ambiguous checksum metadata does not qualify; Iris then reads
+both exact versions and compares their SHA-256 hashes, using client bandwidth for up
+to twice the object size. The Move path needs version-specific attribute/read access
+to the source and copy and `HeadObject` access to the current destination key; a
+permission error fails before source removal. After content verification, Iris HEADs
+the live destination key and removes the pinned source only if that key still names
+the copied `VersionId`. Missing, delete-marker, unversioned, superseded, or ambiguous
+current state fails closed. This late check narrows but cannot eliminate a race with
+a concurrent writer between the HEAD and source deletion; S3 does not provide an
+atomic operation across the two keys. S3-source Moves above the 5 TB single-GET
+verification limit are refused before copying; oversized or unknown-length full
+GetObject responses are rejected before their streams are exposed. A retryable
 destination conflict aborts the
 upload and starts a fresh whole-object GET for the next attempt, which may observe
 a newer current object. The route is limited to 5 TB per GET; 16 MiB stream
