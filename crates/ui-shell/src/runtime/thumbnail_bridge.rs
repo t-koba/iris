@@ -810,7 +810,28 @@ mod tests {
         let pdf_path = root.join("sample.pdf");
         let pdf = valid_pdf_with_large_stream();
         std::fs::write(&pdf_path, &pdf).unwrap();
-        if iris_thumb_preview::pdf::pdf_page_count(&pdf_path).is_none() {
+        if let Some(required) = std::env::var_os("IRIS_PDFIUM_REQUIRE_LIBRARY")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+        {
+            assert_eq!(
+                iris_thumb_preview::pdf::pdf_page_count(&pdf_path),
+                Some(1),
+                "required PDFium library failed on the synthetic PDF",
+            );
+            let loaded = iris_thumb_preview::pdf::loaded_pdfium_library()
+                .unwrap_or_else(|| panic!("required PDFium library {required:?} was not bound"));
+            let loaded_canonical = std::fs::canonicalize(loaded).unwrap_or_else(|error| {
+                panic!("cannot canonicalize bound PDFium library {loaded:?}: {error}")
+            });
+            let required_canonical = std::fs::canonicalize(&required).unwrap_or_else(|error| {
+                panic!("cannot canonicalize required PDFium library {required:?}: {error}")
+            });
+            assert_eq!(
+                loaded_canonical, required_canonical,
+                "bound PDFium library is not the required library",
+            );
+        } else if iris_thumb_preview::pdf::pdf_page_count(&pdf_path).is_none() {
             eprintln!("skipping ranged PDF thumbnail regression: PDFium is unavailable");
             return;
         }

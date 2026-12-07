@@ -325,11 +325,16 @@ jobs:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: cargo build --release -p iris-thumb-preview --example pdf_thumbnail_smoke --locked
 
-      - name: Clean-installed Debian PDFium thumbnail smoke
+      - name: Clean-installed and ranged PDFium regression tests
         if: matrix.os == 'ubuntu-latest'
         run: |
           ./scripts/smoke-linux-deb.sh dist/linux/iris_*.deb dist/linux/Iris.AppDir \
             target/release/examples/pdf_thumbnail_smoke
+          staged="$(realpath dist/linux/Iris.AppDir/usr/lib/iris/libpdfium.so)"
+          # The test loader searches beside its executable; require this exact staged file.
+          mkdir -p target/debug/deps
+          ln -sf "$staged" target/debug/deps/libpdfium.so
+          env -u LD_LIBRARY_PATH -u LD_PRELOAD IRIS_PDFIUM_REQUIRE_LIBRARY="$staged" cargo test -p iris-ui-shell --lib runtime::thumbnail_bridge::tests::stale_catalog_pdf_thumbnail_refreshes_size_and_uses_bounded_ranges --locked
 
       - name: Verify date-later PDFium candidate under the production gate
         if: matrix.os == 'ubuntu-latest' && github.event_name == 'workflow_dispatch' && inputs.validate_pdfium_candidate
