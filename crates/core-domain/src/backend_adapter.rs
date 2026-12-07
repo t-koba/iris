@@ -357,6 +357,19 @@ pub trait BackendAdapter: Send + Sync + std::any::Any {
         Ok(None)
     }
 
+    /// After exact verification, confirm the same-backend destination key still
+    /// resolves to the VersionId captured by the pinned copy. Missing,
+    /// superseded, unversioned, delete-marker, or ambiguous responses must fail
+    /// closed so the pinned source is kept. Uses no ETag and claims no
+    /// cross-key atomicity. The default is a no-op.
+    async fn verify_pinned_move_destination_current(
+        &self,
+        _src: &ObjectRef,
+        _dst: &ObjectRef,
+    ) -> Result<(), BackendError> {
+        Ok(())
+    }
+
     /// Construct a child reference from the known parent's exact identity and one decoded name.
     /// `None` leaves resolution to the caller; this does not look up or create the child.
     fn object_ref_for_child(

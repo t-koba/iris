@@ -1341,6 +1341,49 @@ impl BackendAdapter for S3Adapter {
         ))))
     }
 
+    async fn verify_pinned_move_destination_current(
+        &self,
+        src: &ObjectRef,
+        dst: &ObjectRef,
+    ) -> Result<(), BackendError> {
+        if dst.key.backend_id != self.backend_id {
+            return Ok(());
+        }
+        let src_key = self.object_key(src);
+        if self.move_version(src, &src_key)?.is_none() {
+            return Ok(());
+        }
+        let dst_key = self.object_key(dst);
+        let Some(expected) = self.destination_version(dst, &dst_key)? else {
+            return Err(BackendError::Unsupported {
+                operation: "S3 pinned move destination version is required before source deletion",
+            });
+        };
+        let expected = expected.to_owned();
+        if expected.is_empty() || expected == "null" {
+            return Err(self.network_error(
+                "verify_destination",
+                "pinned destination version is missing",
+            ));
+        }
+        let current = self
+            .head_key(&dst_key, None)
+            .await
+            .map_err(|error| self.network_error("verify_destination", error))?;
+        if current.delete_marker() == Some(true) {
+            return Err(BackendError::Internal(Box::new(std::io::Error::other(
+                "pinned destination is a delete marker",
+            ))));
+        }
+        match current.version_id() {
+            Some(actual) if actual == expected => Ok(()),
+            _ => Err(self.network_error(
+                "verify_destination",
+                "response did not identify the pinned destination version",
+            )),
+        }
+    }
+
     async fn move_object(
         &self,
         src: &ObjectRef,

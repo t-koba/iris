@@ -3418,3 +3418,146 @@ async fn pinned_multipart_copy_without_completion_version_stays_unpinned() {
     assert!(requests.iter().all(|(_, uri)| !uri.contains("attributes")));
     assert!(http.responses.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn pinned_destination_currentness_permits_unchanged_key() {
+    // After pin + CopyObject, an unversioned HEAD that still names the captured
+    // destination VersionId permits source deletion; no ETag is consulted.
+    let (mut adapter, http) = adapter(vec![
+        sized_head(Some(FAST_SRC_VERSION), 3),
+        response(404, ""),
+        sized_head(Some(FAST_SRC_VERSION), 3),
+        pinned_copy_result(FAST_SRC_VERSION, FAST_DST_VERSION),
+        sized_head(Some(FAST_DST_VERSION), 3),
+    ]);
+    adapter.config.endpoint_url = None;
+    let src = adapter
+        .pin_move_source(&object("source.txt"))
+        .await
+        .unwrap();
+    let dst = adapter
+        .copy_pinned_move(
+            &src,
+            &object("target.txt"),
+            CopyOptions {
+                on_conflict: ConflictResolution::Fail,
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("pinned copy is handled");
+    adapter
+        .verify_pinned_move_destination_current(&src, &dst)
+        .await
+        .expect("unchanged destination must stay current");
+    let requests = http.requests.lock().unwrap();
+    let probe = requests.last().expect("currentness HEAD must be issued");
+    assert_eq!(probe.0, "HEAD");
+    assert!(
+        probe.1.contains("/target.txt") && !probe.1.contains("versionId="),
+        "currentness re-resolves the live key, not the pinned revision: {}",
+        probe.1
+    );
+    assert!(http.responses.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn pinned_destination_currentness_fails_closed_on_supersession_missing_and_marker() {
+    // Superseded version, missing key, unversioned response, and delete-marker
+    // currentness all fail closed so the pinned source is kept.
+    fn queue(current: MockResponse) -> Vec<MockResponse> {
+        vec![
+            sized_head(Some(FAST_SRC_VERSION), 3),
+            response(404, ""),
+            sized_head(Some(FAST_SRC_VERSION), 3),
+            pinned_copy_result(FAST_SRC_VERSION, FAST_DST_VERSION),
+            current,
+        ]
+    }
+    let mut delete_marker = sized_head(Some(FAST_DST_VERSION), 3).unwrap();
+    delete_marker
+        .headers_mut()
+        .insert("x-amz-delete-marker", "true".to_owned());
+    for (label, current) in [
+        ("superseded", sized_head(Some("dst-version-2"), 3)),
+        ("missing", response(404, "")),
+        ("unversioned", sized_head(None, 3)),
+        ("delete-marker", Ok(delete_marker)),
+    ] {
+        let (mut adapter, http) = adapter(queue(current));
+        adapter.config.endpoint_url = None;
+        let src = adapter
+            .pin_move_source(&object("source.txt"))
+            .await
+            .unwrap();
+        let dst = adapter
+            .copy_pinned_move(
+                &src,
+                &object("target.txt"),
+                CopyOptions {
+                    on_conflict: ConflictResolution::Fail,
+                },
+                None,
+            )
+            .await
+            .unwrap()
+            .expect("pinned copy is handled");
+        assert!(
+            adapter
+                .verify_pinned_move_destination_current(&src, &dst)
+                .await
+                .is_err(),
+            "{label} destination must fail closed"
+        );
+        assert!(http.responses.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn pinned_destination_currentness_requires_captured_version_for_pinned_source() {
+    let build_adapter = adapter;
+    // A pinned S3 source cannot be removed if CopyObject did not identify a
+    // destination version; there is no safe live-key currentness proof.
+    let mut copy_without_version = Write::Copy.success().unwrap();
+    copy_without_version
+        .headers_mut()
+        .insert("x-amz-copy-source-version-id", FAST_SRC_VERSION);
+    let (mut adapter, http) = build_adapter(vec![
+        sized_head(Some(FAST_SRC_VERSION), 3),
+        response(404, ""),
+        sized_head(Some(FAST_SRC_VERSION), 3),
+        Ok(copy_without_version),
+    ]);
+    adapter.config.endpoint_url = None;
+    let src = adapter
+        .pin_move_source(&object("source.txt"))
+        .await
+        .unwrap();
+    let dst = adapter
+        .copy_pinned_move(
+            &src,
+            &object("target.txt"),
+            CopyOptions {
+                on_conflict: ConflictResolution::Fail,
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("copy still handled");
+    assert!(adapter
+        .verify_pinned_move_destination_current(&src, &dst)
+        .await
+        .is_err());
+    assert_eq!(http.requests.lock().unwrap().len(), 4);
+    assert!(http.responses.lock().unwrap().is_empty());
+
+    // The hook does not affect an ordinary unpinned ref.
+    let (adapter, http) = build_adapter(vec![]);
+    adapter
+        .verify_pinned_move_destination_current(&object("source.txt"), &object("target.txt"))
+        .await
+        .unwrap();
+    assert!(http.requests.lock().unwrap().is_empty());
+}

@@ -881,6 +881,19 @@ async fn execute_copy_delete_move(
             control.check_cancelled()?;
         }
         if let Some(source_pin) = pinned.as_ref() {
+            // Same-backend destination currentness after exact verification: the
+            // destination key must still resolve to the captured VersionId.
+            // Fail-closed keeps the pinned source on supersession or ambiguity.
+            src_backend
+                .verify_pinned_move_destination_current(
+                    source,
+                    copy_result.destination.as_ref().unwrap_or(dst),
+                )
+                .await?;
+            // Cancellation during the probe must still prevent deletion.
+            if let Some(control) = control {
+                control.check_cancelled()?;
+            }
             src_backend.delete_pinned_move_source(source_pin).await?;
             copy_result.removed_pinned_source = true;
         } else {
@@ -1731,6 +1744,7 @@ mod tests {
         conditional_trash_etag: Option<Mutex<Option<String>>>,
         versioned: bool,
         cancel_during_server_copy: Option<TransferControl>,
+        cancel_during_destination_currentness: Option<TransferControl>,
         removed_revision: Mutex<Option<Vec<u8>>>,
         pin_release_calls: AtomicU32,
         require_content_length: bool,
@@ -1759,6 +1773,8 @@ mod tests {
         copy_calls: AtomicU32,
         hook_unhandled: AtomicU32,
         checksum_calls: AtomicU32,
+        destination_current_calls: AtomicU32,
+        stale_destination: AtomicU32,
     }
 
     impl MockBackend {
@@ -1788,6 +1804,7 @@ mod tests {
                 conditional_trash_etag: None,
                 versioned: false,
                 cancel_during_server_copy: None,
+                cancel_during_destination_currentness: None,
                 removed_revision: Mutex::new(None),
                 pin_release_calls: AtomicU32::new(0),
                 require_content_length: false,
@@ -1816,6 +1833,8 @@ mod tests {
                 copy_calls: AtomicU32::new(0),
                 hook_unhandled: AtomicU32::new(0),
                 checksum_calls: AtomicU32::new(0),
+                destination_current_calls: AtomicU32::new(0),
+                stale_destination: AtomicU32::new(0),
             }
         }
 
@@ -2474,6 +2493,24 @@ mod tests {
                 ))));
             }
             Ok(*self.pinned_proof.lock().unwrap())
+        }
+
+        async fn verify_pinned_move_destination_current(
+            &self,
+            _src: &ObjectRef,
+            _dst: &ObjectRef,
+        ) -> Result<(), BackendError> {
+            self.destination_current_calls
+                .fetch_add(1, Ordering::Relaxed);
+            if let Some(control) = &self.cancel_during_destination_currentness {
+                control.cancel();
+            }
+            if self.stale_destination.load(Ordering::Relaxed) != 0 {
+                return Err(BackendError::Internal(Box::new(std::io::Error::other(
+                    "pinned destination superseded",
+                ))));
+            }
+            Ok(())
         }
 
         async fn copy(
@@ -5768,5 +5805,122 @@ mod tests {
         assert_eq!(backend.copy_pinned_calls.load(Ordering::Relaxed), 1);
         assert_eq!(backend.copy_calls.load(Ordering::Relaxed), 1);
         assert!(backend.removed_revision.lock().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn server_move_destination_currentness_permits_deletion_for_both_proofs() {
+        // Unchanged destination keeps the source-deletion permit for the
+        // metadata-checksum path (proof) and the streaming-fallback path.
+        for with_proof in [true, false] {
+            let mut backend = MockBackend::new("versioned", false);
+            backend.versioned = true;
+            if with_proof {
+                *backend.pinned_proof.lock().unwrap() = Some([7u8; 32]);
+            }
+            backend.put("a.bin", b"pinned bytes");
+            let src = make_ref("versioned", "a.bin");
+            let mut dst = make_ref("versioned", "b.bin");
+            dst.key.stable_id = StableId("b.bin".into());
+            let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+            move_via_copy_with_verify_and_control(
+                &backend,
+                &src,
+                &backend,
+                &dst,
+                &tx,
+                MoveCopyOptions {
+                    server_side: true,
+                    ..MoveCopyOptions::default()
+                },
+            )
+            .await
+            .expect("current destination must permit deletion");
+            assert_eq!(
+                backend.destination_current_calls.load(Ordering::Relaxed),
+                1,
+                "currentness probe must run after verification"
+            );
+            assert!(backend.removed_revision.lock().unwrap().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn server_move_cancellation_during_destination_currentness_keeps_source() {
+        let control = TransferControl::new();
+        let mut backend = MockBackend::new("versioned", false);
+        backend.versioned = true;
+        backend.cancel_during_destination_currentness = Some(control.clone());
+        backend.put("a.bin", b"pinned bytes");
+        let src = make_ref("versioned", "a.bin");
+        let mut dst = make_ref("versioned", "b.bin");
+        dst.key.stable_id = StableId("b.bin".into());
+        let (tx, rx) = watch::channel(ProgressInfo::single_file(0, None, false));
+
+        let result = move_via_copy_with_verify_and_control(
+            &backend,
+            &src,
+            &backend,
+            &dst,
+            &tx,
+            MoveCopyOptions {
+                server_side: true,
+                control: Some(&control),
+                ..MoveCopyOptions::default()
+            },
+        )
+        .await;
+
+        let Err(BackendError::Internal(error)) = result else {
+            panic!("expected cancellation during currentness probe, got {result:?}");
+        };
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::Interrupted
+        );
+        assert_eq!(error.to_string(), "transfer canceled");
+        assert_eq!(backend.destination_current_calls.load(Ordering::Relaxed), 1);
+        assert!(backend.removed_revision.lock().unwrap().is_none());
+        assert_eq!(backend.pin_release_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(rx.borrow().files_completed, 0);
+    }
+
+    #[tokio::test]
+    async fn server_move_destination_supersession_and_missing_keep_source_for_both_proofs() {
+        // Superseded (1) and missing (2) destinations fail closed for both the
+        // checksum-proof and streaming-fallback verification paths.
+        for with_proof in [true, false] {
+            for stale in [1u32, 2u32] {
+                let mut backend = MockBackend::new("versioned", false);
+                backend.versioned = true;
+                if with_proof {
+                    *backend.pinned_proof.lock().unwrap() = Some([7u8; 32]);
+                }
+                backend.stale_destination.store(stale, Ordering::Relaxed);
+                backend.put("a.bin", b"pinned bytes");
+                let src = make_ref("versioned", "a.bin");
+                let mut dst = make_ref("versioned", "b.bin");
+                dst.key.stable_id = StableId("b.bin".into());
+                let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+                let result = move_via_copy_with_verify_and_control(
+                    &backend,
+                    &src,
+                    &backend,
+                    &dst,
+                    &tx,
+                    MoveCopyOptions {
+                        server_side: true,
+                        ..MoveCopyOptions::default()
+                    },
+                )
+                .await;
+                assert!(
+                    result.is_err(),
+                    "stale={stale} proof={with_proof} must fail closed"
+                );
+                assert_eq!(backend.destination_current_calls.load(Ordering::Relaxed), 1);
+                assert!(backend.removed_revision.lock().unwrap().is_none());
+                assert_eq!(backend.pin_release_calls.load(Ordering::Relaxed), 1);
+            }
+        }
     }
 }
