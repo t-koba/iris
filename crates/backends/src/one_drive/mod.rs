@@ -350,7 +350,9 @@ impl GraphClient {
         let [scope, drive] = self.drive_route();
         let mut url = self.endpoint(&[scope, drive, "items", id]);
         if let Some(suffix) = suffix {
-            url.path_segments_mut().unwrap().push(suffix);
+            url.path_segments_mut()
+                .map_err(|_| GraphError::Client)?
+                .push(suffix);
         }
         Ok(url)
     }
