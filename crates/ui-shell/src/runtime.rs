@@ -421,6 +421,7 @@ pub(crate) struct BackendErrorGuidance {
     repair: String,
     network_timeout: String,
     network: String,
+    source_listing_may_be_stale: String,
     not_found: String,
     permission: String,
     storage_full: String,
@@ -443,6 +444,7 @@ impl BackendErrorGuidance {
             repair: tr("backend-error-credential-repair"),
             network_timeout: tr("backend-error-network-timeout"),
             network: tr("backend-error-network"),
+            source_listing_may_be_stale: tr("backend-error-source-listing-may-be-stale"),
             not_found: tr("backend-error-not-found"),
             permission: tr("backend-error-permission"),
             storage_full: tr("backend-error-storage-full"),
@@ -478,6 +480,7 @@ impl BackendErrorGuidance {
             BackendError::CredentialRepairRequired { .. } => &self.repair,
             BackendError::Network(detail) if detail.is_timeout => &self.network_timeout,
             BackendError::Network(_) => &self.network,
+            BackendError::SourceListingMayBeStale { .. } => &self.source_listing_may_be_stale,
             BackendError::NotFound { .. } => &self.not_found,
             BackendError::PermissionDenied { .. } => &self.permission,
             BackendError::StorageFull => &self.storage_full,
@@ -550,7 +553,10 @@ async fn verify_before_move_delete<T>(
     Ok(verified)
 }
 
-fn relay_transfer_error(error: BackendError) -> String {
+fn relay_transfer_error(error: BackendError, guidance: &BackendErrorGuidance) -> String {
+    if matches!(&error, BackendError::SourceListingMayBeStale { .. }) {
+        return guidance.source_listing_may_be_stale.clone();
+    }
     // BackendError's Display prefixes Internal errors, while the job driver recognizes
     // this bare cancellation marker. Normalize only the adapter's exact representation.
     if let BackendError::Internal(inner) = &error {
@@ -997,6 +1003,44 @@ mod credential_error_guidance_tests {
     }
 
     #[test]
+    fn stale_source_listing_guidance_is_localized_and_captured_before_worker_execution() {
+        use crate::i18n::{initialize, translations_of};
+
+        let messages = translations_of("backend-error-source-listing-may-be-stale");
+        assert_eq!(messages.len(), 2);
+        assert!(messages[0].contains("Refresh the source folder"));
+        assert!(messages[0].contains("listing may be out of date"));
+        assert!(messages[1].contains("フォルダーを更新"));
+
+        for (index, (ui_locale, worker_locale)) in
+            [("en", "ja"), ("ja", "en")].into_iter().enumerate()
+        {
+            initialize(Some(ui_locale));
+            let expected = crate::i18n::tr("backend-error-source-listing-may-be-stale");
+            let direct_guidance = BackendErrorGuidance::localized();
+            assert_eq!(
+                direct_guidance.format_backend(BackendError::SourceListingMayBeStale {
+                    detail: "synthetic HTTP 400".into(),
+                }),
+                expected
+            );
+            let guidance = BackendErrorGuidance::localized();
+            let actual = std::thread::spawn(move || {
+                initialize(Some(worker_locale));
+                relay_transfer_error(
+                    BackendError::SourceListingMayBeStale {
+                        detail: "synthetic HTTP 400".into(),
+                    },
+                    &guidance,
+                )
+            })
+            .join()
+            .unwrap();
+            assert_eq!(actual, expected, "locale index {index}");
+        }
+    }
+
+    #[test]
     fn captured_credential_guidance_is_independent_of_worker_locale() {
         for (ui_locale, worker_locale) in [("en", "ja"), ("ja", "en")] {
             crate::i18n::initialize(Some(ui_locale));
@@ -1060,7 +1104,8 @@ mod move_cancellation_tests {
             ),
         ] {
             let error = BackendError::Internal(Box::new(std::io::Error::new(kind, message)));
-            assert_eq!(relay_transfer_error(error), expected);
+            let guidance = BackendErrorGuidance::localized();
+            assert_eq!(relay_transfer_error(error, &guidance), expected);
         }
     }
 

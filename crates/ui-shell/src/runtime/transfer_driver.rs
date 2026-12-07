@@ -1913,7 +1913,7 @@ impl AppRuntime {
                             Some(control),
                         )
                         .await
-                        .map_err(relay_transfer_error)?;
+                        .map_err(|error| relay_transfer_error(error, context.guidance))?;
                     return self
                         .finish_server_side_transfer(
                             (dst, &dst_ref),
@@ -1946,7 +1946,7 @@ impl AppRuntime {
                 },
             )
             .await
-            .map_err(relay_transfer_error)
+            .map_err(|error| relay_transfer_error(error, context.guidance))
         } else {
             client_relay_copy(
                 src_resolved.adapter.as_ref(),

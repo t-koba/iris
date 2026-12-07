@@ -2004,28 +2004,62 @@ async fn ordinary_known_small_copy_does_not_head_or_fall_back() {
 }
 
 #[tokio::test]
-async fn ordinary_stale_small_hint_does_not_retry_invalid_request_as_multipart() {
-    for status in [400, 200] {
-        let error = "<Error><Code>InvalidRequest</Code><Message>CopyObject request made on objects larger than 5GB in size.</Message></Error>";
+async fn ordinary_stale_small_hint_gives_refresh_guidance_only_for_definitive_rejection() {
+    let error = "<Error><Code>InvalidRequest</Code><Message>CopyObject request made on objects larger than 5GB in size.</Message></Error>";
+    for (status, expects_refresh_guidance) in [(400, true), (200, false)] {
         let (mut s3, http) = adapter(vec![
             list_copy_source(COPY_OBJECT_MAX_BYTES),
             response(status, error),
         ]);
         s3.config.endpoint_url = None;
         let source = copy_source(&s3, Some(COPY_OBJECT_MAX_BYTES)).await;
+        let result = copy_to_target(&s3, &source, ConflictResolution::Overwrite).await;
 
-        assert!(
-            copy_to_target(&s3, &source, ConflictResolution::Overwrite)
-                .await
-                .is_err(),
-            "HTTP {status} CopyObject error must not be treated as a multipart trigger"
-        );
+        if expects_refresh_guidance {
+            assert!(matches!(
+                result,
+                Err(BackendError::SourceListingMayBeStale { .. })
+            ));
+        } else {
+            assert!(matches!(result, Err(BackendError::Network(_))));
+        }
         let requests = http.requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[1].0, "PUT");
         assert!(requests[1].1.contains("x-id=CopyObject"));
         assert!(http.copy_ranges.lock().unwrap().is_empty());
     }
+
+    // An endpoint-specific 400 is not reclassified by AWS's default-endpoint policy.
+    let (s3, http) = adapter(vec![
+        list_copy_source(COPY_OBJECT_MAX_BYTES),
+        response(400, error),
+    ]);
+    let source = copy_source(&s3, Some(COPY_OBJECT_MAX_BYTES)).await;
+    assert!(matches!(
+        copy_to_target(&s3, &source, ConflictResolution::Overwrite).await,
+        Err(BackendError::Network(_))
+    ));
+    {
+        let requests = http.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(http.copy_ranges.lock().unwrap().is_empty());
+    }
+
+    let (mut s3, http) = adapter(vec![
+        list_copy_source(COPY_OBJECT_MAX_BYTES),
+        Err(ConnectorError::timeout(
+            "synthetic CopyObject timeout".into(),
+        )),
+    ]);
+    s3.config.endpoint_url = None;
+    let source = copy_source(&s3, Some(COPY_OBJECT_MAX_BYTES)).await;
+    assert!(matches!(
+        copy_to_target(&s3, &source, ConflictResolution::Overwrite).await,
+        Err(BackendError::Network(_))
+    ));
+    assert_eq!(http.requests.lock().unwrap().len(), 2);
+    assert!(http.copy_ranges.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

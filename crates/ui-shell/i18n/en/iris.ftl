@@ -267,6 +267,7 @@ backend-error-credential-store = The OS credential store is unavailable. Check y
 backend-error-credential-repair = The saved credentials could not be read. Reconnect your account to replace them.
 backend-error-network = Network access failed. Check the connection and try again.
 backend-error-network-timeout = Network access timed out. Check the connection and try again.
+backend-error-source-listing-may-be-stale = The copy request was rejected. Refresh the source folder and select the item again if its listing may be out of date.
 backend-error-not-found = The item is no longer available.
 backend-error-permission = Permission denied for this operation.
 backend-error-storage-full = Storage is full.

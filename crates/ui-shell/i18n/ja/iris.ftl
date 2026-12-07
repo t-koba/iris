@@ -267,6 +267,7 @@ backend-error-credential-store = OS の認証情報ストアを利用できま�
 backend-error-credential-repair = 保存済みの認証情報を読み取れませんでした。アカウントを再接続して認証情報を更新してください。
 backend-error-network = ネットワーク接続に失敗しました。接続を確認して再試行してください。
 backend-error-network-timeout = ネットワーク接続がタイムアウトしました。接続を確認して再試行してください。
+backend-error-source-listing-may-be-stale = コピー要求が拒否されました。一覧が古い可能性がある場合は、ソースのフォルダーを更新して項目を選び直してください。
 backend-error-not-found = 対象の項目は利用できません。
 backend-error-permission = この操作の権限がありません。
 backend-error-storage-full = ストレージの空き容量がありません。

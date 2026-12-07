@@ -135,7 +135,7 @@ impl AppRuntime {
             Some(control),
         )
         .await
-        .map_err(relay_transfer_error)?;
+        .map_err(|error| relay_transfer_error(error, guidance))?;
         let created = result
             .destination
             .filter(|object| {

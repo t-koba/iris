@@ -981,6 +981,8 @@ impl BackendAdapter for S3Adapter {
             .as_ref()
             .and_then(|ctx| ctx.downcast_ref::<ObjectSizeHint>())
             .is_some_and(|size| size.0 <= COPY_OBJECT_MAX_BYTES);
+        let stale_small_hint =
+            self.config.endpoint_url.is_none() && move_version.is_none() && listed_small;
         let probe_source =
             move_version.is_some() || (self.config.endpoint_url.is_none() && !listed_small);
         let copy_version = if !probe_source {
@@ -1088,6 +1090,10 @@ impl BackendAdapter for S3Adapter {
                         Some(&dst_key),
                     )
                     .await?;
+            } else if stale_small_hint && status == Some(400) {
+                return Err(BackendError::SourceListingMayBeStale {
+                    detail: error.to_string(),
+                });
             } else {
                 return Err(self.write_error("copy", &dst_key, conditional, status, error));
             }

@@ -45,6 +45,11 @@ pub enum BackendError {
     #[error("network error: {0}")]
     Network(NetworkErrorDetail),
 
+    /// A rejected copy may have used a stale source listing; callers can offer safe refresh
+    /// guidance.
+    #[error("copy rejected; source listing may be stale: {detail}")]
+    SourceListingMayBeStale { detail: String },
+
     #[error("not found: {}", .object.display_path)]
     NotFound { object: Box<ObjectRef> },
 

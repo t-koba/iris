@@ -312,10 +312,12 @@ unrelated causes; its error `Message` is for humans, not a stable typed subcode.
 CopyObject can also return errors inside HTTP 200 responses. Iris therefore
 preserves the CopyObject error instead of risking a fallback ([AWS error codes](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/ErrorResponses.html),
 [CopyObject API](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html)).
-On the default AWS endpoint, refresh the listing before retrying if the source may
-have grown. Large or size-unknown copies HEAD the source before writing. If
-HEAD finds a small source, ordinary CopyObject remains unpinned; only copy-delete
-Moves carry a captured version through CopyObject. Custom endpoints retain the
+For a listed-small copy rejected with HTTP 400 on the default AWS endpoint, Iris
+surfaces localized guidance to refresh the source listing and reselect the item;
+it does not infer that size caused the rejection. HTTP 200 errors and transport
+failures keep their generic error guidance. Large or size-unknown copies HEAD the
+source before writing. If HEAD finds a small source, ordinary CopyObject remains
+unpinned; only copy-delete Moves carry a captured version through CopyObject. Custom endpoints retain the
 CopyObject route.
 
 Above 5 GB, a non-null `VersionId` selects server-side multipart copy. Each
