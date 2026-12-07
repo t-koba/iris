@@ -539,8 +539,8 @@ mod status_bar_help_tests {
         let mut row = status_bar_row::<()>(left, right);
         let mut tree = Tree::new(&row);
         let renderer = ();
-        let available = crate::app::resolved_layout::MIN_WINDOW_WIDTH
-            - 2.0 * crate::views::theme::ZONE_PADDING as f32;
+        let available =
+            crate::app::resolved_layout::MIN_WINDOW_WIDTH - 2.0 * crate::views::theme::ZONE_PADDING;
         let node = row.as_widget_mut().layout(
             &mut tree,
             &renderer,
