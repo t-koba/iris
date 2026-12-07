@@ -45,39 +45,17 @@ pub(super) fn toolbar_icon_with_tip<'a>(
     .into()
 }
 
-/// Message sent by the always-visible title-bar Help action.
-///
-/// The existing locale-aware `AppMenuCommand::OpenHelp` handler writes the
-/// matching localized guide next to the app data and opens it; the macOS Help
-/// menu keeps sending the same message.
-pub(super) fn title_bar_help_message() -> Message {
+/// Message sent by the Help action in the status bar shared by every platform and pane layout.
+fn status_bar_help_message() -> Message {
     Message::AppMenuCommand(AppMenuCommand::OpenHelp)
 }
 
-fn toolbar_help_button() -> Element<'static, Message> {
-    use crate::views::theme;
-    use iced::widget::tooltip;
-
-    // Plain-text "?" uses the default UI font so no new Material Symbols glyph
-    // (and no font-subset regeneration) is needed for this cross-platform action.
-    let help_btn = button(
-        container(text("?").size(16).center())
-            .center_x(Length::Fixed(theme::TOOLBAR_ICON_BTN))
-            .center_y(Length::Fixed(theme::TOOLBAR_ICON_BTN)),
-    )
-    .padding(0)
-    .style(theme::toolbar_icon_button_style)
-    .on_press(title_bar_help_message());
-    tooltip(
-        help_btn,
-        container(text(tr("toolbar-help")).size(11))
-            .padding([4, 8])
-            .style(theme::tooltip_style),
-        tooltip::Position::Bottom,
-    )
-    .gap(2)
-    .snap_within_viewport(true)
-    .into()
+fn status_bar_help_button() -> Element<'static, Message> {
+    button(text(tr("help-open")).size(10))
+        .on_press(status_bar_help_message())
+        .padding([2, 6])
+        .style(button::text)
+        .into()
 }
 
 pub(super) fn view_title_bar_controls(state: &AppState) -> Element<'_, Message> {
@@ -141,7 +119,6 @@ pub(super) fn view_title_bar_controls(state: &AppState) -> Element<'_, Message> 
             tr("toolbar-properties"),
             Some(Message::TogglePropertiesPanel)
         ),
-        toolbar_help_button(),
     ]
     .spacing(4)
     .align_y(iced::Alignment::Center);
@@ -491,7 +468,8 @@ pub(super) fn view_status_bar(state: &AppState) -> Element<'_, Message> {
     };
 
     container(
-        row![left, space::horizontal(), right]
+        row![left, space::horizontal(), right, status_bar_help_button()]
+            .spacing(8)
             .align_y(iced::Alignment::Center)
             .height(Length::Shrink),
     )
@@ -503,17 +481,21 @@ pub(super) fn view_status_bar(state: &AppState) -> Element<'_, Message> {
 }
 
 #[cfg(test)]
-mod toolbar_help_tests {
-    use super::title_bar_help_message;
+mod status_bar_help_tests {
+    use super::{status_bar_help_message, view_status_bar};
     use crate::messages::{AppMenuCommand, Message};
+    use crate::state::AppState;
 
     #[test]
-    fn title_bar_help_action_dispatches_open_help_without_starting_help_task() {
-        // Only checks the dispatched message; never calls `update`, so the
-        // async help-document task is not created and no host viewer launches.
-        assert!(matches!(
-            title_bar_help_message(),
-            Message::AppMenuCommand(AppMenuCommand::OpenHelp)
-        ));
+    fn shared_status_bar_builds_with_help_action_for_both_pane_modes() {
+        for dual_pane_enabled in [false, true] {
+            let mut state = AppState::default();
+            state.dual_pane_enabled = dual_pane_enabled;
+            let _view = view_status_bar(&state);
+            assert!(matches!(
+                status_bar_help_message(),
+                Message::AppMenuCommand(AppMenuCommand::OpenHelp)
+            ));
+        }
     }
 }

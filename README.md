@@ -133,7 +133,7 @@ cargo build --release -p iris-ui-shell --no-default-features --features minimal
 | 設定（`settings.json`・`layout.json`・`connections.json`） | OS の設定ディレクトリ（例: macOS は `~/Library/Application Support/iris`） |
 | キャッシュ索引・転送ジョブ（SQLite） | OS のローカルデータディレクトリの `iris/` |
 | ログ | OS のデータディレクトリの `iris/logs/` |
-| ヘルプ（タイトルバーのヘルプボタンは全プラットフォーム共通、macOS の Help メニューは従来通り。選択した言語のガイドをテキストファイルとして書き出す） | OS のローカルデータディレクトリの `iris/help/` |
+| ヘルプ（ステータスバーのヘルプボタンは全プラットフォーム共通、macOS の Help メニューは従来通り。選択した言語のガイドをテキストファイルとして書き出す） | OS のローカルデータディレクトリの `iris/help/` |
 | パスワード・トークン | OS の資格情報ストア（キーチェーンなど） |
 
 設定ファイルや DB の版が現在の版と違う場合、古いデータは読み込みません。
