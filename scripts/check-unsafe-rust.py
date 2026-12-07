@@ -32,8 +32,11 @@ ALLOWED_FILES = frozenset(
 # Includes unsafe attributes such as #[unsafe(no_mangle)]. This is the current
 # reviewed source-token baseline; growth needs explicit review.
 MAX_UNSAFE_TOKENS = 125
-UNSAFE_TOKEN = re.compile(r"\bunsafe\b")
-UNSAFE_CODE_ALLOW = re.compile(r"#\s*!?\s*\[\s*allow\s*\([^]]*\bunsafe_code\b")
+UNSAFE_TOKEN = re.compile(r"(?<!r#)\bunsafe\b")
+UNSAFE_CODE_ALLOW = re.compile(
+    r"#\s*!?\s*\[\s*(?:cfg_attr\s*\([^]]*?\b)?"
+    r"(?:allow|expect)\s*\([^]]*\b(?:r#)?unsafe_code\b"
+)
 
 
 def _identifier_start(char: str) -> bool:
@@ -136,20 +139,6 @@ def _lifetime_end(source: str, start: int) -> int | None:
     return index
 
 
-def _raw_identifier_end(source: str, start: int) -> int | None:
-    if (
-        not _token_boundary(source, start)
-        or not source.startswith("r#", start)
-        or start + 2 >= len(source)
-        or not _identifier_start(source[start + 2])
-    ):
-        return None
-    index = start + 3
-    while index < len(source) and _identifier_continue(source[index]):
-        index += 1
-    return index
-
-
 def _blank(output: list[str], source: str, start: int, end: int) -> None:
     for index in range(start, end):
         if source[index] not in "\r\n":
@@ -209,12 +198,6 @@ def code_without_comments_or_literals(source: str) -> str:
             index = end
             continue
 
-        end = _raw_identifier_end(source, index)
-        if end is not None:
-            _blank(output, source, index, end)
-            index = end
-            continue
-
         index += 1
     return "".join(output)
 
@@ -250,6 +233,11 @@ def _self_test() -> None:
         ("#[allow(deprecated)] fn legacy() {}", False),
         ("#[allow(unsafe_code)] fn blocked() {}", True),
         ("#![allow(\n    unsafe_code,\n)]", True),
+        ("#[expect(r#unsafe_code)] fn blocked() {}", True),
+        ("#[cfg_attr(any(), allow(unsafe_code))] fn blocked() {}", True),
+        ("#[cfg_attr(any(), doc = \"ignored\", allow(unsafe_code))] fn blocked() {}", True),
+        ("#[cfg_attr(all(), cfg_attr(any(), doc = \"ignored\", expect(r#unsafe_code)))] fn blocked() {}", True),
+        ("#[cfg_attr(all(), cfg_attr(any(), expect(r#unsafe_code)))] fn blocked() {}", True),
         ('// #[allow(unsafe_code)]\nlet text = "#![allow(unsafe_code)]";', False),
     ]
     for source, expected in allow_cases:
