@@ -2769,6 +2769,58 @@ async fn pinned_copy_completion_conflicts_abort_and_retry_with_fresh_parts() {
 }
 
 #[tokio::test]
+async fn pinned_move_multipart_rename_returns_committed_destination_key() {
+    let mut responses = vec![
+        response(404, ""), // Initial destination preflight.
+        sized_head(Some(COPY_VERSION), COPY_PART_MAX_BYTES + 1),
+        tagging(Some(COPY_VERSION), ""),
+        start_upload(1),
+    ];
+    responses.extend(pinned_parts());
+    responses.extend([
+        response(412, "<Error><Code>PreconditionFailed</Code></Error>"),
+        response(204, ""), // Abort the conflicting upload.
+        response(404, ""), // The next conflict-free key is target (1).txt.
+        start_upload(2),
+    ]);
+    responses.extend(pinned_parts());
+    let mut completion = completed_upload().unwrap();
+    completion
+        .headers_mut()
+        .insert("x-amz-version-id", FAST_DST_VERSION.to_owned());
+    responses.push(Ok(completion));
+    responses.push(sized_head(Some(FAST_DST_VERSION), COPY_PART_MAX_BYTES + 1));
+
+    let (adapter, http, source) = pinned_copy_adapter(responses).await;
+    let destination = adapter
+        .copy_pinned_move(
+            &source,
+            &object(COPY_DST),
+            CopyOptions {
+                on_conflict: ConflictResolution::Rename,
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(destination.display_path, "target (1).txt");
+    assert_eq!(destination.key.stable_id.0, "prefix/target (1).txt");
+    assert!(adapter.stat(&destination).await.unwrap().size.is_some());
+    let requests = http.requests.lock().unwrap();
+    assert!(requests.iter().any(|(method, uri)| {
+        method == "POST" && uri.contains("target%20%281%29.txt?uploadId=second")
+    }));
+    assert!(requests
+        .last()
+        .unwrap()
+        .1
+        .contains("target%20%281%29.txt?versionId=dst-version-1"));
+    assert!(http.responses.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn dropping_pinned_copy_aborts_even_if_create_is_still_in_flight() {
     for cancel_during_create in [true, false] {
         let mut responses = vec![
