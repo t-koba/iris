@@ -678,7 +678,7 @@ impl CursorRegistry {
     fn insert(&self, path: &str, cursor: SftpDirCursor, deadline: Instant) -> ListCursor {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let mut idle = self.0.lock().unwrap();
+        let mut idle = self.0.lock().unwrap_or_else(|error| error.into_inner());
         if idle.len() == MAX_IDLE_CURSORS {
             idle.pop_front();
         }
@@ -687,7 +687,10 @@ impl CursorRegistry {
         let expiry = tokio::spawn(async move {
             sleep_until(deadline).await;
             if let Some(registry) = registry.upgrade() {
-                registry.lock().unwrap().retain(|entry| entry.id != id);
+                registry
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .retain(|entry| entry.id != id);
             }
         });
         idle.push_back(IdleCursor {
@@ -707,12 +710,12 @@ impl CursorRegistry {
             .strip_prefix("sftp:")
             .and_then(|id| id.parse::<u64>().ok())
             .ok_or_else(invalid)?;
-        let mut idle = self.0.lock().unwrap();
-        let idx = idle
+        let mut idle = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let entry = idle
             .iter()
             .position(|entry| entry.id == id && entry.path == path)
+            .and_then(|idx| idle.remove(idx))
             .ok_or_else(invalid)?;
-        let entry = idle.remove(idx).unwrap();
         if Instant::now() >= entry.deadline {
             return Err(invalid());
         }

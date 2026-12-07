@@ -402,7 +402,13 @@ impl AsyncRead for SftpReader {
                 let length =
                     (SFTP_READ_CHUNK_BYTES as u64).min(this.remaining.unwrap_or(u64::MAX)) as u32;
                 let session = Arc::clone(&handle.session);
-                let id = handle.id.as_ref().unwrap().clone();
+                let Some(id) = handle.id.clone() else {
+                    return Box::pin(async {
+                        Err(SftpError::UnexpectedBehavior(
+                            "SFTP read handle is closed".to_owned(),
+                        ))
+                    });
+                };
                 let offset = this.offset;
                 Box::pin(async move {
                     match session.raw.read(id, offset, length).await {
