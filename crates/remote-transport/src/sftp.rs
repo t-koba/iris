@@ -1473,6 +1473,71 @@ fn upload_directory_tree<'a>(
     })
 }
 
+/// Validate a server-supplied directory entry as a single safe local path component.
+///
+/// SFTP listings are untrusted: parent components and path separators can
+/// escape the download root. Windows drive-prefixed names can replace the base,
+/// while ADS syntax can redirect a write to an alternate stream. Reject those
+/// spellings regardless of host, then use the host path parser as a
+/// backstop so rooted, prefixed, or multi-component names fail closed. The
+/// colon reject makes Windows drive/ADS names impossible even when this check
+/// runs on Unix, where the host parser would otherwise accept them.
+///
+/// Names containing U+FFFD are rejected on every host: `russh-sftp` decodes
+/// filename bytes with lossy UTF-8, so invalid bytes and a literal U+FFFD are
+/// indistinguishable and transfer paths cannot reliably address them.
+///
+/// A trailing ASCII dot/space is rejected only under Windows semantics: Win32
+/// trims those suffixes, so `".. "` aliases `".."`. Unix preserves such names,
+/// so they stay accepted there.
+fn validate_download_entry_name(name: &str) -> Result<(), String> {
+    validate_download_entry_name_on(name, cfg!(windows))
+}
+
+/// Test hook for [`validate_download_entry_name`]: `windows` stands in for
+/// `cfg!(windows)` so tests can exercise the Windows trailing dot/space rule
+/// on any host.
+fn validate_download_entry_name_on(name: &str, windows: bool) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("entry name is empty".to_string());
+    }
+    if name == "." || name == ".." {
+        return Err(format!("entry name {name:?} is a directory alias"));
+    }
+    if name.contains('\0') {
+        return Err("entry name contains NUL".to_string());
+    }
+    if name.contains('\u{FFFD}') {
+        return Err("entry name contains an unsupported U+FFFD character".to_string());
+    }
+    // `/` separates SFTP/Unix paths and `\` separates Windows paths; reject
+    // both on every host so a listing cannot smuggle a separator across.
+    if name.contains('/') || name.contains('\\') {
+        return Err("entry name contains a path separator".to_string());
+    }
+    // `:` introduces Windows drive (`C:...`), drive-relative, and ADS
+    // (`file:stream`) syntax. Reject it even on Unix so those names fail
+    // closed before host path parsing.
+    if name.contains(':') {
+        return Err("entry name contains a Windows drive/ADS separator".to_string());
+    }
+    // Win32 trims trailing dots/spaces, so `".. "`, `". "` or `"..."` would
+    // alias directory aliases or empty names once written on Windows. Reject
+    // them there; Unix keeps such distinct names.
+    if windows && (name.ends_with('.') || name.ends_with(' ')) {
+        return Err("entry name has a trailing dot/space reserved on Windows".to_string());
+    }
+    let path = Path::new(name);
+    if path.is_absolute() {
+        return Err("entry name is rooted".to_string());
+    }
+    let mut components = path.components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(()),
+        _ => Err("entry name is not a single normal path component".to_string()),
+    }
+}
+
 fn download_directory_tree<'a>(
     session: &'a SftpSession,
     transfer_session: Arc<SftpTransferSession>,
@@ -1500,9 +1565,11 @@ fn download_directory_tree<'a>(
                 })?;
             for entry in entries {
                 let child_name = entry.file_name();
-                if child_name == "." || child_name == ".." {
-                    continue;
-                }
+                validate_download_entry_name(&child_name).map_err(|reason| {
+                    format!(
+                        "refusing unsafe remote directory entry {child_name:?} in {remote_dir}: {reason}"
+                    )
+                })?;
                 let child_remote = join_remote_path(&remote_dir, &child_name);
                 let child_local = local_dir.join(&child_name);
                 if entry.metadata().is_dir() {
@@ -2179,6 +2246,7 @@ mod tests {
         opened: Vec<String>,
         published: Vec<String>,
         removed: Vec<String>,
+        injected_names: Vec<String>,
     }
 
     #[derive(Clone, Default)]
@@ -2422,8 +2490,15 @@ mod tests {
             if !self.faults.lock().unwrap().listed.insert(handle.clone()) {
                 return Err(StatusCode::Eof.into());
             }
+            let injected = self.faults.lock().unwrap().injected_names.clone();
             let prefix = format!("{handle}/");
             let mut children = BTreeMap::new();
+            for name in injected {
+                let mut attrs = FileAttributes::empty();
+                attrs.set_regular(true);
+                attrs.size = Some(0);
+                children.insert(name, attrs);
+            }
             for (path, data) in self.files.lock().await.iter() {
                 if let Some(relative) = path.strip_prefix(&prefix) {
                     let mut attrs = FileAttributes::empty();
@@ -3524,6 +3599,167 @@ mod tests {
         );
         control.close().await.unwrap();
         session.close_session().unwrap();
+    }
+
+    #[test]
+    fn download_entry_name_accepts_only_single_safe_components() {
+        for valid in [
+            "photo.jpg",
+            "RAW_001.CR3",
+            ".hidden",
+            "album 2024",
+            "\u{00e9}t\u{00e9}.pdf",
+        ] {
+            assert!(
+                validate_download_entry_name(valid).is_ok(),
+                "must accept {valid:?}"
+            );
+            assert!(
+                validate_download_entry_name_on(valid, false).is_ok(),
+                "must accept {valid:?} under Unix semantics"
+            );
+            assert!(
+                validate_download_entry_name_on(valid, true).is_ok(),
+                "must accept {valid:?} under Windows semantics"
+            );
+        }
+        // `"..."` is a distinct Unix name but Win32 trims trailing dots.
+        assert!(
+            validate_download_entry_name_on("...", false).is_ok(),
+            "must preserve \"...\" under Unix semantics"
+        );
+        assert!(
+            validate_download_entry_name_on("...", true).is_err(),
+            "must reject \"...\" under Windows semantics"
+        );
+        assert_eq!(
+            validate_download_entry_name("...").is_ok(),
+            !cfg!(windows),
+            "\"...\" follows host Windows semantics"
+        );
+        // Unix-style traversal, separators, aliases, and NUL.
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "nested/escape",
+            "/absolute",
+            "\0evil",
+            "evil\0",
+        ] {
+            assert!(
+                validate_download_entry_name(invalid).is_err(),
+                "must reject Unix-style traversal {invalid:?}"
+            );
+        }
+        // Windows backslash, drive/prefix, and ADS spellings fail closed even
+        // when this test runs on Unix.
+        for invalid in [
+            "..\\outside",
+            "nested\\escape",
+            "\\server\\share",
+            "C:evil",
+            "C:\\Windows\\evil",
+            "C:/evil",
+            "file:stream",
+        ] {
+            assert!(
+                validate_download_entry_name(invalid).is_err(),
+                "must reject Windows-style name {invalid:?}"
+            );
+        }
+        // Replacement characters are ambiguous after russh-sftp lossy decoding,
+        // so transfer paths cannot reliably address them on any host.
+        for invalid in ["bad\u{FFFD}name", "\u{FFFD}"] {
+            assert!(
+                validate_download_entry_name(invalid).is_err(),
+                "must reject replacement character name {invalid:?}"
+            );
+            assert!(
+                validate_download_entry_name_on(invalid, false).is_err(),
+                "must reject replacement character name {invalid:?} under Unix semantics"
+            );
+            assert!(
+                validate_download_entry_name_on(invalid, true).is_err(),
+                "must reject replacement character name {invalid:?} under Windows semantics"
+            );
+        }
+    }
+
+    #[test]
+    fn download_entry_name_rejects_windows_trimmed_suffixes() {
+        // Win32 trims trailing dots/spaces, so `".. "` aliases `".."`.
+        for trimmed in [".. ", ". ", "...", "photo.", "photo ", "trailing. "] {
+            assert!(
+                validate_download_entry_name_on(trimmed, true).is_err(),
+                "must reject Windows-trimmed name {trimmed:?} under Windows semantics"
+            );
+        }
+        // Unix preserves those distinct names.
+        for preserved in [".. ", ". ", "...", "photo.", "photo ", "trailing. "] {
+            assert!(
+                validate_download_entry_name_on(preserved, false).is_ok(),
+                "must preserve {preserved:?} under Unix semantics"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn download_directory_tree_rejects_malicious_listing_without_touching_outside() {
+        // Each malicious listing name must fail the transfer before any local
+        // directory creation or file download for that entry. The Unix case
+        // would escape via `Path::join` to a sibling; the Windows cases must
+        // fail closed even on Unix and never materialize inside the target.
+        for malicious in ["../outside", "..\\outside", "C:evil"] {
+            let server = MemorySftpServer::default();
+            server
+                .files
+                .lock()
+                .await
+                .insert("/tree/good".into(), b"good".to_vec());
+            server
+                .faults
+                .lock()
+                .unwrap()
+                .injected_names
+                .push(malicious.into());
+            let (session, server) = memory_sftp_with_server(server).await;
+            let control = memory_control_session(&server).await;
+            let temp = tempfile::tempdir().unwrap();
+            let destination = temp.path().join("destination");
+            let outside = temp.path().join("outside");
+            tokio::fs::write(&outside, b"sentinel").await.unwrap();
+            let error =
+                download_directory_tree(&control, Arc::clone(&session), 1, "/tree", &destination)
+                    .await
+                    .expect_err("malicious listing must fail closed");
+            assert!(
+                error.contains("refusing unsafe remote directory entry"),
+                "clear transfer error, got: {error}"
+            );
+            assert!(
+                error.contains(&format!("{malicious:?}")),
+                "error names the offending entry, got: {error}"
+            );
+            assert_eq!(
+                tokio::fs::read(&outside).await.unwrap(),
+                b"sentinel",
+                "sibling/outside file must be untouched for {malicious:?}"
+            );
+            // `destination.join("../outside")` lexically points at the sentinel
+            // itself, so its existence is expected; the content check above is
+            // the containment proof there. Windows spellings stay inside the
+            // target on Unix and must never materialize.
+            if !malicious.contains('/') {
+                assert!(
+                    !destination.join(malicious).exists(),
+                    "malicious name must not materialize for {malicious:?}"
+                );
+            }
+            control.close().await.unwrap();
+            session.close_session().unwrap();
+        }
     }
 
     #[tokio::test]
