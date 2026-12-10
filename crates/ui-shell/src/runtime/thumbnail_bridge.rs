@@ -810,10 +810,13 @@ mod tests {
         let pdf_path = root.join("sample.pdf");
         let pdf = valid_pdf_with_large_stream();
         std::fs::write(&pdf_path, &pdf).unwrap();
-        if let Some(required) = std::env::var_os("IRIS_PDFIUM_REQUIRE_LIBRARY")
+        let page_count = if let Some(required) = std::env::var_os("IRIS_PDFIUM_REQUIRE_LIBRARY")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
         {
+            // Page counting initializes the fallible PDFium binding. Only then can the
+            // read-only accessor report which library the fresh process actually loaded.
+            let page_count = iris_thumb_preview::pdf::pdf_page_count(&pdf_path);
             let loaded = iris_thumb_preview::pdf::loaded_pdfium_library()
                 .unwrap_or_else(|| panic!("required PDFium library {required:?} was not bound"));
             let loaded_canonical = std::fs::canonicalize(loaded).unwrap_or_else(|error| {
@@ -826,12 +829,16 @@ mod tests {
                 loaded_canonical, required_canonical,
                 "bound PDFium library is not the required library",
             );
-        } else if !iris_thumb_preview::pdf::pdf_renderer_available() {
-            eprintln!("skipping ranged PDF thumbnail regression: PDFium is unavailable");
-            return;
-        }
+            page_count
+        } else {
+            if !iris_thumb_preview::pdf::pdf_renderer_available() {
+                eprintln!("skipping ranged PDF thumbnail regression: PDFium is unavailable");
+                return;
+            }
+            iris_thumb_preview::pdf::pdf_page_count(&pdf_path)
+        };
         assert_eq!(
-            iris_thumb_preview::pdf::pdf_page_count(&pdf_path),
+            page_count,
             Some(1),
             "available PDF renderer failed to parse the synthetic PDF",
         );
