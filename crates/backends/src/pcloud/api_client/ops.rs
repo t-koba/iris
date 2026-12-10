@@ -13,8 +13,12 @@ use tokio_util::io::ReaderStream;
 
 impl PCloudApiClient {
     pub async fn list_folder(&self, folder_id: u64) -> Result<PCloudMetadata, BackendError> {
-        self.call_metadata("listfolder", &[("folderid", folder_id.to_string())])
-            .await
+        self.call_metadata_with_limit(
+            "listfolder",
+            &[("folderid", folder_id.to_string())],
+            self.max_list_folder_json_bytes,
+        )
+        .await
     }
 
     pub async fn stat_file(&self, file_id: u64) -> Result<PCloudMetadata, BackendError> {
@@ -230,7 +234,12 @@ impl PCloudApiClient {
             // Keep the sender alive after request EOF: response bytes are transfer
             // progress too, even when the entire request body was buffered.
             let body = self
-                .parse_response::<serde_json::Value>("uploadfile", response, Some(&progress_tx))
+                .parse_response::<serde_json::Value>(
+                    "uploadfile",
+                    response,
+                    Some(&progress_tx),
+                    self.max_json_bytes,
+                )
                 .await?;
             extract_uploaded_metadata(&body.unwrap_or_default())
         };
@@ -253,13 +262,24 @@ impl PCloudApiClient {
         method: &str,
         params: &[(&str, String)],
     ) -> Result<Option<T>, BackendError> {
+        self.call_with_limit(method, params, self.max_json_bytes)
+            .await
+    }
+
+    async fn call_with_limit<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &[(&str, String)],
+        max_json_bytes: usize,
+    ) -> Result<Option<T>, BackendError> {
         let response = self
             .request(method)
             .query(params)
             .send()
             .await
             .map_err(|e| network_error(method, e))?;
-        self.parse_response(method, response, None).await
+        self.parse_response(method, response, None, max_json_bytes)
+            .await
     }
 
     async fn call_metadata(
@@ -267,7 +287,17 @@ impl PCloudApiClient {
         method: &str,
         params: &[(&str, String)],
     ) -> Result<PCloudMetadata, BackendError> {
-        self.call::<PCloudMetadataResponse>(method, params)
+        self.call_metadata_with_limit(method, params, self.max_json_bytes)
+            .await
+    }
+
+    async fn call_metadata_with_limit(
+        &self,
+        method: &str,
+        params: &[(&str, String)],
+        max_json_bytes: usize,
+    ) -> Result<PCloudMetadata, BackendError> {
+        self.call_with_limit::<PCloudMetadataResponse>(method, params, max_json_bytes)
             .await?
             .map(|data| data.metadata)
             .ok_or_else(|| internal_error(&format!("missing metadata in pCloud {method} response")))
@@ -280,9 +310,10 @@ impl PCloudApiClient {
         method: &str,
         response: reqwest::Response,
         progress: Option<&watch::Sender<tokio::time::Instant>>,
+        max_json_bytes: usize,
     ) -> Result<Option<T>, BackendError> {
         let bytes = self
-            .read_bounded_json_body(method, response, progress)
+            .read_bounded_json_body(method, response, progress, max_json_bytes)
             .await?;
         let body: PCloudResponse<T> =
             serde_json::from_slice(&bytes).map_err(|e| internal_response_error(method, e))?;
@@ -295,12 +326,13 @@ impl PCloudApiClient {
         method: &str,
         mut response: reqwest::Response,
         progress: Option<&watch::Sender<tokio::time::Instant>>,
+        max_json_bytes: usize,
     ) -> Result<Vec<u8>, BackendError> {
         if response
             .content_length()
-            .is_some_and(|len| len > self.max_json_bytes as u64)
+            .is_some_and(|len| len > max_json_bytes as u64)
         {
-            return Err(json_too_large_error(method, self.max_json_bytes));
+            return Err(json_too_large_error(method, max_json_bytes));
         }
         let mut body = Vec::new();
         while let Some(chunk) = response
@@ -312,12 +344,11 @@ impl PCloudApiClient {
                 if let Some(progress) = progress {
                     progress.send_replace(tokio::time::Instant::now());
                 }
-                let remaining = self
-                    .max_json_bytes
+                let remaining = max_json_bytes
                     .checked_sub(body.len())
-                    .ok_or_else(|| json_too_large_error(method, self.max_json_bytes))?;
+                    .ok_or_else(|| json_too_large_error(method, max_json_bytes))?;
                 if chunk.len() > remaining {
-                    return Err(json_too_large_error(method, self.max_json_bytes));
+                    return Err(json_too_large_error(method, max_json_bytes));
                 }
                 body.extend_from_slice(&chunk);
             }
@@ -431,6 +462,7 @@ fn extract_uploaded_metadata(body: &serde_json::Value) -> Result<PCloudMetadata,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pcloud::api_client::DEFAULT_PCLOUD_MAX_LIST_FOLDER_JSON_BYTES;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::time::{sleep, Duration};
@@ -465,7 +497,7 @@ mod tests {
         );
     }
 
-    async fn read_content_length(stream: &mut tokio::net::TcpStream) -> usize {
+    async fn read_request_headers(stream: &mut tokio::net::TcpStream) -> Option<usize> {
         let mut content_length = None;
         loop {
             let mut line = Vec::new();
@@ -488,7 +520,13 @@ mod tests {
                 }
             }
         }
-        content_length.expect("known multipart content length")
+        content_length
+    }
+
+    async fn read_content_length(stream: &mut tokio::net::TcpStream) -> usize {
+        read_request_headers(stream)
+            .await
+            .expect("known multipart content length")
     }
 
     async fn response_server(
@@ -862,15 +900,29 @@ mod tests {
     }
 
     #[test]
-    fn default_max_json_bytes_is_four_mib() {
+    fn default_json_limits_are_four_mib_for_general_responses_and_sixteen_for_folders() {
         let api =
             PCloudApiClient::with_test_base_url(TOKEN.to_owned(), "http://127.0.0.1:9".to_owned());
         assert_eq!(api.max_json_bytes, 4 * 1024 * 1024);
+        assert_eq!(
+            api.max_list_folder_json_bytes,
+            DEFAULT_PCLOUD_MAX_LIST_FOLDER_JSON_BYTES
+        );
+        assert_eq!(api.max_list_folder_json_bytes, 16 * 1024 * 1024);
     }
 
     fn client_with_json_limit(api_base: String, max_json_bytes: usize) -> PCloudApiClient {
         let mut api = PCloudApiClient::with_test_base_url(TOKEN.to_owned(), api_base);
         api.max_json_bytes = max_json_bytes;
+        api
+    }
+
+    fn client_with_list_folder_limit(
+        api_base: String,
+        max_list_folder_json_bytes: usize,
+    ) -> PCloudApiClient {
+        let mut api = PCloudApiClient::with_test_base_url(TOKEN.to_owned(), api_base);
+        api.max_list_folder_json_bytes = max_list_folder_json_bytes;
         api
     }
 
@@ -898,6 +950,34 @@ mod tests {
         .into_bytes()
     }
 
+    fn synthetic_folder_response_body(entry_count: usize) -> Vec<u8> {
+        let mut body = br#"{"result":0,"metadata":{"name":"/photos/2026/annual-roll","folderid":123456,"isfolder":true,"contents":["#.to_vec();
+        let timestamp = "Tue, 10 Dec 2026 14:00:00 +0000";
+        for index in 0..entry_count {
+            if index != 0 {
+                body.push(b',');
+            }
+            let entry = serde_json::json!({
+                "parentfolderid": 123456,
+                "id": format!("f{}", index + 1_000_000),
+                "modified": timestamp,
+                "path": format!("/photos/2026/annual-roll/camera-{index:08}.jpg"),
+                "thumb": false,
+                "created": timestamp,
+                "fileid": index + 1_000_000,
+                "isfolder": false,
+                "ismine": true,
+                "name": format!("camera-{index:08}-annual-roll.jpg"),
+                "size": 12_345_678,
+                "contenttype": "image/jpeg",
+                "hash": index + 987_654_321,
+            });
+            serde_json::to_writer(&mut body, &entry).expect("serialize synthetic metadata");
+        }
+        body.extend_from_slice(b"]}}");
+        body
+    }
+
     #[derive(Clone, Copy)]
     enum ResponseFraming {
         ContentLength,
@@ -923,6 +1003,8 @@ mod tests {
                     .read_exact(&mut request_body)
                     .await
                     .expect("read multipart upload");
+            } else {
+                read_request_headers(&mut stream).await;
             }
             let headers = match framing {
                 ResponseFraming::ContentLength => format!(
@@ -966,7 +1048,7 @@ mod tests {
         let (api_base, server) =
             json_response_server(body.clone(), false, ResponseFraming::ContentLength).await;
         let api = client_with_json_limit(api_base, body.len());
-        let metadata = api.list_folder(0).await.expect("in-limit body succeeds");
+        let metadata = api.stat_file(7).await.expect("in-limit body succeeds");
         assert_eq!(metadata.name, "entry.bin");
         assert!(!metadata.is_folder);
         server.await.expect("mock server task");
@@ -980,10 +1062,10 @@ mod tests {
             json_response_server(body.clone(), false, ResponseFraming::ContentLength).await;
         let api = client_with_json_limit(api_base, 1024);
         let error = api
-            .list_folder(0)
+            .stat_file(7)
             .await
             .expect_err("oversized body must fail");
-        assert_json_too_large(&error, "listfolder");
+        assert_json_too_large(&error, "stat");
         server.await.expect("mock server task");
     }
 
@@ -994,11 +1076,59 @@ mod tests {
         let (api_base, server) = json_response_server(body, false, ResponseFraming::Chunked).await;
         let api = client_with_json_limit(api_base, 1024);
         let error = api
-            .list_folder(0)
+            .stat_file(7)
             .await
             .expect_err("oversized chunked body must fail on the stream bound");
-        assert_json_too_large(&error, "listfolder");
+        assert_json_too_large(&error, "stat");
         server.await.expect("mock server task");
+    }
+
+    #[tokio::test]
+    async fn large_folder_metadata_above_old_limit_succeeds_with_default_cap() {
+        let body = synthetic_folder_response_body(20_000);
+        assert!(body.len() > 4 * 1024 * 1024);
+        assert!(body.len() <= DEFAULT_PCLOUD_MAX_LIST_FOLDER_JSON_BYTES);
+        let (api_base, server) =
+            json_response_server(body, false, ResponseFraming::ContentLength).await;
+        let api = PCloudApiClient::with_test_base_url(TOKEN.to_owned(), api_base);
+        let metadata = api
+            .list_folder(123456)
+            .await
+            .expect("large metadata.contents response fits the documented default");
+        assert_eq!(metadata.contents.as_ref().map(Vec::len), Some(20_000));
+        server.await.expect("mock server task");
+    }
+
+    #[tokio::test]
+    async fn very_large_folder_metadata_uses_a_higher_configured_cap() {
+        let body = synthetic_folder_response_body(50_000);
+        assert!(body.len() > DEFAULT_PCLOUD_MAX_LIST_FOLDER_JSON_BYTES);
+        let configured_limit = body.len();
+        let (api_base, server) =
+            json_response_server(body, false, ResponseFraming::ContentLength).await;
+        let api = client_with_list_folder_limit(api_base, configured_limit);
+        let metadata = api
+            .list_folder(123456)
+            .await
+            .expect("a larger per-account limit accommodates this folder");
+        assert_eq!(metadata.contents.as_ref().map(Vec::len), Some(50_000));
+        server.await.expect("mock server task");
+    }
+
+    #[tokio::test]
+    async fn folder_metadata_over_configured_cap_fails_for_both_response_framings() {
+        for framing in [ResponseFraming::ContentLength, ResponseFraming::Chunked] {
+            let body = synthetic_folder_response_body(100);
+            assert!(body.len() > 1024);
+            let (api_base, server) = json_response_server(body, false, framing).await;
+            let api = client_with_list_folder_limit(api_base, 1024);
+            let error = api
+                .list_folder(123456)
+                .await
+                .expect_err("folder response over configured cap must fail");
+            assert_json_too_large(&error, "listfolder");
+            server.await.expect("mock server task");
+        }
     }
 
     #[tokio::test]

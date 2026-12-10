@@ -1,5 +1,6 @@
 use crate::pcloud::api_client::{
-    validate_transfer_idle_timeout, PCloudApiClient, PCloudMetadata,
+    validate_list_folder_json_limit, validate_transfer_idle_timeout, PCloudApiClient,
+    PCloudMetadata, DEFAULT_PCLOUD_MAX_LIST_FOLDER_JSON_BYTES,
     DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS,
 };
 use async_trait::async_trait;
@@ -60,6 +61,7 @@ struct PCloudStoredCredentials {
     account_id: String,
     api_base: String,
     transfer_idle_timeout: Duration,
+    max_list_folder_json_bytes: usize,
 }
 
 impl PCloudAdapter {
@@ -132,7 +134,24 @@ impl PCloudAdapter {
         api_base: String,
         transfer_idle_timeout: Duration,
     ) -> Result<Self, &'static str> {
+        Self::new_with_stored_credentials_and_limits(
+            backend_id,
+            account_id,
+            api_base,
+            transfer_idle_timeout,
+            DEFAULT_PCLOUD_MAX_LIST_FOLDER_JSON_BYTES,
+        )
+    }
+
+    pub fn new_with_stored_credentials_and_limits(
+        backend_id: BackendId,
+        account_id: String,
+        api_base: String,
+        transfer_idle_timeout: Duration,
+        max_list_folder_json_bytes: usize,
+    ) -> Result<Self, &'static str> {
         validate_transfer_idle_timeout(transfer_idle_timeout)?;
+        validate_list_folder_json_limit(max_list_folder_json_bytes)?;
         let api_base = PCloudApiClient::canonical_api_base(&api_base)?.to_string();
         Ok(Self {
             api: OnceCell::new(),
@@ -142,6 +161,7 @@ impl PCloudAdapter {
                 account_id,
                 api_base,
                 transfer_idle_timeout,
+                max_list_folder_json_bytes,
             }),
         })
     }
@@ -162,10 +182,11 @@ impl PCloudAdapter {
                 .await
                 .map_err(|error| BackendError::Internal(Box::new(error)))?
                 .map_err(credential_backend_error)?;
-                PCloudApiClient::with_base_url_and_transfer_idle_timeout(
+                PCloudApiClient::with_base_url_and_limits(
                     token.access_token,
                     credentials.api_base.clone(),
                     credentials.transfer_idle_timeout,
+                    credentials.max_list_folder_json_bytes,
                 )
                 .map_err(|message| BackendError::Internal(Box::new(io::Error::other(message))))
             })

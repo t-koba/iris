@@ -4,7 +4,9 @@ use serde::Deserialize;
 use std::time::Duration;
 
 pub const DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS: u64 = 30;
-/// Default buffered pCloud JSON response cap, matching the other provider clients.
+/// Default buffered pCloud list-folder response cap (16 MiB).
+pub const DEFAULT_PCLOUD_MAX_LIST_FOLDER_JSON_BYTES: usize = 16 * 1024 * 1024;
+/// Default buffered pCloud response cap for APIs other than listfolder (4 MiB).
 const DEFAULT_MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT: Duration =
     Duration::from_secs(DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS);
@@ -45,6 +47,7 @@ pub struct PCloudApiClient {
     pub(super) api_timeout: Duration,
     pub(super) transfer_idle_timeout: Duration,
     max_json_bytes: usize,
+    pub(super) max_list_folder_json_bytes: usize,
 }
 
 const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -52,6 +55,13 @@ const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) fn validate_transfer_idle_timeout(timeout: Duration) -> Result<(), &'static str> {
     if timeout.is_zero() || tokio::time::Instant::now().checked_add(timeout).is_none() {
         return Err("pCloud transfer idle timeout must be positive and representable");
+    }
+    Ok(())
+}
+
+pub(super) fn validate_list_folder_json_limit(limit: usize) -> Result<(), &'static str> {
+    if limit == 0 {
+        return Err("pCloud list-folder JSON response limit must be positive");
     }
     Ok(())
 }
@@ -81,6 +91,7 @@ impl PCloudApiClient {
             api_base,
             API_REQUEST_TIMEOUT,
             DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT,
+            DEFAULT_PCLOUD_MAX_LIST_FOLDER_JSON_BYTES,
         )
     }
 
@@ -89,6 +100,7 @@ impl PCloudApiClient {
         api_base: String,
         api_timeout: Duration,
         transfer_idle_timeout: Duration,
+        max_list_folder_json_bytes: usize,
     ) -> Self {
         crate::ensure_tls_crypto_provider();
         Self {
@@ -99,6 +111,7 @@ impl PCloudApiClient {
             api_timeout,
             transfer_idle_timeout,
             max_json_bytes: DEFAULT_MAX_JSON_BYTES,
+            max_list_folder_json_bytes,
         }
     }
 
@@ -121,13 +134,29 @@ impl PCloudApiClient {
         api_base: String,
         transfer_idle_timeout: Duration,
     ) -> Result<Self, &'static str> {
+        Self::with_base_url_and_limits(
+            access_token,
+            api_base,
+            transfer_idle_timeout,
+            DEFAULT_PCLOUD_MAX_LIST_FOLDER_JSON_BYTES,
+        )
+    }
+
+    pub(super) fn with_base_url_and_limits(
+        access_token: String,
+        api_base: String,
+        transfer_idle_timeout: Duration,
+        max_list_folder_json_bytes: usize,
+    ) -> Result<Self, &'static str> {
         validate_transfer_idle_timeout(transfer_idle_timeout)?;
+        validate_list_folder_json_limit(max_list_folder_json_bytes)?;
         let api_base = Self::canonical_api_base(&api_base)?.to_string();
         Ok(Self::build_with_timeouts(
             access_token,
             api_base,
             API_REQUEST_TIMEOUT,
             transfer_idle_timeout,
+            max_list_folder_json_bytes,
         ))
     }
 
@@ -143,7 +172,13 @@ impl PCloudApiClient {
         api_timeout: Duration,
         transfer_idle_timeout: Duration,
     ) -> Self {
-        Self::build_with_timeouts(access_token, api_base, api_timeout, transfer_idle_timeout)
+        Self::build_with_timeouts(
+            access_token,
+            api_base,
+            api_timeout,
+            transfer_idle_timeout,
+            DEFAULT_PCLOUD_MAX_LIST_FOLDER_JSON_BYTES,
+        )
     }
 
     pub(super) fn transfer_http_client(&self) -> Client {
@@ -166,6 +201,17 @@ mod tests {
             )
             .is_err());
         }
+    }
+
+    #[test]
+    fn list_folder_limit_rejects_zero() {
+        assert!(PCloudApiClient::with_base_url_and_limits(
+            "synthetic-token".into(),
+            "https://api.pcloud.com".into(),
+            Duration::from_secs(1),
+            0,
+        )
+        .is_err());
     }
 
     #[test]

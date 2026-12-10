@@ -523,6 +523,7 @@ impl AppRuntime {
                 account_id: account_id.clone(),
                 api_base,
                 transfer_idle_timeout_secs: DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS,
+                max_list_folder_json_bytes: DEFAULT_PCLOUD_MAX_LIST_FOLDER_JSON_BYTES,
             })?;
             save_token(&backend_id.0, &account_id)?;
             runtime.publish_cloud_accounts(pending)?;
@@ -714,13 +715,15 @@ impl AppRuntime {
                 account_id,
                 api_base,
                 transfer_idle_timeout_secs,
+                max_list_folder_json_bytes,
             } => {
                 let backend_id = BackendId(backend_id);
-                let adapter = PCloudAdapter::new_with_stored_credentials_and_transfer_idle_timeout(
+                let adapter = PCloudAdapter::new_with_stored_credentials_and_limits(
                     backend_id.clone(),
                     account_id,
                     api_base,
                     StdDuration::from_secs(transfer_idle_timeout_secs),
+                    max_list_folder_json_bytes,
                 )
                 .map_err(str::to_owned)?;
                 Ok(vec![self.register_pcloud_backend(
@@ -1894,6 +1897,7 @@ mod tests {
                     account_id: "two".into(),
                     api_base: "https://api.pcloud.com".into(),
                     transfer_idle_timeout_secs: DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS,
+                    max_list_folder_json_bytes: DEFAULT_PCLOUD_MAX_LIST_FOLDER_JSON_BYTES,
                 },
             ],
         );
@@ -2076,6 +2080,7 @@ mod tests {
                         account_id: "two".into(),
                         api_base: "https://api.pcloud.com".into(),
                         transfer_idle_timeout_secs: DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS,
+                        max_list_folder_json_bytes: DEFAULT_PCLOUD_MAX_LIST_FOLDER_JSON_BYTES,
                     },
                 ],
             );
@@ -2150,6 +2155,7 @@ mod tests {
                 account_id: "one".into(),
                 api_base: api_base.into(),
                 transfer_idle_timeout_secs: DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS,
+                max_list_folder_json_bytes: DEFAULT_PCLOUD_MAX_LIST_FOLDER_JSON_BYTES,
             }],
         );
         let original = std::fs::read(&runtime.cloud_accounts_path).unwrap();

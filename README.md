@@ -141,6 +141,12 @@ cargo build --release -p iris-ui-shell --no-default-features --features minimal
 キャッシュ索引と中断中のジョブは作り直します。
 設定とタブはウィンドウを閉じるときにも保存します。
 
+pCloud はフォルダーの全項目を 1 回の応答で返します。`connections.json` の pCloud アカウントごとに
+有限の `max_list_folder_json_bytes`（既定値 `16777216` バイト、16 MiB）を設定できます。
+非常に大きなフォルダーが上限を超える場合は Iris を終了してから正のバイト数を増やしてください。
+上限を大きくするとメモリ使用量も増える可能性があります。アップロード応答を含むその他の pCloud
+JSON 応答の上限は 4 MiB のままです。旧形式で項目がない接続設定には 16 MiB を使います。
+
 ### PDF 本文検索の上限
 
 アプリを閉じてから `settings.json` の `pdf_text_search` を編集できます。

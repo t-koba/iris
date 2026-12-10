@@ -41,7 +41,8 @@ use iris_backends::localfs::adapter::LocalFsAdapter;
 use iris_backends::localfs::stable_id::get_stable_id as get_local_stable_id;
 use iris_backends::pcloud::adapter::PCloudAdapter;
 use iris_backends::pcloud::api_client::{
-    PCloudApiClient, DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS,
+    PCloudApiClient, DEFAULT_PCLOUD_MAX_LIST_FOLDER_JSON_BYTES,
+    DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS,
 };
 use iris_backends::registry::BackendRegistry;
 use iris_backends::s3::adapter::{
@@ -300,11 +301,17 @@ enum CloudAccountConfig {
         api_base: String,
         #[serde(default = "default_pcloud_transfer_idle_timeout_secs")]
         transfer_idle_timeout_secs: u64,
+        #[serde(default = "default_pcloud_max_list_folder_json_bytes")]
+        max_list_folder_json_bytes: usize,
     },
 }
 
 fn default_pcloud_transfer_idle_timeout_secs() -> u64 {
     DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS
+}
+
+fn default_pcloud_max_list_folder_json_bytes() -> usize {
+    DEFAULT_PCLOUD_MAX_LIST_FOLDER_JSON_BYTES
 }
 
 #[derive(Clone, Debug)]
@@ -1159,7 +1166,10 @@ mod move_cancellation_tests {
 
 #[cfg(test)]
 mod cloud_config_tests {
-    use super::{CloudAccountConfig, DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS};
+    use super::{
+        CloudAccountConfig, DEFAULT_PCLOUD_MAX_LIST_FOLDER_JSON_BYTES,
+        DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS,
+    };
 
     #[test]
     fn pcloud_idle_timeout_has_a_safe_legacy_default_and_round_trips() {
@@ -1172,16 +1182,19 @@ mod cloud_config_tests {
             config,
             CloudAccountConfig::PCloud {
                 transfer_idle_timeout_secs: DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS,
+                max_list_folder_json_bytes: DEFAULT_PCLOUD_MAX_LIST_FOLDER_JSON_BYTES,
                 ..
             }
         ));
 
         saved["transfer_idle_timeout_secs"] = 7.into();
+        saved["max_list_folder_json_bytes"] = 8_388_608usize.into();
         let config: CloudAccountConfig = serde_json::from_value(saved.clone()).unwrap();
         assert!(matches!(
             config,
             CloudAccountConfig::PCloud {
                 transfer_idle_timeout_secs: 7,
+                max_list_folder_json_bytes: 8_388_608,
                 ..
             }
         ));
@@ -1191,6 +1204,7 @@ mod cloud_config_tests {
             round_trip,
             CloudAccountConfig::PCloud {
                 transfer_idle_timeout_secs: 7,
+                max_list_folder_json_bytes: 8_388_608,
                 ..
             }
         ));

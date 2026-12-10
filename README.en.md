@@ -194,6 +194,12 @@ Settings files are renamed with a `.corrupt-<time>` suffix, Iris starts with def
 notice, and the cache index and interrupted jobs are rebuilt. Settings and tabs are also saved when
 a window closes.
 
+pCloud returns a folder's full entry list in one response. Each pCloud account in `connections.json`
+has a finite `max_list_folder_json_bytes` limit (default `16777216`, 16 MiB). If an unusually large
+folder exceeds it, close Iris and raise the positive byte value for that account; larger limits can
+increase memory use. Other pCloud JSON responses, including upload responses, remain limited to 4 MiB.
+Older connection entries use the 16 MiB default.
+
 ### PDF text-search limits
 
 You can edit `pdf_text_search` in `settings.json` after closing Iris. Omitted values use these defaults, and
