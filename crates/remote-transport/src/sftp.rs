@@ -1475,13 +1475,10 @@ fn upload_directory_tree<'a>(
 
 /// Validate a server-supplied directory entry as a single safe local path component.
 ///
-/// SFTP listings are untrusted: parent components and path separators can
-/// escape the download root. Windows drive-prefixed names can replace the base,
-/// while ADS syntax can redirect a write to an alternate stream. Reject those
-/// spellings regardless of host, then use the host path parser as a
-/// backstop so rooted, prefixed, or multi-component names fail closed. The
-/// colon reject makes Windows drive/ADS names impossible even when this check
-/// runs on Unix, where the host parser would otherwise accept them.
+/// SFTP listings are untrusted: parent components and `/` can escape the
+/// download root on every supported host. Windows additionally treats `\` as
+/// a separator and `:` as drive/alternate-stream syntax; reject those only
+/// under Windows semantics so valid Unix filenames retain their full range.
 ///
 /// Names containing U+FFFD are rejected on every host: `russh-sftp` decodes
 /// filename bytes with lossy UTF-8, so invalid bytes and a literal U+FFFD are
@@ -1494,9 +1491,8 @@ fn validate_download_entry_name(name: &str) -> Result<(), String> {
     validate_download_entry_name_on(name, cfg!(windows))
 }
 
-/// Test hook for [`validate_download_entry_name`]: `windows` stands in for
-/// `cfg!(windows)` so tests can exercise the Windows trailing dot/space rule
-/// on any host.
+/// Test hook for [`validate_download_entry_name`]: `windows` selects the
+/// destination platform's path semantics so both rules can be tested on any host.
 fn validate_download_entry_name_on(name: &str, windows: bool) -> Result<(), String> {
     if name.is_empty() {
         return Err("entry name is empty".to_string());
@@ -1510,15 +1506,15 @@ fn validate_download_entry_name_on(name: &str, windows: bool) -> Result<(), Stri
     if name.contains('\u{FFFD}') {
         return Err("entry name contains an unsupported U+FFFD character".to_string());
     }
-    // `/` separates SFTP/Unix paths and `\` separates Windows paths; reject
-    // both on every host so a listing cannot smuggle a separator across.
-    if name.contains('/') || name.contains('\\') {
-        return Err("entry name contains a path separator".to_string());
+    if name.contains('/') {
+        return Err("entry name contains the SFTP path separator".to_string());
     }
-    // `:` introduces Windows drive (`C:...`), drive-relative, and ADS
-    // (`file:stream`) syntax. Reject it even on Unix so those names fail
-    // closed before host path parsing.
-    if name.contains(':') {
+    if windows && name.contains('\\') {
+        return Err("entry name contains a Windows path separator".to_string());
+    }
+    // Windows drive and alternate data stream syntax is meaningful only on
+    // Windows; Unix treats colon and backslash as ordinary filename characters.
+    if windows && name.contains(':') {
         return Err("entry name contains a Windows drive/ADS separator".to_string());
     }
     // Win32 trims trailing dots/spaces, so `".. "`, `". "` or `"..."` would
@@ -1527,15 +1523,10 @@ fn validate_download_entry_name_on(name: &str, windows: bool) -> Result<(), Stri
     if windows && (name.ends_with('.') || name.ends_with(' ')) {
         return Err("entry name has a trailing dot/space reserved on Windows".to_string());
     }
-    let path = Path::new(name);
-    if path.is_absolute() {
-        return Err("entry name is rooted".to_string());
-    }
-    let mut components = path.components();
-    match (components.next(), components.next()) {
-        (Some(std::path::Component::Normal(_)), None) => Ok(()),
-        _ => Err("entry name is not a single normal path component".to_string()),
-    }
+    // Once the host's separators and rooted spellings have been rejected,
+    // every remaining nonempty name is one normal component. Avoid the host
+    // parser here so the test hook can faithfully model Unix names on Windows.
+    Ok(())
 }
 
 fn download_directory_tree<'a>(
@@ -3653,9 +3644,24 @@ mod tests {
                 "must reject Unix-style traversal {invalid:?}"
             );
         }
-        // Windows backslash, drive/prefix, and ADS spellings fail closed even
-        // when this test runs on Unix.
-        for invalid in [
+        // Colon and backslash are ordinary Unix filename characters, but
+        // Windows treats them as drive/ADS syntax or path separators.
+        for valid_unix in ["holiday:2024.jpg", "back\\cover.jpg"] {
+            assert!(
+                validate_download_entry_name_on(valid_unix, false).is_ok(),
+                "must preserve Unix component {valid_unix:?}"
+            );
+            assert!(
+                validate_download_entry_name_on(valid_unix, true).is_err(),
+                "must reject Windows component {valid_unix:?}"
+            );
+            assert_eq!(
+                validate_download_entry_name(valid_unix).is_err(),
+                cfg!(windows),
+                "host semantics for {valid_unix:?}"
+            );
+        }
+        for invalid_windows in [
             "..\\outside",
             "nested\\escape",
             "\\server\\share",
@@ -3665,8 +3671,8 @@ mod tests {
             "file:stream",
         ] {
             assert!(
-                validate_download_entry_name(invalid).is_err(),
-                "must reject Windows-style name {invalid:?}"
+                validate_download_entry_name_on(invalid_windows, true).is_err(),
+                "must reject Windows-style name {invalid_windows:?}"
             );
         }
         // Replacement characters are ambiguous after russh-sftp lossy decoding,
@@ -3705,13 +3711,48 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn download_directory_tree_preserves_unix_filename_punctuation() {
+        let server = MemorySftpServer::default();
+        let entries = [
+            ("holiday:2024.jpg", b"colon name".as_slice()),
+            ("back\\cover.jpg", b"backslash name".as_slice()),
+        ];
+        {
+            let mut files = server.files.lock().await;
+            for (name, contents) in entries {
+                files.insert(format!("/tree/{name}"), contents.to_vec());
+            }
+        }
+        let (session, server) = memory_sftp_with_server(server).await;
+        let control = memory_control_session(&server).await;
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("destination");
+        download_directory_tree(&control, Arc::clone(&session), 1, "/tree", &destination)
+            .await
+            .expect("safe Unix filename punctuation must download");
+        for (name, expected) in entries {
+            assert_eq!(
+                tokio::fs::read(destination.join(name)).await.unwrap(),
+                expected,
+                "downloaded Unix entry {name:?}"
+            );
+        }
+        control.close().await.unwrap();
+        session.close_session().unwrap();
+    }
+
     #[tokio::test]
     async fn download_directory_tree_rejects_malicious_listing_without_touching_outside() {
-        // Each malicious listing name must fail the transfer before any local
-        // directory creation or file download for that entry. The Unix case
-        // would escape via `Path::join` to a sibling; the Windows cases must
-        // fail closed even on Unix and never materialize inside the target.
-        for malicious in ["../outside", "..\\outside", "C:evil"] {
+        // A Unix traversal name must fail before any local write. Windows-only
+        // separators and drive syntax are included on Windows; the validator's
+        // platform-semantics unit test covers them on every host.
+        let mut malicious_names = vec!["../outside"];
+        if cfg!(windows) {
+            malicious_names.extend(["..\\outside", "C:evil"]);
+        }
+        for malicious in malicious_names {
             let server = MemorySftpServer::default();
             server
                 .files
@@ -3747,16 +3788,16 @@ mod tests {
                 b"sentinel",
                 "sibling/outside file must be untouched for {malicious:?}"
             );
-            // `destination.join("../outside")` lexically points at the sentinel
-            // itself, so its existence is expected; the content check above is
-            // the containment proof there. Windows spellings stay inside the
-            // target on Unix and must never materialize.
-            if !malicious.contains('/') {
-                assert!(
-                    !destination.join(malicious).exists(),
-                    "malicious name must not materialize for {malicious:?}"
-                );
-            }
+            let child_names = std::fs::read_dir(&destination)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>();
+            assert!(
+                !child_names
+                    .iter()
+                    .any(|name| name.to_string_lossy() == malicious),
+                "malicious name must not materialize under the destination: {malicious:?}"
+            );
             control.close().await.unwrap();
             session.close_session().unwrap();
         }
