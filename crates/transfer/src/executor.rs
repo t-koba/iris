@@ -936,6 +936,7 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use iris_backends::localfs::adapter::LocalFsAdapter;
+    use iris_core_domain::backend_adapter::{PinnedMoveChecksumEvidence, PinnedObjectChecksum};
     use iris_core_domain::types::capability::CapabilitySet;
     use iris_core_domain::types::error::{BackendError, NetworkErrorDetail};
     use iris_core_domain::types::metadata::{MetadataLevel, MetadataResult};
@@ -1767,7 +1768,7 @@ mod tests {
         multipart_interrupted: tokio::sync::Notify,
         corrupt_writes: bool,
         verification_read_gate: Option<Arc<VerificationReadGate>>,
-        pinned_proof: Mutex<Option<[u8; 32]>>,
+        pinned_proof: Mutex<Option<PinnedMoveChecksumEvidence>>,
         pinned_proof_error: AtomicU32,
         copy_pinned_calls: AtomicU32,
         copy_calls: AtomicU32,
@@ -2474,11 +2475,11 @@ mod tests {
             }))
         }
 
-        async fn verify_pinned_move_checksum(
+        async fn pinned_move_checksum_evidence(
             &self,
             src: &ObjectRef,
             dst: &ObjectRef,
-        ) -> Result<Option<[u8; 32]>, BackendError> {
+        ) -> Result<Option<PinnedMoveChecksumEvidence>, BackendError> {
             self.checksum_calls.fetch_add(1, Ordering::Relaxed);
             if !self.versioned {
                 return Ok(None);
@@ -5545,12 +5546,12 @@ mod tests {
                     .copy_pinned_move(src, dst, options, control)
                     .await
             }
-            async fn verify_pinned_move_checksum(
+            async fn pinned_move_checksum_evidence(
                 &self,
                 src: &ObjectRef,
                 dst: &ObjectRef,
-            ) -> Result<Option<[u8; 32]>, BackendError> {
-                self.inner.verify_pinned_move_checksum(src, dst).await
+            ) -> Result<Option<PinnedMoveChecksumEvidence>, BackendError> {
+                self.inner.pinned_move_checksum_evidence(src, dst).await
             }
             async fn move_object(
                 &self,
@@ -5680,7 +5681,16 @@ mod tests {
     async fn server_move_pinned_checksum_proof_skips_body_reads() {
         let mut backend = MockBackend::new("versioned", false);
         backend.versioned = true;
-        *backend.pinned_proof.lock().unwrap() = Some([7u8; 32]);
+        *backend.pinned_proof.lock().unwrap() = Some(PinnedMoveChecksumEvidence {
+            source: Some(PinnedObjectChecksum {
+                sha256: [7u8; 32],
+                size: b"pinned bytes".len() as u64,
+            }),
+            destination: Some(PinnedObjectChecksum {
+                sha256: [7u8; 32],
+                size: b"pinned bytes".len() as u64,
+            }),
+        });
         let original = b"pinned bytes".to_vec();
         backend.put("a.bin", &original);
         let src = make_ref("versioned", "a.bin");
@@ -5778,6 +5788,126 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn server_move_one_sided_source_proof_hashes_only_destination() {
+        use sha2::{Digest, Sha256};
+        let mut backend = MockBackend::new("versioned", false);
+        backend.versioned = true;
+        let original = b"pinned bytes".to_vec();
+        let digest: [u8; 32] = Sha256::digest(&original).into();
+        // Source-only evidence: the verifier must hash exactly the opposite
+        // exact ref (destination) and compare digest plus streamed length.
+        *backend.pinned_proof.lock().unwrap() = Some(PinnedMoveChecksumEvidence {
+            source: Some(PinnedObjectChecksum {
+                sha256: digest,
+                size: original.len() as u64,
+            }),
+            destination: None,
+        });
+        backend.put("a.bin", &original);
+        let src = make_ref("versioned", "a.bin");
+        let mut dst = make_ref("versioned", "b.bin");
+        dst.key.stable_id = StableId("b.bin".into());
+        let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+        move_via_copy_with_verify_and_control(
+            &backend,
+            &src,
+            &backend,
+            &dst,
+            &tx,
+            MoveCopyOptions {
+                server_side: true,
+                ..MoveCopyOptions::default()
+            },
+        )
+        .await
+        .expect("one-sided proof must verify");
+        assert_eq!(backend.copy_pinned_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(backend.copy_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(backend.checksum_calls.load(Ordering::Relaxed), 1);
+        // Exactly one stream read (destination); the source stream is skipped.
+        assert_eq!(backend.read_ranges().len(), 1);
+        assert!(backend.removed_revision.lock().unwrap().is_some());
+        assert_eq!(backend.pin_release_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn server_move_one_sided_mismatch_and_read_error_keep_source() {
+        use sha2::{Digest, Sha256};
+        // Digest mismatch on the single probed side fails before deletion.
+        let mut backend = MockBackend::new("versioned", false);
+        backend.versioned = true;
+        let original = b"pinned bytes".to_vec();
+        *backend.pinned_proof.lock().unwrap() = Some(PinnedMoveChecksumEvidence {
+            source: Some(PinnedObjectChecksum {
+                sha256: [9u8; 32],
+                size: original.len() as u64,
+            }),
+            destination: None,
+        });
+        backend.put("a.bin", &original);
+        let src = make_ref("versioned", "a.bin");
+        let mut dst = make_ref("versioned", "b.bin");
+        dst.key.stable_id = StableId("b.bin".into());
+        let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+        let result = move_via_copy_with_verify_and_control(
+            &backend,
+            &src,
+            &backend,
+            &dst,
+            &tx,
+            MoveCopyOptions {
+                server_side: true,
+                ..MoveCopyOptions::default()
+            },
+        )
+        .await;
+        assert!(result.is_err(), "one-sided mismatch must fail verification");
+        assert_eq!(backend.read_ranges().len(), 1);
+        assert!(backend.removed_revision.lock().unwrap().is_none());
+        assert!(backend.deleted_paths().is_empty());
+        assert_eq!(backend.pin_release_calls.load(Ordering::Relaxed), 1);
+
+        // A read failure while hashing the opposite side also fails closed
+        // before deletion.
+        let mut backend = MockBackend::new("versioned", false);
+        backend.versioned = true;
+        let digest: [u8; 32] = Sha256::digest(&original).into();
+        *backend.pinned_proof.lock().unwrap() = Some(PinnedMoveChecksumEvidence {
+            source: Some(PinnedObjectChecksum {
+                sha256: digest,
+                size: original.len() as u64,
+            }),
+            destination: None,
+        });
+        backend.put("a.bin", &original);
+        backend.fail_next_reads(1);
+        let src = make_ref("versioned", "a.bin");
+        let mut dst = make_ref("versioned", "b.bin");
+        dst.key.stable_id = StableId("b.bin".into());
+        let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+        let result = move_via_copy_with_verify_and_control(
+            &backend,
+            &src,
+            &backend,
+            &dst,
+            &tx,
+            MoveCopyOptions {
+                server_side: true,
+                ..MoveCopyOptions::default()
+            },
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "one-sided read error must fail verification"
+        );
+        assert_eq!(backend.read_ranges().len(), 1);
+        assert!(backend.removed_revision.lock().unwrap().is_none());
+        assert!(backend.deleted_paths().is_empty());
+        assert_eq!(backend.pin_release_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
     async fn server_move_hook_unhandled_falls_back_to_single_ordinary_copy() {
         // When the hook cannot handle the pinned source the executor must call
         // ordinary copy exactly once and still verify via streaming fallback.
@@ -5815,7 +5945,16 @@ mod tests {
             let mut backend = MockBackend::new("versioned", false);
             backend.versioned = true;
             if with_proof {
-                *backend.pinned_proof.lock().unwrap() = Some([7u8; 32]);
+                *backend.pinned_proof.lock().unwrap() = Some(PinnedMoveChecksumEvidence {
+                    source: Some(PinnedObjectChecksum {
+                        sha256: [7u8; 32],
+                        size: b"pinned bytes".len() as u64,
+                    }),
+                    destination: Some(PinnedObjectChecksum {
+                        sha256: [7u8; 32],
+                        size: b"pinned bytes".len() as u64,
+                    }),
+                });
             }
             backend.put("a.bin", b"pinned bytes");
             let src = make_ref("versioned", "a.bin");
@@ -5893,7 +6032,16 @@ mod tests {
                 let mut backend = MockBackend::new("versioned", false);
                 backend.versioned = true;
                 if with_proof {
-                    *backend.pinned_proof.lock().unwrap() = Some([7u8; 32]);
+                    *backend.pinned_proof.lock().unwrap() = Some(PinnedMoveChecksumEvidence {
+                        source: Some(PinnedObjectChecksum {
+                            sha256: [7u8; 32],
+                            size: b"pinned bytes".len() as u64,
+                        }),
+                        destination: Some(PinnedObjectChecksum {
+                            sha256: [7u8; 32],
+                            size: b"pinned bytes".len() as u64,
+                        }),
+                    });
                 }
                 backend.stale_destination.store(stale, Ordering::Relaxed);
                 backend.put("a.bin", b"pinned bytes");

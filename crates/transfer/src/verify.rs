@@ -1,4 +1,6 @@
-use iris_core_domain::backend_adapter::BackendAdapter;
+use iris_core_domain::backend_adapter::{
+    BackendAdapter, PinnedMoveChecksumEvidence, PinnedObjectChecksum,
+};
 use iris_core_domain::types::error::BackendError;
 use iris_core_domain::types::metadata::MetadataLevel;
 use iris_core_domain::types::object::ObjectRef;
@@ -81,35 +83,66 @@ pub async fn verify_strong(
     )
 }
 
-/// Server-side checksum proof for one exact pinned revision pair on the same backend.
-/// Returns `Some(digest)` only when an adapter proves equality without body reads;
+/// Server-side checksum evidence for one exact pinned revision pair on the same backend.
+/// Returns `Some(evidence)` with validated per-side full-object SHA-256 + size;
 /// `None` falls back to streaming SHA-256. An `Err` fails closed.
 async fn pinned_checksum_proof(
     src_backend: &dyn BackendAdapter,
     src: &ObjectRef,
     dst_backend: &dyn BackendAdapter,
     dst: &ObjectRef,
-) -> Result<Option<[u8; 32]>, BackendError> {
+) -> Result<Option<PinnedMoveChecksumEvidence>, BackendError> {
     if src.key.backend_id != dst.key.backend_id {
         return Ok(None);
     }
-    if let Some(digest) = src_backend.verify_pinned_move_checksum(src, dst).await? {
-        debug!(
-            "VerifyStrong pinned checksum proof for {:?}",
-            dst.display_path
-        );
-        return Ok(Some(digest));
-    }
-    if !std::ptr::eq(src_backend, dst_backend) {
-        if let Some(digest) = dst_backend.verify_pinned_move_checksum(src, dst).await? {
+    if let Some(evidence) = src_backend.pinned_move_checksum_evidence(src, dst).await? {
+        // A degenerate proof with neither side is no proof at all.
+        if evidence.source.is_some() || evidence.destination.is_some() {
             debug!(
-                "VerifyStrong pinned checksum proof for {:?}",
+                "VerifyStrong pinned checksum evidence for {:?}",
                 dst.display_path
             );
-            return Ok(Some(digest));
+            return Ok(Some(evidence));
+        }
+    }
+    if !std::ptr::eq(src_backend, dst_backend) {
+        if let Some(evidence) = dst_backend.pinned_move_checksum_evidence(src, dst).await? {
+            if evidence.source.is_some() || evidence.destination.is_some() {
+                debug!(
+                    "VerifyStrong pinned checksum evidence for {:?}",
+                    dst.display_path
+                );
+                return Ok(Some(evidence));
+            }
         }
     }
     Ok(None)
+}
+
+/// Hash the opposite exact pinned ref and compare it to one-sided metadata proof.
+/// Both the digest and the streamed byte count must match; any read error or
+/// mismatch fails closed so the caller keeps the source.
+async fn verify_against_one_sided_proof(
+    backend: &dyn BackendAdapter,
+    object: &ObjectRef,
+    proof: PinnedObjectChecksum,
+    side: &str,
+) -> Result<Result<[u8; 32], String>, BackendError> {
+    let handle = backend.read(object, None).await?;
+    let (digest, len) = read_sha256_counted(handle.stream)
+        .await
+        .map_err(|error| BackendError::Internal(Box::new(error)))?;
+    if digest != proof.sha256 || len != proof.size {
+        return Ok(Err(format!(
+            "pinned checksum mismatch: {side} proof sha256={:02x?} size={} streamed sha256={:02x?} size={}",
+            proof.sha256, proof.size, digest, len
+        )));
+    }
+    debug!(
+        "VerifyStrong one-sided pinned checksum proof ({side}) for {:?}",
+        object.display_path
+    );
+    Ok(Ok(digest))
 }
 
 async fn verified_sha256(
@@ -118,8 +151,26 @@ async fn verified_sha256(
     dst_backend: &dyn BackendAdapter,
     dst: &ObjectRef,
 ) -> Result<Result<[u8; 32], String>, BackendError> {
-    if let Some(proof) = pinned_checksum_proof(src_backend, src, dst_backend, dst).await? {
-        return Ok(Ok(proof));
+    if let Some(evidence) = pinned_checksum_proof(src_backend, src, dst_backend, dst).await? {
+        match (evidence.source, evidence.destination) {
+            (Some(src_proof), Some(dst_proof)) => {
+                if src_proof == dst_proof {
+                    return Ok(Ok(src_proof.sha256));
+                }
+                return Ok(Err(format!(
+                    "pinned checksum mismatch: src sha256={:02x?} size={} dst sha256={:02x?} size={}",
+                    src_proof.sha256, src_proof.size, dst_proof.sha256, dst_proof.size
+                )));
+            }
+            (Some(src_proof), None) => {
+                return verify_against_one_sided_proof(dst_backend, dst, src_proof, "source").await;
+            }
+            (None, Some(dst_proof)) => {
+                return verify_against_one_sided_proof(src_backend, src, dst_proof, "destination")
+                    .await;
+            }
+            (None, None) => {}
+        }
     }
     let src_hash = read_sha256(src_backend.read(src, None).await?.stream)
         .await
@@ -203,17 +254,29 @@ pub async fn verify_copy(
 }
 
 /// Hash a full stream without buffering the file.
-pub async fn read_sha256(mut reader: impl AsyncRead + Unpin) -> std::io::Result<[u8; 32]> {
+pub async fn read_sha256(reader: impl AsyncRead + Unpin) -> std::io::Result<[u8; 32]> {
+    Ok(read_sha256_counted(reader).await?.0)
+}
+
+/// Hash a full stream while counting streamed bytes, without buffering the file.
+/// The byte count is the exact number of streamed bytes hashed.
+async fn read_sha256_counted(
+    mut reader: impl AsyncRead + Unpin,
+) -> std::io::Result<([u8; 32], u64)> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; VERIFY_HASH_BUFFER_SIZE];
+    let mut len: u64 = 0;
     loop {
         let n = reader.read(&mut buf).await?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
+        len = len
+            .checked_add(n as u64)
+            .ok_or_else(|| std::io::Error::other("streamed byte count overflow"))?;
     }
-    Ok(hasher.finalize().into())
+    Ok((hasher.finalize().into(), len))
 }
 
 #[cfg(test)]
@@ -240,6 +303,34 @@ mod tests {
 
     struct MetadataOnlyBackend {
         metadata: MetadataResult,
+        body: Vec<u8>,
+        checksum_evidence: Option<PinnedMoveChecksumEvidence>,
+        reads: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl MetadataOnlyBackend {
+        fn new(metadata: MetadataResult) -> Self {
+            Self {
+                metadata,
+                body: Vec::new(),
+                checksum_evidence: None,
+                reads: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn with_body(mut self, body: &[u8]) -> Self {
+            self.body = body.to_vec();
+            self
+        }
+
+        fn with_checksum_evidence(mut self, evidence: PinnedMoveChecksumEvidence) -> Self {
+            self.checksum_evidence = Some(evidence);
+            self
+        }
+
+        fn read_paths(&self) -> Vec<String> {
+            self.reads.lock().expect("reads lock").clone()
+        }
     }
 
     #[async_trait]
@@ -265,15 +356,29 @@ mod tests {
 
         async fn read(
             &self,
-            _object: &ObjectRef,
+            object: &ObjectRef,
             _range: Option<ByteRange>,
         ) -> Result<ReadHandle, BackendError> {
-            let reader: Pin<Box<dyn AsyncRead + Send>> = Box::pin(tokio::io::empty());
+            self.reads
+                .lock()
+                .expect("reads lock")
+                .push(object.display_path.clone());
+            let content_length = self.body.len() as u64;
+            let reader: Pin<Box<dyn AsyncRead + Send>> =
+                Box::pin(std::io::Cursor::new(self.body.clone()));
             Ok(ReadHandle {
                 stream: reader,
-                content_length: Some(0),
+                content_length: Some(content_length),
                 content_range: None,
             })
+        }
+
+        async fn pinned_move_checksum_evidence(
+            &self,
+            _src: &ObjectRef,
+            _dst: &ObjectRef,
+        ) -> Result<Option<PinnedMoveChecksumEvidence>, BackendError> {
+            Ok(self.checksum_evidence)
         }
 
         async fn write_object(
@@ -395,12 +500,8 @@ mod tests {
     #[tokio::test]
     async fn verify_light_reports_size_difference_as_mismatch() {
         let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let src_backend = MetadataOnlyBackend {
-            metadata: metadata(123, base, "etag"),
-        };
-        let dst_backend = MetadataOnlyBackend {
-            metadata: metadata(124, base, "etag"),
-        };
+        let src_backend = MetadataOnlyBackend::new(metadata(123, base, "etag"));
+        let dst_backend = MetadataOnlyBackend::new(metadata(124, base, "etag"));
 
         let result = verify_light(&src_backend, &object_ref(), &dst_backend, &object_ref())
             .await
@@ -411,12 +512,8 @@ mod tests {
     #[tokio::test]
     async fn verify_light_etag_difference_is_inconclusive() {
         let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let src_backend = MetadataOnlyBackend {
-            metadata: metadata(123, base, "single-part"),
-        };
-        let dst_backend = MetadataOnlyBackend {
-            metadata: metadata(123, base, "multipart-2"),
-        };
+        let src_backend = MetadataOnlyBackend::new(metadata(123, base, "single-part"));
+        let dst_backend = MetadataOnlyBackend::new(metadata(123, base, "multipart-2"));
 
         let result = verify_light(&src_backend, &object_ref(), &dst_backend, &object_ref())
             .await
@@ -428,12 +525,9 @@ mod tests {
     async fn verify_copy_settles_metadata_differences_by_content_hash() {
         // Destinations such as S3 report the upload time instead of the source mtime.
         let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let src_backend = MetadataOnlyBackend {
-            metadata: metadata(0, base, "etag"),
-        };
-        let dst_backend = MetadataOnlyBackend {
-            metadata: metadata(0, base + Duration::from_secs(3600), "etag"),
-        };
+        let src_backend = MetadataOnlyBackend::new(metadata(0, base, "etag"));
+        let dst_backend =
+            MetadataOnlyBackend::new(metadata(0, base + Duration::from_secs(3600), "etag"));
 
         let verdict = verify_copy(
             &src_backend,
@@ -451,30 +545,26 @@ mod tests {
     #[tokio::test]
     async fn verify_light_detects_mtime_mismatch() {
         let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let src_backend = MetadataOnlyBackend {
-            metadata: MetadataResult {
-                level: MetadataLevel::L1,
-                is_dir: false,
-                is_type_known: true,
-                size: Some(123),
-                mtime: Some(base),
-                ctime: None,
-                content_type: None,
-                etag: Some("etag".to_string()),
-            },
-        };
-        let dst_backend = MetadataOnlyBackend {
-            metadata: MetadataResult {
-                level: MetadataLevel::L1,
-                is_dir: false,
-                is_type_known: true,
-                size: Some(123),
-                mtime: Some(base + Duration::from_secs(1)),
-                ctime: None,
-                content_type: None,
-                etag: Some("etag".to_string()),
-            },
-        };
+        let src_backend = MetadataOnlyBackend::new(MetadataResult {
+            level: MetadataLevel::L1,
+            is_dir: false,
+            is_type_known: true,
+            size: Some(123),
+            mtime: Some(base),
+            ctime: None,
+            content_type: None,
+            etag: Some("etag".to_string()),
+        });
+        let dst_backend = MetadataOnlyBackend::new(MetadataResult {
+            level: MetadataLevel::L1,
+            is_dir: false,
+            is_type_known: true,
+            size: Some(123),
+            mtime: Some(base + Duration::from_secs(1)),
+            ctime: None,
+            content_type: None,
+            etag: Some("etag".to_string()),
+        });
 
         let result = verify_light(&src_backend, &object_ref(), &dst_backend, &object_ref())
             .await
@@ -498,5 +588,74 @@ mod tests {
     #[test]
     fn strong_verify_hash_buffer_is_one_mib() {
         assert_eq!(VERIFY_HASH_BUFFER_SIZE, 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn one_sided_checksum_hashes_only_the_unproven_ref() {
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let bytes = b"same pinned bytes";
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+
+        for source_has_proof in [true, false] {
+            let evidence = PinnedMoveChecksumEvidence {
+                source: source_has_proof.then_some(PinnedObjectChecksum {
+                    sha256: digest,
+                    size: bytes.len() as u64,
+                }),
+                destination: (!source_has_proof).then_some(PinnedObjectChecksum {
+                    sha256: digest,
+                    size: bytes.len() as u64,
+                }),
+            };
+            let source_backend = MetadataOnlyBackend::new(metadata(17, base, "etag"))
+                .with_body(bytes)
+                .with_checksum_evidence(evidence);
+            let destination_backend =
+                MetadataOnlyBackend::new(metadata(17, base, "etag")).with_body(bytes);
+            let mut src = object_ref();
+            src.display_path = "source".to_string();
+            let mut dst = object_ref();
+            dst.display_path = "destination".to_string();
+
+            assert!(matches!(
+                verify_strong(&source_backend, &src, &destination_backend, &dst).await,
+                Ok(VerifyResult::Match)
+            ));
+            if source_has_proof {
+                assert!(source_backend.read_paths().is_empty());
+                assert_eq!(destination_backend.read_paths(), ["destination"]);
+            } else {
+                assert_eq!(source_backend.read_paths(), ["source"]);
+                assert!(destination_backend.read_paths().is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn one_sided_checksum_requires_matching_streamed_size() {
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let bytes = b"pinned bytes";
+        let evidence = PinnedMoveChecksumEvidence {
+            source: Some(PinnedObjectChecksum {
+                sha256: Sha256::digest(bytes).into(),
+                size: bytes.len() as u64 + 1,
+            }),
+            destination: None,
+        };
+        let source_backend =
+            MetadataOnlyBackend::new(metadata(12, base, "etag")).with_checksum_evidence(evidence);
+        let destination_backend =
+            MetadataOnlyBackend::new(metadata(12, base, "etag")).with_body(bytes);
+        let mut src = object_ref();
+        src.display_path = "source".to_string();
+        let mut dst = object_ref();
+        dst.display_path = "destination".to_string();
+
+        assert!(matches!(
+            verify_strong(&source_backend, &src, &destination_backend, &dst).await,
+            Ok(VerifyResult::Mismatch { reason }) if reason.contains("pinned checksum mismatch")
+        ));
+        assert!(source_backend.read_paths().is_empty());
+        assert_eq!(destination_backend.read_paths(), ["destination"]);
     }
 }

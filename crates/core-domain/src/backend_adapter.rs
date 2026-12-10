@@ -59,6 +59,29 @@ pub trait RangeWriteSession: Send + Sync {
     async fn complete(self: Box<Self>) -> Result<(), BackendError>;
 }
 
+/// Full-object SHA-256 plus exact byte length for one pinned revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinnedObjectChecksum {
+    /// Raw 32-byte SHA-256 of the full object for the exact pinned revision.
+    pub sha256: [u8; 32],
+    /// Exact byte length observed alongside the checksum for that revision.
+    pub size: u64,
+}
+
+/// Minimal public checksum evidence for an exact pinned source/destination pair.
+///
+/// Each present side was validated against its exact revision identity
+/// (version binding) and is not a delete marker. `None` on a side means that
+/// side offered no usable full-object checksum; `None` for the whole proof
+/// means no evidence is available and the caller must stream both sides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PinnedMoveChecksumEvidence {
+    /// Validated full-object checksum for the exact source ref, if usable.
+    pub source: Option<PinnedObjectChecksum>,
+    /// Validated full-object checksum for the exact destination ref, if usable.
+    pub destination: Option<PinnedObjectChecksum>,
+}
+
 /// Cooperative cancellation for a copy that can stop between backend requests.
 pub trait CopyControl: Sync {
     /// Returns the caller's cancellation error if cancellation has been requested.
@@ -343,17 +366,22 @@ pub trait BackendAdapter: Send + Sync + std::any::Any {
         Ok(None)
     }
 
-    /// Checksum proof for an exact pinned source/destination pair. `Some(digest)`
-    /// proves the two pinned revisions hold identical bytes; `None` means no
-    /// proof is available and the caller must fall back to streaming SHA-256.
-    /// An `Err` fails verification fail-closed (definite digest/length mismatch
-    /// or an exact-version response mismatch) so the source is never deleted.
+    /// Checksum proof for an exact pinned source/destination pair. `None`
+    /// means no proof is available and the caller must fall back to streaming
+    /// SHA-256. `Some(evidence)` carries validated per-side evidence for the
+    /// exact source and destination refs; each present side holds the
+    /// full-object SHA-256 and byte length observed for that exact revision.
+    /// A two-sided proof with equal digests and sizes proves equality without
+    /// body reads; a one-sided proof lets the caller hash only the opposite
+    /// exact ref and compare both digest and streamed length. An `Err` fails
+    /// verification fail-closed (definite two-sided digest/length mismatch or
+    /// an exact-version response mismatch) so the source is never deleted.
     /// The default offers no proof; existing backends are unchanged.
-    async fn verify_pinned_move_checksum(
+    async fn pinned_move_checksum_evidence(
         &self,
         _src: &ObjectRef,
         _dst: &ObjectRef,
-    ) -> Result<Option<[u8; 32]>, BackendError> {
+    ) -> Result<Option<PinnedMoveChecksumEvidence>, BackendError> {
         Ok(None)
     }
 

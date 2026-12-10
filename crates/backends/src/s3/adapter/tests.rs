@@ -2952,10 +2952,25 @@ async fn pinned_copy_captures_destination_version_and_proves_full_object_sha256(
     adapter.stat(&dst).await.unwrap();
 
     let proof = adapter
-        .verify_pinned_move_checksum(&src, &dst)
+        .pinned_move_checksum_evidence(&src, &dst)
         .await
         .unwrap();
-    assert_eq!(proof, Some(expected_abc_digest()));
+    let digest = expected_abc_digest();
+    assert_eq!(
+        proof,
+        Some(
+            iris_core_domain::backend_adapter::PinnedMoveChecksumEvidence {
+                source: Some(iris_core_domain::backend_adapter::PinnedObjectChecksum {
+                    sha256: digest,
+                    size: 3,
+                }),
+                destination: Some(iris_core_domain::backend_adapter::PinnedObjectChecksum {
+                    sha256: digest,
+                    size: 3,
+                }),
+            }
+        )
+    );
 
     let requests = http.requests.lock().unwrap().clone();
     // Pin HEAD, destination preflight, copy-probe HEAD, CopyObject, versioned
@@ -2990,32 +3005,25 @@ async fn pinned_copy_captures_destination_version_and_proves_full_object_sha256(
 }
 
 #[tokio::test]
-async fn pinned_checksum_composite_or_missing_falls_back_to_streaming() {
-    for (name, src_checksum, dst_checksum) in [
-        (
-            "composite",
-            format!(
-                "<Checksum><ChecksumSHA256>{ABC_SHA256_B64}</ChecksumSHA256>\
-                 <ChecksumType>COMPOSITE</ChecksumType></Checksum>"
-            ),
-            full_object_checksum_xml(ABC_SHA256_B64),
-        ),
-        (
-            "missing source checksum",
-            String::new(),
-            full_object_checksum_xml(ABC_SHA256_B64),
-        ),
-        (
-            "missing destination checksum",
-            full_object_checksum_xml(ABC_SHA256_B64),
-            String::new(),
-        ),
-        (
-            "malformed base64",
-            "<Checksum><ChecksumSHA256>!!!</ChecksumSHA256>\
+async fn pinned_checksum_composite_or_missing_on_both_sides_falls_back_to_streaming() {
+    // No usable full-object checksum on either side means no evidence: the
+    // caller must fall back to two-stream SHA-256. One-sided cases are covered
+    // by `pinned_checksum_one_sided_evidence_for_source_only_and_destination_only`.
+    let composite = format!(
+        "<Checksum><ChecksumSHA256>{ABC_SHA256_B64}</ChecksumSHA256>\
+         <ChecksumType>COMPOSITE</ChecksumType></Checksum>"
+    );
+    let malformed = "<Checksum><ChecksumSHA256>!!!</ChecksumSHA256>\
              <ChecksumType>FULL_OBJECT</ChecksumType></Checksum>"
-                .to_string(),
-            full_object_checksum_xml(ABC_SHA256_B64),
+        .to_string();
+    for (name, src_checksum, dst_checksum) in [
+        ("composite both", composite.clone(), composite.clone()),
+        ("missing both", String::new(), String::new()),
+        ("malformed both", malformed.clone(), malformed.clone()),
+        (
+            "composite source and missing destination",
+            composite.clone(),
+            String::new(),
         ),
     ] {
         let (mut adapter, http) = adapter(vec![
@@ -3044,10 +3052,256 @@ async fn pinned_checksum_composite_or_missing_falls_back_to_streaming() {
             .unwrap()
             .expect("pinned copy is handled");
         let proof = adapter
-            .verify_pinned_move_checksum(&src, &dst)
+            .pinned_move_checksum_evidence(&src, &dst)
             .await
             .unwrap();
         assert_eq!(proof, None, "{name} must fall back to streaming SHA-256");
+        assert!(http.responses.lock().unwrap().is_empty(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn pinned_checksum_one_sided_evidence_for_source_only_and_destination_only() {
+    use iris_core_domain::backend_adapter::{PinnedMoveChecksumEvidence, PinnedObjectChecksum};
+    let valid = full_object_checksum_xml(ABC_SHA256_B64);
+    let composite = format!(
+        "<Checksum><ChecksumSHA256>{ABC_SHA256_B64}</ChecksumSHA256>\
+         <ChecksumType>COMPOSITE</ChecksumType></Checksum>"
+    );
+    let malformed = "<Checksum><ChecksumSHA256>!!!</ChecksumSHA256>\
+             <ChecksumType>FULL_OBJECT</ChecksumType></Checksum>"
+        .to_string();
+    let digest = expected_abc_digest();
+    // (name, src_checksum, dst_checksum, expect_source, expect_destination)
+    let cases: Vec<(String, String, String, bool, bool)> = vec![
+        (
+            "source-only missing destination".to_string(),
+            valid.clone(),
+            String::new(),
+            true,
+            false,
+        ),
+        (
+            "source-only composite destination".to_string(),
+            valid.clone(),
+            composite.clone(),
+            true,
+            false,
+        ),
+        (
+            "source-only malformed destination".to_string(),
+            valid.clone(),
+            malformed.clone(),
+            true,
+            false,
+        ),
+        (
+            "destination-only missing source".to_string(),
+            String::new(),
+            valid.clone(),
+            false,
+            true,
+        ),
+        (
+            "destination-only composite source".to_string(),
+            composite.clone(),
+            valid.clone(),
+            false,
+            true,
+        ),
+        (
+            "destination-only malformed source".to_string(),
+            malformed.clone(),
+            valid.clone(),
+            false,
+            true,
+        ),
+    ];
+    for (name, src_checksum, dst_checksum, expect_source, expect_destination) in cases {
+        let (mut adapter, http) = adapter(vec![
+            sized_head(Some(FAST_SRC_VERSION), 3),
+            response(404, ""),
+            sized_head(Some(FAST_SRC_VERSION), 3),
+            pinned_copy_result(FAST_SRC_VERSION, FAST_DST_VERSION),
+            attributes_response(FAST_SRC_VERSION, &src_checksum, 3),
+            attributes_response(FAST_DST_VERSION, &dst_checksum, 3),
+        ]);
+        adapter.config.endpoint_url = None;
+        let src = adapter
+            .pin_move_source(&object("source.txt"))
+            .await
+            .unwrap();
+        let dst = adapter
+            .copy_pinned_move(
+                &src,
+                &object("target.txt"),
+                CopyOptions {
+                    on_conflict: ConflictResolution::Fail,
+                },
+                None,
+            )
+            .await
+            .unwrap()
+            .expect("pinned copy is handled");
+        let proof = adapter
+            .pinned_move_checksum_evidence(&src, &dst)
+            .await
+            .unwrap();
+        let expected = Some(PinnedMoveChecksumEvidence {
+            source: expect_source.then_some(PinnedObjectChecksum {
+                sha256: digest,
+                size: 3,
+            }),
+            destination: expect_destination.then_some(PinnedObjectChecksum {
+                sha256: digest,
+                size: 3,
+            }),
+        });
+        assert_eq!(proof, expected, "{name} must return one-sided evidence");
+        // Both exact revisions were still probed; no body GET was issued.
+        let requests = http.requests.lock().unwrap().clone();
+        let gets: Vec<_> = requests.iter().filter(|(m, _)| *m == "GET").collect();
+        assert_eq!(gets.len(), 2, "{name}");
+        for (_, uri) in &gets {
+            assert!(uri.contains("attributes"), "{name}: {uri}");
+        }
+        assert!(http.responses.lock().unwrap().is_empty(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn pinned_checksum_attribute_request_failure_returns_no_evidence() {
+    use aws_smithy_runtime_api::client::result::ConnectorError;
+    fn transport_failure() -> MockResponse {
+        Err(ConnectorError::io(
+            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "test reset").into(),
+        ))
+    }
+    let valid = full_object_checksum_xml(ABC_SHA256_B64);
+    // Source attributes fail; destination attributes succeed.
+    let (mut adapter1, http1) = adapter(vec![
+        sized_head(Some(FAST_SRC_VERSION), 3),
+        response(404, ""),
+        sized_head(Some(FAST_SRC_VERSION), 3),
+        pinned_copy_result(FAST_SRC_VERSION, FAST_DST_VERSION),
+        transport_failure(),
+        attributes_response(FAST_DST_VERSION, &valid, 3),
+    ]);
+    adapter1.config.endpoint_url = None;
+    let src = adapter1
+        .pin_move_source(&object("source.txt"))
+        .await
+        .unwrap();
+    let dst = adapter1
+        .copy_pinned_move(
+            &src,
+            &object("target.txt"),
+            CopyOptions {
+                on_conflict: ConflictResolution::Fail,
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("pinned copy is handled");
+    assert_eq!(
+        adapter1
+            .pinned_move_checksum_evidence(&src, &dst)
+            .await
+            .unwrap(),
+        None,
+        "source attribute failure must return no evidence"
+    );
+    // The destination probe is skipped after the source failure, so its canned
+    // response stays queued.
+    assert_eq!(http1.responses.lock().unwrap().len(), 1);
+    // Destination attributes fail; source attributes succeed.
+    let (mut adapter2, http2) = adapter(vec![
+        sized_head(Some(FAST_SRC_VERSION), 3),
+        response(404, ""),
+        sized_head(Some(FAST_SRC_VERSION), 3),
+        pinned_copy_result(FAST_SRC_VERSION, FAST_DST_VERSION),
+        attributes_response(FAST_SRC_VERSION, &valid, 3),
+        transport_failure(),
+    ]);
+    adapter2.config.endpoint_url = None;
+    let src = adapter2
+        .pin_move_source(&object("source.txt"))
+        .await
+        .unwrap();
+    let dst = adapter2
+        .copy_pinned_move(
+            &src,
+            &object("target.txt"),
+            CopyOptions {
+                on_conflict: ConflictResolution::Fail,
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("pinned copy is handled");
+    assert_eq!(
+        adapter2
+            .pinned_move_checksum_evidence(&src, &dst)
+            .await
+            .unwrap(),
+        None,
+        "destination attribute failure must return no evidence"
+    );
+    assert!(http2.responses.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn pinned_checksum_delete_marker_fails_closed_for_one_sided_evidence() {
+    let valid = full_object_checksum_xml(ABC_SHA256_B64);
+    for (name, mark_source) in [
+        ("source delete marker", true),
+        ("destination delete marker", false),
+    ] {
+        let mut src_attr = attributes_response(FAST_SRC_VERSION, &valid, 3).unwrap();
+        let mut dst_attr = attributes_response(FAST_DST_VERSION, &valid, 3).unwrap();
+        if mark_source {
+            src_attr
+                .headers_mut()
+                .insert("x-amz-delete-marker", "true".to_owned());
+        } else {
+            dst_attr
+                .headers_mut()
+                .insert("x-amz-delete-marker", "true".to_owned());
+        }
+        let (mut adapter, http) = adapter(vec![
+            sized_head(Some(FAST_SRC_VERSION), 3),
+            response(404, ""),
+            sized_head(Some(FAST_SRC_VERSION), 3),
+            pinned_copy_result(FAST_SRC_VERSION, FAST_DST_VERSION),
+            Ok(src_attr),
+            Ok(dst_attr),
+        ]);
+        adapter.config.endpoint_url = None;
+        let src = adapter
+            .pin_move_source(&object("source.txt"))
+            .await
+            .unwrap();
+        let dst = adapter
+            .copy_pinned_move(
+                &src,
+                &object("target.txt"),
+                CopyOptions {
+                    on_conflict: ConflictResolution::Fail,
+                },
+                None,
+            )
+            .await
+            .unwrap()
+            .expect("pinned copy is handled");
+        assert!(
+            adapter
+                .pinned_move_checksum_evidence(&src, &dst)
+                .await
+                .is_err(),
+            "{name} must fail closed"
+        );
         assert!(http.responses.lock().unwrap().is_empty(), "{name}");
     }
 }
@@ -3090,7 +3344,7 @@ async fn pinned_checksum_mismatch_or_version_mismatch_fails_closed() {
         .expect("pinned copy is handled");
     assert!(
         adapter1
-            .verify_pinned_move_checksum(&src, &dst)
+            .pinned_move_checksum_evidence(&src, &dst)
             .await
             .is_err(),
         "digest mismatch must fail verification"
@@ -3126,7 +3380,7 @@ async fn pinned_checksum_mismatch_or_version_mismatch_fails_closed() {
         .expect("pinned copy is handled");
     assert!(
         adapter2
-            .verify_pinned_move_checksum(&src, &dst)
+            .pinned_move_checksum_evidence(&src, &dst)
             .await
             .is_err(),
         "length mismatch must fail verification"
@@ -3161,7 +3415,7 @@ async fn pinned_checksum_mismatch_or_version_mismatch_fails_closed() {
         .expect("pinned copy is handled");
     assert!(
         adapter3
-            .verify_pinned_move_checksum(&src, &dst)
+            .pinned_move_checksum_evidence(&src, &dst)
             .await
             .is_err(),
         "version mismatch must fail closed"
@@ -3204,7 +3458,7 @@ async fn pinned_copy_without_usable_destination_version_falls_back_without_recop
     // Without a destination pin there is no proof; verification falls back.
     assert_eq!(
         adapter
-            .verify_pinned_move_checksum(&src, &dst)
+            .pinned_move_checksum_evidence(&src, &dst)
             .await
             .unwrap(),
         None
@@ -3319,7 +3573,7 @@ async fn pinned_multipart_copy_captures_completion_version_for_streaming_fallbac
     // Composite checksums are not proof; verification falls back to streaming.
     assert_eq!(
         adapter
-            .verify_pinned_move_checksum(&src, &dst)
+            .pinned_move_checksum_evidence(&src, &dst)
             .await
             .unwrap(),
         None
@@ -3389,7 +3643,7 @@ async fn pinned_multipart_copy_without_completion_version_stays_unpinned() {
     // No destination pin means no proof; verification must fall back.
     assert_eq!(
         adapter
-            .verify_pinned_move_checksum(&src, &dst)
+            .pinned_move_checksum_evidence(&src, &dst)
             .await
             .unwrap(),
         None,

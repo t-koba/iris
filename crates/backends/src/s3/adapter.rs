@@ -11,7 +11,9 @@ mod multipart;
 #[cfg(test)]
 mod tests;
 
-use iris_core_domain::backend_adapter::{BackendAdapter, CopyControl};
+use iris_core_domain::backend_adapter::{
+    BackendAdapter, CopyControl, PinnedMoveChecksumEvidence, PinnedObjectChecksum,
+};
 use iris_core_domain::types::capability::CapabilitySet;
 use iris_core_domain::types::error::{BackendError, NetworkErrorDetail};
 use iris_core_domain::types::list::{
@@ -238,6 +240,16 @@ impl S3Adapter {
             .send()
             .await
             .map_err(|e| self.network_error("get_object_attributes", e))
+    }
+
+    /// Validated per-revision evidence, or `None` when AWS offers no comparable
+    /// checksum for this exact revision.
+    fn validated_pinned_checksum(
+        output: &GetObjectAttributesOutput,
+    ) -> Option<PinnedObjectChecksum> {
+        let (sha256, size) = Self::full_object_sha256(output)?;
+        let size = u64::try_from(size).ok()?;
+        Some(PinnedObjectChecksum { sha256, size })
     }
 
     /// Exact 32-byte SHA-256 for a full object, or `None` when AWS offers no
@@ -1284,11 +1296,11 @@ impl BackendAdapter for S3Adapter {
         )?))
     }
 
-    async fn verify_pinned_move_checksum(
+    async fn pinned_move_checksum_evidence(
         &self,
         src: &ObjectRef,
         dst: &ObjectRef,
-    ) -> Result<Option<[u8; 32]>, BackendError> {
+    ) -> Result<Option<PinnedMoveChecksumEvidence>, BackendError> {
         let src_key = self.object_key(src);
         let Some(src_version) = self.move_version(src, &src_key)? else {
             return Ok(None);
@@ -1327,18 +1339,26 @@ impl BackendAdapter for S3Adapter {
                 "pinned revision is a delete marker",
             ))));
         }
-        let (Some((src_digest, src_size)), Some((dst_digest, dst_size))) = (
-            Self::full_object_sha256(&src_output),
-            Self::full_object_sha256(&dst_output),
-        ) else {
-            return Ok(None);
-        };
-        if src_digest == dst_digest && src_size == dst_size {
-            return Ok(Some(src_digest));
+        let source = Self::validated_pinned_checksum(&src_output);
+        let destination = Self::validated_pinned_checksum(&dst_output);
+        match (source, destination) {
+            (None, None) => Ok(None),
+            (Some(src_proof), Some(dst_proof)) => {
+                if src_proof == dst_proof {
+                    return Ok(Some(PinnedMoveChecksumEvidence {
+                        source: Some(src_proof),
+                        destination: Some(dst_proof),
+                    }));
+                }
+                Err(BackendError::Internal(Box::new(std::io::Error::other(
+                    "pinned checksum mismatch",
+                ))))
+            }
+            (src_only, dst_only) => Ok(Some(PinnedMoveChecksumEvidence {
+                source: src_only,
+                destination: dst_only,
+            })),
         }
-        Err(BackendError::Internal(Box::new(std::io::Error::other(
-            "pinned checksum mismatch",
-        ))))
     }
 
     async fn verify_pinned_move_destination_current(
