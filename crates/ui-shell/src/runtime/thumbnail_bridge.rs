@@ -814,11 +814,6 @@ mod tests {
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
         {
-            assert_eq!(
-                iris_thumb_preview::pdf::pdf_page_count(&pdf_path),
-                Some(1),
-                "required PDFium library failed on the synthetic PDF",
-            );
             let loaded = iris_thumb_preview::pdf::loaded_pdfium_library()
                 .unwrap_or_else(|| panic!("required PDFium library {required:?} was not bound"));
             let loaded_canonical = std::fs::canonicalize(loaded).unwrap_or_else(|error| {
@@ -831,10 +826,15 @@ mod tests {
                 loaded_canonical, required_canonical,
                 "bound PDFium library is not the required library",
             );
-        } else if iris_thumb_preview::pdf::pdf_page_count(&pdf_path).is_none() {
+        } else if !iris_thumb_preview::pdf::pdf_renderer_available() {
             eprintln!("skipping ranged PDF thumbnail regression: PDFium is unavailable");
             return;
         }
+        assert_eq!(
+            iris_thumb_preview::pdf::pdf_page_count(&pdf_path),
+            Some(1),
+            "available PDF renderer failed to parse the synthetic PDF",
+        );
 
         let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
         let backend_id = BackendId("pdf-range-probe".into());

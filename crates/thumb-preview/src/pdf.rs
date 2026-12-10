@@ -29,6 +29,19 @@ pub fn pdf_page_count(_file_path: &Path) -> Option<u32> {
     None
 }
 
+/// Whether the platform's native PDF renderer is currently available.
+///
+/// On non-macOS builds this may bind the optional PDFium runtime; it does not parse a document.
+#[cfg(feature = "pdf")]
+pub fn pdf_renderer_available() -> bool {
+    platform::renderer_available()
+}
+
+#[cfg(not(feature = "pdf"))]
+pub const fn pdf_renderer_available() -> bool {
+    false
+}
+
 /// Path of the local PDFium library actually bound by this process, when known.
 ///
 /// There is no dynamically loaded PDFium on macOS or without the `pdf` feature.
@@ -214,6 +227,10 @@ mod platform {
                 page_count: u32::try_from(num_pages).ok(),
             })
         }
+    }
+
+    pub(super) const fn renderer_available() -> bool {
+        true
     }
 
     pub fn page_count(file_path: &Path) -> Option<u32> {
@@ -408,6 +425,10 @@ mod platform {
             duration_secs: None,
             page_count: document_page_count(document),
         })
+    }
+
+    pub(super) fn renderer_available() -> bool {
+        pdfium().is_some()
     }
 
     pub fn page_count(file_path: &Path) -> Option<u32> {
