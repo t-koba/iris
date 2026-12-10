@@ -93,11 +93,28 @@ impl PCloudAdapter {
         api_base: String,
         transfer_idle_timeout: Duration,
     ) -> Result<Self, &'static str> {
+        Self::new_with_base_and_limits(
+            access_token,
+            backend_id,
+            api_base,
+            transfer_idle_timeout,
+            DEFAULT_PCLOUD_MAX_LIST_FOLDER_JSON_BYTES,
+        )
+    }
+
+    pub fn new_with_base_and_limits(
+        access_token: String,
+        backend_id: BackendId,
+        api_base: String,
+        transfer_idle_timeout: Duration,
+        max_list_folder_json_bytes: usize,
+    ) -> Result<Self, &'static str> {
         Ok(Self {
-            api: OnceCell::from(PCloudApiClient::with_base_url_and_transfer_idle_timeout(
+            api: OnceCell::from(PCloudApiClient::with_base_url_and_limits(
                 access_token,
                 api_base,
                 transfer_idle_timeout,
+                max_list_folder_json_bytes,
             )?),
             backend_id,
             ticket_counter: AtomicU64::new(1),
@@ -915,6 +932,38 @@ mod tests {
         .expect("approved origin");
 
         assert!(adapter.api.get().is_none());
+    }
+
+    #[test]
+    fn pcloud_adapters_retain_configured_transfer_and_listing_limits() {
+        let timeout = Duration::from_secs(7);
+        let list_limit = 8 * 1024 * 1024;
+        let validation = PCloudAdapter::new_with_base_and_limits(
+            "validation-token".into(),
+            BackendId("pcloud:test".into()),
+            "https://api.pcloud.com".into(),
+            timeout,
+            list_limit,
+        )
+        .expect("approved origin and valid limits");
+        let api = validation.api.get().expect("validation API is initialized");
+        assert_eq!(api.transfer_idle_timeout, timeout);
+        assert_eq!(api.max_list_folder_json_bytes, list_limit);
+
+        let stored = PCloudAdapter::new_with_stored_credentials_and_limits(
+            BackendId("pcloud:test".into()),
+            "account".into(),
+            "https://api.pcloud.com".into(),
+            timeout,
+            list_limit,
+        )
+        .expect("approved origin and valid limits");
+        let credentials = stored
+            .stored_credentials
+            .as_ref()
+            .expect("stored-credential adapter retains its configuration");
+        assert_eq!(credentials.transfer_idle_timeout, timeout);
+        assert_eq!(credentials.max_list_folder_json_bytes, list_limit);
     }
 
     #[test]

@@ -476,18 +476,23 @@ impl AppRuntime {
         let token = TokenSet {
             access_token: token_response.access_token,
         };
-        let adapter = PCloudAdapter::new_with_base(
-            token.access_token.clone(),
-            backend_id.clone(),
-            api_base.clone(),
-        )
-        .map_err(str::to_owned)?;
+        let validation_token = token.access_token.clone();
+        let validation_backend_id = backend_id.clone();
+        let validation_api_base = api_base.clone();
         self.commit_validated_pcloud_account(
             backend_id,
             display_name,
             token_response.account_id,
             api_base,
-            async {
+            move |transfer_idle_timeout_secs, max_list_folder_json_bytes| async move {
+                let adapter = PCloudAdapter::new_with_base_and_limits(
+                    validation_token,
+                    validation_backend_id,
+                    validation_api_base,
+                    StdDuration::from_secs(transfer_idle_timeout_secs),
+                    max_list_folder_json_bytes,
+                )
+                .map_err(str::to_owned)?;
                 adapter.connect().await.map_err(|error| error.to_string())?;
                 Ok(())
             },
@@ -500,30 +505,103 @@ impl AppRuntime {
         .await
     }
 
-    async fn commit_validated_pcloud_account(
+    async fn snapshot_pcloud_limits(
+        self: &Arc<Self>,
+        backend_id: String,
+        account_id: String,
+    ) -> Result<Option<(u64, usize)>, String> {
+        let runtime = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            runtime.pcloud_limits_under_lock(&backend_id, &account_id)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
+    fn pcloud_limits_under_lock(
+        &self,
+        backend_id: &str,
+        account_id: &str,
+    ) -> Result<Option<(u64, usize)>, String> {
+        let _accounts = self.lock_cloud_accounts()?;
+        Self::find_pcloud_limits(&self.load_cloud_accounts()?, backend_id, account_id)
+    }
+
+    fn find_pcloud_limits(
+        configs: &[CloudAccountConfig],
+        backend_id: &str,
+        account_id: &str,
+    ) -> Result<Option<(u64, usize)>, String> {
+        let mut matches = configs
+            .iter()
+            .filter(|config| cloud_account_backend_id(config) == backend_id);
+        let Some(config) = matches.next() else {
+            return Ok(None);
+        };
+        if matches.next().is_some() {
+            return Err("multiple saved cloud accounts share the pCloud account ID".to_string());
+        }
+        match config {
+            CloudAccountConfig::PCloud {
+                backend_id: id,
+                account_id: saved_account_id,
+                transfer_idle_timeout_secs,
+                max_list_folder_json_bytes,
+                ..
+            } if id == backend_id && saved_account_id == account_id => Ok(Some((
+                *transfer_idle_timeout_secs,
+                *max_list_folder_json_bytes,
+            ))),
+            _ => Err("saved cloud account does not match the pCloud account ID".to_string()),
+        }
+    }
+
+    async fn commit_validated_pcloud_account<V, Fut>(
         self: &Arc<Self>,
         backend_id: BackendId,
         display_name: String,
         account_id: String,
         api_base: String,
-        validate: impl Future<Output = Result<(), String>>,
+        validate: V,
         save_token: impl FnOnce(&str, &str) -> Result<(), String> + Send + 'static,
-    ) -> Result<CloudSidebarLocation, String> {
-        validate.await?;
-        let adapter = PCloudAdapter::new_with_stored_credentials(
+    ) -> Result<CloudSidebarLocation, String>
+    where
+        V: FnOnce(u64, usize) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), String>> + Send + 'static,
+    {
+        let previous_pcloud_limits = self
+            .snapshot_pcloud_limits(backend_id.0.clone(), account_id.clone())
+            .await?;
+        let (transfer_idle_timeout_secs, max_list_folder_json_bytes) = previous_pcloud_limits
+            .unwrap_or((
+                DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS,
+                DEFAULT_PCLOUD_MAX_LIST_FOLDER_JSON_BYTES,
+            ));
+        validate(transfer_idle_timeout_secs, max_list_folder_json_bytes).await?;
+        let adapter = PCloudAdapter::new_with_stored_credentials_and_limits(
             backend_id.clone(),
             account_id.clone(),
             api_base.clone(),
+            StdDuration::from_secs(transfer_idle_timeout_secs),
+            max_list_folder_json_bytes,
         )
         .map_err(str::to_owned)?;
         self.mutate_cloud_accounts(move |runtime| {
+            let configs = runtime.load_cloud_accounts()?;
+            if Self::find_pcloud_limits(&configs, &backend_id.0, &account_id)?
+                != previous_pcloud_limits
+            {
+                return Err(
+                    "pCloud account settings changed during sign-in; please try again".to_string(),
+                );
+            }
             let pending = runtime.stage_cloud_account_replacement(CloudAccountConfig::PCloud {
                 backend_id: backend_id.0.clone(),
                 display_name: display_name.clone(),
                 account_id: account_id.clone(),
                 api_base,
-                transfer_idle_timeout_secs: DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS,
-                max_list_folder_json_bytes: DEFAULT_PCLOUD_MAX_LIST_FOLDER_JSON_BYTES,
+                transfer_idle_timeout_secs,
+                max_list_folder_json_bytes,
             })?;
             save_token(&backend_id.0, &account_id)?;
             runtime.publish_cloud_accounts(pending)?;
@@ -2154,8 +2232,8 @@ mod tests {
                 display_name: "Original".into(),
                 account_id: "one".into(),
                 api_base: api_base.into(),
-                transfer_idle_timeout_secs: DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS,
-                max_list_folder_json_bytes: DEFAULT_PCLOUD_MAX_LIST_FOLDER_JSON_BYTES,
+                transfer_idle_timeout_secs: 7,
+                max_list_folder_json_bytes: 8 * 1024 * 1024,
             }],
         );
         let original = std::fs::read(&runtime.cloud_accounts_path).unwrap();
@@ -2182,8 +2260,19 @@ mod tests {
                     "Updated".into(),
                     "one".into(),
                     api_base.into(),
-                    async move {
+                    move |transfer_idle_timeout_secs, max_list_folder_json_bytes| async move {
                         validation_probe.try_lock().unwrap();
+                        assert_eq!(transfer_idle_timeout_secs, 7);
+                        assert_eq!(max_list_folder_json_bytes, 8 * 1024 * 1024);
+                        let validation_adapter = PCloudAdapter::new_with_base_and_limits(
+                            "validation-token".to_string(),
+                            BackendId("pcloud:one".into()),
+                            api_base.to_string(),
+                            StdDuration::from_secs(transfer_idle_timeout_secs),
+                            max_list_folder_json_bytes,
+                        )
+                        .unwrap();
+                        drop(validation_adapter);
                         validation.map_err(str::to_owned)
                     },
                     {
@@ -2207,14 +2296,92 @@ mod tests {
                 assert_eq!(result.unwrap().name, "Updated");
                 assert_eq!(*saved.lock().unwrap(), "NEW");
                 let configs = runtime.load_cloud_accounts().unwrap();
-                assert!(
-                    matches!(configs.as_slice(), [CloudAccountConfig::PCloud { display_name, .. }] if display_name == "Updated")
-                );
+                assert!(matches!(
+                    configs.as_slice(),
+                    [CloudAccountConfig::PCloud {
+                        display_name,
+                        transfer_idle_timeout_secs: 7,
+                        max_list_folder_json_bytes: 8_388_608,
+                        ..
+                    }] if display_name == "Updated"
+                ));
             } else {
                 assert_eq!(result.err().as_deref(), Some(expected));
                 assert_eq!(*saved.lock().unwrap(), "OLD");
                 assert_eq!(bytes, original);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn pcloud_reauth_rejects_settings_changed_during_validation() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = AppRuntime::initialize_in(temp.path());
+        let backend_id = BackendId("pcloud:one".into());
+        let api_base = "https://api.pcloud.com";
+        seed_accounts(
+            &runtime,
+            &[CloudAccountConfig::PCloud {
+                backend_id: backend_id.0.clone(),
+                display_name: "Original".into(),
+                account_id: "one".into(),
+                api_base: api_base.into(),
+                transfer_idle_timeout_secs: 7,
+                max_list_folder_json_bytes: 8 * 1024 * 1024,
+            }],
+        );
+        let saved = Arc::new(Mutex::new(false));
+        let conflicting = Arc::clone(&runtime);
+        let saved_for_commit = Arc::clone(&saved);
+        let result = tokio::time::timeout(
+            StdDuration::from_secs(10),
+            runtime.commit_validated_pcloud_account(
+                backend_id.clone(),
+                "Updated".into(),
+                "one".into(),
+                api_base.into(),
+                move |_, _| async move {
+                    // A concurrent settings change lands while validation runs, through
+                    // the same serialized config mutation path as production updates.
+                    conflicting
+                        .mutate_cloud_accounts(move |runtime| {
+                            let pending = runtime.stage_cloud_account_replacement(
+                                CloudAccountConfig::PCloud {
+                                    backend_id: "pcloud:one".into(),
+                                    display_name: "Concurrent".into(),
+                                    account_id: "one".into(),
+                                    api_base: api_base.into(),
+                                    transfer_idle_timeout_secs: 9,
+                                    max_list_folder_json_bytes: 9 * 1024 * 1024,
+                                },
+                            )?;
+                            runtime.publish_cloud_accounts(pending)
+                        })
+                        .await?;
+                    Ok(())
+                },
+                move |_, _| {
+                    *saved_for_commit.lock().unwrap() = true;
+                    Ok(())
+                },
+            ),
+        )
+        .await
+        .expect("reauth commit stays bounded");
+        assert_eq!(
+            result.err().as_deref(),
+            Some("pCloud account settings changed during sign-in; please try again")
+        );
+        assert!(!*saved.lock().unwrap());
+        let configs = runtime.load_cloud_accounts().unwrap();
+        assert!(matches!(
+            configs.as_slice(),
+            [CloudAccountConfig::PCloud {
+                display_name,
+                transfer_idle_timeout_secs: 9,
+                max_list_folder_json_bytes: 9_437_184,
+                ..
+            }] if display_name == "Concurrent"
+        ));
     }
 }
