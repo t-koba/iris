@@ -72,7 +72,8 @@ impl std::fmt::Display for RemoteTransportKind {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SshAuthKind {
-    /// SSH agent (SSH_AUTH_SOCK); recommended.
+    /// SSH agent (`SSH_AUTH_SOCK` on Unix, the OpenSSH agent pipe on Windows);
+    /// recommended.
     Agent,
     /// Picks a key from `~/.ssh/id_*`.
     DefaultKey,
@@ -100,11 +101,12 @@ impl SshAuthKind {
         SshAuthKind::Password,
     ];
 
-    /// Platform rule: `unix` stands in for `cfg!(unix)` so the unsupported
-    /// branch can be tested on any host.
-    pub fn is_available_on(self, unix: bool) -> bool {
+    /// Platform rule: `agent_supported` stands in for
+    /// `cfg!(unix) || cfg!(windows)` so the unsupported branch can be tested on
+    /// any host.
+    pub fn is_available_on(self, agent_supported: bool) -> bool {
         match self {
-            SshAuthKind::Agent => unix,
+            SshAuthKind::Agent => agent_supported,
             SshAuthKind::DefaultKey | SshAuthKind::IdentityFile | SshAuthKind::Password => true,
         }
     }
@@ -113,13 +115,14 @@ impl SshAuthKind {
     /// Saved `Agent` locations are preserved and still load; they are just not offered as a
     /// new choice where unavailable.
     pub fn available() -> &'static [SshAuthKind] {
-        Self::available_on(cfg!(unix))
+        Self::available_on(cfg!(unix) || cfg!(windows))
     }
 
-    /// Test hook for [`SshAuthKind::available`]: `unix` stands in for
-    /// `cfg!(unix)` so tests can exercise the unsupported branch on any host.
-    pub fn available_on(unix: bool) -> &'static [SshAuthKind] {
-        if unix {
+    /// Test hook for [`SshAuthKind::available`]: `agent_supported` stands in for
+    /// `cfg!(unix) || cfg!(windows)` so tests can exercise the unsupported
+    /// branch on any host.
+    pub fn available_on(agent_supported: bool) -> &'static [SshAuthKind] {
+        if agent_supported {
             &Self::ALL
         } else {
             &Self::WITHOUT_AGENT

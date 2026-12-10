@@ -68,7 +68,9 @@ impl AppRuntime {
         location
             .validate()
             .map_err(|error| format!("invalid saved SFTP location: {error}"))?;
-        if let Some(unsupported) = agent_unsupported_error_on(cfg!(unix), location.auth) {
+        if let Some(unsupported) =
+            agent_unsupported_error_on(cfg!(unix) || cfg!(windows), location.auth)
+        {
             return Err(unsupported);
         }
         let pending = match self.begin_sftp_connection(&location, generation.clone())? {
@@ -194,11 +196,15 @@ impl AppRuntime {
 }
 
 /// Explicit unsupported-agent error for a saved location on this platform.
-/// `unix` stands in for `cfg!(unix)` so tests can exercise the unsupported branch
-/// on any host. Saved settings are never deleted or mutated; this only fails the
-/// open attempt before any network I/O, preserving host-key verification.
-pub(crate) fn agent_unsupported_error_on(unix: bool, auth: SshAuthKind) -> Option<String> {
-    (!auth.is_available_on(unix))
+/// `agent_supported` stands in for `cfg!(unix) || cfg!(windows)` so tests can
+/// exercise the unsupported branch on any host. Saved settings are never
+/// deleted or mutated; this only fails the open attempt before any network I/O,
+/// preserving host-key verification.
+pub(crate) fn agent_unsupported_error_on(
+    agent_supported: bool,
+    auth: SshAuthKind,
+) -> Option<String> {
+    (!auth.is_available_on(agent_supported))
         .then(|| crate::remote_transport::SSH_AGENT_UNSUPPORTED_MESSAGE.into())
 }
 
@@ -253,9 +259,10 @@ mod tests {
     use crate::remote_transport::SSH_AGENT_UNSUPPORTED_MESSAGE;
 
     #[test]
-    fn agent_saved_location_fails_fast_off_unix_without_network() {
-        // Synthetic platform switch: `false` stands in for a non-Unix build so the
-        // unsupported branch is exercisable on the host without a live agent.
+    fn agent_saved_location_fails_fast_without_agent_support_without_network() {
+        // Synthetic platform switch: `false` stands in for a build without agent
+        // support so the unsupported branch is exercisable on the host without
+        // a live agent.
         assert_eq!(
             agent_unsupported_error_on(false, SshAuthKind::Agent).as_deref(),
             Some(SSH_AGENT_UNSUPPORTED_MESSAGE)

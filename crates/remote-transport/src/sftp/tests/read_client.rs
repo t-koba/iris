@@ -353,13 +353,14 @@ fn connection_options_reject_invalid_fields_before_connecting() {
 }
 
 #[test]
-fn agent_options_fail_fast_off_unix_without_touching_other_fields() {
+fn agent_options_fail_fast_without_agent_support_without_touching_other_fields() {
     use crate::SSH_AGENT_UNSUPPORTED_MESSAGE;
 
     let mapping = mapping_with_auth(SshAuthKind::Agent);
     let options = SftpConnectionOptions::from(&mapping);
-    // Synthetic platform switch: `false` stands in for a non-Unix build so the
-    // unsupported branch is exercisable on the host without a live agent.
+    // Synthetic platform switch: `false` stands in for a build without agent
+    // support so the unsupported branch is exercisable on the host without a
+    // live agent.
     assert_eq!(
         options.validate_on(false).unwrap_err(),
         SSH_AGENT_UNSUPPORTED_MESSAGE
@@ -380,13 +381,20 @@ fn agent_options_fail_fast_off_unix_without_touching_other_fields() {
         }
         assert!(
             working.validate_on(false).is_ok(),
-            "{auth:?} must stay usable off Unix"
+            "{auth:?} must stay usable without agent support"
         );
         assert!(
             working.validate_on(true).is_ok(),
-            "{auth:?} must stay usable on Unix"
+            "{auth:?} must stay usable with agent support"
         );
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn agent_options_validate_on_windows_without_connecting() {
+    let options = SftpConnectionOptions::from(&mapping_with_auth(SshAuthKind::Agent));
+    assert!(options.validate().is_ok());
 }
 
 #[tokio::test]

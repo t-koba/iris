@@ -193,12 +193,13 @@ fn configured_rsync_ssh_name_parses() {
 
 #[test]
 fn ssh_auth_availability_is_explicit_per_platform() {
-    // Synthetic platform switch: `false` stands in for a non-Unix build so the
-    // unsupported branch is exercisable on the host without a live agent.
+    // Synthetic platform switch: `false` stands in for a build without agent
+    // support so the unsupported branch is exercisable on the host without a
+    // live agent.
     for auth in SshAuthKind::ALL {
         assert!(
             auth.is_available_on(true),
-            "{auth:?} must stay available on Unix"
+            "{auth:?} must stay available where the agent is supported"
         );
     }
     assert!(!SshAuthKind::Agent.is_available_on(false));
@@ -209,7 +210,7 @@ fn ssh_auth_availability_is_explicit_per_platform() {
     ] {
         assert!(
             auth.is_available_on(false),
-            "{auth:?} must stay available off Unix"
+            "{auth:?} must stay available without agent support"
         );
     }
     assert_eq!(SshAuthKind::available_on(true), SshAuthKind::ALL.as_slice());
@@ -220,4 +221,10 @@ fn ssh_auth_availability_is_explicit_per_platform() {
     assert!(!SshAuthKind::available_on(false).contains(&SshAuthKind::Agent));
     // Order is preserved for the remaining methods.
     assert_eq!(SshAuthKind::available_on(false), &SshAuthKind::ALL[1..]);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_offers_the_openssh_agent_authentication_method() {
+    assert!(SshAuthKind::available().contains(&SshAuthKind::Agent));
 }

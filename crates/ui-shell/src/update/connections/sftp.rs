@@ -179,17 +179,18 @@ pub(super) fn handle(state: &mut AppState, message: SftpMessage) -> Task<Message
 /// Whether opening `auth` must fail fast with the explicit unsupported-agent
 /// message instead of starting a connection. Saved settings are never deleted
 /// or mutated; this only reports before any network I/O.
-pub(crate) fn agent_open_blocked_on(unix: bool, auth: SshAuthKind) -> bool {
-    auth == SshAuthKind::Agent && !auth.is_available_on(unix)
+pub(crate) fn agent_open_blocked_on(agent_supported: bool, auth: SshAuthKind) -> bool {
+    auth == SshAuthKind::Agent && !auth.is_available_on(agent_supported)
 }
 
 fn open(state: &mut AppState, id: String) -> Task<Message> {
-    open_on(state, id, cfg!(unix))
+    open_on(state, id, cfg!(unix) || cfg!(windows))
 }
 
-/// Test hook for [`open`]: `unix` stands in for `cfg!(unix)` so tests can
-/// exercise the unsupported branch on any host without a live agent.
-fn open_on(state: &mut AppState, id: String, unix: bool) -> Task<Message> {
+/// Test hook for [`open`]: `agent_supported` stands in for
+/// `cfg!(unix) || cfg!(windows)` so tests can exercise the unsupported branch
+/// on any host without a live agent.
+fn open_on(state: &mut AppState, id: String, agent_supported: bool) -> Task<Message> {
     if !state.can_open_saved_sftp() {
         return Task::none();
     }
@@ -201,7 +202,7 @@ fn open_on(state: &mut AppState, id: String, unix: bool) -> Task<Message> {
     else {
         return Task::none();
     };
-    if agent_open_blocked_on(unix, location.auth) {
+    if agent_open_blocked_on(agent_supported, location.auth) {
         state.add_notification(
             NotificationSeverity::Error,
             tr("connections-sftp-open-failed"),
@@ -362,8 +363,9 @@ mod tests {
 
     #[test]
     fn agent_open_reports_explicit_help_without_starting_a_connection() {
-        // Synthetic platform switch: `false` stands in for a non-Unix build so the
-        // unsupported branch is exercisable on the host without a live agent.
+        // Synthetic platform switch: `false` stands in for a build without agent
+        // support so the unsupported branch is exercisable on the host without
+        // a live agent.
         assert!(agent_open_blocked_on(false, SshAuthKind::Agent));
         assert!(!agent_open_blocked_on(true, SshAuthKind::Agent));
         for auth in [
@@ -401,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_saved_agent_location_off_unix_is_explicit_and_keeps_settings() {
+    fn opening_saved_agent_location_without_support_is_explicit_and_keeps_settings() {
         use crate::test_support::saved_sftp_location;
         use iced_runtime::task::into_stream;
 

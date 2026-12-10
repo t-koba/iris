@@ -310,14 +310,14 @@ pub struct SftpLocationForm {
 
 impl Default for SftpLocationForm {
     fn default() -> Self {
-        Self::new_for_platform(cfg!(unix))
+        Self::new_for_platform(cfg!(unix) || cfg!(windows))
     }
 }
 
 impl SftpLocationForm {
     /// New-form defaults use the first authentication method supported on the platform.
-    pub(crate) fn new_for_platform(unix: bool) -> Self {
-        let auth = SshAuthKind::available_on(unix)
+    pub(crate) fn new_for_platform(agent_supported: bool) -> Self {
+        let auth = SshAuthKind::available_on(agent_supported)
             .first()
             .copied()
             .expect("SFTP must have an available authentication method");
