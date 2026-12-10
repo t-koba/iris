@@ -229,9 +229,9 @@ impl PCloudApiClient {
                 .map_err(|e| network_error("uploadfile", e))?;
             // Keep the sender alive after request EOF: response bytes are transfer
             // progress too, even when the entire request body was buffered.
-            let body =
-                parse_response::<serde_json::Value>("uploadfile", response, Some(&progress_tx))
-                    .await?;
+            let body = self
+                .parse_response::<serde_json::Value>("uploadfile", response, Some(&progress_tx))
+                .await?;
             extract_uploaded_metadata(&body.unwrap_or_default())
         };
         tokio::select! {
@@ -259,7 +259,7 @@ impl PCloudApiClient {
             .send()
             .await
             .map_err(|e| network_error(method, e))?;
-        parse_response(method, response, None).await
+        self.parse_response(method, response, None).await
     }
 
     async fn call_metadata(
@@ -274,32 +274,63 @@ impl PCloudApiClient {
     }
 }
 
-async fn parse_response<T: DeserializeOwned>(
-    method: &str,
-    mut response: reqwest::Response,
-    progress: Option<&watch::Sender<tokio::time::Instant>>,
-) -> Result<Option<T>, BackendError> {
-    let body: PCloudResponse<T> = if let Some(progress) = progress {
-        let mut bytes = Vec::new();
+impl PCloudApiClient {
+    async fn parse_response<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        response: reqwest::Response,
+        progress: Option<&watch::Sender<tokio::time::Instant>>,
+    ) -> Result<Option<T>, BackendError> {
+        let bytes = self
+            .read_bounded_json_body(method, response, progress)
+            .await?;
+        let body: PCloudResponse<T> =
+            serde_json::from_slice(&bytes).map_err(|e| internal_response_error(method, e))?;
+        PCloudApiClient::ensure_success(method, &body)?;
+        Ok(body.data)
+    }
+
+    async fn read_bounded_json_body(
+        &self,
+        method: &str,
+        mut response: reqwest::Response,
+        progress: Option<&watch::Sender<tokio::time::Instant>>,
+    ) -> Result<Vec<u8>, BackendError> {
+        if response
+            .content_length()
+            .is_some_and(|len| len > self.max_json_bytes as u64)
+        {
+            return Err(json_too_large_error(method, self.max_json_bytes));
+        }
+        let mut body = Vec::new();
         while let Some(chunk) = response
             .chunk()
             .await
             .map_err(|e| internal_reqwest_error(method, e))?
         {
             if !chunk.is_empty() {
-                progress.send_replace(tokio::time::Instant::now());
-                bytes.extend_from_slice(&chunk);
+                if let Some(progress) = progress {
+                    progress.send_replace(tokio::time::Instant::now());
+                }
+                let remaining = self
+                    .max_json_bytes
+                    .checked_sub(body.len())
+                    .ok_or_else(|| json_too_large_error(method, self.max_json_bytes))?;
+                if chunk.len() > remaining {
+                    return Err(json_too_large_error(method, self.max_json_bytes));
+                }
+                body.extend_from_slice(&chunk);
             }
         }
-        serde_json::from_slice(&bytes).map_err(|e| internal_response_error(method, e))?
-    } else {
-        response
-            .json()
-            .await
-            .map_err(|e| internal_reqwest_error(method, e))?
-    };
-    PCloudApiClient::ensure_success(method, &body)?;
-    Ok(body.data)
+        Ok(body)
+    }
+}
+
+fn json_too_large_error(method: &str, max_json_bytes: usize) -> BackendError {
+    internal_response_error(
+        method,
+        std::io::Error::other(format!("JSON body exceeds limit of {max_json_bytes} bytes")),
+    )
 }
 
 async fn wait_for_upload_progress(
@@ -828,6 +859,192 @@ mod tests {
             .await
             .expect("server observes request cancellation")
             .expect("mock server task");
+    }
+
+    #[test]
+    fn default_max_json_bytes_is_four_mib() {
+        let api =
+            PCloudApiClient::with_test_base_url(TOKEN.to_owned(), "http://127.0.0.1:9".to_owned());
+        assert_eq!(api.max_json_bytes, 4 * 1024 * 1024);
+    }
+
+    fn client_with_json_limit(api_base: String, max_json_bytes: usize) -> PCloudApiClient {
+        let mut api = PCloudApiClient::with_test_base_url(TOKEN.to_owned(), api_base);
+        api.max_json_bytes = max_json_bytes;
+        api
+    }
+
+    fn assert_json_too_large(error: &BackendError, method: &str) {
+        assert_token_redacted(error);
+        let display = error.to_string();
+        assert!(display.contains(&format!("pCloud {method} response failed")));
+        assert!(display.contains("exceeds limit"));
+        assert!(matches!(error, BackendError::Internal(_)));
+    }
+
+    fn json_response_body(padding_bytes: usize) -> Vec<u8> {
+        serde_json::json!({
+            "result": 0,
+            "metadata": {
+                "name": "entry.bin",
+                "folderid": 0,
+                "fileid": 7,
+                "isfolder": false,
+                "size": 10,
+            },
+            "padding": "p".repeat(padding_bytes),
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    #[derive(Clone, Copy)]
+    enum ResponseFraming {
+        ContentLength,
+        Chunked,
+    }
+
+    async fn json_response_server(
+        response_body: Vec<u8>,
+        upload: bool,
+        framing: ResponseFraming,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock pCloud server");
+        let address = listener.local_addr().expect("mock server address");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept request");
+            read_request_line(&mut stream).await;
+            if upload {
+                let content_length = read_content_length(&mut stream).await;
+                let mut request_body = vec![0; content_length];
+                stream
+                    .read_exact(&mut request_body)
+                    .await
+                    .expect("read multipart upload");
+            }
+            let headers = match framing {
+                ResponseFraming::ContentLength => format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    response_body.len()
+                ),
+                ResponseFraming::Chunked => "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_owned(),
+            };
+            stream
+                .write_all(headers.as_bytes())
+                .await
+                .expect("write response headers");
+            match framing {
+                ResponseFraming::ContentLength => stream
+                    .write_all(&response_body)
+                    .await
+                    .expect("write response body"),
+                ResponseFraming::Chunked => {
+                    for chunk in response_body.chunks(512) {
+                        let header = format!("{:X}\r\n", chunk.len());
+                        stream
+                            .write_all(header.as_bytes())
+                            .await
+                            .expect("write chunk header");
+                        stream.write_all(chunk).await.expect("write chunk");
+                        stream.write_all(b"\r\n").await.expect("write chunk end");
+                    }
+                    stream
+                        .write_all(b"0\r\n\r\n")
+                        .await
+                        .expect("write chunk terminator");
+                }
+            }
+        });
+        (format!("http://{address}"), server)
+    }
+
+    #[tokio::test]
+    async fn api_json_body_within_limit_succeeds() {
+        let body = json_response_body(0);
+        let (api_base, server) =
+            json_response_server(body.clone(), false, ResponseFraming::ContentLength).await;
+        let api = client_with_json_limit(api_base, body.len());
+        let metadata = api.list_folder(0).await.expect("in-limit body succeeds");
+        assert_eq!(metadata.name, "entry.bin");
+        assert!(!metadata.is_folder);
+        server.await.expect("mock server task");
+    }
+
+    #[tokio::test]
+    async fn api_json_body_rejects_oversized_content_length() {
+        let body = json_response_body(2048);
+        assert!(body.len() > 1024);
+        let (api_base, server) =
+            json_response_server(body.clone(), false, ResponseFraming::ContentLength).await;
+        let api = client_with_json_limit(api_base, 1024);
+        let error = api
+            .list_folder(0)
+            .await
+            .expect_err("oversized body must fail");
+        assert_json_too_large(&error, "listfolder");
+        server.await.expect("mock server task");
+    }
+
+    #[tokio::test]
+    async fn api_json_body_rejects_oversized_chunked_body() {
+        let body = json_response_body(2048);
+        assert!(body.len() > 1024);
+        let (api_base, server) = json_response_server(body, false, ResponseFraming::Chunked).await;
+        let api = client_with_json_limit(api_base, 1024);
+        let error = api
+            .list_folder(0)
+            .await
+            .expect_err("oversized chunked body must fail on the stream bound");
+        assert_json_too_large(&error, "listfolder");
+        server.await.expect("mock server task");
+    }
+
+    #[tokio::test]
+    async fn upload_json_body_within_limit_succeeds() {
+        let response_body = json_response_body(0);
+        let limit = response_body.len();
+        let (api_base, server) =
+            json_response_server(response_body, true, ResponseFraming::ContentLength).await;
+        let api = client_with_json_limit(api_base, limit);
+        let metadata = api
+            .upload_file_to_folder(1, "entry.bin", b"small body".to_vec())
+            .await
+            .expect("in-limit upload response succeeds");
+        assert_eq!(metadata.name, "entry.bin");
+        assert_eq!(metadata.file_id, Some(7));
+        server.await.expect("mock server task");
+    }
+
+    #[tokio::test]
+    async fn upload_json_body_rejects_oversized_content_length() {
+        let response_body = json_response_body(2048);
+        assert!(response_body.len() > 1024);
+        let (api_base, server) =
+            json_response_server(response_body, true, ResponseFraming::ContentLength).await;
+        let api = client_with_json_limit(api_base, 1024);
+        let error = api
+            .upload_file_to_folder(1, "entry.bin", b"small body".to_vec())
+            .await
+            .expect_err("oversized upload body must fail");
+        assert_json_too_large(&error, "uploadfile");
+        server.await.expect("mock server task");
+    }
+
+    #[tokio::test]
+    async fn upload_json_body_rejects_oversized_chunked_body() {
+        let response_body = json_response_body(2048);
+        assert!(response_body.len() > 1024);
+        let (api_base, server) =
+            json_response_server(response_body, true, ResponseFraming::Chunked).await;
+        let api = client_with_json_limit(api_base, 1024);
+        let error = api
+            .upload_file_to_folder(1, "entry.bin", b"small body".to_vec())
+            .await
+            .expect_err("oversized chunked upload body must fail on the stream bound");
+        assert_json_too_large(&error, "uploadfile");
+        server.await.expect("mock server task");
     }
 
     #[tokio::test]

@@ -4,6 +4,8 @@ use serde::Deserialize;
 use std::time::Duration;
 
 pub const DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS: u64 = 30;
+/// Default buffered pCloud JSON response cap, matching the other provider clients.
+const DEFAULT_MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT: Duration =
     Duration::from_secs(DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS);
 
@@ -42,6 +44,7 @@ pub struct PCloudApiClient {
     pub(super) api_base: String,
     pub(super) api_timeout: Duration,
     pub(super) transfer_idle_timeout: Duration,
+    max_json_bytes: usize,
 }
 
 const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -95,6 +98,7 @@ impl PCloudApiClient {
             api_base,
             api_timeout,
             transfer_idle_timeout,
+            max_json_bytes: DEFAULT_MAX_JSON_BYTES,
         }
     }
 
