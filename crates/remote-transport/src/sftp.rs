@@ -3938,7 +3938,9 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         let sentinel = outside.join("sentinel");
         std::fs::write(&sentinel, b"sentinel").unwrap();
-        std::os::unix::fs::symlink(&outside, destination.join("sub")).unwrap();
+        let mut outside_target = outside.as_os_str().to_os_string();
+        outside_target.push("/");
+        std::os::unix::fs::symlink(outside_target, destination.join("sub")).unwrap();
         let error =
             download_directory_tree(&control, Arc::clone(&session), 1, "/tree", &destination)
                 .await
