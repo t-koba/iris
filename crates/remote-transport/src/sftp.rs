@@ -1,6 +1,7 @@
 #[cfg(test)]
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ffi::OsStr;
 use std::future::Future;
 use std::io::{self, Cursor};
 use std::num::NonZeroUsize;
@@ -1529,6 +1530,263 @@ fn validate_download_entry_name_on(name: &str, windows: bool) -> Result<(), Stri
     Ok(())
 }
 
+/// Capability-confined helpers for recursive downloads.
+///
+/// The user-selected local root is opened once as a `cap_std::fs::Dir`; every
+/// descendant directory and file is then addressed relative to a held parent
+/// `Dir`. Same-directory `Dir::rename` publishes atomically, so a local
+/// symlink or rename swap of any path component cannot redirect payload
+/// outside the selection.
+fn cap_staging_name(prefix: &str) -> io::Result<String> {
+    let mut random = [0; 16];
+    getrandom::fill(&mut random).map_err(io::Error::other)?;
+    Ok(format!("{prefix}{:032x}", u128::from_ne_bytes(random)))
+}
+
+fn create_local_staging_file(
+    dir: &cap_std::fs::Dir,
+    prefix: &str,
+    mode: u32,
+) -> io::Result<(String, cap_std::fs::File)> {
+    for _ in 0..8 {
+        let name = cap_staging_name(prefix)?;
+        let mut options = cap_std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            options.mode(mode);
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        match dir.open_with(&name, &options) {
+            Ok(file) => return Ok((name, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate a unique local staging name",
+    ))
+}
+
+/// RAII guard removing an unpublished same-directory staging file. The local
+/// file handle must be closed before removal (required on Windows): declare
+/// this guard before the file handle so drop order closes the handle first.
+struct LocalStagingGuard<'a> {
+    dir: &'a cap_std::fs::Dir,
+    name: String,
+    armed: bool,
+}
+
+impl<'a> LocalStagingGuard<'a> {
+    fn new(dir: &'a cap_std::fs::Dir, name: String) -> Self {
+        Self {
+            dir,
+            name,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for LocalStagingGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.dir.remove_file(&self.name);
+        }
+    }
+}
+
+fn open_local_directory(path: &Path) -> Result<cap_std::fs::Dir, String> {
+    cap_std::fs::Dir::create_ambient_dir_all(path, cap_std::ambient_authority())
+        .map_err(|error| format!("failed to create directory {}: {error}", path.display()))?;
+    cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
+        .map_err(|error| format!("failed to open directory {}: {error}", path.display()))
+}
+
+/// Create (if missing) and open a single validated child directory relative
+/// to its held parent. The directory capability confines resolution even if
+/// a local path component is swapped to an outside-pointing symlink.
+fn open_cap_child_dir(parent: &cap_std::fs::Dir, name: &str) -> Result<cap_std::fs::Dir, String> {
+    match parent.create_dir(name) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(format!("failed to create directory {name:?}: {error}"));
+        }
+    }
+    let metadata = parent
+        .symlink_metadata(name)
+        .map_err(|error| format!("failed to stat local entry {name:?}: {error}"))?;
+    if metadata.file_type().is_symlink() {
+        return Err(format!(
+            "refusing to descend through local symlink {name:?}"
+        ));
+    }
+    if !metadata.is_dir() {
+        return Err(format!(
+            "local path exists but is not a directory: {name:?}"
+        ));
+    }
+    parent
+        .open_dir(name)
+        .map_err(|error| format!("failed to open directory {name:?}: {error}"))
+}
+
+/// Unix permission selection without following a symlink: an existing regular
+/// file contributes its rwx bits; otherwise an empty `0666` relative probe
+/// lets the filesystem apply umask/directory defaults. Payload staging stays
+/// private throughout transfer, and the probe is removed on every exit path.
+#[cfg(unix)]
+fn download_permissions_in_dir(
+    dir: &cap_std::fs::Dir,
+    name: &OsStr,
+) -> std::io::Result<cap_std::fs::Permissions> {
+    use cap_std::fs::PermissionsExt;
+
+    match dir.symlink_metadata(name) {
+        Ok(metadata) if metadata.is_file() => {
+            return Ok(cap_std::fs::Permissions::from_mode(
+                metadata.permissions().mode() & 0o777,
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let (probe_name, probe_handle) = create_local_staging_file(dir, ".iris-sftp-mode-", 0o666)?;
+    let mut probe_guard = LocalStagingGuard::new(dir, probe_name.clone());
+    let probe = probe_handle;
+    let permissions = probe.metadata()?.permissions();
+    drop(probe);
+    dir.remove_file(&probe_name)?;
+    probe_guard.disarm();
+    Ok(permissions)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pipelined_download_to_dir(
+    session: Arc<SftpTransferSession>,
+    remote_path: &str,
+    parent_dir: &cap_std::fs::Dir,
+    file_name: &OsStr,
+    file_size: u64,
+    pipeline_depth: usize,
+) -> Result<(), String> {
+    let (staging_name, cap_file) = create_local_staging_file(parent_dir, ".iris-sftp-", 0o600)
+        .map_err(|error| format!("failed to create local staging file: {error}"))?;
+    // Guard declared before the Tokio handle so cancellation/error drops the
+    // handle first (Windows cannot remove an open file) and then removes the
+    // unpublished staging sibling. Successful publication disarms the guard.
+    let mut staging_guard = LocalStagingGuard::new(parent_dir, staging_name.clone());
+    let mut local_file = tokio::fs::File::from_std(cap_file.into_std());
+    let handle = session
+        .open(
+            remote_path.to_string(),
+            OpenFlags::READ,
+            FileAttributes::empty(),
+        )
+        .await
+        .map_err(|error| format!("failed to open remote file {remote_path}: {error}"))?
+        .handle;
+
+    let transfer_result = async {
+        local_file.set_len(file_size).await.map_err(|error| {
+            format!("failed to size local staging file {staging_name:?}: {error}")
+        })?;
+        let mut reads = JoinSet::new();
+        let mut request_offset = 0u64;
+        let mut write_offset = 0u64;
+        let mut completed_chunks = BTreeMap::<u64, Vec<u8>>::new();
+
+        while request_offset < file_size || !reads.is_empty() {
+            while reads.len() + completed_chunks.len() < pipeline_depth
+                && request_offset < file_size
+            {
+                let remaining = file_size - request_offset;
+                let length = remaining.min(SFTP_PIPELINE_CHUNK_BYTES as u64) as usize;
+                let chunk_offset = request_offset;
+                request_offset += length as u64;
+                let request_session = Arc::clone(&session);
+                let request_handle = handle.clone();
+                reads.spawn(async move {
+                    read_sftp_range(request_session, request_handle, chunk_offset, length)
+                        .await
+                        .map(|data| (chunk_offset, data))
+                });
+            }
+
+            let Some(completed) = reads.join_next().await else {
+                break;
+            };
+            let (chunk_offset, data) = match completed {
+                Ok(Ok(chunk)) => chunk,
+                Ok(Err(error)) => {
+                    reads.abort_all();
+                    return Err(error);
+                }
+                Err(error) => {
+                    reads.abort_all();
+                    return Err(format!("SFTP read task failed: {error}"));
+                }
+            };
+            completed_chunks.insert(chunk_offset, data);
+
+            while let Some(data) = completed_chunks.remove(&write_offset) {
+                local_file.write_all(&data).await.map_err(|error| {
+                    format!("failed to write local staging file {staging_name:?} at offset {write_offset}: {error}")
+                })?;
+                write_offset += data.len() as u64;
+            }
+        }
+
+        if write_offset != file_size {
+            return Err(format!(
+                "SFTP download ended at {write_offset} bytes, expected {file_size}"
+            ));
+        }
+        local_file.flush().await.map_err(|error| {
+            format!("failed to flush local staging file {staging_name:?}: {error}")
+        })?;
+        Ok(())
+    }
+    .await;
+
+    let result = close_raw_file(
+        &session,
+        handle,
+        transfer_result,
+        &format!("remote file {remote_path}"),
+    )
+    .await;
+    // Finish Tokio's pending filesystem operations and close the local handle
+    // before installation (also required on Windows).
+    let local_file = cap_std::fs::File::from_std(local_file.into_std().await);
+    result?;
+    #[cfg(unix)]
+    {
+        let permissions = download_permissions_in_dir(parent_dir, file_name)
+            .and_then(|permissions| local_file.set_permissions(permissions));
+        permissions.map_err(|error| {
+            format!(
+                "failed to set download permissions for {}: {error}",
+                file_name.to_string_lossy()
+            )
+        })?;
+    }
+    drop(local_file);
+    parent_dir
+        .rename(&staging_name, parent_dir, file_name)
+        .map_err(|error| format!("failed to publish local file {file_name:?}: {error}"))?;
+    staging_guard.disarm();
+    Ok(())
+}
+
 fn download_directory_tree<'a>(
     session: &'a SftpSession,
     transfer_session: Arc<SftpTransferSession>,
@@ -1537,15 +1795,8 @@ fn download_directory_tree<'a>(
     local_root: &'a Path,
 ) -> BoxFuture<'a, Result<(), String>> {
     Box::pin(async move {
-        tokio::fs::create_dir_all(local_root)
-            .await
-            .map_err(|error| {
-                format!(
-                    "failed to create directory {}: {error}",
-                    local_root.display()
-                )
-            })?;
-        let mut stack = vec![(remote_root.to_string(), local_root.to_path_buf())];
+        let root_dir = open_local_directory(local_root)?;
+        let mut stack = vec![(remote_root.to_string(), root_dir)];
 
         while let Some((remote_dir, local_dir)) = stack.pop() {
             let entries = session
@@ -1562,24 +1813,27 @@ fn download_directory_tree<'a>(
                     )
                 })?;
                 let child_remote = join_remote_path(&remote_dir, &child_name);
-                let child_local = local_dir.join(&child_name);
                 if entry.metadata().is_dir() {
-                    tokio::fs::create_dir_all(&child_local)
+                    let child_dir = open_cap_child_dir(&local_dir, &child_name)?;
+                    stack.push((child_remote, child_dir));
+                } else {
+                    let size = session
+                        .metadata(child_remote.clone())
                         .await
                         .map_err(|error| {
-                            format!(
-                                "failed to create directory {}: {error}",
-                                child_local.display()
-                            )
+                            format!("failed to stat remote file {child_remote}: {error}")
+                        })?
+                        .size
+                        .ok_or_else(|| {
+                            format!("remote file size is unavailable for {child_remote}")
                         })?;
-                    stack.push((child_remote, child_local));
-                } else {
-                    download_file(
-                        session,
+                    pipelined_download_to_dir(
                         Arc::clone(&transfer_session),
-                        pipeline_depth,
                         &child_remote,
-                        &child_local,
+                        &local_dir,
+                        OsStr::new(&child_name),
+                        size,
+                        pipeline_depth,
                     )
                     .await?;
                 }
@@ -1609,7 +1863,6 @@ async fn download_file(
     remote_path: &str,
     local_path: &Path,
 ) -> Result<(), String> {
-    ensure_local_parent(local_path).await?;
     let size = session
         .metadata(remote_path.to_string())
         .await
@@ -1783,33 +2036,6 @@ async fn pipelined_upload(
     }
 }
 
-// Atomic replacement cannot preserve inode ownership, ACLs or hard links like
-// truncation did. Preserve regular-file rwx bits, but never copy privilege bits
-// onto a new inode. Symlinks are replaced, not followed for permission selection.
-#[cfg(unix)]
-fn download_permissions(local_path: &Path, parent: &Path) -> std::io::Result<std::fs::Permissions> {
-    use std::os::unix::fs::PermissionsExt;
-
-    match std::fs::symlink_metadata(local_path) {
-        Ok(metadata) if metadata.is_file() => {
-            return Ok(std::fs::Permissions::from_mode(
-                metadata.permissions().mode() & 0o777,
-            ));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    // Let the filesystem apply 0666-and-umask (and directory defaults) without
-    // reading/changing the process-wide umask. This probe stays empty and is
-    // removed on drop: payload staging must remain private throughout transfer.
-    let probe = tempfile::Builder::new()
-        .prefix(".iris-sftp-mode-")
-        .permissions(std::fs::Permissions::from_mode(0o666))
-        .tempfile_in(parent)?;
-    Ok(probe.as_file().metadata()?.permissions())
-}
-
 async fn pipelined_download(
     session: Arc<SftpTransferSession>,
     remote_path: &str,
@@ -1821,122 +2047,22 @@ async fn pipelined_download(
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let staging = tempfile::Builder::new()
-        .prefix(".iris-sftp-")
-        .tempfile_in(parent)
-        .map_err(|error| format!("failed to create local staging file: {error}"))?;
-    let (local_file, staging) = staging.into_parts();
-    let mut local_file = tokio::fs::File::from_std(local_file);
-    let handle = session
-        .open(
-            remote_path.to_string(),
-            OpenFlags::READ,
-            FileAttributes::empty(),
-        )
-        .await
-        .map_err(|error| format!("failed to open remote file {remote_path}: {error}"))?
-        .handle;
-
-    let transfer_result = async {
-        local_file.set_len(file_size).await.map_err(|error| {
-            format!(
-                "failed to size local file {}: {error}",
-                local_path.display()
-            )
-        })?;
-        let mut reads = JoinSet::new();
-        let mut request_offset = 0u64;
-        let mut write_offset = 0u64;
-        let mut completed_chunks = BTreeMap::<u64, Vec<u8>>::new();
-
-        while request_offset < file_size || !reads.is_empty() {
-            while reads.len() + completed_chunks.len() < pipeline_depth
-                && request_offset < file_size
-            {
-                let remaining = file_size - request_offset;
-                let length = remaining.min(SFTP_PIPELINE_CHUNK_BYTES as u64) as usize;
-                let chunk_offset = request_offset;
-                request_offset += length as u64;
-                let request_session = Arc::clone(&session);
-                let request_handle = handle.clone();
-                reads.spawn(async move {
-                    read_sftp_range(request_session, request_handle, chunk_offset, length)
-                        .await
-                        .map(|data| (chunk_offset, data))
-                });
-            }
-
-            let Some(completed) = reads.join_next().await else {
-                break;
-            };
-            let (chunk_offset, data) = match completed {
-                Ok(Ok(chunk)) => chunk,
-                Ok(Err(error)) => {
-                    reads.abort_all();
-                    return Err(error);
-                }
-                Err(error) => {
-                    reads.abort_all();
-                    return Err(format!("SFTP read task failed: {error}"));
-                }
-            };
-            completed_chunks.insert(chunk_offset, data);
-
-            while let Some(data) = completed_chunks.remove(&write_offset) {
-                local_file.write_all(&data).await.map_err(|error| {
-                    format!(
-                        "failed to write local file {} at offset {write_offset}: {error}",
-                        local_path.display()
-                    )
-                })?;
-                write_offset += data.len() as u64;
-            }
-        }
-
-        if write_offset != file_size {
-            return Err(format!(
-                "SFTP download ended at {write_offset} bytes, expected {file_size}"
-            ));
-        }
-        local_file.flush().await.map_err(|error| {
-            format!(
-                "failed to flush local file {}: {error}",
-                local_path.display()
-            )
-        })?;
-        Ok(())
-    }
-    .await;
-
-    let result = close_raw_file(
-        &session,
-        handle,
-        transfer_result,
-        &format!("remote file {remote_path}"),
-    )
-    .await;
-    // Finish Tokio's pending filesystem operations and close the local handle
-    // before installation (also required on Windows).
-    let local_file = local_file.into_std().await;
-    result?;
-    #[cfg(unix)]
-    {
-        let permissions = download_permissions(local_path, parent)
-            .and_then(|permissions| local_file.set_permissions(permissions));
-        permissions.map_err(|error| {
-            format!(
-                "failed to set download permissions for {}: {error}",
-                local_path.display()
-            )
-        })?;
-    }
-    drop(local_file);
-    staging.persist(local_path).map_err(|error| {
+    let file_name = local_path.file_name().ok_or_else(|| {
         format!(
-            "failed to publish local file {}: {error}",
+            "local destination has no file name: {}",
             local_path.display()
         )
-    })
+    })?;
+    let parent_dir = open_local_directory(parent)?;
+    pipelined_download_to_dir(
+        session,
+        remote_path,
+        &parent_dir,
+        file_name,
+        file_size,
+        pipeline_depth,
+    )
+    .await
 }
 
 async fn read_sftp_range(
@@ -1985,15 +2111,6 @@ async fn close_raw_file(
         (Err(error), Ok(())) => Err(error),
         (Err(error), Err(close_error)) => Err(format!("{error}; {close_error}")),
     }
-}
-
-async fn ensure_local_parent(path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|error| format!("failed to create directory {}: {error}", parent.display()))?;
-    }
-    Ok(())
 }
 
 async fn ensure_remote_parent(
@@ -3801,6 +3918,114 @@ mod tests {
             control.close().await.unwrap();
             session.close_session().unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn download_directory_tree_refuses_preexisting_local_symlink_escape() {
+        let server = MemorySftpServer::default();
+        server
+            .files
+            .lock()
+            .await
+            .insert("/tree/sub/payload".into(), b"remote".to_vec());
+        let (session, server) = memory_sftp_with_server(server).await;
+        let control = memory_control_session(&server).await;
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("destination");
+        std::fs::create_dir_all(&destination).unwrap();
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let sentinel = outside.join("sentinel");
+        std::fs::write(&sentinel, b"sentinel").unwrap();
+        std::os::unix::fs::symlink(&outside, destination.join("sub")).unwrap();
+        let error =
+            download_directory_tree(&control, Arc::clone(&session), 1, "/tree", &destination)
+                .await
+                .expect_err("pre-existing symlink must fail closed");
+        assert!(
+            error.contains("symlink"),
+            "must refuse symlink descent, got: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&sentinel).unwrap(),
+            b"sentinel",
+            "outside sentinel must be untouched"
+        );
+        assert_eq!(
+            std::fs::read_dir(&outside).unwrap().count(),
+            1,
+            "outside must gain no payload"
+        );
+        assert!(
+            std::fs::symlink_metadata(destination.join("sub"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "pre-existing symlink must remain a symlink"
+        );
+        control.close().await.unwrap();
+        session.close_session().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn download_through_retained_dir_handle_survives_path_swap() {
+        let server = MemorySftpServer::default();
+        server
+            .files
+            .lock()
+            .await
+            .insert("/tree/sub/payload".into(), b"retained".to_vec());
+        let (session, _server) = memory_sftp_with_server(server).await;
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("destination");
+        std::fs::create_dir_all(&destination).unwrap();
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let sentinel = outside.join("sentinel");
+        std::fs::write(&sentinel, b"sentinel").unwrap();
+        let root = cap_std::fs::Dir::open_ambient_dir(&destination, cap_std::ambient_authority())
+            .expect("open destination root");
+        let retained = open_cap_child_dir(&root, "sub").expect("open child dir");
+        // Deterministic swap: rename the opened directory away, then plant a
+        // symlink at its old name pointing outside.
+        let renamed = destination.join("sub-renamed");
+        std::fs::rename(destination.join("sub"), &renamed).unwrap();
+        std::os::unix::fs::symlink(&outside, destination.join("sub")).unwrap();
+        pipelined_download_to_dir(
+            Arc::clone(&session),
+            "/tree/sub/payload",
+            &retained,
+            OsStr::new("payload"),
+            8,
+            1,
+        )
+        .await
+        .expect("retained handle download");
+        assert_eq!(
+            std::fs::read(renamed.join("payload")).unwrap(),
+            b"retained",
+            "data must land in the renamed original directory"
+        );
+        assert_eq!(
+            std::fs::read(&sentinel).unwrap(),
+            b"sentinel",
+            "outside sentinel must be untouched"
+        );
+        assert_eq!(
+            std::fs::read_dir(&outside).unwrap().count(),
+            1,
+            "outside must gain no payload"
+        );
+        assert!(
+            std::fs::symlink_metadata(destination.join("sub"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "planted symlink must remain unreplaced"
+        );
+        session.close_session().unwrap();
     }
 
     #[tokio::test]

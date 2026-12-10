@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 iris-core-domain = { workspace = true }
 iris-platform-integration = { workspace = true }
+cap-std = "4.0.3"
 russh = { workspace = true }
 russh-sftp = { workspace = true }
 tokio = { workspace = true }
