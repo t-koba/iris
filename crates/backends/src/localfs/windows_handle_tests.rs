@@ -3,9 +3,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::windows::{
     fs::{symlink_dir, OpenOptionsExt},
-    io::{AsRawHandle, FromRawHandle},
+    io::{AsHandle, AsRawHandle, FromRawHandle},
 };
-use std::path::Path;
+use std::path::{Component, Path};
 use std::ptr;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED,
@@ -270,6 +270,47 @@ fn require_temp_volume_is_ntfs(temp: &tempfile::TempDir) {
         name, "NTFS",
         "handle probes require NTFS; temp fixture must reside on NTFS"
     );
+}
+
+fn pin_directory_chain(root: &Path, relative: &Path) -> io::Result<Vec<File>> {
+    // `root` is the trusted start for this synthetic probe. A production walk
+    // must start at a validated volume root and check every intervening component.
+    let mut current = root.to_path_buf();
+    let mut pins = Vec::new();
+    let root_handle = pin(&current)?;
+    require_plain_directory(&root_handle)?;
+    pins.push(root_handle);
+
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "directory walk accepts only normal relative components",
+            ));
+        };
+        current.push(name);
+        let handle = pin(&current)?;
+        require_plain_directory(&handle)?;
+        pins.push(handle);
+    }
+    Ok(pins)
+}
+
+fn require_plain_directory(handle: &File) -> io::Result<()> {
+    let tag = attribute_tag(handle);
+    if tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "directory component is a reparse point",
+        ));
+    }
+    if tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "directory component is not a directory",
+        ));
+    }
+    Ok(())
 }
 
 fn log_nonempty_disposition_attempt(context: &str, pin: &File) {
@@ -633,10 +674,17 @@ fn pinned_directory_chain_blocks_renaming_its_path_components() {
     let moved_nested = root.join("moved-nested");
     fs::create_dir_all(&nested).unwrap();
 
-    // A component-by-component no-follow walk relies on each checked directory
-    // staying at its name until its child has been opened and pinned.
-    let root_pin = pin(&root).unwrap();
-    let nested_pin = pin(&nested).unwrap();
+    let expected_root = super::stable_id::get_stable_id(&root).unwrap();
+    let expected_nested = super::stable_id::get_stable_id(&nested).unwrap();
+    let pins = pin_directory_chain(&root, Path::new("nested")).unwrap();
+    assert_eq!(
+        super::stable_id::get_stable_id_from_handle(pins[0].as_handle()).unwrap(),
+        expected_root
+    );
+    assert_eq!(
+        super::stable_id::get_stable_id_from_handle(pins[1].as_handle()).unwrap(),
+        expected_nested
+    );
     assert_mutation_denied(
         "rename pinned root directory",
         fs::rename(&root, &moved_root).unwrap_err(),
@@ -649,8 +697,51 @@ fn pinned_directory_chain_blocks_renaming_its_path_components() {
     assert!(nested.try_exists().unwrap());
     assert!(!moved_root.try_exists().unwrap());
     assert!(!moved_nested.try_exists().unwrap());
-    drop(nested_pin);
-    drop(root_pin);
+
+    drop(pins);
+    fs::rename(&nested, &moved_nested).unwrap();
+    fs::rename(&root, &moved_root).unwrap();
+    assert!(moved_root.join("moved-nested").try_exists().unwrap());
+}
+
+#[test]
+fn component_walk_rejects_intermediate_symlink_and_releases_parent_pins() {
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let root = temp.path().join("root");
+    let target = temp.path().join("outside");
+    let moved_root = temp.path().join("moved-root");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("child"), b"outside root").unwrap();
+    if let Err(error) = symlink_dir(&target, root.join("link")) {
+        match error.raw_os_error().map(|code| code as u32) {
+            Some(
+                ERROR_PRIVILEGE_NOT_HELD
+                | ERROR_ACCESS_DENIED
+                | ERROR_NOT_SUPPORTED
+                | ERROR_INVALID_FUNCTION,
+            ) => {
+                println!("synthetic directory symlink unavailable: {error}");
+                return;
+            }
+            _ => panic!("create synthetic directory symlink: {error}"),
+        }
+    }
+
+    let error = pin_directory_chain(&root, Path::new("link/child")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        fs::read(root.join("link").join("child")).unwrap(),
+        b"outside root"
+    );
+
+    // Returning the reparse-point error drops every acquired ancestor handle.
+    fs::rename(&root, &moved_root).unwrap();
+    assert_eq!(
+        fs::read(moved_root.join("link").join("child")).unwrap(),
+        b"outside root"
+    );
 }
 
 #[test]
