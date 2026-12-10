@@ -22,6 +22,8 @@ Iris verifies the SSH host key against the SSH `known_hosts` trust source. Unkno
 
 Passwords and private-key passphrases are stored only in the operating system's credential store. The saved connection configuration contains non-secret settings and an opaque credential reference, not the secret itself. If saved credentials cannot be read, the connection remains saved but cannot authenticate. Restore access to the OS credential store, or enter a replacement credential after the store is available.
 
+During an SFTP-to-local copy, Iris validates server-supplied entry names and opens destination directories without following symlinks or reparse points, preventing remote names or link substitutions from redirecting writes through a path. This is not a sandbox against local filesystem changes: an opened directory handle follows the same directory if a local process renames it, so a process with permission to move the selected root or a descendant can relocate an in-progress download. Keep the destination tree stable while copying.
+
 ## Browse and copy out
 
 SFTP locations use Iris's normal paginated listing and file preview. Use the regular Copy operation to copy files or folders from SFTP to a local destination. Iris does not write to an SFTP server: uploads, delete, rename, and Move are unavailable.

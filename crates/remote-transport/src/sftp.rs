@@ -1530,13 +1530,14 @@ fn validate_download_entry_name_on(name: &str, windows: bool) -> Result<(), Stri
     Ok(())
 }
 
-/// Capability-confined helpers for recursive downloads.
+/// Directory-capability helpers for recursive downloads.
 ///
-/// The user-selected local root is opened once as a `cap_std::fs::Dir`; every
-/// descendant directory and file is then addressed relative to a held parent
-/// `Dir`. Same-directory `Dir::rename` publishes atomically, so a local
-/// symlink or rename swap of any path component cannot redirect payload
-/// outside the selection.
+/// The selected root and each descent are addressed relative to held `Dir`
+/// handles, and child opens do not follow symlinks/reparse points. This prevents
+/// remote-controlled names and link substitutions from redirecting operations
+/// through a path. It is not a sandbox against local namespace changes: a
+/// handle follows its directory inode if a local actor renames it outside the
+/// selected tree, and subsequent writes follow that move.
 fn cap_staging_name(prefix: &str) -> io::Result<String> {
     let mut random = [0; 16];
     getrandom::fill(&mut random).map_err(io::Error::other)?;
@@ -4021,8 +4022,10 @@ mod tests {
         let root = cap_std::fs::Dir::open_ambient_dir(&destination, cap_std::ambient_authority())
             .expect("open destination root");
         let retained = open_cap_child_dir(&root, "sub").expect("open child dir");
-        // Deterministic swap: rename the opened directory away, then plant a
-        // symlink at its old name pointing outside.
+        // Deterministic in-root swap: the retained handle continues to refer
+        // to the original directory, not the symlink planted at its old name.
+        // This verifies identity binding, not confinement against an actor
+        // moving the directory outside the selected root.
         let renamed = destination.join("sub-renamed");
         std::fs::rename(destination.join("sub"), &renamed).unwrap();
         std::os::unix::fs::symlink(&outside, destination.join("sub")).unwrap();
