@@ -1610,8 +1610,8 @@ fn open_local_directory(path: &Path) -> Result<cap_std::fs::Dir, String> {
 }
 
 /// Create (if missing) and open a single validated child directory relative
-/// to its held parent. The directory capability confines resolution even if
-/// a local path component is swapped to an outside-pointing symlink.
+/// to its held parent. The no-follow open is atomic with respect to the path
+/// lookup, so a concurrent symlink replacement cannot redirect descent.
 fn open_cap_child_dir(parent: &cap_std::fs::Dir, name: &str) -> Result<cap_std::fs::Dir, String> {
     match parent.create_dir(name) {
         Ok(()) => {}
@@ -1620,22 +1620,22 @@ fn open_cap_child_dir(parent: &cap_std::fs::Dir, name: &str) -> Result<cap_std::
             return Err(format!("failed to create directory {name:?}: {error}"));
         }
     }
-    let metadata = parent
-        .symlink_metadata(name)
-        .map_err(|error| format!("failed to stat local entry {name:?}: {error}"))?;
-    if metadata.file_type().is_symlink() {
-        return Err(format!(
-            "refusing to descend through local symlink {name:?}"
-        ));
-    }
-    if !metadata.is_dir() {
-        return Err(format!(
-            "local path exists but is not a directory: {name:?}"
-        ));
-    }
-    parent
-        .open_dir(name)
-        .map_err(|error| format!("failed to open directory {name:?}: {error}"))
+    open_cap_directory_nofollow(parent, name)
+}
+
+fn open_cap_directory_nofollow(
+    parent: &cap_std::fs::Dir,
+    name: &str,
+) -> Result<cap_std::fs::Dir, String> {
+    let parent_file = parent
+        .try_clone()
+        .map_err(|error| format!("failed to clone local directory capability: {error}"))?
+        .into_std_file();
+    let child =
+        cap_primitives::fs::open_dir_nofollow(&parent_file, Path::new(name)).map_err(|error| {
+            format!("failed to open local directory {name:?} without following symlinks: {error}")
+        })?;
+    Ok(cap_std::fs::Dir::from_std_file(child))
 }
 
 /// Unix permission selection without following a symlink: an existing regular
@@ -3968,6 +3968,37 @@ mod tests {
         );
         control.close().await.unwrap();
         session.close_session().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_directory_open_rejects_symlink_swap_before_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("destination");
+        std::fs::create_dir_all(&destination).unwrap();
+        let parent = cap_std::fs::Dir::open_ambient_dir(&destination, cap_std::ambient_authority())
+            .expect("open destination root");
+        let other = destination.join("other");
+        std::fs::create_dir(&other).unwrap();
+        let sentinel = other.join("payload");
+        std::fs::write(&sentinel, b"existing sibling data").unwrap();
+        let renamed = destination.join("sub-renamed");
+
+        std::fs::create_dir(destination.join("sub")).unwrap();
+        std::fs::rename(destination.join("sub"), &renamed).unwrap();
+        std::os::unix::fs::symlink("other", destination.join("sub")).unwrap();
+        let error = open_cap_directory_nofollow(&parent, "sub")
+            .expect_err("a replacement symlink must not redirect the child open");
+        assert!(error.contains("without following symlinks"));
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"existing sibling data");
+        assert!(renamed.is_dir(), "the created directory remains intact");
+        assert!(
+            std::fs::symlink_metadata(destination.join("sub"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the replacement symlink must remain untouched"
+        );
     }
 
     #[cfg(unix)]
