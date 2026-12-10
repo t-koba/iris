@@ -624,6 +624,36 @@ fn late_child_creation_cannot_be_lost_to_directory_disposition() {
 }
 
 #[test]
+fn pinned_directory_chain_blocks_renaming_its_path_components() {
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let root = temp.path().join("root");
+    let nested = root.join("nested");
+    let moved_root = temp.path().join("moved-root");
+    let moved_nested = root.join("moved-nested");
+    fs::create_dir_all(&nested).unwrap();
+
+    // A component-by-component no-follow walk relies on each checked directory
+    // staying at its name until its child has been opened and pinned.
+    let root_pin = pin(&root).unwrap();
+    let nested_pin = pin(&nested).unwrap();
+    assert_mutation_denied(
+        "rename pinned root directory",
+        fs::rename(&root, &moved_root).unwrap_err(),
+    );
+    assert_mutation_denied(
+        "rename pinned nested directory",
+        fs::rename(&nested, &moved_nested).unwrap_err(),
+    );
+    assert!(root.try_exists().unwrap());
+    assert!(nested.try_exists().unwrap());
+    assert!(!moved_root.try_exists().unwrap());
+    assert!(!moved_nested.try_exists().unwrap());
+    drop(nested_pin);
+    drop(root_pin);
+}
+
+#[test]
 fn directory_pin_opens_the_reparse_point_not_its_target() {
     // The symlink tag is declared in Win32_System_SystemServices, not enabled here.
     const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
