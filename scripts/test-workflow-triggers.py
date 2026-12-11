@@ -639,6 +639,26 @@ def windows_sftp_agent_contract():
     )
 
 
+def source_safety_scan_contract(workflow=ci):
+    """Run the existing bounded source-safety scan first in workflow-contracts."""
+    job = ci_job_block("workflow-contracts", workflow)
+    scan = ci_step_block("Source safety policy", "workflow-contracts", workflow)
+    scanner = (root / "scripts/check-unsafe-rust.py").read_text(encoding="utf-8")
+    checkout = "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7"
+    source_step = "      - name: Source safety policy"
+    actionlint_step = "      - name: Install pinned actionlint 1.7.12"
+    steps = re.findall(r"(?m)^      - (?:name: [^\n]+|uses: [^\n]+)$", job)
+    return (
+        bool(scan)
+        and job.count("python3 scripts/check-unsafe-rust.py") == 1
+        and workflow.count("python3 scripts/check-unsafe-rust.py") == 1
+        and steps[:2] == [checkout, source_step]
+        and in_order(job, "python3 scripts/check-unsafe-rust.py")
+        and job.find(source_step) < job.find(actionlint_step)
+        and "MAX_UNSAFE_TOKENS = 125" in scanner
+    )
+
+
 def pinned_actionlint_contract():
     """The workflow-contracts job pins actionlint and diffs a sorted baseline."""
     job = ci_job_block("workflow-contracts")
@@ -1339,6 +1359,8 @@ permissions:
     "Workspace tests run unconditionally in the main CI test job": workspace_tests_unconditional(),
     "Workspace-tests guard rejects a disabled Tests step": workspace_tests_mutation_regression(),
     "Workspace-tests guard rejects a gated test job": workspace_tests_job_gate_mutation_regression(),
+    "Source-safety scan runs once as the first workflow-contract check with its 125-token limit":
+        source_safety_scan_contract(),
     "Workflow contract checks run independently of platform integration": ci_job_has(
         "workflow-contracts",
         "run: python3 scripts/test-workflow-triggers.py",
