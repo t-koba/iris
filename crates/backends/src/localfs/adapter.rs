@@ -2288,6 +2288,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_streamed_write_removes_partial_staging() {
+        struct PartialThenWaitingReader {
+            started: std::sync::Arc<tokio::sync::Notify>,
+            emitted_partial: bool,
+            signaled_wait: bool,
+        }
+        impl AsyncRead for PartialThenWaitingReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                buffer: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                if !self.emitted_partial {
+                    buffer.put_slice(b"partial");
+                    self.emitted_partial = true;
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                if !self.signaled_wait {
+                    self.signaled_wait = true;
+                    self.started.notify_one();
+                }
+                std::task::Poll::Pending
+            }
+        }
+
+        let temp = TempDir::new().expect("tempdir");
+        let backend_id = BackendId("stream-cancel-test".into());
+        let adapter = LocalFsAdapter::new(temp.path().into(), backend_id.clone());
+        let destination = file_ref(&backend_id, "dst.txt");
+        let destination_path = temp.path().join("dst.txt");
+        let started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let reader = PartialThenWaitingReader {
+            started: std::sync::Arc::clone(&started),
+            emitted_partial: false,
+            signaled_wait: false,
+        };
+        let task = tokio::spawn(async move {
+            adapter
+                .write_from_reader(
+                    &destination,
+                    Box::pin(reader),
+                    Some(32),
+                    ConflictResolution::Fail,
+                )
+                .await
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .expect("stream should reach a pending read after receiving partial data");
+        assert!(!destination_path.exists());
+        let entries = std::fs::read_dir(temp.path())
+            .expect("list staging")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("staging entries");
+        assert_eq!(entries.len(), 1, "the in-flight write owns one staging dir");
+        assert!(entries[0]
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".iris-write-"));
+        assert!(entries[0].path().join("data").is_file());
+
+        task.abort();
+        assert!(task.await.expect_err("aborted write task").is_cancelled());
+        assert!(
+            !destination_path.exists(),
+            "canceled write must not install destination"
+        );
+        assert_eq!(
+            std::fs::read_dir(temp.path())
+                .expect("list after cancel")
+                .count(),
+            0,
+            "dropping the write future must clean its partial staging directory"
+        );
+    }
+
+    #[tokio::test]
     async fn nfs_non_overwrite_fails_closed_without_mutation() {
         let temp = TempDir::new().expect("tempdir");
         let backend_id = BackendId("nfs-conflict-test".into());
