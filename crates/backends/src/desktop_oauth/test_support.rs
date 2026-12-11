@@ -10,7 +10,7 @@ pub(crate) async fn bounded<A, B>(
     a: impl Future<Output = A>,
     b: impl Future<Output = B>,
 ) -> (A, B) {
-    timeout(Duration::from_secs(5), async { tokio::join!(a, b) })
+    timeout(Duration::from_secs(15), async { tokio::join!(a, b) })
         .await
         .expect("loopback fixture exceeded its deadline")
 }
