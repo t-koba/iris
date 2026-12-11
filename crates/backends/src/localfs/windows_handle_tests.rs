@@ -2094,3 +2094,102 @@ async fn adapter_pin_rejects_traversal_directories_and_wrong_backend() {
     assert!(adapter.pin_move_source(&lossy).await.is_err());
     assert!(!adapter.capabilities().can_pin_move_source);
 }
+
+#[tokio::test]
+async fn adapter_pin_drop_releases_handles_without_explicit_release() {
+    use crate::localfs::adapter::LocalFsAdapter;
+    use iris_core_domain::backend_adapter::BackendAdapter;
+    use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef};
+
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let parent = temp.path().join("parent");
+    let root = parent.join("root");
+    let mid = root.join("mid");
+    fs::create_dir_all(&mid).unwrap();
+    let file = mid.join("file.txt");
+    fs::write(&file, b"drop-cleanup").unwrap();
+
+    let backend_id = BackendId("adapter-pin-drop-cleanup".to_string());
+    let adapter = LocalFsAdapter::new(root.clone(), backend_id.clone());
+    assert!(!adapter.capabilities().can_pin_move_source);
+    assert!(!adapter.capabilities().can_conditional_trash);
+
+    let native = super::stable_id::get_stable_id(&file).unwrap();
+    let source = ObjectRef {
+        context: Some(super::move_pin::native_file_context(native)),
+        local_path_is_lossy: false,
+        key: ObjectKey {
+            backend_id: backend_id.clone(),
+            stable_id: iris_core_domain::types::object::StableId(
+                iris_platform_integration::staging::encode_path(&file),
+            ),
+        },
+        parent_stable_id: None,
+        display_path: "mid/file.txt".to_string(),
+    };
+
+    let pinned = adapter.pin_move_source(&source).await.expect("pin");
+    assert!(!adapter.capabilities().can_pin_move_source);
+    assert!(!adapter.capabilities().can_conditional_trash);
+
+    let file_moved = mid.join("file-moved.txt");
+    let mid_moved = root.join("mid-moved");
+    let moved_root = parent.join("moved-root");
+    let parent_moved = temp.path().join("parent-moved");
+
+    assert_mutation_denied(
+        "rename pinned file",
+        fs::rename(&file, &file_moved).unwrap_err(),
+    );
+    assert_mutation_denied(
+        "rename pinned intermediate directory",
+        fs::rename(&mid, &mid_moved).unwrap_err(),
+    );
+    assert_mutation_denied(
+        "rename pinned root",
+        fs::rename(&root, &moved_root).unwrap_err(),
+    );
+    assert_mutation_denied(
+        "rename pinned ancestor",
+        fs::rename(&parent, &parent_moved).unwrap_err(),
+    );
+    assert!(!file_moved.try_exists().unwrap());
+    assert!(!mid_moved.try_exists().unwrap());
+    assert!(!moved_root.try_exists().unwrap());
+    assert!(!parent_moved.try_exists().unwrap());
+    assert_eq!(fs::read(&file).unwrap(), b"drop-cleanup");
+
+    // RAII cleanup: drop the pinned ref without an explicit release call.
+    drop(pinned);
+
+    fs::rename(&file, &file_moved).unwrap();
+    assert_eq!(fs::read(&file_moved).unwrap(), b"drop-cleanup");
+    fs::rename(&file_moved, &file).unwrap();
+
+    fs::rename(&mid, &mid_moved).unwrap();
+    assert!(mid_moved.join("file.txt").try_exists().unwrap());
+    fs::rename(&mid_moved, &mid).unwrap();
+
+    fs::rename(&root, &moved_root).unwrap();
+    assert_eq!(
+        fs::read(moved_root.join("mid/file.txt")).unwrap(),
+        b"drop-cleanup"
+    );
+    fs::rename(&moved_root, &root).unwrap();
+
+    fs::rename(&parent, &parent_moved).unwrap();
+    assert_eq!(
+        fs::read(parent_moved.join("root/mid/file.txt")).unwrap(),
+        b"drop-cleanup"
+    );
+    fs::rename(&parent_moved, &parent).unwrap();
+
+    assert_eq!(fs::read(&file).unwrap(), b"drop-cleanup");
+    assert!(!file_moved.try_exists().unwrap());
+    assert!(!mid_moved.try_exists().unwrap());
+    assert!(!moved_root.try_exists().unwrap());
+    assert!(!parent_moved.try_exists().unwrap());
+    assert!(!adapter.capabilities().can_pin_move_source);
+    assert!(!adapter.capabilities().can_conditional_trash);
+}

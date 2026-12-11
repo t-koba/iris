@@ -1716,8 +1716,25 @@ mod tests {
         }
     }
 
+    struct PinnedBytesGuard {
+        bytes: Vec<u8>,
+        drops: Arc<AtomicU32>,
+    }
+
+    impl Drop for PinnedBytesGuard {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     fn pinned_bytes(object: &ObjectRef) -> Option<&Vec<u8>> {
-        object.context.as_ref()?.downcast_ref()
+        let context = object.context.as_ref()?;
+        if let Some(bytes) = context.downcast_ref::<Vec<u8>>() {
+            return Some(bytes);
+        }
+        context
+            .downcast_ref::<PinnedBytesGuard>()
+            .map(|guard| &guard.bytes)
     }
 
     struct MockBackend {
@@ -1748,6 +1765,7 @@ mod tests {
         cancel_during_destination_currentness: Option<TransferControl>,
         removed_revision: Mutex<Option<Vec<u8>>>,
         pin_release_calls: AtomicU32,
+        pin_drop_counter: Option<Arc<AtomicU32>>,
         require_content_length: bool,
         generated_source: Option<(String, u64)>,
         source_bytes_read: Arc<AtomicU64>,
@@ -1808,6 +1826,7 @@ mod tests {
                 cancel_during_destination_currentness: None,
                 removed_revision: Mutex::new(None),
                 pin_release_calls: AtomicU32::new(0),
+                pin_drop_counter: None,
                 require_content_length: false,
                 generated_source: None,
                 source_bytes_read: Arc::new(AtomicU64::new(0)),
@@ -2430,8 +2449,16 @@ mod tests {
 
         async fn pin_move_source(&self, src: &ObjectRef) -> Result<ObjectRef, BackendError> {
             assert!(self.versioned);
+            let bytes = self.get(&src.display_path).unwrap();
+            let context = match &self.pin_drop_counter {
+                Some(counter) => ObjectContext::new(PinnedBytesGuard {
+                    bytes,
+                    drops: Arc::clone(counter),
+                }),
+                None => ObjectContext::new(bytes),
+            };
             Ok(ObjectRef {
-                context: Some(ObjectContext::new(self.get(&src.display_path).unwrap())),
+                context: Some(context),
                 ..src.clone()
             })
         }
@@ -2927,6 +2954,75 @@ mod tests {
         );
         assert!(destination.get(&dst.display_path).is_none());
         assert!(source.removed_revision.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn aborted_relay_move_drops_pinned_source_without_explicit_release() {
+        let mut source = MockBackend::new("versioned", false);
+        source.versioned = true;
+        let payload: Vec<u8> = (0..256 * 1024).map(|index| (index % 251) as u8).collect();
+        source.put("a.bin", &payload);
+        let pin_drops = Arc::new(AtomicU32::new(0));
+        source.pin_drop_counter = Some(Arc::clone(&pin_drops));
+        let source = Arc::new(source);
+        let mut destination = MockBackend::new("destination", false);
+        let gate = Arc::new(StreamWriteGate::new(Arc::clone(&source.source_bytes_read)));
+        destination.stream_write_gate = Some(Arc::clone(&gate));
+        let destination = Arc::new(destination);
+        let src = make_ref("versioned", "a.bin");
+        let dst = make_ref("destination", "b.bin");
+        let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+        let task = tokio::spawn({
+            let source = Arc::clone(&source);
+            let destination = Arc::clone(&destination);
+            let src = src.clone();
+            let dst = dst.clone();
+            async move {
+                move_via_copy_with_verify_and_control(
+                    source.as_ref(),
+                    &src,
+                    destination.as_ref(),
+                    &dst,
+                    &tx,
+                    MoveCopyOptions {
+                        server_side: false,
+                        ..MoveCopyOptions::default()
+                    },
+                )
+                .await
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), gate.started.notified())
+            .await
+            .expect("destination should block after the source is pinned and partially read");
+        task.abort();
+        let join = task.await;
+        assert!(join.is_err(), "aborted transfer should not complete");
+        assert!(
+            join.unwrap_err().is_cancelled(),
+            "abort should cancel the transfer task"
+        );
+
+        assert_eq!(
+            pin_drops.load(Ordering::Relaxed),
+            1,
+            "dropping the transfer future must release the pinned RAII context"
+        );
+        assert_eq!(
+            source.pin_release_calls.load(Ordering::Relaxed),
+            0,
+            "explicit async pin release cannot run after the future is dropped"
+        );
+        assert_eq!(
+            source.get(&src.display_path).as_deref(),
+            Some(payload.as_slice()),
+            "aborted move must leave the source revision untouched"
+        );
+        assert!(source.deleted_paths().is_empty());
+        assert!(source.removed_revision.lock().unwrap().is_none());
+        assert!(destination.get(&dst.display_path).is_none());
+        assert_eq!(destination.stream_write_count(), 0);
     }
 
     #[tokio::test]
