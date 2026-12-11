@@ -1261,24 +1261,56 @@ async fn authenticate_with_agent(handle: &mut SshHandle, username: &str) -> Resu
     authenticate_with_agent_client(handle, username, &mut AgentClient::connect(stream)).await
 }
 
+/// Windows OpenSSH agent pipe; needs a running OpenSSH Authentication Agent
+/// with the key loaded. Never touched by synthetic tests, which use an
+/// isolated `iris-synthetic-ssh-agent-*` pipe instead.
 #[cfg(windows)]
-async fn authenticate_with_agent(handle: &mut SshHandle, username: &str) -> Result<(), String> {
-    use russh::keys::agent::client::AgentClient;
+const OPENSSH_AGENT_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
+/// Bound the library's busy-pipe retry: `connect_named_pipe` polls a busy
+/// pipe every 50 ms with no deadline of its own. Production keeps a 5 second
+/// bound; tests pass a shorter timeout through the same helper.
+#[cfg(windows)]
+const AGENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-    /// Windows OpenSSH agent pipe; needs a running OpenSSH Authentication Agent
-    /// with the key loaded.
-    const OPENSSH_AGENT_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
-    /// Bound the library's busy-pipe retry: `connect_named_pipe` polls a busy
-    /// pipe every 50 ms with no deadline of its own.
-    const AGENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-    let mut agent = tokio::time::timeout(
-        AGENT_CONNECT_TIMEOUT,
-        AgentClient::connect_named_pipe(OPENSSH_AGENT_PIPE),
+/// Connect to a Windows agent named pipe with an explicit deadline.
+/// Private test seam for the timeout; production always passes
+/// [`AGENT_CONNECT_TIMEOUT`] with [`OPENSSH_AGENT_PIPE`].
+#[cfg(windows)]
+async fn connect_agent_named_pipe(
+    pipe_path: &str,
+    timeout: Duration,
+) -> Result<
+    russh::keys::agent::client::AgentClient<tokio::net::windows::named_pipe::NamedPipeClient>,
+    String,
+> {
+    let display = pipe_path.to_string();
+    tokio::time::timeout(
+        timeout,
+        russh::keys::agent::client::AgentClient::connect_named_pipe(pipe_path),
     )
     .await
-    .map_err(|_| format!("timed out connecting to SSH agent ({OPENSSH_AGENT_PIPE})"))?
-    .map_err(|error| format!("failed to connect SSH agent: {error}"))?;
+    .map_err(|_| format!("timed out connecting to SSH agent ({display})"))?
+    .map_err(|error| format!("failed to connect SSH agent: {error}"))
+}
+
+/// Authenticate over a caller-selected Windows agent pipe. Production calls
+/// this with the OpenSSH pipe and [`AGENT_CONNECT_TIMEOUT`]; synthetic tests
+/// call it with an isolated pipe and a short timeout. Key handling stays in
+/// [`authenticate_with_agent_client`] either way.
+#[cfg(windows)]
+async fn authenticate_with_agent_at(
+    handle: &mut SshHandle,
+    username: &str,
+    pipe_path: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    let mut agent = connect_agent_named_pipe(pipe_path, timeout).await?;
     authenticate_with_agent_client(handle, username, &mut agent).await
+}
+
+#[cfg(windows)]
+async fn authenticate_with_agent(handle: &mut SshHandle, username: &str) -> Result<(), String> {
+    authenticate_with_agent_at(handle, username, OPENSSH_AGENT_PIPE, AGENT_CONNECT_TIMEOUT).await
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -4488,6 +4520,181 @@ mod tests {
         server_task.abort();
     }
 
+    /// Shared synthetic agent protocol framing: length-prefixed strings/frames
+    /// plus the minimal identity/signing replies both the duplex and the
+    /// Windows named-pipe servers speak. Factoring this out keeps the two
+    /// transports on one implementation instead of two copies.
+    #[cfg(any(unix, windows))]
+    fn synthetic_agent_push_string(buf: &mut Vec<u8>, data: &[u8]) {
+        let len = u32::try_from(data.len()).expect("synthetic agent string fits in u32");
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(data);
+    }
+
+    #[cfg(any(unix, windows))]
+    fn synthetic_agent_read_string(frame: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
+        let len = u32::from_be_bytes(frame.get(*pos..*pos + 4)?.try_into().ok()?) as usize;
+        *pos += 4;
+        let end = (*pos).checked_add(len)?;
+        let out = frame.get(*pos..end)?.to_vec();
+        *pos = end;
+        Some(out)
+    }
+
+    #[cfg(any(unix, windows))]
+    async fn synthetic_agent_read_frame(
+        stream: &mut (impl AsyncRead + Unpin),
+        buf: &mut Vec<u8>,
+    ) -> std::io::Result<()> {
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).await?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len > 256 * 1024 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "synthetic agent frame too large",
+            ));
+        }
+        buf.resize(len, 0);
+        stream.read_exact(buf).await.map(|_| ())
+    }
+
+    #[cfg(any(unix, windows))]
+    fn synthetic_agent_push_frame(buf: &mut Vec<u8>, payload: &[u8]) {
+        buf.extend_from_slice(
+            &u32::try_from(payload.len())
+                .expect("synthetic agent reply fits in u32")
+                .to_be_bytes(),
+        );
+        buf.extend_from_slice(payload);
+    }
+
+    /// Reply frame (length prefix included) for one synthetic agent request.
+    /// `11` lists the single synthetic identity, `13` signs with it when the
+    /// blob matches, anything else is a generic failure (`5`).
+    #[cfg(any(unix, windows))]
+    fn synthetic_agent_reply(frame: &[u8], blob: &[u8], key: &russh::keys::PrivateKey) -> Vec<u8> {
+        use russh::keys::signature::Signer as _;
+        use russh::keys::ssh_encoding::Encode as _;
+
+        let mut reply = Vec::new();
+        match frame.first() {
+            // SSH_AGENTC_REQUEST_IDENTITIES.
+            Some(11) => {
+                let mut payload = vec![12u8];
+                payload.extend_from_slice(&1u32.to_be_bytes());
+                synthetic_agent_push_string(&mut payload, blob);
+                synthetic_agent_push_string(&mut payload, b"synthetic-agent-client");
+                synthetic_agent_push_frame(&mut reply, &payload);
+            }
+            // SSH_AGENTC_SIGN_REQUEST: string key blob, string data, u32 flags.
+            Some(13) => {
+                let mut pos = 1;
+                let blob_in = synthetic_agent_read_string(frame, &mut pos);
+                let data = synthetic_agent_read_string(frame, &mut pos);
+                let has_flags = frame.len() >= pos + 4;
+                match (blob_in, data) {
+                    (Some(blob_in), Some(data)) if has_flags && blob_in == blob => {
+                        let signature: russh::keys::ssh_key::Signature = key
+                            .key_data()
+                            .try_sign(&data)
+                            .expect("synthetic agent signs");
+                        let mut encoded = Vec::new();
+                        signature
+                            .encode(&mut encoded)
+                            .expect("encode synthetic signature");
+                        let mut payload = vec![14u8];
+                        synthetic_agent_push_string(&mut payload, &encoded);
+                        synthetic_agent_push_frame(&mut reply, &payload);
+                    }
+                    _ => synthetic_agent_push_frame(&mut reply, &[5u8]),
+                }
+            }
+            _ => synthetic_agent_push_frame(&mut reply, &[5u8]),
+        }
+        reply
+    }
+
+    /// Serve the synthetic agent protocol until the peer goes away, counting
+    /// each request. Generic over the transport so the duplex test and the
+    /// Windows named-pipe test share one implementation.
+    #[cfg(any(unix, windows))]
+    async fn run_synthetic_agent(
+        stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+        blob: &[u8],
+        key: &russh::keys::PrivateKey,
+        requests: &Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::Ordering;
+        let mut frame = Vec::new();
+        loop {
+            frame.clear();
+            if synthetic_agent_read_frame(stream, &mut frame)
+                .await
+                .is_err()
+            {
+                break;
+            }
+            requests.fetch_add(1, Ordering::Relaxed);
+            let reply = synthetic_agent_reply(&frame, blob, key);
+            if stream.write_all(&reply).await.is_err() {
+                break;
+            }
+        }
+    }
+
+    /// SSH-connect with isolated known-hosts checking, authenticate through
+    /// the shared [`authenticate_with_agent_client`] helper, then open SFTP.
+    /// Both the duplex and the named-pipe tests use this so host verification
+    /// and key handling stay on one path.
+    #[cfg(any(unix, windows))]
+    async fn bounded_synthetic_agent_auth<S>(
+        port: u16,
+        known_hosts: &Path,
+        agent: &mut russh::keys::agent::client::AgentClient<S>,
+    ) -> Result<SftpClient, String>
+    where
+        S: russh::keys::agent::client::AgentStream + Unpin + Send,
+    {
+        let config = ssh_client_config();
+        let handler = KnownHostsHandler {
+            host: "127.0.0.1".into(),
+            port,
+            known_hosts_path: Some(known_hosts.to_path_buf()),
+        };
+        let mut handle = tokio::time::timeout(
+            Duration::from_secs(10),
+            russh::client::connect(Arc::new(config), ("127.0.0.1", port), handler),
+        )
+        .await
+        .expect("loopback SSH stays bounded")
+        .map_err(|error| format!("failed to connect SSH session: {error}"))?;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            authenticate_with_agent_client(&mut handle, "synthetic-user", agent),
+        )
+        .await
+        .expect("loopback agent auth stays bounded")?;
+        let stream = open_sftp_channel(&handle).await?;
+        SftpClient::init(stream, Some(handle))
+            .await
+            .map_err(|error| format!("failed to initialize SFTP session: {error}"))
+    }
+
+    /// Unique isolated synthetic pipe name. Never the shared OpenSSH pipe,
+    /// never derived from `SSH_AUTH_SOCK` or any user agent state.
+    #[cfg(windows)]
+    fn unique_synthetic_pipe_name(tag: &str) -> String {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!(
+            r"\\.\pipe\iris-synthetic-ssh-agent-{}-{}-{}",
+            std::process::id(),
+            n,
+            tag
+        )
+    }
+
     /// Synthetic agent authentication through the shared production helper:
     /// an in-memory stream speaks the agent protocol (identity enumeration and
     /// signing) while the existing loopback SSH fixture verifies the host key
@@ -4497,48 +4704,7 @@ mod tests {
     async fn agent_authenticates_over_loopback_with_synthetic_in_memory_agent() {
         use russh::keys::agent::client::AgentClient;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        fn write_string(buf: &mut Vec<u8>, data: &[u8]) {
-            let len = u32::try_from(data.len()).expect("synthetic agent string fits in u32");
-            buf.extend_from_slice(&len.to_be_bytes());
-            buf.extend_from_slice(data);
-        }
-
-        fn read_string(frame: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
-            let len = u32::from_be_bytes(frame.get(*pos..*pos + 4)?.try_into().ok()?) as usize;
-            *pos += 4;
-            let end = (*pos).checked_add(len)?;
-            let out = frame.get(*pos..end)?.to_vec();
-            *pos = end;
-            Some(out)
-        }
-
-        async fn read_frame(
-            stream: &mut tokio::io::DuplexStream,
-            buf: &mut Vec<u8>,
-        ) -> std::io::Result<()> {
-            let mut len_buf = [0u8; 4];
-            stream.read_exact(&mut len_buf).await?;
-            let len = u32::from_be_bytes(len_buf) as usize;
-            if len > 256 * 1024 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "synthetic agent frame too large",
-                ));
-            }
-            buf.resize(len, 0);
-            stream.read_exact(buf).await.map(|_| ())
-        }
-
-        fn write_frame(buf: &mut Vec<u8>, payload: &[u8]) {
-            buf.extend_from_slice(
-                &u32::try_from(payload.len())
-                    .expect("synthetic agent reply fits in u32")
-                    .to_be_bytes(),
-            );
-            buf.extend_from_slice(payload);
-        }
+        use tokio::io::AsyncReadExt;
 
         let client_key = synthetic_ed25519(0x44, "synthetic-agent-client");
         let client_public = client_key.public_key().clone();
@@ -4553,58 +4719,13 @@ mod tests {
         let server_task = tokio::spawn({
             let agent_requests = Arc::clone(&agent_requests);
             async move {
-                let mut frame = Vec::new();
-                let mut reply = Vec::new();
-                loop {
-                    frame.clear();
-                    if read_frame(&mut agent_server_stream, &mut frame)
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                    agent_requests.fetch_add(1, Ordering::Relaxed);
-                    reply.clear();
-                    match frame.first() {
-                        // SSH_AGENTC_REQUEST_IDENTITIES.
-                        Some(11) => {
-                            let mut payload = vec![12u8];
-                            payload.extend_from_slice(&1u32.to_be_bytes());
-                            write_string(&mut payload, &agent_blob);
-                            write_string(&mut payload, b"synthetic-agent-client");
-                            write_frame(&mut reply, &payload);
-                        }
-                        // SSH_AGENTC_SIGN_REQUEST: string key blob, string data, u32 flags.
-                        Some(13) => {
-                            let mut pos = 1;
-                            let blob = read_string(&frame, &mut pos);
-                            let data = read_string(&frame, &mut pos);
-                            let has_flags = frame.len() >= pos + 4;
-                            match (blob, data) {
-                                (Some(blob), Some(data)) if has_flags && blob == agent_blob => {
-                                    use russh::keys::signature::Signer as _;
-                                    use russh::keys::ssh_encoding::Encode as _;
-                                    let signature: russh::keys::ssh_key::Signature = agent_key
-                                        .key_data()
-                                        .try_sign(&data)
-                                        .expect("synthetic agent signs");
-                                    let mut encoded = Vec::new();
-                                    signature
-                                        .encode(&mut encoded)
-                                        .expect("encode synthetic signature");
-                                    let mut payload = vec![14u8];
-                                    write_string(&mut payload, &encoded);
-                                    write_frame(&mut reply, &payload);
-                                }
-                                _ => write_frame(&mut reply, &[5u8]),
-                            }
-                        }
-                        _ => write_frame(&mut reply, &[5u8]),
-                    }
-                    if agent_server_stream.write_all(&reply).await.is_err() {
-                        break;
-                    }
-                }
+                run_synthetic_agent(
+                    &mut agent_server_stream,
+                    &agent_blob,
+                    &agent_key,
+                    &agent_requests,
+                )
+                .await;
             }
         });
 
@@ -4640,40 +4761,10 @@ mod tests {
         let known_empty = known_hosts_dir.path().join("known_hosts_empty");
         std::fs::write(&known_empty, b"").expect("empty known_hosts");
 
-        async fn bounded_agent_connect(
-            port: u16,
-            known_hosts: &Path,
-            agent: &mut AgentClient<tokio::io::DuplexStream>,
-        ) -> Result<SftpClient, String> {
-            let config = ssh_client_config();
-            let handler = KnownHostsHandler {
-                host: "127.0.0.1".into(),
-                port,
-                known_hosts_path: Some(known_hosts.to_path_buf()),
-            };
-            let mut handle = tokio::time::timeout(
-                Duration::from_secs(10),
-                russh::client::connect(Arc::new(config), ("127.0.0.1", port), handler),
-            )
-            .await
-            .expect("loopback SSH stays bounded")
-            .map_err(|error| format!("failed to connect SSH session: {error}"))?;
-            tokio::time::timeout(
-                Duration::from_secs(10),
-                authenticate_with_agent_client(&mut handle, "synthetic-user", agent),
-            )
-            .await
-            .expect("loopback agent auth stays bounded")?;
-            let stream = open_sftp_channel(&handle).await?;
-            SftpClient::init(stream, Some(handle))
-                .await
-                .map_err(|error| format!("failed to initialize SFTP session: {error}"))
-        }
-
         // Matching host key reaches the synthetic agent: enumeration, signing
         // and public-key authentication all succeed, then SFTP reads work.
         let mut agent = AgentClient::connect(agent_client_stream);
-        let client = bounded_agent_connect(port, &known_good, &mut agent)
+        let client = bounded_synthetic_agent_auth(port, &known_good, &mut agent)
             .await
             .expect("synthetic agent authenticates");
         assert!(
@@ -4704,7 +4795,7 @@ mod tests {
         // Unknown host key is rejected before the agent sees any request.
         let seen = agent_requests.load(Ordering::Relaxed);
         let mut agent = AgentClient::connect(tokio::io::duplex(256 * 1024).0);
-        let error = match bounded_agent_connect(port, &known_empty, &mut agent).await {
+        let error = match bounded_synthetic_agent_auth(port, &known_empty, &mut agent).await {
             Err(error) => error,
             Ok(_) => panic!("unknown host key must be rejected"),
         };
@@ -4716,5 +4807,182 @@ mod tests {
 
         ssh_task.abort();
         server_task.abort();
+    }
+
+    /// Windows-only synthetic named-pipe agent through the real
+    /// `AgentClient::connect_named_pipe` transport: the isolated pipe server
+    /// speaks the shared synthetic protocol, authentication goes through the
+    /// shared production helper (via the private parameterized pipe helper
+    /// with a short test timeout), and the existing loopback SSH fixture
+    /// verifies the host key and the offered key. The real OpenSSH pipe,
+    /// `SSH_AUTH_SOCK` and any user agent are never touched.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn agent_authenticates_over_loopback_with_synthetic_named_pipe_agent() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncReadExt;
+        use tokio::net::windows::named_pipe::ServerOptions;
+
+        let pipe = unique_synthetic_pipe_name("auth");
+        assert_ne!(pipe, super::OPENSSH_AGENT_PIPE);
+        assert!(!pipe.contains("openssh-ssh-agent"));
+
+        let client_key = synthetic_ed25519(0x46, "synthetic-named-pipe-client");
+        let client_public = client_key.public_key().clone();
+        let key_blob = client_public.to_bytes().expect("synthetic public key blob");
+        let host_key = synthetic_ed25519(0x47, "synthetic-named-pipe-host");
+        let host_public = host_key.public_key().clone();
+
+        let agent_key = client_key.clone();
+        let agent_blob = key_blob.clone();
+        let agent_requests = Arc::new(AtomicUsize::new(0));
+        let server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&pipe)
+            .expect("create isolated synthetic agent pipe");
+        let pipe_task = tokio::spawn({
+            let agent_requests = Arc::clone(&agent_requests);
+            async move {
+                let mut server = server;
+                if server.connect().await.is_err() {
+                    return;
+                }
+                run_synthetic_agent(&mut server, &agent_blob, &agent_key, &agent_requests).await;
+            }
+        });
+
+        // Real named-pipe transport with a short test timeout; production
+        // keeps the 5 second `AGENT_CONNECT_TIMEOUT` on the same helper.
+        let mut agent = super::connect_agent_named_pipe(&pipe, Duration::from_millis(2000))
+            .await
+            .expect("synthetic named-pipe agent connects");
+
+        let sftp_backend = MemorySftpServer::default();
+        sftp_backend
+            .files
+            .lock()
+            .await
+            .insert("/root/hello".into(), b"hello-loopback".to_vec());
+        let offered = Arc::new(AtomicUsize::new(0));
+        let verified = Arc::new(AtomicUsize::new(0));
+        let password = Arc::new(AtomicUsize::new(0));
+        let handler = LoopbackSshHandler {
+            expected_user: "synthetic-user".into(),
+            expected_key: client_public,
+            offered: Arc::clone(&offered),
+            verified: Arc::clone(&verified),
+            password: Arc::clone(&password),
+            sftp: sftp_backend.clone(),
+            channels: Arc::new(TokioMutex::new(HashMap::new())),
+        };
+        let (port, ssh_task) = start_loopback_ssh(host_key, handler).await;
+
+        let known_hosts_dir = tempfile::tempdir().expect("isolated known_hosts dir");
+        let known_good = known_hosts_dir.path().join("known_hosts_good");
+        russh::keys::known_hosts::learn_known_hosts_path(
+            "127.0.0.1",
+            port,
+            &host_public,
+            &known_good,
+        )
+        .expect("record synthetic host key");
+        let known_empty = known_hosts_dir.path().join("known_hosts_empty");
+        std::fs::write(&known_empty, b"").expect("empty known_hosts");
+
+        // Matching host key reaches the synthetic named-pipe agent, then SFTP
+        // reads work over the same loopback fixture as the duplex test.
+        let client = bounded_synthetic_agent_auth(port, &known_good, &mut agent)
+            .await
+            .expect("synthetic named-pipe agent authenticates");
+        assert!(
+            verified.load(Ordering::Relaxed) >= 1,
+            "synthetic named-pipe agent must reach public-key authentication"
+        );
+        assert_eq!(password.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            client
+                .canonicalize("/root/hello")
+                .await
+                .expect("canonicalize over loopback SFTP")
+                .as_str(),
+            "/root/hello"
+        );
+        let mut reader = client
+            .open_read("/root/hello", 0, None)
+            .await
+            .expect("open loopback file");
+        let mut contents = Vec::new();
+        reader
+            .read_to_end(&mut contents)
+            .await
+            .expect("read loopback file");
+        assert_eq!(contents, b"hello-loopback");
+        drop(client);
+
+        // Unknown host key is rejected before the agent sees any new request,
+        // reusing the same pipe-backed agent connection.
+        offered.store(0, Ordering::Relaxed);
+        verified.store(0, Ordering::Relaxed);
+        password.store(0, Ordering::Relaxed);
+        let seen = agent_requests.load(Ordering::Relaxed);
+        let error = match bounded_synthetic_agent_auth(port, &known_empty, &mut agent).await {
+            Err(error) => error,
+            Ok(_) => panic!("unknown host key must be rejected"),
+        };
+        assert!(
+            error.contains("Unknown server key") || error.contains("known_hosts"),
+            "{error}"
+        );
+        assert_eq!(agent_requests.load(Ordering::Relaxed), seen);
+        assert_eq!(offered.load(Ordering::Relaxed), 0);
+        assert_eq!(verified.load(Ordering::Relaxed), 0);
+        assert_eq!(password.load(Ordering::Relaxed), 0);
+
+        ssh_task.abort();
+        pipe_task.abort();
+    }
+
+    /// A busy synthetic pipe never blocks the caller: the production
+    /// `connect_named_pipe` retry (50 ms poll, no deadline of its own) stays
+    /// bounded behind the helper timeout. Uses an isolated pipe with a single
+    /// instance held by a dummy client, so `ERROR_PIPE_BUSY` persists for the
+    /// whole attempt without touching the real OpenSSH pipe.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn named_pipe_busy_connect_stays_bounded() {
+        use std::time::Instant;
+        use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+
+        // Production keeps its 5 second bound; the test only shortens the
+        // deadline through the same private helper.
+        assert_eq!(super::AGENT_CONNECT_TIMEOUT, Duration::from_secs(5));
+
+        let pipe = unique_synthetic_pipe_name("busy");
+        assert_ne!(pipe, super::OPENSSH_AGENT_PIPE);
+        assert!(!pipe.contains("openssh-ssh-agent"));
+
+        let server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .max_instances(1)
+            .create(&pipe)
+            .expect("create isolated busy pipe");
+        // Occupy the sole instance so the next open keeps hitting busy.
+        let holder = ClientOptions::new()
+            .open(&pipe)
+            .expect("holder occupies synthetic pipe");
+        server.connect().await.expect("holder connects");
+
+        let start = Instant::now();
+        let result = super::connect_agent_named_pipe(&pipe, Duration::from_millis(250)).await;
+        let elapsed = start.elapsed();
+        let error = result.expect_err("busy synthetic pipe must not connect");
+        assert!(error.contains("timed out"), "{error}");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "busy connect stayed bounded, took {elapsed:?}"
+        );
+
+        drop(holder);
+        drop(server);
     }
 }
