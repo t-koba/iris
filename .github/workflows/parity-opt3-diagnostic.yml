@@ -1,0 +1,17 @@
+name: Linux parity opt-level-3 diagnostic
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-opt3-diagnostic:
+    if: github.ref == 'refs/heads/mizu'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/parity-evidence.yml
+    with:
+      source_sha: ${{ github.sha }}
+      linux_opt_level_3_diagnostic: true

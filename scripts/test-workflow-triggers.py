@@ -17,6 +17,7 @@ media_probe = (root / ".github/workflows/windows-media-foundation-probe.yml").re
 source_probe = (root / ".github/workflows/ffmpeg-source-probe.yml").read_text(encoding="utf-8")
 win_validation = (root / ".github/workflows/windows-ffmpeg-validation.yml").read_text(encoding="utf-8")
 parity = (root / ".github/workflows/parity-evidence.yml").read_text(encoding="utf-8")
+parity_opt3 = (root / ".github/workflows/parity-opt3-diagnostic.yml").read_text(encoding="utf-8")
 vcpkg_bootstrap = (root / "scripts/bootstrap-pinned-vcpkg.ps1").read_text(encoding="utf-8")
 vcpkg_tool_pins = json.loads((root / "scripts/vcpkg-tool-pins.json").read_text(encoding="utf-8"))
 release = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
@@ -743,6 +744,42 @@ def parity_rehearsal_contract():
     )
 
 
+def parity_opt3_diagnostic_contract():
+    """Opt-level 3 stays an explicit Linux-only report, outside the release gate."""
+    reusable_input = """      linux_opt_level_3_diagnostic:
+        description: Run Linux only at opt-level 3 and retain a separate report-only artifact
+        required: false
+        type: boolean
+        default: false
+"""
+    artifact_name = """      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ inputs.linux_opt_level_3_diagnostic }}
+        with:
+          name: parity-linux-opt3
+          path: audit/parity/linux.json
+          if-no-files-found: error
+"""
+    return (
+        "name: Linux parity opt-level-3 diagnostic\n" in parity_opt3
+        and "on:\n  workflow_dispatch:\n" in parity_opt3
+        and all(trigger not in parity_opt3 for trigger in ("  push:\n", "  pull_request:\n", "  schedule:\n"))
+        and "if: github.ref == 'refs/heads/mizu'\n" in parity_opt3
+        and "uses: ./.github/workflows/parity-evidence.yml\n" in parity_opt3
+        and "source_sha: ${{ github.sha }}\n" in parity_opt3
+        and "linux_opt_level_3_diagnostic: true\n" in parity_opt3
+        and reusable_input in parity
+        and "if: ${{ !inputs.linux_opt_level_3_diagnostic }}\n" in parity.split("  parity-macos:\n", 1)[1].split("  parity-windows:\n", 1)[0]
+        and "if: ${{ !inputs.linux_opt_level_3_diagnostic }}\n" in parity.split("  parity-windows:\n", 1)[1]
+        and "if: ${{ !inputs.linux_opt_level_3_diagnostic }}\n" in parity.split("      - name: Apply product build profile to Linux parity smoke\n", 1)[1].split("      - name:", 1)[0]
+        and "CARGO_PROFILE_RELEASE_OPT_LEVEL=3" in parity
+        and artifact_name in parity
+        and "name: parity-linux\n" in parity
+        and "parity-linux-opt3" not in ci_job_block("parity-rehearsal-gate")
+        and parity_rehearsal_call.rstrip("\n") == ci_job_block("parity-rehearsal").rstrip("\n")
+        and "release-parity.py" not in parity_opt3
+    )
+
+
 def release_verification_contract():
     """Dispatch and v-tag pushes share one read-only assembled release gate."""
     parity_call = ci_job_block("parity-evidence", release)
@@ -1447,6 +1484,7 @@ permissions:
           persist-credentials: false
 """ in win_validation,
     "Dispatch-only parity rehearsal runs the release gate without publishing": parity_rehearsal_contract(),
+    "Opt-level-3 parity diagnostic is manual, Linux-only and outside the release gate": parity_opt3_diagnostic_contract(),
     "Dispatch-only Windows export rehearsal verifies the exact-SHA handoff without publishing":
         windows_release_export_rehearsal_contract(),
     "Windows export rehearsal guard rejects trigger, export, evidence and publish mutations":

@@ -7,6 +7,11 @@ on:
         description: Exact source revision to pair with the pinned baseline
         required: true
         type: string
+      linux_opt_level_3_diagnostic:
+        description: Run Linux only at opt-level 3 and retain a separate report-only artifact
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -77,21 +82,34 @@ jobs:
       - name: Fetch preview corpus bytes
         run: python3 scripts/fetch-preview-corpus.py --output "$RUNNER_TEMP/iris-preview-corpus"
       - name: Apply product build profile to Linux parity smoke
+        if: ${{ !inputs.linux_opt_level_3_diagnostic }}
         shell: bash
         run: |
           echo "CARGO_PROFILE_RELEASE_OPT_LEVEL=$(python3 scripts/product_build_profile.py --platform linux)" >> "$GITHUB_ENV"
+      - name: Apply opt-level 3 for report-only Linux diagnostic
+        if: ${{ inputs.linux_opt_level_3_diagnostic }}
+        shell: bash
+        run: echo "CARGO_PROFILE_RELEASE_OPT_LEVEL=3" >> "$GITHUB_ENV"
       - name: Produce Linux paired-source parity report
         shell: bash
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: python3 scripts/parity_source_compare.py --repo . --candidate "$SOURCE_SHA" --corpus "$RUNNER_TEMP/iris-preview-corpus" --pdfium-library "$RUNNER_TEMP/iris-pdfium-stage/usr/lib/iris/libpdfium.so" --output audit/parity/linux.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ !inputs.linux_opt_level_3_diagnostic }}
         with:
           name: parity-linux
           path: audit/parity/linux.json
           if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ inputs.linux_opt_level_3_diagnostic }}
+        with:
+          name: parity-linux-opt3
+          path: audit/parity/linux.json
+          if-no-files-found: error
 
   parity-macos:
+    if: ${{ !inputs.linux_opt_level_3_diagnostic }}
     runs-on: macos-latest
     timeout-minutes: 90
     env:
@@ -169,6 +187,7 @@ jobs:
           if-no-files-found: error
 
   parity-windows:
+    if: ${{ !inputs.linux_opt_level_3_diagnostic }}
     runs-on: windows-latest
     timeout-minutes: 90
     env:
