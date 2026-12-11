@@ -139,6 +139,7 @@ enum PendingRequest {
         command: Smb2Command,
         index: usize,
         shared: Arc<Mutex<PendingCompound>>,
+        async_id: Option<u64>,
         deadline: Instant,
     },
 }
@@ -806,6 +807,7 @@ where
                         command: request.command,
                         index,
                         shared: Arc::clone(&shared),
+                        async_id: None,
                         deadline,
                     },
                 );
@@ -920,19 +922,11 @@ fn dispatch_response(
         None => response_packet,
     };
     let responses = decode_compound_response_segments(&response_packet)?;
-    // An interim STATUS_PENDING response is always a single-segment packet
-    // (MS-SMB2 3.3.4.2). A compound packet carrying interim or async state
-    // cannot be correlated without corrupting compound bookkeeping, so reject
-    // it explicitly before mutating pending state.
-    if responses.len() > 1
-        && responses.iter().any(|decoded| {
-            decoded.response.header.status() == SmbNtStatus::PENDING
-                || decoded.response.header.is_async()
-        })
-    {
-        return Err(SmbConnectionError::AsyncCompoundNotSupported);
-    }
-    let single_segment = responses.len() == 1;
+    // MS-SMB2 3.3.4.2: an interim STATUS_PENDING response carries NextCommand
+    // 0 only when it is not part of a compounded response; inside a compounded
+    // response NextCommand chains per 3.3.4.1.3. Compounding structure is
+    // already validated by decode, so async handling below is per segment and
+    // must not reject compounded or standalone interims by NextCommand.
     let mut granted_credits = 0u16;
     for decoded in responses {
         let DecodedSmbResponse {
@@ -954,13 +948,10 @@ fn dispatch_response(
             } => {
                 // MS-SMB2 3.2.5.1.3: signature validation MUST be skipped for an
                 // interim STATUS_PENDING response. The request stays pending and
-                // the final response is correlated by AsyncId.
+                // the final response is correlated by AsyncId. This holds for a
+                // standalone interim and for an interim segment inside a
+                // compounded response (MS-SMB2 3.3.4.2).
                 if response.header.status() == SmbNtStatus::PENDING {
-                    if !single_segment {
-                        let _ =
-                            response_tx.send(Err(SmbConnectionError::AsyncCompoundNotSupported));
-                        return Err(SmbConnectionError::AsyncCompoundNotSupported);
-                    }
                     match validate_async_interim(
                         &response.header,
                         &response.body,
@@ -1040,46 +1031,134 @@ fn dispatch_response(
                 command,
                 index,
                 shared,
-                ..
+                async_id,
+                deadline,
             } => {
-                if response.header.status() == SmbNtStatus::PENDING || response.header.is_async() {
-                    return Err(SmbConnectionError::AsyncCompoundNotSupported);
+                // MS-SMB2 3.3.4.2: an interim may arrive as a segment of a
+                // compounded response or as a standalone packet for one member
+                // of a compound request. Signature validation is skipped only
+                // for a validated interim; every final is signature-validated.
+                if response.header.status() == SmbNtStatus::PENDING {
+                    match validate_async_interim(
+                        &response.header,
+                        &response.body,
+                        command,
+                        message_id,
+                        async_id,
+                    ) {
+                        Ok(interim_async_id) => {
+                            granted_credits = granted_credits
+                                .saturating_add(response.header.credit_request_response);
+                            pending.insert(
+                                message_id,
+                                PendingRequest::Compound {
+                                    command,
+                                    index,
+                                    shared,
+                                    async_id: Some(interim_async_id),
+                                    deadline,
+                                },
+                            );
+                        }
+                        Err(error) => {
+                            // Fail-closed: report the specific validation
+                            // failure and retire the transport generation
+                            // without granting credits for this packet.
+                            // A malformed compound interim must not be
+                            // trusted for further requests on this
+                            // connection (pre-change compound validation
+                            // was fatal via dispatch_response).
+                            return Err(fail_compound_fatal(&shared, error));
+                        }
+                    }
+                    continue;
                 }
-                validate_response_segment(
+                if let Some(expected_async_id) = async_id {
+                    if let Err(error) = validate_async_final(&response.header, expected_async_id) {
+                        return Err(fail_compound_fatal(&shared, error));
+                    }
+                } else if response.header.is_async() {
+                    return Err(fail_compound_fatal(
+                        &shared,
+                        SmbConnectionError::MalformedAsyncResponse {
+                            reason: "unsolicited async response without interim",
+                        },
+                    ));
+                }
+                let response_credits = response.header.credit_request_response;
+                match validate_response_segment(
                     wire_packet,
                     &response.header,
                     command,
                     message_id,
                     state,
                     None,
-                )?;
-                granted_credits =
-                    granted_credits.saturating_add(response.header.credit_request_response);
-                let completed = {
-                    let mut compound = shared.lock().unwrap_or_else(|error| error.into_inner());
-                    compound.responses[index] = Some(response);
-                    if compound.responses.iter().all(Option::is_some) {
-                        let responses = compound
-                            .responses
-                            .iter_mut()
-                            .map(|response| response.take().expect("all responses present"))
-                            .collect::<Vec<_>>();
-                        compound
-                            .response_tx
-                            .take()
-                            .map(|response_tx| (response_tx, responses))
-                    } else {
-                        None
+                ) {
+                    Ok(()) => {
+                        granted_credits = granted_credits.saturating_add(response_credits);
+                        let completed = {
+                            let mut compound =
+                                shared.lock().unwrap_or_else(|error| error.into_inner());
+                            compound.responses[index] = Some(response);
+                            if compound.responses.iter().all(Option::is_some) {
+                                let responses = compound
+                                    .responses
+                                    .iter_mut()
+                                    .map(|response| response.take().expect("all responses present"))
+                                    .collect::<Vec<_>>();
+                                compound
+                                    .response_tx
+                                    .take()
+                                    .map(|response_tx| (response_tx, responses))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((response_tx, responses)) = completed {
+                            let _ = response_tx.send(Ok(responses));
+                        }
                     }
-                };
-                if let Some((response_tx, responses)) = completed {
-                    let _ = response_tx.send(Ok(responses));
+                    Err(error) => {
+                        // Fail-closed: an invalid compound final signature
+                        // (unsigned, bad signature, identity mismatch) must
+                        // retire the generation without granting credits,
+                        // consistent with pre-change compound validation.
+                        return Err(fail_compound_fatal(&shared, error));
+                    }
                 }
             }
         }
     }
     state.available_credits = state.available_credits.saturating_add(granted_credits);
     Ok(())
+}
+
+fn fail_compound(shared: &Arc<Mutex<PendingCompound>>, error: SmbConnectionError) {
+    // Fail the whole compound without granting credits for the invalid
+    // segment. The caller observes the specific error; the fatal wrapper
+    // below additionally retires the actor generation.
+    if let Some(response_tx) = shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .response_tx
+        .take()
+    {
+        let _ = response_tx.send(Err(error));
+    }
+}
+
+fn fail_compound_fatal(
+    shared: &Arc<Mutex<PendingCompound>>,
+    error: SmbConnectionError,
+) -> SmbConnectionError {
+    // Report the specific validation failure to the compound caller, then
+    // retire the transport generation fail-closed: no credits for this
+    // packet are applied (dispatch returns before granting) and no further
+    // request is trusted on this connection. The dispatch error carries the
+    // specific failure as its reason for diagnostics.
+    let reason = error.to_string();
+    fail_compound(shared, error);
+    SmbConnectionError::ActorStopped { reason }
 }
 
 fn validate_async_interim(
@@ -1100,11 +1179,8 @@ fn validate_async_interim(
             reason: "interim response without SMB2_FLAGS_SERVER_TO_REDIR",
         });
     }
-    if header.next_command != 0 {
-        return Err(SmbConnectionError::MalformedAsyncResponse {
-            reason: "interim response with compound next-command",
-        });
-    }
+    // NextCommand is compounding structure (MS-SMB2 3.3.4.1.3 / 3.3.4.2), not
+    // async state: decode already validates chaining, so no check here.
     let async_id = header.async_id();
     if async_id == 0 {
         return Err(SmbConnectionError::MalformedAsyncResponse {
@@ -1166,9 +1242,7 @@ fn validate_async_final(
             reason: "async final response without SMB2_FLAGS_SERVER_TO_REDIR",
         });
     }
-    if header.next_command != 0 {
-        return Err(SmbConnectionError::AsyncCompoundNotSupported);
-    }
+    // NextCommand is compounding structure, already validated by decode.
     let actual_async_id = header.async_id();
     if actual_async_id == 0 {
         return Err(SmbConnectionError::MalformedAsyncResponse {
@@ -2670,7 +2744,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn actor_rejects_compound_async_response() {
+    async fn actor_accepts_interim_segment_inside_compounded_response() {
+        // MS-SMB2 3.3.4.2: an interim may arrive as a segment of a compounded
+        // response. The interim stays unsigned, each member keeps its own
+        // AsyncId, and every final (sync or async) is signature-validated.
+        const ASYNC_ID: u64 = 0x0a0b_0c0d_0e0f_1011;
+        let key = b"compound-async-key".to_vec();
+        let server_key = key.clone();
         let (client, server) = duplex(4096);
         let actor = SmbConnectionActor::spawn_with_initial_credits(client, 4);
         let server_task = tokio::spawn(async move {
@@ -2679,21 +2759,50 @@ mod tests {
             let first = Smb2Header::decode(&request).expect("first header");
             let second_offset = first.next_command as usize;
             let second = Smb2Header::decode(&request[second_offset..]).expect("second header");
+            // Compounded packet: interim for the first member plus the sync
+            // final for the second member. The second member completes first;
+            // ordering is still by request index.
             let mut interim = Smb2Header::new(Smb2Command::Create, first.message_id);
             interim.status_or_channel_sequence = SmbNtStatus::PENDING.0;
             interim.flags |= SMB2_FLAGS_ASYNC_COMMAND | SMB2_FLAGS_SERVER_TO_REDIR;
-            interim.set_async_id(0x1234);
-            let done = Smb2Header::new(Smb2Command::Read, second.message_id);
+            interim.set_async_id(ASYNC_ID);
+            interim.credit_request_response = 3;
+            let mut second_done = Smb2Header::new(Smb2Command::Read, second.message_id);
+            second_done.flags |= SMB2_FLAGS_SIGNED | SMB2_FLAGS_SERVER_TO_REDIR;
+            second_done.credit_request_response = 5;
+            let mut compounded = compound_response_packet(vec![
+                (interim, async_interim_error_body()),
+                (second_done, b"second".to_vec()),
+            ]);
+            // Sign only the final segment; the interim stays unsigned and its
+            // signature is skipped. The segment slice includes its padding.
+            let second_wire_offset = Smb2Header::decode(&compounded)
+                .expect("compounded first")
+                .next_command as usize;
+            sign_smb2_packet_hmac_sha256(&server_key, &mut compounded[second_wire_offset..])
+                .expect("sign second final");
             transport
-                .send_packet(&compound_response_packet(vec![
-                    (interim, async_interim_error_body()),
-                    (done, b"payload".to_vec()),
-                ]))
+                .send_packet(&compounded)
                 .await
-                .expect("compound async");
+                .expect("compounded interim");
+            tokio::task::yield_now().await;
+            // Correlated async final for the first member, signed.
+            let mut done = Smb2Header::new(Smb2Command::Create, first.message_id);
+            done.flags |= SMB2_FLAGS_SIGNED | SMB2_FLAGS_ASYNC_COMMAND | SMB2_FLAGS_SERVER_TO_REDIR;
+            done.set_async_id(ASYNC_ID);
+            done.credit_request_response = 7;
+            let mut packet = response_packet(done, b"first-async");
+            sign_smb2_packet_hmac_sha256(&server_key, &mut packet).expect("sign async final");
+            transport.send_packet(&packet).await.expect("async final");
         });
-        let error = actor
-            .request_compound(vec![
+        actor
+            .set_signing_key(SmbSigningKey::hmac_sha256(key))
+            .await
+            .expect("signing key");
+        let before = actor.state().await.expect("state").available_credits;
+        let responses = tokio::time::timeout(
+            Duration::from_secs(2),
+            actor.request_compound(vec![
                 SmbCompoundRequest {
                     command: Smb2Command::Create,
                     body: vec![],
@@ -2706,12 +2815,341 @@ mod tests {
                     credit_charge: 0,
                     related: false,
                 },
-            ])
+            ]),
+        )
+        .await
+        .expect("timeout")
+        .expect("compounded async");
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[0].body, b"first-async");
+        assert_eq!(responses[1].body, b"second");
+        assert!(responses[0].header.is_async());
+        assert!(!responses[1].header.is_async());
+        // Interim (3) plus both finals (5 + 7); the compound consumed 2 credits.
+        let after = actor.state().await.expect("state").available_credits;
+        assert_eq!(after, before.saturating_sub(2).saturating_add(15));
+        server_task.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn actor_accepts_standalone_interim_for_compound_member() {
+        // A single-segment interim for one member of a compound request must
+        // correlate by MessageId, retain that member's AsyncId, and leave the
+        // other member pending until its own final arrives.
+        const ASYNC_ID: u64 = 0x1234_5678_9abc_def0;
+        let key = b"compound-async-key".to_vec();
+        let server_key = key.clone();
+        let (client, server) = duplex(4096);
+        let actor = SmbConnectionActor::spawn_with_initial_credits(client, 4);
+        let server_task = tokio::spawn(async move {
+            let mut transport = DirectTcpTransport::new(server);
+            let request = transport.recv_packet().await.expect("compound request");
+            let first = Smb2Header::decode(&request).expect("first header");
+            let second_offset = first.next_command as usize;
+            let second = Smb2Header::decode(&request[second_offset..]).expect("second header");
+            transport
+                .send_packet(&unsigned_pending_interim(first.message_id, ASYNC_ID, 2))
+                .await
+                .expect("standalone interim");
+            tokio::task::yield_now().await;
+            // Sync final for the second member, signed.
+            let mut second_done = Smb2Header::new(Smb2Command::Read, second.message_id);
+            second_done.flags |= SMB2_FLAGS_SIGNED | SMB2_FLAGS_SERVER_TO_REDIR;
+            second_done.credit_request_response = 4;
+            let mut second_packet = response_packet(second_done, b"second");
+            sign_smb2_packet_hmac_sha256(&server_key, &mut second_packet).expect("sign second");
+            transport
+                .send_packet(&second_packet)
+                .await
+                .expect("second final");
+            tokio::task::yield_now().await;
+            // Correlated signed async final for the first member.
+            transport
+                .send_packet(&signed_async_final(
+                    first.message_id,
+                    ASYNC_ID,
+                    6,
+                    &server_key,
+                    b"first-async",
+                ))
+                .await
+                .expect("async final");
+        });
+        actor
+            .set_signing_key(SmbSigningKey::hmac_sha256(key))
             .await
-            .expect_err("compound async must fail");
+            .expect("signing key");
+        let before = actor.state().await.expect("state").available_credits;
+        let responses = tokio::time::timeout(
+            Duration::from_secs(2),
+            actor.request_compound(vec![
+                SmbCompoundRequest {
+                    command: Smb2Command::Write,
+                    body: vec![],
+                    credit_charge: 0,
+                    related: false,
+                },
+                SmbCompoundRequest {
+                    command: Smb2Command::Read,
+                    body: vec![],
+                    credit_charge: 0,
+                    related: false,
+                },
+            ]),
+        )
+        .await
+        .expect("timeout")
+        .expect("standalone interim");
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[0].body, b"first-async");
+        assert_eq!(responses[1].body, b"second");
+        assert!(responses[0].header.is_async());
+        assert!(!responses[1].header.is_async());
+        let after = actor.state().await.expect("state").available_credits;
+        assert_eq!(after, before.saturating_sub(2).saturating_add(12));
+        server_task.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn actor_rejects_compound_async_final_with_id_mismatch_and_retires_generation() {
+        // A compound member that completed its interim must correlate its
+        // final by AsyncId. A mismatched AsyncId is fail-closed: the caller
+        // observes AsyncIdMismatch, the bad packet grants no credits, and
+        // the transport generation retires so no further request is trusted.
+        const INTERIM_ID: u64 = 0x1111_2222_3333_4444;
+        const FINAL_ID: u64 = 0x5555_6666_7777_8888;
+        let key = b"compound-async-key".to_vec();
+        let server_key = key.clone();
+        let (client, server) = duplex(4096);
+        let actor = SmbConnectionActor::spawn_with_initial_credits(client, 4);
+        let server_task = tokio::spawn(async move {
+            let mut transport = DirectTcpTransport::new(server);
+            let request = transport.recv_packet().await.expect("compound request");
+            let first = Smb2Header::decode(&request).expect("first header");
+            transport
+                .send_packet(&unsigned_pending_interim(first.message_id, INTERIM_ID, 2))
+                .await
+                .expect("interim");
+            tokio::task::yield_now().await;
+            // Mismatched AsyncId with a distinctive credit grant (7) that
+            // must not be applied. Signed so the failure is attributed to
+            // the AsyncId, not to signing.
+            transport
+                .send_packet(&signed_async_final(
+                    first.message_id,
+                    FINAL_ID,
+                    7,
+                    &server_key,
+                    b"wrong-id",
+                ))
+                .await
+                .expect("mismatched final");
+        });
+        actor
+            .set_signing_key(SmbSigningKey::hmac_sha256(key))
+            .await
+            .expect("signing key");
+        let before = actor.state().await.expect("state").available_credits;
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            actor.request_compound(vec![
+                SmbCompoundRequest {
+                    command: Smb2Command::Write,
+                    body: vec![],
+                    credit_charge: 0,
+                    related: false,
+                },
+                SmbCompoundRequest {
+                    command: Smb2Command::Read,
+                    body: vec![],
+                    credit_charge: 0,
+                    related: false,
+                },
+            ]),
+        )
+        .await
+        .expect("timeout")
+        .expect_err("mismatched compound AsyncId must fail");
         assert!(
-            matches!(error, SmbConnectionError::ActorStopped { .. }),
+            matches!(
+                error,
+                SmbConnectionError::AsyncIdMismatch {
+                    expected: INTERIM_ID,
+                    actual: FINAL_ID,
+                }
+            ),
             "unexpected error: {error:?}"
+        );
+        // Fail-closed: the bad packet (7 credits) is discarded and the
+        // generation retires; no further request is trusted.
+        tokio::time::timeout(Duration::from_secs(2), actor.sender.closed())
+            .await
+            .expect("generation must retire");
+        assert!(
+            actor.state().await.is_err(),
+            "actor must stop after malformed compound async"
+        );
+        assert!(
+            actor.request(Smb2Command::Echo, vec![]).await.is_err(),
+            "no further request trusted after malformed compound async"
+        );
+        // The valid interim granted 2 credits before the fatal final, but
+        // the bad final's 7 credits must never become usable: the generation
+        // is retired, so `before` is only informative here.
+        let _ = before;
+        server_task.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn actor_rejects_compound_interim_with_zero_async_id_and_retires_generation() {
+        // A zero AsyncId in a compounded interim segment is malformed even
+        // though NextCommand chaining is valid MS-SMB2 3.3.4.1.3 structure.
+        // The packet (interim 5 + final 7 credits) must grant nothing and
+        // retire the generation.
+        let key = b"compound-async-key".to_vec();
+        let server_key = key.clone();
+        let (client, server) = duplex(4096);
+        let actor = SmbConnectionActor::spawn_with_initial_credits(client, 4);
+        let server_task = tokio::spawn(async move {
+            let mut transport = DirectTcpTransport::new(server);
+            let request = transport.recv_packet().await.expect("compound request");
+            let first = Smb2Header::decode(&request).expect("first header");
+            let second_offset = first.next_command as usize;
+            let second = Smb2Header::decode(&request[second_offset..]).expect("second header");
+            let mut bad_interim = Smb2Header::new(Smb2Command::Write, first.message_id);
+            bad_interim.status_or_channel_sequence = SmbNtStatus::PENDING.0;
+            bad_interim.flags |= SMB2_FLAGS_ASYNC_COMMAND | SMB2_FLAGS_SERVER_TO_REDIR;
+            bad_interim.set_async_id(0);
+            bad_interim.credit_request_response = 5;
+            let mut second_done = Smb2Header::new(Smb2Command::Read, second.message_id);
+            second_done.flags |= SMB2_FLAGS_SIGNED | SMB2_FLAGS_SERVER_TO_REDIR;
+            second_done.credit_request_response = 7;
+            let mut compounded = compound_response_packet(vec![
+                (bad_interim, async_interim_error_body()),
+                (second_done, b"second".to_vec()),
+            ]);
+            let second_wire_offset = Smb2Header::decode(&compounded)
+                .expect("compounded first")
+                .next_command as usize;
+            sign_smb2_packet_hmac_sha256(&server_key, &mut compounded[second_wire_offset..])
+                .expect("sign second final");
+            transport
+                .send_packet(&compounded)
+                .await
+                .expect("compounded bad interim");
+        });
+        actor
+            .set_signing_key(SmbSigningKey::hmac_sha256(key))
+            .await
+            .expect("signing key");
+        let _before = actor.state().await.expect("state").available_credits;
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            actor.request_compound(vec![
+                SmbCompoundRequest {
+                    command: Smb2Command::Write,
+                    body: vec![],
+                    credit_charge: 0,
+                    related: false,
+                },
+                SmbCompoundRequest {
+                    command: Smb2Command::Read,
+                    body: vec![],
+                    credit_charge: 0,
+                    related: false,
+                },
+            ]),
+        )
+        .await
+        .expect("timeout")
+        .expect_err("zero compound AsyncId must fail");
+        assert!(
+            matches!(error, SmbConnectionError::MalformedAsyncResponse { .. }),
+            "unexpected error: {error:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(2), actor.sender.closed())
+            .await
+            .expect("generation must retire");
+        assert!(
+            actor.state().await.is_err(),
+            "actor must stop after zero compound AsyncId"
+        );
+        assert!(
+            actor.request(Smb2Command::Echo, vec![]).await.is_err(),
+            "no further request trusted after zero compound AsyncId"
+        );
+        server_task.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn actor_rejects_unsigned_compound_async_final_and_retires_generation() {
+        // Signing is never bypassed for a compound async final: an unsigned
+        // final with the correct AsyncId must fail with UnsignedResponse,
+        // grant no credits for its distinctive 9-credit grant, and retire
+        // the generation.
+        const ASYNC_ID: u64 = 0x0a0b_0c0d_0e0f_1011;
+        let key = b"compound-async-key".to_vec();
+        let (client, server) = duplex(4096);
+        let actor = SmbConnectionActor::spawn_with_initial_credits(client, 4);
+        let server_task = tokio::spawn(async move {
+            let mut transport = DirectTcpTransport::new(server);
+            let request = transport.recv_packet().await.expect("compound request");
+            let first = Smb2Header::decode(&request).expect("first header");
+            transport
+                .send_packet(&unsigned_pending_interim(first.message_id, ASYNC_ID, 2))
+                .await
+                .expect("interim");
+            tokio::task::yield_now().await;
+            // Correct AsyncId and SERVER_TO_REDIR, but missing SIGNED while
+            // signing is enabled. The 9-credit grant must be discarded.
+            let mut unsigned_final = Smb2Header::new(Smb2Command::Write, first.message_id);
+            unsigned_final.flags |= SMB2_FLAGS_ASYNC_COMMAND | SMB2_FLAGS_SERVER_TO_REDIR;
+            unsigned_final.set_async_id(ASYNC_ID);
+            unsigned_final.credit_request_response = 9;
+            transport
+                .send_packet(&response_packet(unsigned_final, b"unsigned-final"))
+                .await
+                .expect("unsigned final");
+        });
+        actor
+            .set_signing_key(SmbSigningKey::hmac_sha256(key))
+            .await
+            .expect("signing key");
+        let _before = actor.state().await.expect("state").available_credits;
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            actor.request_compound(vec![
+                SmbCompoundRequest {
+                    command: Smb2Command::Write,
+                    body: vec![],
+                    credit_charge: 0,
+                    related: false,
+                },
+                SmbCompoundRequest {
+                    command: Smb2Command::Read,
+                    body: vec![],
+                    credit_charge: 0,
+                    related: false,
+                },
+            ]),
+        )
+        .await
+        .expect("timeout")
+        .expect_err("unsigned compound async final must fail");
+        assert!(
+            matches!(error, SmbConnectionError::UnsignedResponse { .. }),
+            "unexpected error: {error:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(2), actor.sender.closed())
+            .await
+            .expect("generation must retire");
+        assert!(
+            actor.state().await.is_err(),
+            "actor must stop after unsigned compound final"
+        );
+        assert!(
+            actor.request(Smb2Command::Echo, vec![]).await.is_err(),
+            "no further request trusted after unsigned compound final"
         );
         server_task.await.expect("server task");
     }
