@@ -672,7 +672,7 @@ pub mod windows {
     /// FILE_SHARE_DELETE so the directory itself cannot be renamed/replaced
     /// until the handle closes.
     pub fn pin_directory(path: &Path) -> io::Result<File> {
-        OpenOptions::new()
+        std::fs::OpenOptions::new()
             .access_mode(GENERIC_READ)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
@@ -972,7 +972,7 @@ pub mod windows {
         let mut components: Vec<std::ffi::OsString> = Vec::new();
         for component in relative.components() {
             match component {
-                Component::Normal(name) => components.push(name.as_os_str().to_os_string()),
+                Component::Normal(name) => components.push(name.to_os_string()),
                 _ => {
                     return Err(map_pin_error(io::Error::new(
                         io::ErrorKind::InvalidInput,
