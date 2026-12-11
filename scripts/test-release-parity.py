@@ -1285,9 +1285,9 @@ class WorkflowContractTests(unittest.TestCase):
                           "          if-no-files-found: error\n", block)
         # Linux has mutually exclusive normal and diagnostic artifact names.
         self.assertEqual(self.evidence.count("uses: actions/upload-artifact@"), 4)
-        self.assertEqual(self.evidence.count("          name: parity-"), 4)
+        self.assertEqual(self.evidence.count("          name: parity-"), 3)
         linux = self.job_block(self.evidence, "parity-linux")
-        self.assertIn("name: parity-linux-opt3\n", linux)
+        self.assertIn("name: opt3-parity-linux\n", linux)
         self.assertIn("if: ${{ inputs.linux_opt_level_3_diagnostic }}\n", linux)
         self.assertEqual(self.evidence.count("python3 scripts/parity_source_compare.py"), 3)
         self.assertEqual(self.evidence.count("python3 scripts/fetch-preview-corpus.py --output"), 3)

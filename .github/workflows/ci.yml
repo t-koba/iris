@@ -1124,6 +1124,16 @@ jobs:
           path: audit/parity/verifier.txt
           if-no-files-found: error
 
+  parity-opt3-diagnostic:
+    if: ${{ failure() && needs.parity-rehearsal-gate.result == 'failure' && github.ref == 'refs/heads/mizu' }}
+    needs: parity-rehearsal-gate
+    permissions:
+      contents: read
+    uses: ./.github/workflows/parity-evidence.yml
+    with:
+      source_sha: ${{ github.sha }}
+      linux_opt_level_3_diagnostic: true
+
   windows-release-export-rehearsal:
     if: github.event_name == 'workflow_dispatch'
     permissions:
