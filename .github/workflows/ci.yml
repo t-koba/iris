@@ -300,11 +300,6 @@ jobs:
           export CARGO_PROFILE_RELEASE_OPT_LEVEL="$(python3 scripts/product_build_profile.py --platform linux)"
           cargo run --release -p iris-ui-shell --example virtual_scroll_perf --no-default-features --features minimal --locked
 
-      - name: Source safety policy
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          python3 scripts/check-unsafe-rust.py
-
       - name: Package Linux AppDir and Debian installer
         if: matrix.os == 'ubuntu-latest'
         env:
@@ -864,6 +859,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Source safety policy
+        run: python3 scripts/check-unsafe-rust.py
 
       - name: Install pinned actionlint 1.7.12
         shell: bash
