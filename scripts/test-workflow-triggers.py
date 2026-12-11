@@ -595,12 +595,20 @@ def windows_path_regression_contract():
 
 
 def windows_localfs_move_probes_contract():
-    """Native LocalFS probes use separate, valid cargo test filters."""
+    """Native LocalFS probes and the adapter lifecycle test use selected filters."""
     handle = ci_step_block("Windows LocalFS handle probes", "windows-minimal")
     stable_id = ci_step_block("Windows LocalFS stable-ID rename regression", "windows-minimal")
+    handle_source = (root / "crates/backends/src/localfs/windows_handle_tests.rs").read_text(
+        encoding="utf-8"
+    )
+    adapter_source = (root / "crates/backends/src/localfs/adapter.rs").read_text(encoding="utf-8")
+    lifecycle_test = "async fn move_source_pin_captures_contextless_identity_through_lifecycle()"
     return (
         'run: "cargo test -p iris-backends --lib --locked localfs::windows_handle_tests:: -- --show-output"' in handle
         and 'run: "cargo test -p iris-backends --lib --locked localfs::stable_id::tests::stable_id_survives_rename_and_distinguishes_files -- --exact --show-output"' in stable_id
+        and handle_source.count(lifecycle_test) == 1
+        and lifecycle_test not in adapter_source
+        and "move source identity changed" in handle_source
     )
 
 
