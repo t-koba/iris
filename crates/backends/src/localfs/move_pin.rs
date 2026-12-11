@@ -643,7 +643,7 @@ pub mod windows {
     use std::mem::size_of;
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::{AsHandle, AsRawHandle};
-    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ};
+    use windows_sys::Win32::Foundation::GENERIC_READ;
     use windows_sys::Win32::Storage::FileSystem::{
         FileAttributeTagInfo, FileDispositionInfo, FileDispositionInfoEx, FileStandardInfo,
         GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
@@ -679,38 +679,50 @@ pub mod windows {
             .open(path)
     }
 
-    pub fn file_link_count(handle: &File) -> io::Result<u32> {
-        let mut info = FILE_STANDARD_INFO::default();
-        // SAFETY: the File owns a live handle, and FileStandardInfo matches the buffer.
-        let ok = unsafe {
-            GetFileInformationByHandleEx(
-                handle.as_raw_handle(),
-                FileStandardInfo,
-                (&raw mut info).cast(),
-                size_of::<FILE_STANDARD_INFO>() as u32,
-            )
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(info.NumberOfLinks)
+    trait FileInformationRecord {
+        const CLASS: FILE_INFO_BY_HANDLE_CLASS;
     }
 
-    pub fn file_attribute_tag(handle: &File) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
-        let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
-        // SAFETY: the File owns a live handle, and FileAttributeTagInfo matches the buffer.
+    impl FileInformationRecord for FILE_STANDARD_INFO {
+        const CLASS: FILE_INFO_BY_HANDLE_CLASS = FileStandardInfo;
+    }
+
+    impl FileInformationRecord for FILE_ATTRIBUTE_TAG_INFO {
+        const CLASS: FILE_INFO_BY_HANDLE_CLASS = FileAttributeTagInfo;
+    }
+
+    impl FileInformationRecord for FILE_DISPOSITION_INFO {
+        const CLASS: FILE_INFO_BY_HANDLE_CLASS = FileDispositionInfo as FILE_INFO_BY_HANDLE_CLASS;
+    }
+
+    impl FileInformationRecord for FILE_DISPOSITION_INFO_EX {
+        const CLASS: FILE_INFO_BY_HANDLE_CLASS = FileDispositionInfoEx as FILE_INFO_BY_HANDLE_CLASS;
+    }
+
+    fn file_information<T: FileInformationRecord + Default>(handle: &File) -> io::Result<T> {
+        let mut info = T::default();
+        // SAFETY: `handle` owns a live handle; `FileInformationRecord` ties
+        // this record's initialized layout to the matching Windows class.
         let ok = unsafe {
             GetFileInformationByHandleEx(
                 handle.as_raw_handle(),
-                FileAttributeTagInfo,
+                T::CLASS,
                 (&raw mut info).cast(),
-                size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+                size_of::<T>() as u32,
             )
         };
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(info)
+    }
+
+    pub fn file_link_count(handle: &File) -> io::Result<u32> {
+        Ok(file_information::<FILE_STANDARD_INFO>(handle)?.NumberOfLinks)
+    }
+
+    pub fn file_attribute_tag(handle: &File) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
+        file_information(handle)
     }
 
     pub fn require_single_link(links: u32) -> io::Result<()> {
@@ -802,27 +814,26 @@ pub mod windows {
     pub fn final_path_by_handle(handle: &File) -> io::Result<String> {
         // Query length first, then the normalized final path. Both calls use the
         // live handle, so the result describes the opened object, not a path.
-        // SAFETY: null buffer with zero length queries the required size.
-        let needed = unsafe {
-            GetFinalPathNameByHandleW(
+        // SAFETY: the first call queries with a null, zero-length buffer; the
+        // second receives storage sized from that result plus a terminator.
+        let (written, buf) = unsafe {
+            let needed = GetFinalPathNameByHandleW(
                 handle.as_raw_handle(),
                 std::ptr::null_mut(),
                 0,
                 FILE_NAME_NORMALIZED,
-            )
-        };
-        if needed == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut buf = vec![0u16; needed as usize + 1];
-        // SAFETY: buffer length matches the queried size plus terminator.
-        let written = unsafe {
-            GetFinalPathNameByHandleW(
+            );
+            if needed == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut buf = vec![0u16; needed as usize + 1];
+            let written = GetFinalPathNameByHandleW(
                 handle.as_raw_handle(),
                 buf.as_mut_ptr(),
                 buf.len() as u32,
                 FILE_NAME_NORMALIZED,
-            )
+            );
+            (written, buf)
         };
         if written == 0 || written as usize >= buf.len() {
             return Err(io::Error::last_os_error());
@@ -836,15 +847,7 @@ pub mod windows {
     }
 
     pub fn stable_id_string(handle: &File) -> io::Result<String> {
-        let information = winapi_util::file::information(&unsafe {
-            winapi_util::HandleRef::from_raw_handle(handle.as_raw_handle())
-        })
-        .map_err(io::Error::other)?;
-        Ok(format!(
-            "{}:{}",
-            information.volume_serial_number(),
-            information.file_index()
-        ))
+        super::super::stable_id::get_stable_id_from_handle_io(handle.as_handle()).map(|id| id.0)
     }
 
     fn volume_of_stable_id(stable: &str) -> Option<&str> {
@@ -1257,15 +1260,18 @@ pub mod windows {
         ))
     }
 
-    pub fn mark_for_deletion(handle: &File) -> io::Result<()> {
-        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
-        // SAFETY: `handle` is live and the class matches the struct.
+    fn set_file_information<T: FileInformationRecord>(
+        handle: &File,
+        information: &T,
+    ) -> io::Result<()> {
+        // SAFETY: `handle` is live, the record stays borrowed for this call,
+        // and `FileInformationRecord` binds its layout to the Windows class.
         let ok = unsafe {
             SetFileInformationByHandle(
                 handle.as_raw_handle(),
-                FileDispositionInfo as FILE_INFO_BY_HANDLE_CLASS,
-                (&raw const info).cast(),
-                size_of::<FILE_DISPOSITION_INFO>() as u32,
+                T::CLASS,
+                (information as *const T).cast(),
+                size_of::<T>() as u32,
             )
         };
         if ok == 0 {
@@ -1274,23 +1280,16 @@ pub mod windows {
         Ok(())
     }
 
+    pub fn mark_for_deletion(handle: &File) -> io::Result<()> {
+        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        set_file_information(handle, &info)
+    }
+
     pub fn mark_for_posix_deletion(handle: &File) -> io::Result<()> {
         let info = FILE_DISPOSITION_INFO_EX {
             Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
         };
-        // SAFETY: `handle` is live and the class matches the struct.
-        let ok = unsafe {
-            SetFileInformationByHandle(
-                handle.as_raw_handle(),
-                FileDispositionInfoEx as FILE_INFO_BY_HANDLE_CLASS,
-                (&raw const info).cast(),
-                size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
-            )
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        set_file_information(handle, &info)
     }
 
     pub fn mark_file_for_deletion(handle: &File) -> io::Result<()> {
@@ -1308,15 +1307,6 @@ pub mod windows {
         // pin itself is dropped.
         pin.take_file();
         Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub fn close_test_handle(handle: File) {
-        // SAFETY: test helper owns the handle; explicit close mirrors Drop.
-        unsafe {
-            let _ = CloseHandle(handle.as_raw_handle());
-            std::mem::forget(handle);
-        }
     }
 }
 

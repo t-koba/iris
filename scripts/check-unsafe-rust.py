@@ -10,8 +10,9 @@ from pathlib import Path
 # Every first-party Rust source root is scanned; keep this list in sync with new roots.
 AUDIT_ROOTS = ("crates", "prototype/windows-ffmpeg/preview-smoke/src")
 
-# Reviewed low-level boundaries only: filesystem/handle operations, preview
-# ABIs, the block ABI facade, and the macOS menu bridge. The video boundary keeps
+# Reviewed low-level boundaries only: filesystem/handle operations (including
+# the LocalFS NTFS move-pin Win32 queries/disposition boundary), preview ABIs,
+# the block ABI facade, and the macOS menu bridge. The video boundary keeps
 # AVFrame.format raw; the PDF parity smoke uses GetModuleHandleW/GetModuleFileNameW;
 # block-compat owns the Metal block lifetime ABI. Adding a file requires review.
 ALLOWED_FILES = frozenset(
@@ -19,6 +20,7 @@ ALLOWED_FILES = frozenset(
         "crates/backends/src/common.rs",
         "crates/backends/src/localfs/reflink.rs",
         "crates/backends/src/localfs/stable_id.rs",
+        "crates/backends/src/localfs/move_pin.rs",
         "crates/backends/src/localfs/windows_handle_tests.rs",
         "crates/platform-integration/src/mount.rs",
         "crates/thumb-preview/src/image_generic.rs",

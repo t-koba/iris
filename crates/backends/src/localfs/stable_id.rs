@@ -47,19 +47,25 @@ pub fn get_stable_id_from_metadata(
 }
 
 #[cfg(windows)]
-pub fn get_stable_id_from_handle(
+pub(super) fn get_stable_id_from_handle_io(
     handle: std::os::windows::io::BorrowedHandle<'_>,
-) -> Result<StableId, BackendError> {
+) -> std::io::Result<StableId> {
     use std::os::windows::io::AsRawHandle;
     // The BorrowedHandle keeps the file handle valid throughout the query.
     let handle = unsafe { winapi_util::HandleRef::from_raw_handle(handle.as_raw_handle()) };
-    let information = winapi_util::file::information(&handle)
-        .map_err(|error| BackendError::Internal(Box::new(error)))?;
+    let information = winapi_util::file::information(&handle)?;
     Ok(StableId(format!(
         "{}:{}",
         information.volume_serial_number(),
         information.file_index()
     )))
+}
+
+#[cfg(windows)]
+pub fn get_stable_id_from_handle(
+    handle: std::os::windows::io::BorrowedHandle<'_>,
+) -> Result<StableId, BackendError> {
+    get_stable_id_from_handle_io(handle).map_err(|error| BackendError::Internal(Box::new(error)))
 }
 
 #[cfg(not(any(unix, windows)))]
