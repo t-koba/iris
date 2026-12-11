@@ -741,6 +741,9 @@ jobs:
       - name: Windows local filesystem mutation regressions
         run: "cargo test -p iris-backends --lib common::tests:: --locked"
 
+      - name: Windows LocalFS adapter lifecycle regressions
+        run: "cargo test -p iris-backends --lib --locked localfs::adapter::tests:: -- --show-output"
+
       - name: Windows LocalFS handle probes
         run: "cargo test -p iris-backends --lib --locked localfs::windows_handle_tests:: -- --show-output"
 
