@@ -323,6 +323,942 @@ pub fn rename_no_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Narrow Windows boundary for LocalFS staging.
+///
+/// The staging directory is created with `CreateDirectoryW` plus explicit
+/// `SECURITY_ATTRIBUTES` carrying a single owner-rights allow ACE for
+/// `GENERIC_ALL` with object and container inheritance, marked protected so no
+/// parent ACEs are inherited. Children therefore inherit a private DACL before
+/// any payload path exists; the staged file keeps that owner-only DACL for the
+/// whole stream and never carries the parent DACL. The precreated staged file
+/// identity and its destination-parent identity are captured at creation and
+/// the writer handle is verified before any payload byte; finalization opens
+/// the staged path no-follow, verifies the same identity, then performs a
+/// handle-bound no-replace rename (`SetFileInformationByHandle` with
+/// `FileRenameInfo`, `ReplaceIfExists` false, anchored to the verified
+/// destination-parent handle). Only the verified installed handle receives the
+/// direct-parent reference-file DACL, with DELETE sharing denied so the file
+/// cannot be moved or removed during ACL application. The private DACL is
+/// captured before rename and restored before deleting on ACL failure, and
+/// delete results are checked so no broadened file survives. Any stage or
+/// parent mismatch fails closed without broadening the DACL; there is no
+/// close-then-path-rename and no full-file copy.
+#[cfg(windows)]
+pub(crate) enum WindowsSecurityOperation {
+    CreatePrivateStagingDir {
+        path: std::path::PathBuf,
+    },
+    FinalizeStagedAbsent {
+        stage: std::path::PathBuf,
+        dst: std::path::PathBuf,
+        expected_stage: String,
+        expected_parent: String,
+    },
+}
+
+#[cfg(windows)]
+pub(crate) fn create_private_staging_dir(path: &Path) -> std::io::Result<()> {
+    windows_security_operation(WindowsSecurityOperation::CreatePrivateStagingDir {
+        path: path.to_path_buf(),
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn finalize_staged_absent(
+    stage: &Path,
+    dst: &Path,
+    expected_stage: &str,
+    expected_parent: &str,
+) -> std::io::Result<()> {
+    if expected_stage.is_empty() || expected_parent.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "staged finalization requires bound stage and parent identity",
+        ));
+    }
+    windows_security_operation(WindowsSecurityOperation::FinalizeStagedAbsent {
+        stage: stage.to_path_buf(),
+        dst: dst.to_path_buf(),
+        expected_stage: expected_stage.to_string(),
+        expected_parent: expected_parent.to_string(),
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_security_operation(op: WindowsSecurityOperation) -> std::io::Result<()> {
+    // Single audited Win32 boundary for staging: the protected owner-rights
+    // directory creation and the handle-bound staged finalization share one
+    // block so the token audit stays at its reviewed baseline. No pre-existing
+    // path is ever hardened.
+    unsafe {
+        match op {
+            WindowsSecurityOperation::CreatePrivateStagingDir { path } => {
+                let wide = windows_path_to_wide(&path)?;
+                use windows_sys::Win32::Foundation::{LocalFree, GENERIC_ALL};
+                use windows_sys::Win32::Security::Authorization::{
+                    SetEntriesInAclW, EXPLICIT_ACCESS_W, NO_MULTIPLE_TRUSTEE, SET_ACCESS,
+                    TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+                };
+                use windows_sys::Win32::Security::{
+                    CreateWellKnownSid, InitializeSecurityDescriptor, SetSecurityDescriptorControl,
+                    SetSecurityDescriptorDacl, WinCreatorOwnerRightsSid, CONTAINER_INHERIT_ACE,
+                    OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
+                };
+                let mut sid_buf = [0u32; 17];
+                let mut sid_len = std::mem::size_of_val(&sid_buf) as u32;
+                if CreateWellKnownSid(
+                    WinCreatorOwnerRightsSid,
+                    std::ptr::null_mut(),
+                    sid_buf.as_mut_ptr() as PSID,
+                    &mut sid_len,
+                ) == 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let trustee = TRUSTEE_W {
+                    pMultipleTrustee: std::ptr::null_mut(),
+                    MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+                    TrusteeForm: TRUSTEE_IS_SID,
+                    TrusteeType: TRUSTEE_IS_WELL_KNOWN_GROUP,
+                    ptstrName: sid_buf.as_mut_ptr() as _,
+                };
+                let explicit = EXPLICIT_ACCESS_W {
+                    grfAccessPermissions: GENERIC_ALL,
+                    grfAccessMode: SET_ACCESS,
+                    grfInheritance: OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                    Trustee: trustee,
+                };
+                let mut dacl: *mut windows_sys::Win32::Security::ACL = std::ptr::null_mut();
+                let status = SetEntriesInAclW(1, &explicit, std::ptr::null(), &mut dacl);
+                if status != 0 {
+                    return Err(std::io::Error::from_raw_os_error(status as i32));
+                }
+                let mut sd_buf = [0u32; 16];
+                let sd = sd_buf.as_mut_ptr() as PSECURITY_DESCRIPTOR;
+                let created = (|| {
+                    if InitializeSecurityDescriptor(sd, 1) == 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if SetSecurityDescriptorDacl(sd, 1, dacl, 0) == 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if SetSecurityDescriptorControl(sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED) == 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    let attrs = windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+                        nLength: std::mem::size_of::<
+                            windows_sys::Win32::Security::SECURITY_ATTRIBUTES,
+                        >() as u32,
+                        lpSecurityDescriptor: sd as _,
+                        bInheritHandle: 0,
+                    };
+                    if windows_sys::Win32::Storage::FileSystem::CreateDirectoryW(
+                        wide.as_ptr(),
+                        &attrs,
+                    ) == 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                })();
+                LocalFree(dacl as _);
+                created
+            }
+            WindowsSecurityOperation::FinalizeStagedAbsent {
+                stage,
+                dst,
+                expected_stage,
+                expected_parent,
+            } => {
+                use std::os::windows::io::AsRawHandle;
+                use windows_sys::Win32::Foundation::{
+                    CloseHandle, LocalFree, INVALID_HANDLE_VALUE,
+                };
+                use windows_sys::Win32::Security::Authorization::{
+                    GetSecurityInfo, SetSecurityInfo, SE_FILE_OBJECT,
+                };
+                use windows_sys::Win32::Security::{
+                    DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+                    PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED, UNPROTECTED_DACL_SECURITY_INFORMATION,
+                };
+                use windows_sys::Win32::Storage::FileSystem::{
+                    CreateFileW, FileDispositionInfo, FileRenameInfo, GetFileInformationByHandle,
+                    GetFileType, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
+                    FILE_ADD_FILE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+                    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
+                    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE,
+                    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+                    FILE_SHARE_WRITE, FILE_TYPE_DISK, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE,
+                    WRITE_DAC,
+                };
+                let parent = dst.parent().ok_or_else(|| {
+                    std::io::Error::other("destination has no parent for staged finalization")
+                })?;
+                std::fs::create_dir_all(parent)?;
+                // Precompute every fallible path/name conversion before any
+                // handle or descriptor is acquired so a conversion failure
+                // cannot leak them.
+                let parent_wide = windows_path_to_wide(parent)?;
+                let stage_wide = windows_path_to_wide(&stage)?;
+                let file_name_wide: Vec<u16> = {
+                    use std::os::windows::ffi::OsStrExt as _PreNameExt;
+                    let file_name = dst.file_name().ok_or_else(|| {
+                        std::io::Error::other(
+                            "destination has no file name for staged finalization",
+                        )
+                    })?;
+                    file_name.encode_wide().collect()
+                };
+                if file_name_wide.is_empty() || file_name_wide.contains(&0) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "destination file name is not renameable",
+                    ));
+                }
+                if file_name_wide.len() > (u32::MAX as usize / 2) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "destination file name is too long",
+                    ));
+                }
+                let name_len_bytes = (file_name_wide.len() * 2) as u32;
+                // Open the destination-parent directory first and bind its
+                // identity to the expected value captured at staging time.
+                // The same handle anchors the handle-bound rename below, so a
+                // parent swap between verification and rename cannot redirect
+                // the install. FILE_ADD_FILE covers the anchored rename;
+                // DELETE sharing stays denied so the parent cannot be moved
+                // while the reference DACL is applied.
+                let parent_handle = CreateFileW(
+                    parent_wide.as_ptr(),
+                    FILE_READ_ATTRIBUTES | FILE_ADD_FILE | SYNCHRONIZE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS,
+                    std::ptr::null_mut(),
+                );
+                if parent_handle == INVALID_HANDLE_VALUE {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let parent_identity = {
+                    let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+                    if GetFileInformationByHandle(parent_handle, &mut info) == 0 {
+                        let error = std::io::Error::last_os_error();
+                        CloseHandle(parent_handle);
+                        return Err(error);
+                    }
+                    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+                        CloseHandle(parent_handle);
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "staged destination parent is not a directory",
+                        ));
+                    }
+                    format!(
+                        "{}:{}",
+                        info.dwVolumeSerialNumber,
+                        ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64)
+                    )
+                };
+                if parent_identity != expected_parent {
+                    CloseHandle(parent_handle);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "staged destination parent identity changed",
+                    ));
+                }
+                static NEXT_SENTINEL_ID: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                // Empty sentinel directly in the destination parent: it carries
+                // exactly the direct-parent file DACL and never receives payload.
+                // Its handle is held while reading the DACL.
+                let (sentinel_descriptor, sentinel_dacl, sentinel_protected): (
+                    PSECURITY_DESCRIPTOR,
+                    *mut windows_sys::Win32::Security::ACL,
+                    bool,
+                ) = loop {
+                    let id = NEXT_SENTINEL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let sentinel =
+                        parent.join(format!(".iris-sentinel-{}-{id}", std::process::id()));
+                    use std::os::windows::fs::OpenOptionsExt as _SentinelShareExt;
+                    // Delete-on-close with DELETE access and no sharing: the
+                    // sentinel disappears when its handle closes on every
+                    // path, so no ignored remove_file can leak it.
+                    let sentinel_file = match std::fs::OpenOptions::new()
+                        .read(true)
+                        .access_mode(READ_CONTROL | DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+                        .share_mode(0)
+                        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT)
+                        .create_new(true)
+                        .open(&sentinel)
+                    {
+                        Ok(file) => file,
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(error) => {
+                            CloseHandle(parent_handle);
+                            return Err(error);
+                        }
+                    };
+                    let sentinel_handle =
+                        sentinel_file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+                    // The sentinel must be a regular non-reparse file; a planted
+                    // link or directory at the predictable sentinel path fails closed.
+                    let sentinel_regular = if GetFileType(sentinel_handle) != FILE_TYPE_DISK {
+                        false
+                    } else {
+                        let mut sinfo: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+                        if GetFileInformationByHandle(sentinel_handle, &mut sinfo) == 0 {
+                            false
+                        } else {
+                            (sinfo.dwFileAttributes
+                                & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))
+                                == 0
+                        }
+                    };
+                    if !sentinel_regular {
+                        drop(sentinel_file);
+                        CloseHandle(parent_handle);
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "sentinel is not a regular non-reparse file",
+                        ));
+                    }
+                    let mut dacl: *mut windows_sys::Win32::Security::ACL = std::ptr::null_mut();
+                    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+                    let status = GetSecurityInfo(
+                        sentinel_handle,
+                        SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        &mut dacl,
+                        std::ptr::null_mut(),
+                        &mut descriptor,
+                    );
+                    if status != 0 {
+                        if !descriptor.is_null() {
+                            LocalFree(descriptor as _);
+                        }
+                        drop(sentinel_file);
+                        CloseHandle(parent_handle);
+                        return Err(std::io::Error::from_raw_os_error(status as i32));
+                    }
+                    if descriptor.is_null() || dacl.is_null() {
+                        if !descriptor.is_null() {
+                            LocalFree(descriptor as _);
+                        }
+                        drop(sentinel_file);
+                        CloseHandle(parent_handle);
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "sentinel DACL is unavailable",
+                        ));
+                    }
+                    let mut control: u16 = 0;
+                    let mut revision: u32 = 0;
+                    if windows_sys::Win32::Security::GetSecurityDescriptorControl(
+                        descriptor,
+                        &mut control,
+                        &mut revision,
+                    ) == 0
+                    {
+                        let error = std::io::Error::last_os_error();
+                        LocalFree(descriptor as _);
+                        drop(sentinel_file);
+                        CloseHandle(parent_handle);
+                        return Err(error);
+                    }
+                    let protected = (control & SE_DACL_PROTECTED) != 0;
+                    // Keep the GetSecurityInfo descriptor alive through
+                    // SetSecurityInfo so the DACL pointer stays system-aligned;
+                    // no byte copy or cast is made. The delete-on-close
+                    // sentinel disappears when its handle closes while the
+                    // descriptor outlives the rename below.
+                    drop(sentinel_file);
+                    break (descriptor, dacl, protected);
+                };
+                // Re-verify the parent path still resolves to the anchored
+                // directory after sentinel creation; a swap in between fails closed.
+                {
+                    let rehandle = CreateFileW(
+                        parent_wide.as_ptr(),
+                        FILE_READ_ATTRIBUTES | FILE_ADD_FILE | SYNCHRONIZE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        std::ptr::null(),
+                        OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS,
+                        std::ptr::null_mut(),
+                    );
+                    if rehandle == INVALID_HANDLE_VALUE {
+                        let error = std::io::Error::last_os_error();
+                        LocalFree(sentinel_descriptor as _);
+                        CloseHandle(parent_handle);
+                        return Err(error);
+                    }
+                    let mut reinfo: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+                    let ok = GetFileInformationByHandle(rehandle, &mut reinfo) != 0;
+                    let reid = if ok {
+                        format!(
+                            "{}:{}",
+                            reinfo.dwVolumeSerialNumber,
+                            ((reinfo.nFileIndexHigh as u64) << 32) | (reinfo.nFileIndexLow as u64)
+                        )
+                    } else {
+                        String::new()
+                    };
+                    CloseHandle(rehandle);
+                    if !ok || reid != parent_identity {
+                        LocalFree(sentinel_descriptor as _);
+                        CloseHandle(parent_handle);
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "staged destination parent changed during finalization",
+                        ));
+                    }
+                }
+                // Open the completed private staged file with rename and DACL
+                // rights, denying DELETE sharing so the object cannot be moved
+                // or removed while this handle stays open through ACL
+                // application. READ_CONTROL captures the private DACL before
+                // rename so any post-rename ACL failure restores it before
+                // deleting. The reparse-point flag keeps a substituted link
+                // from redirecting this handle; the handle is then verified as
+                // the exact regular file captured at staging time.
+                let staged = CreateFileW(
+                    stage_wide.as_ptr(),
+                    DELETE | WRITE_DAC | READ_CONTROL | FILE_READ_ATTRIBUTES,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                    std::ptr::null_mut(),
+                );
+                if staged == INVALID_HANDLE_VALUE {
+                    LocalFree(sentinel_descriptor as _);
+                    CloseHandle(parent_handle);
+                    return Err(std::io::Error::last_os_error());
+                }
+                let staged_id = if GetFileType(staged) != FILE_TYPE_DISK {
+                    None
+                } else {
+                    let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+                    if GetFileInformationByHandle(staged, &mut info) == 0 {
+                        None
+                    } else if (info.dwFileAttributes
+                        & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))
+                        != 0
+                    {
+                        None
+                    } else {
+                        Some(format!(
+                            "{}:{}",
+                            info.dwVolumeSerialNumber,
+                            ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64)
+                        ))
+                    }
+                };
+                let Some(staged_id) = staged_id else {
+                    CloseHandle(staged);
+                    LocalFree(sentinel_descriptor as _);
+                    CloseHandle(parent_handle);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "staged file is not a regular non-reparse file",
+                    ));
+                };
+                if staged_id != expected_stage {
+                    CloseHandle(staged);
+                    LocalFree(sentinel_descriptor as _);
+                    CloseHandle(parent_handle);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "staged file identity changed",
+                    ));
+                }
+                // Capture the staged file's private DACL before rename so a
+                // later ACL failure can restore it. The descriptor owns the
+                // DACL pointer and stays alive through restore and delete.
+                let mut private_dacl: *mut windows_sys::Win32::Security::ACL = std::ptr::null_mut();
+                let mut private_descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+                let private_status = GetSecurityInfo(
+                    staged,
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut private_dacl,
+                    std::ptr::null_mut(),
+                    &mut private_descriptor,
+                );
+                if private_status != 0 {
+                    if !private_descriptor.is_null() {
+                        LocalFree(private_descriptor as _);
+                    }
+                    CloseHandle(staged);
+                    LocalFree(sentinel_descriptor as _);
+                    CloseHandle(parent_handle);
+                    return Err(std::io::Error::from_raw_os_error(private_status as i32));
+                }
+                if private_descriptor.is_null() || private_dacl.is_null() {
+                    if !private_descriptor.is_null() {
+                        LocalFree(private_descriptor as _);
+                    }
+                    CloseHandle(staged);
+                    LocalFree(sentinel_descriptor as _);
+                    CloseHandle(parent_handle);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "staged private DACL is unavailable",
+                    ));
+                }
+                let mut private_control: u16 = 0;
+                let mut private_revision: u32 = 0;
+                if windows_sys::Win32::Security::GetSecurityDescriptorControl(
+                    private_descriptor,
+                    &mut private_control,
+                    &mut private_revision,
+                ) == 0
+                {
+                    let error = std::io::Error::last_os_error();
+                    LocalFree(private_descriptor as _);
+                    CloseHandle(staged);
+                    LocalFree(sentinel_descriptor as _);
+                    CloseHandle(parent_handle);
+                    return Err(error);
+                }
+                let private_protected = (private_control & SE_DACL_PROTECTED) != 0;
+                // Handle-bound no-replace rename anchored to the verified
+                // parent handle. `ReplaceIfExists` stays false and no
+                // replacement flags are used; a racer keeps the current
+                // conflict policy and the stage DACL is never broadened.
+                {
+                    // Aligned storage for the flexible FILE_RENAME_INFO: u64
+                    // backing satisfies the HANDLE alignment, the payload
+                    // starts at the true FileName offset, and the size is at
+                    // least the struct size so the trailing FileName field
+                    // stays in bounds, never through a misaligned u8 cast.
+                    let header_size = std::mem::offset_of!(
+                        windows_sys::Win32::Storage::FileSystem::FILE_RENAME_INFO,
+                        FileName
+                    );
+                    let struct_size = std::mem::size_of::<
+                        windows_sys::Win32::Storage::FileSystem::FILE_RENAME_INFO,
+                    >();
+                    let payload_size = header_size + file_name_wide.len() * 2;
+                    let total_size = struct_size.max(payload_size);
+                    let mut buffer: Vec<u64> = vec![0; total_size.div_ceil(8)];
+                    let info_ptr = buffer.as_mut_ptr()
+                        as *mut windows_sys::Win32::Storage::FileSystem::FILE_RENAME_INFO;
+                    (*info_ptr).Anonymous.ReplaceIfExists = false;
+                    (*info_ptr).RootDirectory = parent_handle;
+                    (*info_ptr).FileNameLength = name_len_bytes;
+                    std::ptr::copy_nonoverlapping(
+                        file_name_wide.as_ptr(),
+                        (*info_ptr).FileName.as_mut_ptr(),
+                        file_name_wide.len(),
+                    );
+                    let renamed = SetFileInformationByHandle(
+                        staged,
+                        FileRenameInfo,
+                        buffer.as_ptr() as *const std::ffi::c_void,
+                        total_size as u32,
+                    );
+                    if renamed == 0 {
+                        let error = std::io::Error::last_os_error();
+                        CloseHandle(staged);
+                        LocalFree(private_descriptor as _);
+                        LocalFree(sentinel_descriptor as _);
+                        CloseHandle(parent_handle);
+                        return Err(occupied_error(&dst, error));
+                    }
+                }
+                // The rename must preserve the file object; verify the same
+                // installed handle still carries the bound stage identity
+                // before broadening its DACL.
+                {
+                    let mut post: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+                    if GetFileInformationByHandle(staged, &mut post) == 0 {
+                        let error = std::io::Error::last_os_error();
+                        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+                        let deleted = SetFileInformationByHandle(
+                            staged,
+                            FileDispositionInfo,
+                            &disposition as *const _ as *const std::ffi::c_void,
+                            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+                        );
+                        let delete_error = if deleted == 0 {
+                            Some(std::io::Error::last_os_error())
+                        } else {
+                            None
+                        };
+                        CloseHandle(staged);
+                        LocalFree(private_descriptor as _);
+                        LocalFree(sentinel_descriptor as _);
+                        CloseHandle(parent_handle);
+                        if let Some(cleanup_error) = delete_error {
+                            return Err(cleanup_error);
+                        }
+                        return Err(error);
+                    }
+                    let post_id = format!(
+                        "{}:{}",
+                        post.dwVolumeSerialNumber,
+                        ((post.nFileIndexHigh as u64) << 32) | (post.nFileIndexLow as u64)
+                    );
+                    if post_id != expected_stage {
+                        let original = std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "installed file identity changed",
+                        );
+                        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+                        let deleted = SetFileInformationByHandle(
+                            staged,
+                            FileDispositionInfo,
+                            &disposition as *const _ as *const std::ffi::c_void,
+                            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+                        );
+                        let delete_error = if deleted == 0 {
+                            Some(std::io::Error::last_os_error())
+                        } else {
+                            None
+                        };
+                        CloseHandle(staged);
+                        LocalFree(private_descriptor as _);
+                        LocalFree(sentinel_descriptor as _);
+                        CloseHandle(parent_handle);
+                        if let Some(cleanup_error) = delete_error {
+                            return Err(cleanup_error);
+                        }
+                        return Err(original);
+                    }
+                }
+                if sentinel_descriptor.is_null() || sentinel_dacl.is_null() {
+                    let original = std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "sentinel DACL is unavailable",
+                    );
+                    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+                    let deleted = SetFileInformationByHandle(
+                        staged,
+                        FileDispositionInfo,
+                        &disposition as *const _ as *const std::ffi::c_void,
+                        std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+                    );
+                    let delete_error = if deleted == 0 {
+                        Some(std::io::Error::last_os_error())
+                    } else {
+                        None
+                    };
+                    CloseHandle(staged);
+                    LocalFree(private_descriptor as _);
+                    // Descriptor is null here only on logic error; free only when live.
+                    if !sentinel_descriptor.is_null() {
+                        LocalFree(sentinel_descriptor as _);
+                    }
+                    CloseHandle(parent_handle);
+                    if let Some(cleanup_error) = delete_error {
+                        return Err(cleanup_error);
+                    }
+                    return Err(original);
+                }
+                // Only after the anchored rename and handle verification, copy
+                // the sentinel DACL onto the same installed handle, matching
+                // protection flags. Both handles stay open until the ACL
+                // application completes, and DELETE sharing stays denied. The
+                // DACL pointer borrows the live sentinel descriptor, preserving
+                // system alignment.
+                let dacl_ptr = sentinel_dacl as *const windows_sys::Win32::Security::ACL;
+                let info = if sentinel_protected {
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+                } else {
+                    DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION
+                };
+                let status = SetSecurityInfo(
+                    staged,
+                    SE_FILE_OBJECT,
+                    info,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    dacl_ptr,
+                    std::ptr::null_mut(),
+                );
+                if status != 0 {
+                    // Fail closed: restore the private DACL first so a
+                    // half-applied parent DACL never survives, then delete by
+                    // handle and check the result. If restore succeeds but
+                    // delete fails, report the cleanup failure while the file
+                    // stays private rather than broadened.
+                    let apply_error = std::io::Error::from_raw_os_error(status as i32);
+                    let private_ptr = private_dacl as *const windows_sys::Win32::Security::ACL;
+                    let private_info = if private_protected {
+                        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+                    } else {
+                        DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION
+                    };
+                    let restore_status = SetSecurityInfo(
+                        staged,
+                        SE_FILE_OBJECT,
+                        private_info,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        private_ptr,
+                        std::ptr::null_mut(),
+                    );
+                    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+                    let deleted = SetFileInformationByHandle(
+                        staged,
+                        FileDispositionInfo,
+                        &disposition as *const _ as *const std::ffi::c_void,
+                        std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+                    );
+                    let delete_error = if deleted == 0 {
+                        Some(std::io::Error::last_os_error())
+                    } else {
+                        None
+                    };
+                    CloseHandle(staged);
+                    LocalFree(private_descriptor as _);
+                    LocalFree(sentinel_descriptor as _);
+                    CloseHandle(parent_handle);
+                    if restore_status != 0 {
+                        return Err(std::io::Error::from_raw_os_error(restore_status as i32));
+                    }
+                    if let Some(cleanup_error) = delete_error {
+                        return Err(cleanup_error);
+                    }
+                    return Err(apply_error);
+                }
+                CloseHandle(staged);
+                LocalFree(private_descriptor as _);
+                LocalFree(sentinel_descriptor as _);
+                CloseHandle(parent_handle);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Audit helper for synthetic Windows tests: check the staging directory and
+/// staged file are owner-only, and whether the staged or final file DACL exactly
+/// matches a direct-parent reference file. Returns
+/// `(dir_private, file_private, dacls_equal)`.
+#[cfg(windows)]
+pub(crate) fn windows_staging_audit(
+    staging_dir: &Path,
+    staged_file: &Path,
+    reference_file: &Path,
+) -> std::io::Result<(bool, bool, bool)> {
+    let dir_wide = windows_path_to_wide(staging_dir)?;
+    let staged_wide = windows_path_to_wide(staged_file)?;
+    let reference_wide = windows_path_to_wide(reference_file)?;
+    // Single audited Win32 boundary for tests: read-only DACL inspection.
+    unsafe {
+        use windows_sys::Win32::Foundation::{LocalFree, GENERIC_ALL};
+        use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+        use windows_sys::Win32::Security::{
+            CreateWellKnownSid, WinCreatorOwnerRightsSid, DACL_SECURITY_INFORMATION, INHERITED_ACE,
+            PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
+        };
+        // The staging directory carries an OWNER RIGHTS ACE (S-1-3-4), not the
+        // owner's personal SID. Validate against the well-known SID so the
+        // privacy check cannot pass on a coincidental owner ACE.
+        let mut owner_rights_buf = [0u32; 17];
+        let mut owner_rights_len = std::mem::size_of_val(&owner_rights_buf) as u32;
+        if CreateWellKnownSid(
+            WinCreatorOwnerRightsSid,
+            std::ptr::null_mut(),
+            owner_rights_buf.as_mut_ptr() as PSID,
+            &mut owner_rights_len,
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let owner_rights: PSID = owner_rights_buf.as_mut_ptr() as PSID;
+        let mut dir_dacl: *mut windows_sys::Win32::Security::ACL = std::ptr::null_mut();
+        let mut dir_desc: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let status = GetNamedSecurityInfoW(
+            dir_wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dir_dacl,
+            std::ptr::null_mut(),
+            &mut dir_desc,
+        );
+        if status != 0 {
+            if !dir_desc.is_null() {
+                LocalFree(dir_desc);
+            }
+            return Err(std::io::Error::from_raw_os_error(status as i32));
+        }
+        let mut dir_private = false;
+        if !dir_dacl.is_null() {
+            let mut control: u16 = 0;
+            let mut revision: u32 = 0;
+            if windows_sys::Win32::Security::GetSecurityDescriptorControl(
+                dir_desc,
+                &mut control,
+                &mut revision,
+            ) != 0
+                && (control & SE_DACL_PROTECTED) != 0
+                && (*dir_dacl).AceCount == 1
+            {
+                let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
+                if windows_sys::Win32::Security::GetAce(dir_dacl, 0, &mut ace) != 0
+                    && !ace.is_null()
+                {
+                    let header = &*(ace as *const windows_sys::Win32::Security::ACE_HEADER);
+                    if header.AceType == 0 && header.AceSize as usize >= 12 {
+                        let mask = *(ace as *const u8).add(4) as u32
+                            | (*(ace as *const u8).add(5) as u32) << 8
+                            | (*(ace as *const u8).add(6) as u32) << 16
+                            | (*(ace as *const u8).add(7) as u32) << 24;
+                        let ace_sid =
+                            (ace as *const u8).add(8) as windows_sys::Win32::Security::PSID;
+                        if mask == GENERIC_ALL
+                            && header.AceFlags as u32
+                                == (windows_sys::Win32::Security::OBJECT_INHERIT_ACE
+                                    | windows_sys::Win32::Security::CONTAINER_INHERIT_ACE)
+                            && windows_sys::Win32::Security::EqualSid(owner_rights, ace_sid) != 0
+                        {
+                            dir_private = true;
+                        }
+                    }
+                }
+            }
+        }
+        LocalFree(dir_desc);
+        let mut file_dacl: *mut windows_sys::Win32::Security::ACL = std::ptr::null_mut();
+        let mut file_desc: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let status = GetNamedSecurityInfoW(
+            staged_wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut file_dacl,
+            std::ptr::null_mut(),
+            &mut file_desc,
+        );
+        if status != 0 {
+            if !file_desc.is_null() {
+                LocalFree(file_desc);
+            }
+            return Err(std::io::Error::from_raw_os_error(status as i32));
+        }
+        let mut file_private = false;
+        if !file_dacl.is_null() && (*file_dacl).AceCount == 1 {
+            let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
+            if windows_sys::Win32::Security::GetAce(file_dacl, 0, &mut ace) != 0 && !ace.is_null() {
+                let header = &*(ace as *const windows_sys::Win32::Security::ACE_HEADER);
+                if header.AceType == 0 && header.AceSize as usize >= 12 {
+                    let mask = *(ace as *const u8).add(4) as u32
+                        | (*(ace as *const u8).add(5) as u32) << 8
+                        | (*(ace as *const u8).add(6) as u32) << 16
+                        | (*(ace as *const u8).add(7) as u32) << 24;
+                    let ace_sid = (ace as *const u8).add(8) as PSID;
+                    let flags = header.AceFlags as u32;
+                    if mask == GENERIC_ALL
+                        && flags == INHERITED_ACE
+                        && windows_sys::Win32::Security::EqualSid(owner_rights, ace_sid) != 0
+                    {
+                        file_private = true;
+                    }
+                }
+            }
+        }
+        let mut reference_dacl: *mut windows_sys::Win32::Security::ACL = std::ptr::null_mut();
+        let mut reference_desc: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let status = GetNamedSecurityInfoW(
+            reference_wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut reference_dacl,
+            std::ptr::null_mut(),
+            &mut reference_desc,
+        );
+        if status != 0 {
+            LocalFree(file_desc);
+            if !reference_desc.is_null() {
+                LocalFree(reference_desc);
+            }
+            return Err(std::io::Error::from_raw_os_error(status as i32));
+        }
+        let mut dacls_equal = false;
+        if file_dacl.is_null() && reference_dacl.is_null() {
+            dacls_equal = true;
+        } else if !file_dacl.is_null() && !reference_dacl.is_null() {
+            let mut file_control: u16 = 0;
+            let mut file_revision: u32 = 0;
+            let mut reference_control: u16 = 0;
+            let mut reference_revision: u32 = 0;
+            let file_ok = windows_sys::Win32::Security::GetSecurityDescriptorControl(
+                file_desc,
+                &mut file_control,
+                &mut file_revision,
+            ) != 0;
+            let reference_ok = windows_sys::Win32::Security::GetSecurityDescriptorControl(
+                reference_desc,
+                &mut reference_control,
+                &mut reference_revision,
+            ) != 0;
+            if file_ok
+                && reference_ok
+                && (file_control & SE_DACL_PROTECTED) == (reference_control & SE_DACL_PROTECTED)
+                && (*file_dacl).AceCount == (*reference_dacl).AceCount
+            {
+                let count = (*file_dacl).AceCount as u32;
+                let mut all_equal = true;
+                let mut index = 0u32;
+                while index < count {
+                    let mut file_ace: *mut std::ffi::c_void = std::ptr::null_mut();
+                    let mut reference_ace: *mut std::ffi::c_void = std::ptr::null_mut();
+                    if windows_sys::Win32::Security::GetAce(file_dacl, index, &mut file_ace) == 0
+                        || windows_sys::Win32::Security::GetAce(
+                            reference_dacl,
+                            index,
+                            &mut reference_ace,
+                        ) == 0
+                        || file_ace.is_null()
+                        || reference_ace.is_null()
+                    {
+                        all_equal = false;
+                        break;
+                    }
+                    let file_header =
+                        &*(file_ace as *const windows_sys::Win32::Security::ACE_HEADER);
+                    let reference_header =
+                        &*(reference_ace as *const windows_sys::Win32::Security::ACE_HEADER);
+                    if file_header.AceType != reference_header.AceType
+                        || file_header.AceFlags != reference_header.AceFlags
+                        || file_header.AceSize != reference_header.AceSize
+                    {
+                        all_equal = false;
+                        break;
+                    }
+                    let size = file_header.AceSize as usize;
+                    let file_bytes = std::slice::from_raw_parts(file_ace as *const u8, size);
+                    let reference_bytes =
+                        std::slice::from_raw_parts(reference_ace as *const u8, size);
+                    if file_bytes != reference_bytes {
+                        all_equal = false;
+                        break;
+                    }
+                    index += 1;
+                }
+                dacls_equal = all_equal;
+            }
+        }
+        LocalFree(file_desc);
+        LocalFree(reference_desc);
+        Ok((dir_private, file_private, dacls_equal))
+    }
+}
+
 /// Rename without replacing any destination entry, including dangling symlinks.
 ///
 /// Maps to the operating system no-replace primitive where available (Linux

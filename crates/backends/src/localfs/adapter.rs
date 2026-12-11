@@ -645,6 +645,30 @@ impl BackendAdapter for LocalFsAdapter {
             if let Some(parent) = target.path().parent() {
                 std::fs::create_dir_all(parent).map_err(|e| BackendError::Internal(Box::new(e)))?;
             }
+            #[cfg(windows)]
+            let file = {
+                if target.staging_dir.is_some() {
+                    let expected = target.stage_identity.as_ref().ok_or_else(|| {
+                        BackendError::Internal(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "staged write lacks bound stage identity",
+                        )))
+                    })?;
+                    let staged = open_verified_staged_writer(target.path(), expected)?;
+                    if let Some(len) = content_length {
+                        if len > 0 {
+                            staged
+                                .set_len(len)
+                                .map_err(|e| BackendError::Internal(Box::new(e)))?;
+                        }
+                    }
+                    staged
+                } else {
+                    create_file_for_write(target.path(), content_length)
+                        .map_err(|e| BackendError::Internal(Box::new(e)))?
+                }
+            };
+            #[cfg(not(windows))]
             let file = create_file_for_write(target.path(), content_length)
                 .map_err(|e| BackendError::Internal(Box::new(e)))?;
             Ok::<_, BackendError>((target, file))
@@ -744,6 +768,22 @@ impl BackendAdapter for LocalFsAdapter {
         // Range sessions always stage, including overwrite, so their ownership contract holds.
         let staging = tokio::task::spawn_blocking(move || {
             let target = WriteDestination::new(&dst_path, &ConflictResolution::Fail)?;
+            // On Windows `new_staged` exclusively precreates the empty payload
+            // file so the private DACL exists before any payload bytes; reopen
+            // the bound handle without creation and verify its identity before
+            // any payload. Elsewhere the payload file is created here
+            // with `create_new`, matching the long-standing Unix fast path.
+            #[cfg(windows)]
+            let file = {
+                let expected = target.stage_identity.as_ref().ok_or_else(|| {
+                    BackendError::Internal(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "staged range lacks bound stage identity",
+                    )))
+                })?;
+                open_verified_staged_writer(target.path(), expected)?
+            };
+            #[cfg(not(windows))]
             let file = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -822,22 +862,62 @@ impl BackendAdapter for LocalFsAdapter {
         tokio::task::spawn_blocking(move || {
             Self::early_conflict(&dst_path, &copy_display, &options.on_conflict)?;
             let target = WriteDestination::new(&dst_path, &options.on_conflict)?;
-            ensure_distinct_files(&src_path, target.path())
-                .map_err(|error| BackendError::Internal(Box::new(error)))?;
-            let cloned = can_clone
-                && try_reflink_copy(&src_path, target.path())
+            #[cfg(windows)]
+            if target.staging_dir.is_some() {
+                let expected = target.stage_identity.as_ref().ok_or_else(|| {
+                    BackendError::Internal(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "staged copy lacks bound stage identity",
+                    )))
+                })?;
+                ensure_distinct_files(&src_path, target.path())
+                    .map_err(|error| BackendError::Internal(Box::new(error)))?;
+                let mut staged = open_verified_staged_writer(target.path(), expected)?;
+                let mut source = std::fs::File::open(&src_path)
                     .map_err(|e| BackendError::Internal(Box::new(e)))?;
-            if !cloned {
-                match platform_copy_blocking(&src_path, target.path()) {
-                    Ok(_) => {}
-                    Err(error) if error.should_fallback_to_streaming() => {
-                        stream_file_copy_blocking(&src_path, target.path())
-                            .map_err(|error| BackendError::Internal(Box::new(error)))?;
+                std::io::copy(&mut source, &mut staged)
+                    .map_err(|e| BackendError::Internal(Box::new(e)))?;
+                staged
+                    .sync_all()
+                    .map_err(|e| BackendError::Internal(Box::new(e)))?;
+                target.install(&dst_path, &options.on_conflict)
+            } else {
+                ensure_distinct_files(&src_path, target.path())
+                    .map_err(|error| BackendError::Internal(Box::new(error)))?;
+                let cloned = can_clone
+                    && try_reflink_copy(&src_path, target.path())
+                        .map_err(|e| BackendError::Internal(Box::new(e)))?;
+                if !cloned {
+                    match platform_copy_blocking(&src_path, target.path()) {
+                        Ok(_) => {}
+                        Err(error) if error.should_fallback_to_streaming() => {
+                            stream_file_copy_blocking(&src_path, target.path())
+                                .map_err(|error| BackendError::Internal(Box::new(error)))?;
+                        }
+                        Err(error) => return Err(BackendError::Internal(Box::new(error))),
                     }
-                    Err(error) => return Err(BackendError::Internal(Box::new(error))),
                 }
+                target.install(&dst_path, &options.on_conflict)
             }
-            target.install(&dst_path, &options.on_conflict)
+            #[cfg(not(windows))]
+            {
+                ensure_distinct_files(&src_path, target.path())
+                    .map_err(|error| BackendError::Internal(Box::new(error)))?;
+                let cloned = can_clone
+                    && try_reflink_copy(&src_path, target.path())
+                        .map_err(|e| BackendError::Internal(Box::new(e)))?;
+                if !cloned {
+                    match platform_copy_blocking(&src_path, target.path()) {
+                        Ok(_) => {}
+                        Err(error) if error.should_fallback_to_streaming() => {
+                            stream_file_copy_blocking(&src_path, target.path())
+                                .map_err(|error| BackendError::Internal(Box::new(error)))?;
+                        }
+                        Err(error) => return Err(BackendError::Internal(Box::new(error))),
+                    }
+                }
+                target.install(&dst_path, &options.on_conflict)
+            }
         })
         .await
         .map_err(|e| BackendError::Internal(Box::new(e)))??;
@@ -1233,6 +1313,18 @@ impl RangeWriteSession for LocalRangeWrite {
     ) -> Result<(), BackendError> {
         // Open without creation while the owner is alive. Cancellation cannot leave a
         // detached path-creating operation that resurrects staging after its cleanup.
+        // On Windows the bound staged handle is verified before any payload.
+        #[cfg(windows)]
+        let file = {
+            let expected = self.target.stage_identity.as_ref().ok_or_else(|| {
+                BackendError::Internal(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "staged range lacks bound stage identity",
+                )))
+            })?;
+            open_verified_staged_writer(self.target.path(), expected)?
+        };
+        #[cfg(not(windows))]
         let file = std::fs::OpenOptions::new()
             .write(true)
             .open(self.target.path())
@@ -1252,12 +1344,30 @@ impl RangeWriteSession for LocalRangeWrite {
 /// Drop removes owned staging on errors and cancelled futures.
 ///
 /// Existing regular files are updated in place so their mode, ACLs, xattrs and
-/// other file-object metadata survive; absent destinations use an atomic no-replace
-/// install. A concurrent regular-file creator is updated in place, while links and
-/// non-regular entries fail closed. On Unix the staging directory has mode 0o700.
+/// other file-object metadata survive. On Windows, absent destinations are
+/// finalized after the stream through a handle-bound no-replace rename anchored
+/// to the verified destination-parent handle, then the direct-parent reference
+/// DACL is applied to the same installed handle with DELETE sharing denied;
+/// elsewhere absent destinations keep the no-replace rename fast path with no
+/// second copy. The precreated staged identity and parent identity are bound
+/// at creation, the writer handle is verified before any payload, and the
+/// final handle is verified again before broadening its DACL. A concurrent
+/// regular-file creator is updated in place, while links and non-regular
+/// entries fail closed. On Unix the staging directory has mode 0o700; on
+/// Windows it is created atomically with a protected owner-only DACL
+/// (`CreateDirectoryW` plus explicit `SECURITY_ATTRIBUTES` carrying an
+/// owner-rights ACE with object/container inheritance), so children inherit a
+/// private DACL before any payload path exists and the staged file stays
+/// owner-only for the whole stream. macOS ACL privacy is separate unverified
+/// work and is not claimed here.
 struct WriteDestination {
     path: PathBuf,
     staging_dir: Option<PathBuf>,
+    overwrite_identity: Option<StableId>,
+    #[cfg(windows)]
+    stage_identity: Option<StableId>,
+    #[cfg(windows)]
+    parent_identity: Option<StableId>,
 }
 
 impl WriteDestination {
@@ -1266,6 +1376,11 @@ impl WriteDestination {
             return Ok(Self {
                 path: dst.to_path_buf(),
                 staging_dir: None,
+                overwrite_identity: None,
+                #[cfg(windows)]
+                stage_identity: None,
+                #[cfg(windows)]
+                parent_identity: None,
             });
         }
         Self::new_staged(dst)
@@ -1276,47 +1391,132 @@ impl WriteDestination {
         resolution: &ConflictResolution,
         stage_regular_overwrite: bool,
     ) -> Result<Self, BackendError> {
+        // Unsupported targets keep the previous direct-overwrite behavior:
+        // no identity capture and no staging, so existing writes keep working.
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        {
+            let _ = stage_regular_overwrite;
+            return Self::new(dst, resolution);
+        }
         if !stage_regular_overwrite || !matches!(resolution, ConflictResolution::Overwrite) {
             return Self::new(dst, resolution);
         }
         match std::fs::symlink_metadata(dst) {
-            Ok(metadata) if metadata.file_type().is_file() => Self::new_staged(dst),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::new_staged(dst),
+            Ok(metadata) if metadata.file_type().is_file() => {
+                let identity = capture_regular_identity(dst)?;
+                Self::new_staged_inner(dst, Some(identity))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Self::new_staged_inner(dst, None)
+            }
             Ok(_) => Self::new(dst, resolution),
             Err(error) => Err(BackendError::Internal(Box::new(error))),
         }
     }
 
     fn new_staged(dst: &Path) -> Result<Self, BackendError> {
+        Self::new_staged_inner(dst, None)
+    }
+
+    fn new_staged_inner(
+        dst: &Path,
+        overwrite_identity: Option<StableId>,
+    ) -> Result<Self, BackendError> {
         let parent = dst.parent().ok_or_else(|| {
             BackendError::Internal(Box::new(std::io::Error::other("destination has no parent")))
         })?;
-        let reserve = || -> std::io::Result<Self> {
-            std::fs::create_dir_all(parent)?;
+        // Ensure the destination parent exists before capturing its identity
+        // so valid writes to a missing parent do not fail closed here; the
+        // reservation below re-ensures it idempotently before creating staging.
+        std::fs::create_dir_all(parent).map_err(|e| BackendError::Internal(Box::new(e)))?;
+        #[cfg(windows)]
+        let expected_parent = crate::localfs::stable_id::get_stable_id(parent)
+            .map_err(|e| {
+                std::io::Error::other(format!("staging parent identity unavailable: {e:?}"))
+            })
+            .map_err(|e| BackendError::Internal(Box::new(e)))?;
+        let reserve = || -> Result<Self, BackendError> {
+            std::fs::create_dir_all(parent).map_err(|e| BackendError::Internal(Box::new(e)))?;
             static NEXT_WRITE_ID: AtomicU64 = AtomicU64::new(0);
             loop {
                 let id = NEXT_WRITE_ID.fetch_add(1, Ordering::Relaxed);
                 let dir = parent.join(format!(".iris-write-{}-{id}", std::process::id()));
                 #[cfg(unix)]
-                let result = {
+                let dir_created = {
                     use std::os::unix::fs::DirBuilderExt;
                     std::fs::DirBuilder::new().mode(0o700).create(&dir)
                 };
-                #[cfg(not(unix))]
-                let result = std::fs::create_dir(&dir);
-                match result {
+                #[cfg(windows)]
+                let dir_created = crate::common::create_private_staging_dir(&dir);
+                #[cfg(not(any(unix, windows)))]
+                let dir_created = std::fs::create_dir(&dir);
+                match dir_created {
                     Ok(()) => {
-                        return Ok(Self {
-                            path: dir.join("data"),
-                            staging_dir: Some(dir),
-                        })
+                        // Windows precreates the empty payload so the private
+                        // DACL exists before any payload bytes are staged;
+                        // exclusive creation fails closed on a planted entry and
+                        // the caller retries with a fresh id. Unix keeps the
+                        // long-standing fast path: only the 0o700 directory is
+                        // created here and the payload file is created by the
+                        // writer (`create_new` for ranges, truncate-create for
+                        // streams), so no extra file is precreated there.
+                        #[cfg(windows)]
+                        {
+                            let staged_path = dir.join("data");
+                            match std::fs::OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .open(&staged_path)
+                            {
+                                Ok(file) => {
+                                    use std::os::windows::io::AsHandle as _StageHandleExt;
+                                    let staged_id =
+                                        match crate::localfs::stable_id::get_stable_id_from_handle(
+                                            file.as_handle(),
+                                        ) {
+                                            Ok(staged_id) => staged_id,
+                                            Err(error) => {
+                                                drop(file);
+                                                let _ = std::fs::remove_file(&staged_path);
+                                                let _ = std::fs::remove_dir(&dir);
+                                                return Err(error);
+                                            }
+                                        };
+                                    drop(file);
+                                    return Ok(Self {
+                                        path: staged_path,
+                                        staging_dir: Some(dir),
+                                        overwrite_identity: overwrite_identity.clone(),
+                                        stage_identity: Some(staged_id),
+                                        parent_identity: Some(expected_parent.clone()),
+                                    });
+                                }
+                                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                                    let _ = std::fs::remove_dir(&dir);
+                                    continue;
+                                }
+                                Err(error) => {
+                                    let _ = std::fs::remove_file(dir.join("data"));
+                                    let _ = std::fs::remove_dir(&dir);
+                                    return Err(BackendError::Internal(Box::new(error)));
+                                }
+                            }
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            return Ok(Self {
+                                path: dir.join("data"),
+                                staging_dir: Some(dir),
+                                overwrite_identity: overwrite_identity.clone(),
+                            });
+                        }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(BackendError::Internal(Box::new(e))),
                 }
             }
         };
-        reserve().map_err(|e| BackendError::Internal(Box::new(e)))
+        reserve()
     }
 
     fn path(&self) -> &Path {
@@ -1326,13 +1526,107 @@ impl WriteDestination {
     fn install(self, dst: &Path, resolution: &ConflictResolution) -> Result<(), BackendError> {
         if self.staging_dir.is_some() {
             if matches!(resolution, ConflictResolution::Overwrite) {
-                commit_staged_overwrite(&self.path, dst)?;
+                #[cfg(windows)]
+                {
+                    let expected_stage = self.stage_identity.as_ref().ok_or_else(|| {
+                        BackendError::Internal(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "staged overwrite lacks bound stage identity",
+                        )))
+                    })?;
+                    let expected_parent = self.parent_identity.as_ref().ok_or_else(|| {
+                        BackendError::Internal(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "staged overwrite lacks bound parent identity",
+                        )))
+                    })?;
+                    commit_staged_overwrite(
+                        &self.path,
+                        dst,
+                        self.overwrite_identity.as_ref(),
+                        Some(expected_stage),
+                        Some(expected_parent),
+                    )?;
+                }
+                #[cfg(not(windows))]
+                {
+                    commit_staged_overwrite(&self.path, dst, self.overwrite_identity.as_ref())?;
+                }
             } else {
-                install_with_conflict(&self.path, dst, resolution)?;
+                #[cfg(windows)]
+                {
+                    let expected_stage = self.stage_identity.as_ref().ok_or_else(|| {
+                        BackendError::Internal(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "staged install lacks bound stage identity",
+                        )))
+                    })?;
+                    let expected_parent = self.parent_identity.as_ref().ok_or_else(|| {
+                        BackendError::Internal(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "staged install lacks bound parent identity",
+                        )))
+                    })?;
+                    install_staged_with_conflict(
+                        &self.path,
+                        dst,
+                        resolution,
+                        expected_stage,
+                        expected_parent,
+                    )?;
+                }
+                #[cfg(not(windows))]
+                {
+                    install_staged_with_conflict(&self.path, dst, resolution)?;
+                }
             }
         }
         Ok(())
     }
+}
+
+#[cfg(windows)]
+fn open_verified_staged_writer(
+    path: &Path,
+    expected: &StableId,
+) -> Result<std::fs::File, BackendError> {
+    use std::os::windows::fs::{
+        MetadataExt as _VerifiedMetaExt, OpenOptionsExt as _VerifiedOpenExt,
+    };
+    use std::os::windows::io::AsHandle as _VerifiedHandleExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|e| BackendError::Internal(Box::new(e)))?;
+    let metadata = file
+        .metadata()
+        .map_err(|e| BackendError::Internal(Box::new(e)))?;
+    let attrs = metadata.file_attributes();
+    if !metadata.is_file()
+        || (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0
+    {
+        return Err(BackendError::Internal(Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "staged file is not a regular non-reparse file: {}",
+                path.display()
+            ),
+        ))));
+    }
+    let actual = crate::localfs::stable_id::get_stable_id_from_handle(file.as_handle())?;
+    if actual != *expected {
+        return Err(BackendError::Internal(Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("staged file identity changed: {}", path.display()),
+        ))));
+    }
+    Ok(file)
 }
 
 impl Drop for WriteDestination {
@@ -1345,15 +1639,32 @@ impl Drop for WriteDestination {
 }
 
 /// Commit an overwrite after the stream completes without replacing regular-file metadata.
-/// Existing files are updated in place; absent destinations use no-replace. If a
+/// Existing files are updated in place; on Windows absent destinations are
+/// finalized through a handle-bound rename anchored to the verified parent,
+/// then the reference DACL is applied to the same installed handle, while
+/// elsewhere they use the no-replace rename fast path directly. If a
 /// concurrent regular-file creator wins, update that file in place; links and
-/// non-regular entries are rejected. The final in-place write is not atomic, but
-/// cancellation during streaming leaves the existing destination untouched.
-fn commit_staged_overwrite(src: &Path, dst: &Path) -> Result<(), BackendError> {
+/// non-regular entries are rejected. The final in-place write is not atomic,
+/// but cancellation during streaming leaves the existing destination untouched.
+#[cfg(not(windows))]
+fn commit_staged_overwrite(
+    src: &Path,
+    dst: &Path,
+    expected: Option<&StableId>,
+) -> Result<(), BackendError> {
+    if let Some(expected_id) = expected {
+        // Identity-bound overwrite selected against an existing regular file:
+        // reopen no-follow, compare identity on that same handle, and only
+        // then update the verified object in place. A disappeared or replaced
+        // target fails closed without creating a parent-DACL file or touching
+        // the racer.
+        return copy_staged_into_verified(src, dst, expected_id);
+    }
     match std::fs::symlink_metadata(dst) {
         Ok(_) => copy_staged_into_place(src, dst),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            match rename_no_replace(src, dst) {
+            let install = rename_no_replace(src, dst);
+            match install {
                 Ok(()) => Ok(()),
                 Err(error)
                     if error.kind() == std::io::ErrorKind::AlreadyExists || is_occupied(dst) =>
@@ -1366,6 +1677,288 @@ fn commit_staged_overwrite(src: &Path, dst: &Path) -> Result<(), BackendError> {
         }
         Err(error) => Err(BackendError::Internal(Box::new(error))),
     }
+}
+
+#[cfg(windows)]
+fn commit_staged_overwrite(
+    src: &Path,
+    dst: &Path,
+    expected: Option<&StableId>,
+    expected_stage: Option<&StableId>,
+    expected_parent: Option<&StableId>,
+) -> Result<(), BackendError> {
+    if let Some(expected_id) = expected {
+        // Identity-bound overwrite selected against an existing regular file:
+        // reopen no-follow, compare identity on that same handle, and only
+        // then update the verified object in place. A disappeared or replaced
+        // target fails closed without creating a parent-DACL file or touching
+        // the racer.
+        return copy_staged_into_verified(src, dst, expected_id);
+    }
+    let (stage_id, parent_id) = match (expected_stage, expected_parent) {
+        (Some(stage), Some(parent)) => (stage, parent),
+        _ => {
+            return Err(BackendError::Internal(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "staged finalization requires bound stage and parent identity",
+            ))));
+        }
+    };
+    match std::fs::symlink_metadata(dst) {
+        Ok(_) => copy_staged_into_place(src, dst),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let install = crate::common::finalize_staged_absent(
+                src,
+                dst,
+                &stage_id.to_string(),
+                &parent_id.to_string(),
+            );
+            match install {
+                Ok(()) => Ok(()),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AlreadyExists || is_occupied(dst) =>
+                {
+                    // Never replace a racer with the stage file's inherited metadata.
+                    copy_staged_into_place(src, dst)
+                }
+                Err(error) => Err(BackendError::Internal(Box::new(error))),
+            }
+        }
+        Err(error) => Err(BackendError::Internal(Box::new(error))),
+    }
+}
+
+/// Staged-install variant of conflict handling for `WriteDestination` only.
+/// On Windows absent candidates are finalized through a handle-bound rename
+/// anchored to the verified parent, then the reference DACL is applied to the
+/// same installed handle; elsewhere this keeps the no-replace rename fast path
+/// with no second copy. Existing entries keep conflict/skip/rename behavior
+/// with no-replace races as the authority.
+/// `install_with_conflict` itself is unchanged for identity-bound Move sources.
+#[cfg(not(windows))]
+fn install_staged_with_conflict(
+    src: &Path,
+    dst: &Path,
+    resolution: &ConflictResolution,
+) -> Result<(), BackendError> {
+    install_with_conflict(src, dst, resolution)
+}
+
+#[cfg(windows)]
+fn install_staged_with_conflict(
+    src: &Path,
+    dst: &Path,
+    resolution: &ConflictResolution,
+    expected_stage: &StableId,
+    expected_parent: &StableId,
+) -> Result<(), BackendError> {
+    if matches!(resolution, ConflictResolution::Overwrite) {
+        return commit_staged_overwrite(
+            src,
+            dst,
+            None,
+            Some(expected_stage),
+            Some(expected_parent),
+        );
+    }
+    let mut candidate = dst.to_path_buf();
+    let mut suffixes = 1u64..=u64::MAX;
+    loop {
+        match std::fs::symlink_metadata(&candidate) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match crate::common::finalize_staged_absent(
+                    src,
+                    &candidate,
+                    &expected_stage.to_string(),
+                    &expected_parent.to_string(),
+                ) {
+                    Ok(()) => return Ok(()),
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::AlreadyExists
+                            || is_occupied(&candidate) =>
+                    {
+                        // A racer won between the absent check and the no-replace
+                        // rename; fall through to occupied handling below.
+                    }
+                    Err(error) => return Err(BackendError::Internal(Box::new(error))),
+                }
+            }
+            Err(error) => return Err(BackendError::Internal(Box::new(error))),
+            Ok(_) => {}
+        }
+        // Occupied: files, directories and dangling links all classify as taken.
+        if matches!(resolution, ConflictResolution::Rename) {
+            let index = suffixes.next().ok_or_else(|| {
+                BackendError::Internal(Box::new(std::io::Error::other(
+                    "sibling name suffixes exhausted",
+                )))
+            })?;
+            candidate = numbered_sibling_path(dst, index);
+        } else {
+            return Err(conflict_for(&candidate.to_string_lossy()));
+        }
+    }
+}
+
+/// Capture the stable identity of an existing regular destination through a
+/// no-follow handle at selection time. The identity is read from the opened
+/// handle itself, never from a second path lookup, so a link swap between the
+/// metadata probe and the open cannot bind the wrong object.
+fn capture_regular_identity(dst: &Path) -> Result<StableId, BackendError> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::windows::io::AsHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE,
+        };
+        let file = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dst)
+            .map_err(|e| BackendError::Internal(Box::new(e)))?;
+        let metadata = file
+            .metadata()
+            .map_err(|e| BackendError::Internal(Box::new(e)))?;
+        let attrs = metadata.file_attributes();
+        if !metadata.is_file()
+            || (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0
+        {
+            return Err(BackendError::Internal(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "staged overwrite destination is not a regular file: {}",
+                    dst.display()
+                ),
+            ))));
+        }
+        crate::localfs::stable_id::get_stable_id_from_handle(file.as_handle())
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "linux")]
+        const NOFOLLOW: i32 = 0o400000;
+        #[cfg(target_os = "macos")]
+        const NOFOLLOW: i32 = 0x100;
+        #[cfg(target_os = "linux")]
+        const NONBLOCK: i32 = 0o4000;
+        #[cfg(target_os = "macos")]
+        const NONBLOCK: i32 = 0x0004;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(NOFOLLOW | NONBLOCK)
+            .open(dst)
+            .map_err(|e| BackendError::Internal(Box::new(e)))?;
+        let metadata = file
+            .metadata()
+            .map_err(|e| BackendError::Internal(Box::new(e)))?;
+        if !metadata.is_file() {
+            return Err(BackendError::Internal(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "staged overwrite destination is not a regular file: {}",
+                    dst.display()
+                ),
+            ))));
+        }
+        crate::localfs::stable_id::get_stable_id_from_metadata(dst, &metadata)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = dst;
+        Err(BackendError::Internal(Box::new(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "staged overwrite safety is unavailable on this platform",
+        ))))
+    }
+}
+
+/// Read the stable identity from an already-opened destination handle. The
+/// handle was opened no-follow, so this describes the exact object that will
+/// be truncated, not whatever path currently resolves to.
+fn stable_id_from_opened_target(
+    dst: &Path,
+    target: &std::fs::File,
+) -> Result<StableId, BackendError> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle;
+        let _ = dst;
+        crate::localfs::stable_id::get_stable_id_from_handle(target.as_handle())
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let metadata = target
+            .metadata()
+            .map_err(|e| BackendError::Internal(Box::new(e)))?;
+        crate::localfs::stable_id::get_stable_id_from_metadata(dst, &metadata)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (dst, target);
+        Err(BackendError::Internal(Box::new(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "staged overwrite safety is unavailable on this platform",
+        ))))
+    }
+}
+
+/// Copy staged bytes into the exact destination object selected at staging
+/// time. The destination is reopened no-follow and its handle identity is
+/// compared on that same handle before any truncation. Disappearance or a
+/// changed identity fails closed without creating a new file or modifying the
+/// replacement.
+fn copy_staged_into_verified(
+    src: &Path,
+    dst: &Path,
+    expected: &StableId,
+) -> Result<(), BackendError> {
+    let mut staged = std::fs::File::open(src).map_err(|e| BackendError::Internal(Box::new(e)))?;
+    let mut target =
+        open_destination_nofollow(dst).map_err(|e| BackendError::Internal(Box::new(e)))?;
+    let metadata = target
+        .metadata()
+        .map_err(|e| BackendError::Internal(Box::new(e)))?;
+    #[cfg(windows)]
+    let is_regular = {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        metadata.is_file()
+            && metadata.file_attributes()
+                & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)
+                == 0
+    };
+    #[cfg(not(windows))]
+    let is_regular = metadata.is_file();
+    if !is_regular {
+        return Err(BackendError::Internal(Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "staged overwrite destination is not a regular file: {}",
+                dst.display()
+            ),
+        ))));
+    }
+    let actual = stable_id_from_opened_target(dst, &target)?;
+    if actual != *expected {
+        return Err(BackendError::Internal(Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "staged overwrite destination identity changed: {}",
+                dst.display()
+            ),
+        ))));
+    }
+    target
+        .set_len(0)
+        .map_err(|e| BackendError::Internal(Box::new(e)))?;
+    std::io::copy(&mut staged, &mut target).map_err(|e| BackendError::Internal(Box::new(e)))?;
+    Ok(())
 }
 
 /// Copy staged bytes into the existing destination file object.
@@ -2675,6 +3268,476 @@ mod tests {
         assert_eq!(
             std::fs::read(&destination_path).expect("contents"),
             b"replacement bytes"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_staged_dir_and_file_stay_private_while_streaming() {
+        use crate::common::windows_staging_audit;
+
+        let temp = TempDir::new().expect("tempdir");
+        let dst_path = temp.path().join("dst.txt");
+        let reference_path = temp.path().join("reference.txt");
+        std::fs::write(&reference_path, b"").expect("direct-parent reference");
+        let target = WriteDestination::new_staged(&dst_path).expect("stage");
+        assert!(target.path().is_file());
+        assert_eq!(
+            std::fs::metadata(target.path())
+                .expect("staged metadata")
+                .len(),
+            0,
+            "staged file must exist empty before payload"
+        );
+        // Payload stays private: the file inherits the atomic private directory
+        // DACL and never carries the parent DACL while streaming.
+        std::fs::write(target.path(), b"partial payload").expect("staged payload");
+        let staging_dir = target
+            .path()
+            .parent()
+            .expect("staging parent")
+            .to_path_buf();
+        let (dir_private, file_private, pre_equal) =
+            windows_staging_audit(&staging_dir, target.path(), &reference_path)
+                .expect("audit staging DACL");
+        assert!(
+            dir_private,
+            "staging directory must be protected owner-only while streaming"
+        );
+        assert!(
+            file_private,
+            "staged file must stay owner-only while payload is staged"
+        );
+        assert!(
+            !pre_equal,
+            "private staged file must not yet match the direct-parent reference DACL"
+        );
+        let names: Vec<_> = std::fs::read_dir(temp.path())
+            .expect("list parent")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert!(
+            !names.iter().any(|name| name.starts_with(".iris-sentinel-")),
+            "sentinel is only for post-stream finalization, found {names:?}"
+        );
+        assert!(
+            names.iter().any(|name| name.starts_with(".iris-write-")),
+            "staging directory must own the in-flight payload, found {names:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_absent_install_finalizes_through_sentinel_with_parent_acl() {
+        use crate::common::windows_staging_audit;
+
+        let temp = TempDir::new().expect("tempdir");
+        let reference_path = temp.path().join("reference.txt");
+        std::fs::write(&reference_path, b"reference").expect("direct-parent reference");
+        let dst_path = temp.path().join("new.txt");
+        assert!(!dst_path.exists());
+        let target = WriteDestination::new_staged(&dst_path).expect("stage");
+        std::fs::write(target.path(), b"payload bytes").expect("staged payload");
+        let staging_dir = target
+            .path()
+            .parent()
+            .expect("staging parent")
+            .to_path_buf();
+        let (dir_private, file_private, pre_equal) =
+            windows_staging_audit(&staging_dir, target.path(), &reference_path)
+                .expect("pre-install audit");
+        assert!(
+            dir_private,
+            "staging directory must stay private with payload"
+        );
+        assert!(
+            file_private,
+            "staged payload must stay owner-only before install"
+        );
+        assert!(
+            !pre_equal,
+            "private staged payload must not match the parent reference before finalization"
+        );
+        let staged_path = target.path().to_path_buf();
+        target
+            .install(&dst_path, &ConflictResolution::Fail)
+            .expect("absent no-replace install");
+        assert_eq!(
+            std::fs::read(&dst_path).expect("installed contents"),
+            b"payload bytes"
+        );
+        assert!(
+            !staged_path.exists(),
+            "private staged file must not survive finalization"
+        );
+        let entries: Vec<_> = std::fs::read_dir(temp.path())
+            .expect("list")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert!(
+            !entries.iter().any(|name| name.starts_with(".iris-write-")),
+            "install must remove its staging directory, found {entries:?}"
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|name| name.starts_with(".iris-sentinel-")),
+            "install must remove its sentinel, found {entries:?}"
+        );
+        assert_eq!(
+            entries.len(),
+            2,
+            "install must leave only reference and destination, found {entries:?}"
+        );
+        let (_, final_private, post_equal) =
+            windows_staging_audit(temp.path(), &dst_path, &reference_path)
+                .expect("post-install audit");
+        assert!(
+            post_equal,
+            "finalized new file must exactly match the direct-parent reference DACL"
+        );
+        // The finalized file inherits the parent ACL; it is not a private copy.
+        assert!(
+            !final_private,
+            "finalized parent-ACL file must not stay owner-only"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_existing_overwrite_stays_in_place_with_private_staging() {
+        use crate::common::windows_staging_audit;
+
+        let temp = TempDir::new().expect("tempdir");
+        let reference_path = temp.path().join("reference.txt");
+        std::fs::write(&reference_path, b"reference").expect("direct-parent reference");
+        let dst_path = temp.path().join("dst.txt");
+        std::fs::write(&dst_path, b"original bytes").expect("existing destination");
+        let before = get_stable_id(&dst_path).expect("initial file identity");
+        let (before_private, _, before_equal) =
+            windows_staging_audit(temp.path(), &dst_path, &reference_path).expect("baseline audit");
+        let _ = (before_private, before_equal);
+        let target = WriteDestination::new_staged(&dst_path).expect("stage");
+        let staging_dir = target
+            .path()
+            .parent()
+            .expect("staging parent")
+            .to_path_buf();
+        std::fs::write(target.path(), b"staged replacement").expect("staged payload");
+        let (dir_private, file_private, _) =
+            windows_staging_audit(&staging_dir, target.path(), &reference_path)
+                .expect("staging audit");
+        assert!(
+            dir_private,
+            "overwrite staging must stay private even for existing destinations"
+        );
+        assert!(
+            file_private,
+            "overwrite staged payload must stay owner-only"
+        );
+        target
+            .install(&dst_path, &ConflictResolution::Overwrite)
+            .expect("in-place overwrite");
+        assert_eq!(
+            std::fs::read(&dst_path).expect("contents"),
+            b"staged replacement"
+        );
+        assert_eq!(
+            get_stable_id(&dst_path).expect("final file identity"),
+            before,
+            "existing-file overwrite must reuse the file object and its DACL"
+        );
+        let entries: Vec<_> = std::fs::read_dir(temp.path())
+            .expect("list")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert!(
+            !entries.iter().any(|name| name.starts_with(".iris-write-")),
+            "overwrite must remove its staging directory, found {entries:?}"
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|name| name.starts_with(".iris-sentinel-")),
+            "existing overwrite must not leave a sentinel, found {entries:?}"
+        );
+        assert_eq!(
+            entries.len(),
+            2,
+            "overwrite must leave only reference and destination, found {entries:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_bound_overwrite_disappearance_fails_closed_without_create() {
+        let temp = TempDir::new().expect("tempdir");
+        let dst_path = temp.path().join("dst.txt");
+        std::fs::write(&dst_path, b"original bytes").expect("existing destination");
+        let target =
+            WriteDestination::new_streamed(&dst_path, &ConflictResolution::Overwrite, true)
+                .expect("bound stage");
+        std::fs::write(target.path(), b"staged replacement").expect("staged payload");
+        // Simulate a racer deleting the bound destination during streaming.
+        std::fs::remove_file(&dst_path).expect("simulate disappearance");
+        let result = target.install(&dst_path, &ConflictResolution::Overwrite);
+        assert!(
+            result.is_err(),
+            "disappeared bound destination must fail closed, got {result:?}"
+        );
+        assert!(
+            !dst_path.exists(),
+            "disappeared destination must not be recreated as a parent-DACL file"
+        );
+        let entries: Vec<_> = std::fs::read_dir(temp.path())
+            .expect("list")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert!(
+            !entries.iter().any(|name| name.starts_with(".iris-write-")),
+            "failed bound overwrite must remove its staging directory, found {entries:?}"
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|name| name.starts_with(".iris-sentinel-")),
+            "failed bound overwrite must not leave a sentinel, found {entries:?}"
+        );
+        assert!(
+            entries.is_empty(),
+            "failed disappearance must leave no public file, found {entries:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_bound_overwrite_replacement_fails_closed_without_modify() {
+        let temp = TempDir::new().expect("tempdir");
+        let dst_path = temp.path().join("dst.txt");
+        std::fs::write(&dst_path, b"original bytes").expect("existing destination");
+        let target =
+            WriteDestination::new_streamed(&dst_path, &ConflictResolution::Overwrite, true)
+                .expect("bound stage");
+        std::fs::write(target.path(), b"staged replacement").expect("staged payload");
+        // Simulate a racer replacing the bound file with a broader-DACL file
+        // during streaming: delete and recreate so the identity changes.
+        std::fs::remove_file(&dst_path).expect("remove original");
+        std::fs::write(&dst_path, b"racer bytes").expect("racer replacement");
+        let racer_id = get_stable_id(&dst_path).expect("racer identity");
+        let result = target.install(&dst_path, &ConflictResolution::Overwrite);
+        assert!(
+            result.is_err(),
+            "replaced bound destination must fail closed, got {result:?}"
+        );
+        assert_eq!(
+            std::fs::read(&dst_path).expect("racer contents"),
+            b"racer bytes",
+            "bound overwrite must not modify the replacement object"
+        );
+        assert_eq!(
+            get_stable_id(&dst_path).expect("final racer identity"),
+            racer_id,
+            "bound overwrite must leave the replacement file object untouched"
+        );
+        let entries: Vec<_> = std::fs::read_dir(temp.path())
+            .expect("list")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert!(
+            !entries.iter().any(|name| name.starts_with(".iris-write-")),
+            "failed bound overwrite must remove its staging directory, found {entries:?}"
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|name| name.starts_with(".iris-sentinel-")),
+            "failed bound overwrite must not leave a sentinel, found {entries:?}"
+        );
+        assert_eq!(
+            entries.len(),
+            1,
+            "failed replacement must leave only the racer file, found {entries:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cancelled_staged_write_leaves_no_stage_or_temp() {
+        let temp = TempDir::new().expect("tempdir");
+        let dst_path = temp.path().join("dst.txt");
+        let target = WriteDestination::new_staged(&dst_path).expect("stage");
+        std::fs::write(target.path(), b"partial payload").expect("staged payload");
+        let staging_dir = target
+            .path()
+            .parent()
+            .expect("staging parent")
+            .to_path_buf();
+        assert!(staging_dir.exists());
+        assert!(target.path().exists());
+        drop(target);
+        let entries: Vec<_> = std::fs::read_dir(temp.path())
+            .expect("list after cancel")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert!(
+            entries.is_empty(),
+            "cancellation must remove staging dir and leave no sentinel, found {entries:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_stage_substitution_fails_closed_without_install() {
+        let temp = TempDir::new().expect("tempdir");
+        let victim_path = temp.path().join("victim.txt");
+        std::fs::write(&victim_path, b"victim bytes").expect("victim");
+        let dst_path = temp.path().join("new.txt");
+        let target = WriteDestination::new_staged(&dst_path).expect("stage");
+        std::fs::write(target.path(), b"payload bytes").expect("staged payload");
+        let staged_path = target.path().to_path_buf();
+        // Simulate a same-user racer substituting the predictable staged file
+        // with a different object after the writer handle was verified.
+        std::fs::remove_file(&staged_path).expect("remove staged");
+        std::fs::write(&staged_path, b"substituted bytes").expect("substituted");
+        // The verified writer would now reject the substituted object before
+        // any further payload.
+        let expected = target
+            .stage_identity
+            .as_ref()
+            .expect("bound stage identity")
+            .clone();
+        let writer_result = open_verified_staged_writer(&staged_path, &expected);
+        assert!(
+            writer_result.is_err(),
+            "substituted staged file must fail writer verification, got {writer_result:?}"
+        );
+        let result = target.install(&dst_path, &ConflictResolution::Fail);
+        assert!(
+            result.is_err(),
+            "substituted staged file must fail closed, got {result:?}"
+        );
+        assert!(
+            !dst_path.exists(),
+            "substituted staged file must not be installed"
+        );
+        assert_eq!(
+            std::fs::read(&victim_path).expect("victim contents"),
+            b"victim bytes",
+            "stage substitution must not modify unrelated files"
+        );
+        let entries: Vec<_> = std::fs::read_dir(temp.path())
+            .expect("list")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert!(
+            !entries.iter().any(|name| name.starts_with(".iris-write-")),
+            "failed substitution must remove its staging directory, found {entries:?}"
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|name| name.starts_with(".iris-sentinel-")),
+            "failed substitution must not leave a sentinel, found {entries:?}"
+        );
+        assert_eq!(
+            entries.len(),
+            1,
+            "failed substitution must leave only the victim file, found {entries:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_parent_identity_mismatch_fails_closed_without_broaden() {
+        use crate::common::finalize_staged_absent;
+
+        let temp = TempDir::new().expect("tempdir");
+        let reference_path = temp.path().join("reference.txt");
+        std::fs::write(&reference_path, b"reference").expect("direct-parent reference");
+        let dst_path = temp.path().join("new.txt");
+        let target = WriteDestination::new_staged(&dst_path).expect("stage");
+        std::fs::write(target.path(), b"payload bytes").expect("staged payload");
+        let staged_path = target.path().to_path_buf();
+        let stage_id = target
+            .stage_identity
+            .as_ref()
+            .expect("bound stage identity")
+            .to_string();
+        // A mismatched parent identity must fail closed rather than applying a
+        // parent DACL that was not proven to belong to the install directory.
+        let bad_parent = "0:0";
+        let result = finalize_staged_absent(&staged_path, &dst_path, &stage_id, bad_parent);
+        assert!(
+            result.is_err(),
+            "mismatched parent identity must fail closed, got {result:?}"
+        );
+        assert!(
+            !dst_path.exists(),
+            "mismatched parent must not create the destination"
+        );
+        drop(target);
+        let entries: Vec<_> = std::fs::read_dir(temp.path())
+            .expect("list")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert!(
+            !entries
+                .iter()
+                .any(|name| name.starts_with(".iris-sentinel-")),
+            "mismatched parent must not leave a sentinel, found {entries:?}"
+        );
+        assert_eq!(
+            entries.len(),
+            1,
+            "mismatched parent must leave only the reference file, found {entries:?}"
         );
     }
 
