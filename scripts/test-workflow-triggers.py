@@ -175,6 +175,13 @@ def ci_step_block(step_name, job_name, workflow=ci):
     return job[m.start():end]
 
 
+def ci_step_blocks(job):
+    """Return all top-level steps, including unnamed `run:` steps."""
+    starts = [match.start() for match in re.finditer(r"(?m)^      - ", job)]
+    ends = starts[1:] + [len(job)]
+    return [job[start:end] for start, end in zip(starts, ends)]
+
+
 def workspace_tests_unconditional(workflow=ci):
     """The main test job must run whole-workspace tests without a gate."""
     step = ci_step_block("Tests", "test", workflow)
@@ -641,22 +648,54 @@ def windows_sftp_agent_contract():
 
 
 def source_safety_scan_contract(workflow=ci):
-    """Run the existing bounded source-safety scan first in workflow-contracts."""
+    """Run the existing bounded source-safety scan as the second actual step."""
     job = ci_job_block("workflow-contracts", workflow)
-    scan = ci_step_block("Source safety policy", "workflow-contracts", workflow)
+    steps = ci_step_blocks(job)
+    scanner_command = "python3 scripts/check-unsafe-rust.py"
     scanner = (root / "scripts/check-unsafe-rust.py").read_text(encoding="utf-8")
     checkout = "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7"
-    source_step = "      - name: Source safety policy"
+    source_step = "      - name: Source safety policy\n"
     actionlint_step = "      - name: Install pinned actionlint 1.7.12"
-    steps = re.findall(r"(?m)^      - (?:name: [^\n]+|uses: [^\n]+)$", job)
     return (
-        bool(scan)
-        and job.count("python3 scripts/check-unsafe-rust.py") == 1
-        and workflow.count("python3 scripts/check-unsafe-rust.py") == 1
-        and steps[:2] == [checkout, source_step]
-        and in_order(job, "python3 scripts/check-unsafe-rust.py")
+        len(steps) >= 2
+        and steps[0].startswith(checkout)
+        and steps[1].startswith(source_step)
+        and steps[1].count(scanner_command) == 1
+        and job.count(scanner_command) == 1
+        and workflow.count(scanner_command) == 1
         and job.find(source_step) < job.find(actionlint_step)
         and "MAX_UNSAFE_TOKENS = 125" in scanner
+    )
+
+
+def source_safety_scan_mutation_regression():
+    """Reject unnamed preceding steps and moving the scan into actionlint."""
+    source_header = "      - name: Source safety policy\n"
+    unnamed_predecessor = ci.replace(
+        source_header,
+        "      - run: echo inserted before source scan\n" + source_header,
+        1,
+    )
+
+    source_step = ci_step_block("Source safety policy", "workflow-contracts")
+    scanner_command = "python3 scripts/check-unsafe-rust.py"
+    if source_step.count(scanner_command) != 1:
+        return False
+    skipped_source = source_step.replace(scanner_command, "printf 'skip scan'", 1)
+    relocated = ci.replace(source_step, skipped_source, 1)
+    actionlint_step = ci_step_block("Install pinned actionlint 1.7.12", "workflow-contracts")
+    actionlint_start = "          set -euo pipefail\n"
+    if actionlint_step.count(actionlint_start) != 1:
+        return False
+    relocated_actionlint = actionlint_step.replace(
+        actionlint_start,
+        actionlint_start + "          " + scanner_command + "\n",
+        1,
+    )
+    relocated = relocated.replace(actionlint_step, relocated_actionlint, 1)
+    return (
+        not source_safety_scan_contract(unnamed_predecessor)
+        and not source_safety_scan_contract(relocated)
     )
 
 
@@ -1339,8 +1378,10 @@ permissions:
     "Workspace tests run unconditionally in the main CI test job": workspace_tests_unconditional(),
     "Workspace-tests guard rejects a disabled Tests step": workspace_tests_mutation_regression(),
     "Workspace-tests guard rejects a gated test job": workspace_tests_job_gate_mutation_regression(),
-    "Source-safety scan runs once as the first workflow-contract check with its 125-token limit":
+    "Source-safety scan runs second after checkout and keeps its 125-token limit":
         source_safety_scan_contract(),
+    "Source-safety scan contract rejects unnamed preceding steps and late relocation":
+        source_safety_scan_mutation_regression(),
     "Workflow contract checks run independently of platform integration": ci_job_has(
         "workflow-contracts",
         "run: python3 scripts/test-workflow-triggers.py",
