@@ -952,11 +952,14 @@ fn production_pin_concurrent_component_replacement_is_safe() {
             let _ = fs::write(root.join("sub").join("file"), b"replacement");
             let _ = fs::hard_link(&file, root.join("late-alias"));
         });
-        // Pinned reads stay immutable while the namespace churns. Use a
-        // positional read so the shared cursor cannot race.
+        // Pinned reads stay immutable while the namespace churns.
         let dup = file_pin.try_clone().unwrap();
-        let mut positional =
-            super::move_pin::PinnedPositionalReader::new(dup, 0, b"original".len() as u64);
+        let mut positional = super::move_pin::PinnedPositionalReader::new(
+            dup,
+            0,
+            b"original".len() as u64,
+            std::sync::Arc::new(std::sync::Mutex::new(())),
+        );
         let mut bytes = Vec::new();
         {
             use std::io::Read;
@@ -1213,9 +1216,9 @@ async fn move_source_pin_captures_contextless_identity_through_lifecycle() {
 
     let temp = tempfile::tempdir().unwrap();
     require_temp_volume_is_ntfs(&temp);
-    let contents: &[u8] = b"captured-payload";
+    let contents: Vec<u8> = (0..256 * 1024u32).map(|i| (i % 251) as u8).collect();
     let path = temp.path().join("file");
-    fs::write(&path, contents).unwrap();
+    fs::write(&path, &contents).unwrap();
     let expected_native = super::stable_id::get_stable_id(&path).unwrap();
     let backend_id = BackendId("pin-capture-lifecycle".into());
     let adapter = LocalFsAdapter::new(temp.path().into(), backend_id.clone());
@@ -1289,13 +1292,27 @@ async fn move_source_pin_captures_contextless_identity_through_lifecycle() {
     let metadata = adapter.stat(&pinned).await.expect("stat pinned");
     assert_eq!(metadata.size, Some(contents.len() as u64));
     let mut full = adapter.read(&pinned, None).await.expect("read pinned");
-    let mut bytes = Vec::new();
-    full.stream
-        .read_to_end(&mut bytes)
+    let mut ranged = adapter
+        .read(
+            &pinned,
+            Some(iris_core_domain::types::progress::ByteRange {
+                offset: 123,
+                length: Some(4096),
+            }),
+        )
         .await
-        .expect("read pinned bytes");
-    assert_eq!(bytes.as_slice(), contents);
-    drop(full);
+        .expect("read pinned range");
+    let mut bytes = Vec::new();
+    let mut range_bytes = Vec::new();
+    let (full_result, range_result) = tokio::join!(
+        full.stream.read_to_end(&mut bytes),
+        ranged.stream.read_to_end(&mut range_bytes),
+    );
+    full_result.expect("read pinned bytes");
+    range_result.expect("read pinned range bytes");
+    assert_eq!(bytes, contents);
+    assert_eq!(range_bytes, contents[123..123 + 4096]);
+    drop((full, ranged));
 
     // Delete removes only the pinned link by handle.
     adapter
@@ -1500,22 +1517,43 @@ fn production_pin_positional_reads_have_independent_offsets() {
     )
     .unwrap();
     // Full read with exact bytes/length.
+    let read_cursor_lock = std::sync::Arc::new(std::sync::Mutex::new(()));
     let dup = file_pin.try_clone().unwrap();
-    let mut full = super::move_pin::PinnedPositionalReader::new(dup, 0, bytes.len() as u64);
+    let mut full = super::move_pin::PinnedPositionalReader::new(
+        dup,
+        0,
+        bytes.len() as u64,
+        std::sync::Arc::clone(&read_cursor_lock),
+    );
     let mut full_bytes = Vec::new();
     full.read_to_end(&mut full_bytes).unwrap();
     assert_eq!(full_bytes, bytes);
     // Range read with exact bytes/length.
     let dup = file_pin.try_clone().unwrap();
-    let mut ranged = super::move_pin::PinnedPositionalReader::new(dup, 100, 50);
+    let mut ranged = super::move_pin::PinnedPositionalReader::new(
+        dup,
+        100,
+        50,
+        std::sync::Arc::clone(&read_cursor_lock),
+    );
     let mut part = Vec::new();
     ranged.read_to_end(&mut part).unwrap();
     assert_eq!(part, bytes[100..150]);
-    // Sequential streams from independent clones do not share a cursor.
+    // Cloned handles share Windows' cursor; a shared lock preserves independent offsets.
     let a_clone = file_pin.try_clone().unwrap();
     let b_clone = file_pin.try_clone().unwrap();
-    let mut a = super::move_pin::PinnedPositionalReader::new(a_clone, 0, 16);
-    let mut b = super::move_pin::PinnedPositionalReader::new(b_clone, 16, 16);
+    let mut a = super::move_pin::PinnedPositionalReader::new(
+        a_clone,
+        0,
+        16,
+        std::sync::Arc::clone(&read_cursor_lock),
+    );
+    let mut b = super::move_pin::PinnedPositionalReader::new(
+        b_clone,
+        16,
+        16,
+        std::sync::Arc::clone(&read_cursor_lock),
+    );
     let mut a_bytes = Vec::new();
     let mut b_bytes = Vec::new();
     a.read_to_end(&mut a_bytes).unwrap();
@@ -1525,8 +1563,13 @@ fn production_pin_positional_reads_have_independent_offsets() {
     // Interleaved reads advance independently.
     let c_clone = file_pin.try_clone().unwrap();
     let d_clone = file_pin.try_clone().unwrap();
-    let mut c = super::move_pin::PinnedPositionalReader::new(c_clone, 0, 8);
-    let mut d = super::move_pin::PinnedPositionalReader::new(d_clone, 8, 8);
+    let mut c = super::move_pin::PinnedPositionalReader::new(
+        c_clone,
+        0,
+        8,
+        std::sync::Arc::clone(&read_cursor_lock),
+    );
+    let mut d = super::move_pin::PinnedPositionalReader::new(d_clone, 8, 8, read_cursor_lock);
     let mut buf_c = [0u8; 3];
     let mut buf_d = [0u8; 3];
     c.read_exact(&mut buf_c).unwrap();
@@ -1760,7 +1803,7 @@ async fn adapter_pin_lifecycle_serves_reads_and_blocks_mutations() {
     }
     {
         use tokio::io::AsyncReadExt;
-        // Sequential streams from the same pin do not share a cursor.
+        // The same pin shares a cursor, but its lock preserves independent offsets.
         let mut first = adapter.read(&pinned, None).await.unwrap();
         let mut second = adapter
             .read(

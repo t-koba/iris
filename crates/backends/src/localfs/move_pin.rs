@@ -26,14 +26,12 @@
 //! (denying writers, rename and unlink). A validate-then-resolve-by-path
 //! check alone would leave a replacement window and is not used.
 //!
-//! Reads never use `File::try_clone` + `seek`: duplicated Windows handles
-//! share the file cursor, so concurrent range/full reads would race. All
-//! pinned reads use positional `read_at`/`seek_read` via
+//! Pinned reads use positional `read_at`/`seek_read` via
 //! [`PinnedPositionalReader`], giving each stream an independent logical
-//! offset without moving any shared cursor. The async stream never blocks
-//! the Tokio executor: each positional chunk runs on the blocking pool via
-//! a single bounded `spawn_blocking` task, preserving positional correctness
-//! and closing the cloned handle on cancellation/drop.
+//! offset. Windows `seek_read` updates the shared cursor of cloned handles, so
+//! reads from one pin serialize through a shared lock. The async stream never
+//! blocks the Tokio executor: each bounded chunk runs on the blocking pool,
+//! and cancellation/drop closes the cloned handle when its task completes.
 //!
 //! The trusted root identity captured at adapter construction is required:
 //! pinning without it fails closed instead of accepting a live root without
@@ -73,6 +71,7 @@ pub struct LocalMoveSourcePin {
     chain: Mutex<Option<Vec<File>>>,
     ancestors: Mutex<Option<Vec<File>>>,
     file: Mutex<Option<File>>,
+    read_cursor_lock: Arc<Mutex<()>>,
 }
 
 #[allow(dead_code)]
@@ -90,6 +89,7 @@ impl LocalMoveSourcePin {
             chain: Mutex::new(Some(chain)),
             ancestors: Mutex::new(Some(ancestors)),
             file: Mutex::new(Some(file)),
+            read_cursor_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -146,11 +146,16 @@ impl LocalMoveSourcePin {
         f(file)
     }
 
-    /// Clone the handle for positional reads. Callers must use positional
-    /// `read_at`/`seek_read` (see [`PinnedPositionalReader`)) and must never
-    /// `seek` the clone: duplicated handles share the file cursor on Windows.
+    /// Clone the handle for pinned reads. Duplicated handles share the Windows
+    /// file cursor, and `seek_read` updates it; all readers for this pin must
+    /// use the same lock from [`Self::read_cursor_lock`].
     pub fn try_clone_file(&self) -> io::Result<File> {
         self.with_file(|file| file.try_clone())
+    }
+
+    /// Shared serialization for Windows `seek_read` calls across cloned handles.
+    pub fn read_cursor_lock(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.read_cursor_lock)
     }
 
     /// Take the file handle, closing it on drop. Idempotent.
@@ -413,21 +418,30 @@ pub fn pinned_context(source: &ObjectRef, pin: Arc<LocalMoveSourcePin>) -> Objec
 /// positional correctness across polls.
 const PINNED_READ_CHUNK: usize = 64 * 1024;
 
-/// Positional read without moving any shared cursor.
-fn positional_read(file: &File, buf: &mut [u8], pos: u64) -> io::Result<usize> {
+/// Read at a logical offset; Windows seek/read must hold the shared pin lock.
+fn positional_read(
+    file: &File,
+    buf: &mut [u8],
+    pos: u64,
+    read_cursor_lock: &Mutex<()>,
+) -> io::Result<usize> {
     #[cfg(unix)]
     {
+        let _ = read_cursor_lock;
         use std::os::unix::fs::FileExt;
         file.read_at(buf, pos)
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::FileExt;
+        let _cursor = read_cursor_lock
+            .lock()
+            .map_err(|_| io::Error::other("pinned read cursor lock is poisoned"))?;
         file.seek_read(buf, pos)
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (file, buf, pos);
+        let _ = (file, buf, pos, read_cursor_lock);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "positional pinned reads require Unix or Windows",
@@ -437,9 +451,8 @@ fn positional_read(file: &File, buf: &mut [u8], pos: u64) -> io::Result<usize> {
 
 /// Independent-offset read stream over a pinned handle.
 ///
-/// The owned `File` is read only with positional `read_at` (Unix) /
-/// `seek_read` (Windows). No `seek` is ever performed, so any number of
-/// clones/duplicates share no cursor state.
+/// Unix uses cursor-independent `read_at`; Windows `seek_read` changes the
+/// shared cursor, so readers over cloned handles must share a per-pin lock.
 ///
 /// The synchronous `Read` impl performs the positional read inline (used by
 /// tests and non-async callers). The `AsyncRead` impl never blocks the
@@ -449,6 +462,7 @@ fn positional_read(file: &File, buf: &mut [u8], pos: u64) -> io::Result<usize> {
 /// until the chunk completes); no detached borrow outlives the reader.
 pub struct PinnedPositionalReader {
     file: Option<File>,
+    read_cursor_lock: Arc<Mutex<()>>,
     pos: u64,
     remaining: u64,
     stash: Vec<u8>,
@@ -459,10 +473,12 @@ pub struct PinnedPositionalReader {
 impl PinnedPositionalReader {
     /// Create a reader starting at `offset` serving exactly `length` bytes.
     /// `length` is the caller-computed content length (full size or range
-    /// length); reads past EOF yield EOF without error.
-    pub fn new(file: File, offset: u64, length: u64) -> Self {
+    /// length); reads past EOF yield EOF without error. Readers over cloned
+    /// handles from one pin must share the same lock on Windows.
+    pub fn new(file: File, offset: u64, length: u64, read_cursor_lock: Arc<Mutex<()>>) -> Self {
         Self {
             file: Some(file),
+            read_cursor_lock,
             pos: offset,
             remaining: length,
             stash: Vec::new(),
@@ -515,7 +531,7 @@ impl std::io::Read for PinnedPositionalReader {
         if to_read == 0 {
             return Ok(0);
         }
-        match positional_read(file, &mut buf[..to_read], self.pos) {
+        match positional_read(file, &mut buf[..to_read], self.pos, &self.read_cursor_lock) {
             Ok(0) => {
                 self.remaining = 0;
                 Ok(0)
@@ -614,16 +630,18 @@ impl tokio::io::AsyncRead for PinnedPositionalReader {
                 return std::task::Poll::Ready(Ok(()));
             }
             let pos = this.pos;
+            let read_cursor_lock = Arc::clone(&this.read_cursor_lock);
             this.pending = Some(tokio::task::spawn_blocking(move || {
                 let mut owned = vec![0u8; to_read];
-                let out: io::Result<Vec<u8>> = match positional_read(&file, &mut owned, pos) {
-                    Ok(0) => Ok(Vec::new()),
-                    Ok(n) => {
-                        owned.truncate(n);
-                        Ok(owned)
-                    }
-                    Err(e) => Err(e),
-                };
+                let out: io::Result<Vec<u8>> =
+                    match positional_read(&file, &mut owned, pos, &read_cursor_lock) {
+                        Ok(0) => Ok(Vec::new()),
+                        Ok(n) => {
+                            owned.truncate(n);
+                            Ok(owned)
+                        }
+                        Err(e) => Err(e),
+                    };
                 (file, out)
             }));
             // Loop immediately to poll the new task and register the waker.
@@ -1368,6 +1386,7 @@ pub mod windows {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn relative_validation_rejects_traversal_and_absolute() {
@@ -1472,7 +1491,7 @@ mod tests {
         // Full read.
         let file = std::fs::File::open(&path).unwrap();
         let len = file.metadata().unwrap().len();
-        let mut reader = PinnedPositionalReader::new(file, 0, len);
+        let mut reader = PinnedPositionalReader::new(file, 0, len, Arc::new(Mutex::new(())));
         let mut full = Vec::new();
         reader.read_to_end(&mut full).await.unwrap();
         assert_eq!(full, bytes);
@@ -1480,19 +1499,22 @@ mod tests {
 
         // Range read with explicit offset/length.
         let file = std::fs::File::open(&path).unwrap();
-        let mut ranged = PinnedPositionalReader::new(file, 100, 50);
+        let mut ranged = PinnedPositionalReader::new(file, 100, 50, Arc::new(Mutex::new(())));
         let mut part = Vec::new();
         ranged.read_to_end(&mut part).await.unwrap();
         assert_eq!(part, bytes[100..150]);
         assert_eq!(part.len(), 50);
 
-        // Sequential streams from independent clones do not share a cursor.
+        // Cloned handles share Windows' cursor, so independent logical offsets
+        // use the same lock around each seek/read operation.
         let base = std::fs::File::open(&path).unwrap();
         let first_clone = base.try_clone().unwrap();
         let second_clone = base.try_clone().unwrap();
         drop(base);
-        let mut first = PinnedPositionalReader::new(first_clone, 0, 16);
-        let mut second = PinnedPositionalReader::new(second_clone, 16, 16);
+        let read_cursor_lock = Arc::new(Mutex::new(()));
+        let mut first =
+            PinnedPositionalReader::new(first_clone, 0, 16, Arc::clone(&read_cursor_lock));
+        let mut second = PinnedPositionalReader::new(second_clone, 16, 16, read_cursor_lock);
         let mut a = Vec::new();
         let mut b = Vec::new();
         first.read_to_end(&mut a).await.unwrap();
@@ -1506,14 +1528,19 @@ mod tests {
         use tokio::io::AsyncReadExt;
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("concurrent.bin");
-        let bytes: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let bytes: Vec<u8> = (0..256 * 1024u32).map(|i| (i % 251) as u8).collect();
         std::fs::write(&path, &bytes).unwrap();
 
-        let file_a = std::fs::File::open(&path).unwrap();
-        let file_b = std::fs::File::open(&path).unwrap();
-        let total = std::fs::metadata(&path).unwrap().len();
-        let mut reader_a = PinnedPositionalReader::new(file_a, 0, total);
-        let mut reader_b = PinnedPositionalReader::new(file_b, 1024, 512);
+        let base = std::fs::File::open(&path).unwrap();
+        let file_a = base.try_clone().unwrap();
+        let file_b = base.try_clone().unwrap();
+        let total = base.metadata().unwrap().len();
+        drop(base);
+        let read_cursor_lock = Arc::new(Mutex::new(()));
+        let mut reader_a =
+            PinnedPositionalReader::new(file_a, 0, total, Arc::clone(&read_cursor_lock));
+        let mut reader_b =
+            PinnedPositionalReader::new(file_b, 1024, 512, Arc::clone(&read_cursor_lock));
         let (out_a, out_b) = tokio::join!(
             async {
                 let mut v = Vec::new();
@@ -1531,36 +1558,29 @@ mod tests {
         assert_eq!(out_a.len() as u64, total);
         assert_eq!(out_b.len(), 512);
 
-        // Interleaved small reads still advance independently.
-        let file_c = std::fs::File::open(&path).unwrap();
-        let file_d = std::fs::File::open(&path).unwrap();
-        let mut reader_c = PinnedPositionalReader::new(file_c, 0, 8);
-        let mut reader_d = PinnedPositionalReader::new(file_d, 8, 8);
+        // Interleaved small reads also advance independent logical offsets.
+        let base = std::fs::File::open(&path).unwrap();
+        let file_c = base.try_clone().unwrap();
+        let file_d = base.try_clone().unwrap();
+        let read_cursor_lock = Arc::new(Mutex::new(()));
+        let mut reader_c = PinnedPositionalReader::new(file_c, 0, 8, Arc::clone(&read_cursor_lock));
+        let mut reader_d = PinnedPositionalReader::new(file_d, 8, 8, read_cursor_lock);
         let mut buf_c = [0u8; 3];
         let mut buf_d = [0u8; 3];
-        {
-            use tokio::io::AsyncReadExt;
-            reader_c.read_exact(&mut buf_c).await.unwrap();
-            reader_d.read_exact(&mut buf_d).await.unwrap();
-        }
+        reader_c.read_exact(&mut buf_c).await.unwrap();
+        reader_d.read_exact(&mut buf_d).await.unwrap();
         assert_eq!(&buf_c, &bytes[..3]);
         assert_eq!(&buf_d, &bytes[8..11]);
         let mut rest_c = Vec::new();
         let mut rest_d = Vec::new();
-        {
-            use tokio::io::AsyncReadExt;
-            reader_c.read_to_end(&mut rest_c).await.unwrap();
-            reader_d.read_to_end(&mut rest_d).await.unwrap();
-        }
+        reader_c.read_to_end(&mut rest_c).await.unwrap();
+        reader_d.read_to_end(&mut rest_d).await.unwrap();
         assert_eq!(rest_c, bytes[3..8]);
         assert_eq!(rest_d, bytes[11..16]);
     }
 
     #[test]
-    fn positional_reader_reports_remaining_without_seeking_shared_cursor() {
-        // Two clones share the OS file description cursor, but positional
-        // readers never seek, so file-level `seek` on one clone is invisible
-        // to positional reads on the other.
+    fn file_ext_positional_read_cursor_semantics_are_platform_specific() {
         use std::io::{Read, Seek, SeekFrom};
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("cursor.bin");
@@ -1571,7 +1591,6 @@ mod tests {
         }
         let file = std::fs::File::open(&path).unwrap();
         let mut probe = file.try_clone().unwrap();
-        // Move the shared cursor far away; positional reads must be unaffected.
         probe.seek(SeekFrom::Start(10)).unwrap();
         let mut direct = [0u8; 4];
         #[cfg(unix)]
@@ -1585,9 +1604,11 @@ mod tests {
             file.seek_read(&mut direct, 2).unwrap();
         }
         assert_eq!(&direct, b"2345");
-        // The shared cursor is still where the probe left it.
         let mut cursor_buf = [0u8; 1];
         probe.read_exact(&mut cursor_buf).unwrap();
+        #[cfg(unix)]
         assert_eq!(&cursor_buf, b"a");
+        #[cfg(windows)]
+        assert_eq!(&cursor_buf, b"6");
     }
 }

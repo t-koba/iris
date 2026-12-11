@@ -516,10 +516,9 @@ impl BackendAdapter for LocalFsAdapter {
                 range_length = range.as_ref().and_then(|range| range.length),
                 "backend.localfs.read_pinned"
             );
-            // Positional reads only: duplicated handles share the file cursor
-            // on Windows, so `try_clone` + `seek` would race concurrent
-            // full/range streams. Each stream gets an independent logical
-            // offset via `PinnedPositionalReader` and never seeks.
+            // Each stream keeps an independent logical offset. Windows
+            // `seek_read` updates the shared cursor, so all readers from this
+            // pin use one lock to serialize its seek/read operations.
             let std_file = pin
                 .try_clone_file()
                 .map_err(|e| BackendError::Internal(Box::new(e)))?;
@@ -543,7 +542,12 @@ impl BackendAdapter for LocalFsAdapter {
                 ),
                 None => (0, total_size),
             };
-            let reader = move_pin::PinnedPositionalReader::new(std_file, offset, content_length);
+            let reader = move_pin::PinnedPositionalReader::new(
+                std_file,
+                offset,
+                content_length,
+                pin.read_cursor_lock(),
+            );
             return Ok(ReadHandle {
                 stream: Box::pin(reader),
                 content_length: Some(content_length),
