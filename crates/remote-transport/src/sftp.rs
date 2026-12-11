@@ -4975,7 +4975,10 @@ mod tests {
         let start = Instant::now();
         let result = super::connect_agent_named_pipe(&pipe, Duration::from_millis(250)).await;
         let elapsed = start.elapsed();
-        let error = result.expect_err("busy synthetic pipe must not connect");
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("busy synthetic pipe must not connect"),
+        };
         assert!(error.contains("timed out"), "{error}");
         assert!(
             elapsed < Duration::from_secs(5),
