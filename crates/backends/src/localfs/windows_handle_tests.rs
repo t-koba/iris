@@ -1565,8 +1565,8 @@ async fn adapter_pin_lifecycle_serves_reads_and_blocks_mutations() {
 
     let pinned = adapter.pin_move_source(&source).await.expect("pin");
     assert!(local_move_pin(&pinned).is_some());
-    // The listed ref keeps a path-encoded entry key and carries the native
-    // identity used by the pin only in context.
+    // The listed ref keeps a path-encoded entry key and leaves native
+    // context absent; the pin source above supplies its identity explicitly.
     let listed = adapter
         .list_names(
             &iris_core_domain::types::object::ObjectRef {
@@ -1595,10 +1595,9 @@ async fn adapter_pin_lifecycle_serves_reads_and_blocks_mutations() {
         listed_source.key.stable_id, path_key,
         "Windows list must use the path-encoded entry key"
     );
-    assert_eq!(
-        super::move_pin::native_file_id(&listed_source).cloned(),
-        Some(native.clone()),
-        "Windows list must carry the native identity used by the pin in context"
+    assert!(
+        super::move_pin::native_file_id(&listed_source).is_none(),
+        "Windows list must leave native context absent in the name-only fast path"
     );
     // Stat/metadata/reads address the pinned handle.
     let stat = adapter.stat(&pinned).await.unwrap();

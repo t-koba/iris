@@ -4,8 +4,8 @@ use crate::common::{
 };
 use crate::localfs::capabilities::localfs_capabilities;
 use crate::localfs::move_pin::{
-    self, local_move_pin, native_file_context, native_file_id, pinned_context,
-    reject_pinned_path_operation, require_move_source_pin,
+    self, local_move_pin, native_file_id, pinned_context, reject_pinned_path_operation,
+    require_move_source_pin,
 };
 use crate::localfs::reflink::{platform_may_support_reflink, try_reflink_copy};
 use crate::localfs::stable_id::get_stable_id;
@@ -250,8 +250,8 @@ impl LocalFsAdapter {
             .to_string_lossy()
             .to_string();
         // Directory-entry key: path-encoded so each listed name is distinct.
-        // Only regular-file listings carry the native identity, in context,
-        // for `pin_move_source`; mkdir targets never pin.
+        // Listings carry no native identity; `pin_move_source` needs explicit
+        // context and mkdir targets never pin.
         let stable_id = StableId(iris_platform_integration::staging::encode_path(path));
         Ok(ObjectRef {
             context: None,
@@ -379,96 +379,27 @@ impl LocalFsAdapter {
         };
 
         // Directory-entry key: path-encoded so hardlinks and symlinks with
-        // different names never collide. The native identity used by the pin
-        // (`volume:file_index` on Windows, `dev:ino` on Unix) travels only in
-        // a redacted context for regular files.
+        // different names never collide. This name-only fast path never
+        // acquires optional native identity; regular files stay typed and
+        // accessible with no context, and `pin_move_source` fails closed
+        // without explicit identity context.
+        let stable_id = StableId(iris_platform_integration::staging::encode_path(&path));
         let is_symlink = file_type.is_symlink();
-        let is_dir = file_type.is_dir();
-        let path_key = StableId(iris_platform_integration::staging::encode_path(&path));
-
-        // Symlinks (including dangling links) are identified from the
-        // no-follow file type alone. Never call the target-following native
-        // identity query to decide their type.
-        if is_symlink {
-            return Some(ListedEntry::NameOnly(EntryNameOnly {
-                object_ref: ObjectRef {
-                    context: None,
-                    local_path_is_lossy: path.to_str().is_none(),
-                    key: ObjectKey {
-                        backend_id: self.backend_id.clone(),
-                        stable_id: path_key,
-                    },
-                    parent_stable_id: Some(parent_stable_id.clone()),
-                    display_path,
-                },
-                name,
-                is_dir,
-                is_type_known: true,
-                is_symlink: true,
-                is_inaccessible: false,
-            }));
-        }
-
-        if file_type.is_file() {
-            match get_stable_id(&path) {
-                Ok(native) => {
-                    return Some(ListedEntry::NameOnly(EntryNameOnly {
-                        object_ref: ObjectRef {
-                            context: Some(native_file_context(native)),
-                            local_path_is_lossy: path.to_str().is_none(),
-                            key: ObjectKey {
-                                backend_id: self.backend_id.clone(),
-                                stable_id: path_key,
-                            },
-                            parent_stable_id: Some(parent_stable_id.clone()),
-                            display_path,
-                        },
-                        name,
-                        is_dir: false,
-                        is_type_known: true,
-                        is_symlink: false,
-                        is_inaccessible: false,
-                    }));
-                }
-                Err(_) => {
-                    // Native query failures fail closed as inaccessible rather
-                    // than faking an identity; the no-follow type is preserved.
-                    return Some(ListedEntry::NameOnly(EntryNameOnly {
-                        object_ref: ObjectRef {
-                            context: None,
-                            local_path_is_lossy: path.to_str().is_none(),
-                            key: ObjectKey {
-                                backend_id: self.backend_id.clone(),
-                                stable_id: path_key,
-                            },
-                            parent_stable_id: Some(parent_stable_id.clone()),
-                            display_path,
-                        },
-                        name,
-                        is_dir: false,
-                        is_type_known: true,
-                        is_symlink: false,
-                        is_inaccessible: true,
-                    }));
-                }
-            }
-        }
-
         Some(ListedEntry::NameOnly(EntryNameOnly {
             object_ref: ObjectRef {
                 context: None,
                 local_path_is_lossy: path.to_str().is_none(),
                 key: ObjectKey {
                     backend_id: self.backend_id.clone(),
-                    stable_id: path_key,
+                    stable_id,
                 },
                 parent_stable_id: Some(parent_stable_id.clone()),
                 display_path,
             },
             name,
-            is_dir,
+            is_dir: file_type.is_dir(),
             is_type_known: true,
-            is_symlink: false,
+            is_symlink,
             is_inaccessible: false,
         }))
     }
@@ -2505,7 +2436,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_uses_path_keys_with_native_identity_in_context() {
+    async fn list_uses_path_keys_without_native_context() {
         use crate::localfs::move_pin::native_file_id;
         use iris_core_domain::backend_adapter::BackendAdapter;
         let temp = TempDir::new().unwrap();
@@ -2532,22 +2463,19 @@ mod tests {
                 !name.is_inaccessible,
                 "accessible entry must not be marked inaccessible"
             );
-            // Regular files carry the native identity only in context;
-            // directories carry none.
-            if name.is_dir || name.is_symlink {
-                assert!(
-                    native_file_id(&name.object_ref).is_none(),
-                    "listed {} must not carry a native identity",
-                    name.name
-                );
-            } else {
-                assert_eq!(
-                    native_file_id(&name.object_ref).cloned(),
-                    Some(get_stable_id(&full).unwrap()),
-                    "listed regular file {} must carry its native identity in context",
-                    name.name
-                );
-            }
+            assert!(
+                name.is_type_known,
+                "listed {} must stay typed in the name-only fast path",
+                name.name
+            );
+            // Name-only fast path: no listing carries a native identity, not
+            // even regular files. `pin_move_source` fails closed without
+            // explicit context prepared by the pin caller.
+            assert!(
+                native_file_id(&name.object_ref).is_none(),
+                "listed {} must leave native context absent",
+                name.name
+            );
         }
         // Distinct files have distinct entry keys; same file re-listed is stable.
         let ids: Vec<_> = page
@@ -2602,20 +2530,27 @@ mod tests {
         keys.sort_by(|a, b| a.0.cmp(&b.0));
         keys.dedup_by(|a, b| a.0 == b.0);
         assert_eq!(keys.len(), 4, "entry keys must distinguish every name");
-        // The regular file and its hardlink share one native identity, but
-        // only in context.
-        let regular_native = native_file_id(&regular.object_ref)
-            .cloned()
-            .expect("regular file context");
-        assert_eq!(
-            native_file_id(&hardlink.object_ref).cloned(),
-            Some(regular_native.clone()),
-            "hardlink must share the regular file's native identity in context"
-        );
-        assert_eq!(
-            regular_native,
-            get_stable_id(&temp.path().join("regular.txt")).unwrap()
-        );
+        // Name-only fast path: hardlink aliases keep distinct entry keys and
+        // leave native context absent; the pin caller supplies the expected
+        // native identity explicitly instead of reading it from the listing.
+        for listed in [&regular, &hardlink] {
+            assert!(!listed.is_symlink, "{} must not be a symlink", listed.name);
+            assert!(
+                listed.is_type_known,
+                "{} must stay typed in the name-only fast path",
+                listed.name
+            );
+            assert!(
+                !listed.is_inaccessible,
+                "{} must not be marked inaccessible",
+                listed.name
+            );
+            assert!(
+                native_file_id(&listed.object_ref).is_none(),
+                "{} must leave native context absent",
+                listed.name
+            );
+        }
         assert!(!regular.is_symlink);
         assert!(!hardlink.is_symlink);
         // Symlinks (including the dangling link) stay symlinks from the
@@ -2693,8 +2628,8 @@ mod tests {
         );
         // A shared native ID is insufficient when the ObjectKey names a
         // different directory entry: bind the path-key to the displayed path.
-        // The listing fixture below separately proves real hardlink aliases
-        // share native identity while retaining distinct entry keys.
+        // The hardlink listing fixture keeps distinct entry keys with native
+        // context absent; the pin caller supplies the identity explicitly.
         let mismatched_entry = ObjectRef {
             display_path: "alias".to_string(),
             ..source.clone()
