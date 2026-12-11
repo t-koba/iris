@@ -1345,9 +1345,11 @@ impl RangeWriteSession for LocalRangeWrite {
 ///
 /// Existing regular files are updated in place so their mode, ACLs, xattrs and
 /// other file-object metadata survive. On Windows, absent destinations are
-/// finalized after the stream through a handle-bound no-replace rename anchored
-/// to the verified destination-parent handle, then the direct-parent reference
-/// DACL is applied to the same installed handle with DELETE sharing denied;
+/// finalized after the stream through a handle-relative sentinel (`NtCreateFile`
+/// with `RootDirectory` bound to the verified destination-parent handle) and a
+/// handle-bound no-replace rename anchored to the same handle, then the
+/// direct-parent reference DACL is applied to the same installed handle with
+/// DELETE sharing denied;
 /// elsewhere absent destinations keep the no-replace rename fast path with no
 /// second copy. The precreated staged identity and parent identity are bound
 /// at creation, the writer handle is verified before any payload, and the
@@ -1593,14 +1595,19 @@ fn open_verified_staged_writer(
     use std::os::windows::fs::{
         MetadataExt as _VerifiedMetaExt, OpenOptionsExt as _VerifiedOpenExt,
     };
-    use std::os::windows::io::AsHandle as _VerifiedHandleExt;
+    use std::os::windows::io::{AsHandle as _VerifiedHandleExt, AsRawHandle as _VerifiedRawExt};
+    use windows_sys::Win32::Foundation::GENERIC_WRITE;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
     };
+    // FILE_SHARE_DELETE lets Drop remove the staging file while this writer
+    // handle is still open during task cancellation. Linux unlinks open files;
+    // without DELETE sharing Windows would leak the staging directory.
     let file = std::fs::OpenOptions::new()
         .write(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .access_mode(GENERIC_WRITE | READ_CONTROL)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
         .map_err(|e| BackendError::Internal(Box::new(e)))?;
@@ -1626,6 +1633,17 @@ fn open_verified_staged_writer(
             format!("staged file identity changed: {}", path.display()),
         ))));
     }
+    // Fail closed on the exact handle before any payload: the staged file must
+    // carry the single inherited OWNER RIGHTS allow ACE. The check runs through
+    // the audited Windows security boundary against the open handle, never a
+    // pathname, so a swapped or broadened DACL cannot reach the stream.
+    {
+        let raw = file.as_raw_handle() as isize;
+        crate::common::windows_security_operation(
+            crate::common::WindowsSecurityOperation::VerifyStagedWriterDacl { handle: raw },
+        )
+        .map_err(|e| BackendError::Internal(Box::new(e)))?;
+    }
     Ok(file)
 }
 
@@ -1640,8 +1658,9 @@ impl Drop for WriteDestination {
 
 /// Commit an overwrite after the stream completes without replacing regular-file metadata.
 /// Existing files are updated in place; on Windows absent destinations are
-/// finalized through a handle-bound rename anchored to the verified parent,
-/// then the reference DACL is applied to the same installed handle, while
+/// finalized through a handle-relative sentinel and handle-bound rename anchored
+/// to the verified parent, then the reference DACL is applied to the same
+/// installed handle, while
 /// elsewhere they use the no-replace rename fast path directly. If a
 /// concurrent regular-file creator wins, update that file in place; links and
 /// non-regular entries are rejected. The final in-place write is not atomic,
@@ -1729,9 +1748,10 @@ fn commit_staged_overwrite(
 }
 
 /// Staged-install variant of conflict handling for `WriteDestination` only.
-/// On Windows absent candidates are finalized through a handle-bound rename
-/// anchored to the verified parent, then the reference DACL is applied to the
-/// same installed handle; elsewhere this keeps the no-replace rename fast path
+/// On Windows absent candidates are finalized through a handle-relative sentinel
+/// and handle-bound rename anchored to the verified parent, then the reference
+/// DACL is applied to the same installed handle; elsewhere this keeps the
+/// no-replace rename fast path
 /// with no second copy. Existing entries keep conflict/skip/rename behavior
 /// with no-replace races as the authority.
 /// `install_with_conflict` itself is unchanged for identity-bound Move sources.
@@ -3302,15 +3322,15 @@ mod tests {
                 .expect("audit staging DACL");
         assert!(
             dir_private,
-            "staging directory must be protected owner-only while streaming"
+            "staging directory must be protected owner-only while streaming: dir_private={dir_private}, file_private={file_private}, pre_equal={pre_equal}"
         );
         assert!(
             file_private,
-            "staged file must stay owner-only while payload is staged"
+            "staged file must stay owner-only while payload is staged: dir_private={dir_private}, file_private={file_private}, pre_equal={pre_equal}"
         );
         assert!(
             !pre_equal,
-            "private staged file must not yet match the direct-parent reference DACL"
+            "private staged file must not yet match the direct-parent reference DACL: dir_private={dir_private}, file_private={file_private}, pre_equal={pre_equal}"
         );
         let names: Vec<_> = std::fs::read_dir(temp.path())
             .expect("list parent")
@@ -3335,6 +3355,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_absent_install_finalizes_through_sentinel_with_parent_acl() {
+        // Handle-relative regression for the parent ABA fix: the sentinel is
+        // created with `NtCreateFile` bound to the verified parent handle
+        // (`RootDirectory`), never via a parent pathname, so an
+        // ancestor/path swap during creation cannot redirect the copied DACL.
         use crate::common::windows_staging_audit;
 
         let temp = TempDir::new().expect("tempdir");
@@ -3354,15 +3378,15 @@ mod tests {
                 .expect("pre-install audit");
         assert!(
             dir_private,
-            "staging directory must stay private with payload"
+            "staging directory must stay private with payload: dir_private={dir_private}, file_private={file_private}, pre_equal={pre_equal}"
         );
         assert!(
             file_private,
-            "staged payload must stay owner-only before install"
+            "staged payload must stay owner-only before install: dir_private={dir_private}, file_private={file_private}, pre_equal={pre_equal}"
         );
         assert!(
             !pre_equal,
-            "private staged payload must not match the parent reference before finalization"
+            "private staged payload must not match the parent reference before finalization: dir_private={dir_private}, file_private={file_private}, pre_equal={pre_equal}"
         );
         let staged_path = target.path().to_path_buf();
         target
@@ -3436,16 +3460,16 @@ mod tests {
             .expect("staging parent")
             .to_path_buf();
         std::fs::write(target.path(), b"staged replacement").expect("staged payload");
-        let (dir_private, file_private, _) =
+        let (dir_private, file_private, pre_equal) =
             windows_staging_audit(&staging_dir, target.path(), &reference_path)
                 .expect("staging audit");
         assert!(
             dir_private,
-            "overwrite staging must stay private even for existing destinations"
+            "overwrite staging must stay private even for existing destinations: dir_private={dir_private}, file_private={file_private}, pre_equal={pre_equal}"
         );
         assert!(
             file_private,
-            "overwrite staged payload must stay owner-only"
+            "overwrite staged payload must stay owner-only: dir_private={dir_private}, file_private={file_private}, pre_equal={pre_equal}"
         );
         target
             .install(&dst_path, &ConflictResolution::Overwrite)
@@ -3685,6 +3709,38 @@ mod tests {
             entries.len(),
             1,
             "failed substitution must leave only the victim file, found {entries:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_verified_writer_requires_private_inherited_dacl() {
+        // Handle-level regression for the writer gate: the exact staged handle
+        // must carry the single inherited OWNER RIGHTS allow ACE before any
+        // payload, while an ordinary parent-inherited file must be rejected.
+        let temp = TempDir::new().expect("tempdir");
+        let dst_path = temp.path().join("dst.txt");
+        let target = WriteDestination::new_staged(&dst_path).expect("stage");
+        let staged_path = target.path().to_path_buf();
+        let expected = target
+            .stage_identity
+            .as_ref()
+            .expect("bound stage identity")
+            .clone();
+        // Inherited private success at the writer layer, matching the existing
+        // pathname privacy audits.
+        let verified =
+            open_verified_staged_writer(&staged_path, &expected).expect("private writer verifies");
+        drop(verified);
+        // Ordinary files inherit the direct-parent DACL rather than the single
+        // OWNER RIGHTS ACE, so the same gate must fail closed without writing.
+        let plain_path = temp.path().join("plain.txt");
+        std::fs::write(&plain_path, b"plain bytes").expect("plain file");
+        let plain_id = get_stable_id(&plain_path).expect("plain identity");
+        let rejected = open_verified_staged_writer(&plain_path, &plain_id);
+        assert!(
+            rejected.is_err(),
+            "broad DACL must fail writer verification, got {rejected:?}"
         );
     }
 
