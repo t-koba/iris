@@ -2,7 +2,7 @@ use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::windows::{
-    fs::symlink_dir,
+    fs::{symlink_dir, OpenOptionsExt},
     io::{AsHandle, AsRawHandle},
 };
 use std::path::{Component, Path};
@@ -1750,13 +1750,9 @@ async fn adapter_pin_lifecycle_serves_reads_and_blocks_mutations() {
             .await
             .unwrap();
         assert_eq!(ranged.content_length, Some(2));
-        assert_eq!(
-            ranged.content_range,
-            Some(iris_core_domain::types::progress::ByteRange {
-                offset: 1,
-                length: Some(2),
-            })
-        );
+        let content_range = ranged.content_range.as_ref().expect("reported range");
+        assert_eq!(content_range.offset, 1);
+        assert_eq!(content_range.length, Some(2));
         let mut range_bytes = Vec::new();
         ranged.stream.read_to_end(&mut range_bytes).await.unwrap();
         assert_eq!(range_bytes, b"inned-bytes"[..2]);

@@ -1574,9 +1574,15 @@ mod tests {
         // Move the shared cursor far away; positional reads must be unaffected.
         probe.seek(SeekFrom::Start(10)).unwrap();
         let mut direct = [0u8; 4];
+        #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
             file.read_at(&mut direct, 2).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            file.seek_read(&mut direct, 2).unwrap();
         }
         assert_eq!(&direct, b"2345");
         // The shared cursor is still where the probe left it.
