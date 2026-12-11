@@ -1666,9 +1666,12 @@ mod tests {
         assert_eq!(rest_d, bytes[11..16]);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn file_ext_positional_read_cursor_semantics_are_platform_specific() {
+    fn file_ext_read_at_does_not_change_shared_cursor() {
         use std::io::{Read, Seek, SeekFrom};
+        use std::os::unix::fs::FileExt;
+
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("cursor.bin");
         let bytes = b"0123456789abcdef";
@@ -1680,22 +1683,10 @@ mod tests {
         let mut probe = file.try_clone().unwrap();
         probe.seek(SeekFrom::Start(10)).unwrap();
         let mut direct = [0u8; 4];
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::FileExt;
-            file.read_at(&mut direct, 2).unwrap();
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::FileExt;
-            file.seek_read(&mut direct, 2).unwrap();
-        }
+        file.read_at(&mut direct, 2).unwrap();
         assert_eq!(&direct, b"2345");
         let mut cursor_buf = [0u8; 1];
         probe.read_exact(&mut cursor_buf).unwrap();
-        #[cfg(unix)]
         assert_eq!(&cursor_buf, b"a");
-        #[cfg(windows)]
-        assert_eq!(&cursor_buf, b"6");
     }
 }

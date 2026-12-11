@@ -1613,7 +1613,8 @@ fn production_pin_late_hardlink_preserved_by_posix_pinned_deletion() {
 
 #[test]
 fn production_pin_positional_reads_have_independent_offsets() {
-    use std::io::Read;
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::windows::fs::FileExt;
     let temp = tempfile::tempdir().unwrap();
     require_temp_volume_is_ntfs(&temp);
     let root = temp.path();
@@ -1689,6 +1690,15 @@ fn production_pin_positional_reads_have_independent_offsets() {
     d.read_exact(&mut buf_d).unwrap();
     assert_eq!(&buf_c, &bytes[..3]);
     assert_eq!(&buf_d, &bytes[8..11]);
+    // Windows seek_read moves the shared cursor visible through cloned handles.
+    let mut cursor_probe = file_pin.try_clone().unwrap();
+    cursor_probe.seek(SeekFrom::Start(10)).unwrap();
+    let mut direct = [0u8; 4];
+    file_pin.seek_read(&mut direct, 2).unwrap();
+    assert_eq!(&direct, &bytes[2..6]);
+    let mut cursor_buf = [0u8; 1];
+    cursor_probe.read_exact(&mut cursor_buf).unwrap();
+    assert_eq!(&cursor_buf, &bytes[6..7]);
     drop(file_pin);
     drop(chain);
     assert_eq!(fs::read(&path).unwrap(), bytes);
