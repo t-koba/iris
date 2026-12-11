@@ -72,7 +72,7 @@ pub use packet::create::{
 };
 pub use packet::header::{
     smb2_credit_charge_for_payload, Smb2Command, Smb2Header, SmbNtStatus, SMB2_CREDIT_UNIT_BYTES,
-    SMB2_FLAGS_SIGNED,
+    SMB2_FLAGS_ASYNC_COMMAND, SMB2_FLAGS_SERVER_TO_REDIR, SMB2_FLAGS_SIGNED,
 };
 pub use packet::ioctl::{
     smb2_ioctl_response_body, Smb2IoctlFlags, Smb2IoctlRequest, Smb2IoctlResponse,

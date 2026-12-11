@@ -132,6 +132,7 @@ enum PendingRequest {
         response_state_update: ResponseStateUpdate,
         response_tx: oneshot::Sender<ResponseResult>,
         signing_key: Option<SmbSigningKey>,
+        async_id: Option<u64>,
         deadline: Instant,
     },
     Compound {
@@ -728,6 +729,7 @@ where
                     response_state_update: request.response_state_update,
                     response_tx: request.response_tx,
                     signing_key,
+                    async_id: None,
                     deadline: request.deadline,
                 },
             );
@@ -918,6 +920,19 @@ fn dispatch_response(
         None => response_packet,
     };
     let responses = decode_compound_response_segments(&response_packet)?;
+    // An interim STATUS_PENDING response is always a single-segment packet
+    // (MS-SMB2 3.3.4.2). A compound packet carrying interim or async state
+    // cannot be correlated without corrupting compound bookkeeping, so reject
+    // it explicitly before mutating pending state.
+    if responses.len() > 1
+        && responses.iter().any(|decoded| {
+            decoded.response.header.status() == SmbNtStatus::PENDING
+                || decoded.response.header.is_async()
+        })
+    {
+        return Err(SmbConnectionError::AsyncCompoundNotSupported);
+    }
+    let single_segment = responses.len() == 1;
     let mut granted_credits = 0u16;
     for decoded in responses {
         let DecodedSmbResponse {
@@ -928,16 +943,64 @@ fn dispatch_response(
         let Some(pending_request) = pending.remove(&message_id) else {
             return Err(SmbConnectionError::UnexpectedMessageId { actual: message_id });
         };
-        granted_credits = granted_credits.saturating_add(response.header.credit_request_response);
-
         match pending_request {
             PendingRequest::Single {
                 command,
                 response_state_update,
                 response_tx,
                 signing_key,
-                ..
+                async_id,
+                deadline,
             } => {
+                // MS-SMB2 3.2.5.1.3: signature validation MUST be skipped for an
+                // interim STATUS_PENDING response. The request stays pending and
+                // the final response is correlated by AsyncId.
+                if response.header.status() == SmbNtStatus::PENDING {
+                    if !single_segment {
+                        let _ =
+                            response_tx.send(Err(SmbConnectionError::AsyncCompoundNotSupported));
+                        return Err(SmbConnectionError::AsyncCompoundNotSupported);
+                    }
+                    match validate_async_interim(
+                        &response.header,
+                        &response.body,
+                        command,
+                        message_id,
+                        async_id,
+                    ) {
+                        Ok(interim_async_id) => {
+                            granted_credits = granted_credits
+                                .saturating_add(response.header.credit_request_response);
+                            pending.insert(
+                                message_id,
+                                PendingRequest::Single {
+                                    command,
+                                    response_state_update,
+                                    response_tx,
+                                    signing_key,
+                                    async_id: Some(interim_async_id),
+                                    deadline,
+                                },
+                            );
+                        }
+                        Err(error) => {
+                            let _ = response_tx.send(Err(error));
+                        }
+                    }
+                    continue;
+                }
+                if let Some(expected_async_id) = async_id {
+                    if let Err(error) = validate_async_final(&response.header, expected_async_id) {
+                        let _ = response_tx.send(Err(error));
+                        continue;
+                    }
+                } else if response.header.is_async() {
+                    let _ = response_tx.send(Err(SmbConnectionError::MalformedAsyncResponse {
+                        reason: "unsolicited async response without interim",
+                    }));
+                    continue;
+                }
+                let response_credits = response.header.credit_request_response;
                 let result = validate_response_segment(
                     wire_packet,
                     &response.header,
@@ -953,9 +1016,24 @@ fn dispatch_response(
                         }
                     }
                     state.update_preauth_response(command, response.header.status(), wire_packet);
-                    apply_response_state_update(state, &response.header, response_state_update);
+                    // The async header replaces the sync tree slot with the high
+                    // half of AsyncId, so a tree update from an async final
+                    // would corrupt state. Async TreeConnect is not used; keep
+                    // the session update (its offset is unchanged) and skip the
+                    // tree update.
+                    let effective_update = if response.header.is_async()
+                        && response_state_update == ResponseStateUpdate::SetTreeIdFromResponse
+                    {
+                        ResponseStateUpdate::None
+                    } else {
+                        response_state_update
+                    };
+                    apply_response_state_update(state, &response.header, effective_update);
                     response
                 });
+                if result.is_ok() {
+                    granted_credits = granted_credits.saturating_add(response_credits);
+                }
                 let _ = response_tx.send(result);
             }
             PendingRequest::Compound {
@@ -964,6 +1042,9 @@ fn dispatch_response(
                 shared,
                 ..
             } => {
+                if response.header.status() == SmbNtStatus::PENDING || response.header.is_async() {
+                    return Err(SmbConnectionError::AsyncCompoundNotSupported);
+                }
                 validate_response_segment(
                     wire_packet,
                     &response.header,
@@ -972,6 +1053,8 @@ fn dispatch_response(
                     state,
                     None,
                 )?;
+                granted_credits =
+                    granted_credits.saturating_add(response.header.credit_request_response);
                 let completed = {
                     let mut compound = shared.lock().unwrap_or_else(|error| error.into_inner());
                     compound.responses[index] = Some(response);
@@ -996,6 +1079,108 @@ fn dispatch_response(
         }
     }
     state.available_credits = state.available_credits.saturating_add(granted_credits);
+    Ok(())
+}
+
+fn validate_async_interim(
+    header: &Smb2Header,
+    body: &[u8],
+    expected_command: Smb2Command,
+    expected_message_id: u64,
+    existing_async_id: Option<u64>,
+) -> Result<u64, SmbConnectionError> {
+    validate_response_identity(header, expected_command, expected_message_id)?;
+    if !header.is_async() {
+        return Err(SmbConnectionError::MalformedAsyncResponse {
+            reason: "interim response without SMB2_FLAGS_ASYNC_COMMAND",
+        });
+    }
+    if !header.is_server_to_redir() {
+        return Err(SmbConnectionError::MalformedAsyncResponse {
+            reason: "interim response without SMB2_FLAGS_SERVER_TO_REDIR",
+        });
+    }
+    if header.next_command != 0 {
+        return Err(SmbConnectionError::MalformedAsyncResponse {
+            reason: "interim response with compound next-command",
+        });
+    }
+    let async_id = header.async_id();
+    if async_id == 0 {
+        return Err(SmbConnectionError::MalformedAsyncResponse {
+            reason: "interim response with zero async id",
+        });
+    }
+    if let Some(expected) = existing_async_id {
+        if async_id != expected {
+            return Err(SmbConnectionError::AsyncIdMismatch {
+                expected,
+                actual: async_id,
+            });
+        }
+    }
+    validate_interim_error_body(body)?;
+    Ok(async_id)
+}
+
+fn validate_interim_error_body(body: &[u8]) -> Result<(), SmbConnectionError> {
+    // MS-SMB2 3.3.4.2 appends an empty SMB2 ERROR Response to the interim.
+    // MS-SMB2 2.2.2 defines it as StructureSize (u16 == 9), ErrorContextCount
+    // (u8 == 0 outside 3.1.1), Reserved (u8, ignored by clients), ByteCount
+    // (u32 == 0): exactly 8 bytes with no variable part.
+    if body.len() != 8 {
+        return Err(SmbConnectionError::MalformedAsyncResponse {
+            reason: "interim response with malformed error body",
+        });
+    }
+    if u16::from_le_bytes([body[0], body[1]]) != 9 {
+        return Err(SmbConnectionError::MalformedAsyncResponse {
+            reason: "interim response with malformed error body",
+        });
+    }
+    if body[2] != 0 {
+        return Err(SmbConnectionError::MalformedAsyncResponse {
+            reason: "interim response with malformed error body",
+        });
+    }
+    // body[3] is Reserved and must be ignored by clients.
+    if u32::from_le_bytes([body[4], body[5], body[6], body[7]]) != 0 {
+        return Err(SmbConnectionError::MalformedAsyncResponse {
+            reason: "interim response with malformed error body",
+        });
+    }
+    Ok(())
+}
+
+fn validate_async_final(
+    header: &Smb2Header,
+    expected_async_id: u64,
+) -> Result<(), SmbConnectionError> {
+    if !header.is_async() {
+        return Err(SmbConnectionError::MalformedAsyncResponse {
+            reason: "async final response without SMB2_FLAGS_ASYNC_COMMAND",
+        });
+    }
+    if !header.is_server_to_redir() {
+        return Err(SmbConnectionError::MalformedAsyncResponse {
+            reason: "async final response without SMB2_FLAGS_SERVER_TO_REDIR",
+        });
+    }
+    if header.next_command != 0 {
+        return Err(SmbConnectionError::AsyncCompoundNotSupported);
+    }
+    let actual_async_id = header.async_id();
+    if actual_async_id == 0 {
+        return Err(SmbConnectionError::MalformedAsyncResponse {
+            reason: "async final response with zero async id",
+        });
+    }
+    if actual_async_id != expected_async_id {
+        return Err(SmbConnectionError::AsyncIdMismatch {
+            expected: expected_async_id,
+            actual: actual_async_id,
+        });
+    }
     Ok(())
 }
 
@@ -1509,6 +1694,7 @@ mod tests {
     use crate::crypto::{
         sign_smb2_packet_hmac_sha256, smb311_preauth_hash_sequence, verify_smb2_packet_hmac_sha256,
     };
+    use crate::packet::header::{SMB2_FLAGS_ASYNC_COMMAND, SMB2_FLAGS_SERVER_TO_REDIR};
     use crate::test_support::*;
     use crate::transform::{Smb3EncryptionContext, Smb3EncryptionKeys};
     use crate::transport::DirectTcpTransport;
@@ -2162,6 +2348,510 @@ mod tests {
                 actual: Smb2Command::Cancel,
             }
         ));
+        server_task.await.expect("server task");
+    }
+
+    fn async_interim_error_body() -> Vec<u8> {
+        // Empty SMB2 ERROR Response per MS-SMB2 2.2.2 / 3.3.4.2: StructureSize 9,
+        // ErrorContextCount 0, Reserved 0, ByteCount 0.
+        vec![0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+    }
+
+    fn unsigned_pending_interim(message_id: u64, async_id: u64, credits: u16) -> Vec<u8> {
+        let mut header = Smb2Header::new(Smb2Command::Write, message_id);
+        header.status_or_channel_sequence = SmbNtStatus::PENDING.0;
+        header.flags |= SMB2_FLAGS_ASYNC_COMMAND | SMB2_FLAGS_SERVER_TO_REDIR;
+        header.set_async_id(async_id);
+        header.credit_request_response = credits;
+        response_packet(header, &async_interim_error_body())
+    }
+
+    fn signed_async_final(
+        message_id: u64,
+        async_id: u64,
+        credits: u16,
+        key: &[u8],
+        body: &[u8],
+    ) -> Vec<u8> {
+        let mut header = Smb2Header::new(Smb2Command::Write, message_id);
+        header.flags |= SMB2_FLAGS_SIGNED | SMB2_FLAGS_ASYNC_COMMAND | SMB2_FLAGS_SERVER_TO_REDIR;
+        header.set_async_id(async_id);
+        header.credit_request_response = credits;
+        let mut packet = response_packet(header, body);
+        sign_smb2_packet_hmac_sha256(key, &mut packet).expect("sign async final");
+        packet
+    }
+
+    async fn request_with_single_server_response(
+        respond: impl FnOnce(Smb2Header, Vec<u8>) -> Vec<Vec<u8>> + Send + 'static,
+        signing_key: Vec<u8>,
+    ) -> Result<SmbResponse, SmbConnectionError> {
+        let server_key = signing_key.clone();
+        let (client, server) = duplex(4096);
+        let actor = SmbConnectionActor::spawn(client);
+        let server_task = tokio::spawn(async move {
+            let mut transport = DirectTcpTransport::new(server);
+            let request = transport.recv_packet().await.expect("request");
+            let header = Smb2Header::decode(&request).expect("header");
+            for packet in respond(header, server_key) {
+                transport.send_packet(&packet).await.expect("response");
+            }
+        });
+        actor
+            .set_signing_key(SmbSigningKey::hmac_sha256(signing_key))
+            .await
+            .expect("signing key");
+        let result = actor.request(Smb2Command::Write, b"payload".to_vec()).await;
+        server_task.await.expect("server task");
+        result
+    }
+
+    #[tokio::test]
+    async fn actor_accepts_unsigned_pending_interim_then_signed_async_final() {
+        const ASYNC_ID: u64 = 0x0a0b_0c0d_0e0f_1011;
+        let key = b"async-signing-key".to_vec();
+        let server_key = key.clone();
+        let (client, server) = duplex(4096);
+        let actor = SmbConnectionActor::spawn(client);
+        let server_task = tokio::spawn(async move {
+            let mut transport = DirectTcpTransport::new(server);
+            let request = transport.recv_packet().await.expect("request");
+            let header = Smb2Header::decode(&request).expect("header");
+            assert_eq!(header.command, Smb2Command::Write);
+            // Signing is enabled on the request; the STATUS_PENDING response
+            // below intentionally omits SMB2_FLAGS_SIGNED.
+            assert_eq!(header.flags & SMB2_FLAGS_SIGNED, SMB2_FLAGS_SIGNED);
+            let message_id = header.message_id;
+            let mut interim = Smb2Header::new(Smb2Command::Write, message_id);
+            interim.status_or_channel_sequence = SmbNtStatus::PENDING.0;
+            interim.flags |= SMB2_FLAGS_ASYNC_COMMAND | SMB2_FLAGS_SERVER_TO_REDIR;
+            interim.set_async_id(ASYNC_ID);
+            interim.credit_request_response = 4;
+            assert_eq!(interim.flags & SMB2_FLAGS_SIGNED, 0);
+            transport
+                .send_packet(&response_packet(interim, &async_interim_error_body()))
+                .await
+                .expect("interim");
+            // Give the actor a chance to process the interim before the final.
+            tokio::task::yield_now().await;
+            let mut done = Smb2Header::new(Smb2Command::Write, message_id);
+            done.flags |= SMB2_FLAGS_SIGNED | SMB2_FLAGS_ASYNC_COMMAND | SMB2_FLAGS_SERVER_TO_REDIR;
+            done.set_async_id(ASYNC_ID);
+            done.credit_request_response = 6;
+            let mut packet = response_packet(done, b"async-ok");
+            sign_smb2_packet_hmac_sha256(&server_key, &mut packet).expect("sign final");
+            transport.send_packet(&packet).await.expect("final");
+        });
+        actor
+            .set_signing_key(SmbSigningKey::hmac_sha256(key))
+            .await
+            .expect("signing key");
+        let before = actor.state().await.expect("state").available_credits;
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            actor.request(Smb2Command::Write, b"payload".to_vec()),
+        )
+        .await
+        .expect("timeout")
+        .expect("async write");
+        // STATUS_PENDING must never surface as operation completion.
+        assert_ne!(response.status(), SmbNtStatus::PENDING);
+        assert!(response.status().is_success());
+        assert_eq!(response.body, b"async-ok");
+        let after = actor.state().await.expect("state").available_credits;
+        // Both the interim and the final grant credits. The request consumes
+        // one credit, then both grants apply:
+        // available = before - 1 + 4 + 6.
+        assert_eq!(after, before.saturating_sub(1).saturating_add(10));
+        server_task.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn actor_rejects_unsigned_success_response_when_signing_enabled() {
+        let error = request_with_single_server_response(
+            |request, _| {
+                vec![response_packet(
+                    Smb2Header::new(request.command, request.message_id),
+                    b"unsigned",
+                )]
+            },
+            b"async-signing-key".to_vec(),
+        )
+        .await
+        .expect_err("unsigned final must fail");
+        assert!(
+            matches!(
+                error,
+                SmbConnectionError::UnsignedResponse {
+                    command: Smb2Command::Write,
+                    status: 0,
+                }
+            ),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_unsigned_response_cannot_grant_credits() {
+        let (client, server) = duplex(4096);
+        let actor = SmbConnectionActor::spawn(client);
+        let server_task = tokio::spawn(async move {
+            let mut transport = DirectTcpTransport::new(server);
+            let request = transport.recv_packet().await.expect("request");
+            let request_header = Smb2Header::decode(&request).expect("request header");
+            let mut response_header =
+                Smb2Header::new(request_header.command, request_header.message_id);
+            response_header.credit_request_response = 5;
+            transport
+                .send_packet(&response_packet(response_header, b"unsigned"))
+                .await
+                .expect("response");
+        });
+        actor
+            .set_signing_key(SmbSigningKey::hmac_sha256(b"async-signing-key".to_vec()))
+            .await
+            .expect("signing key");
+        let before = actor.state().await.expect("state").available_credits;
+        let error = actor
+            .request(Smb2Command::Write, b"payload".to_vec())
+            .await
+            .expect_err("unsigned response must fail");
+        assert!(matches!(error, SmbConnectionError::UnsignedResponse { .. }));
+        let after = actor.state().await.expect("state").available_credits;
+        assert_eq!(after, before.saturating_sub(1));
+        server_task.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn actor_rejects_interim_without_async_flag() {
+        let error = request_with_single_server_response(
+            |request, _| {
+                let mut header = Smb2Header::new(request.command, request.message_id);
+                header.status_or_channel_sequence = SmbNtStatus::PENDING.0;
+                // Missing SMB2_FLAGS_ASYNC_COMMAND.
+                header.flags |= SMB2_FLAGS_SERVER_TO_REDIR;
+                vec![response_packet(header, &async_interim_error_body())]
+            },
+            b"async-signing-key".to_vec(),
+        )
+        .await
+        .expect_err("interim without async flag must fail");
+        assert!(
+            matches!(error, SmbConnectionError::MalformedAsyncResponse { .. }),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn actor_rejects_interim_with_zero_async_id() {
+        let error = request_with_single_server_response(
+            |request, _| {
+                let mut header = Smb2Header::new(request.command, request.message_id);
+                header.status_or_channel_sequence = SmbNtStatus::PENDING.0;
+                header.flags |= SMB2_FLAGS_ASYNC_COMMAND | SMB2_FLAGS_SERVER_TO_REDIR;
+                header.set_async_id(0);
+                vec![response_packet(header, &async_interim_error_body())]
+            },
+            b"async-signing-key".to_vec(),
+        )
+        .await
+        .expect_err("zero async id must fail");
+        assert!(
+            matches!(error, SmbConnectionError::MalformedAsyncResponse { .. }),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn actor_rejects_interim_with_command_mismatch() {
+        let error = request_with_single_server_response(
+            |request, _| {
+                let mut header = Smb2Header::new(Smb2Command::Read, request.message_id);
+                header.status_or_channel_sequence = SmbNtStatus::PENDING.0;
+                header.flags |= SMB2_FLAGS_ASYNC_COMMAND | SMB2_FLAGS_SERVER_TO_REDIR;
+                header.set_async_id(0x1234);
+                vec![response_packet(header, &async_interim_error_body())]
+            },
+            b"async-signing-key".to_vec(),
+        )
+        .await
+        .expect_err("command mismatch must fail");
+        assert!(
+            matches!(error, SmbConnectionError::CommandMismatch { .. }),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn actor_rejects_async_final_with_id_mismatch() {
+        const INTERIM_ID: u64 = 0x1111_2222_3333_4444;
+        const FINAL_ID: u64 = 0x5555_6666_7777_8888;
+        let key = b"async-signing-key".to_vec();
+        let server_key = key.clone();
+        let (client, server) = duplex(4096);
+        let actor = SmbConnectionActor::spawn(client);
+        let server_task = tokio::spawn(async move {
+            let mut transport = DirectTcpTransport::new(server);
+            let request = transport.recv_packet().await.expect("request");
+            let header = Smb2Header::decode(&request).expect("header");
+            transport
+                .send_packet(&unsigned_pending_interim(header.message_id, INTERIM_ID, 1))
+                .await
+                .expect("interim");
+            tokio::task::yield_now().await;
+            transport
+                .send_packet(&signed_async_final(
+                    header.message_id,
+                    FINAL_ID,
+                    1,
+                    &server_key,
+                    b"wrong-id",
+                ))
+                .await
+                .expect("final");
+        });
+        actor
+            .set_signing_key(SmbSigningKey::hmac_sha256(key))
+            .await
+            .expect("signing key");
+        let error = actor
+            .request(Smb2Command::Write, b"payload".to_vec())
+            .await
+            .expect_err("async id mismatch must fail");
+        assert!(
+            matches!(
+                error,
+                SmbConnectionError::AsyncIdMismatch {
+                    expected: INTERIM_ID,
+                    actual: FINAL_ID,
+                }
+            ),
+            "unexpected error: {error:?}"
+        );
+        server_task.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn actor_rejects_async_final_without_async_flag() {
+        const ASYNC_ID: u64 = 0x0a0b_0c0d_0e0f_1011;
+        let key = b"async-signing-key".to_vec();
+        let server_key = key.clone();
+        let (client, server) = duplex(4096);
+        let actor = SmbConnectionActor::spawn(client);
+        let server_task = tokio::spawn(async move {
+            let mut transport = DirectTcpTransport::new(server);
+            let request = transport.recv_packet().await.expect("request");
+            let header = Smb2Header::decode(&request).expect("header");
+            transport
+                .send_packet(&unsigned_pending_interim(header.message_id, ASYNC_ID, 1))
+                .await
+                .expect("interim");
+            tokio::task::yield_now().await;
+            let mut done = Smb2Header::new(Smb2Command::Write, header.message_id);
+            done.flags |= SMB2_FLAGS_SIGNED | SMB2_FLAGS_SERVER_TO_REDIR;
+            // Missing SMB2_FLAGS_ASYNC_COMMAND and AsyncId correlation.
+            let mut packet = response_packet(done, b"no-flag");
+            sign_smb2_packet_hmac_sha256(&server_key, &mut packet).expect("sign");
+            transport.send_packet(&packet).await.expect("final");
+        });
+        actor
+            .set_signing_key(SmbSigningKey::hmac_sha256(key))
+            .await
+            .expect("signing key");
+        let error = actor
+            .request(Smb2Command::Write, b"payload".to_vec())
+            .await
+            .expect_err("final without async flag must fail");
+        assert!(
+            matches!(error, SmbConnectionError::MalformedAsyncResponse { .. }),
+            "unexpected error: {error:?}"
+        );
+        server_task.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn actor_rejects_compound_async_response() {
+        let (client, server) = duplex(4096);
+        let actor = SmbConnectionActor::spawn_with_initial_credits(client, 4);
+        let server_task = tokio::spawn(async move {
+            let mut transport = DirectTcpTransport::new(server);
+            let request = transport.recv_packet().await.expect("compound request");
+            let first = Smb2Header::decode(&request).expect("first header");
+            let second_offset = first.next_command as usize;
+            let second = Smb2Header::decode(&request[second_offset..]).expect("second header");
+            let mut interim = Smb2Header::new(Smb2Command::Create, first.message_id);
+            interim.status_or_channel_sequence = SmbNtStatus::PENDING.0;
+            interim.flags |= SMB2_FLAGS_ASYNC_COMMAND | SMB2_FLAGS_SERVER_TO_REDIR;
+            interim.set_async_id(0x1234);
+            let done = Smb2Header::new(Smb2Command::Read, second.message_id);
+            transport
+                .send_packet(&compound_response_packet(vec![
+                    (interim, async_interim_error_body()),
+                    (done, b"payload".to_vec()),
+                ]))
+                .await
+                .expect("compound async");
+        });
+        let error = actor
+            .request_compound(vec![
+                SmbCompoundRequest {
+                    command: Smb2Command::Create,
+                    body: vec![],
+                    credit_charge: 0,
+                    related: false,
+                },
+                SmbCompoundRequest {
+                    command: Smb2Command::Read,
+                    body: vec![],
+                    credit_charge: 0,
+                    related: false,
+                },
+            ])
+            .await
+            .expect_err("compound async must fail");
+        assert!(
+            matches!(error, SmbConnectionError::ActorStopped { .. }),
+            "unexpected error: {error:?}"
+        );
+        server_task.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn actor_rejects_interim_without_server_to_redir() {
+        let error = request_with_single_server_response(
+            |request, _| {
+                let mut header = Smb2Header::new(request.command, request.message_id);
+                header.status_or_channel_sequence = SmbNtStatus::PENDING.0;
+                // Missing SMB2_FLAGS_SERVER_TO_REDIR.
+                header.flags |= SMB2_FLAGS_ASYNC_COMMAND;
+                header.set_async_id(0x1234);
+                vec![response_packet(header, &async_interim_error_body())]
+            },
+            b"async-signing-key".to_vec(),
+        )
+        .await
+        .expect_err("interim without server flag must fail");
+        assert!(
+            matches!(error, SmbConnectionError::MalformedAsyncResponse { .. }),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn actor_rejects_async_final_without_server_to_redir() {
+        const ASYNC_ID: u64 = 0x0a0b_0c0d_0e0f_1011;
+        let key = b"async-signing-key".to_vec();
+        let server_key = key.clone();
+        let (client, server) = duplex(4096);
+        let actor = SmbConnectionActor::spawn(client);
+        let server_task = tokio::spawn(async move {
+            let mut transport = DirectTcpTransport::new(server);
+            let request = transport.recv_packet().await.expect("request");
+            let header = Smb2Header::decode(&request).expect("header");
+            transport
+                .send_packet(&unsigned_pending_interim(header.message_id, ASYNC_ID, 1))
+                .await
+                .expect("interim");
+            tokio::task::yield_now().await;
+            let mut done = Smb2Header::new(Smb2Command::Write, header.message_id);
+            // Missing SMB2_FLAGS_SERVER_TO_REDIR.
+            done.flags |= SMB2_FLAGS_SIGNED | SMB2_FLAGS_ASYNC_COMMAND;
+            done.set_async_id(ASYNC_ID);
+            let mut packet = response_packet(done, b"no-server-flag");
+            sign_smb2_packet_hmac_sha256(&server_key, &mut packet).expect("sign");
+            transport.send_packet(&packet).await.expect("final");
+        });
+        actor
+            .set_signing_key(SmbSigningKey::hmac_sha256(key))
+            .await
+            .expect("signing key");
+        let error = actor
+            .request(Smb2Command::Write, b"payload".to_vec())
+            .await
+            .expect_err("final without server flag must fail");
+        assert!(
+            matches!(error, SmbConnectionError::MalformedAsyncResponse { .. }),
+            "unexpected error: {error:?}"
+        );
+        server_task.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn actor_rejects_interim_with_malformed_error_body() {
+        // Every shape violation of the empty ERROR response (MS-SMB2 2.2.2) is
+        // fail-closed; Reserved (byte 3) is the only ignored field.
+        let malformed: Vec<Vec<u8>> = vec![
+            vec![],
+            vec![0x09, 0x00, 0x00],
+            vec![0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            vec![0x09, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00],
+            vec![0x09, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00],
+            vec![0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            b"interim".to_vec(),
+        ];
+        for body in malformed {
+            let body_for_assert = body.clone();
+            let error = request_with_single_server_response(
+                move |request, _| {
+                    let mut header = Smb2Header::new(request.command, request.message_id);
+                    header.status_or_channel_sequence = SmbNtStatus::PENDING.0;
+                    header.flags |= SMB2_FLAGS_ASYNC_COMMAND | SMB2_FLAGS_SERVER_TO_REDIR;
+                    header.set_async_id(0x1234);
+                    vec![response_packet(header, &body)]
+                },
+                b"async-signing-key".to_vec(),
+            )
+            .await
+            .expect_err("malformed interim body must fail");
+            assert!(
+                matches!(error, SmbConnectionError::MalformedAsyncResponse { .. }),
+                "unexpected error for {body_for_assert:?}: {error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn actor_accepts_interim_with_nonzero_reserved() {
+        // MS-SMB2 2.2.2: clients must ignore the Reserved byte.
+        const ASYNC_ID: u64 = 0x0a0b_0c0d_0e0f_1011;
+        let key = b"async-signing-key".to_vec();
+        let server_key = key.clone();
+        let (client, server) = duplex(4096);
+        let actor = SmbConnectionActor::spawn(client);
+        let server_task = tokio::spawn(async move {
+            let mut transport = DirectTcpTransport::new(server);
+            let request = transport.recv_packet().await.expect("request");
+            let header = Smb2Header::decode(&request).expect("header");
+            let mut interim = Smb2Header::new(Smb2Command::Write, header.message_id);
+            interim.status_or_channel_sequence = SmbNtStatus::PENDING.0;
+            interim.flags |= SMB2_FLAGS_ASYNC_COMMAND | SMB2_FLAGS_SERVER_TO_REDIR;
+            interim.set_async_id(ASYNC_ID);
+            interim.credit_request_response = 1;
+            let body = vec![0x09, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00, 0x00];
+            transport
+                .send_packet(&response_packet(interim, &body))
+                .await
+                .expect("interim");
+            tokio::task::yield_now().await;
+            let mut done = Smb2Header::new(Smb2Command::Write, header.message_id);
+            done.flags |= SMB2_FLAGS_SIGNED | SMB2_FLAGS_ASYNC_COMMAND | SMB2_FLAGS_SERVER_TO_REDIR;
+            done.set_async_id(ASYNC_ID);
+            let mut packet = response_packet(done, b"async-ok");
+            sign_smb2_packet_hmac_sha256(&server_key, &mut packet).expect("sign final");
+            transport.send_packet(&packet).await.expect("final");
+        });
+        actor
+            .set_signing_key(SmbSigningKey::hmac_sha256(key))
+            .await
+            .expect("signing key");
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            actor.request(Smb2Command::Write, b"payload".to_vec()),
+        )
+        .await
+        .expect("timeout")
+        .expect("reserved byte must be ignored");
+        assert_eq!(response.body, b"async-ok");
         server_task.await.expect("server task");
     }
 }

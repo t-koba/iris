@@ -2,8 +2,10 @@ use crate::wire::{le_u16, le_u32, le_u64};
 use crate::SmbClientError;
 
 pub const SMB2_HEADER_BYTES: usize = 64;
+pub const SMB2_FLAGS_SERVER_TO_REDIR: u32 = 0x0000_0001;
 pub const SMB2_FLAGS_SIGNED: u32 = 0x0000_0008;
 pub const SMB2_FLAGS_RELATED_OPERATIONS: u32 = 0x0000_0004;
+pub const SMB2_FLAGS_ASYNC_COMMAND: u32 = 0x4000_0000;
 pub const SMB2_CREDIT_UNIT_BYTES: usize = 64 * 1024;
 const SMB2_PROTOCOL_ID: [u8; 4] = [0xfe, b'S', b'M', b'B'];
 const SMB2_STRUCTURE_SIZE: u16 = 64;
@@ -28,6 +30,7 @@ impl SmbNtStatus {
     pub const SUCCESS: Self = Self(0x0000_0000);
     pub const NO_MORE_FILES: Self = Self(0x8000_0006);
     pub const MORE_PROCESSING_REQUIRED: Self = Self(0xc000_0016);
+    pub const PENDING: Self = Self(0x0000_0103);
     pub const END_OF_FILE: Self = Self(0xc000_0011);
     pub const DIRECTORY_NOT_EMPTY: Self = Self(0xc000_0101);
 
@@ -100,6 +103,7 @@ pub struct Smb2Header {
     pub flags: u32,
     pub next_command: u32,
     pub message_id: u64,
+    pub process_id: u32,
     pub tree_id: u32,
     pub session_id: u64,
     pub signature: [u8; 16],
@@ -115,6 +119,7 @@ impl Smb2Header {
             flags: 0,
             next_command: 0,
             message_id,
+            process_id: 0,
             tree_id: 0,
             session_id: 0,
             signature: [0; 16],
@@ -150,6 +155,7 @@ impl Smb2Header {
             flags: le_u32(bytes, 16),
             next_command: le_u32(bytes, 20),
             message_id: le_u64(bytes, 24),
+            process_id: le_u32(bytes, 32),
             tree_id: le_u32(bytes, 36),
             session_id: le_u64(bytes, 40),
             signature,
@@ -167,6 +173,7 @@ impl Smb2Header {
         put_le_u32(&mut bytes, 16, self.flags);
         put_le_u32(&mut bytes, 20, self.next_command);
         put_le_u64(&mut bytes, 24, self.message_id);
+        put_le_u32(&mut bytes, 32, self.process_id);
         put_le_u32(&mut bytes, 36, self.tree_id);
         put_le_u64(&mut bytes, 40, self.session_id);
         bytes[48..64].copy_from_slice(&self.signature);
@@ -175,6 +182,27 @@ impl Smb2Header {
 
     pub fn status(&self) -> SmbNtStatus {
         SmbNtStatus(self.status_or_channel_sequence)
+    }
+
+    /// Async identifier for responses carrying `SMB2_FLAGS_ASYNC_COMMAND`.
+    /// The identifier replaces the sync `process_id`/`tree_id` pair on the wire
+    /// (MS-SMB2 2.2.1); `session_id` keeps its offset.
+    pub fn async_id(&self) -> u64 {
+        (u64::from(self.tree_id) << 32) | u64::from(self.process_id)
+    }
+
+    /// Stores `async_id` into the sync `process_id`/`tree_id` wire slots.
+    pub fn set_async_id(&mut self, async_id: u64) {
+        self.process_id = async_id as u32;
+        self.tree_id = (async_id >> 32) as u32;
+    }
+
+    pub fn is_async(&self) -> bool {
+        self.flags & SMB2_FLAGS_ASYNC_COMMAND != 0
+    }
+
+    pub fn is_server_to_redir(&self) -> bool {
+        self.flags & SMB2_FLAGS_SERVER_TO_REDIR != 0
     }
 }
 

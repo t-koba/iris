@@ -32,6 +32,15 @@ pub enum SmbConnectionError {
     )]
     UnsignedResponse { command: Smb2Command, status: u32 },
 
+    #[error("SMB async response is malformed: {reason}")]
+    MalformedAsyncResponse { reason: &'static str },
+
+    #[error("SMB async id mismatch: expected 0x{expected:016x}, got 0x{actual:016x}")]
+    AsyncIdMismatch { expected: u64, actual: u64 },
+
+    #[error("SMB async responses are not supported for compound requests")]
+    AsyncCompoundNotSupported,
+
     #[error("SMB {command:?} returned unexpected status 0x{status:08x}")]
     UnexpectedStatus { command: Smb2Command, status: u32 },
 
