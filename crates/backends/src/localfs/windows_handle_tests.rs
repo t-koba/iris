@@ -168,7 +168,7 @@ fn volume_filesystem_name(handle: &File) -> io::Result<String> {
     prod::volume_filesystem_name(handle)
 }
 
-fn require_temp_volume_is_ntfs(temp: &tempfile::TempDir) {
+pub(super) fn require_temp_volume_is_ntfs(temp: &tempfile::TempDir) {
     let probe = pin(temp.path()).expect("open temp fixture for volume query");
     let name = volume_filesystem_name(&probe).expect("query temp fixture filesystem");
     println!("temp fixture filesystem: {name}");

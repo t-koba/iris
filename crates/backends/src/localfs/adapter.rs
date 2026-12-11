@@ -250,8 +250,9 @@ impl LocalFsAdapter {
             .to_string_lossy()
             .to_string();
         // Directory-entry key: path-encoded so each listed name is distinct.
-        // Listings carry no native identity; `pin_move_source` needs explicit
-        // context and mkdir targets never pin.
+        // Listings carry no native identity; `pin_move_source` captures the
+        // identity from the pinned handle at pin time and mkdir targets never
+        // pin.
         let stable_id = StableId(iris_platform_integration::staging::encode_path(path));
         Ok(ObjectRef {
             context: None,
@@ -381,8 +382,8 @@ impl LocalFsAdapter {
         // Directory-entry key: path-encoded so hardlinks and symlinks with
         // different names never collide. This name-only fast path never
         // acquires optional native identity; regular files stay typed and
-        // accessible with no context, and `pin_move_source` fails closed
-        // without explicit identity context.
+        // accessible with no context, and `pin_move_source` captures the
+        // native identity from the pinned handle at pin time.
         let stable_id = StableId(iris_platform_integration::staging::encode_path(&path));
         let is_symlink = file_type.is_symlink();
         Some(ListedEntry::NameOnly(EntryNameOnly {
@@ -985,13 +986,19 @@ impl BackendAdapter for LocalFsAdapter {
             .map_err(|e| BackendError::Internal(Box::new(e)))?;
         let root = self.root.clone();
         let relative = std::path::PathBuf::from(&source.display_path);
-        // The path key is the directory entry, never the file identity: read
-        // the expected native identity from the listing context and fail
-        // closed when it is absent.
-        let Some(expected) = native_file_id(source).cloned() else {
-            return Err(BackendError::Unsupported {
-                operation: "pin immutable move source without native file identity",
-            });
+        // The path key is the directory entry, never the file identity: use
+        // the native identity from the listing context as the optional
+        // expected identity when present, and capture the actual identity
+        // from the final no-follow handle at pin time when it is absent.
+        // A foreign nonempty context is never trusted as an identity.
+        let expected: Option<StableId> = match native_file_id(source).cloned() {
+            Some(id) => Some(id),
+            None if source.context.is_none() => None,
+            None => {
+                return Err(BackendError::Unsupported {
+                    operation: "pin immutable move source with foreign context",
+                });
+            }
         };
         let Some(expected_root) = self.pinned_root_id.clone() else {
             return Err(BackendError::Unsupported {
@@ -1015,22 +1022,24 @@ impl BackendAdapter for LocalFsAdapter {
         // completion after cancellation, and every acquired handle is closed by
         // Drop when the result is dropped.
         let expected_for_pin = expected.clone();
-        let (ancestors, chain, file_handle) = tokio::task::spawn_blocking(move || {
-            move_pin::windows::pin_ntfs_regular_file(
+        let (ancestors, chain, file_handle, actual) = tokio::task::spawn_blocking(move || {
+            move_pin::windows::pin_ntfs_regular_file_capture(
                 &root,
                 &relative,
-                &expected_for_pin,
+                expected_for_pin.as_ref(),
                 Some(&expected_root),
             )
         })
         .await
         .map_err(|e| BackendError::Internal(Box::new(e)))??;
         // Regular-file enforcement already happened on the handle inside
-        // `pin_ntfs_regular_file` (reparse and directory bits, component-wise
-        // final-path containment); no path-based re-check is done here.
+        // `pin_ntfs_regular_file_capture` (reparse and directory bits,
+        // component-wise final-path containment, optional expected-identity
+        // comparison); no path-based re-check is done here. The pin owns
+        // the handle-derived actual identity.
         let pin = move_pin::windows::create_pin(
             source.key.clone(),
-            expected.clone(),
+            actual,
             ancestors,
             chain,
             file_handle,
@@ -2469,8 +2478,8 @@ mod tests {
                 name.name
             );
             // Name-only fast path: no listing carries a native identity, not
-            // even regular files. `pin_move_source` fails closed without
-            // explicit context prepared by the pin caller.
+            // even regular files. `pin_move_source` captures the identity
+            // from the pinned handle at pin time.
             assert!(
                 native_file_id(&name.object_ref).is_none(),
                 "listed {} must leave native context absent",
@@ -2531,8 +2540,8 @@ mod tests {
         keys.dedup_by(|a, b| a.0 == b.0);
         assert_eq!(keys.len(), 4, "entry keys must distinguish every name");
         // Name-only fast path: hardlink aliases keep distinct entry keys and
-        // leave native context absent; the pin caller supplies the expected
-        // native identity explicitly instead of reading it from the listing.
+        // leave native context absent; the pin captures the native identity
+        // from the handle at pin time instead of reading it from the listing.
         for listed in [&regular, &hardlink] {
             assert!(!listed.is_symlink, "{} must not be a symlink", listed.name);
             assert!(
@@ -2611,25 +2620,45 @@ mod tests {
             parent_stable_id: None,
             display_path: "file".to_string(),
         };
-        // A ref without native context never reaches the platform pin: the
-        // path key alone cannot authorize a move source.
+        // A contextless path-key ref reaches the platform pin: the actual
+        // identity is captured from the final no-follow handle at pin time.
         let bare = ObjectRef {
             context: None,
             ..source.clone()
         };
+        #[cfg(not(windows))]
         assert!(
             matches!(
                 adapter.pin_move_source(&bare).await,
                 Err(BackendError::Unsupported {
-                    operation: "pin immutable move source without native file identity"
+                    operation: "pin immutable move source"
                 })
             ),
-            "pin without native context must fail closed"
+            "contextless pin must reach the platform pin"
+        );
+        #[cfg(windows)]
+        let _ = adapter.pin_move_source(&bare).await;
+        // A foreign nonempty context is never trusted as an identity.
+        let foreign_pin = ObjectRef {
+            context: Some(iris_core_domain::types::object::ObjectContext::new(
+                "not-a-pin".to_string(),
+            )),
+            ..source.clone()
+        };
+        assert!(
+            matches!(
+                adapter.pin_move_source(&foreign_pin).await,
+                Err(BackendError::Unsupported {
+                    operation: "pin immutable move source with foreign context"
+                })
+            ),
+            "pin with foreign context must fail closed"
         );
         // A shared native ID is insufficient when the ObjectKey names a
         // different directory entry: bind the path-key to the displayed path.
         // The hardlink listing fixture keeps distinct entry keys with native
-        // context absent; the pin caller supplies the identity explicitly.
+        // context absent; the pin captures the identity from the handle and
+        // still binds it to the requested path.
         let mismatched_entry = ObjectRef {
             display_path: "alias".to_string(),
             ..source.clone()
@@ -2666,5 +2695,91 @@ mod tests {
         assert!(adapter.stat(&unbound).await.is_ok());
         assert!(adapter.delete_pinned_move_source(&unbound).await.is_err());
         assert!(adapter.release_move_source_pin(&unbound).await.is_err());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn move_source_pin_captures_contextless_identity_through_lifecycle() {
+        use crate::localfs::move_pin::{local_move_pin, native_file_context, native_file_id};
+        use iris_core_domain::backend_adapter::BackendAdapter;
+        use tokio::io::AsyncReadExt;
+        let temp = TempDir::new().unwrap();
+        crate::localfs::windows_handle_tests::require_temp_volume_is_ntfs(&temp);
+        let contents: &[u8] = b"captured-payload";
+        std::fs::write(temp.path().join("file"), contents).unwrap();
+        let expected_native = get_stable_id(&temp.path().join("file")).unwrap();
+        let id = BackendId("pin-capture-lifecycle".into());
+        let adapter = LocalFsAdapter::new(temp.path().into(), id.clone());
+        // Capabilities stay disabled even though pinning works.
+        assert!(!adapter.capabilities().can_pin_move_source);
+        assert!(!adapter.capabilities().can_conditional_trash);
+        // Use the actual name-only listing ref: no native identity is present.
+        let page = adapter
+            .list_names(&root_ref(&id), None)
+            .await
+            .expect("list source");
+        let bare = page
+            .entries
+            .iter()
+            .find(|entry| entry.name().name == "file")
+            .expect("listed source")
+            .name()
+            .object_ref
+            .clone();
+        assert!(native_file_id(&bare).is_none());
+        let pinned = adapter
+            .pin_move_source(&bare)
+            .await
+            .expect("contextless pin must capture the handle identity");
+        // The pin owns the handle-derived actual identity.
+        let pin = local_move_pin(&pinned).expect("pinned context");
+        assert_eq!(pin.stable_id, expected_native);
+        assert_eq!(
+            adapter
+                .get_stable_id(&pinned)
+                .await
+                .expect("pinned stable id"),
+            expected_native
+        );
+        // An explicit expected identity still compares: a mismatch fails.
+        let bogus = ObjectRef {
+            context: Some(native_file_context(StableId(format!(
+                "wrong:{}",
+                expected_native.0
+            )))),
+            ..bare.clone()
+        };
+        assert!(
+            adapter.pin_move_source(&bogus).await.is_err(),
+            "mismatched expected identity must fail closed"
+        );
+        // Stat and reads are served from the pinned handle.
+        let metadata = adapter.stat(&pinned).await.expect("stat pinned");
+        assert_eq!(metadata.size, Some(contents.len() as u64));
+        let mut full = adapter.read(&pinned, None).await.expect("read pinned");
+        let mut bytes = Vec::new();
+        full.stream
+            .read_to_end(&mut bytes)
+            .await
+            .expect("read pinned bytes");
+        assert_eq!(bytes.as_slice(), contents);
+        // Delete removes only the pinned link by handle.
+        adapter
+            .delete_pinned_move_source(&pinned)
+            .await
+            .expect("delete pinned");
+        assert!(
+            std::fs::symlink_metadata(temp.path().join("file")).is_err(),
+            "pinned delete must remove the file"
+        );
+        // Release closes the retained handles while the ref stays alive.
+        adapter
+            .release_move_source_pin(&pinned)
+            .await
+            .expect("release pinned");
+        assert!(
+            pin.is_fully_released(),
+            "release must close file, chain and ancestors"
+        );
     }
 }

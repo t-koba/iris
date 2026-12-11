@@ -15,7 +15,8 @@
 //! already-retained parent. Each level is validated by handle (plain
 //! directory, NTFS, same volume, final-path exact match for its prefix; the
 //! root additionally matches the trusted identity captured at adapter
-//! construction, the file additionally matches the listed native identity and
+//! construction, the file identity is captured from the final no-follow handle
+//! (and must match the optional expected identity when one is supplied) and
 //! the requested relative name). Holding every ancestor blocks its own
 //! rename/removal for the pin lifecycle only, so a parent-path replacement
 //! cannot divert a descendant open to a same-text path under a different root
@@ -210,13 +211,15 @@ pub fn local_move_pin(object: &ObjectRef) -> Option<&Arc<LocalMoveSourcePin>> {
     object.context.as_ref()?.downcast_ref()
 }
 
-/// Native file identity for a listed LocalFS regular-file entry.
+/// Native file identity for a LocalFS regular-file entry.
 ///
 /// The entry's `ObjectKey.stable_id` is always the path-encoded directory
 /// entry (one key per name, so hardlinks and symlinks never collide). The
 /// native `dev:ino` / `volume:file_index` identity lives here, in a redacted
-/// `ObjectContext`, and only `pin_move_source` reads it as its expected
-/// identity.
+/// `ObjectContext`, and `pin_move_source` uses it as its optional expected
+/// identity when present. Refs without native context are still pinnable:
+/// the Move pin captures the identity from the final no-follow handle and
+/// compares it when an expected identity was supplied.
 #[derive(Clone)]
 pub struct LocalNativeFileId(StableId);
 
@@ -236,13 +239,16 @@ impl std::fmt::Debug for LocalNativeFileId {
     }
 }
 
-/// Attach a listed regular file's native identity to its entry context.
+/// Attach an optional pre-captured native identity to a LocalFS ref for
+/// comparison against the final handle at pin time.
 pub fn native_file_context(id: StableId) -> ObjectContext {
     ObjectContext::new(LocalNativeFileId::new(id))
 }
 
-/// Expected native identity for `pin_move_source`, or `None` when the ref was
-/// not built by a listing (UI L0 refs, ad-hoc paths). Pin fails closed.
+/// Expected native identity for `pin_move_source`, or `None` when the ref
+/// carries no native context (name-only listings, UI L0 refs, ad-hoc paths).
+/// Contextless refs are pinned via pin-time capture: the identity is read
+/// from the retained file handle and returned as the pin's actual identity.
 pub fn native_file_id(object: &ObjectRef) -> Option<&StableId> {
     object
         .context
@@ -849,34 +855,50 @@ pub mod windows {
         BackendError::Internal(Box::new(error))
     }
 
-    /// Component-wise open-then-validate NTFS regular-file pin with retained
-    /// ancestry.
+    /// Retained-ancestry NTFS regular-file pin with pin-time identity capture.
     ///
-    /// Every ancestor from the volume/drive root down to the configured
-    /// roots parent is opened top-down, validated by handle (plain directory,
-    /// NTFS, same volume, final-path exact match for its volume-relative
-    /// prefix) and retained. The configured root is then opened under the
-    /// already-retained parent, validated (plain directory, NTFS, same volume,
-    /// final-path containment, required expected root identity) and retained;
-    /// intermediates and the file follow under the retained root as before.
-    /// Retaining every ancestor blocks its own rename/removal for the pin
-    /// lifecycle only, so a parent-path replacement cannot divert a descendant
-    /// open to a same-text path under a different root object: each descendant
-    /// open resolves under an already-retained parent and is checked against
-    /// the live retained root. Ancestors are never held for the adapter
-    /// lifetime. Any failure closes what was opened.
+    /// Ancestors are opened top-down and retained after handle validation;
+    /// the configured root must match its trusted identity. Descendants are
+    /// opened under retained parents and checked against the live root. The
+    /// final no-follow regular-file handle provides the `StableId`; if an
+    /// expected identity is supplied, it must match, and when absent the
+    /// captured ID becomes the pin identity. Returns
+    /// `(ancestors, chain, file, actual)`. Any failure closes all opened
+    /// handles. Use [`pin_ntfs_regular_file_capture_with_seam`] to exercise the
+    /// retained-ancestry race seam in synthetic tests.
+    pub fn pin_ntfs_regular_file_capture(
+        root: &Path,
+        relative: &Path,
+        expected_stable_id: Option<&StableId>,
+        expected_root_id: Option<&StableId>,
+    ) -> Result<(Vec<File>, Vec<File>, File, StableId), BackendError> {
+        pin_ntfs_regular_file_capture_with_seam(
+            root,
+            relative,
+            expected_stable_id,
+            expected_root_id,
+            None,
+        )
+    }
+
+    /// Strict NTFS regular-file pin requiring an expected identity.
     ///
-    /// Returns `(ancestors, chain, file)` where `ancestors` holds the
-    /// volume-root-to-parent handles and `chain` holds root + intermediates.
-    /// Use [`pin_ntfs_regular_file_with_seam`] to run a deterministic test
-    /// hook after the root is retained but before descendants open.
+    /// Wrapper over [`pin_ntfs_regular_file_capture`] that discards the
+    /// captured identity after the comparison; kept so existing Windows
+    /// tests stay explicit about the expected identity.
     pub fn pin_ntfs_regular_file(
         root: &Path,
         relative: &Path,
         expected_stable_id: &StableId,
         expected_root_id: Option<&StableId>,
     ) -> Result<(Vec<File>, Vec<File>, File), BackendError> {
-        pin_ntfs_regular_file_with_seam(root, relative, expected_stable_id, expected_root_id, None)
+        let (ancestors, chain, file, _) = pin_ntfs_regular_file_capture(
+            root,
+            relative,
+            Some(expected_stable_id),
+            expected_root_id,
+        )?;
+        Ok((ancestors, chain, file))
     }
     /// Ancestor chain for a configured root, top-down from the volume/drive
     /// root to the root itself inclusive. Built from `Path::ancestors` so the
@@ -903,12 +925,11 @@ pub mod windows {
         chain.reverse();
         Ok(chain)
     }
-    /// Retained-ancestry pin with a deterministic test seam. `seam`, when
-    /// present, runs synchronously after ancestors + root are retained but
-    /// before any descendant opens, while ancestor share reservations are
-    /// held. Production passes `None`; synthetic ancestor-rename tests pass a
-    /// closure that attempts the parent rename/replacement and asserts it is
-    /// denied, proving the vulnerable window is closed deterministically.
+    /// Strict NTFS regular-file pin with a deterministic test seam.
+    ///
+    /// Wrapper over [`pin_ntfs_regular_file_capture_with_seam`] that
+    /// requires an expected identity and discards the captured identity
+    /// after the comparison.
     pub fn pin_ntfs_regular_file_with_seam(
         root: &Path,
         relative: &Path,
@@ -916,6 +937,28 @@ pub mod windows {
         expected_root_id: Option<&StableId>,
         seam: Option<&dyn Fn()>,
     ) -> Result<(Vec<File>, Vec<File>, File), BackendError> {
+        let (ancestors, chain, file, _) = pin_ntfs_regular_file_capture_with_seam(
+            root,
+            relative,
+            Some(expected_stable_id),
+            expected_root_id,
+            seam,
+        )?;
+        Ok((ancestors, chain, file))
+    }
+
+    /// Test seam for the retained-ancestry pin. `seam`, when present, runs
+    /// synchronously after ancestors + root are retained but before any
+    /// descendant opens, while ancestor share reservations are held.
+    /// Production uses `None`; synthetic ancestor-rename tests attempt the
+    /// parent rename/replacement and prove the vulnerable window is closed.
+    fn pin_ntfs_regular_file_capture_with_seam(
+        root: &Path,
+        relative: &Path,
+        expected_stable_id: Option<&StableId>,
+        expected_root_id: Option<&StableId>,
+        seam: Option<&dyn Fn()>,
+    ) -> Result<(Vec<File>, Vec<File>, File, StableId), BackendError> {
         validate_relative_components(relative).map_err(map_pin_error)?;
         let expected_root = expected_root_id.ok_or_else(|| {
             map_pin_error(io::Error::new(
@@ -1139,7 +1182,7 @@ pub mod windows {
                 return Err(map_pin_error(error));
             }
         };
-        let validated = (|| -> io::Result<()> {
+        let validated = (|| -> io::Result<String> {
             require_plain_regular_file(&file_handle)?;
             require_ntfs_volume(&file_handle)?;
             let id = stable_id_string(&file_handle)?;
@@ -1150,12 +1193,14 @@ pub mod windows {
                 ));
             }
             require_single_link(file_link_count(&file_handle)?)?;
-            let actual = id;
-            if actual != expected_stable_id.0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "move source identity changed",
-                ));
+            let actual = StableId(id.clone());
+            if let Some(expected) = expected_stable_id {
+                if actual.0 != expected.0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "move source identity changed",
+                    ));
+                }
             }
             let file_final = final_path_by_handle(&file_handle)?;
             let Some(remainder) = super::final_path_remainder(&root_final, &file_final) else {
@@ -1185,13 +1230,16 @@ pub mod windows {
                     "move source is not under its retained parent",
                 ));
             }
-            Ok(())
+            Ok(id)
         })();
-        if let Err(error) = validated {
-            drop(file_handle);
-            return Err(map_pin_error(error));
-        }
-        Ok((ancestors, chain, file_handle))
+        let actual_id = match validated {
+            Ok(id) => StableId(id),
+            Err(error) => {
+                drop(file_handle);
+                return Err(map_pin_error(error));
+            }
+        };
+        Ok((ancestors, chain, file_handle, actual_id))
     }
     pub fn create_pin(
         key: ObjectKey,
@@ -1293,6 +1341,17 @@ pub mod windows {
         _expected_root_id: Option<&StableId>,
         _seam: Option<&dyn Fn()>,
     ) -> Result<(Vec<File>, Vec<File>, File), BackendError> {
+        Err(BackendError::Unsupported {
+            operation: "pin immutable move source",
+        })
+    }
+
+    pub fn pin_ntfs_regular_file_capture(
+        _root: &Path,
+        _relative: &Path,
+        _expected_stable_id: Option<&StableId>,
+        _expected_root_id: Option<&StableId>,
+    ) -> Result<(Vec<File>, Vec<File>, File, StableId), BackendError> {
         Err(BackendError::Unsupported {
             operation: "pin immutable move source",
         })
