@@ -1247,9 +1247,14 @@ impl RangeWriteSession for LocalRangeWrite {
     }
 }
 
-/// Staged writes own an exclusively created sibling directory and install complete data at once.
-/// Streamed regular-file overwrites use staging; copy and symlink overwrite paths retain their
-/// direct-write behavior. Drop removes owned staging on errors and cancelled futures.
+/// Staged writes own an exclusively created sibling directory and commit only after the stream completes.
+/// Streamed regular-file overwrites stage; copy and existing-symlink overwrite paths remain direct.
+/// Drop removes owned staging on errors and cancelled futures.
+///
+/// Existing regular files are updated in place so their mode, ACLs, xattrs and
+/// other file-object metadata survive; absent destinations use an atomic no-replace
+/// install. A concurrent regular-file creator is updated in place, while links and
+/// non-regular entries fail closed. On Unix the staging directory has mode 0o700.
 struct WriteDestination {
     path: PathBuf,
     staging_dir: Option<PathBuf>,
@@ -1320,7 +1325,11 @@ impl WriteDestination {
 
     fn install(self, dst: &Path, resolution: &ConflictResolution) -> Result<(), BackendError> {
         if self.staging_dir.is_some() {
-            install_with_conflict(&self.path, dst, resolution)?;
+            if matches!(resolution, ConflictResolution::Overwrite) {
+                commit_staged_overwrite(&self.path, dst)?;
+            } else {
+                install_with_conflict(&self.path, dst, resolution)?;
+            }
         }
         Ok(())
     }
@@ -1333,6 +1342,105 @@ impl Drop for WriteDestination {
             let _ = std::fs::remove_dir(dir);
         }
     }
+}
+
+/// Commit an overwrite after the stream completes without replacing regular-file metadata.
+/// Existing files are updated in place; absent destinations use no-replace. If a
+/// concurrent regular-file creator wins, update that file in place; links and
+/// non-regular entries are rejected. The final in-place write is not atomic, but
+/// cancellation during streaming leaves the existing destination untouched.
+fn commit_staged_overwrite(src: &Path, dst: &Path) -> Result<(), BackendError> {
+    match std::fs::symlink_metadata(dst) {
+        Ok(_) => copy_staged_into_place(src, dst),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match rename_no_replace(src, dst) {
+                Ok(()) => Ok(()),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AlreadyExists || is_occupied(dst) =>
+                {
+                    // Never replace a racer with the stage file's inherited metadata.
+                    copy_staged_into_place(src, dst)
+                }
+                Err(error) => Err(BackendError::Internal(Box::new(error))),
+            }
+        }
+        Err(error) => Err(BackendError::Internal(Box::new(error))),
+    }
+}
+
+/// Copy staged bytes into the existing destination file object.
+///
+/// Open the existing destination without following a newly substituted link,
+/// validate the opened handle as a regular file, and only then truncate and copy.
+/// Staging keeps the target file's mode, ACLs, xattrs and other security
+/// metadata attached to its file object; it does not make the final in-place
+/// commit atomic, so an I/O error during commit can leave partial new contents.
+fn copy_staged_into_place(src: &Path, dst: &Path) -> Result<(), BackendError> {
+    let mut staged = std::fs::File::open(src).map_err(|e| BackendError::Internal(Box::new(e)))?;
+    let mut target =
+        open_destination_nofollow(dst).map_err(|e| BackendError::Internal(Box::new(e)))?;
+    let metadata = target
+        .metadata()
+        .map_err(|e| BackendError::Internal(Box::new(e)))?;
+    #[cfg(windows)]
+    let is_regular = {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    };
+    #[cfg(not(windows))]
+    let is_regular = metadata.is_file();
+    if !is_regular {
+        return Err(BackendError::Internal(Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "staged overwrite destination is not a regular file: {}",
+                dst.display()
+            ),
+        ))));
+    }
+    target
+        .set_len(0)
+        .map_err(|e| BackendError::Internal(Box::new(e)))?;
+    std::io::copy(&mut staged, &mut target).map_err(|e| BackendError::Internal(Box::new(e)))?;
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_destination_nofollow(dst: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(target_os = "linux")]
+    const NOFOLLOW: i32 = 0o400000;
+    #[cfg(target_os = "macos")]
+    const NOFOLLOW: i32 = 0x100;
+    #[cfg(target_os = "linux")]
+    const NONBLOCK: i32 = 0o4000;
+    #[cfg(target_os = "macos")]
+    const NONBLOCK: i32 = 0x0004;
+    // O_NONBLOCK prevents an adversarial FIFO replacement from hanging this
+    // synchronous commit; it has no effect on regular-file I/O.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(NOFOLLOW | NONBLOCK)
+        .open(dst)
+}
+
+#[cfg(windows)]
+fn open_destination_nofollow(dst: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dst)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn open_destination_nofollow(_dst: &Path) -> std::io::Result<std::fs::File> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "staged overwrite safety is unavailable on this platform",
+    ))
 }
 
 fn install_with_conflict(
@@ -2403,6 +2511,9 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_overwrite_preserves_existing_destination() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+
         struct PartialThenWaitingReader {
             started: std::sync::Arc<tokio::sync::Notify>,
             emitted_partial: bool,
@@ -2433,6 +2544,9 @@ mod tests {
         let destination = file_ref(&backend_id, "dst.txt");
         let destination_path = temp.path().join("dst.txt");
         std::fs::write(&destination_path, b"original bytes").expect("existing destination");
+        #[cfg(unix)]
+        std::fs::set_permissions(&destination_path, std::fs::Permissions::from_mode(0o600))
+            .expect("restrictive mode");
         let started = std::sync::Arc::new(tokio::sync::Notify::new());
         let reader = PartialThenWaitingReader {
             started: std::sync::Arc::clone(&started),
@@ -2469,12 +2583,305 @@ mod tests {
             b"original bytes",
             "cancelling an overwrite must preserve existing destination contents"
         );
+        #[cfg(unix)]
+        assert_eq!(
+            std::fs::metadata(&destination_path)
+                .expect("metadata after cancel")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "cancelling an overwrite must preserve restrictive mode"
+        );
         assert_eq!(
             std::fs::read_dir(temp.path())
                 .expect("list after cancel")
                 .count(),
             1,
             "cancelling an overwrite must remove its staging directory"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_overwrite_preserves_restrictive_mode_under_normal_umask() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let temp = TempDir::new().expect("tempdir");
+        let backend_id = BackendId("overwrite-mode-0600-test".into());
+        let adapter = LocalFsAdapter::new(temp.path().into(), backend_id.clone());
+        let destination = file_ref(&backend_id, "dst.txt");
+        let destination_path = temp.path().join("dst.txt");
+        std::fs::write(&destination_path, b"original bytes").expect("existing destination");
+        std::fs::set_permissions(&destination_path, std::fs::Permissions::from_mode(0o600))
+            .expect("restrictive mode");
+        let before_ino = std::fs::metadata(&destination_path)
+            .expect("metadata")
+            .ino();
+        adapter
+            .write_from_reader(
+                &destination,
+                Box::pin(std::io::Cursor::new(b"replacement bytes")),
+                Some(17),
+                ConflictResolution::Overwrite,
+            )
+            .await
+            .expect("staged overwrite");
+        assert_eq!(
+            std::fs::read(&destination_path).expect("contents"),
+            b"replacement bytes"
+        );
+        let metadata = std::fs::metadata(&destination_path).expect("metadata");
+        assert_eq!(
+            metadata.permissions().mode() & 0o777,
+            0o600,
+            "staged overwrite must not broaden a 0600 destination to the staged umask mode"
+        );
+        assert_eq!(
+            metadata.ino(),
+            before_ino,
+            "in-place commit must reuse the existing file object (preserves ACLs/xattrs)"
+        );
+        assert_eq!(
+            std::fs::read_dir(temp.path()).expect("list").count(),
+            1,
+            "successful overwrite must remove its staging directory"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn staged_overwrite_preserves_windows_file_identity() {
+        let temp = TempDir::new().expect("tempdir");
+        let backend_id = BackendId("overwrite-windows-identity-test".into());
+        let adapter = LocalFsAdapter::new(temp.path().into(), backend_id.clone());
+        let destination = file_ref(&backend_id, "dst.txt");
+        let destination_path = temp.path().join("dst.txt");
+        std::fs::write(&destination_path, b"original bytes").expect("existing destination");
+        let before = get_stable_id(&destination_path).expect("initial file identity");
+        adapter
+            .write_from_reader(
+                &destination,
+                Box::pin(std::io::Cursor::new(b"replacement bytes")),
+                Some(17),
+                ConflictResolution::Overwrite,
+            )
+            .await
+            .expect("staged overwrite");
+        assert_eq!(
+            get_stable_id(&destination_path).expect("final file identity"),
+            before,
+            "in-place commit must retain the original NTFS file object and its DACL"
+        );
+        assert_eq!(
+            std::fs::read(&destination_path).expect("contents"),
+            b"replacement bytes"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_overwrite_preserves_executable_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempDir::new().expect("tempdir");
+        let backend_id = BackendId("overwrite-exec-test".into());
+        let adapter = LocalFsAdapter::new(temp.path().into(), backend_id.clone());
+        let destination = file_ref(&backend_id, "run.sh");
+        let destination_path = temp.path().join("run.sh");
+        std::fs::write(&destination_path, b"#!/bin/sh\necho old\n").expect("existing");
+        std::fs::set_permissions(&destination_path, std::fs::Permissions::from_mode(0o755))
+            .expect("executable mode");
+        adapter
+            .write_from_reader(
+                &destination,
+                Box::pin(std::io::Cursor::new(b"#!/bin/sh\necho new\n")),
+                None,
+                ConflictResolution::Overwrite,
+            )
+            .await
+            .expect("staged overwrite");
+        let metadata = std::fs::metadata(&destination_path).expect("metadata");
+        assert_eq!(
+            metadata.permissions().mode() & 0o777,
+            0o755,
+            "staged overwrite must preserve executable bits"
+        );
+        assert!(std::fs::read(&destination_path)
+            .expect("contents")
+            .starts_with(b"#!/bin/sh\necho new"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_overwrite_absent_racer_keeps_racer_metadata() {
+        use std::os::unix::fs::PermissionsExt;
+        struct CreatingReader {
+            destination: PathBuf,
+            read: bool,
+        }
+        impl AsyncRead for CreatingReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                buffer: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                if !self.read {
+                    // Concurrent creator wins between selection (absent) and commit.
+                    std::fs::write(&self.destination, b"racer bytes").expect("racer");
+                    std::fs::set_permissions(
+                        &self.destination,
+                        std::fs::Permissions::from_mode(0o600),
+                    )
+                    .expect("racer mode");
+                    buffer.put_slice(b"ours");
+                    self.read = true;
+                }
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        let temp = TempDir::new().expect("tempdir");
+        let backend_id = BackendId("overwrite-absent-racer-test".into());
+        let adapter = LocalFsAdapter::new(temp.path().into(), backend_id.clone());
+        let dst = file_ref(&backend_id, "dst.txt");
+        let destination_path = temp.path().join("dst.txt");
+        assert!(!destination_path.exists());
+        let reader = CreatingReader {
+            destination: destination_path.clone(),
+            read: false,
+        };
+        adapter
+            .write_from_reader(
+                &dst,
+                Box::pin(reader),
+                Some(4),
+                ConflictResolution::Overwrite,
+            )
+            .await
+            .expect("overwrite commits in place over the racer");
+        assert_eq!(
+            std::fs::read(&destination_path).expect("contents"),
+            b"ours",
+            "overwrite bytes still win, but metadata must not"
+        );
+        assert_eq!(
+            std::fs::metadata(&destination_path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "must not clobber the concurrently created file with staged umask metadata"
+        );
+        assert_eq!(
+            std::fs::read_dir(temp.path()).expect("list").count(),
+            1,
+            "commit must remove its staging directory"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_overwrite_refuses_symlink_swap_and_cleans_staging() {
+        let temp = TempDir::new().expect("tempdir");
+        let backend_id = BackendId("overwrite-symlink-race-test".into());
+        let adapter = LocalFsAdapter::new(temp.path().into(), backend_id.clone());
+        let destination = file_ref(&backend_id, "dst.txt");
+        let destination_path = temp.path().join("dst.txt");
+        let target_path = temp.path().join("target.txt");
+        std::fs::write(&destination_path, b"original bytes").expect("destination");
+        std::fs::write(&target_path, b"target bytes").expect("target");
+        // Stage through the adapter selection path, then swap the destination for
+        // a symlink before commit to simulate a replacement race.
+        let target = WriteDestination::new_staged(&destination_path).expect("stage");
+        std::fs::write(target.path(), b"replacement bytes").expect("staged bytes");
+        std::fs::remove_file(&destination_path).expect("remove for swap");
+        std::os::unix::fs::symlink("target.txt", &destination_path).expect("swap to link");
+        let install_path = destination_path.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            target.install(&install_path, &ConflictResolution::Overwrite)
+        })
+        .await
+        .expect("worker")
+        .map(|_| ());
+        // The adapter-level streamed path keeps following a symlink that already
+        // exists at selection time; this test covers the opposite race where a
+        // regular file (or absent entry) selected for staging becomes a link.
+        let _ = (adapter, destination);
+        assert!(
+            result.is_err(),
+            "staged commit over a swapped-in symlink must fail closed"
+        );
+        assert!(
+            std::fs::symlink_metadata(&destination_path)
+                .expect("link")
+                .file_type()
+                .is_symlink(),
+            "failed commit must leave the swapped link in place"
+        );
+        assert_eq!(
+            std::fs::read(&target_path).expect("target"),
+            b"target bytes",
+            "failed commit must not follow the link into its target"
+        );
+        assert_eq!(
+            std::fs::read_dir(temp.path()).expect("list").count(),
+            2,
+            "failed commit must clean staging but keep link and target"
+        );
+    }
+
+    #[tokio::test]
+    async fn staged_overwrite_absent_installs_and_cleans_staging() {
+        let temp = TempDir::new().expect("tempdir");
+        let backend_id = BackendId("overwrite-absent-test".into());
+        let adapter = LocalFsAdapter::new(temp.path().into(), backend_id.clone());
+        let dst = file_ref(&backend_id, "new.txt");
+        let destination_path = temp.path().join("new.txt");
+        assert!(!destination_path.exists());
+        adapter
+            .write_from_reader(
+                &dst,
+                Box::pin(std::io::Cursor::new(b"fresh bytes")),
+                Some(11),
+                ConflictResolution::Overwrite,
+            )
+            .await
+            .expect("create absent destination");
+        assert_eq!(
+            std::fs::read(&destination_path).expect("contents"),
+            b"fresh bytes"
+        );
+        assert_eq!(
+            std::fs::read_dir(temp.path()).expect("list").count(),
+            1,
+            "absent install must remove its staging directory"
+        );
+    }
+
+    #[tokio::test]
+    async fn staged_overwrite_refuses_directory_swap_and_cleans_staging() {
+        let temp = TempDir::new().expect("tempdir");
+        let destination_path = temp.path().join("dst.txt");
+        std::fs::write(&destination_path, b"staged-bytes-source").expect("seed");
+        let target = WriteDestination::new_staged(&destination_path).expect("stage");
+        std::fs::write(target.path(), b"replacement bytes").expect("staged bytes");
+        std::fs::remove_file(&destination_path).expect("remove for swap");
+        std::fs::create_dir(&destination_path).expect("swap to directory");
+        let result = target.install(&destination_path, &ConflictResolution::Overwrite);
+        assert!(
+            result.is_err(),
+            "staged commit over a directory must fail closed"
+        );
+        assert!(
+            std::fs::symlink_metadata(&destination_path)
+                .expect("dir")
+                .file_type()
+                .is_dir(),
+            "failed commit must leave the directory in place"
+        );
+        assert_eq!(
+            std::fs::read_dir(temp.path()).expect("list").count(),
+            1,
+            "failed commit must clean its staging directory"
         );
     }
 
