@@ -178,6 +178,23 @@ pub(super) fn require_temp_volume_is_ntfs(temp: &tempfile::TempDir) {
     );
 }
 
+fn create_junction(temp: &tempfile::TempDir, link: &str, target: &str) -> io::Result<()> {
+    // `link` and `target` are fixed fixture names, not caller paths; setting
+    // the working directory avoids interpolating the temp path into cmd.exe.
+    let output = std::process::Command::new("cmd.exe")
+        .current_dir(temp.path())
+        .args(["/d", "/c", "mklink", "/J", link, target])
+        .output()?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "synthetic junction creation failed with status {}",
+            output.status
+        )))
+    }
+}
+
 fn pin_directory_chain(root: &Path, relative: &Path) -> io::Result<Vec<File>> {
     // Synthetic directory chain that mirrors the production component-wise
     // pin: each component is opened with production `pin_file` and validated
@@ -1116,6 +1133,102 @@ fn production_pin_validates_retained_root_identity() {
     fs::rename(root.join("file"), root.join("file2")).unwrap();
     fs::rename(root.join("file2"), root.join("file")).unwrap();
     assert_eq!(fs::read(root.join("file")).unwrap(), b"original");
+}
+
+#[test]
+fn production_pin_uses_physical_ancestry_below_junction_and_rejects_retargeted_root() {
+    use iris_core_domain::types::object::StableId;
+
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let physical_parent = temp.path().join("physical");
+    let replacement_parent = temp.path().join("replacement");
+    let physical_root = physical_parent.join("real-root");
+    let replacement_root = replacement_parent.join("real-root");
+    fs::create_dir_all(&physical_root).unwrap();
+    fs::create_dir_all(&replacement_root).unwrap();
+    fs::write(physical_root.join("source.bin"), b"original source").unwrap();
+    fs::write(replacement_root.join("source.bin"), b"replacement source").unwrap();
+
+    create_junction(&temp, "root-alias", "physical").expect("create synthetic NTFS junction");
+    let configured_root = temp.path().join("root-alias").join("real-root");
+
+    // Capture the adapter's setup identities and the expected physical parent
+    // before pinning through the lexical junction path.
+    let file_probe = pin(&physical_root.join("source.bin")).unwrap();
+    let expected_file = StableId(prod::stable_id_string(&file_probe).unwrap());
+    drop(file_probe);
+    let root_probe = pin(&physical_root).unwrap();
+    let trusted_root = StableId(prod::stable_id_string(&root_probe).unwrap());
+    let physical_root_final = prod::final_path_by_handle(&root_probe).unwrap();
+    drop(root_probe);
+    let parent_probe = pin(&physical_parent).unwrap();
+    let physical_parent_final = prod::final_path_by_handle(&parent_probe).unwrap();
+    drop(parent_probe);
+
+    let (ancestors, chain, file_pin) = prod::pin_ntfs_regular_file(
+        &configured_root,
+        Path::new("source.bin"),
+        &expected_file,
+        Some(&trusted_root),
+    )
+    .expect("production pin should follow a junction only to the validated root");
+    assert_eq!(prod::stable_id_string(&file_pin).unwrap(), expected_file.0);
+    let retained_root = chain.first().expect("retained root handle");
+    assert_eq!(
+        prod::stable_id_string(retained_root).unwrap(),
+        trusted_root.0
+    );
+    assert!(
+        prod::final_path_by_handle(retained_root)
+            .unwrap()
+            .eq_ignore_ascii_case(&physical_root_final),
+        "retained root handle should be the physical configured root"
+    );
+    let retained_parent = ancestors.last().expect("retained physical parent");
+    assert!(
+        prod::final_path_by_handle(retained_parent)
+            .unwrap()
+            .eq_ignore_ascii_case(&physical_parent_final),
+        "retained ancestry should follow the physical root, not the junction path"
+    );
+    let mut bytes = Vec::new();
+    (&file_pin).read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"original source");
+    drop(file_pin);
+    drop(chain);
+    drop(ancestors);
+
+    // Retarget the same configured lexical root to a different directory.
+    // The old trusted root identity must fail before the replacement file is
+    // accepted, and the failed probe must leave the junction removable.
+    let replacement_probe = pin(&replacement_root).unwrap();
+    let replacement_id = StableId(prod::stable_id_string(&replacement_probe).unwrap());
+    drop(replacement_probe);
+    assert_ne!(replacement_id, trusted_root);
+    let junction = temp.path().join("root-alias");
+    fs::remove_dir(&junction).unwrap();
+    create_junction(&temp, "root-alias", "replacement").expect("retarget synthetic NTFS junction");
+    let error = prod::pin_ntfs_regular_file(
+        &configured_root,
+        Path::new("source.bin"),
+        &expected_file,
+        Some(&trusted_root),
+    )
+    .expect_err("retargeted root identity must be rejected");
+    let iris_core_domain::types::error::BackendError::Internal(source) = error else {
+        panic!("changed root identity must be an internal validation error");
+    };
+    assert_eq!(source.to_string(), "move source root identity changed");
+    fs::remove_dir(&junction).expect("failed pin should not retain the junction");
+    assert_eq!(
+        fs::read(physical_root.join("source.bin")).unwrap(),
+        b"original source"
+    );
+    assert_eq!(
+        fs::read(replacement_root.join("source.bin")).unwrap(),
+        b"replacement source"
+    );
 }
 
 #[test]
