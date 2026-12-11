@@ -1,27 +1,24 @@
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::mem::size_of;
 use std::os::windows::{
-    fs::{symlink_dir, OpenOptionsExt},
+    fs::symlink_dir,
     io::{AsHandle, AsRawHandle},
 };
 use std::path::{Component, Path};
 use std::ptr;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED,
-    ERROR_PRIVILEGE_NOT_HELD, ERROR_SHARING_VIOLATION, GENERIC_READ,
+    ERROR_PRIVILEGE_NOT_HELD, ERROR_SHARING_VIOLATION,
 };
 
 use windows_sys::Win32::Storage::FileSystem::{
-    FileAttributeTagInfo, FileDispositionInfo, FileDispositionInfoEx, FileStandardInfo,
-    GetFileInformationByHandleEx, GetVolumeInformationByHandleW, SetFileInformationByHandle,
-    DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
-    FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
-    FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_INFO_BY_HANDLE_CLASS, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_STANDARD_INFO,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+    FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
+
+use super::move_pin::windows as prod;
+use super::move_pin::{is_ntfs_filesystem_name, validate_relative_components};
 
 const PAGE_READWRITE: u32 = 0x04;
 const FILE_MAP_WRITE: u32 = 0x0002;
@@ -129,157 +126,67 @@ impl Drop for WritableMapping {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Test wrappers over the production move-pin operations. Every handle probe
+// below exercises the same production code as `LocalFsAdapter::pin_move_source`
+// (open, attribute, volume, disposition), not a parallel test-only copy.
+// ---------------------------------------------------------------------------
+
 fn pin(path: &Path) -> io::Result<File> {
-    open_for_disposition(path, FILE_SHARE_READ)
+    prod::pin_file(path)
 }
 
 fn open_for_disposition(path: &Path, sharing: FILE_SHARE_MODE) -> io::Result<File> {
-    OpenOptions::new()
-        .access_mode(GENERIC_READ | DELETE)
-        .share_mode(sharing)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
+    prod::open_for_disposition(path, sharing)
 }
 
 fn link_count(pin: &File) -> u32 {
-    let mut info = FILE_STANDARD_INFO::default();
-    // SAFETY: the File owns a live handle, and FileStandardInfo matches the writable buffer.
-    let ok = unsafe {
-        GetFileInformationByHandleEx(
-            pin.as_raw_handle(),
-            FileStandardInfo,
-            (&raw mut info).cast(),
-            size_of::<FILE_STANDARD_INFO>() as u32,
-        )
-    };
-    assert_ne!(ok, 0, "FileStandardInfo: {}", io::Error::last_os_error());
-    info.NumberOfLinks
+    prod::file_link_count(pin).expect("FileStandardInfo")
 }
 
 fn attribute_tag(pin: &File) -> FILE_ATTRIBUTE_TAG_INFO {
-    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
-    // SAFETY: the File owns a live handle, and FileAttributeTagInfo matches the writable buffer.
-    let ok = unsafe {
-        GetFileInformationByHandleEx(
-            pin.as_raw_handle(),
-            FileAttributeTagInfo,
-            (&raw mut info).cast(),
-            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
-        )
-    };
-    assert_ne!(
-        ok,
-        0,
-        "FileAttributeTagInfo: {}",
-        io::Error::last_os_error()
-    );
-    info
+    prod::file_attribute_tag(pin).expect("FileAttributeTagInfo")
 }
 
 fn require_single_link(links: u32) -> io::Result<()> {
-    if links != 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("refusing a file with {links} links"),
-        ));
-    }
-    Ok(())
-}
-
-enum FileDisposition<'a> {
-    Legacy(&'a FILE_DISPOSITION_INFO),
-    Posix(&'a FILE_DISPOSITION_INFO_EX),
-}
-
-impl FileDisposition<'_> {
-    fn parts(&self) -> (FILE_INFO_BY_HANDLE_CLASS, *const c_void, u32) {
-        match self {
-            Self::Legacy(info) => (
-                FileDispositionInfo,
-                (&raw const **info).cast(),
-                size_of::<FILE_DISPOSITION_INFO>() as u32,
-            ),
-            Self::Posix(info) => (
-                FileDispositionInfoEx,
-                (&raw const **info).cast(),
-                size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
-            ),
-        }
-    }
-}
-
-fn set_file_disposition(pin: &File, disposition: FileDisposition<'_>) -> io::Result<()> {
-    let (class, info, info_size) = disposition.parts();
-    // SAFETY: `pin` owns a live handle, and the private typed variants pair each
-    // information class with a pointer and size for its matching disposition struct.
-    let ok = unsafe { SetFileInformationByHandle(pin.as_raw_handle(), class, info, info_size) };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    prod::require_single_link(links)
 }
 
 fn mark_for_deletion(pin: &File) -> io::Result<()> {
-    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
-    set_file_disposition(pin, FileDisposition::Legacy(&info))
+    prod::mark_for_deletion(pin)
 }
 
 fn mark_for_posix_deletion(pin: &File) -> io::Result<()> {
-    let info = FILE_DISPOSITION_INFO_EX {
-        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-    };
-    set_file_disposition(pin, FileDisposition::Posix(&info))
+    prod::mark_for_posix_deletion(pin)
 }
 
 fn mark_file_for_deletion(pin: &File) -> io::Result<()> {
-    require_single_link(link_count(pin))?;
-    mark_for_deletion(pin)
+    prod::mark_file_for_deletion(pin)
 }
 
 fn volume_filesystem_name(handle: &File) -> io::Result<String> {
-    const FS_NAME_CAP: u32 = 64;
-    let mut fs_name = [0u16; 64];
-    // SAFETY: `handle` owns a live handle, the filesystem-name buffer and its
-    // length match, and the remaining volume outputs are intentionally ignored.
-    let ok = unsafe {
-        GetVolumeInformationByHandleW(
-            handle.as_raw_handle(),
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            fs_name.as_mut_ptr(),
-            FS_NAME_CAP,
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let len = fs_name
-        .iter()
-        .position(|&c| c == 0)
-        .unwrap_or(fs_name.len());
-    Ok(String::from_utf16_lossy(&fs_name[..len]))
+    prod::volume_filesystem_name(handle)
 }
 
 fn require_temp_volume_is_ntfs(temp: &tempfile::TempDir) {
     let probe = pin(temp.path()).expect("open temp fixture for volume query");
     let name = volume_filesystem_name(&probe).expect("query temp fixture filesystem");
     println!("temp fixture filesystem: {name}");
-    assert_eq!(
-        name, "NTFS",
+    assert!(
+        is_ntfs_filesystem_name(&name),
         "handle probes require NTFS; temp fixture must reside on NTFS"
     );
 }
 
 fn pin_directory_chain(root: &Path, relative: &Path) -> io::Result<Vec<File>> {
-    // `root` is the trusted start for this synthetic probe. A production walk
-    // must start at a validated volume root and check every intervening component.
+    // Synthetic directory chain that mirrors the production component-wise
+    // pin: each component is opened with production `pin_file` and validated
+    // with production `require_plain_directory`, then retained to block its
+    // own rename for the probe lifetime.
     let mut current = root.to_path_buf();
     let mut pins = Vec::new();
     let root_handle = pin(&current)?;
-    require_plain_directory(&root_handle)?;
+    prod::require_plain_directory(&root_handle)?;
     pins.push(root_handle);
 
     for component in relative.components() {
@@ -291,27 +198,14 @@ fn pin_directory_chain(root: &Path, relative: &Path) -> io::Result<Vec<File>> {
         };
         current.push(name);
         let handle = pin(&current)?;
-        require_plain_directory(&handle)?;
+        prod::require_plain_directory(&handle)?;
         pins.push(handle);
     }
     Ok(pins)
 }
 
 fn require_plain_directory(handle: &File) -> io::Result<()> {
-    let tag = attribute_tag(handle);
-    if tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "directory component is a reparse point",
-        ));
-    }
-    if tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "directory component is not a directory",
-        ));
-    }
-    Ok(())
+    prod::require_plain_directory(handle)
 }
 
 fn log_nonempty_disposition_attempt(context: &str, pin: &File) {
@@ -823,3 +717,1105 @@ fn open_reparse_point_traverses_intermediate_directory_symlink() {
 }
 
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Production NTFS move-source pin: open-then-validate by handle.
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+fn production_pin(root: &Path, relative: &str) -> (Vec<File>, Vec<File>, File) {
+    let relative_path = Path::new(relative);
+    let full = relative_path
+        .components()
+        .fold(root.to_path_buf(), |mut acc, c| {
+            if let Component::Normal(name) = c {
+                acc.push(name);
+            }
+            acc
+        });
+    let expected = super::stable_id::get_stable_id(&full).expect("stable id of fixture");
+    let trusted_root = super::stable_id::get_stable_id(root).unwrap();
+    prod::pin_ntfs_regular_file(root, relative_path, &expected, Some(&trusted_root))
+        .expect("production pin")
+}
+
+#[allow(dead_code)]
+fn production_pin_with_root(
+    root: &Path,
+    relative: &Path,
+    expected: &iris_core_domain::types::object::StableId,
+    expected_root: Option<&iris_core_domain::types::object::StableId>,
+) -> (Vec<File>, Vec<File>, File) {
+    prod::pin_ntfs_regular_file(root, relative, expected, expected_root).expect("production pin")
+}
+
+#[test]
+fn production_pin_binds_identity_and_serves_handle_reads() {
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let root = temp.path();
+    let relative = "sub/file.txt";
+    let full = root.join("sub").join("file.txt");
+    fs::create_dir(root.join("sub")).unwrap();
+    fs::write(&full, b"pinned-content").unwrap();
+
+    let expected = super::stable_id::get_stable_id(&full).unwrap();
+    let trusted_root = super::stable_id::get_stable_id(root).unwrap();
+    let (_ancestors, chain, file_pin) =
+        prod::pin_ntfs_regular_file(root, Path::new(relative), &expected, Some(&trusted_root))
+            .expect("production pin must succeed");
+    assert!(!chain.is_empty(), "component chain retains root");
+    let root_pin = &chain[0];
+    // Identity is bound at pin time.
+    let actual = super::stable_id::get_stable_id_from_handle(file_pin.as_handle()).unwrap();
+    assert_eq!(actual, expected);
+    // Handle reads serve the pinned revision.
+    let mut bytes = Vec::new();
+    (&file_pin).read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"pinned-content");
+    // Final-path containment holds inside the validated root.
+    let root_final = prod::final_path_by_handle(&root_pin).unwrap();
+    let file_final = prod::final_path_by_handle(&file_pin).unwrap();
+    let remainder = super::move_pin::final_path_remainder(&root_final, &file_final)
+        .expect("pinned file inside root");
+    assert!(super::move_pin::remainder_matches_relative(
+        remainder,
+        Path::new(relative)
+    ));
+    drop(file_pin);
+    drop(root_pin);
+    assert_eq!(fs::read(&full).unwrap(), b"pinned-content");
+}
+
+#[test]
+fn production_pin_rejects_traversal_absolute_and_reparse() {
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let root = temp.path().join("root");
+    let outside = temp.path().join("outside");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("secret"), b"outside").unwrap();
+    fs::write(root.join("file"), b"inside").unwrap();
+    let expected = super::stable_id::get_stable_id(&root.join("file")).unwrap();
+    let trusted_root = super::stable_id::get_stable_id(&root).unwrap();
+    let trusted_temp = super::stable_id::get_stable_id(temp.path()).unwrap();
+
+    // Traversal and absolute paths never reach the handle.
+    assert!(prod::pin_ntfs_regular_file(
+        &root,
+        Path::new("../outside/secret"),
+        &expected,
+        Some(&trusted_root)
+    )
+    .is_err());
+    assert!(
+        prod::pin_ntfs_regular_file(&root, Path::new(""), &expected, Some(&trusted_root)).is_err()
+    );
+    assert!(validate_relative_components(Path::new("../x")).is_err());
+    assert!(validate_relative_components(Path::new("")).is_err());
+
+    // Symlink file and symlink component are rejected by handle reparse check
+    // or by the final-path remainder mismatch.
+    let target = temp.path().join("target");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("child"), b"via-link").unwrap();
+    let link = root.join("link");
+    let file_link = root.join("file-link");
+    let mut skipped = 0;
+    match symlink_dir(&target, &link) {
+        Ok(()) => {
+            assert!(prod::pin_ntfs_regular_file(
+                &root,
+                Path::new("link/child"),
+                &expected,
+                Some(&trusted_root)
+            )
+            .is_err());
+        }
+        Err(error)
+            if matches!(
+                error.raw_os_error().map(|code| code as u32),
+                Some(
+                    ERROR_PRIVILEGE_NOT_HELD
+                        | ERROR_ACCESS_DENIED
+                        | ERROR_NOT_SUPPORTED
+                        | ERROR_INVALID_FUNCTION
+                )
+            ) =>
+        {
+            println!("synthetic directory symlink unavailable: {error}");
+            skipped += 1;
+        }
+        Err(error) => panic!("create synthetic directory symlink: {error}"),
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::symlink_file;
+        match symlink_file(root.join("file"), &file_link) {
+            Ok(()) => {
+                assert!(prod::pin_ntfs_regular_file(
+                    &root,
+                    Path::new("file-link"),
+                    &expected,
+                    Some(&trusted_root)
+                )
+                .is_err());
+            }
+            Err(error)
+                if matches!(
+                    error.raw_os_error().map(|code| code as u32),
+                    Some(
+                        ERROR_PRIVILEGE_NOT_HELD
+                            | ERROR_ACCESS_DENIED
+                            | ERROR_NOT_SUPPORTED
+                            | ERROR_INVALID_FUNCTION
+                    )
+                ) =>
+            {
+                println!("synthetic file symlink unavailable: {error}");
+                skipped += 1;
+            }
+            Err(error) => panic!("create synthetic file symlink: {error}"),
+        }
+    }
+    // Directories are not regular-file sources.
+    assert!(
+        prod::pin_ntfs_regular_file(&root, Path::new("."), &expected, Some(&trusted_root)).is_err()
+    );
+    let dir_expected = super::stable_id::get_stable_id(&root).unwrap();
+    assert!(prod::pin_ntfs_regular_file(
+        temp.path(),
+        Path::new("root"),
+        &dir_expected,
+        Some(&trusted_temp)
+    )
+    .is_err());
+    println!("reparse skips: {skipped}");
+
+    // Failed pins leak no handles: the live names remain usable.
+    assert_eq!(fs::read(root.join("file")).unwrap(), b"inside");
+    fs::rename(root.join("file"), root.join("file2")).unwrap();
+    fs::rename(root.join("file2"), root.join("file")).unwrap();
+}
+
+#[test]
+fn production_pin_rejects_identity_mismatch() {
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let root = temp.path();
+    fs::write(root.join("a"), b"a").unwrap();
+    fs::write(root.join("b"), b"b").unwrap();
+    let wrong = super::stable_id::get_stable_id(&root.join("b")).unwrap();
+    let trusted_root = super::stable_id::get_stable_id(root).unwrap();
+    // Requesting `a` with `b`'s identity must fail closed.
+    assert!(
+        prod::pin_ntfs_regular_file(root, Path::new("a"), &wrong, Some(&trusted_root)).is_err()
+    );
+    assert_eq!(fs::read(root.join("a")).unwrap(), b"a");
+    assert_eq!(fs::read(root.join("b")).unwrap(), b"b");
+}
+
+#[test]
+fn production_pin_concurrent_component_replacement_is_safe() {
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    let sub = root.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let file = sub.join("file");
+    fs::write(&file, b"original").unwrap();
+    let expected = super::stable_id::get_stable_id(&file).unwrap();
+    let trusted_root = super::stable_id::get_stable_id(&root).unwrap();
+
+    // Hold the production pin while another thread hammers the namespace.
+    let (_ancestors, chain, file_pin) =
+        prod::pin_ntfs_regular_file(&root, Path::new("sub/file"), &expected, Some(&trusted_root))
+            .unwrap();
+    // Component-wise pin retains root + `sub`: intermediate renames are blocked.
+    assert_eq!(chain.len(), 2, "root + one intermediate");
+    let root_pin = &chain[0];
+    let sub_pin = &chain[1];
+    // The retained intermediate handle blocks its own rename while held.
+    assert!(
+        fs::rename(&sub, root.join("sub-moved")).is_err(),
+        "retained intermediate must block rename"
+    );
+    assert!(!root.join("sub-moved").try_exists().unwrap());
+    let attacker = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // Concurrent replacement attempts after the direct check: all must
+            // either fail or leave the pinned revision intact.
+            let _ = fs::rename(&sub, root.join("sub-moved"));
+            let _ = fs::create_dir(root.join("sub"));
+            let _ = fs::write(root.join("sub").join("file"), b"replacement");
+            let _ = fs::hard_link(&file, root.join("late-alias"));
+        });
+        // Pinned reads stay immutable while the namespace churns. Use a
+        // positional read so the shared cursor cannot race.
+        let dup = file_pin.try_clone().unwrap();
+        let mut positional =
+            super::move_pin::PinnedPositionalReader::new(dup, 0, b"original".len() as u64);
+        let mut bytes = Vec::new();
+        {
+            use std::io::Read;
+            positional.read_to_end(&mut bytes).unwrap();
+        }
+        // `sub_pin` keeps the intermediate alive for the whole scope.
+        let _ = sub_pin;
+        bytes
+    });
+    assert_eq!(attacker, b"original");
+    // The pin still refers to the original revision by handle.
+    let actual = super::stable_id::get_stable_id_from_handle(file_pin.as_handle()).unwrap();
+    assert_eq!(actual, expected);
+    drop(file_pin);
+    drop(root_pin);
+    // No data was lost: at least the original bytes survive somewhere.
+    let mut survivors = Vec::new();
+    for candidate in [
+        root.join("sub").join("file"),
+        root.join("sub-moved").join("file"),
+    ] {
+        if let Ok(bytes) = fs::read(&candidate) {
+            survivors.push(bytes);
+        }
+    }
+    assert!(
+        survivors.iter().any(|bytes| bytes == b"original"),
+        "original content must survive concurrent replacement"
+    );
+}
+
+#[test]
+fn production_pin_ancestor_rename_is_blocked_during_seam() {
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let parent = temp.path().join("parent");
+    let root = parent.join("root");
+    let sub = root.join("sub");
+    fs::create_dir(&parent).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&sub).unwrap();
+    let file = sub.join("file");
+    fs::write(&file, b"original").unwrap();
+    let expected = super::stable_id::get_stable_id(&file).unwrap();
+    let trusted_root = super::stable_id::get_stable_id(&root).unwrap();
+    let parent_moved = temp.path().join("parent-moved");
+
+    // The seam runs after ancestors + root are retained but before any
+    // descendant opens, while ancestor share reservations are held.
+    // Attempting to rename a retained ancestor must be denied
+    // deterministically: the vulnerable replacement window is closed.
+    let seam_parent = parent.clone();
+    let seam_moved = parent_moved.clone();
+    let seam = || {
+        let result = fs::rename(&seam_parent, &seam_moved);
+        match result {
+            Err(error) => assert_mutation_denied("rename retained ancestor in seam", error),
+            Ok(()) => panic!("ancestor rename must be denied while pin retains it"),
+        }
+        assert!(!seam_moved.try_exists().unwrap());
+        assert!(seam_parent.try_exists().unwrap());
+    };
+
+    let (ancestors, chain, file_pin) = prod::pin_ntfs_regular_file_with_seam(
+        &root,
+        Path::new("sub/file"),
+        &expected,
+        Some(&trusted_root),
+        Some(&seam as &dyn Fn()),
+    )
+    .unwrap();
+
+    // Retained ancestry: at least the parent, chain: root + one intermediate.
+    assert!(
+        !ancestors.is_empty(),
+        "ancestors above the root must be retained"
+    );
+    assert_eq!(chain.len(), 2, "root + one intermediate");
+    // The ancestor rename remains blocked while the pin is active.
+    assert_mutation_denied(
+        "rename retained ancestor while pinned",
+        fs::rename(&parent, &parent_moved).unwrap_err(),
+    );
+    assert!(!parent_moved.try_exists().unwrap());
+
+    // Pinned-file behavior: the handle still serves the pinned revision.
+    let actual = super::stable_id::get_stable_id_from_handle(file_pin.as_handle()).unwrap();
+    assert_eq!(actual, expected);
+    let mut bytes = Vec::new();
+    (&file_pin).read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"original");
+
+    // The pin struct owns and releases ancestor handles: build it, verify the
+    // retained counts, release, and prove the blocked rename proceeds only
+    // after release while the pinned ref stays alive.
+    let key = iris_core_domain::types::object::ObjectKey {
+        backend_id: iris_core_domain::types::object::BackendId("seam-ancestor".to_string()),
+        stable_id: iris_core_domain::types::object::StableId(
+            iris_platform_integration::staging::encode_path(&file),
+        ),
+    };
+    let pin = prod::create_pin(key, expected.clone(), ancestors, chain, file_pin);
+    assert_eq!(pin.chain_len(), 2, "root + one intermediate are retained");
+    assert!(
+        pin.ancestor_len() > 0,
+        "ancestors above the root must be retained"
+    );
+    assert!(!pin.is_ancestors_released());
+    assert!(!pin.is_fully_released());
+    pin.release_all();
+    assert!(pin.is_fully_released());
+    assert_eq!(pin.chain_len(), 0);
+    assert_eq!(pin.ancestor_len(), 0);
+    assert!(pin.is_ancestors_released());
+    drop(pin);
+
+    // Cleanup and release: the previously blocked ancestor rename now
+    // proceeds, the pinned bytes survive the move, and the namespace is
+    // restored for TempDir cleanup.
+    fs::rename(&parent, &parent_moved).unwrap();
+    assert_eq!(
+        fs::read(parent_moved.join("root/sub/file")).unwrap(),
+        b"original"
+    );
+    fs::rename(&parent_moved, &parent).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"original");
+}
+
+#[test]
+fn production_pin_validates_retained_root_identity() {
+    use iris_core_domain::types::object::StableId;
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"original").unwrap();
+    let expected = super::stable_id::get_stable_id(&root.join("file")).unwrap();
+    // Simulate the adapter-selected root identity: the native id at setup.
+    let trusted_root = super::stable_id::get_stable_id(&root).unwrap();
+    let wrong_root = StableId("0:0".to_string());
+    // Correct root identity passes and retains root + file.
+    let (_ancestors, chain, file_pin) =
+        prod::pin_ntfs_regular_file(&root, Path::new("file"), &expected, Some(&trusted_root))
+            .unwrap();
+    assert_eq!(chain.len(), 1);
+    drop(file_pin);
+    drop(chain);
+    // Wrong root identity fails closed without leaking handles.
+    assert!(
+        prod::pin_ntfs_regular_file(&root, Path::new("file"), &expected, Some(&wrong_root))
+            .is_err()
+    );
+    // Failed validation releases every handle: the live names stay usable.
+    fs::rename(root.join("file"), root.join("file2")).unwrap();
+    fs::rename(root.join("file2"), root.join("file")).unwrap();
+    assert_eq!(fs::read(root.join("file")).unwrap(), b"original");
+}
+
+#[test]
+fn production_pin_rejects_missing_trusted_root_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"original").unwrap();
+    let expected = super::stable_id::get_stable_id(&root.join("file")).unwrap();
+    // Missing trusted root fails closed even when the live root and file are valid.
+    assert!(prod::pin_ntfs_regular_file(&root, Path::new("file"), &expected, None).is_err());
+    // Failed pin leaks no handles: the live names stay usable.
+    assert_eq!(fs::read(root.join("file")).unwrap(), b"original");
+    fs::rename(root.join("file"), root.join("file2")).unwrap();
+    fs::rename(root.join("file2"), root.join("file")).unwrap();
+}
+
+#[tokio::test]
+async fn adapter_pin_rejects_missing_trusted_root_identity() {
+    use crate::localfs::adapter::LocalFsAdapter;
+    use iris_core_domain::backend_adapter::BackendAdapter;
+    use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef};
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("file");
+    fs::write(&file, b"data").unwrap();
+    let file_id = super::stable_id::get_stable_id(&file).unwrap();
+    let backend_id = BackendId("adapter-pin-missing-root".to_string());
+    let missing = temp.path().join("missing-root");
+    let adapter = LocalFsAdapter::new(missing.clone(), backend_id.clone());
+    let source = ObjectRef {
+        context: Some(super::move_pin::native_file_context(file_id)),
+        local_path_is_lossy: false,
+        key: ObjectKey {
+            backend_id: backend_id.clone(),
+            stable_id: iris_core_domain::types::object::StableId(
+                iris_platform_integration::staging::encode_path(&missing.join("file")),
+            ),
+        },
+        parent_stable_id: None,
+        display_path: "file".to_string(),
+    };
+    assert!(matches!(
+        adapter.pin_move_source(&source).await,
+        Err(iris_core_domain::types::error::BackendError::Unsupported {
+            operation: "pin immutable move source without trusted root identity"
+        })
+    ));
+}
+
+#[tokio::test]
+async fn adapter_pin_rejects_root_replacement_after_selection() {
+    use crate::localfs::adapter::LocalFsAdapter;
+    use iris_core_domain::backend_adapter::BackendAdapter;
+    use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef};
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"selected-object").unwrap();
+    let file_id = super::stable_id::get_stable_id(&root.join("file")).unwrap();
+    let backend_id = BackendId("adapter-pin-root-replacement".to_string());
+    // Adapter construction captures the root identity before replacement.
+    let adapter = LocalFsAdapter::new(root.clone(), backend_id.clone());
+    let moved_root = temp.path().join("original-root");
+    fs::rename(&root, &moved_root).unwrap();
+    fs::create_dir(&root).unwrap();
+    // Keep the selected file's native identity intact while placing it under
+    // a different root, isolating the root-identity check.
+    fs::rename(moved_root.join("file"), root.join("file")).unwrap();
+    assert_eq!(
+        super::stable_id::get_stable_id(&root.join("file")).unwrap(),
+        file_id
+    );
+    let source = ObjectRef {
+        context: Some(super::move_pin::native_file_context(file_id)),
+        local_path_is_lossy: false,
+        key: ObjectKey {
+            backend_id: backend_id.clone(),
+            stable_id: iris_core_domain::types::object::StableId(
+                iris_platform_integration::staging::encode_path(&root.join("file")),
+            ),
+        },
+        parent_stable_id: None,
+        display_path: "file".to_string(),
+    };
+    assert!(adapter.pin_move_source(&source).await.is_err());
+    assert_eq!(fs::read(root.join("file")).unwrap(), b"selected-object");
+}
+
+#[tokio::test]
+async fn adapter_pin_release_unblocks_rename_while_pin_alive() {
+    use crate::localfs::adapter::LocalFsAdapter;
+    use crate::localfs::move_pin::local_move_pin;
+    use iris_core_domain::backend_adapter::BackendAdapter;
+    use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef};
+    require_temp_volume_is_ntfs(&tempfile::tempdir().unwrap());
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    let sub = root.join("sub");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("file"), b"release-bytes").unwrap();
+    let backend_id = BackendId("adapter-pin-release".to_string());
+    let adapter = LocalFsAdapter::new(root.clone(), backend_id.clone());
+    let file_id = super::stable_id::get_stable_id(&sub.join("file")).unwrap();
+    let source = ObjectRef {
+        context: Some(super::move_pin::native_file_context(file_id.clone())),
+        local_path_is_lossy: false,
+        key: ObjectKey {
+            backend_id: backend_id.clone(),
+            stable_id: iris_core_domain::types::object::StableId(
+                iris_platform_integration::staging::encode_path(&sub.join("file")),
+            ),
+        },
+        parent_stable_id: None,
+        display_path: "sub/file".to_string(),
+    };
+    let pinned = adapter.pin_move_source(&source).await.expect("pin");
+    let pin = local_move_pin(&pinned).expect("pin context").clone();
+    assert!(!pin.is_fully_released());
+    assert_eq!(pin.chain_len(), 2, "root + intermediate are retained");
+    assert!(
+        pin.ancestor_len() > 0,
+        "ancestors above the configured root must be retained"
+    );
+    assert!(!pin.is_ancestors_released());
+    assert!(fs::rename(&sub, root.join("sub-moved")).is_err());
+    adapter.release_move_source_pin(&pinned).await.unwrap();
+    adapter.release_move_source_pin(&pinned).await.unwrap();
+    assert!(pin.is_fully_released());
+    assert_eq!(pin.chain_len(), 0);
+    assert_eq!(pin.ancestor_len(), 0);
+    assert!(pin.is_ancestors_released());
+    assert!(adapter.read(&pinned, None).await.is_err());
+    // Both root and intermediate names can move after release while the
+    // ObjectRef/Arc remains alive.
+    let moved_root = temp.path().join("moved-root");
+    fs::rename(&root, &moved_root).unwrap();
+    assert_eq!(
+        fs::read(moved_root.join("sub").join("file")).unwrap(),
+        b"release-bytes"
+    );
+    fs::rename(&moved_root, &root).unwrap();
+    fs::rename(&sub, root.join("sub-moved")).unwrap();
+    assert_eq!(
+        fs::read(root.join("sub-moved").join("file")).unwrap(),
+        b"release-bytes"
+    );
+    fs::rename(root.join("sub-moved"), &sub).unwrap();
+    assert_eq!(fs::read(sub.join("file")).unwrap(), b"release-bytes");
+    drop(pin);
+    assert_eq!(fs::read(sub.join("file")).unwrap(), b"release-bytes");
+}
+
+#[test]
+fn production_pin_rejects_intermediate_symlink_and_releases_chain() {
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let root = temp.path().join("root");
+    let target = temp.path().join("outside");
+    let moved_root = temp.path().join("moved-root");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::write(root.join("file"), b"inside").unwrap();
+    fs::write(target.join("child"), b"outside root").unwrap();
+    let expected = super::stable_id::get_stable_id(&root.join("file")).unwrap();
+    let trusted_root = super::stable_id::get_stable_id(&root).unwrap();
+    let link = root.join("link");
+    if let Err(error) = symlink_dir(&target, &link) {
+        match error.raw_os_error().map(|code| code as u32) {
+            Some(
+                ERROR_PRIVILEGE_NOT_HELD
+                | ERROR_ACCESS_DENIED
+                | ERROR_NOT_SUPPORTED
+                | ERROR_INVALID_FUNCTION,
+            ) => {
+                println!("synthetic directory symlink unavailable: {error}");
+                return;
+            }
+            _ => panic!("create synthetic directory symlink: {error}"),
+        }
+    }
+    // Production component-wise pin must reject traversal through the
+    // intermediate symlink (final-path remainder mismatch or reparse check).
+    assert!(prod::pin_ntfs_regular_file(
+        &root,
+        Path::new("link/child"),
+        &expected,
+        Some(&trusted_root)
+    )
+    .is_err());
+    // Failure releases every retained handle, including the root: a root
+    // rename succeeds after the failed pin.
+    fs::rename(&root, &moved_root).unwrap();
+    assert_eq!(
+        fs::read(moved_root.join("link").join("child")).unwrap(),
+        b"outside root"
+    );
+    assert_eq!(fs::read(moved_root.join("file")).unwrap(), b"inside");
+    fs::rename(&moved_root, &root).unwrap();
+}
+
+#[test]
+fn production_pin_late_hardlink_preserved_by_posix_pinned_deletion() {
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let root = temp.path();
+    let path = root.join("original");
+    let alias = root.join("late-alias");
+    fs::write(&path, b"linked").unwrap();
+    let expected = super::stable_id::get_stable_id(&path).unwrap();
+    let trusted_root = super::stable_id::get_stable_id(root).unwrap();
+    let (ancestors, chain, file_pin) =
+        prod::pin_ntfs_regular_file(root, Path::new("original"), &expected, Some(&trusted_root))
+            .unwrap();
+    // Build the production pin struct so deletion goes through the pinned path.
+    // The key is the directory entry; the native identity is the pin's stable id.
+    let key = iris_core_domain::types::object::ObjectKey {
+        backend_id: iris_core_domain::types::object::BackendId("test".to_string()),
+        stable_id: iris_core_domain::types::object::StableId(
+            iris_platform_integration::staging::encode_path(&path),
+        ),
+    };
+    let pin = prod::create_pin(key, expected.clone(), ancestors, chain, file_pin);
+    assert_eq!(pin.chain_len(), 1, "single-level chain");
+    assert!(
+        !pin.is_ancestors_released(),
+        "ancestors above the root must be retained"
+    );
+    // Late hard link after pinning is allowed on some builds; POSIX deletion
+    // must then remove only the pinned link.
+    fs::hard_link(&path, &alias).unwrap();
+    prod::mark_pinned_for_deletion(&pin).unwrap();
+    assert!(
+        !path.try_exists().unwrap(),
+        "the pinned link should be removed"
+    );
+    assert_eq!(
+        fs::read(&alias).unwrap(),
+        b"linked",
+        "the concurrently created hard link must remain intact"
+    );
+    // Pin is released and the chain still drops cleanly.
+    assert!(pin.is_released());
+    assert!(
+        !pin.is_ancestors_released(),
+        "ancestors stay retained until the pin drops"
+    );
+    assert!(!pin.is_fully_released());
+    drop(pin);
+    fs::remove_file(&alias).unwrap();
+}
+
+#[test]
+fn production_pin_positional_reads_have_independent_offsets() {
+    use std::io::Read;
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let root = temp.path();
+    let path = root.join("offsets.bin");
+    let bytes: Vec<u8> = (0u8..=255).cycle().take(2048).collect();
+    fs::write(&path, &bytes).unwrap();
+    let expected = super::stable_id::get_stable_id(&path).unwrap();
+    let trusted_root = super::stable_id::get_stable_id(root).unwrap();
+    let (_ancestors, chain, file_pin) = prod::pin_ntfs_regular_file(
+        root,
+        Path::new("offsets.bin"),
+        &expected,
+        Some(&trusted_root),
+    )
+    .unwrap();
+    // Full read with exact bytes/length.
+    let dup = file_pin.try_clone().unwrap();
+    let mut full = super::move_pin::PinnedPositionalReader::new(dup, 0, bytes.len() as u64);
+    let mut full_bytes = Vec::new();
+    full.read_to_end(&mut full_bytes).unwrap();
+    assert_eq!(full_bytes, bytes);
+    // Range read with exact bytes/length.
+    let dup = file_pin.try_clone().unwrap();
+    let mut ranged = super::move_pin::PinnedPositionalReader::new(dup, 100, 50);
+    let mut part = Vec::new();
+    ranged.read_to_end(&mut part).unwrap();
+    assert_eq!(part, bytes[100..150]);
+    // Sequential streams from independent clones do not share a cursor.
+    let a_clone = file_pin.try_clone().unwrap();
+    let b_clone = file_pin.try_clone().unwrap();
+    let mut a = super::move_pin::PinnedPositionalReader::new(a_clone, 0, 16);
+    let mut b = super::move_pin::PinnedPositionalReader::new(b_clone, 16, 16);
+    let mut a_bytes = Vec::new();
+    let mut b_bytes = Vec::new();
+    a.read_to_end(&mut a_bytes).unwrap();
+    b.read_to_end(&mut b_bytes).unwrap();
+    assert_eq!(a_bytes, bytes[..16]);
+    assert_eq!(b_bytes, bytes[16..32]);
+    // Interleaved reads advance independently.
+    let c_clone = file_pin.try_clone().unwrap();
+    let d_clone = file_pin.try_clone().unwrap();
+    let mut c = super::move_pin::PinnedPositionalReader::new(c_clone, 0, 8);
+    let mut d = super::move_pin::PinnedPositionalReader::new(d_clone, 8, 8);
+    let mut buf_c = [0u8; 3];
+    let mut buf_d = [0u8; 3];
+    c.read_exact(&mut buf_c).unwrap();
+    d.read_exact(&mut buf_d).unwrap();
+    assert_eq!(&buf_c, &bytes[..3]);
+    assert_eq!(&buf_d, &bytes[8..11]);
+    drop(file_pin);
+    drop(chain);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn production_pin_root_replacement_is_blocked_while_held() {
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"original").unwrap();
+    let expected = super::stable_id::get_stable_id(&root.join("file")).unwrap();
+    let trusted_root = super::stable_id::get_stable_id(&root).unwrap();
+    let moved_root = temp.path().join("moved-root");
+
+    let (_ancestors, chain, file_pin) =
+        prod::pin_ntfs_regular_file(&root, Path::new("file"), &expected, Some(&trusted_root))
+            .unwrap();
+    assert_eq!(chain.len(), 1, "file directly under root retains only root");
+    let root_pin = &chain[0];
+    // The retained root handle blocks its own rename for the pin lifetime.
+    assert_mutation_denied(
+        "rename pinned root",
+        fs::rename(&root, &moved_root).unwrap_err(),
+    );
+    let mut bytes = Vec::new();
+    (&file_pin).read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"original");
+    drop(file_pin);
+    drop(root_pin);
+    // After cleanup the namespace is usable again.
+    fs::rename(&root, &moved_root).unwrap();
+    assert_eq!(fs::read(moved_root.join("file")).unwrap(), b"original");
+    fs::rename(&moved_root, &root).unwrap();
+}
+
+#[test]
+fn production_pin_same_handle_deletion_preserves_path_replacement() {
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let root = temp.path();
+    let path = root.join("original");
+    fs::write(&path, b"original").unwrap();
+    let expected = super::stable_id::get_stable_id(&path).unwrap();
+    let trusted_root = super::stable_id::get_stable_id(root).unwrap();
+
+    let (_ancestors, chain, file_pin) =
+        prod::pin_ntfs_regular_file(root, Path::new("original"), &expected, Some(&trusted_root))
+            .unwrap();
+    assert_eq!(chain.len(), 1);
+    let root_pin = &chain[0];
+    // Writers, rename and unlink are blocked while pinned.
+    assert_mutation_denied(
+        "rename pinned file",
+        fs::rename(&path, root.join("moved")).unwrap_err(),
+    );
+    assert_mutation_denied("unlink pinned file", fs::remove_file(&path).unwrap_err());
+    // Simulate a verified copy, then delete only the pinned revision by handle
+    // with link-specific POSIX disposition.
+    prod::mark_for_posix_deletion(&file_pin).unwrap();
+    drop(file_pin);
+    drop(root_pin);
+    assert!(!path.try_exists().unwrap());
+    // The freed name is reusable and independent of the deleted revision.
+    fs::write(&path, b"replacement").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"replacement");
+}
+
+#[test]
+fn production_pin_unsupported_volume_and_cleanup() {
+    let temp = tempfile::tempdir().unwrap();
+    let probe = pin(temp.path()).expect("open temp fixture");
+    let name = volume_filesystem_name(&probe).expect("volume name");
+    // The gate is active: NTFS passes, everything else is refused.
+    assert!(is_ntfs_filesystem_name(&name));
+    assert!(!is_ntfs_filesystem_name("FAT32"));
+    prod::require_ntfs_volume(&probe).expect("NTFS fixture must pass");
+    drop(probe);
+
+    // Dropped pins release their shares: a rename blocked while held succeeds
+    // after the handles close (success, error and cancellation paths).
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"data").unwrap();
+    let expected = super::stable_id::get_stable_id(&root.join("file")).unwrap();
+    let trusted_root = super::stable_id::get_stable_id(&root).unwrap();
+    let moved_root = temp.path().join("moved-root");
+    {
+        let (_ancestors, _chain, _file_pin) =
+            prod::pin_ntfs_regular_file(&root, Path::new("file"), &expected, Some(&trusted_root))
+                .unwrap();
+        assert_mutation_denied(
+            "rename pinned root",
+            fs::rename(&root, &moved_root).unwrap_err(),
+        );
+        // Early drop: both handles close here.
+    }
+    fs::rename(&root, &moved_root).unwrap();
+    assert!(moved_root.join("file").try_exists().unwrap());
+}
+
+// ---------------------------------------------------------------------------
+// Adapter lifecycle over the production pin (capabilities stay disabled).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn adapter_pin_lifecycle_serves_reads_and_blocks_mutations() {
+    use crate::localfs::adapter::LocalFsAdapter;
+    use crate::localfs::move_pin::local_move_pin;
+    use iris_core_domain::backend_adapter::BackendAdapter;
+    use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef, StableId};
+    use iris_core_domain::types::options::{
+        ConflictResolution, CopyOptions, DeleteMode, MoveOptions,
+    };
+
+    require_temp_volume_is_ntfs(&tempfile::tempdir().unwrap());
+    let temp = tempfile::tempdir().unwrap();
+    let root_probe = pin(temp.path()).expect("probe volume");
+    if volume_filesystem_name(&root_probe).unwrap() != "NTFS" {
+        println!("adapter pin lifecycle requires NTFS; skipping");
+        return;
+    }
+    drop(root_probe);
+
+    let backend_id = BackendId("adapter-pin".to_string());
+    let adapter = LocalFsAdapter::new(temp.path().to_path_buf(), backend_id.clone());
+    let name = "source.txt";
+    fs::write(temp.path().join(name), b"pinned-bytes").unwrap();
+    let native = super::stable_id::get_stable_id(&temp.path().join(name)).unwrap();
+    let path_key = StableId(iris_platform_integration::staging::encode_path(
+        &temp.path().join(name),
+    ));
+    let source = ObjectRef {
+        context: Some(super::move_pin::native_file_context(native.clone())),
+        local_path_is_lossy: false,
+        key: ObjectKey {
+            backend_id: backend_id.clone(),
+            stable_id: path_key.clone(),
+        },
+        parent_stable_id: None,
+        display_path: name.to_string(),
+    };
+
+    let pinned = adapter.pin_move_source(&source).await.expect("pin");
+    assert!(local_move_pin(&pinned).is_some());
+    // The listed ref keeps a path-encoded entry key and carries the native
+    // identity used by the pin only in context.
+    let listed = adapter
+        .list_names(
+            &iris_core_domain::types::object::ObjectRef {
+                context: None,
+                local_path_is_lossy: false,
+                key: iris_core_domain::types::object::ObjectKey {
+                    backend_id: backend_id.clone(),
+                    stable_id: super::stable_id::get_stable_id(temp.path()).unwrap(),
+                },
+                parent_stable_id: None,
+                display_path: String::new(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let listed_source = listed
+        .entries
+        .iter()
+        .find(|e| e.name().name == name)
+        .expect("listed source")
+        .name()
+        .object_ref
+        .clone();
+    assert_eq!(
+        listed_source.key.stable_id, path_key,
+        "Windows list must use the path-encoded entry key"
+    );
+    assert_eq!(
+        super::move_pin::native_file_id(&listed_source).cloned(),
+        Some(native.clone()),
+        "Windows list must carry the native identity used by the pin in context"
+    );
+    // Stat/metadata/reads address the pinned handle.
+    let stat = adapter.stat(&pinned).await.unwrap();
+    assert_eq!(stat.size, Some(b"pinned-bytes".len() as u64));
+    let metadata = adapter
+        .get_metadata(
+            &pinned,
+            iris_core_domain::types::metadata::MetadataLevel::L1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(metadata.size, Some(b"pinned-bytes".len() as u64));
+    assert_eq!(adapter.get_stable_id(&pinned).await.unwrap(), native);
+    // Full, range, sequential and concurrent streams are consumed with exact
+    // bytes/lengths; positional reads give each stream an independent offset.
+    {
+        use tokio::io::AsyncReadExt;
+        let mut full = adapter.read(&pinned, None).await.unwrap();
+        assert_eq!(full.content_length, Some(b"pinned-bytes".len() as u64));
+        assert!(full.content_range.is_none());
+        let mut full_bytes = Vec::new();
+        full.stream.read_to_end(&mut full_bytes).await.unwrap();
+        assert_eq!(full_bytes, b"pinned-bytes");
+        assert_eq!(full_bytes.len() as u64, full.content_length.unwrap());
+    }
+    {
+        use tokio::io::AsyncReadExt;
+        let mut ranged = adapter
+            .read(
+                &pinned,
+                Some(iris_core_domain::types::progress::ByteRange {
+                    offset: 1,
+                    length: Some(2),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ranged.content_length, Some(2));
+        assert_eq!(
+            ranged.content_range,
+            Some(iris_core_domain::types::progress::ByteRange {
+                offset: 1,
+                length: Some(2),
+            })
+        );
+        let mut range_bytes = Vec::new();
+        ranged.stream.read_to_end(&mut range_bytes).await.unwrap();
+        assert_eq!(range_bytes, b"inned-bytes"[..2]);
+        assert_eq!(range_bytes.len() as u64, 2);
+    }
+    {
+        use tokio::io::AsyncReadExt;
+        // Sequential streams from the same pin do not share a cursor.
+        let mut first = adapter.read(&pinned, None).await.unwrap();
+        let mut second = adapter
+            .read(
+                &pinned,
+                Some(iris_core_domain::types::progress::ByteRange {
+                    offset: 7,
+                    length: Some(5),
+                }),
+            )
+            .await
+            .unwrap();
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        first.stream.read_to_end(&mut a).await.unwrap();
+        second.stream.read_to_end(&mut b).await.unwrap();
+        assert_eq!(a, b"pinned-bytes");
+        assert_eq!(b, b"bytes");
+    }
+    {
+        use tokio::io::AsyncReadExt;
+        // Concurrent streams have independent offsets.
+        let mut left = adapter.read(&pinned, None).await.unwrap();
+        let mut right = adapter
+            .read(
+                &pinned,
+                Some(iris_core_domain::types::progress::ByteRange {
+                    offset: 0,
+                    length: Some(6),
+                }),
+            )
+            .await
+            .unwrap();
+        let (a, b) = tokio::join!(
+            async {
+                let mut v = Vec::new();
+                left.stream.read_to_end(&mut v).await.unwrap();
+                v
+            },
+            async {
+                let mut v = Vec::new();
+                right.stream.read_to_end(&mut v).await.unwrap();
+                v
+            }
+        );
+        assert_eq!(a, b"pinned-bytes");
+        assert_eq!(b, b"pinned");
+    }
+
+    // Mutable path operations on the pin fail closed.
+    assert!(adapter
+        .delete(&pinned, DeleteMode::Permanent)
+        .await
+        .is_err());
+    assert!(adapter
+        .write_object(&pinned, b"x".to_vec(), ConflictResolution::Overwrite)
+        .await
+        .is_err());
+    let dst = ObjectRef {
+        display_path: "dst.txt".to_string(),
+        ..source.clone()
+    };
+    assert!(adapter
+        .copy(
+            &pinned,
+            &dst,
+            CopyOptions {
+                on_conflict: ConflictResolution::Fail,
+            }
+        )
+        .await
+        .is_err());
+    assert!(adapter
+        .move_object(
+            &pinned,
+            &dst,
+            MoveOptions {
+                on_conflict: ConflictResolution::Fail,
+            }
+        )
+        .await
+        .is_err());
+    assert!(adapter
+        .set_mtime(&pinned, std::time::SystemTime::now())
+        .await
+        .is_err());
+
+    // Release is idempotent; the live name is untouched.
+    adapter.release_move_source_pin(&pinned).await.unwrap();
+    adapter.release_move_source_pin(&pinned).await.unwrap();
+    assert_eq!(fs::read(temp.path().join(name)).unwrap(), b"pinned-bytes");
+
+    // Re-pin and delete only the pinned link after verification. POSIX
+    // disposition removes the pinned link while a late hard link stays intact.
+    let repinned = adapter.pin_move_source(&source).await.expect("re-pin");
+    let alias = temp.path().join("late-alias");
+    let hardlink_allowed = fs::hard_link(temp.path().join(name), &alias).is_ok();
+    if hardlink_allowed {
+        adapter
+            .delete_pinned_move_source(&repinned)
+            .await
+            .expect("POSIX deletion removes only the pinned link");
+        assert!(
+            !temp.path().join(name).try_exists().unwrap(),
+            "the pinned link should be removed"
+        );
+        assert_eq!(
+            fs::read(&alias).unwrap(),
+            b"pinned-bytes",
+            "the concurrently created hard link must remain intact"
+        );
+        fs::remove_file(&alias).unwrap();
+    } else {
+        println!("late hard link creation was denied while pinned");
+        adapter.delete_pinned_move_source(&repinned).await.unwrap();
+        assert!(!temp.path().join(name).try_exists().unwrap());
+    }
+    // Capabilities remain disabled: no cross-backend Move is claimed.
+    assert!(!adapter.capabilities().can_pin_move_source);
+    assert!(!adapter.capabilities().can_conditional_trash);
+}
+
+#[tokio::test]
+async fn adapter_pin_rejects_traversal_directories_and_wrong_backend() {
+    use crate::localfs::adapter::LocalFsAdapter;
+    use iris_core_domain::backend_adapter::BackendAdapter;
+    use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef, StableId};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root_probe = pin(temp.path()).expect("probe volume");
+    if volume_filesystem_name(&root_probe).unwrap() != "NTFS" {
+        println!("adapter pin rejection requires NTFS; skipping");
+        return;
+    }
+    drop(root_probe);
+
+    let backend_id = BackendId("adapter-pin-reject".to_string());
+    let adapter = LocalFsAdapter::new(temp.path().to_path_buf(), backend_id.clone());
+    fs::write(temp.path().join("file"), b"data").unwrap();
+    fs::create_dir(temp.path().join("dir")).unwrap();
+    let file_id = super::stable_id::get_stable_id(&temp.path().join("file")).unwrap();
+    let dir_id = super::stable_id::get_stable_id(&temp.path().join("dir")).unwrap();
+    let mk = |display: &str, stable: StableId| ObjectRef {
+        context: None,
+        local_path_is_lossy: false,
+        key: ObjectKey {
+            backend_id: backend_id.clone(),
+            stable_id: stable,
+        },
+        parent_stable_id: None,
+        display_path: display.to_string(),
+    };
+    // Traversal never reaches the handle.
+    assert!(adapter
+        .pin_move_source(&mk("../outside", file_id.clone()))
+        .await
+        .is_err());
+    // Directories are not regular-file sources.
+    assert!(adapter.pin_move_source(&mk("dir", dir_id)).await.is_err());
+    // Wrong backend and lossy refs fail closed.
+    let mut foreign = mk("file", file_id.clone());
+    foreign.key.backend_id = BackendId("other".to_string());
+    assert!(adapter.pin_move_source(&foreign).await.is_err());
+    let mut lossy = mk("file", file_id);
+    lossy.local_path_is_lossy = true;
+    assert!(adapter.pin_move_source(&lossy).await.is_err());
+    assert!(!adapter.capabilities().can_pin_move_source);
+}

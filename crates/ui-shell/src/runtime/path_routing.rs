@@ -216,10 +216,10 @@ impl AppRuntime {
         let relative = path
             .strip_prefix(&resolved.root_path)
             .map_err(|error| error.to_string())?;
-        let stable_id = std::fs::metadata(path)
-            .ok()
-            .and_then(|_| get_local_stable_id(path).ok())
-            .unwrap_or_else(|| StableId(format!("pending:{}", path.to_string_lossy())));
+        // Directory-entry key, consistent with LocalFS listings and L0 rows:
+        // path-encoded so each name is distinct. No native identity is
+        // attached here, so `pin_move_source` on such refs fails closed.
+        let stable_id = StableId(iris_platform_integration::staging::encode_path(path));
         Ok(ObjectRef {
             context: None,
             local_path_is_lossy: path.to_str().is_none(),
@@ -599,6 +599,38 @@ mod tests {
         );
 
         assert_eq!(operation, DndOperation::Link);
+    }
+
+    #[test]
+    fn source_object_ref_preserves_listing_context_for_pin() {
+        use iris_core_domain::types::object::ObjectContext;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("source.txt");
+        fs::write(&path, b"source").expect("write source");
+        let runtime = app_runtime();
+        let mut source = crate::test_support::local_object_ref(&path.to_string_lossy());
+        let resolved = runtime.resolve_backend(&path);
+        source.key.backend_id = resolved.backend_id.clone();
+        source.context = Some(ObjectContext::new("synthetic native identity".to_string()));
+        let routed = runtime
+            .source_object_ref(&source, &resolved)
+            .expect("route source");
+        assert_eq!(routed.key, source.key);
+        let context = routed.context.as_ref().expect("context must survive");
+        assert_eq!(
+            context.downcast_ref::<String>().map(String::as_str),
+            Some("synthetic native identity")
+        );
+        // Ad-hoc local refs carry path-encoded entry keys and no native
+        // context, so pinning them fails closed.
+        let ad_hoc = runtime
+            .object_ref_for_path(&path, &resolved)
+            .expect("ad-hoc ref");
+        assert!(ad_hoc.context.is_none());
+        assert_eq!(
+            ad_hoc.key.stable_id,
+            StableId(iris_platform_integration::staging::encode_path(&path))
+        );
     }
 
     #[cfg(target_os = "windows")]

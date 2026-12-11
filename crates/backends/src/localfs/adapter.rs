@@ -3,6 +3,10 @@ use crate::common::{
     write_stream_to_open_file,
 };
 use crate::localfs::capabilities::localfs_capabilities;
+use crate::localfs::move_pin::{
+    self, local_move_pin, native_file_context, native_file_id, pinned_context,
+    reject_pinned_path_operation, require_move_source_pin,
+};
 use crate::localfs::reflink::{platform_may_support_reflink, try_reflink_copy};
 use crate::localfs::stable_id::get_stable_id;
 use async_trait::async_trait;
@@ -65,6 +69,12 @@ pub struct LocalFsAdapter {
     network_mount: bool,
     ticket_counter: AtomicU64,
     list_cursors: Mutex<LocalListCursorRegistry>,
+    /// Trusted root identity selected at construction (native volume:file_index
+    /// where available). `pin_move_source` requires this identity and validates
+    /// the retained root handle against it so a root replacement between
+    /// adapter setup and pin fails closed. `None` when the root was
+    /// missing/unreadable at setup; pinning then fails closed.
+    pinned_root_id: Option<StableId>,
 }
 
 struct LocalListCursorState {
@@ -133,6 +143,10 @@ impl LocalListCursorRegistry {
 
 impl LocalFsAdapter {
     pub fn new(root: PathBuf, backend_id: BackendId) -> Self {
+        // Trusted root identity: the native stable id of the root at selection
+        // time. Missing/unreadable roots yield `None`; pinning then fails
+        // closed instead of accepting a live root without binding.
+        let pinned_root_id = get_stable_id(&root).ok();
         Self {
             root,
             backend_id,
@@ -140,6 +154,7 @@ impl LocalFsAdapter {
             network_mount: false,
             ticket_counter: AtomicU64::new(1),
             list_cursors: Mutex::new(LocalListCursorRegistry::default()),
+            pinned_root_id,
         }
     }
 
@@ -152,6 +167,7 @@ impl LocalFsAdapter {
             network_mount: true,
             ticket_counter: AtomicU64::new(1),
             list_cursors: Mutex::new(LocalListCursorRegistry::default()),
+            pinned_root_id: None,
         }
     }
 
@@ -233,7 +249,10 @@ impl LocalFsAdapter {
             })?
             .to_string_lossy()
             .to_string();
-        let stable_id = get_stable_id(path)?;
+        // Directory-entry key: path-encoded so each listed name is distinct.
+        // Only regular-file listings carry the native identity, in context,
+        // for `pin_move_source`; mkdir targets never pin.
+        let stable_id = StableId(iris_platform_integration::staging::encode_path(path));
         Ok(ObjectRef {
             context: None,
             local_path_is_lossy: path.to_str().is_none(),
@@ -333,11 +352,12 @@ impl LocalFsAdapter {
             Err(_) => return None,
         };
 
-        let stable_id = StableId(iris_platform_integration::staging::encode_path(&path));
-
+        // Resolve the file type first so inaccessible entries can be reported
+        // without a native identity.
         let file_type = match entry.file_type().await {
             Ok(file_type) => file_type,
             Err(_) => {
+                let stable_id = StableId(iris_platform_integration::staging::encode_path(&path));
                 return Some(ListedEntry::NameOnly(EntryNameOnly {
                     object_ref: ObjectRef {
                         context: None,
@@ -358,8 +378,81 @@ impl LocalFsAdapter {
             }
         };
 
+        // Directory-entry key: path-encoded so hardlinks and symlinks with
+        // different names never collide. The native identity used by the pin
+        // (`volume:file_index` on Windows, `dev:ino` on Unix) travels only in
+        // a redacted context for regular files.
         let is_symlink = file_type.is_symlink();
         let is_dir = file_type.is_dir();
+        let path_key = StableId(iris_platform_integration::staging::encode_path(&path));
+
+        // Symlinks (including dangling links) are identified from the
+        // no-follow file type alone. Never call the target-following native
+        // identity query to decide their type.
+        if is_symlink {
+            return Some(ListedEntry::NameOnly(EntryNameOnly {
+                object_ref: ObjectRef {
+                    context: None,
+                    local_path_is_lossy: path.to_str().is_none(),
+                    key: ObjectKey {
+                        backend_id: self.backend_id.clone(),
+                        stable_id: path_key,
+                    },
+                    parent_stable_id: Some(parent_stable_id.clone()),
+                    display_path,
+                },
+                name,
+                is_dir,
+                is_type_known: true,
+                is_symlink: true,
+                is_inaccessible: false,
+            }));
+        }
+
+        if file_type.is_file() {
+            match get_stable_id(&path) {
+                Ok(native) => {
+                    return Some(ListedEntry::NameOnly(EntryNameOnly {
+                        object_ref: ObjectRef {
+                            context: Some(native_file_context(native)),
+                            local_path_is_lossy: path.to_str().is_none(),
+                            key: ObjectKey {
+                                backend_id: self.backend_id.clone(),
+                                stable_id: path_key,
+                            },
+                            parent_stable_id: Some(parent_stable_id.clone()),
+                            display_path,
+                        },
+                        name,
+                        is_dir: false,
+                        is_type_known: true,
+                        is_symlink: false,
+                        is_inaccessible: false,
+                    }));
+                }
+                Err(_) => {
+                    // Native query failures fail closed as inaccessible rather
+                    // than faking an identity; the no-follow type is preserved.
+                    return Some(ListedEntry::NameOnly(EntryNameOnly {
+                        object_ref: ObjectRef {
+                            context: None,
+                            local_path_is_lossy: path.to_str().is_none(),
+                            key: ObjectKey {
+                                backend_id: self.backend_id.clone(),
+                                stable_id: path_key,
+                            },
+                            parent_stable_id: Some(parent_stable_id.clone()),
+                            display_path,
+                        },
+                        name,
+                        is_dir: false,
+                        is_type_known: true,
+                        is_symlink: false,
+                        is_inaccessible: true,
+                    }));
+                }
+            }
+        }
 
         Some(ListedEntry::NameOnly(EntryNameOnly {
             object_ref: ObjectRef {
@@ -367,7 +460,7 @@ impl LocalFsAdapter {
                 local_path_is_lossy: path.to_str().is_none(),
                 key: ObjectKey {
                     backend_id: self.backend_id.clone(),
-                    stable_id,
+                    stable_id: path_key,
                 },
                 parent_stable_id: Some(parent_stable_id.clone()),
                 display_path,
@@ -375,7 +468,7 @@ impl LocalFsAdapter {
             name,
             is_dir,
             is_type_known: true,
-            is_symlink,
+            is_symlink: false,
             is_inaccessible: false,
         }))
     }
@@ -443,6 +536,25 @@ impl BackendAdapter for LocalFsAdapter {
     }
 
     async fn stat(&self, object: &ObjectRef) -> Result<MetadataResult, BackendError> {
+        if let Some(pin) = local_move_pin(object) {
+            if pin.key != object.key || pin.key.backend_id != self.backend_id {
+                return Err(BackendError::Unsupported {
+                    operation: "local move source pin belongs to a different object",
+                });
+            }
+            let path = PathBuf::from(&object.display_path);
+            let pin_file = pin
+                .try_clone_file()
+                .map_err(|e| BackendError::Internal(Box::new(e)))?;
+            let metadata = tokio::task::spawn_blocking(move || {
+                pin_file
+                    .metadata()
+                    .map_err(|e| BackendError::Internal(Box::new(e)))
+            })
+            .await
+            .map_err(|e| BackendError::Internal(Box::new(e)))??;
+            return Ok(metadata_result(&path, &metadata, MetadataLevel::L1));
+        }
         let path = self.resolve(object)?;
         let metadata = fs::metadata(&path)
             .await
@@ -459,6 +571,53 @@ impl BackendAdapter for LocalFsAdapter {
         /// and keep reading ahead while the writer waits on the network.
         const READ_BUFFER_SIZE: usize = 1024 * 1024; // 1 MB
 
+        if let Some(pin) = local_move_pin(object) {
+            if pin.key != object.key || pin.key.backend_id != self.backend_id {
+                return Err(BackendError::Unsupported {
+                    operation: "local move source pin belongs to a different object",
+                });
+            }
+            debug!(
+                backend_id = %self.backend_id,
+                path_hash = %iris_core_domain::observability::path_hash(&object.display_path),
+                range_offset = range.as_ref().map(|range| range.offset),
+                range_length = range.as_ref().and_then(|range| range.length),
+                "backend.localfs.read_pinned"
+            );
+            // Positional reads only: duplicated handles share the file cursor
+            // on Windows, so `try_clone` + `seek` would race concurrent
+            // full/range streams. Each stream gets an independent logical
+            // offset via `PinnedPositionalReader` and never seeks.
+            let std_file = pin
+                .try_clone_file()
+                .map_err(|e| BackendError::Internal(Box::new(e)))?;
+            // Do not block the executor on handle metadata: query the size on
+            // the blocking pool and keep the original handle for the reader.
+            let size_probe = std_file
+                .try_clone()
+                .map_err(|e| BackendError::Internal(Box::new(e)))?;
+            let total_size = tokio::task::spawn_blocking(move || {
+                size_probe
+                    .metadata()
+                    .map_err(|e| BackendError::Internal(Box::new(e)))
+                    .map(|metadata| metadata.len())
+            })
+            .await
+            .map_err(|e| BackendError::Internal(Box::new(e)))??;
+            let (offset, content_length) = match &range {
+                Some(r) => (
+                    r.offset,
+                    r.length.unwrap_or(total_size.saturating_sub(r.offset)),
+                ),
+                None => (0, total_size),
+            };
+            let reader = move_pin::PinnedPositionalReader::new(std_file, offset, content_length);
+            return Ok(ReadHandle {
+                stream: Box::pin(reader),
+                content_length: Some(content_length),
+                content_range: range.clone(),
+            });
+        }
         let path = self.resolve(object)?;
         debug!(
             backend_id = %self.backend_id,
@@ -527,6 +686,7 @@ impl BackendAdapter for LocalFsAdapter {
         content_length: Option<u64>,
         on_conflict: ConflictResolution,
     ) -> Result<WriteOutcome, BackendError> {
+        reject_pinned_path_operation(dst)?;
         let dst_path = self.resolve(dst)?;
         self.check_conflict_support(&on_conflict)?;
         Self::early_conflict(&dst_path, &dst.display_path, &on_conflict)?;
@@ -591,6 +751,7 @@ impl BackendAdapter for LocalFsAdapter {
         binding: &str,
         file_identity: Option<&str>,
     ) -> Result<Box<dyn RangeWriteSession + '_>, BackendError> {
+        reject_pinned_path_operation(dst)?;
         self.check_conflict_support(&ConflictResolution::Fail)?;
         let dst_path = self.resolve(dst)?;
         let dir = iris_platform_integration::staging::decode_path(
@@ -639,6 +800,7 @@ impl BackendAdapter for LocalFsAdapter {
         final_size: u64,
         on_conflict: ConflictResolution,
     ) -> Result<Box<dyn RangeWriteSession + '_>, BackendError> {
+        reject_pinned_path_operation(dst)?;
         let dst_path = self.resolve(dst)?;
         self.check_conflict_support(&on_conflict)?;
         // Range sessions always stage, including overwrite, so their ownership contract holds.
@@ -664,6 +826,7 @@ impl BackendAdapter for LocalFsAdapter {
     }
 
     async fn mkdir(&self, parent: &ObjectRef, name: &str) -> Result<ObjectRef, BackendError> {
+        reject_pinned_path_operation(parent)?;
         let parent_path = self.resolve(parent)?;
         let new_dir = parent_path.join(name);
         debug!(
@@ -684,6 +847,7 @@ impl BackendAdapter for LocalFsAdapter {
         object: &ObjectRef,
         mtime: std::time::SystemTime,
     ) -> Result<(), BackendError> {
+        reject_pinned_path_operation(object)?;
         let path = self.resolve(object)?;
         tokio::task::spawn_blocking(move || {
             iris_platform_integration::file_times::preserve_modified_time(&path, mtime)
@@ -700,6 +864,8 @@ impl BackendAdapter for LocalFsAdapter {
         dst: &ObjectRef,
         options: CopyOptions,
     ) -> Result<OperationTicket, BackendError> {
+        reject_pinned_path_operation(src)?;
+        reject_pinned_path_operation(dst)?;
         let src_path = self.resolve(src)?;
         let dst_path = self.resolve(dst)?;
         debug!(
@@ -746,6 +912,8 @@ impl BackendAdapter for LocalFsAdapter {
         dst: &ObjectRef,
         options: MoveOptions,
     ) -> Result<OperationTicket, BackendError> {
+        reject_pinned_path_operation(src)?;
+        reject_pinned_path_operation(dst)?;
         let src_path = self.resolve(src)?;
         let dst_path = self.resolve(dst)?;
         debug!(
@@ -775,6 +943,7 @@ impl BackendAdapter for LocalFsAdapter {
         object: &ObjectRef,
         mode: DeleteMode,
     ) -> Result<OperationTicket, BackendError> {
+        reject_pinned_path_operation(object)?;
         let path = self.resolve(object)?;
         debug!(
             backend_id = %self.backend_id,
@@ -822,6 +991,25 @@ impl BackendAdapter for LocalFsAdapter {
         object: &ObjectRef,
         level: MetadataLevel,
     ) -> Result<MetadataResult, BackendError> {
+        if let Some(pin) = local_move_pin(object) {
+            if pin.key != object.key || pin.key.backend_id != self.backend_id {
+                return Err(BackendError::Unsupported {
+                    operation: "local move source pin belongs to a different object",
+                });
+            }
+            let path = PathBuf::from(&object.display_path);
+            let pin_file = pin
+                .try_clone_file()
+                .map_err(|e| BackendError::Internal(Box::new(e)))?;
+            let metadata = tokio::task::spawn_blocking(move || {
+                pin_file
+                    .metadata()
+                    .map_err(|e| BackendError::Internal(Box::new(e)))
+            })
+            .await
+            .map_err(|e| BackendError::Internal(Box::new(e)))??;
+            return Ok(metadata_result(&path, &metadata, level));
+        }
         let path = self.resolve(object)?;
         let metadata = fs::metadata(&path)
             .await
@@ -831,8 +1019,118 @@ impl BackendAdapter for LocalFsAdapter {
     }
 
     async fn get_stable_id(&self, object: &ObjectRef) -> Result<StableId, BackendError> {
+        if let Some(pin) = local_move_pin(object) {
+            if pin.key != object.key || pin.key.backend_id != self.backend_id {
+                return Err(BackendError::Unsupported {
+                    operation: "local move source pin belongs to a different object",
+                });
+            }
+            return Ok(pin.stable_id.clone());
+        }
         let path = self.resolve(object)?;
         get_stable_id(&path)
+    }
+
+    async fn pin_move_source(&self, source: &ObjectRef) -> Result<ObjectRef, BackendError> {
+        if source.key.backend_id != self.backend_id {
+            return Err(BackendError::Unsupported {
+                operation: "local move source belongs to a different backend",
+            });
+        }
+        if self.network_mount {
+            return Err(BackendError::Unsupported {
+                operation: "pin immutable move source on NFS share",
+            });
+        }
+        if let Some(pin) = local_move_pin(source) {
+            // Idempotent re-pin: validate the live handle is still usable.
+            require_move_source_pin(source, &self.backend_id)?;
+            pin.try_clone_file()
+                .map_err(|e| BackendError::Internal(Box::new(e)))?;
+            return Ok(source.clone());
+        }
+        source.ensure_operable()?;
+        move_pin::validate_relative_components(std::path::Path::new(&source.display_path))
+            .map_err(|e| BackendError::Internal(Box::new(e)))?;
+        let root = self.root.clone();
+        let relative = std::path::PathBuf::from(&source.display_path);
+        // The path key is the directory entry, never the file identity: read
+        // the expected native identity from the listing context and fail
+        // closed when it is absent.
+        let Some(expected) = native_file_id(source).cloned() else {
+            return Err(BackendError::Unsupported {
+                operation: "pin immutable move source without native file identity",
+            });
+        };
+        let Some(expected_root) = self.pinned_root_id.clone() else {
+            return Err(BackendError::Unsupported {
+                operation: "pin immutable move source without trusted root identity",
+            });
+        };
+        // Bind the opaque native file id to the exact directory entry selected
+        // by this ref. A hardlink shares a native id with another name, but a
+        // path-key mismatch must never let the pin/delete target that other
+        // link instead.
+        let entry_path = self.root.join(&relative);
+        let expected_entry_key =
+            StableId(iris_platform_integration::staging::encode_path(&entry_path));
+        if source.key.stable_id != expected_entry_key {
+            return Err(BackendError::Unsupported {
+                operation: "local move source entry key does not match its path",
+            });
+        }
+        // Hold path creation and its owner on the same worker: a cancelled pin
+        // future must not leak handles. `spawn_blocking` still runs to
+        // completion after cancellation, and every acquired handle is closed by
+        // Drop when the result is dropped.
+        let expected_for_pin = expected.clone();
+        let (ancestors, chain, file_handle) = tokio::task::spawn_blocking(move || {
+            move_pin::windows::pin_ntfs_regular_file(
+                &root,
+                &relative,
+                &expected_for_pin,
+                Some(&expected_root),
+            )
+        })
+        .await
+        .map_err(|e| BackendError::Internal(Box::new(e)))??;
+        // Regular-file enforcement already happened on the handle inside
+        // `pin_ntfs_regular_file` (reparse and directory bits, component-wise
+        // final-path containment); no path-based re-check is done here.
+        let pin = move_pin::windows::create_pin(
+            source.key.clone(),
+            expected.clone(),
+            ancestors,
+            chain,
+            file_handle,
+        );
+        Ok(pinned_context(source, pin))
+    }
+
+    async fn delete_pinned_move_source(&self, source: &ObjectRef) -> Result<(), BackendError> {
+        require_move_source_pin(source, &self.backend_id)?;
+        // Clone the Arc so the blocking worker owns the pin: cancellation of
+        // this future cannot leave a detached task with a dangling borrow, and
+        // Drop still closes the handle on every path.
+        let owned = local_move_pin(source)
+            .cloned()
+            .ok_or(BackendError::Unsupported {
+                operation: "local move source pin required",
+            })?;
+        tokio::task::spawn_blocking(move || move_pin::windows::mark_pinned_for_deletion(&owned))
+            .await
+            .map_err(|e| BackendError::Internal(Box::new(e)))??;
+        Ok(())
+    }
+
+    async fn release_move_source_pin(&self, source: &ObjectRef) -> Result<(), BackendError> {
+        let pin = require_move_source_pin(source, &self.backend_id)?;
+        // Idempotent: closing an already-released pin is a no-op. The file,
+        // the retained chain and the retained ancestors close immediately so
+        // a blocked root/component/ancestor rename proceeds while the pinned
+        // ref stays alive.
+        pin.release_all();
+        Ok(())
     }
 
     fn capabilities(&self) -> CapabilitySet {
@@ -2204,5 +2502,234 @@ mod tests {
         }
 
         assert!(target_dir.join("keep.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn list_uses_path_keys_with_native_identity_in_context() {
+        use crate::localfs::move_pin::native_file_id;
+        use iris_core_domain::backend_adapter::BackendAdapter;
+        let temp = TempDir::new().unwrap();
+        std::fs::write(temp.path().join("a.txt"), b"a").unwrap();
+        std::fs::write(temp.path().join("b.txt"), b"b").unwrap();
+        std::fs::create_dir(temp.path().join("sub")).unwrap();
+        std::fs::write(temp.path().join("sub").join("c.txt"), b"c").unwrap();
+        let id = BackendId("list-native".into());
+        let adapter = LocalFsAdapter::new(temp.path().into(), id.clone());
+        let root = root_ref(&id);
+        let page = adapter.list_names(&root, None).await.unwrap();
+        assert!(!page.entries.is_empty());
+        for entry in &page.entries {
+            let name = &entry.name();
+            let full = temp.path().join(&name.object_ref.display_path);
+            // Directory-entry key: path-encoded, never the native file id.
+            let expected_key = StableId(iris_platform_integration::staging::encode_path(&full));
+            assert_eq!(
+                name.object_ref.key.stable_id, expected_key,
+                "listed {} must use its path-encoded entry key",
+                name.name
+            );
+            assert!(
+                !name.is_inaccessible,
+                "accessible entry must not be marked inaccessible"
+            );
+            // Regular files carry the native identity only in context;
+            // directories carry none.
+            if name.is_dir || name.is_symlink {
+                assert!(
+                    native_file_id(&name.object_ref).is_none(),
+                    "listed {} must not carry a native identity",
+                    name.name
+                );
+            } else {
+                assert_eq!(
+                    native_file_id(&name.object_ref).cloned(),
+                    Some(get_stable_id(&full).unwrap()),
+                    "listed regular file {} must carry its native identity in context",
+                    name.name
+                );
+            }
+        }
+        // Distinct files have distinct entry keys; same file re-listed is stable.
+        let ids: Vec<_> = page
+            .entries
+            .iter()
+            .map(|e| e.name().object_ref.key.stable_id.clone())
+            .collect();
+        let mut sorted = ids.clone();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        sorted.dedup_by(|a, b| a.0 == b.0);
+        assert_eq!(sorted.len(), ids.len(), "entry keys must distinguish files");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_distinguishes_hardlinks_and_symlinks_by_path_key() {
+        use crate::localfs::move_pin::native_file_id;
+        use iris_core_domain::backend_adapter::BackendAdapter;
+        let temp = TempDir::new().unwrap();
+        std::fs::write(temp.path().join("regular.txt"), b"shared").unwrap();
+        std::fs::hard_link(
+            temp.path().join("regular.txt"),
+            temp.path().join("hardlink.txt"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("regular.txt", temp.path().join("link.txt")).unwrap();
+        std::os::unix::fs::symlink("missing-target", temp.path().join("dangling.txt")).unwrap();
+        let id = BackendId("list-links".into());
+        let adapter = LocalFsAdapter::new(temp.path().into(), id.clone());
+        let page = adapter.list_names(&root_ref(&id), None).await.unwrap();
+        assert_eq!(page.entries.len(), 4);
+        let by_name = |name: &str| {
+            page.entries
+                .iter()
+                .find(|entry| entry.name().name == name)
+                .unwrap_or_else(|| panic!("listed {name}"))
+                .name()
+                .clone()
+        };
+        let regular = by_name("regular.txt");
+        let hardlink = by_name("hardlink.txt");
+        let link = by_name("link.txt");
+        let dangling = by_name("dangling.txt");
+        // Each directory entry has a distinct path-encoded key, even the two
+        // names sharing one inode.
+        let mut keys = vec![
+            regular.object_ref.key.stable_id.clone(),
+            hardlink.object_ref.key.stable_id.clone(),
+            link.object_ref.key.stable_id.clone(),
+            dangling.object_ref.key.stable_id.clone(),
+        ];
+        keys.sort_by(|a, b| a.0.cmp(&b.0));
+        keys.dedup_by(|a, b| a.0 == b.0);
+        assert_eq!(keys.len(), 4, "entry keys must distinguish every name");
+        // The regular file and its hardlink share one native identity, but
+        // only in context.
+        let regular_native = native_file_id(&regular.object_ref)
+            .cloned()
+            .expect("regular file context");
+        assert_eq!(
+            native_file_id(&hardlink.object_ref).cloned(),
+            Some(regular_native.clone()),
+            "hardlink must share the regular file's native identity in context"
+        );
+        assert_eq!(
+            regular_native,
+            get_stable_id(&temp.path().join("regular.txt")).unwrap()
+        );
+        assert!(!regular.is_symlink);
+        assert!(!hardlink.is_symlink);
+        // Symlinks (including the dangling link) stay symlinks from the
+        // no-follow file type, with no native context and distinct keys.
+        for listed in [&link, &dangling] {
+            assert!(listed.is_symlink, "{} must stay a symlink", listed.name);
+            assert!(
+                !listed.is_inaccessible,
+                "{} must not be marked inaccessible",
+                listed.name
+            );
+            assert!(
+                native_file_id(&listed.object_ref).is_none(),
+                "{} must not carry a native identity",
+                listed.name
+            );
+        }
+    }
+
+    #[test]
+    fn adapter_retains_trusted_root_identity_at_selection() {
+        let temp = TempDir::new().unwrap();
+        let id = BackendId("root-id".into());
+        // Existing root: trusted native identity is retained.
+        std::fs::write(temp.path().join("x"), b"x").unwrap();
+        let adapter = LocalFsAdapter::new(temp.path().into(), id.clone());
+        let expected = get_stable_id(temp.path()).unwrap();
+        assert_eq!(adapter.pinned_root_id, Some(expected));
+        // Missing root: no trusted identity, pin still fails closed later.
+        let missing = temp.path().join("missing-root");
+        let adapter_missing = LocalFsAdapter::new(missing, id.clone());
+        assert_eq!(adapter_missing.pinned_root_id, None);
+    }
+
+    #[tokio::test]
+    async fn move_source_pin_stays_disabled_and_fails_closed_off_ntfs() {
+        use crate::localfs::move_pin::native_file_context;
+        use iris_core_domain::backend_adapter::BackendAdapter;
+        let temp = TempDir::new().unwrap();
+        std::fs::write(temp.path().join("file"), b"data").unwrap();
+        let id = BackendId("pin-disabled".into());
+        let adapter = LocalFsAdapter::new(temp.path().into(), id.clone());
+        // Capabilities remain disabled: no cross-backend Move is claimed.
+        assert!(!adapter.capabilities().can_pin_move_source);
+        assert!(!adapter.capabilities().can_conditional_trash);
+        // Directory-entry key with the native identity only in context.
+        let path_key = StableId(iris_platform_integration::staging::encode_path(
+            &temp.path().join("file"),
+        ));
+        let native = get_stable_id(&temp.path().join("file")).unwrap();
+        let source = ObjectRef {
+            context: Some(native_file_context(native)),
+            local_path_is_lossy: false,
+            key: ObjectKey {
+                backend_id: id.clone(),
+                stable_id: path_key,
+            },
+            parent_stable_id: None,
+            display_path: "file".to_string(),
+        };
+        // A ref without native context never reaches the platform pin: the
+        // path key alone cannot authorize a move source.
+        let bare = ObjectRef {
+            context: None,
+            ..source.clone()
+        };
+        assert!(
+            matches!(
+                adapter.pin_move_source(&bare).await,
+                Err(BackendError::Unsupported {
+                    operation: "pin immutable move source without native file identity"
+                })
+            ),
+            "pin without native context must fail closed"
+        );
+        // A shared native ID is insufficient when the ObjectKey names a
+        // different directory entry: bind the path-key to the displayed path.
+        // The listing fixture below separately proves real hardlink aliases
+        // share native identity while retaining distinct entry keys.
+        let mismatched_entry = ObjectRef {
+            display_path: "alias".to_string(),
+            ..source.clone()
+        };
+        assert!(matches!(
+            adapter.pin_move_source(&mismatched_entry).await,
+            Err(BackendError::Unsupported {
+                operation: "local move source entry key does not match its path"
+            })
+        ));
+        // Off Windows (or off NTFS) the pin fails closed without deleting.
+        let pinned = adapter.pin_move_source(&source).await;
+        #[cfg(not(windows))]
+        assert!(
+            matches!(
+                pinned,
+                Err(BackendError::Unsupported {
+                    operation: "pin immutable move source"
+                })
+            ),
+            "non-Windows pin must fail closed: {pinned:?}"
+        );
+        #[cfg(windows)]
+        let _ = pinned;
+        assert_eq!(std::fs::read(temp.path().join("file")).unwrap(), b"data");
+        // Foreign context types are not pins: path operations still apply,
+        // while pin lifecycle methods fail closed.
+        let unbound = ObjectRef {
+            context: Some(iris_core_domain::types::object::ObjectContext::new(
+                "not-a-pin".to_string(),
+            )),
+            ..source.clone()
+        };
+        assert!(adapter.stat(&unbound).await.is_ok());
+        assert!(adapter.delete_pinned_move_source(&unbound).await.is_err());
+        assert!(adapter.release_move_source_pin(&unbound).await.is_err());
     }
 }

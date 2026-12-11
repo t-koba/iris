@@ -1,0 +1,1538 @@
+//! Production Windows NTFS regular-file move-source pin.
+//!
+//! The pin binds to a validated root and a selected file identity, blocks
+//! mutable writers while held, serves stat/full/range reads from the pinned
+//! handle via positional reads, and deletes only the pinned link by handle
+//! after the caller has verified the copy. Capabilities stay disabled
+//! (`can_pin_move_source` and `can_conditional_trash` remain false) until a
+//! later step enables the cross-backend Move path; this module only provides
+//! the lifecycle.
+//!
+//! Race safety comes from retained ancestry plus component-wise
+//! open-then-validate: every ancestor from the volume/drive root down to the
+//! configured root's parent is opened top-down and retained, then the root,
+//! every intermediate directory and the file are opened under the
+//! already-retained parent. Each level is validated by handle (plain
+//! directory, NTFS, same volume, final-path exact match for its prefix; the
+//! root additionally matches the trusted identity captured at adapter
+//! construction, the file additionally matches the listed native identity and
+//! the requested relative name). Holding every ancestor blocks its own
+//! rename/removal for the pin lifecycle only, so a parent-path replacement
+//! cannot divert a descendant open to a same-text path under a different root
+//! object: every descendant open resolves under an already-retained parent
+//! and its final-path containment is checked against the live retained root,
+//! not merely stale text. The file itself is opened with `FILE_SHARE_READ`
+//! (denying writers, rename and unlink). A validate-then-resolve-by-path
+//! check alone would leave a replacement window and is not used.
+//!
+//! Reads never use `File::try_clone` + `seek`: duplicated Windows handles
+//! share the file cursor, so concurrent range/full reads would race. All
+//! pinned reads use positional `read_at`/`seek_read` via
+//! [`PinnedPositionalReader`], giving each stream an independent logical
+//! offset without moving any shared cursor. The async stream never blocks
+//! the Tokio executor: each positional chunk runs on the blocking pool via
+//! a single bounded `spawn_blocking` task, preserving positional correctness
+//! and closing the cloned handle on cancellation/drop.
+//!
+//! The trusted root identity captured at adapter construction is required:
+//! pinning without it fails closed instead of accepting a live root without
+//! binding. `release_all` closes the file, the retained chain and the retained
+//! ancestors immediately (idempotent), so a blocked root/intermediate/ancestor
+//! rename proceeds while the pinned ref stays alive; drop is the backstop.
+//! Ancestors are acquired and released only for the pin lifecycle, never for
+//! the adapter lifetime.
+//!
+//! Deletion uses link-specific POSIX disposition
+//! (`FILE_DISPOSITION_FLAG_POSIX_SEMANTICS`); a late hard link removes only
+//! the pinned link and never shared data, and unsupported platforms fail
+//! closed instead of falling back to legacy disposition.
+
+use iris_core_domain::types::error::BackendError;
+use iris_core_domain::types::object::{ObjectContext, ObjectKey, ObjectRef, StableId};
+use std::fs::File;
+use std::future::Future;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// Opaque pin held in an [`ObjectRef`] context. The directory chain (root +
+/// every intermediate component) is retained while pinned so none of the
+/// validated components can be renamed away mid-move; the ancestors above the
+/// configured root (volume/drive root down to the root's parent) are retained
+/// separately for the pin lifecycle only, so a parent-path replacement cannot
+/// divert a descendant open to a same-text path under a different root object.
+/// The file handle is taken on delete/release and closed on drop. The file,
+/// the chain and the ancestors are behind interior mutability so `release_all`
+/// can close everything immediately while the `Arc` (and its `ObjectRef`)
+/// stays alive. Ancestors are never retained for the adapter lifetime.
+#[allow(dead_code)]
+pub struct LocalMoveSourcePin {
+    pub key: ObjectKey,
+    pub stable_id: StableId,
+    chain: Mutex<Option<Vec<File>>>,
+    ancestors: Mutex<Option<Vec<File>>>,
+    file: Mutex<Option<File>>,
+}
+
+#[allow(dead_code)]
+impl LocalMoveSourcePin {
+    fn new(
+        key: ObjectKey,
+        stable_id: StableId,
+        ancestors: Vec<File>,
+        chain: Vec<File>,
+        file: File,
+    ) -> Self {
+        Self {
+            key,
+            stable_id,
+            chain: Mutex::new(Some(chain)),
+            ancestors: Mutex::new(Some(ancestors)),
+            file: Mutex::new(Some(file)),
+        }
+    }
+
+    /// Number of retained directory handles (root + intermediates). Zero
+    /// after `release_all` or drop. Ancestors above the root are counted
+    /// separately via [`Self::ancestor_len`].
+    pub fn chain_len(&self) -> usize {
+        self.chain
+            .lock()
+            .map(|guard| guard.as_ref().map(Vec::len).unwrap_or(0))
+            .unwrap_or(0)
+    }
+
+    /// Number of retained ancestor handles (volume/drive root down to the
+    /// root's parent). Zero for a drive/volume-root pin and after
+    /// `release_all` or drop.
+    pub fn ancestor_len(&self) -> usize {
+        self.ancestors
+            .lock()
+            .map(|guard| guard.as_ref().map(Vec::len).unwrap_or(0))
+            .unwrap_or(0)
+    }
+
+    /// Whether the retained chain has been released (closed immediately).
+    pub fn is_chain_released(&self) -> bool {
+        self.chain
+            .lock()
+            .map(|guard| guard.is_none())
+            .unwrap_or(true)
+    }
+
+    /// Whether the retained ancestors have been released (closed immediately).
+    pub fn is_ancestors_released(&self) -> bool {
+        self.ancestors
+            .lock()
+            .map(|guard| guard.is_none())
+            .unwrap_or(true)
+    }
+
+    /// Whether the file, the chain and the ancestors have all been released.
+    pub fn is_fully_released(&self) -> bool {
+        self.is_released() && self.is_chain_released() && self.is_ancestors_released()
+    }
+
+    /// Borrow the live file handle for handle-bound stat/read/delete.
+    pub fn with_file<T>(&self, f: impl FnOnce(&File) -> io::Result<T>) -> io::Result<T> {
+        let guard = self
+            .file
+            .lock()
+            .map_err(|_| io::Error::other("move source pin is poisoned"))?;
+        let file = guard.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "move source pin has been released")
+        })?;
+        f(file)
+    }
+
+    /// Clone the handle for positional reads. Callers must use positional
+    /// `read_at`/`seek_read` (see [`PinnedPositionalReader`)) and must never
+    /// `seek` the clone: duplicated handles share the file cursor on Windows.
+    pub fn try_clone_file(&self) -> io::Result<File> {
+        self.with_file(|file| file.try_clone())
+    }
+
+    /// Take the file handle, closing it on drop. Idempotent.
+    pub fn take_file(&self) -> Option<File> {
+        self.file.lock().ok()?.take()
+    }
+
+    /// Take the retained chain, closing every directory handle on drop.
+    /// Idempotent: returns `None` when already released.
+    pub fn take_chain(&self) -> Option<Vec<File>> {
+        self.chain.lock().ok()?.take()
+    }
+
+    /// Take the retained ancestors, closing every directory handle on drop.
+    /// Idempotent: returns `None` when already released.
+    pub fn take_ancestors(&self) -> Option<Vec<File>> {
+        self.ancestors.lock().ok()?.take()
+    }
+
+    /// Close the file, the entire retained chain and the retained ancestors
+    /// immediately. Idempotent: already-released handles are a no-op. After
+    /// this returns, a root, intermediate or ancestor rename blocked by share
+    /// reservations proceeds even while the pinned `ObjectRef`/`Arc` stays
+    /// alive; drop is only the backstop.
+    pub fn release_all(&self) {
+        drop(self.take_file());
+        drop(self.take_chain());
+        drop(self.take_ancestors());
+    }
+
+    pub fn is_released(&self) -> bool {
+        self.file
+            .lock()
+            .map(|guard| guard.is_none())
+            .unwrap_or(true)
+    }
+}
+
+impl Drop for LocalMoveSourcePin {
+    fn drop(&mut self) {
+        // Closing the file first, then the chain and ancestors, releases share
+        // reservations; a blocked component/ancestor rename proceeds only after
+        // the pin is gone. `release_all` already took these on the explicit
+        // path; drop only covers the cancellation/drop path.
+        if let Ok(mut guard) = self.file.try_lock() {
+            drop(guard.take());
+        }
+        if let Ok(mut guard) = self.chain.try_lock() {
+            drop(guard.take());
+        }
+        if let Ok(mut guard) = self.ancestors.try_lock() {
+            drop(guard.take());
+        }
+    }
+}
+
+pub fn local_move_pin(object: &ObjectRef) -> Option<&Arc<LocalMoveSourcePin>> {
+    object.context.as_ref()?.downcast_ref()
+}
+
+/// Native file identity for a listed LocalFS regular-file entry.
+///
+/// The entry's `ObjectKey.stable_id` is always the path-encoded directory
+/// entry (one key per name, so hardlinks and symlinks never collide). The
+/// native `dev:ino` / `volume:file_index` identity lives here, in a redacted
+/// `ObjectContext`, and only `pin_move_source` reads it as its expected
+/// identity.
+#[derive(Clone)]
+pub struct LocalNativeFileId(StableId);
+
+impl LocalNativeFileId {
+    pub fn new(id: StableId) -> Self {
+        Self(id)
+    }
+
+    pub fn id(&self) -> &StableId {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for LocalNativeFileId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LocalNativeFileId([redacted])")
+    }
+}
+
+/// Attach a listed regular file's native identity to its entry context.
+pub fn native_file_context(id: StableId) -> ObjectContext {
+    ObjectContext::new(LocalNativeFileId::new(id))
+}
+
+/// Expected native identity for `pin_move_source`, or `None` when the ref was
+/// not built by a listing (UI L0 refs, ad-hoc paths). Pin fails closed.
+pub fn native_file_id(object: &ObjectRef) -> Option<&StableId> {
+    object
+        .context
+        .as_ref()?
+        .downcast_ref::<LocalNativeFileId>()
+        .map(LocalNativeFileId::id)
+}
+
+/// Path operations on a pinned ref must never resolve by name.
+pub fn reject_pinned_path_operation(object: &ObjectRef) -> Result<(), BackendError> {
+    if local_move_pin(object).is_some() {
+        return Err(BackendError::Unsupported {
+            operation: "path operation on a pinned local move source",
+        });
+    }
+    Ok(())
+}
+
+pub fn require_move_source_pin<'a>(
+    object: &'a ObjectRef,
+    backend_id: &iris_core_domain::types::object::BackendId,
+) -> Result<&'a LocalMoveSourcePin, BackendError> {
+    let pin = local_move_pin(object).ok_or(BackendError::Unsupported {
+        operation: "local move source pin required",
+    })?;
+    if pin.key != object.key {
+        return Err(BackendError::Unsupported {
+            operation: "local move source pin belongs to a different object",
+        });
+    }
+    // The pool check is structural: LocalFsAdapter has no pool, but the backend
+    // id still binds the pin to its originating adapter instance family.
+    if pin.key.backend_id != *backend_id {
+        return Err(BackendError::Unsupported {
+            operation: "local move source pin belongs to a different backend",
+        });
+    }
+    Ok(pin)
+}
+
+/// Reject traversal, absolute and non-normal components. Regular-file pins only.
+pub fn validate_relative_components(relative: &Path) -> io::Result<()> {
+    let mut count = 0;
+    for component in relative.components() {
+        match component {
+            Component::Normal(_) => count += 1,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "move source path '{}' must be relative with only normal components",
+                        relative.display()
+                    ),
+                ));
+            }
+        }
+    }
+    if count == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "move source must name a regular file, not the root",
+        ));
+    }
+    Ok(())
+}
+
+/// Join validated normal components under root without re-resolving by path.
+pub fn join_validated_relative(root: &Path, relative: &Path) -> io::Result<PathBuf> {
+    validate_relative_components(relative)?;
+    let mut full = root.to_path_buf();
+    for component in relative.components() {
+        if let Component::Normal(name) = component {
+            full.push(name);
+        }
+    }
+    Ok(full)
+}
+
+/// Case-insensitive containment of a final handle path inside a root final path.
+/// Returns the remainder after the root separator, or None when outside.
+///
+/// Trailing separators on root_final are ignored for the prefix match so a
+/// volume root normalized with a trailing separator still contains children.
+/// Empty remainders, duplicate boundary separators and sibling-prefix matches
+/// are all rejected.
+pub fn final_path_remainder<'a>(root_final: &'a str, file_final: &'a str) -> Option<&'a str> {
+    // Both inputs come from the same normalization, so the prefix form
+    // matches. Compare case-insensitively.
+    let root_trimmed = root_final.trim_end_matches(['\\', '/']);
+    if root_trimmed.is_empty() {
+        return None;
+    }
+    let root_len = root_trimmed.len();
+    let prefix = file_final.get(..root_len)?;
+    if !prefix.eq_ignore_ascii_case(root_trimmed) {
+        return None;
+    }
+    let rest = file_final.get(root_len..)?;
+    let sep = rest.chars().next()?;
+    if sep != '\\' && sep != '/' {
+        return None;
+    }
+    let remainder = rest.get(1..)?;
+    if remainder.is_empty() {
+        return None;
+    }
+    // A second boundary separator means the child path had a doubled separator:
+    // reject rather than returning a remainder with a leading separator.
+    if remainder.starts_with(['\\', '/']) {
+        return None;
+    }
+    Some(remainder)
+}
+
+/// Remainder must equal the requested relative path (separators normalized,
+/// case-insensitive). Catches intermediate reparse traversal that lands back
+/// inside the root with a different resolved name.
+pub fn remainder_matches_relative(remainder: &str, relative: &Path) -> bool {
+    let mut expected = String::new();
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return false;
+        };
+        if !expected.is_empty() {
+            expected.push('\\');
+        }
+        // Strict fail-closed conversion: a non-Unicode component can never
+        // equal the handle final-path remainder.
+        let Some(name_str) = name.to_str() else {
+            return false;
+        };
+        expected.push_str(name_str);
+    }
+    if remainder.len() != expected.len() {
+        return false;
+    }
+    remainder.eq_ignore_ascii_case(&expected)
+}
+
+/// Filesystem gate for the pin: only NTFS volumes are supported.
+pub fn is_ntfs_filesystem_name(name: &str) -> bool {
+    name == "NTFS"
+}
+
+pub fn pinned_context(source: &ObjectRef, pin: Arc<LocalMoveSourcePin>) -> ObjectRef {
+    ObjectRef {
+        context: Some(ObjectContext::new(pin)),
+        ..source.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Positional read stream for pinned handles. Each stream owns an independent
+// logical offset; the underlying `File` is only ever read positionally, so
+// concurrent full/range/sequential streams never share a cursor. The async
+// path never blocks the Tokio executor: each chunk runs on the blocking pool
+// in a single bounded `spawn_blocking` task.
+// ---------------------------------------------------------------------------
+
+/// Max bytes per blocking positional chunk. Bounds the allocation and the
+/// time a blocking-pool thread holds the cloned handle while preserving
+/// positional correctness across polls.
+const PINNED_READ_CHUNK: usize = 64 * 1024;
+
+/// Positional read without moving any shared cursor.
+fn positional_read(file: &File, buf: &mut [u8], pos: u64) -> io::Result<usize> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_at(buf, pos)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        file.seek_read(buf, pos)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, buf, pos);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "positional pinned reads require Unix or Windows",
+        ))
+    }
+}
+
+/// Independent-offset read stream over a pinned handle.
+///
+/// The owned `File` is read only with positional `read_at` (Unix) /
+/// `seek_read` (Windows). No `seek` is ever performed, so any number of
+/// clones/duplicates share no cursor state.
+///
+/// The synchronous `Read` impl performs the positional read inline (used by
+/// tests and non-async callers). The `AsyncRead` impl never blocks the
+/// executor: it offloads each positional chunk to the blocking pool with at
+/// most one in-flight `spawn_blocking` task. The cloned handle moves into
+/// that worker, so cancellation/drop still closes it (the worker owns it
+/// until the chunk completes); no detached borrow outlives the reader.
+pub struct PinnedPositionalReader {
+    file: Option<File>,
+    pos: u64,
+    remaining: u64,
+    stash: Vec<u8>,
+    stash_off: usize,
+    pending: Option<tokio::task::JoinHandle<(File, io::Result<Vec<u8>>)>>,
+}
+
+impl PinnedPositionalReader {
+    /// Create a reader starting at `offset` serving exactly `length` bytes.
+    /// `length` is the caller-computed content length (full size or range
+    /// length); reads past EOF yield EOF without error.
+    pub fn new(file: File, offset: u64, length: u64) -> Self {
+        Self {
+            file: Some(file),
+            pos: offset,
+            remaining: length,
+            stash: Vec::new(),
+            stash_off: 0,
+            pending: None,
+        }
+    }
+
+    /// Bytes still to serve.
+    pub fn remaining(&self) -> u64 {
+        self.remaining
+    }
+}
+
+impl std::io::Read for PinnedPositionalReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.remaining == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        // Serve already-read bytes first without touching the handle.
+        if self.stash_off < self.stash.len() {
+            let available = &self.stash[self.stash_off..];
+            let to_copy = std::cmp::min(
+                available.len() as u64,
+                std::cmp::min(buf.len() as u64, self.remaining),
+            ) as usize;
+            buf[..to_copy].copy_from_slice(&available[..to_copy]);
+            self.stash_off += to_copy;
+            self.pos += to_copy as u64;
+            self.remaining -= to_copy as u64;
+            if self.stash_off >= self.stash.len() {
+                self.stash.clear();
+                self.stash_off = 0;
+            }
+            return Ok(to_copy);
+        }
+        if self.pending.is_some() {
+            // An async chunk is in flight; a synchronous read must not race
+            // its file position. Callers never mix sync and async on one
+            // stream.
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "pinned async read is in flight",
+            ));
+        }
+        let file = self.file.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "pinned reader has been released")
+        })?;
+        let to_read = std::cmp::min(buf.len() as u64, self.remaining) as usize;
+        if to_read == 0 {
+            return Ok(0);
+        }
+        match positional_read(file, &mut buf[..to_read], self.pos) {
+            Ok(0) => {
+                self.remaining = 0;
+                Ok(0)
+            }
+            Ok(n) => {
+                self.pos += n as u64;
+                self.remaining -= n as u64;
+                Ok(n)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for PinnedPositionalReader {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let this = self.get_mut();
+        loop {
+            if this.remaining == 0 || buf.remaining() == 0 {
+                return std::task::Poll::Ready(Ok(()));
+            }
+            // Serve bytes already read by the blocking worker first.
+            if this.stash_off < this.stash.len() {
+                let available_len = this.stash.len() - this.stash_off;
+                let to_copy = std::cmp::min(
+                    available_len as u64,
+                    std::cmp::min(buf.remaining() as u64, this.remaining),
+                ) as usize;
+                if to_copy == 0 {
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                let dst = buf.initialize_unfilled();
+                let n = std::cmp::min(dst.len(), to_copy);
+                dst[..n].copy_from_slice(&this.stash[this.stash_off..this.stash_off + n]);
+                buf.advance(n);
+                this.stash_off += n;
+                this.pos += n as u64;
+                this.remaining -= n as u64;
+                if this.stash_off >= this.stash.len() {
+                    this.stash.clear();
+                    this.stash_off = 0;
+                }
+                return std::task::Poll::Ready(Ok(()));
+            }
+            // Poll the in-flight blocking chunk, if any.
+            if let Some(pending) = this.pending.as_mut() {
+                match std::pin::Pin::new(pending).poll(cx) {
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                    std::task::Poll::Ready(Ok((file, Ok(data)))) => {
+                        this.file = Some(file);
+                        this.pending = None;
+                        if data.is_empty() {
+                            // EOF before the claimed length: stop rather than spin.
+                            this.remaining = 0;
+                            return std::task::Poll::Ready(Ok(()));
+                        }
+                        this.stash = data;
+                        this.stash_off = 0;
+                        continue;
+                    }
+                    std::task::Poll::Ready(Ok((file, Err(e)))) => {
+                        this.file = Some(file);
+                        this.pending = None;
+                        return std::task::Poll::Ready(Err(e));
+                    }
+                    std::task::Poll::Ready(Err(join)) => {
+                        // The worker failed or was cancelled; its owned clone
+                        // is closed with the task. Fail closed without spinning.
+                        this.pending = None;
+                        this.remaining = 0;
+                        this.stash.clear();
+                        this.stash_off = 0;
+                        return std::task::Poll::Ready(Err(io::Error::other(format!(
+                            "pinned read background task failed: {join}"
+                        ))));
+                    }
+                }
+            }
+            // Start the next bounded positional chunk on the blocking pool.
+            let file = match this.file.take() {
+                Some(file) => file,
+                None => {
+                    return std::task::Poll::Ready(Err(io::Error::other(
+                        "pinned read is already in flight",
+                    )));
+                }
+            };
+            let to_read = std::cmp::min(buf.remaining() as u64, this.remaining) as usize;
+            let to_read = std::cmp::min(to_read, PINNED_READ_CHUNK);
+            if to_read == 0 {
+                this.file = Some(file);
+                return std::task::Poll::Ready(Ok(()));
+            }
+            let pos = this.pos;
+            this.pending = Some(tokio::task::spawn_blocking(move || {
+                let mut owned = vec![0u8; to_read];
+                let out: io::Result<Vec<u8>> = match positional_read(&file, &mut owned, pos) {
+                    Ok(0) => Ok(Vec::new()),
+                    Ok(n) => {
+                        owned.truncate(n);
+                        Ok(owned)
+                    }
+                    Err(e) => Err(e),
+                };
+                (file, out)
+            }));
+            // Loop immediately to poll the new task and register the waker.
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Windows handle implementation. Only APIs already exercised by the existing
+// synthetic probes are used, plus `GetFinalPathNameByHandleW` for the
+// post-open containment check. No new dependencies or WDK features.
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+pub mod windows {
+    use super::*;
+    use std::mem::size_of;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileAttributeTagInfo, FileDispositionInfo, FileDispositionInfoEx, FileStandardInfo,
+        GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
+        SetFileInformationByHandle, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_FLAG_DELETE,
+        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_INFO_BY_HANDLE_CLASS,
+        FILE_NAME_NORMALIZED, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_STANDARD_INFO,
+    };
+
+    pub fn open_for_disposition(path: &Path, sharing: FILE_SHARE_MODE) -> io::Result<File> {
+        std::fs::OpenOptions::new()
+            .access_mode(GENERIC_READ | DELETE)
+            .share_mode(sharing)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+    }
+
+    pub fn pin_file(path: &Path) -> io::Result<File> {
+        open_for_disposition(path, FILE_SHARE_READ)
+    }
+
+    /// Retain a directory without requesting DELETE permission. Sharing read
+    /// and write permits unrelated child creation while omitting
+    /// FILE_SHARE_DELETE so the directory itself cannot be renamed/replaced
+    /// until the handle closes.
+    pub fn pin_directory(path: &Path) -> io::Result<File> {
+        OpenOptions::new()
+            .access_mode(GENERIC_READ)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+    }
+
+    pub fn file_link_count(handle: &File) -> io::Result<u32> {
+        let mut info = FILE_STANDARD_INFO::default();
+        // SAFETY: the File owns a live handle, and FileStandardInfo matches the buffer.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle.as_raw_handle(),
+                FileStandardInfo,
+                (&raw mut info).cast(),
+                size_of::<FILE_STANDARD_INFO>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info.NumberOfLinks)
+    }
+
+    pub fn file_attribute_tag(handle: &File) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
+        let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+        // SAFETY: the File owns a live handle, and FileAttributeTagInfo matches the buffer.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle.as_raw_handle(),
+                FileAttributeTagInfo,
+                (&raw mut info).cast(),
+                size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info)
+    }
+
+    pub fn require_single_link(links: u32) -> io::Result<()> {
+        if links != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("refusing a file with {links} links"),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn require_plain_directory(handle: &File) -> io::Result<()> {
+        let tag = file_attribute_tag(handle)?;
+        if tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "directory component is a reparse point",
+            ));
+        }
+        if tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "directory component is not a directory",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn require_plain_regular_file(handle: &File) -> io::Result<()> {
+        let tag = file_attribute_tag(handle)?;
+        if tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "move source is a reparse point",
+            ));
+        }
+        if tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "move source is a directory",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn volume_filesystem_name(handle: &File) -> io::Result<String> {
+        const FS_NAME_CAP: u32 = 64;
+        let mut fs_name = [0u16; 64];
+        // SAFETY: `handle` owns a live handle, the name buffer and length match.
+        let ok = unsafe {
+            GetVolumeInformationByHandleW(
+                handle.as_raw_handle(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                fs_name.as_mut_ptr(),
+                FS_NAME_CAP,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let len = fs_name
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(fs_name.len());
+        String::from_utf16(&fs_name[..len]).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("volume filesystem name is not valid UTF-16: {error}"),
+            )
+        })
+    }
+
+    pub fn require_ntfs_volume(handle: &File) -> io::Result<()> {
+        let name = volume_filesystem_name(handle)?;
+        if !super::is_ntfs_filesystem_name(&name) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("move source volume '{name}' is not NTFS"),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn final_path_by_handle(handle: &File) -> io::Result<String> {
+        // Query length first, then the normalized final path. Both calls use the
+        // live handle, so the result describes the opened object, not a path.
+        // SAFETY: null buffer with zero length queries the required size.
+        let needed = unsafe {
+            GetFinalPathNameByHandleW(
+                handle.as_raw_handle(),
+                std::ptr::null_mut(),
+                0,
+                FILE_NAME_NORMALIZED,
+            )
+        };
+        if needed == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buf = vec![0u16; needed as usize + 1];
+        // SAFETY: buffer length matches the queried size plus terminator.
+        let written = unsafe {
+            GetFinalPathNameByHandleW(
+                handle.as_raw_handle(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                FILE_NAME_NORMALIZED,
+            )
+        };
+        if written == 0 || written as usize >= buf.len() {
+            return Err(io::Error::last_os_error());
+        }
+        String::from_utf16(&buf[..written as usize]).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("final handle path is not valid UTF-16: {error}"),
+            )
+        })
+    }
+
+    pub fn stable_id_string(handle: &File) -> io::Result<String> {
+        let information = winapi_util::file::information(&unsafe {
+            winapi_util::HandleRef::from_raw_handle(handle.as_raw_handle())
+        })
+        .map_err(io::Error::other)?;
+        Ok(format!(
+            "{}:{}",
+            information.volume_serial_number(),
+            information.file_index()
+        ))
+    }
+
+    fn volume_of_stable_id(stable: &str) -> Option<&str> {
+        stable.split_once(':').map(|(volume, _)| volume)
+    }
+
+    fn map_pin_error(error: io::Error) -> BackendError {
+        BackendError::Internal(Box::new(error))
+    }
+
+    /// Component-wise open-then-validate NTFS regular-file pin with retained
+    /// ancestry.
+    ///
+    /// Every ancestor from the volume/drive root down to the configured
+    /// roots parent is opened top-down, validated by handle (plain directory,
+    /// NTFS, same volume, final-path exact match for its volume-relative
+    /// prefix) and retained. The configured root is then opened under the
+    /// already-retained parent, validated (plain directory, NTFS, same volume,
+    /// final-path containment, required expected root identity) and retained;
+    /// intermediates and the file follow under the retained root as before.
+    /// Retaining every ancestor blocks its own rename/removal for the pin
+    /// lifecycle only, so a parent-path replacement cannot divert a descendant
+    /// open to a same-text path under a different root object: each descendant
+    /// open resolves under an already-retained parent and is checked against
+    /// the live retained root. Ancestors are never held for the adapter
+    /// lifetime. Any failure closes what was opened.
+    ///
+    /// Returns `(ancestors, chain, file)` where `ancestors` holds the
+    /// volume-root-to-parent handles and `chain` holds root + intermediates.
+    /// Use [`pin_ntfs_regular_file_with_seam`] to run a deterministic test
+    /// hook after the root is retained but before descendants open.
+    pub fn pin_ntfs_regular_file(
+        root: &Path,
+        relative: &Path,
+        expected_stable_id: &StableId,
+        expected_root_id: Option<&StableId>,
+    ) -> Result<(Vec<File>, Vec<File>, File), BackendError> {
+        pin_ntfs_regular_file_with_seam(root, relative, expected_stable_id, expected_root_id, None)
+    }
+    /// Ancestor chain for a configured root, top-down from the volume/drive
+    /// root to the root itself inclusive. Built from `Path::ancestors` so the
+    /// drive/share root (which cannot be renamed) is the trust anchor; every
+    /// later open resolves under an already-retained parent.
+    fn ancestor_chain_paths(root: &Path) -> io::Result<Vec<PathBuf>> {
+        if !root.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("move source root '{}' must be absolute", root.display()),
+            ));
+        }
+        let mut chain: Vec<PathBuf> = root
+            .ancestors()
+            .filter(|ancestor| !ancestor.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .collect();
+        if chain.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("move source root '{}' has no anchor", root.display()),
+            ));
+        }
+        chain.reverse();
+        Ok(chain)
+    }
+    /// Retained-ancestry pin with a deterministic test seam. `seam`, when
+    /// present, runs synchronously after ancestors + root are retained but
+    /// before any descendant opens, while ancestor share reservations are
+    /// held. Production passes `None`; synthetic ancestor-rename tests pass a
+    /// closure that attempts the parent rename/replacement and asserts it is
+    /// denied, proving the vulnerable window is closed deterministically.
+    pub fn pin_ntfs_regular_file_with_seam(
+        root: &Path,
+        relative: &Path,
+        expected_stable_id: &StableId,
+        expected_root_id: Option<&StableId>,
+        seam: Option<&dyn Fn()>,
+    ) -> Result<(Vec<File>, Vec<File>, File), BackendError> {
+        validate_relative_components(relative).map_err(map_pin_error)?;
+        let expected_root = expected_root_id.ok_or_else(|| {
+            map_pin_error(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "move source root identity is unavailable",
+            ))
+        })?;
+        let mut components: Vec<std::ffi::OsString> = Vec::new();
+        for component in relative.components() {
+            match component {
+                Component::Normal(name) => components.push(name.as_os_str().to_os_string()),
+                _ => {
+                    return Err(map_pin_error(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "move source path '{}' must be relative with only normal components",
+                            relative.display()
+                        ),
+                    )));
+                }
+            }
+        }
+        if components.is_empty() {
+            return Err(map_pin_error(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "move source must name a regular file, not the root",
+            )));
+        }
+        let ancestor_paths = ancestor_chain_paths(root).map_err(map_pin_error)?;
+        let mut ancestors: Vec<File> = Vec::new();
+        let mut chain: Vec<File> = Vec::with_capacity(components.len() + 1);
+        let mut drive_final: Option<String> = None;
+        let mut drive_volume: Option<String> = None;
+        let mut root_final = String::new();
+        let mut root_volume = String::new();
+        // Retained-parent anchor: each ancestor's final path must remain under
+        // the previously retained ancestor's final path. `drive_final` alone
+        // proves containment in the volume; this proves the chain itself was
+        // not diverted between opens.
+        let mut prev_ancestor_final: Option<String> = None;
+        for (index, ancestor_path) in ancestor_paths.iter().enumerate() {
+            let is_root = index + 1 == ancestor_paths.len();
+            let handle = pin_directory(ancestor_path).map_err(map_pin_error)?;
+            let outcome = (|| -> io::Result<(String, String)> {
+                require_plain_directory(&handle)?;
+                require_ntfs_volume(&handle)?;
+                let final_path = final_path_by_handle(&handle)?;
+                let id = stable_id_string(&handle)?;
+                Ok((final_path, id))
+            })();
+            let (final_path, id) = match outcome {
+                Ok(pair) => pair,
+                Err(error) => {
+                    drop(handle);
+                    return Err(map_pin_error(error));
+                }
+            };
+            if index == 0 {
+                drive_final = Some(final_path.clone());
+                drive_volume = Some(volume_of_stable_id(&id).unwrap_or("").to_string());
+            } else {
+                let drive_volume_ref = drive_volume.as_deref().unwrap_or("");
+                if volume_of_stable_id(&id).unwrap_or("") != drive_volume_ref {
+                    drop(handle);
+                    return Err(map_pin_error(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ancestor component is on a different volume",
+                    )));
+                }
+                let drive_final_ref = drive_final.as_deref().unwrap_or("");
+                let Some(remainder) = super::final_path_remainder(drive_final_ref, &final_path)
+                else {
+                    drop(handle);
+                    return Err(map_pin_error(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ancestor component escaped its volume root",
+                    )));
+                };
+                let drive_root_path = &ancestor_paths[0];
+                let expected_rel = ancestor_path.strip_prefix(drive_root_path).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ancestor component is not under its volume root",
+                    )
+                })?;
+                if expected_rel.as_os_str().is_empty() {
+                    drop(handle);
+                    return Err(map_pin_error(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ancestor component has an empty volume-relative name",
+                    )));
+                }
+                if !super::remainder_matches_relative(remainder, expected_rel) {
+                    drop(handle);
+                    return Err(map_pin_error(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ancestor component traversed a reparse component",
+                    )));
+                }
+            }
+            // Each ancestor beyond the volume root must remain under the
+            // previously retained ancestor's live final path.
+            if let Some(prev) = prev_ancestor_final.as_deref() {
+                let Some(parent_remainder) = super::final_path_remainder(prev, &final_path) else {
+                    drop(handle);
+                    return Err(map_pin_error(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ancestor component escaped its retained parent",
+                    )));
+                };
+                let file_name = ancestor_path.file_name().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ancestor component has no final name",
+                    )
+                })?;
+                if !super::remainder_matches_relative(parent_remainder, Path::new(file_name)) {
+                    drop(handle);
+                    return Err(map_pin_error(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ancestor component is not under its retained parent",
+                    )));
+                }
+            }
+            // Retain the live final path for the next parent check before the
+            // handle moves into its owner.
+            let live_final = final_path.clone();
+            if is_root {
+                if id != expected_root.0 {
+                    drop(handle);
+                    return Err(map_pin_error(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "move source root identity changed",
+                    )));
+                }
+                root_final = final_path;
+                root_volume = volume_of_stable_id(&id).unwrap_or("").to_string();
+                chain.push(handle);
+            } else {
+                ancestors.push(handle);
+            }
+            prev_ancestor_final = Some(live_final);
+        }
+        if let Some(hook) = seam {
+            hook();
+        }
+        // Retained-parent anchor for descendants: each intermediate must remain
+        // under the previously retained directory's live final path, not just
+        // under the root text.
+        let mut prev_dir_final = root_final.clone();
+        let mut current = root.to_path_buf();
+        for (index, name) in components[..components.len() - 1].iter().enumerate() {
+            current.push(name);
+            let handle = match pin_directory(&current) {
+                Ok(handle) => handle,
+                Err(error) => {
+                    return Err(map_pin_error(error));
+                }
+            };
+            let prefix = {
+                let mut p = PathBuf::new();
+                for part in &components[..=index] {
+                    p.push(part);
+                }
+                p
+            };
+            let validated = (|| -> io::Result<String> {
+                require_plain_directory(&handle)?;
+                require_ntfs_volume(&handle)?;
+                let id = stable_id_string(&handle)?;
+                if volume_of_stable_id(&id).unwrap_or("") != root_volume {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "directory component is on a different volume",
+                    ));
+                }
+                let final_path = final_path_by_handle(&handle)?;
+                let Some(remainder) = super::final_path_remainder(&root_final, &final_path) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "directory component escaped its root",
+                    ));
+                };
+                if !super::remainder_matches_relative(remainder, &prefix) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "directory component traversed a reparse component",
+                    ));
+                }
+                // Prove containment under the retained parent's live path.
+                let Some(parent_remainder) =
+                    super::final_path_remainder(&prev_dir_final, &final_path)
+                else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "directory component escaped its retained parent",
+                    ));
+                };
+                if !super::remainder_matches_relative(parent_remainder, Path::new(name)) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "directory component is not under its retained parent",
+                    ));
+                }
+                Ok(final_path)
+            })();
+            let cur_final = match validated {
+                Ok(cur_final) => cur_final,
+                Err(error) => {
+                    drop(handle);
+                    return Err(map_pin_error(error));
+                }
+            };
+            prev_dir_final = cur_final;
+            chain.push(handle);
+        }
+        current.push(&components[components.len() - 1]);
+        let file_handle = match pin_file(&current) {
+            Ok(handle) => handle,
+            Err(error) => {
+                return Err(map_pin_error(error));
+            }
+        };
+        let validated = (|| -> io::Result<()> {
+            require_plain_regular_file(&file_handle)?;
+            require_ntfs_volume(&file_handle)?;
+            let id = stable_id_string(&file_handle)?;
+            if volume_of_stable_id(&id).unwrap_or("") != root_volume {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "move source is on a different volume",
+                ));
+            }
+            require_single_link(file_link_count(&file_handle)?)?;
+            let actual = id;
+            if actual != expected_stable_id.0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "move source identity changed",
+                ));
+            }
+            let file_final = final_path_by_handle(&file_handle)?;
+            let Some(remainder) = super::final_path_remainder(&root_final, &file_final) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "move source escaped its root",
+                ));
+            };
+            if !super::remainder_matches_relative(remainder, relative) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "move source traversed a reparse component",
+                ));
+            }
+            // Prove the file remains under its retained parent directory.
+            let file_name = Path::new(&components[components.len() - 1]);
+            let Some(parent_remainder) = super::final_path_remainder(&prev_dir_final, &file_final)
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "move source escaped its retained parent",
+                ));
+            };
+            if !super::remainder_matches_relative(parent_remainder, file_name) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "move source is not under its retained parent",
+                ));
+            }
+            Ok(())
+        })();
+        if let Err(error) = validated {
+            drop(file_handle);
+            return Err(map_pin_error(error));
+        }
+        Ok((ancestors, chain, file_handle))
+    }
+    pub fn create_pin(
+        key: ObjectKey,
+        stable_id: StableId,
+        ancestors: Vec<File>,
+        chain: Vec<File>,
+        file_handle: File,
+    ) -> Arc<LocalMoveSourcePin> {
+        Arc::new(LocalMoveSourcePin::new(
+            key,
+            stable_id,
+            ancestors,
+            chain,
+            file_handle,
+        ))
+    }
+
+    pub fn mark_for_deletion(handle: &File) -> io::Result<()> {
+        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: `handle` is live and the class matches the struct.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                handle.as_raw_handle(),
+                FileDispositionInfo as FILE_INFO_BY_HANDLE_CLASS,
+                (&raw const info).cast(),
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn mark_for_posix_deletion(handle: &File) -> io::Result<()> {
+        let info = FILE_DISPOSITION_INFO_EX {
+            Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+        };
+        // SAFETY: `handle` is live and the class matches the struct.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                handle.as_raw_handle(),
+                FileDispositionInfoEx as FILE_INFO_BY_HANDLE_CLASS,
+                (&raw const info).cast(),
+                size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn mark_file_for_deletion(handle: &File) -> io::Result<()> {
+        require_single_link(file_link_count(handle)?)?;
+        mark_for_deletion(handle)
+    }
+
+    pub fn mark_pinned_for_deletion(pin: &LocalMoveSourcePin) -> Result<(), BackendError> {
+        // Link-specific POSIX disposition removes only the pinned link: a late
+        // hard link created after pinning is preserved. No link-count gate is
+        // used here (it would be racy); unsupported platforms fail closed.
+        let result = pin.with_file(mark_for_posix_deletion);
+        result.map_err(map_pin_error)?;
+        // Take effect on close: drop the file handle, keep the chain until the
+        // pin itself is dropped.
+        pin.take_file();
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn close_test_handle(handle: File) {
+        // SAFETY: test helper owns the handle; explicit close mirrors Drop.
+        unsafe {
+            let _ = CloseHandle(handle.as_raw_handle());
+            std::mem::forget(handle);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub mod windows {
+    use super::*;
+    pub fn pin_ntfs_regular_file(
+        _root: &Path,
+        _relative: &Path,
+        _expected_stable_id: &StableId,
+        _expected_root_id: Option<&StableId>,
+    ) -> Result<(Vec<File>, Vec<File>, File), BackendError> {
+        Err(BackendError::Unsupported {
+            operation: "pin immutable move source",
+        })
+    }
+
+    pub fn pin_ntfs_regular_file_with_seam(
+        _root: &Path,
+        _relative: &Path,
+        _expected_stable_id: &StableId,
+        _expected_root_id: Option<&StableId>,
+        _seam: Option<&dyn Fn()>,
+    ) -> Result<(Vec<File>, Vec<File>, File), BackendError> {
+        Err(BackendError::Unsupported {
+            operation: "pin immutable move source",
+        })
+    }
+
+    pub fn create_pin(
+        _key: ObjectKey,
+        _stable_id: StableId,
+        _ancestors: Vec<File>,
+        _chain: Vec<File>,
+        _file_handle: File,
+    ) -> Arc<LocalMoveSourcePin> {
+        unreachable!("local move pins are Windows-only")
+    }
+
+    pub fn mark_pinned_for_deletion(_pin: &LocalMoveSourcePin) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported {
+            operation: "delete immutable move source",
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn relative_validation_rejects_traversal_and_absolute() {
+        assert!(validate_relative_components(Path::new("a/b.txt")).is_ok());
+        assert!(validate_relative_components(Path::new("")).is_err());
+        assert!(validate_relative_components(Path::new("..")).is_err());
+        assert!(validate_relative_components(Path::new("../a")).is_err());
+        assert!(validate_relative_components(Path::new("a/../b")).is_err());
+        // `CurDir` normalizes away in `components()` and stays within root.
+        assert!(validate_relative_components(Path::new("a/./b")).is_ok());
+        #[cfg(windows)]
+        assert!(validate_relative_components(Path::new("C:\\a")).is_err());
+        #[cfg(not(windows))]
+        assert!(validate_relative_components(Path::new("/a")).is_err());
+    }
+
+    #[test]
+    fn final_path_containment_is_case_insensitive_with_separator() {
+        let root = "\\\\?\\C:\\root";
+        let file = "\\\\?\\C:\\ROOT\\sub\\file.txt";
+        let remainder = final_path_remainder(root, file).unwrap();
+        assert!(remainder.eq_ignore_ascii_case("sub\\file.txt"));
+        assert!(remainder_matches_relative(
+            remainder,
+            Path::new("sub/file.txt")
+        ));
+        assert!(!remainder_matches_relative(
+            remainder,
+            Path::new("sub/other.txt")
+        ));
+        assert!(final_path_remainder(root, "\\\\?\\C:\\other\\file.txt").is_none());
+        assert!(final_path_remainder(root, root).is_none());
+        // Prefix without separator must not match (`root2` is not inside `root`).
+        assert!(final_path_remainder(root, "\\\\?\\C:\\root2\\file.txt").is_none());
+    }
+
+    #[test]
+    fn final_path_remainder_handles_trailing_separator_and_rejects_degenerate() {
+        assert_eq!(
+            final_path_remainder("C:/root/", "C:/root/sub/file.txt"),
+            Some("sub/file.txt")
+        );
+        assert_eq!(
+            final_path_remainder("C:/root", "C:/root/sub/file.txt"),
+            Some("sub/file.txt")
+        );
+        assert!(final_path_remainder("C:/root", "C:/root").is_none());
+        assert!(final_path_remainder("C:/root", "C:/root/").is_none());
+        assert!(final_path_remainder("C:/root/", "C:/root/").is_none());
+        assert!(final_path_remainder("C:/root", "C:/root//file").is_none());
+        assert!(final_path_remainder("C:/root/", "C:/root//file").is_none());
+        assert!(final_path_remainder("\\\\?\\C:\\root", "\\\\?\\C:\\root\\\\file").is_none());
+        assert!(final_path_remainder("C:/root", "C:/root2/file").is_none());
+        assert!(final_path_remainder("\\\\?\\C:\\root", "\\\\?\\C:\\root2\\file").is_none());
+        assert_eq!(final_path_remainder("C:/ROOT/", "c:/root/sub"), Some("sub"));
+        assert_eq!(
+            final_path_remainder("\\\\?\\C:\\", "\\\\?\\C:\\file.txt"),
+            Some("file.txt")
+        );
+        assert_eq!(
+            final_path_remainder("\\\\?\\C:\\root\\", "\\\\?\\C:\\root\\sub\\file.txt"),
+            Some("sub\\file.txt")
+        );
+        assert!(final_path_remainder("\\\\?\\C:\\", "\\\\?\\C:\\").is_none());
+        assert!(final_path_remainder("\\\\?\\C:\\root", "\\\\?\\C:\\root\\").is_none());
+    }
+
+    #[test]
+    fn ntfs_gate_accepts_only_ntfs() {
+        assert!(is_ntfs_filesystem_name("NTFS"));
+        assert!(!is_ntfs_filesystem_name("FAT32"));
+        assert!(!is_ntfs_filesystem_name("ReFS"));
+        assert!(!is_ntfs_filesystem_name("exFAT"));
+        assert!(!is_ntfs_filesystem_name(""));
+    }
+
+    #[test]
+    fn remainder_mismatch_catches_resolved_reparse_name() {
+        // A link `root\link -> root\target` resolving inside the root still
+        // changes the final name; the remainder will not match the request.
+        let root = "\\\\?\\C:\\root";
+        let resolved = "\\\\?\\C:\\root\\target\\child";
+        let remainder = final_path_remainder(root, resolved).unwrap();
+        assert!(!remainder_matches_relative(
+            remainder,
+            Path::new("link/child")
+        ));
+        assert!(remainder_matches_relative(
+            remainder,
+            Path::new("target/child")
+        ));
+    }
+
+    #[tokio::test]
+    async fn positional_reader_serves_full_range_and_sequential_with_exact_bytes() {
+        use tokio::io::AsyncReadExt;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("bytes.bin");
+        let bytes: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
+        std::fs::write(&path, &bytes).unwrap();
+
+        // Full read.
+        let file = std::fs::File::open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        let mut reader = PinnedPositionalReader::new(file, 0, len);
+        let mut full = Vec::new();
+        reader.read_to_end(&mut full).await.unwrap();
+        assert_eq!(full, bytes);
+        assert_eq!(full.len() as u64, len);
+
+        // Range read with explicit offset/length.
+        let file = std::fs::File::open(&path).unwrap();
+        let mut ranged = PinnedPositionalReader::new(file, 100, 50);
+        let mut part = Vec::new();
+        ranged.read_to_end(&mut part).await.unwrap();
+        assert_eq!(part, bytes[100..150]);
+        assert_eq!(part.len(), 50);
+
+        // Sequential streams from independent clones do not share a cursor.
+        let base = std::fs::File::open(&path).unwrap();
+        let first_clone = base.try_clone().unwrap();
+        let second_clone = base.try_clone().unwrap();
+        drop(base);
+        let mut first = PinnedPositionalReader::new(first_clone, 0, 16);
+        let mut second = PinnedPositionalReader::new(second_clone, 16, 16);
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        first.read_to_end(&mut a).await.unwrap();
+        second.read_to_end(&mut b).await.unwrap();
+        assert_eq!(a, bytes[..16]);
+        assert_eq!(b, bytes[16..32]);
+    }
+
+    #[tokio::test]
+    async fn positional_readers_have_independent_concurrent_offsets() {
+        use tokio::io::AsyncReadExt;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("concurrent.bin");
+        let bytes: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let file_a = std::fs::File::open(&path).unwrap();
+        let file_b = std::fs::File::open(&path).unwrap();
+        let total = std::fs::metadata(&path).unwrap().len();
+        let mut reader_a = PinnedPositionalReader::new(file_a, 0, total);
+        let mut reader_b = PinnedPositionalReader::new(file_b, 1024, 512);
+        let (out_a, out_b) = tokio::join!(
+            async {
+                let mut v = Vec::new();
+                reader_a.read_to_end(&mut v).await.unwrap();
+                v
+            },
+            async {
+                let mut v = Vec::new();
+                reader_b.read_to_end(&mut v).await.unwrap();
+                v
+            }
+        );
+        assert_eq!(out_a, bytes);
+        assert_eq!(out_b, bytes[1024..1536]);
+        assert_eq!(out_a.len() as u64, total);
+        assert_eq!(out_b.len(), 512);
+
+        // Interleaved small reads still advance independently.
+        let file_c = std::fs::File::open(&path).unwrap();
+        let file_d = std::fs::File::open(&path).unwrap();
+        let mut reader_c = PinnedPositionalReader::new(file_c, 0, 8);
+        let mut reader_d = PinnedPositionalReader::new(file_d, 8, 8);
+        let mut buf_c = [0u8; 3];
+        let mut buf_d = [0u8; 3];
+        {
+            use tokio::io::AsyncReadExt;
+            reader_c.read_exact(&mut buf_c).await.unwrap();
+            reader_d.read_exact(&mut buf_d).await.unwrap();
+        }
+        assert_eq!(&buf_c, &bytes[..3]);
+        assert_eq!(&buf_d, &bytes[8..11]);
+        let mut rest_c = Vec::new();
+        let mut rest_d = Vec::new();
+        {
+            use tokio::io::AsyncReadExt;
+            reader_c.read_to_end(&mut rest_c).await.unwrap();
+            reader_d.read_to_end(&mut rest_d).await.unwrap();
+        }
+        assert_eq!(rest_c, bytes[3..8]);
+        assert_eq!(rest_d, bytes[11..16]);
+    }
+
+    #[test]
+    fn positional_reader_reports_remaining_without_seeking_shared_cursor() {
+        // Two clones share the OS file description cursor, but positional
+        // readers never seek, so file-level `seek` on one clone is invisible
+        // to positional reads on the other.
+        use std::io::{Read, Seek, SeekFrom};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("cursor.bin");
+        let bytes = b"0123456789abcdef";
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(bytes).unwrap();
+        }
+        let file = std::fs::File::open(&path).unwrap();
+        let mut probe = file.try_clone().unwrap();
+        // Move the shared cursor far away; positional reads must be unaffected.
+        probe.seek(SeekFrom::Start(10)).unwrap();
+        let mut direct = [0u8; 4];
+        {
+            use std::os::unix::fs::FileExt;
+            file.read_at(&mut direct, 2).unwrap();
+        }
+        assert_eq!(&direct, b"2345");
+        // The shared cursor is still where the probe left it.
+        let mut cursor_buf = [0u8; 1];
+        probe.read_exact(&mut cursor_buf).unwrap();
+        assert_eq!(&cursor_buf, b"a");
+    }
+}
