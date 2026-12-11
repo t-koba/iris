@@ -990,20 +990,23 @@ pub(crate) fn windows_security_operation(op: WindowsSecurityOperation) -> std::i
                 // replacement flags are used; a racer keeps the current
                 // conflict policy and the stage DACL is never broadened.
                 {
-                    // Aligned storage for the flexible FILE_RENAME_INFO: u64
-                    // backing satisfies the HANDLE alignment, the payload
-                    // starts at the true FileName offset, and the size is at
-                    // least the struct size so the trailing FileName field
-                    // stays in bounds, never through a misaligned u8 cast.
-                    let header_size = std::mem::offset_of!(
-                        windows_sys::Win32::Storage::FileSystem::FILE_RENAME_INFO,
-                        FileName
-                    );
+                    // `FILE_RENAME_INFO` has a variable-length FileName tail;
+                    // pass the fixed struct size plus its byte length. u64
+                    // backing satisfies HANDLE alignment, and the name is
+                    // copied at the struct's FileName offset without a
+                    // misaligned u8 cast.
                     let struct_size = std::mem::size_of::<
                         windows_sys::Win32::Storage::FileSystem::FILE_RENAME_INFO,
                     >();
-                    let payload_size = header_size + file_name_wide.len() * 2;
-                    let total_size = struct_size.max(payload_size);
+                    let total_size = struct_size
+                        .checked_add(name_len_bytes as usize)
+                        .filter(|size| *size <= u32::MAX as usize)
+                        .ok_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "rename information size exceeds Windows limit",
+                            )
+                        })?;
                     let mut buffer: Vec<u64> = vec![0; total_size.div_ceil(8)];
                     let info_ptr = buffer.as_mut_ptr()
                         as *mut windows_sys::Win32::Storage::FileSystem::FILE_RENAME_INFO;
