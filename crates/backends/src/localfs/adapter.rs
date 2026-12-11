@@ -2289,9 +2289,10 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_streamed_write_removes_partial_staging() {
+        const PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
         struct PartialThenWaitingReader {
             started: std::sync::Arc<tokio::sync::Notify>,
-            emitted_partial: bool,
+            remaining: usize,
             signaled_wait: bool,
         }
         impl AsyncRead for PartialThenWaitingReader {
@@ -2300,14 +2301,19 @@ mod tests {
                 _: &mut std::task::Context<'_>,
                 buffer: &mut tokio::io::ReadBuf<'_>,
             ) -> std::task::Poll<std::io::Result<()>> {
-                if !self.emitted_partial {
-                    buffer.put_slice(b"partial");
-                    self.emitted_partial = true;
+                let this = self.as_mut().get_mut();
+                if this.remaining > 0 {
+                    let count = this.remaining.min(buffer.remaining());
+                    for byte in buffer.initialize_unfilled_to(count) {
+                        *byte = b'x';
+                    }
+                    buffer.advance(count);
+                    this.remaining -= count;
                     return std::task::Poll::Ready(Ok(()));
                 }
-                if !self.signaled_wait {
-                    self.signaled_wait = true;
-                    self.started.notify_one();
+                if !this.signaled_wait {
+                    this.signaled_wait = true;
+                    this.started.notify_one();
                 }
                 std::task::Poll::Pending
             }
@@ -2321,7 +2327,7 @@ mod tests {
         let started = std::sync::Arc::new(tokio::sync::Notify::new());
         let reader = PartialThenWaitingReader {
             started: std::sync::Arc::clone(&started),
-            emitted_partial: false,
+            remaining: PAYLOAD_BYTES,
             signaled_wait: false,
         };
         let task = tokio::spawn(async move {
@@ -2329,7 +2335,7 @@ mod tests {
                 .write_from_reader(
                     &destination,
                     Box::pin(reader),
-                    Some(32),
+                    None,
                     ConflictResolution::Fail,
                 )
                 .await
@@ -2337,7 +2343,7 @@ mod tests {
 
         tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
             .await
-            .expect("stream should reach a pending read after receiving partial data");
+            .expect("stream should reach a pending read after flushing partial data");
         assert!(!destination_path.exists());
         let entries = std::fs::read_dir(temp.path())
             .expect("list staging")
@@ -2348,7 +2354,15 @@ mod tests {
             .file_name()
             .to_string_lossy()
             .starts_with(".iris-write-"));
-        assert!(entries[0].path().join("data").is_file());
+        let staged_data = entries[0].path().join("data");
+        assert!(staged_data.is_file());
+        assert!(
+            std::fs::metadata(&staged_data)
+                .expect("staged data metadata")
+                .len()
+                > 0,
+            "the reader must flush payload bytes to staging before cancellation"
+        );
 
         task.abort();
         assert!(task.await.expect_err("aborted write task").is_cancelled());
