@@ -1204,6 +1204,120 @@ async fn adapter_pin_rejects_root_replacement_after_selection() {
 }
 
 #[tokio::test]
+async fn move_source_pin_captures_contextless_identity_through_lifecycle() {
+    use crate::localfs::adapter::LocalFsAdapter;
+    use crate::localfs::move_pin::{local_move_pin, native_file_context, native_file_id};
+    use iris_core_domain::backend_adapter::BackendAdapter;
+    use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef, StableId};
+    use tokio::io::AsyncReadExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let contents: &[u8] = b"captured-payload";
+    let path = temp.path().join("file");
+    fs::write(&path, contents).unwrap();
+    let expected_native = super::stable_id::get_stable_id(&path).unwrap();
+    let backend_id = BackendId("pin-capture-lifecycle".into());
+    let adapter = LocalFsAdapter::new(temp.path().into(), backend_id.clone());
+
+    // Capabilities stay disabled even though the pin lifecycle is exercised.
+    assert!(!adapter.capabilities().can_pin_move_source);
+    assert!(!adapter.capabilities().can_conditional_trash);
+
+    // Use the actual name-only listing ref: no native identity is present.
+    let page = adapter
+        .list_names(
+            &ObjectRef {
+                context: None,
+                local_path_is_lossy: false,
+                key: ObjectKey {
+                    backend_id: backend_id.clone(),
+                    stable_id: StableId("root".into()),
+                },
+                parent_stable_id: None,
+                display_path: String::new(),
+            },
+            None,
+        )
+        .await
+        .expect("list source");
+    let bare = page
+        .entries
+        .iter()
+        .find(|entry| entry.name().name == "file")
+        .expect("listed source")
+        .name()
+        .object_ref
+        .clone();
+    assert!(native_file_id(&bare).is_none());
+
+    // Compare an explicit wrong identity before any successful pin is held, so
+    // Windows share enforcement cannot mask the identity check.
+    let bogus = ObjectRef {
+        context: Some(native_file_context(StableId(format!(
+            "wrong:{}",
+            expected_native.0
+        )))),
+        ..bare.clone()
+    };
+    let mismatch = match adapter.pin_move_source(&bogus).await {
+        Err(error) => error,
+        Ok(_) => panic!("mismatched expected identity must fail closed"),
+    };
+    assert!(
+        mismatch
+            .to_string()
+            .contains("move source identity changed"),
+        "expected identity-specific refusal, got: {mismatch}"
+    );
+
+    let pinned = adapter
+        .pin_move_source(&bare)
+        .await
+        .expect("contextless pin must capture the handle identity");
+    let pin = local_move_pin(&pinned).expect("pinned context");
+    assert_eq!(pin.stable_id, expected_native);
+    assert_eq!(
+        adapter
+            .get_stable_id(&pinned)
+            .await
+            .expect("pinned stable id"),
+        expected_native
+    );
+
+    // Stat and reads are served from the pinned handle.
+    let metadata = adapter.stat(&pinned).await.expect("stat pinned");
+    assert_eq!(metadata.size, Some(contents.len() as u64));
+    let mut full = adapter.read(&pinned, None).await.expect("read pinned");
+    let mut bytes = Vec::new();
+    full.stream
+        .read_to_end(&mut bytes)
+        .await
+        .expect("read pinned bytes");
+    assert_eq!(bytes.as_slice(), contents);
+    drop(full);
+
+    // Delete removes only the pinned link by handle.
+    adapter
+        .delete_pinned_move_source(&pinned)
+        .await
+        .expect("delete pinned");
+    assert!(
+        fs::symlink_metadata(&path).is_err(),
+        "pinned delete must remove the file"
+    );
+    // Release closes retained handles while the ref stays alive.
+    adapter
+        .release_move_source_pin(&pinned)
+        .await
+        .expect("release pinned");
+    assert!(
+        pin.is_fully_released(),
+        "release must close file, chain and ancestors"
+    );
+}
+
+#[tokio::test]
 async fn adapter_pin_release_unblocks_rename_while_pin_alive() {
     use crate::localfs::adapter::LocalFsAdapter;
     use crate::localfs::move_pin::local_move_pin;
