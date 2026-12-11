@@ -750,6 +750,12 @@ jobs:
       - name: Windows LocalFS stable-ID rename regression
         run: "cargo test -p iris-backends --lib --locked localfs::stable_id::tests::stable_id_survives_rename_and_distinguishes_files -- --exact --show-output"
 
+      - name: Windows SFTP named-pipe authentication
+        run: "cargo test -p iris-remote-transport --lib --locked sftp::tests::agent_authenticates_over_loopback_with_synthetic_named_pipe_agent -- --exact --show-output"
+
+      - name: Windows SFTP named-pipe bounded connection
+        run: "cargo test -p iris-remote-transport --lib --locked sftp::tests::named_pipe_busy_connect_stays_bounded -- --exact --show-output"
+
       - name: Windows local path normalization regression
         shell: bash
         run: |

@@ -604,6 +604,19 @@ def windows_localfs_move_probes_contract():
     )
 
 
+def windows_sftp_agent_contract():
+    """The synthetic Windows named-pipe authentication and timeout tests run on Windows."""
+    authentication = ci_step_block("Windows SFTP named-pipe authentication", "windows-minimal")
+    bounded = ci_step_block("Windows SFTP named-pipe bounded connection", "windows-minimal")
+    return (
+        'run: "cargo test -p iris-remote-transport --lib --locked '
+        'sftp::tests::agent_authenticates_over_loopback_with_synthetic_named_pipe_agent '
+        '-- --exact --show-output"' in authentication
+        and 'run: "cargo test -p iris-remote-transport --lib --locked '
+        'sftp::tests::named_pipe_busy_connect_stays_bounded -- --exact --show-output"' in bounded
+    )
+
+
 def pinned_actionlint_contract():
     """The workflow-contracts job pins actionlint and diffs a sorted baseline."""
     job = ci_job_block("workflow-contracts")
@@ -1283,6 +1296,7 @@ permissions:
         windows_vcpkg_timeout_contract(),
     "Windows path regressions execute exact Windows-only lib tests": windows_path_regression_contract(),
     "Windows LocalFS handle and stable-ID probes use separate targeted test filters": windows_localfs_move_probes_contract(),
+    "Windows SFTP named-pipe tests execute in windows-minimal": windows_sftp_agent_contract(),
     "Pinned actionlint findings are baseline-compared without ignored rules": pinned_actionlint_contract(),
     "Product-CI macOS evidence comes from the exact production stage before its audit": (
         in_order(macos_product_step, "./scripts/package-macos-app.sh",
