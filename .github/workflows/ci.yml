@@ -750,6 +750,9 @@ jobs:
       - name: Windows LocalFS Move refusal regression
         run: "cargo test -p iris-transfer --lib --locked localfs_move_is_refused_before_copy_and_source_removal -- --show-output"
 
+      - name: Windows LocalFS pinned Move lifecycle regression
+        run: "cargo test -p iris-transfer --lib --locked localfs_pinned_move_ -- --show-output"
+
       - name: Windows LocalFS stable-ID rename regression
         run: "cargo test -p iris-backends --lib --locked localfs::stable_id::tests::stable_id_survives_rename_and_distinguishes_files -- --exact --show-output"
 

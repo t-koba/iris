@@ -603,21 +603,49 @@ def windows_path_regression_contract():
 
 def windows_localfs_move_probes_contract():
     """Windows CI targets the adapter lifecycle, native handle probes and stable IDs."""
+    job = ci_job_block("windows-minimal")
     adapter = ci_step_block("Windows LocalFS adapter lifecycle regressions", "windows-minimal")
     handle = ci_step_block("Windows LocalFS handle probes", "windows-minimal")
+    refusal = ci_step_block("Windows LocalFS Move refusal regression", "windows-minimal")
+    pinned = ci_step_block("Windows LocalFS pinned Move lifecycle regression", "windows-minimal")
     stable_id = ci_step_block("Windows LocalFS stable-ID rename regression", "windows-minimal")
     handle_source = (root / "crates/backends/src/localfs/windows_handle_tests.rs").read_text(
         encoding="utf-8"
     )
     adapter_source = (root / "crates/backends/src/localfs/adapter.rs").read_text(encoding="utf-8")
+    executor_source = (root / "crates/transfer/src/executor.rs").read_text(encoding="utf-8")
     lifecycle_test = "async fn move_source_pin_captures_contextless_identity_through_lifecycle()"
+    success_test = re.search(
+        r"#\[cfg\(windows\)\]\s*#\[tokio::test\]\s*"
+        r"async fn localfs_pinned_move_success_deletes_only_the_pinned_source\(",
+        executor_source,
+    )
+    conflict_test = re.search(
+        r"#\[cfg\(windows\)\]\s*#\[tokio::test\]\s*"
+        r"async fn localfs_pinned_move_conflict_keeps_source_and_releases_pin\(",
+        executor_source,
+    )
     return (
         'run: "cargo test -p iris-backends --lib --locked localfs::adapter::tests:: -- --show-output"' in adapter
         and 'run: "cargo test -p iris-backends --lib --locked localfs::windows_handle_tests:: -- --show-output"' in handle
+        and 'run: "cargo test -p iris-transfer --lib --locked localfs_move_is_refused_before_copy_and_source_removal -- --show-output"' in refusal
+        and 'run: "cargo test -p iris-transfer --lib --locked localfs_pinned_move_ -- --show-output"' in pinned
         and 'run: "cargo test -p iris-backends --lib --locked localfs::stable_id::tests::stable_id_survives_rename_and_distinguishes_files -- --exact --show-output"' in stable_id
+        and 0
+        <= job.find("Windows LocalFS Move refusal regression")
+        < job.find("Windows LocalFS pinned Move lifecycle regression")
+        < job.find("Windows LocalFS stable-ID rename regression")
         and handle_source.count(lifecycle_test) == 1
         and lifecycle_test not in adapter_source
         and "move source identity changed" in handle_source
+        and executor_source.count("struct LocalFsPinMoveAdapter") == 1
+        and "can_pin_move_source: true" in executor_source
+        and "..self.inner.capabilities()" in executor_source
+        and "self.inner.pin_move_source(source).await" in executor_source
+        and "self.inner.delete_pinned_move_source(source).await" in executor_source
+        and "self.inner.release_move_source_pin(source).await" in executor_source
+        and success_test is not None
+        and conflict_test is not None
     )
 
 

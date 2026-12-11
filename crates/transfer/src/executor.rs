@@ -939,6 +939,8 @@ mod tests {
     use iris_core_domain::backend_adapter::{PinnedMoveChecksumEvidence, PinnedObjectChecksum};
     use iris_core_domain::types::capability::CapabilitySet;
     use iris_core_domain::types::error::{BackendError, NetworkErrorDetail};
+    #[cfg(windows)]
+    use iris_core_domain::types::list::{ListCursor, ListPage};
     use iris_core_domain::types::metadata::{MetadataLevel, MetadataResult};
     use iris_core_domain::types::multipart::{MultipartPart, MultipartUploadSession};
     use iris_core_domain::types::object::{BackendId, ObjectContext, ObjectKey, StableId};
@@ -3111,6 +3113,277 @@ mod tests {
         assert!(!destination_path.exists());
         let mut entries = fs::read_dir(destination_root.path()).await.unwrap();
         assert!(entries.next_entry().await.unwrap().is_none());
+    }
+
+    // Windows-only synthetic end-to-end of the production LocalFS pin
+    // lifecycle through `move_via_copy_with_verify_and_control`. The wrapper
+    // only advertises `can_pin_move_source`; pin/stat/read/delete/release
+    // all run the production `LocalFsAdapter` against tempdirs.
+    #[cfg(windows)]
+    struct LocalFsPinMoveAdapter {
+        inner: LocalFsAdapter,
+        release_calls: AtomicU32,
+        delete_calls: AtomicU32,
+    }
+
+    #[cfg(windows)]
+    #[async_trait]
+    impl BackendAdapter for LocalFsPinMoveAdapter {
+        async fn connect(&self) -> Result<BackendSession, BackendError> {
+            self.inner.connect().await
+        }
+        async fn list_names(
+            &self,
+            dir: &ObjectRef,
+            cursor: Option<ListCursor>,
+        ) -> Result<ListPage, BackendError> {
+            self.inner.list_names(dir, cursor).await
+        }
+        async fn stat(&self, object: &ObjectRef) -> Result<MetadataResult, BackendError> {
+            self.inner.stat(object).await
+        }
+        async fn read(
+            &self,
+            object: &ObjectRef,
+            range: Option<ByteRange>,
+        ) -> Result<ReadHandle, BackendError> {
+            self.inner.read(object, range).await
+        }
+        async fn pin_move_source(&self, source: &ObjectRef) -> Result<ObjectRef, BackendError> {
+            self.inner.pin_move_source(source).await
+        }
+        async fn delete_pinned_move_source(&self, source: &ObjectRef) -> Result<(), BackendError> {
+            self.delete_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.delete_pinned_move_source(source).await
+        }
+        async fn release_move_source_pin(&self, source: &ObjectRef) -> Result<(), BackendError> {
+            self.release_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.release_move_source_pin(source).await
+        }
+        async fn write_object(
+            &self,
+            dst: &ObjectRef,
+            data: Vec<u8>,
+            on_conflict: ConflictResolution,
+        ) -> Result<OperationTicket, BackendError> {
+            self.inner.write_object(dst, data, on_conflict).await
+        }
+        async fn write_from_reader(
+            &self,
+            dst: &ObjectRef,
+            reader: Pin<Box<dyn AsyncRead + Send>>,
+            content_length: Option<u64>,
+            on_conflict: ConflictResolution,
+        ) -> Result<WriteOutcome, BackendError> {
+            self.inner
+                .write_from_reader(dst, reader, content_length, on_conflict)
+                .await
+        }
+        async fn mkdir(&self, parent: &ObjectRef, name: &str) -> Result<ObjectRef, BackendError> {
+            self.inner.mkdir(parent, name).await
+        }
+        async fn copy(
+            &self,
+            src: &ObjectRef,
+            dst: &ObjectRef,
+            options: CopyOptions,
+        ) -> Result<OperationTicket, BackendError> {
+            self.inner.copy(src, dst, options).await
+        }
+        async fn move_object(
+            &self,
+            src: &ObjectRef,
+            dst: &ObjectRef,
+            options: MoveOptions,
+        ) -> Result<OperationTicket, BackendError> {
+            self.inner.move_object(src, dst, options).await
+        }
+        async fn delete(
+            &self,
+            object: &ObjectRef,
+            mode: DeleteMode,
+        ) -> Result<OperationTicket, BackendError> {
+            self.inner.delete(object, mode).await
+        }
+        async fn set_mtime(
+            &self,
+            object: &ObjectRef,
+            mtime: std::time::SystemTime,
+        ) -> Result<(), BackendError> {
+            self.inner.set_mtime(object, mtime).await
+        }
+        async fn get_metadata(
+            &self,
+            object: &ObjectRef,
+            level: MetadataLevel,
+        ) -> Result<MetadataResult, BackendError> {
+            self.inner.get_metadata(object, level).await
+        }
+        async fn get_stable_id(&self, object: &ObjectRef) -> Result<StableId, BackendError> {
+            self.inner.get_stable_id(object).await
+        }
+        fn capabilities(&self) -> CapabilitySet {
+            CapabilitySet {
+                can_pin_move_source: true,
+                ..self.inner.capabilities()
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    async fn localfs_pinned_entry(
+        adapter: &LocalFsAdapter,
+        backend_id: &BackendId,
+        name: &str,
+    ) -> ObjectRef {
+        // Listings carry the exact directory-entry key the pin binds to.
+        let root = ObjectRef {
+            context: None,
+            local_path_is_lossy: false,
+            key: ObjectKey {
+                backend_id: backend_id.clone(),
+                stable_id: StableId("root".to_string()),
+            },
+            parent_stable_id: None,
+            display_path: String::new(),
+        };
+        let page = adapter
+            .list_names(&root, None)
+            .await
+            .expect("list pinned source entry");
+        page.entries
+            .iter()
+            .find_map(|entry| {
+                let named = entry.name();
+                (named.name == name).then(|| named.object_ref.clone())
+            })
+            .unwrap_or_else(|| panic!("missing listed entry {name}"))
+    }
+
+    // Copy + verify + delete the pinned revision through the production path.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn localfs_pinned_move_success_deletes_only_the_pinned_source() {
+        let source_root = tempdir().expect("create source tempdir");
+        let destination_root = tempdir().expect("create destination tempdir");
+        let payload = b"pinned windows move bytes";
+        fs::write(source_root.path().join("source.bin"), payload)
+            .await
+            .expect("write synthetic source");
+        let src_id = BackendId("local-pin-src".to_string());
+        let dst_id = BackendId("local-pin-dst".to_string());
+        let src_backend = LocalFsPinMoveAdapter {
+            inner: LocalFsAdapter::new(source_root.path().to_path_buf(), src_id.clone()),
+            release_calls: AtomicU32::new(0),
+            delete_calls: AtomicU32::new(0),
+        };
+        // Production LocalFS never advertises identity-bound source removal.
+        assert!(!src_backend.inner.capabilities().can_pin_move_source);
+        assert!(!src_backend.inner.capabilities().can_conditional_trash);
+        assert!(src_backend.capabilities().can_pin_move_source);
+        assert!(!src_backend.capabilities().can_conditional_trash);
+        let dst_backend =
+            LocalFsAdapter::new(destination_root.path().to_path_buf(), dst_id.clone());
+        let src = localfs_pinned_entry(&src_backend.inner, &src_id, "source.bin").await;
+        let dst = ObjectRef {
+            context: None,
+            local_path_is_lossy: false,
+            key: ObjectKey {
+                backend_id: dst_id.clone(),
+                stable_id: StableId("moved.bin".to_string()),
+            },
+            parent_stable_id: None,
+            display_path: "moved.bin".to_string(),
+        };
+        let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+        let result = move_via_copy_with_verify_and_control(
+            &src_backend,
+            &src,
+            &dst_backend,
+            &dst,
+            &tx,
+            MoveCopyOptions::default(),
+        )
+        .await
+        .expect("pinned LocalFS move must succeed");
+        assert!(result.removed_pinned_source);
+        assert_eq!(result.bytes_transferred, payload.len() as u64);
+        assert_eq!(
+            fs::read(destination_root.path().join("moved.bin"))
+                .await
+                .unwrap(),
+            payload
+        );
+        assert!(!source_root.path().join("source.bin").exists());
+        assert_eq!(src_backend.delete_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(src_backend.release_calls.load(Ordering::Relaxed), 1);
+    }
+
+    // A conflicting destination fails the move, keeps the source intact, and
+    // still releases the production pin.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn localfs_pinned_move_conflict_keeps_source_and_releases_pin() {
+        let source_root = tempdir().expect("create source tempdir");
+        let destination_root = tempdir().expect("create destination tempdir");
+        let payload = b"pinned windows source stays";
+        let existing = b"existing destination wins";
+        fs::write(source_root.path().join("source.bin"), payload)
+            .await
+            .expect("write synthetic source");
+        fs::write(destination_root.path().join("moved.bin"), existing)
+            .await
+            .expect("write conflicting destination");
+        let src_id = BackendId("local-pin-src".to_string());
+        let dst_id = BackendId("local-pin-dst".to_string());
+        let src_backend = LocalFsPinMoveAdapter {
+            inner: LocalFsAdapter::new(source_root.path().to_path_buf(), src_id.clone()),
+            release_calls: AtomicU32::new(0),
+            delete_calls: AtomicU32::new(0),
+        };
+        assert!(!src_backend.inner.capabilities().can_pin_move_source);
+        assert!(!src_backend.inner.capabilities().can_conditional_trash);
+        let dst_backend =
+            LocalFsAdapter::new(destination_root.path().to_path_buf(), dst_id.clone());
+        let src = localfs_pinned_entry(&src_backend.inner, &src_id, "source.bin").await;
+        let dst = ObjectRef {
+            context: None,
+            local_path_is_lossy: false,
+            key: ObjectKey {
+                backend_id: dst_id.clone(),
+                stable_id: StableId("moved.bin".to_string()),
+            },
+            parent_stable_id: None,
+            display_path: "moved.bin".to_string(),
+        };
+        let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+        let result = move_via_copy_with_verify_and_control(
+            &src_backend,
+            &src,
+            &dst_backend,
+            &dst,
+            &tx,
+            MoveCopyOptions::default(),
+        )
+        .await;
+        assert!(
+            matches!(&result, Err(BackendError::Conflict { .. })),
+            "conflicting destination must fail with a conflict, got {result:?}"
+        );
+        assert_eq!(
+            fs::read(source_root.path().join("source.bin"))
+                .await
+                .unwrap(),
+            payload
+        );
+        assert_eq!(
+            fs::read(destination_root.path().join("moved.bin"))
+                .await
+                .unwrap(),
+            existing
+        );
+        assert_eq!(src_backend.delete_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(src_backend.release_calls.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
