@@ -1012,8 +1012,13 @@ impl BackendAdapter for LocalFsAdapter {
         // Bind the opaque native file id to the exact directory entry selected
         // by this ref. A hardlink shares a native id with another name, but a
         // path-key mismatch must never let the pin/delete target that other
-        // link instead.
-        let entry_path = self.root.join(&relative);
+        // link instead. Rebuild component-wise so a forward-slash display
+        // path encodes to the same native key produced by listings.
+        let entry_path = move_pin::join_validated_relative(
+            &self.root,
+            std::path::Path::new(&source.display_path),
+        )
+        .map_err(|e| BackendError::Internal(Box::new(e)))?;
         let expected_entry_key =
             StableId(iris_platform_integration::staging::encode_path(&entry_path));
         if source.key.stable_id != expected_entry_key {

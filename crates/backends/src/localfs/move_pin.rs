@@ -9,8 +9,10 @@
 //! the lifecycle.
 //!
 //! Race safety comes from retained ancestry plus component-wise
-//! open-then-validate: every ancestor from the volume/drive root down to the
-//! configured root's parent is opened top-down and retained, then the root,
+//! open-then-validate: the configured root is established through a
+//! no-follow handle to its canonical final path, every physical ancestor
+//! from the volume/drive root down to the configured root's parent is
+//! derived from that canonical path and retained top-down, then the root,
 //! every intermediate directory and the file are opened under the
 //! already-retained parent. Each level is validated by handle (plain
 //! directory, NTFS, same volume, final-path exact match for its prefix; the
@@ -1008,7 +1010,45 @@ pub mod windows {
                 "move source must name a regular file, not the root",
             )));
         }
-        let ancestor_paths = ancestor_chain_paths(root).map_err(map_pin_error)?;
+        // Establish the configured root through a no-follow handle first: the
+        // lexical root may itself be reached through a reparse ancestor (for
+        // example a short-name or junctioned Windows temp prefix), so lexical
+        // ancestors must never anchor validation. The probe validates the
+        // live root object (plain directory, NTFS, trusted identity) and
+        // yields its canonical final path; the retained physical chain below
+        // is derived from that canonical path.
+        if !root.is_absolute() {
+            return Err(map_pin_error(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("move source root '{}' must be absolute", root.display()),
+            )));
+        }
+        let probe_handle = pin_directory(root).map_err(map_pin_error)?;
+        let canonical_root_final: String = {
+            let outcome = (|| -> io::Result<(String, String)> {
+                require_plain_directory(&probe_handle)?;
+                require_ntfs_volume(&probe_handle)?;
+                let final_path = final_path_by_handle(&probe_handle)?;
+                let id = stable_id_string(&probe_handle)?;
+                Ok((final_path, id))
+            })();
+            match outcome {
+                Ok((final_path, id)) => {
+                    if id != expected_root.0 {
+                        return Err(map_pin_error(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "move source root identity changed",
+                        )));
+                    }
+                    final_path
+                }
+                Err(error) => {
+                    return Err(map_pin_error(error));
+                }
+            }
+        };
+        let canonical_root_path = PathBuf::from(&canonical_root_final);
+        let ancestor_paths = ancestor_chain_paths(&canonical_root_path).map_err(map_pin_error)?;
         let mut ancestors: Vec<File> = Vec::new();
         let mut chain: Vec<File> = Vec::with_capacity(components.len() + 1);
         let mut drive_final: Option<String> = None;
@@ -1022,7 +1062,15 @@ pub mod windows {
         let mut prev_ancestor_final: Option<String> = None;
         for (index, ancestor_path) in ancestor_paths.iter().enumerate() {
             let is_root = index + 1 == ancestor_paths.len();
-            let handle = pin_directory(ancestor_path).map_err(map_pin_error)?;
+            // Open the physical ancestor itself: the root re-opens the
+            // canonical path so its identity and final path prove no root
+            // replacement slipped in between the probe and this retention.
+            let open_path = if is_root {
+                &canonical_root_path
+            } else {
+                ancestor_path
+            };
+            let handle = pin_directory(open_path).map_err(map_pin_error)?;
             let outcome = (|| -> io::Result<(String, String)> {
                 require_plain_directory(&handle)?;
                 require_ntfs_volume(&handle)?;
@@ -1115,7 +1163,14 @@ pub mod windows {
                         "move source root identity changed",
                     )));
                 }
-                root_final = final_path;
+                if !final_path.eq_ignore_ascii_case(&canonical_root_final) {
+                    drop(handle);
+                    return Err(map_pin_error(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "move source root was replaced",
+                    )));
+                }
+                root_final = canonical_root_final.clone();
                 root_volume = volume_of_stable_id(&id).unwrap_or("").to_string();
                 chain.push(handle);
             } else {
@@ -1123,14 +1178,18 @@ pub mod windows {
             }
             prev_ancestor_final = Some(live_final);
         }
+        // The canonical root is now retained; the probe only blocked the
+        // lexical rename window while the physical chain was acquired.
+        drop(probe_handle);
         if let Some(hook) = seam {
             hook();
         }
         // Retained-parent anchor for descendants: each intermediate must remain
         // under the previously retained directory's live final path, not just
-        // under the root text.
+        // under the root text. Descendants open from the canonical root so a
+        // lexical reparse prefix cannot divert them.
         let mut prev_dir_final = root_final.clone();
-        let mut current = root.to_path_buf();
+        let mut current = canonical_root_path.clone();
         for (index, name) in components[..components.len() - 1].iter().enumerate() {
             current.push(name);
             let handle = match pin_directory(&current) {
@@ -1401,6 +1460,34 @@ mod tests {
         assert!(validate_relative_components(Path::new("C:\\a")).is_err());
         #[cfg(not(windows))]
         assert!(validate_relative_components(Path::new("/a")).is_err());
+    }
+
+    #[test]
+    fn join_validated_relative_builds_native_entry_key() {
+        // Regression for Windows forward-slash display paths: the entry key
+        // must be rebuilt component-wise so `sub/file` encodes to the same
+        // native path produced by directory listings, not to a mixed
+        // `root.join("sub/file")` form.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let entry = join_validated_relative(root, Path::new("sub/file")).unwrap();
+        assert_eq!(entry, root.join("sub").join("file"));
+        // Forward-slash and single-component forms converge on the native
+        // entry; traversal, absolute and empty inputs fail closed.
+        assert!(join_validated_relative(root, Path::new("../outside")).is_err());
+        assert!(join_validated_relative(root, Path::new("")).is_err());
+        #[cfg(windows)]
+        {
+            assert!(join_validated_relative(root, Path::new("C:\\a")).is_err());
+            assert_eq!(
+                join_validated_relative(root, Path::new("sub\\file")).unwrap(),
+                root.join("sub").join("file"),
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(join_validated_relative(root, Path::new("/a")).is_err());
+        }
     }
 
     #[test]
