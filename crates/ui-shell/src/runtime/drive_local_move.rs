@@ -241,7 +241,10 @@ impl AppRuntime {
         .await
         .map_err(|error| guidance.format_backend(error))?;
         let installed = self.object_ref_for_path(&staged_path, &dst)?;
-        let (file, _) = open_exact(&staged_path, &installed.key.stable_id).await?;
+        // LocalFs ObjectRefs intentionally use path keys; replay needs the native
+        // identity that `open_exact` checks against the file handle.
+        let installed_id = identity(&staged_path, false).await?;
+        let (file, _) = open_exact(&staged_path, &installed_id).await?;
         let hash = verify_before_move_delete(
             control,
             verify_object_copy(src_backend, &src, dst.adapter.as_ref(), &installed, true),
@@ -265,7 +268,7 @@ impl AppRuntime {
             parent: parent_id,
             stage: stage.keep(),
             stage_id,
-            id: installed.key.stable_id,
+            id: installed_id,
             hash,
             _file: file,
             state: tokio::sync::Mutex::new(Replay {
