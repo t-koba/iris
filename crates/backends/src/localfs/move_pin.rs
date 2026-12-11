@@ -996,10 +996,10 @@ pub mod windows {
                 };
                 let drive_root_path = &ancestor_paths[0];
                 let expected_rel = ancestor_path.strip_prefix(drive_root_path).map_err(|_| {
-                    io::Error::new(
+                    map_pin_error(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "ancestor component is not under its volume root",
-                    )
+                    ))
                 })?;
                 if expected_rel.as_os_str().is_empty() {
                     drop(handle);
@@ -1027,10 +1027,10 @@ pub mod windows {
                     )));
                 };
                 let file_name = ancestor_path.file_name().ok_or_else(|| {
-                    io::Error::new(
+                    map_pin_error(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "ancestor component has no final name",
-                    )
+                    ))
                 })?;
                 if !super::remainder_matches_relative(parent_remainder, Path::new(file_name)) {
                     drop(handle);
