@@ -2216,6 +2216,29 @@ mod tests {
         }
     }
 
+    fn pcloud_effective_limits(
+        runtime: &AppRuntime,
+        backend_id: &BackendId,
+    ) -> (StdDuration, usize) {
+        // BackendAdapter is `Any`, so the registered adapter can be observed through
+        // a downcast without changing the generic trait or runtime behavior. The
+        // limits are non-secret configuration already held in memory, so reading
+        // them performs no credential-store or network I/O.
+        let adapter = runtime
+            .registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(backend_id)
+            .expect("replacement pCloud adapter is registered");
+        let pcloud = (adapter.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<PCloudAdapter>()
+            .expect("registered adapter keeps its concrete pCloud type");
+        (
+            pcloud.transfer_idle_timeout(),
+            pcloud.max_list_folder_json_bytes(),
+        )
+    }
+
     #[tokio::test]
     async fn pcloud_commits_only_after_validation_and_leaves_config_on_token_save_failure() {
         use std::fs::TryLockError;
@@ -2272,6 +2295,16 @@ mod tests {
                             max_list_folder_json_bytes,
                         )
                         .unwrap();
+                        // The live validation adapter carries the same effective
+                        // limits without touching the network or keychain.
+                        assert_eq!(
+                            validation_adapter.transfer_idle_timeout(),
+                            StdDuration::from_secs(transfer_idle_timeout_secs)
+                        );
+                        assert_eq!(
+                            validation_adapter.max_list_folder_json_bytes(),
+                            max_list_folder_json_bytes
+                        );
                         drop(validation_adapter);
                         validation.map_err(str::to_owned)
                     },
@@ -2305,12 +2338,47 @@ mod tests {
                         ..
                     }] if display_name == "Updated"
                 ));
+                // The replacement adapter itself carries the effective non-default
+                // limits; the validation callback and persisted config alone would
+                // not prove they reached the registered backend. Synthetic
+                // configuration only: no network, token, or keychain I/O.
+                assert_eq!(
+                    pcloud_effective_limits(&runtime, &backend_id),
+                    (StdDuration::from_secs(7), 8 * 1024 * 1024)
+                );
             } else {
                 assert_eq!(result.err().as_deref(), Some(expected));
                 assert_eq!(*saved.lock().unwrap(), "OLD");
                 assert_eq!(bytes, original);
             }
         }
+        // Saved-account restoration must preserve the same effective non-default
+        // limits on the re-registered adapter. Restoring performs no network or
+        // credential-store I/O; it only rebuilds the stored-credential adapter
+        // from the persisted synthetic config.
+        let restored = runtime.restore_cloud_backends().await;
+        assert!(
+            restored.iter().any(|location| location.name == "Updated"),
+            "restored sidebar keeps the reauthorized label"
+        );
+        assert_eq!(
+            pcloud_effective_limits(&runtime, &backend_id),
+            (StdDuration::from_secs(7), 8 * 1024 * 1024)
+        );
+        // A restart (fresh runtime over the same saved accounts file) must also
+        // yield the same effective limits on its own replacement adapter.
+        let restarted = AppRuntime::initialize_in(temp.path());
+        let restarted_locations = restarted.restore_cloud_backends().await;
+        assert!(
+            restarted_locations
+                .iter()
+                .any(|location| location.name == "Updated"),
+            "restarted sidebar keeps the reauthorized label"
+        );
+        assert_eq!(
+            pcloud_effective_limits(&restarted, &backend_id),
+            (StdDuration::from_secs(7), 8 * 1024 * 1024)
+        );
     }
 
     #[tokio::test]

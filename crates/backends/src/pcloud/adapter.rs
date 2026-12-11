@@ -183,6 +183,38 @@ impl PCloudAdapter {
         })
     }
 
+    /// Effective transfer idle timeout without loading credentials or I/O.
+    ///
+    /// Returns the configured non-secret limit from the initialized API client
+    /// or, for a stored-credential adapter that has not connected yet, from its
+    /// retained configuration. No secret is exposed and no credential store or
+    /// network access occurs.
+    pub fn transfer_idle_timeout(&self) -> Duration {
+        if let Some(credentials) = &self.stored_credentials {
+            credentials.transfer_idle_timeout
+        } else if let Some(api) = self.api.get() {
+            api.transfer_idle_timeout
+        } else {
+            Duration::from_secs(DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS)
+        }
+    }
+
+    /// Effective list-folder JSON response limit without loading credentials or I/O.
+    ///
+    /// Returns the configured non-secret limit from the initialized API client
+    /// or, for a stored-credential adapter that has not connected yet, from its
+    /// retained configuration. No secret is exposed and no credential store or
+    /// network access occurs.
+    pub fn max_list_folder_json_bytes(&self) -> usize {
+        if let Some(credentials) = &self.stored_credentials {
+            credentials.max_list_folder_json_bytes
+        } else if let Some(api) = self.api.get() {
+            api.max_list_folder_json_bytes
+        } else {
+            DEFAULT_PCLOUD_MAX_LIST_FOLDER_JSON_BYTES
+        }
+    }
+
     async fn api(&self) -> Result<&PCloudApiClient, BackendError> {
         self.api
             .get_or_try_init(|| async {
