@@ -4,6 +4,7 @@ use super::transfer_driver::DestinationWriteEvidence;
 use super::*;
 use crate::undo::UndoItem;
 use crate::undo_backup::{SnapshotLease, SnapshotStore};
+use iris_backends::localfs::adapter::LocalFsAdapter;
 use iris_core_domain::types::metadata::is_strong_http_etag;
 use iris_core_domain::types::read_handle::ReadHandle;
 use iris_transfer::executor::{client_relay_copy_from_handle, delete_source_after_verify};
@@ -1338,11 +1339,20 @@ async fn full_handle(
     backend: &dyn BackendAdapter,
     object: &ObjectRef,
     require_binary_size: bool,
-) -> Result<(ReadHandle, MetadataResult), String> {
+) -> Result<(ReadHandle, MetadataResult, StableId), String> {
     let id = &object.key.stable_id;
     if id.0.is_empty() || id.0.starts_with("pending:") || (is_drive(object) && id.0 == "root") {
         return Err("Drive overwrite requires exact file identities".into());
     }
+    // LocalFs ObjectRefs use path keys for listing; capture the OS identity separately.
+    let identity = if (backend as &dyn std::any::Any).is::<LocalFsAdapter>() {
+        backend
+            .get_stable_id(object)
+            .await
+            .map_err(snapshot_error)?
+    } else {
+        id.clone()
+    };
     let metadata = backend.stat(object).await.map_err(snapshot_error)?;
     if metadata.is_dir
         || (require_binary_size
@@ -1371,11 +1381,11 @@ async fn full_handle(
         .get_stable_id(object)
         .await
         .map_err(snapshot_error)?
-        != *id
+        != identity
     {
         return Err("Drive overwrite file identity changed".into());
     }
-    Ok((handle, metadata))
+    Ok((handle, metadata, identity))
 }
 
 async fn capture(
@@ -1385,7 +1395,7 @@ async fn capture(
     require_binary_size: bool,
     control: &TransferControl,
 ) -> Result<(SnapshotLease, MetadataResult), String> {
-    let (handle, metadata) = read_probe(Some(control), || async {
+    let (handle, metadata, identity) = read_probe(Some(control), || async {
         full_handle(backend, object, require_binary_size).await
     })
     .await?;
@@ -1400,7 +1410,7 @@ async fn capture(
         backend.get_stable_id(object).await.map_err(snapshot_error)
     })
     .await?
-        != object.key.stable_id
+        != identity
     {
         return Err("Drive overwrite file identity changed during capture".into());
     }
@@ -1522,7 +1532,7 @@ async fn compare(
     replacement: Option<&SnapshotLease>,
     control: Option<&TransferControl>,
 ) -> Result<Match, String> {
-    let (handle, metadata) = read_probe(control, || full_handle(backend, target, true)).await?;
+    let (handle, metadata, _) = read_probe(control, || full_handle(backend, target, true)).await?;
     let size = metadata.size.ok_or("Drive target size is unavailable")?;
     let mut remote = handle.stream;
     let mut expected = if expected.len() == size {
