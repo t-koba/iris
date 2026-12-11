@@ -605,15 +605,28 @@ def windows_localfs_move_probes_contract():
 
 
 def windows_sftp_agent_contract():
-    """The synthetic Windows named-pipe authentication and timeout tests run on Windows."""
+    """Windows CI runs both native named-pipe tests that its exact filters name."""
     authentication = ci_step_block("Windows SFTP named-pipe authentication", "windows-minimal")
     bounded = ci_step_block("Windows SFTP named-pipe bounded connection", "windows-minimal")
+    source = (root / "crates/remote-transport/src/sftp.rs").read_text(encoding="utf-8")
+    auth_test = re.search(
+        r"#\[cfg\(windows\)\]\s*#\[tokio::test\]\s*"
+        r"async fn agent_authenticates_over_loopback_with_synthetic_named_pipe_agent\(",
+        source,
+    )
+    busy_test = re.search(
+        r"#\[cfg\(windows\)\]\s*#\[tokio::test\]\s*"
+        r"async fn named_pipe_busy_connect_stays_bounded\(",
+        source,
+    )
     return (
         'run: "cargo test -p iris-remote-transport --lib --locked '
         'sftp::tests::agent_authenticates_over_loopback_with_synthetic_named_pipe_agent '
         '-- --exact --show-output"' in authentication
         and 'run: "cargo test -p iris-remote-transport --lib --locked '
         'sftp::tests::named_pipe_busy_connect_stays_bounded -- --exact --show-output"' in bounded
+        and auth_test is not None
+        and busy_test is not None
     )
 
 
