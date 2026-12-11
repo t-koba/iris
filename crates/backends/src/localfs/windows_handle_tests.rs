@@ -1705,11 +1705,10 @@ fn production_pin_root_replacement_is_blocked_while_held() {
     let trusted_root = super::stable_id::get_stable_id(&root).unwrap();
     let moved_root = temp.path().join("moved-root");
 
-    let (_ancestors, chain, file_pin) =
+    let (ancestors, chain, file_pin) =
         prod::pin_ntfs_regular_file(&root, Path::new("file"), &expected, Some(&trusted_root))
             .unwrap();
     assert_eq!(chain.len(), 1, "file directly under root retains only root");
-    let root_pin = &chain[0];
     // The retained root handle blocks its own rename for the pin lifetime.
     assert_mutation_denied(
         "rename pinned root",
@@ -1719,7 +1718,8 @@ fn production_pin_root_replacement_is_blocked_while_held() {
     (&file_pin).read_to_end(&mut bytes).unwrap();
     assert_eq!(bytes, b"original");
     drop(file_pin);
-    drop(root_pin);
+    drop(chain);
+    drop(ancestors);
     // After cleanup the namespace is usable again.
     fs::rename(&root, &moved_root).unwrap();
     assert_eq!(fs::read(moved_root.join("file")).unwrap(), b"original");
