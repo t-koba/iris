@@ -4,7 +4,7 @@ use std::io::{self, Read, Write};
 use std::mem::size_of;
 use std::os::windows::{
     fs::{symlink_dir, OpenOptionsExt},
-    io::{AsHandle, AsRawHandle, FromRawHandle},
+    io::{AsHandle, AsRawHandle},
 };
 use std::path::{Component, Path};
 use std::ptr;
