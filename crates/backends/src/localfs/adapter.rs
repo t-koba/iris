@@ -635,11 +635,13 @@ impl BackendAdapter for LocalFsAdapter {
         let open_dst = dst_path.clone();
         let open_mode = on_conflict.clone();
         let open_display = dst.display_path.clone();
+        let stage_regular_overwrite = !self.network_mount;
         // Keep path creation and its owner on the same worker: a cancelled future must not
         // clean staging before a detached filesystem call has finished creating it.
         let (target, file) = tokio::task::spawn_blocking(move || {
             Self::early_conflict(&open_dst, &open_display, &open_mode)?;
-            let target = WriteDestination::new(&open_dst, &open_mode)?;
+            let target =
+                WriteDestination::new_streamed(&open_dst, &open_mode, stage_regular_overwrite)?;
             if let Some(parent) = target.path().parent() {
                 std::fs::create_dir_all(parent).map_err(|e| BackendError::Internal(Box::new(e)))?;
             }
@@ -1245,9 +1247,9 @@ impl RangeWriteSession for LocalRangeWrite {
     }
 }
 
-/// Non-overwrite operations build complete data in an exclusively owned sibling directory.
-/// Nothing under the destination name is opened before atomic installation. Overwrite retains
-/// the existing direct-write/copy behavior. Drop also runs on errors and cancelled futures.
+/// Staged writes own an exclusively created sibling directory and install complete data at once.
+/// Streamed regular-file overwrites use staging; copy and symlink overwrite paths retain their
+/// direct-write behavior. Drop removes owned staging on errors and cancelled futures.
 struct WriteDestination {
     path: PathBuf,
     staging_dir: Option<PathBuf>,
@@ -1261,6 +1263,26 @@ impl WriteDestination {
                 staging_dir: None,
             });
         }
+        Self::new_staged(dst)
+    }
+
+    fn new_streamed(
+        dst: &Path,
+        resolution: &ConflictResolution,
+        stage_regular_overwrite: bool,
+    ) -> Result<Self, BackendError> {
+        if !stage_regular_overwrite || !matches!(resolution, ConflictResolution::Overwrite) {
+            return Self::new(dst, resolution);
+        }
+        match std::fs::symlink_metadata(dst) {
+            Ok(metadata) if metadata.file_type().is_file() => Self::new_staged(dst),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::new_staged(dst),
+            Ok(_) => Self::new(dst, resolution),
+            Err(error) => Err(BackendError::Internal(Box::new(error))),
+        }
+    }
+
+    fn new_staged(dst: &Path) -> Result<Self, BackendError> {
         let parent = dst.parent().ok_or_else(|| {
             BackendError::Internal(Box::new(std::io::Error::other("destination has no parent")))
         })?;
@@ -2376,6 +2398,119 @@ mod tests {
                 .count(),
             0,
             "dropping the write future must clean its partial staging directory"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_overwrite_preserves_existing_destination() {
+        struct PartialThenWaitingReader {
+            started: std::sync::Arc<tokio::sync::Notify>,
+            emitted_partial: bool,
+            signaled_wait: bool,
+        }
+        impl AsyncRead for PartialThenWaitingReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                buffer: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                if !self.emitted_partial {
+                    buffer.put_slice(b"new bytes");
+                    self.emitted_partial = true;
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                if !self.signaled_wait {
+                    self.signaled_wait = true;
+                    self.started.notify_one();
+                }
+                std::task::Poll::Pending
+            }
+        }
+
+        let temp = TempDir::new().expect("tempdir");
+        let backend_id = BackendId("overwrite-cancel-test".into());
+        let adapter = LocalFsAdapter::new(temp.path().into(), backend_id.clone());
+        let destination = file_ref(&backend_id, "dst.txt");
+        let destination_path = temp.path().join("dst.txt");
+        std::fs::write(&destination_path, b"original bytes").expect("existing destination");
+        let started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let reader = PartialThenWaitingReader {
+            started: std::sync::Arc::clone(&started),
+            emitted_partial: false,
+            signaled_wait: false,
+        };
+        let task = tokio::spawn(async move {
+            adapter
+                .write_from_reader(
+                    &destination,
+                    Box::pin(reader),
+                    None,
+                    ConflictResolution::Overwrite,
+                )
+                .await
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .expect("overwrite stream should block after partial input");
+        assert_eq!(
+            std::fs::read(&destination_path).expect("destination during write"),
+            b"original bytes",
+            "a streamed overwrite must preserve the existing destination until install"
+        );
+
+        task.abort();
+        assert!(task
+            .await
+            .expect_err("aborted overwrite task")
+            .is_cancelled());
+        assert_eq!(
+            std::fs::read(&destination_path).expect("destination after cancel"),
+            b"original bytes",
+            "cancelling an overwrite must preserve existing destination contents"
+        );
+        assert_eq!(
+            std::fs::read_dir(temp.path())
+                .expect("list after cancel")
+                .count(),
+            1,
+            "cancelling an overwrite must remove its staging directory"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn streamed_overwrite_keeps_following_existing_symlink() {
+        let temp = TempDir::new().expect("tempdir");
+        let backend_id = BackendId("overwrite-symlink-test".into());
+        let adapter = LocalFsAdapter::new(temp.path().into(), backend_id.clone());
+        let destination = file_ref(&backend_id, "dst.txt");
+        let destination_path = temp.path().join("dst.txt");
+        let target_path = temp.path().join("target.txt");
+        std::fs::write(&target_path, b"original bytes").expect("target");
+        std::os::unix::fs::symlink("target.txt", &destination_path).expect("destination link");
+
+        adapter
+            .write_from_reader(
+                &destination,
+                Box::pin(std::io::Cursor::new(b"replacement bytes")),
+                Some(17),
+                ConflictResolution::Overwrite,
+            )
+            .await
+            .expect("overwrite the followed target");
+
+        assert!(std::fs::symlink_metadata(&destination_path)
+            .expect("destination metadata")
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read_link(&destination_path).expect("destination link"),
+            Path::new("target.txt")
+        );
+        assert_eq!(
+            std::fs::read(&target_path).expect("followed target contents"),
+            b"replacement bytes"
         );
     }
 
