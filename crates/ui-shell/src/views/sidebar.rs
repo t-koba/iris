@@ -515,11 +515,14 @@ fn move_inspector(inspection: &MoveInspection) -> Element<'_, Message> {
             .style(button::text)
             .on_press(message.into())
     };
-    let mut controls = Row::new().push(action("common-close", JobMessage::CloseMoves));
-    if !matches!(inspection, MoveInspection::Loading(_)) {
-        controls = controls.push(action("command-refresh", JobMessage::InspectMoves));
+    let mut buttons = Column::new();
+    if !matches!(inspection, MoveInspection::Record { .. }) {
+        let mut controls = Row::new().push(action("common-close", JobMessage::CloseMoves));
+        if !matches!(inspection, MoveInspection::Loading(_)) {
+            controls = controls.push(action("command-refresh", JobMessage::InspectMoves));
+        }
+        buttons = buttons.push(controls.wrap());
     }
-    let mut buttons = Column::new().push(controls.wrap());
     let body: Element<'_, Message> = match inspection {
         MoveInspection::Closed => return action("move-records", JobMessage::InspectMoves).into(),
         MoveInspection::Loading(_) => text(tr("pane-loading")).size(11).into(),
@@ -530,39 +533,55 @@ fn move_inspector(inspection: &MoveInspection) -> Element<'_, Message> {
             token,
             check,
         } => {
+            use crate::messages::MoveAction::*;
             use crate::state::MoveCheck;
             use iris_transfer::move_recovery::VerifiedLocation;
+            let selected = |key, op| action(key, JobMessage::SelectedMove(token.clone(), op));
             let note = match check {
+                MoveCheck::Confirming => "move-records-prompt",
+                MoveCheck::Restoring => "move-records-restoring",
+                MoveCheck::Outcome(true) => "move-records-restored",
+                MoveCheck::Outcome(false) => "move-records-uncertain",
                 MoveCheck::Unchecked => "move-records-note",
                 MoveCheck::Checking => "move-records-checking",
                 MoveCheck::Checked(None) => "move-records-unverified",
                 MoveCheck::Checked(Some(VerifiedLocation::Original)) => "move-records-at-original",
                 MoveCheck::Checked(Some(VerifiedLocation::Retained)) => "move-records-at-recovery",
             };
-            let mut actions = Row::new().push(
-                button(text(tr("move-records-check")).size(11))
-                    .padding(2)
-                    .style(button::text)
-                    .on_press_maybe(
-                        (!matches!(check, MoveCheck::Checking))
-                            .then(|| JobMessage::CheckMove(token.clone()).into()),
-                    ),
-            );
-            if record.has_next {
-                actions = actions.push(action("move-records-next", JobMessage::NextMove));
+            if !matches!(check, MoveCheck::Restoring | MoveCheck::Confirming) {
+                let mut actions = Row::new()
+                    .push(selected("common-close", Close))
+                    .push(selected("command-refresh", Refresh));
+                if !matches!(check, MoveCheck::Checking) {
+                    actions = actions.push(selected("move-records-check", Check));
+                }
+                if matches!(check, MoveCheck::Checked(Some(VerifiedLocation::Retained))) {
+                    actions = actions.push(selected("move-records-restore", AskRestore));
+                }
+                if record.has_next {
+                    actions = actions.push(selected("move-records-next", Next));
+                }
+                buttons = buttons.push(actions.wrap());
             }
-            buttons = buttons.push(actions.wrap());
             let path = |value| text(value).size(11).wrapping(text::Wrapping::Glyph);
-            iced::widget::column![
+            let details = iced::widget::column![
                 text(tr(note)).size(11),
                 text(tr("move-records-original")).size(11),
                 path(record.original.as_str()),
                 text(tr("move-records-recovery")).size(11),
                 path(record.recovery.as_str()),
-            ]
-            .spacing(2)
-            .padding([0, 6])
-            .into()
+            ];
+            let details = if matches!(check, MoveCheck::Confirming) {
+                details.push(
+                    Row::new()
+                        .push(selected("common-cancel", CancelRestore))
+                        .push(selected("move-records-confirm", ConfirmRestore))
+                        .wrap(),
+                )
+            } else {
+                details
+            };
+            details.spacing(2).padding([0, 6]).into()
         }
     };
     iced::widget::column![

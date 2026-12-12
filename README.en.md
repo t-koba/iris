@@ -47,8 +47,12 @@ of photos, RAW images, video, and PDFs.
   distinguish recorded names (for example, `\\` represents one backslash). Viewing does not access the files.
   Choose **Check** to compare the file and parent IDs on local NTFS for this record only.
   A match at Original or Recovery applies only at check time and says nothing about the other path
-  or file contents. Not verified does not mean missing. Checking never restores files, clears
-  records or enables local copy-delete moves.
+  or file contents. Not verified does not mean missing. Checking changes nothing.
+  If Recovery matched, choose **Restore…**, review both paths, then **Cancel** or **Confirm restore**.
+  Iris rechecks the record and IDs before moving the file back to Original without overwriting.
+  Hiding Jobs does not cancel a confirmed restore; reopen Jobs for the result. If uncertain, the
+  file may already have moved. Check again before retrying. Restore leaves the record in place
+  and does not enable local copy-delete moves.
 - **Other:** command palette, configurable shortcuts, English/Japanese UI, and light/dark themes.
 - **Select by pattern:** Open the command palette (Ctrl+P or ⌘P), choose **Select by pattern**, type a pattern such as `IMG_????.jpg`, and press Enter. Iris matches whole names of loaded, visible items, case-sensitively. `?` matches one Unicode scalar and `*` zero or more, including line breaks. Everything else is literal. Matches replace the selection without changing the filter, sort or folder. Esc, invalid input or no matches leave the selection unchanged.
 

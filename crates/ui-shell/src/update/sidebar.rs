@@ -10,7 +10,7 @@ pub fn handle(state: &mut AppState, message: SidebarMessage) -> Task<Message> {
     match message {
         SidebarMessage::ToggleVisibility => {
             state.sidebar_visible = !state.sidebar_visible;
-            state.move_inspection = crate::state::MoveInspection::Closed;
+            state.move_inspection.hide();
             state.responsive_sidebar_dismissed = false;
             return save_layout_config();
         }
@@ -122,7 +122,7 @@ pub fn handle(state: &mut AppState, message: SidebarMessage) -> Task<Message> {
         }
         SidebarMessage::ToggleJobs => {
             state.sidebar_jobs_visible = !state.sidebar_jobs_visible;
-            state.move_inspection = crate::state::MoveInspection::Closed;
+            state.move_inspection.hide();
         }
         SidebarMessage::DragItem(group, item) => {
             if state

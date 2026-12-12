@@ -279,7 +279,7 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
         }
         Message::DismissResponsiveSidebar => {
             state.responsive_sidebar_dismissed = true;
-            state.move_inspection = crate::state::MoveInspection::Closed;
+            state.move_inspection.hide();
         }
         Message::DismissResponsiveRightPanel => {
             state.responsive_right_panel_dismissed = true;
@@ -425,6 +425,9 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             state.preview_position = config.preview_position;
             state.dual_pane_enabled = config.dual_pane_enabled;
             state.pane_split_ratio = config.pane_split_ratio;
+            if !config.sidebar_visible {
+                state.move_inspection.hide();
+            }
             state.sidebar_visible = config.sidebar_visible;
             state.preview_panel_visible = config.preview_panel_visible;
             state.properties_panel_visible = config.properties_panel_visible;

@@ -79,6 +79,13 @@ fn selected_on_disk(store: &JobStore, selected: &MoveRecovery) -> bool {
         && matches!(store.move_recovery(&selected.recovery_id), Ok(Some(row)) if row == *selected)
 }
 
+/// Blocking, no-replace restore of a confirmed selection. False means the
+/// rename was not confirmed; neither outcome clears the journal entry.
+#[cfg(windows)]
+pub fn restore_selected(store: &JobStore, selected: &MoveRecovery) -> bool {
+    retention::restore(store, selected).is_ok()
+}
+
 // Not wired into method selection or disposition. No path mutation fallback
 // exists on other platforms.
 #[cfg(windows)]
@@ -126,6 +133,7 @@ pub(crate) mod retention {
         }
         let (original, retained) = selected.paths().map_err(|_| Refused::Journal)?;
         let id = |index| windows_file_id(selected.volume, index);
+        // hold validates both recorded locations before opening either path.
         let held = RecoveryRestore::hold(
             &retained,
             &selected.recovery_id,

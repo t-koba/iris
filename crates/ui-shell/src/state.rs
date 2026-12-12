@@ -121,7 +121,25 @@ pub(crate) enum MoveInspection {
     Unavailable,
 }
 
+impl MoveInspection {
+    // Hiding Jobs cancels a prompt, not a dispatched rename or its report.
+    pub(crate) fn hide(&mut self) {
+        if !matches!(
+            self,
+            Self::Record {
+                check: MoveCheck::Restoring | MoveCheck::Outcome(_),
+                ..
+            }
+        ) {
+            *self = Self::Closed;
+        }
+    }
+}
+
 pub(crate) enum MoveCheck {
+    Confirming,
+    Restoring,
+    Outcome(bool),
     Unchecked,
     Checking,
     Checked(Option<iris_transfer::move_recovery::VerifiedLocation>),

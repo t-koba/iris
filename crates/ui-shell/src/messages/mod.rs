@@ -95,15 +95,23 @@ pub enum ConflictMessage {
 }
 
 #[derive(Debug, Clone)]
+pub enum MoveAction {
+    Close,
+    Refresh,
+    Next,
+    Check,
+    Checked(Option<iris_transfer::move_recovery::VerifiedLocation>),
+    AskRestore,
+    CancelRestore,
+    ConfirmRestore,
+    RestoreFinished(bool),
+}
+
+#[derive(Debug, Clone)]
 pub enum JobMessage {
     InspectMoves,
-    NextMove,
     CloseMoves,
-    CheckMove(std::sync::Arc<()>),
-    MoveChecked(
-        std::sync::Arc<()>,
-        Option<iris_transfer::move_recovery::VerifiedLocation>,
-    ),
+    SelectedMove(std::sync::Arc<()>, MoveAction),
     MoveLoaded(
         std::sync::Arc<()>,
         Result<Option<std::sync::Arc<crate::state::MoveRecord>>, ()>,

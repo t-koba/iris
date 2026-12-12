@@ -12,40 +12,34 @@ fn reset_move_scroll() -> Task<Message> {
     )
 }
 
+fn load_move(state: &mut AppState, after: Option<String>) -> Task<Message> {
+    let request = Arc::new(());
+    state.move_inspection = MoveInspection::Loading(request.clone());
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || app_runtime().move_record_after(after.as_deref()))
+                .await
+                .unwrap_or(Err(()))
+        },
+        move |result| JobMessage::MoveLoaded(request.clone(), result).into(),
+    )
+}
+
 pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
     match message {
-        JobMessage::InspectMoves | JobMessage::NextMove => {
-            if !state.sidebar_visible
-                || !state.sidebar_jobs_visible
-                || matches!(state.move_inspection, MoveInspection::Loading(_))
-            {
+        JobMessage::InspectMoves | JobMessage::CloseMoves => {
+            if matches!(state.move_inspection, MoveInspection::Record { .. }) {
                 return Task::none();
             }
-            let after = if matches!(message, JobMessage::NextMove) {
-                let MoveInspection::Record { record, .. } = &mut state.move_inspection else {
-                    return Task::none();
-                };
-                if !record.has_next {
-                    return Task::none();
-                }
-                Some(record.selected.recovery_id.clone())
-            } else {
-                None
-            };
-            let request = Arc::new(());
-            state.move_inspection = MoveInspection::Loading(request.clone());
-            return Task::perform(
-                async move {
-                    tokio::task::spawn_blocking(move || {
-                        app_runtime().move_record_after(after.as_deref())
-                    })
-                    .await
-                    .unwrap_or(Err(()))
-                },
-                move |result| JobMessage::MoveLoaded(request.clone(), result).into(),
-            );
+            if matches!(message, JobMessage::CloseMoves) {
+                state.move_inspection = MoveInspection::Closed;
+            } else if state.sidebar_visible
+                && state.sidebar_jobs_visible
+                && !matches!(state.move_inspection, MoveInspection::Loading(_))
+            {
+                return load_move(state, None);
+            }
         }
-        JobMessage::CloseMoves => state.move_inspection = MoveInspection::Closed,
         JobMessage::MoveLoaded(request, result) => {
             if matches!(&state.move_inspection, MoveInspection::Loading(current) if Arc::ptr_eq(current, &request))
             {
@@ -61,7 +55,9 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
                 return reset_move_scroll();
             }
         }
-        JobMessage::CheckMove(request) => {
+        JobMessage::SelectedMove(request, action) => {
+            use crate::messages::MoveAction::*;
+            use iris_transfer::move_recovery::VerifiedLocation::Retained;
             let MoveInspection::Record {
                 record,
                 token,
@@ -70,34 +66,77 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
             else {
                 return Task::none();
             };
-            if !state.sidebar_visible
-                || !state.sidebar_jobs_visible
-                || !Arc::ptr_eq(token, &request)
-                || matches!(check, MoveCheck::Checking)
-            {
+            if !Arc::ptr_eq(token, &request) {
                 return Task::none();
             }
-            *check = MoveCheck::Checking;
-            let record = record.clone();
-            return Task::perform(
-                async move {
-                    tokio::task::spawn_blocking(move || app_runtime().check_move(&record.selected))
-                        .await
-                        .unwrap_or(None)
-                },
-                move |result| JobMessage::MoveChecked(request.clone(), result).into(),
-            );
-        }
-        JobMessage::MoveChecked(request, result) => {
-            let MoveInspection::Record { token, check, .. } = &mut state.move_inspection else {
-                return Task::none();
-            };
-            if Arc::ptr_eq(token, &request) && matches!(check, MoveCheck::Checking) {
-                *check = MoveCheck::Checked(result);
-                // A repeat check must reject both queued clicks and old results.
-                *token = Arc::new(());
-                return reset_move_scroll();
+            // Rotate on every transition, including dispatch, cancellation and completion.
+            let next = Arc::new(());
+            match action {
+                RestoreFinished(ok) if matches!(check, MoveCheck::Restoring) => {
+                    *check = MoveCheck::Outcome(ok)
+                }
+                Checked(result) if matches!(check, MoveCheck::Checking) => {
+                    *check = MoveCheck::Checked(result)
+                }
+                _ if !state.sidebar_visible
+                    || !state.sidebar_jobs_visible
+                    || matches!(check, MoveCheck::Restoring) =>
+                {
+                    return Task::none()
+                }
+                Close => {
+                    state.move_inspection = MoveInspection::Closed;
+                    return Task::none();
+                }
+                Refresh => return load_move(state, None),
+                Next if record.has_next => {
+                    let after = record.selected.recovery_id.clone();
+                    return load_move(state, Some(after));
+                }
+                AskRestore if matches!(check, MoveCheck::Checked(Some(Retained))) => {
+                    *check = MoveCheck::Confirming
+                }
+                CancelRestore if matches!(check, MoveCheck::Confirming) => {
+                    *check = MoveCheck::Checked(Some(Retained))
+                }
+                ConfirmRestore if matches!(check, MoveCheck::Confirming) => {
+                    *check = MoveCheck::Restoring;
+                    *token = next.clone();
+                    let record = record.clone();
+                    return Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                app_runtime().restore_move(&record.selected)
+                            })
+                            .await
+                            .unwrap_or(false)
+                        },
+                        move |ok| {
+                            JobMessage::SelectedMove(next.clone(), RestoreFinished(ok)).into()
+                        },
+                    );
+                }
+                Check if !matches!(check, MoveCheck::Checking | MoveCheck::Confirming) => {
+                    *check = MoveCheck::Checking;
+                    *token = next.clone();
+                    let record = record.clone();
+                    return Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                app_runtime().check_move(&record.selected)
+                            })
+                            .await
+                            .unwrap_or(None)
+                        },
+                        move |result| {
+                            JobMessage::SelectedMove(next.clone(), Checked(result)).into()
+                        },
+                    );
+                }
+                _ => return Task::none(),
             }
+            *token = next;
+            return reset_move_scroll();
         }
         JobMessage::Persisted(job_id) => {
             if let Some(pending) = &mut state.pending_operation {
@@ -216,13 +255,19 @@ fn restore_pending_operation(state: &mut AppState, job_id: &JobId) -> bool {
 }
 
 #[test]
-fn move_inspection_rejects_late_pages_even_after_reopening() {
+fn move_inspection_binds_checks_and_restore_to_one_selection_and_attempt() {
     use JobMessage::*;
     let mut state = AppState::default();
     let _ = sidebar::handle(&mut state, SidebarMessage::ToggleJobs);
     assert!(matches!(state.move_inspection, MoveInspection::Closed));
+    use crate::messages::MoveAction::*;
+    use iris_transfer::move_recovery::VerifiedLocation::{Original, Retained};
     let start = |state: &mut AppState| {
-        let _ = handle(state, InspectMoves);
+        let action = match &state.move_inspection {
+            MoveInspection::Record { token, .. } => SelectedMove(token.clone(), Refresh),
+            _ => InspectMoves,
+        };
+        let _ = handle(state, action);
         let MoveInspection::Loading(token) = &state.move_inspection else {
             panic!()
         };
@@ -263,31 +308,69 @@ fn move_inspection_rejects_late_pages_even_after_reopening() {
         );
         token
     };
-    let first = load(&mut state);
-    assert_eq!(handle(&mut state, CheckMove(first.clone())).units(), 1);
-    let second = load(&mut state);
-    assert_eq!(handle(&mut state, CheckMove(first.clone())).units(), 0);
-    assert_eq!(handle(&mut state, CheckMove(second.clone())).units(), 1);
-    assert_eq!(handle(&mut state, CheckMove(second.clone())).units(), 0);
-    assert_eq!(handle(&mut state, MoveChecked(first, None)).units(), 0);
-    use iris_transfer::move_recovery::VerifiedLocation::Original;
-    assert_eq!(
-        handle(&mut state, MoveChecked(second.clone(), Some(Original))).units(),
-        1
-    );
-    let MoveInspection::Record {
-        check: MoveCheck::Checked(Some(Original)),
-        token,
-        ..
-    } = &state.move_inspection
-    else {
-        panic!()
+    // Drop tasks without polling; inject replies with the actual dispatch tokens.
+    let token = |state: &AppState| {
+        let MoveInspection::Record { token, .. } = &state.move_inspection else {
+            panic!()
+        };
+        token.clone()
     };
-    let retry = token.clone();
-    assert_eq!(handle(&mut state, CheckMove(second.clone())).units(), 0);
-    assert_eq!(handle(&mut state, CheckMove(retry.clone())).units(), 1);
-    assert_eq!(handle(&mut state, MoveChecked(second, None)).units(), 0);
+    let send = |state: &mut AppState, action| {
+        let request = token(state);
+        assert_eq!(
+            handle(state, SelectedMove(request.clone(), action)).units(),
+            1
+        );
+        assert!(!Arc::ptr_eq(&request, &token(state)));
+        request
+    };
+    let reject = |state: &mut AppState, request, action| {
+        let current = token(state);
+        assert_eq!(handle(state, SelectedMove(request, action)).units(), 0);
+        assert!(Arc::ptr_eq(&current, &token(state)));
+    };
+    let first = load(&mut state);
+    send(&mut state, Check);
+    let late = token(&state);
+    load(&mut state);
+    reject(&mut state, first, Check);
+    send(&mut state, Check);
+    reject(&mut state, late, Checked(Some(Retained)));
+    let previous = send(&mut state, Checked(Some(Original)));
+    let original = token(&state);
+    reject(&mut state, original, AskRestore);
+    send(&mut state, Check);
+    reject(&mut state, previous, Checked(Some(Retained)));
+    send(&mut state, Checked(Some(Retained)));
+    send(&mut state, AskRestore);
+    let stale = token(&state);
     let _ = sidebar::handle(&mut state, SidebarMessage::ToggleJobs);
-    assert_eq!(handle(&mut state, MoveChecked(retry, None)).units(), 0);
     assert!(matches!(state.move_inspection, MoveInspection::Closed));
+    let _ = sidebar::handle(&mut state, SidebarMessage::ToggleJobs);
+    load(&mut state);
+    for success in [false, true] {
+        send(&mut state, Check);
+        send(&mut state, Checked(Some(Retained)));
+        let asked = send(&mut state, AskRestore);
+        let cancelled = send(&mut state, CancelRestore);
+        reject(&mut state, asked, AskRestore);
+        send(&mut state, AskRestore);
+        reject(&mut state, stale.clone(), ConfirmRestore);
+        reject(&mut state, cancelled, ConfirmRestore);
+        let confirmed = send(&mut state, ConfirmRestore);
+        reject(&mut state, confirmed, ConfirmRestore);
+        let running = token(&state);
+        for action in [Close, Refresh, Check, ConfirmRestore] {
+            reject(&mut state, running.clone(), action);
+        }
+        let _ = sidebar::handle(&mut state, SidebarMessage::ToggleJobs);
+        send(&mut state, RestoreFinished(success));
+        let _ = sidebar::handle(&mut state, SidebarMessage::ToggleJobs);
+        reject(&mut state, running, RestoreFinished(!success));
+        let outcome = token(&state);
+        reject(&mut state, outcome, AskRestore);
+        assert!(
+            matches!(state.move_inspection, MoveInspection::Record { check: MoveCheck::Outcome(ok), .. } if ok == success)
+        );
+    }
 }

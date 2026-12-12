@@ -444,15 +444,20 @@ Neither name is deleted.
 Database operations are neither atomic with filesystem changes nor a guarantee
 of their ordering across power loss.
 
-Windows Jobs offers read-only inspection independently of active jobs. Only explicit
+Windows Jobs offers inspection and confirmed restore independently of active jobs. Only explicit
 inspection, refresh or next pages through the journal, off the UI thread. Each page
 shows one record with one lookahead by recovery ID: refresh to see earlier insertions.
-Quoted native paths are recorded names, not filesystem observations. Only Check
-requests file access. A single-use token binds the click and reply to the private
+Quoted native paths are recorded names, not filesystem observations. Check requests a read-only probe. A single-use token binds the click and reply to the private
 row snapshot; closing or paging invalidates it even when the same ID returns.
 The blocking worker requires that exact file-backed row before probing either path,
 shares `locate`’s retained-first identity checks, and rereads the row under the pin.
 It drops the pin before returning only a point-in-time match or no verification.
-The UI never restores or acknowledges records. There is no automatic cleanup or restore,
+Only a Recovery match offers Restore. The prompt shows both quoted paths and
+requires a separate confirmation. Every transition rotates the token. Confirmation
+starts a new blocking restore off the UI thread, not a rename based on the old
+observation. Hiding Jobs discards a prompt but preserves an in-flight restore and
+its report. Navigation is locked during restore; either outcome requires another
+Check before retry. A failed reply does not prove rollback. The UI never
+acknowledges records. There is no automatic cleanup or restore,
 private directory provisioning or production LocalFS copy-delete Move;
 retention remains disconnected from transfer verification and disposition.

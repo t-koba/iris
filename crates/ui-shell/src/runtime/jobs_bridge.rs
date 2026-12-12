@@ -37,6 +37,18 @@ impl AppRuntime {
         iris_transfer::move_recovery::check_selected(&self.job_store, selected)
     }
 
+    pub(crate) fn restore_move(&self, selected: &iris_jobstore::repository::MoveRecovery) -> bool {
+        #[cfg(windows)]
+        {
+            iris_transfer::move_recovery::restore_selected(&self.job_store, selected)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = selected;
+            false
+        }
+    }
+
     pub fn restore_jobs(&self) -> Vec<iris_transfer::job_manager::RestoredJob> {
         self.job_manager
             .restore_jobs(|task| self.persisted_task_is_reachable(task))
