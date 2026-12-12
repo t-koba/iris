@@ -308,7 +308,7 @@ impl Default for TransferControl {
 }
 
 #[cfg(windows)]
-pub use crate::move_recovery::retention::MoveRetention;
+pub use crate::move_recovery::retention::{MoveRetention, Refused as RetentionError};
 
 #[derive(Clone, Default)]
 pub struct MoveCopyOptions<'a> {
@@ -3760,7 +3760,7 @@ mod tests {
         };
         let provision = || MoveRetention::provision(store.clone(), &setup, &src_id, "saved");
         let retention = provision().unwrap();
-        assert!(provision().is_none());
+        assert!(matches!(provision(), Err(RetentionError::Pin)));
         if case == InvalidDirectory {
             fs::rename(&saved, source_root.path().join("first"))
                 .await

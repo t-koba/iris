@@ -220,6 +220,7 @@ pub(crate) mod retention {
 
     impl MoveRetention {
         /// Blocking: create a new private sibling, never adopt an existing one.
+        /// Propagate failure: omitting retention requests a different operation.
         /// Keep the pin live and pass the pinned object to the retained relay.
         /// Release it yourself afterwards, even if provisioning or admission fails.
         /// Each move rechecks the directory against its own live source pin.
@@ -230,13 +231,12 @@ pub(crate) mod retention {
             object: &ObjectRef,
             backend: &BackendId,
             leaf: &str,
-        ) -> Option<Self> {
-            let pin = require_move_source_pin(object, backend).ok()?;
+        ) -> Result<Self, Refused> {
+            let pin = require_move_source_pin(object, backend).map_err(|_| Refused::Pin)?;
             let (parent, directory) = with_parent(&store, pin, |parent, id| {
                 Ok((id, RecoverySibling::create_directory(parent, leaf)?))
-            })
-            .ok()?;
-            Some(Self {
+            })?;
+            Ok(Self {
                 store,
                 backend: backend.clone(),
                 parent,
@@ -500,9 +500,12 @@ pub(crate) mod retention {
             let (_, backend, object) = capture(root).await;
             let pin = require_move_source_pin(&object, &backend).unwrap();
             let provision = |store| MoveRetention::provision(store, &object, &backend, "new");
-            assert!(provision(Arc::new(JobStore::open_in_memory().unwrap())).is_none());
+            assert!(matches!(
+                provision(Arc::new(JobStore::open_in_memory().unwrap())),
+                Err(Refused::Journal)
+            ));
             drop(pin.take_ancestors().unwrap());
-            assert!(provision(store.clone()).is_none());
+            assert!(matches!(provision(store.clone()), Err(Refused::Pin)));
             assert!(!root.join("nested/new").try_exists().unwrap());
             refused(&object, &backend);
             assert!(pin.is_fully_released());
