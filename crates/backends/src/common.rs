@@ -337,7 +337,7 @@ pub fn rename_no_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
 /// relative to the verified destination-parent handle (`NtCreateFile` with
 /// `RootDirectory` bound to that handle, `FILE_CREATE`, no sharing,
 /// `FILE_DELETE_ON_CLOSE`), then performs a handle-bound no-replace rename
-/// (`SetFileInformationByHandle` with `FileRenameInfo`, `ReplaceIfExists`
+/// (`NtSetInformationFile` with `FileRenameInformation`, `ReplaceIfExists`
 /// false, anchored to the verified destination-parent handle). Only the
 /// verified installed handle receives the direct-parent reference-file DACL,
 /// with DELETE sharing denied so the file
@@ -623,8 +623,10 @@ pub(crate) fn windows_security_operation(op: WindowsSecurityOperation) -> std::i
             } => {
                 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
                 use windows_sys::Wdk::Storage::FileSystem::{
-                    NtCreateFile, FILE_CREATE, FILE_DELETE_ON_CLOSE, FILE_NON_DIRECTORY_FILE,
-                    FILE_OPEN_REPARSE_POINT as NT_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+                    FileRenameInformation, NtCreateFile, NtSetInformationFile, FILE_CREATE,
+                    FILE_DELETE_ON_CLOSE, FILE_NON_DIRECTORY_FILE,
+                    FILE_OPEN_REPARSE_POINT as NT_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION,
+                    FILE_SYNCHRONOUS_IO_NONALERT,
                 };
                 use windows_sys::Win32::Foundation::{
                     CloseHandle, LocalFree, RtlNtStatusToDosError, HANDLE, INVALID_HANDLE_VALUE,
@@ -639,13 +641,13 @@ pub(crate) fn windows_security_operation(op: WindowsSecurityOperation) -> std::i
                     PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED, UNPROTECTED_DACL_SECURITY_INFORMATION,
                 };
                 use windows_sys::Win32::Storage::FileSystem::{
-                    CreateFileW, FileDispositionInfo, FileRenameInfo, GetFileInformationByHandle,
-                    GetFileType, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
-                    FILE_ADD_FILE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-                    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
-                    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-                    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, OPEN_EXISTING, READ_CONTROL,
-                    SYNCHRONIZE, WRITE_DAC,
+                    CreateFileW, FileDispositionInfo, GetFileInformationByHandle, GetFileType,
+                    SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ADD_FILE,
+                    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+                    FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+                    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+                    FILE_SHARE_WRITE, FILE_TYPE_DISK, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE,
+                    WRITE_DAC,
                 };
                 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
                 let parent = dst.parent().ok_or_else(|| {
@@ -990,15 +992,12 @@ pub(crate) fn windows_security_operation(op: WindowsSecurityOperation) -> std::i
                 // replacement flags are used; a racer keeps the current
                 // conflict policy and the stage DACL is never broadened.
                 {
-                    // `FILE_RENAME_INFO` has a variable-length FileName tail;
-                    // pass the fixed struct size plus its byte length. u64
-                    // backing satisfies HANDLE alignment, and the name is
-                    // copied at the struct's FileName offset without a
-                    // misaligned u8 cast.
-                    let struct_size = std::mem::size_of::<
-                        windows_sys::Win32::Storage::FileSystem::FILE_RENAME_INFO,
-                    >();
-                    let total_size = struct_size
+                    // Use the NT rename call to keep the relative
+                    // destination bound to the verified parent handle. The
+                    // flexible filename tail is sized from its actual field
+                    // offset; u64 backing provides the record's alignment.
+                    let file_name_offset = std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
+                    let info_size = file_name_offset
                         .checked_add(name_len_bytes as usize)
                         .filter(|size| *size <= u32::MAX as usize)
                         .ok_or_else(|| {
@@ -1007,9 +1006,8 @@ pub(crate) fn windows_security_operation(op: WindowsSecurityOperation) -> std::i
                                 "rename information size exceeds Windows limit",
                             )
                         })?;
-                    let mut buffer: Vec<u64> = vec![0; total_size.div_ceil(8)];
-                    let info_ptr = buffer.as_mut_ptr()
-                        as *mut windows_sys::Win32::Storage::FileSystem::FILE_RENAME_INFO;
+                    let mut buffer: Vec<u64> = vec![0; info_size.div_ceil(8)];
+                    let info_ptr = buffer.as_mut_ptr() as *mut FILE_RENAME_INFORMATION;
                     (*info_ptr).Anonymous.ReplaceIfExists = false;
                     (*info_ptr).RootDirectory = parent_handle;
                     (*info_ptr).FileNameLength = name_len_bytes;
@@ -1018,14 +1016,19 @@ pub(crate) fn windows_security_operation(op: WindowsSecurityOperation) -> std::i
                         (*info_ptr).FileName.as_mut_ptr(),
                         file_name_wide.len(),
                     );
-                    let renamed = SetFileInformationByHandle(
+                    let mut io_status: IO_STATUS_BLOCK = std::mem::zeroed();
+                    let rename_status = NtSetInformationFile(
                         staged,
-                        FileRenameInfo,
+                        &mut io_status,
                         buffer.as_ptr() as *const std::ffi::c_void,
-                        total_size as u32,
+                        info_size as u32,
+                        FileRenameInformation,
                     );
-                    if renamed == 0 {
-                        let error = std::io::Error::last_os_error();
+                    if rename_status < 0 {
+                        let error = std::io::Error::from_raw_os_error(RtlNtStatusToDosError(
+                            rename_status,
+                        )
+                            as i32);
                         CloseHandle(staged);
                         LocalFree(private_descriptor as _);
                         LocalFree(sentinel_descriptor as _);
