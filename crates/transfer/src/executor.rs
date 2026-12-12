@@ -769,16 +769,21 @@ pub async fn move_via_copy_with_verify_and_control(
             operation: "move source without conditional revision removal",
         });
     }
-    if caps.can_pin_move_source
-        && ((src.key.backend_id == dst.key.backend_id && src.display_path == dst.display_path)
-            || src.key == dst.key
-            || !matches!(
-                options.on_conflict,
-                ConflictResolution::Fail | ConflictResolution::Overwrite
-            ))
+    if src.key == dst.key
+        || (src.key.backend_id == dst.key.backend_id && src.display_path == dst.display_path)
     {
         return Err(BackendError::Unsupported {
-            operation: "move with an immutable source requires a distinct, exact destination",
+            operation: "copy-delete move requires a distinct destination",
+        });
+    }
+    if caps.can_pin_move_source
+        && !matches!(
+            options.on_conflict,
+            ConflictResolution::Fail | ConflictResolution::Overwrite
+        )
+    {
+        return Err(BackendError::Unsupported {
+            operation: "move with an immutable source requires an exact destination",
         });
     }
     execute_copy_delete_move(src_backend, src, dst_backend, dst, progress_tx, options).await
@@ -3937,6 +3942,38 @@ mod tests {
         .await;
         assert!(matches!(result, Err(BackendError::Unsupported { .. })));
         assert!(destination.get("b.bin").is_none());
+    }
+
+    #[tokio::test]
+    async fn conditional_move_rejects_source_aliases_before_overwrite() {
+        let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+        let src = make_ref("src", "a.bin");
+        let mut same_key = src.clone();
+        same_key.display_path = "alias.bin".into();
+        let mut same_path = src.clone();
+        same_path.key.stable_id = StableId("other".into());
+        for dst in [&src, &same_key, &same_path] {
+            let mut backend = MockBackend::new("src", false);
+            backend.conditional_trash_etag = Some(Mutex::new(Some(r#""old""#.into())));
+            backend.expect_overwrite = true;
+            backend.put("a.bin", b"source");
+            let result = move_via_copy_with_verify_and_control(
+                &backend,
+                &src,
+                &backend,
+                dst,
+                &tx,
+                MoveCopyOptions {
+                    on_conflict: ConflictResolution::Overwrite,
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert_eq!(backend.get("a.bin"), Some(b"source".to_vec()));
+            assert_eq!(*backend.stream_writes.lock().unwrap(), 0);
+            assert_eq!(backend.range_writes.load(Ordering::Relaxed), 0);
+            assert!(matches!(result, Err(BackendError::Unsupported { .. })));
+        }
     }
 
     #[tokio::test]
