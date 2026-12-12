@@ -282,7 +282,10 @@ impl BatchRenameGenerator {
             } => {
                 let (stem, ext) = split_file_name(&item.original_name);
                 let name = if base.is_empty() { &stem } else { base };
-                let number = format_padded_number(start + position as i64, *padding);
+                let value = start
+                    .checked_add_unsigned(position as u64)
+                    .ok_or_else(|| tr("batch-rename-error-invalid-start"))?;
+                let number = format_padded_number(value, *padding);
                 if *number_first {
                     format!("{number}{separator}{name}{ext}")
                 } else {
@@ -337,7 +340,7 @@ fn format_padded_number(number: i64, padding: usize) -> String {
     if padding == 0 {
         number.to_string()
     } else if number < 0 {
-        format!("-{:0width$}", number.abs(), width = padding)
+        format!("-{:0width$}", number.unsigned_abs(), width = padding)
     } else {
         format!("{number:0width$}", width = padding)
     }
@@ -1461,6 +1464,19 @@ mod tests {
         dialog.number_first = false;
         refresh_batch_rename_preview(&mut dialog);
         assert_eq!(dialog.preview[1].new_name, "Trip $1 02.png");
+    }
+
+    #[test]
+    fn batch_rename_checks_sequence_bounds() {
+        let mut dialog =
+            dialog_with_items(vec![batch_item("/tmp/a", "a"), batch_item("/tmp/b", "b")]);
+        dialog.start_input = i64::MAX.to_string();
+        refresh_batch_rename_preview(&mut dialog);
+        assert!(!dialog.can_apply());
+        dialog.start_input = i64::MIN.to_string();
+        refresh_batch_rename_preview(&mut dialog);
+        assert!(dialog.can_apply());
+        assert_eq!(dialog.preview[0].new_name, "a-9223372036854775808");
     }
 
     #[test]
