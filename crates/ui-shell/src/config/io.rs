@@ -101,6 +101,7 @@ async fn load_config_at(dir: Option<&Path>, store: &dyn CredentialStore) -> Layo
         remote_copy_undo_enabled: settings.remote_copy_undo_enabled,
         notification_timeout_secs,
         pdf_text_search: settings.pdf_text_search,
+        batch_rename_max_padding: settings.batch_rename_max_padding,
         direct_thumbnail: settings.direct_thumbnail,
         sidebar_width: layout.sidebar_width,
         right_panel_width: layout.right_panel_width,
@@ -425,6 +426,7 @@ async fn save_config_at(
         remote_copy_undo_enabled: config.remote_copy_undo_enabled,
         notification_timeout_secs: config.notification_timeout_secs,
         pdf_text_search: config.pdf_text_search,
+        batch_rename_max_padding: config.batch_rename_max_padding,
         direct_thumbnail: config.direct_thumbnail,
     };
     let layout = LayoutFile {

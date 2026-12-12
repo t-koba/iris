@@ -163,6 +163,10 @@ pub struct SidebarItemConfig {
     pub ejectable: bool,
 }
 
+pub(crate) fn default_batch_rename_max_padding() -> u16 {
+    255
+}
+
 /// In-memory aggregate of every config file.
 #[derive(Clone, Debug)]
 pub struct LayoutConfig {
@@ -190,6 +194,7 @@ pub struct LayoutConfig {
     pub remote_copy_undo_enabled: bool,
     pub notification_timeout_secs: u64,
     pub pdf_text_search: PdfTextSearchSettings,
+    pub batch_rename_max_padding: u16,
     pub direct_thumbnail: DirectThumbnailLimits,
     pub list_columns: Vec<ListColumnSpec>,
     pub secondary_list_columns: Vec<ListColumnSpec>,
@@ -239,6 +244,7 @@ impl Default for LayoutConfig {
             remote_copy_undo_enabled: true,
             notification_timeout_secs: DEFAULT_NOTIFICATION_TIMEOUT_SECS,
             pdf_text_search: PdfTextSearchSettings::default(),
+            batch_rename_max_padding: default_batch_rename_max_padding(),
             direct_thumbnail: DirectThumbnailLimits::default(),
             list_columns: ListColumnSpec::default_columns(),
             secondary_list_columns: ListColumnSpec::default_columns(),
@@ -311,6 +317,8 @@ pub(crate) struct SettingsFile {
     pub(crate) notification_timeout_secs: u64,
     #[serde(default)]
     pub(crate) pdf_text_search: PdfTextSearchSettings,
+    #[serde(default = "default_batch_rename_max_padding")]
+    pub(crate) batch_rename_max_padding: u16,
     #[serde(default, with = "DirectThumbnailSettings")]
     pub(crate) direct_thumbnail: DirectThumbnailLimits,
 }
@@ -331,6 +339,7 @@ impl Default for SettingsFile {
             remote_copy_undo_enabled: defaults.remote_copy_undo_enabled,
             notification_timeout_secs: defaults.notification_timeout_secs,
             pdf_text_search: defaults.pdf_text_search,
+            batch_rename_max_padding: defaults.batch_rename_max_padding,
             direct_thumbnail: defaults.direct_thumbnail,
         }
     }

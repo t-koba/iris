@@ -58,6 +58,7 @@ pub(super) fn layout_config_snapshot(state: &AppState) -> LayoutConfig {
         remote_copy_undo_enabled: state.remote_copy_undo_enabled,
         notification_timeout_secs: state.notification_timeout_secs,
         pdf_text_search: state.pdf_text_search,
+        batch_rename_max_padding: state.batch_rename_max_padding,
         direct_thumbnail: state.direct_thumbnail,
         list_columns: state.pane(0).list_columns.clone(),
         secondary_list_columns: state.pane(1).list_columns.clone(),
@@ -445,6 +446,7 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             state.remote_copy_undo_enabled = config.remote_copy_undo_enabled;
             state.notification_timeout_secs = config.notification_timeout_secs;
             state.pdf_text_search = config.pdf_text_search;
+            state.batch_rename_max_padding = config.batch_rename_max_padding;
             state.direct_thumbnail = config.direct_thumbnail;
             app_runtime().set_direct_thumbnail_limits(config.direct_thumbnail);
             state.refresh_notification_expirations();

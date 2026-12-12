@@ -2,7 +2,7 @@ use super::file_ops;
 use super::file_ops::*;
 use super::undo_ops::*;
 use super::update;
-use crate::i18n::{capture_locale, tr, tr_with_locale, LocaleSnapshot};
+use crate::i18n::{capture_locale, tr, tr_with, tr_with_locale, LocaleSnapshot};
 use crate::messages::{Message, PaneMessage, SidebarMessage};
 use crate::runtime::{
     app_runtime, is_google_drive_backend_id, BackendErrorGuidance, CreatedFolder, TransferFailure,
@@ -79,6 +79,7 @@ fn begin_batch_rename(state: &mut AppState) {
         number_first: false,
         separator_input: String::new(),
         padding_input: "2".to_string(),
+        max_padding: state.batch_rename_max_padding,
         date_format_input: "%Y%m%d".to_string(),
         preview: Vec::new(),
         error_message: None,
@@ -234,10 +235,7 @@ impl BatchRenameGenerator {
                 )?,
                 number_first: dialog.number_first,
                 separator: dialog.separator_input.clone(),
-                padding: parse_batch_rename_usize(
-                    &dialog.padding_input,
-                    "batch-rename-error-invalid-padding",
-                )?,
+                padding: parse_batch_rename_padding(&dialog.padding_input, dialog.max_padding)?,
             }),
             BatchRenameMode::Replace => {
                 if dialog.pattern_input.is_empty() {
@@ -315,12 +313,19 @@ fn parse_batch_rename_i64(value: &str, error_key: &str) -> Result<i64, String> {
     value.trim().parse::<i64>().map_err(|_| tr(error_key))
 }
 
-fn parse_batch_rename_usize(value: &str, error_key: &str) -> Result<usize, String> {
+fn parse_batch_rename_padding(value: &str, max: u16) -> Result<usize, String> {
     value
         .trim()
-        .parse::<usize>()
-        .map(|value| value.min(12))
-        .map_err(|_| tr(error_key))
+        .parse::<u16>()
+        .ok()
+        .filter(|&width| width <= max)
+        .map(usize::from)
+        .ok_or_else(|| {
+            tr_with(
+                "batch-rename-error-invalid-padding",
+                &[("max", max.to_string().into())],
+            )
+        })
 }
 
 fn split_file_name(name: &str) -> (String, String) {
@@ -1318,6 +1323,7 @@ mod tests {
             number_first: false,
             separator_input: String::new(),
             padding_input: "2".to_string(),
+            max_padding: crate::config::default_batch_rename_max_padding(),
             date_format_input: "%Y%m%d".to_string(),
             preview: Vec::new(),
             error_message: None,
@@ -1464,6 +1470,25 @@ mod tests {
         dialog.number_first = false;
         refresh_batch_rename_preview(&mut dialog);
         assert_eq!(dialog.preview[1].new_name, "Trip $1 02.png");
+    }
+
+    #[test]
+    fn batch_rename_padding_respects_limit_and_recovers() {
+        let mut dialog = dialog_with_items(vec![batch_item("/tmp/a", "a")]);
+        dialog.start_input = "-7".into();
+        dialog.max_padding = 14;
+        for width in ["15", "18446744073709551616"] {
+            dialog.padding_input = width.into();
+            refresh_batch_rename_preview(&mut dialog);
+            assert!(!dialog.can_apply());
+            assert!(dialog.error_message.as_ref().unwrap().contains("14"));
+        }
+        for (width, expected) in [("14", "a-00000000000007"), ("0", "a-7")] {
+            dialog.padding_input = width.into();
+            refresh_batch_rename_preview(&mut dialog);
+            assert!(dialog.can_apply());
+            assert_eq!(dialog.preview[0].new_name, expected);
+        }
     }
 
     #[test]

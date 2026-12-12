@@ -73,6 +73,11 @@ To turn `IMG_9321.jpg` into `01-IMG_9321.jpg`, check **Number first** and enter 
 **Separator**. Iris uses the separator exactly as typed, including spaces. Adjust **Start**
 and **Padding** as needed and check the preview for invalid names or conflicts.
 
+**Padding** sets the minimum digit count, excluding the minus sign. Use `0` for no padding.
+To limit preview allocations, Iris rejects widths above 255 by default rather than rounding them down.
+To change the limit, close Iris and set `batch_rename_max_padding` (0–65535) at the top level of
+`settings.json`. The complete filename must still fit the destination’s limits.
+
 ## Supported systems
 
 | OS | Release build |

@@ -11,6 +11,7 @@ pub use io::{
     config_dir_for_storage, delete_remote_transport_secret, load_config, parse_config_files,
     remove_sftp_location, save_config, save_sftp_location,
 };
+pub(crate) use model::default_batch_rename_max_padding;
 pub use model::{
     LayoutConfig, LocaleChoice, PaneTabConfig, PdfTextSearchSettings, RemoteTransportSecretWarning,
     SavedSftpLocation, ShortcutOverride, SidebarGroupConfig, SidebarItemConfig, ThemeChoice,
