@@ -30,6 +30,32 @@ pub struct GpsBounds {
 }
 
 impl GpsBounds {
+    /// Validate before rounding to index precision. Reversed longitudes cross the antimeridian.
+    pub fn parse_coordinates<'a>(fields: impl IntoIterator<Item = &'a str>) -> Option<[f64; 4]> {
+        let mut parts = fields.into_iter().map(|s| s.trim().parse::<f64>().ok());
+        let min_lat = parts.next()??;
+        let max_lat = parts.next()??;
+        let min_lon = parts.next()??;
+        let max_lon = parts.next()??;
+        (parts.next().is_none()
+            && -90.0 <= min_lat
+            && min_lat <= max_lat
+            && max_lat <= 90.0
+            && min_lon.abs() <= 180.0
+            && max_lon.abs() <= 180.0)
+            .then_some([min_lat, max_lat, min_lon, max_lon])
+    }
+
+    pub fn parse<'a>(fields: impl IntoIterator<Item = &'a str>) -> Option<Self> {
+        let [min_lat, max_lat, min_lon, max_lon] = Self::parse_coordinates(fields)?;
+        Some(Self {
+            min_lat: min_lat as f32,
+            max_lat: max_lat as f32,
+            min_lon: min_lon as f32,
+            max_lon: max_lon as f32,
+        })
+    }
+
     pub fn contains(&self, lat: f32, lon: f32) -> bool {
         let lat_match = lat >= self.min_lat && lat <= self.max_lat;
         let lon_match = if self.min_lon <= self.max_lon {

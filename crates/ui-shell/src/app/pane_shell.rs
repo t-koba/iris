@@ -536,28 +536,10 @@ fn parse_date_input(value: &str) -> Option<NaiveDate> {
 }
 
 fn parse_gps_bounds_inputs(pane: &PaneState) -> Option<(MapGpsBounds, String)> {
-    let min_lat = pane.filter_gps_min_lat_input.trim().parse::<f64>().ok()?;
-    let max_lat = pane.filter_gps_max_lat_input.trim().parse::<f64>().ok()?;
-    let min_lon = pane.filter_gps_min_lon_input.trim().parse::<f64>().ok()?;
-    let max_lon = pane.filter_gps_max_lon_input.trim().parse::<f64>().ok()?;
-    if !(-90.0..=90.0).contains(&min_lat)
-        || !(-90.0..=90.0).contains(&max_lat)
-        || !(-180.0..=180.0).contains(&min_lon)
-        || !(-180.0..=180.0).contains(&max_lon)
-        || min_lat > max_lat
-    {
-        return None;
-    }
-
-    let bounds = MapGpsBounds {
-        min_lat,
-        max_lat,
-        min_lon,
-        max_lon,
-    };
+    let bounds = pane.gps_map_bounds()?;
     let center = LatLon {
-        lat: (min_lat + max_lat) / 2.0,
-        lon: (min_lon + max_lon) / 2.0,
+        lat: (bounds.min_lat + bounds.max_lat) / 2.0,
+        lon: (bounds.min_lon + bounds.max_lon) / 2.0,
     };
     let tile = tile_coord(center, 8);
     let summary = tr_with(

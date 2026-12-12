@@ -310,6 +310,26 @@ impl Default for PaneState {
 }
 
 impl PaneState {
+    pub(crate) fn gps_inputs(&self) -> [&str; 4] {
+        [
+            &self.filter_gps_min_lat_input,
+            &self.filter_gps_max_lat_input,
+            &self.filter_gps_min_lon_input,
+            &self.filter_gps_max_lon_input,
+        ]
+    }
+
+    pub(crate) fn gps_map_bounds(&self) -> Option<crate::views::filter::map_panel::GpsBounds> {
+        let [min_lat, max_lat, min_lon, max_lon] =
+            iris_search::filter::GpsBounds::parse_coordinates(self.gps_inputs())?;
+        Some(crate::views::filter::map_panel::GpsBounds {
+            min_lat,
+            max_lat,
+            min_lon,
+            max_lon,
+        })
+    }
+
     pub fn close_path_editor(&mut self) {
         self.path_editing = false;
         self.path_input.clear();

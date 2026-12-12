@@ -279,20 +279,7 @@ fn parse_gps_filter(value: &str) -> Option<GpsFilter> {
         "present" | "yes" | "true" => Some(GpsFilter::Present),
         "absent" | "no" | "false" => Some(GpsFilter::Absent),
         "any" => Some(GpsFilter::Any),
-        _ => {
-            let parts = value
-                .split(',')
-                .map(str::trim)
-                .map(str::parse::<f32>)
-                .collect::<Result<Vec<_>, _>>()
-                .ok()?;
-            (parts.len() == 4).then_some(GpsFilter::Bounds(GpsBounds {
-                min_lat: parts[0],
-                max_lat: parts[1],
-                min_lon: parts[2],
-                max_lon: parts[3],
-            }))
-        }
+        _ => GpsBounds::parse(value.split(',')).map(GpsFilter::Bounds),
     }
 }
 
@@ -396,6 +383,40 @@ mod tests {
                 max: Some(2_000_000),
             })
         );
+    }
+
+    #[test]
+    fn gps_bounds_warn_until_complete_and_allow_wrapped_longitude() {
+        for token in [
+            "gps:",
+            "gps:3",
+            "gps:3,4",
+            "gps:3,4,5",
+            "gps:3,4,5,",
+            "gps:3,4,5,6,7",
+            "gps:3,x,5,6",
+            "gps:4,3,5,6",
+            "gps:-91,4,5,6",
+            "gps:3,90.000001,5,6",
+            "gps:3,4,-181,6",
+            "gps:3,4,5,181",
+            "gps:NaN,4,5,6",
+            "gps:3,4,5,inf",
+        ] {
+            let parsed = parse_filter_tokens(token);
+            assert_eq!(parsed.model.gps, GpsFilter::Any, "{token}");
+            assert_eq!(
+                parsed.warnings,
+                [ParseWarning {
+                    token: token.into(),
+                    reason: "invalid gps filter".into()
+                }]
+            );
+        }
+        let query = "gps:-90,90,170,-170";
+        let parsed = parse_filter_tokens(query);
+        assert!(parsed.warnings.is_empty());
+        assert_eq!(format_filter_tokens(&parsed.model), query);
     }
 
     #[test]

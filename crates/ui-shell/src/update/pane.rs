@@ -836,7 +836,8 @@ fn schedule_initial_map_tile_fetches(state: &mut AppState, pane_idx: usize) -> T
         return Task::none();
     }
     let pane = state.pane(pane_idx);
-    let bounds = parse_map_bounds_from_gps_inputs(pane)
+    let bounds = pane
+        .gps_map_bounds()
         .or_else(|| {
             let points = pane
                 .filter_gps_points
@@ -995,55 +996,10 @@ fn clear_gps_picker_inputs(pane: &mut crate::state::PaneState) {
 }
 
 fn apply_gps_bounds_query(pane: &crate::state::PaneState) -> Option<String> {
-    let min_lat = parse_lat_input(&pane.filter_gps_min_lat_input)?;
-    let max_lat = parse_lat_input(&pane.filter_gps_max_lat_input)?;
-    let min_lon = parse_lon_input(&pane.filter_gps_min_lon_input)?;
-    let max_lon = parse_lon_input(&pane.filter_gps_max_lon_input)?;
-    if min_lat > max_lat {
-        return None;
-    }
-
+    let bounds = GpsBounds::parse(pane.gps_inputs())?;
     let mut model = pane.filter_model.clone();
-    model.gps = GpsFilter::Bounds(GpsBounds {
-        min_lat,
-        max_lat,
-        min_lon,
-        max_lon,
-    });
+    model.gps = GpsFilter::Bounds(bounds);
     Some(format_filter_tokens(&model))
-}
-
-fn parse_map_bounds_from_gps_inputs(
-    pane: &crate::state::PaneState,
-) -> Option<crate::views::filter::map_panel::GpsBounds> {
-    let min_lat = f64::from(parse_lat_input(&pane.filter_gps_min_lat_input)?);
-    let max_lat = f64::from(parse_lat_input(&pane.filter_gps_max_lat_input)?);
-    let min_lon = f64::from(parse_lon_input(&pane.filter_gps_min_lon_input)?);
-    let max_lon = f64::from(parse_lon_input(&pane.filter_gps_max_lon_input)?);
-    (min_lat <= max_lat).then_some(crate::views::filter::map_panel::GpsBounds {
-        min_lat,
-        max_lat,
-        min_lon,
-        max_lon,
-    })
-}
-
-fn parse_lat_input(value: &str) -> Option<f32> {
-    parse_bounded_gps_input(value, -90.0, 90.0)
-}
-
-fn parse_lon_input(value: &str) -> Option<f32> {
-    parse_bounded_gps_input(value, -180.0, 180.0)
-}
-
-fn parse_bounded_gps_input(value: &str, min: f32, max: f32) -> Option<f32> {
-    let value = value.trim().parse::<f32>().ok()?;
-    value
-        .is_finite()
-        .then_some(value)?
-        .clamp(min, max)
-        .eq(&value)
-        .then_some(value)
 }
 
 fn format_gps_input(value: f32) -> String {
