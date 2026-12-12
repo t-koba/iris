@@ -77,6 +77,17 @@ pub enum DialogState {
         op: UndoableOp,
         item_count: usize,
     },
+    /// Windows-only one-time retained Move consent. Holds only Clone review
+    /// strings plus the single pending item; the non-Clone proposal stays in
+    /// `AppRuntime` keyed by `job_id`.
+    #[cfg(windows)]
+    RetainedMoveConfirm {
+        job_id: JobId,
+        source: String,
+        destination: String,
+        recovery: String,
+        item: PendingFileItem,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

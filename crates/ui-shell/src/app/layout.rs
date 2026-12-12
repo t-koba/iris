@@ -170,6 +170,14 @@ fn view_with_dialog<'a>(
         DialogState::RemoteUndoConfirmation { item_count, .. } => {
             dialogs::view_remote_undo_confirmation_dialog(*item_count)
         }
+        #[cfg(windows)]
+        DialogState::RetainedMoveConfirm {
+            job_id,
+            source,
+            destination,
+            recovery,
+            ..
+        } => dialogs::view_retained_move_dialog(job_id, source, destination, recovery),
     };
 
     // A transfer waits on the conflict question, so a stray click beside it must not answer it.

@@ -637,3 +637,15 @@ notification-remote-secret-delete-failed-title = Remote credential cleanup faile
 
 pdf-text-scan-incomplete = PDF text scan incomplete
 pdf-text-scan-match-unknown = PDF text scan incomplete; match unknown
+
+retained-move-title = Move with recovery copy
+retained-move-intro = The original will be kept as a recovery copy. Nothing will be deleted now.
+retained-move-source = Original: { $path }
+retained-move-destination = Destination: { $path }
+retained-move-recovery = Recovery: { $path }
+retained-move-instructions = After the Move, open Jobs → View Move records to Check, Restore, or Clear record. Restore moves the recovery copy back without overwriting. Clearing removes only the record.
+retained-move-cleanup = The recovery copy stays until you clear the record. If you cancel, nothing is moved and all holds are released.
+retained-move-confirm = Move and keep recovery copy
+retained-move-unavailable-title = Recovery Move unavailable
+retained-move-unavailable-body = The recovery Move could not be prepared, so nothing was moved. { $error }
+retained-move-superseded-body = Another operation started while this Move was being prepared, so nothing was moved.

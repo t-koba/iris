@@ -1846,6 +1846,30 @@ impl AppRuntime {
         let same_backend = self.same_backend(src_path, &src_resolved, dst, &dst_resolved);
         let high_risk_path = is_high_risk_path(&src_resolved, &dst_resolved, src_path, dst);
         let started_at = std::time::Instant::now();
+        // Windows-only one-time retained Move: consume the pre-captured proposal
+        // with this job's TransferControl/progress and Fail semantics. Ordinary
+        // copy-delete (with reconcile) never retains; generic Move capabilities
+        // stay false.
+        #[cfg(windows)]
+        if is_move {
+            if let Some(proposal) = self.take_retained_move_proposal(context.job_id) {
+                let result = proposal
+                    .confirm(control, progress_tx)
+                    .await
+                    .map_err(|error| relay_transfer_error(error, context.guidance))?;
+                self.invalidate_transfer_path(dst, &dst_resolved, &dst_ref);
+                if let Some(destination) = &result.destination {
+                    self.remember_remote_destination_if_known(&dst_resolved, destination);
+                }
+                record_transfer_sample(
+                    &src_resolved,
+                    &dst_resolved,
+                    result.bytes_transferred,
+                    started_at,
+                );
+                return Ok(result);
+            }
+        }
         let resumable = context
             .record_chunk_state
             .then(|| ResumableTransferContext {

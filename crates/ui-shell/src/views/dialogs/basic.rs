@@ -412,3 +412,60 @@ pub fn view_remote_undo_confirmation_dialog(item_count: usize) -> Element<'stati
         .style(theme::dialog_card_style)
         .into()
 }
+
+/// Windows-only one-time retained Move consent. States that the original is
+/// retained, shows the exact physical source/destination/recovery sibling and
+/// explains restore/check/clear plus cleanup. Confirm hands the stored proposal
+/// into the job lifecycle with `Fail` semantics; cancel drops it.
+#[cfg(windows)]
+pub fn view_retained_move_dialog(
+    job_id: &iris_core_domain::types::transfer::JobId,
+    source: &str,
+    destination: &str,
+    recovery: &str,
+) -> Element<'_, Message> {
+    let content = column![
+        text(tr("retained-move-title")).size(16),
+        iced::widget::rule::horizontal(1),
+        text(tr("retained-move-intro")).size(12),
+        container(
+            column![
+                text(tr_with("retained-move-source", &[("path", source.into())])).size(11),
+                text(tr_with(
+                    "retained-move-destination",
+                    &[("path", destination.into())]
+                ))
+                .size(11),
+                text(tr_with(
+                    "retained-move-recovery",
+                    &[("path", recovery.into())]
+                ))
+                .size(11),
+            ]
+            .spacing(4)
+        )
+        .padding(8)
+        .style(theme::dialog_card_style),
+        text(tr("retained-move-instructions")).size(11),
+        text(tr("retained-move-cleanup")).size(11),
+        row![
+            iced::widget::space::horizontal(),
+            button(text(tr("common-cancel")).size(12))
+                .on_press(DialogMessage::Close.into())
+                .padding(8)
+                .style(button::secondary),
+            button(text(tr("retained-move-confirm")).size(12))
+                .on_press(Message::ConfirmRetainedMove(job_id.clone()))
+                .padding(8),
+        ]
+        .spacing(8),
+    ]
+    .spacing(12)
+    .padding(theme::DIALOG_PADDING);
+
+    container(content)
+        .width(Length::Fixed(420.0))
+        .padding(theme::DIALOG_PADDING)
+        .style(theme::dialog_card_style)
+        .into()
+}

@@ -11,6 +11,7 @@ mod negative_cache;
 mod path_routing;
 mod remote_paths;
 mod remote_shortcuts;
+mod retained_move;
 mod thumbnail_bridge;
 mod transfer_driver;
 mod transfer_verify;
@@ -24,6 +25,8 @@ pub use backend_lifecycle::sharepoint::{
 };
 pub(crate) use fileops_dispatch::local_list_entry;
 pub use fileops_dispatch::CreatedFolder;
+#[cfg(windows)]
+pub(crate) use retained_move::{prepare_retained_proposal, RetainedMoveReview};
 pub use thumbnail_bridge::ThumbnailGenerationError;
 #[cfg(test)]
 pub(crate) use transfer_driver::tests::{
@@ -364,6 +367,10 @@ pub struct AppRuntime {
     /// User-configured remote transfer mappings (SMB/NFS mount -> SSH/rsync).
     remote_transport_mappings: Mutex<Vec<crate::remote_transport::RemoteTransportMapping>>,
     temporary_dir: Mutex<Option<tempfile::TempDir>>,
+    /// Windows-only one-time retained Move proposals keyed by prompt/job identity.
+    /// The non-Clone proposal stays here; `DialogState` only holds review strings.
+    #[cfg(windows)]
+    retained_moves: Mutex<HashMap<JobId, iris_transfer::executor::RetainedMoveProposal>>,
 }
 
 impl AppRuntime {

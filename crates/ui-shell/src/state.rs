@@ -251,6 +251,10 @@ pub struct AppState {
     pub jobs: Vec<JobDisplayInfo>,
 
     pub pending_operation: Option<PendingFileOperation>,
+    /// Windows-only retained Move preparation in flight (proposal not yet reviewed).
+    /// Blocks other mutations like `pending_operation` until the consent resolves.
+    #[cfg(windows)]
+    pub retained_move_preparing: Option<iris_core_domain::types::transfer::JobId>,
     pub undo_journal: UndoJournal,
 
     pub notifications: Vec<Notification>,
@@ -353,6 +357,8 @@ impl Default for AppState {
             move_inspection: MoveInspection::Closed,
             jobs: Vec::new(),
             pending_operation: None,
+            #[cfg(windows)]
+            retained_move_preparing: None,
             undo_journal: UndoJournal::default(),
             notifications: Vec::new(),
             next_notification_id: 1,

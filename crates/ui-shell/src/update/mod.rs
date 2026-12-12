@@ -218,6 +218,8 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
     let tabs_before = state.tab_layout_fingerprint();
     let task = dispatch(state, message);
     cancel_stale_sftp_open(state);
+    #[cfg(windows)]
+    gc_stale_retained_move(state);
     if saves_tabs && state.tab_layout_fingerprint() != tabs_before {
         return Task::batch([task, Task::done(Message::SaveLayoutConfig)]);
     }
@@ -236,8 +238,32 @@ fn cancel_stale_sftp_open(state: &mut AppState) {
     }
 }
 
+#[cfg(windows)]
+fn gc_stale_retained_move(state: &AppState) {
+    let active = match &state.active_dialog {
+        Some(crate::state::DialogState::RetainedMoveConfirm { job_id, .. }) => Some(job_id),
+        _ => None,
+    };
+    crate::runtime::app_runtime().gc_retained_move_proposals(
+        active,
+        state.retained_move_preparing.as_ref(),
+        state
+            .pending_operation
+            .as_ref()
+            .map(|pending| &pending.job_id),
+    );
+}
+
 fn dispatch(state: &mut AppState, message: Message) -> Task<Message> {
-    let mutation_is_busy = state.pending_operation.is_some()
+    #[cfg(windows)]
+    let retained_busy = state.retained_move_preparing.is_some()
+        || matches!(
+            &state.active_dialog,
+            Some(crate::state::DialogState::RetainedMoveConfirm { .. })
+        );
+    #[cfg(not(windows))]
+    let retained_busy = false;
+    let mutation_is_busy = (state.pending_operation.is_some() || retained_busy)
         && matches!(
             &message,
             Message::Paste
@@ -260,6 +286,14 @@ fn dispatch(state: &mut AppState, message: Message) -> Task<Message> {
 
     if state.context_menu.is_some() && matches!(message, Message::Sidebar(_) | Message::Tab(_)) {
         state.context_menu = None;
+    }
+
+    #[cfg(windows)]
+    if matches!(
+        message,
+        Message::RetainedMoveReady(..) | Message::ConfirmRetainedMove(..)
+    ) {
+        return file_actions::handle(state, message);
     }
 
     match message {

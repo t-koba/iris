@@ -1240,9 +1240,156 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                 return update(state, SidebarMessage::OpenInNewWindow(path).into());
             }
         }
+        #[cfg(windows)]
+        Message::RetainedMoveReady(job_id, item, result) => {
+            return handle_retained_move_ready(state, job_id, item, result);
+        }
+        #[cfg(windows)]
+        Message::ConfirmRetainedMove(job_id) => {
+            return handle_retained_move_confirm(state, job_id);
+        }
         _ => {}
     };
     Task::none()
+}
+
+/// Windows-only retained Move consent resolution.
+#[cfg(windows)]
+fn handle_retained_move_ready(
+    state: &mut AppState,
+    job_id: iris_core_domain::types::transfer::JobId,
+    item: crate::state::PendingFileItem,
+    result: Result<crate::runtime::RetainedMoveReview, String>,
+) -> iced::Task<crate::messages::Message> {
+    use crate::state::DialogState;
+
+    if state.retained_move_preparing != Some(job_id.clone()) {
+        // Stale prompt: drop any captured proposal, releasing pins/reservation.
+        if result.is_ok() {
+            app_runtime().remove_retained_move_proposal(&job_id);
+        }
+        return iced::Task::none();
+    }
+    state.retained_move_preparing = None;
+    match result {
+        Ok(review) => {
+            if state.pending_operation.is_some() || state.active_dialog.is_some() {
+                app_runtime().remove_retained_move_proposal(&job_id);
+                state.add_notification(
+                    NotificationSeverity::Error,
+                    tr("retained-move-unavailable-title"),
+                    tr("retained-move-superseded-body"),
+                    vec![NotificationAction::Dismiss],
+                );
+                return iced::Task::none();
+            }
+            state.active_dialog = Some(DialogState::RetainedMoveConfirm {
+                job_id,
+                source: review.source,
+                destination: review.destination,
+                recovery: review.recovery,
+                item,
+            });
+            iced::Task::none()
+        }
+        Err(error) => {
+            // Reservation or pinning failed closed. A retained Move must never
+            // silently degrade to ordinary copy-delete, so fail without writes.
+            app_runtime().remove_retained_move_proposal(&job_id);
+            state.add_notification(
+                NotificationSeverity::Error,
+                tr("retained-move-unavailable-title"),
+                tr_with("retained-move-unavailable-body", &[("error", error.into())]),
+                vec![NotificationAction::Dismiss],
+            );
+            iced::Task::none()
+        }
+    }
+}
+
+/// Windows-only retained Move confirmation: hand the stored proposal into the
+/// existing job lifecycle with `Fail` semantics and the job's own
+/// `TransferControl`/progress.
+#[cfg(windows)]
+fn handle_retained_move_confirm(
+    state: &mut AppState,
+    job_id: iris_core_domain::types::transfer::JobId,
+) -> iced::Task<crate::messages::Message> {
+    use crate::messages::{JobMessage, Message};
+    use crate::state::{DialogState, JobDisplayInfo, PendingFileOperation, PendingUndoAction};
+    use iris_core_domain::types::options::ConflictResolution;
+    use iris_core_domain::types::transfer::JobState;
+
+    let item = match &state.active_dialog {
+        Some(DialogState::RetainedMoveConfirm {
+            job_id: dialog_job,
+            item,
+            ..
+        }) if dialog_job == &job_id => item.clone(),
+        _ => return iced::Task::none(),
+    };
+    if state.pending_operation.is_some() {
+        // Stale confirm: a newer operation owns the lifecycle; drop the prompt.
+        app_runtime().remove_retained_move_proposal(&job_id);
+        state.active_dialog = None;
+        state.add_notification(
+            NotificationSeverity::Error,
+            tr("retained-move-unavailable-title"),
+            tr("retained-move-superseded-body"),
+            vec![NotificationAction::Dismiss],
+        );
+        return iced::Task::none();
+    }
+    state.active_dialog = None;
+    let description = crate::i18n::tr_with("file-operation-move-items", &[("count", 1.into())]);
+    state.jobs.push(JobDisplayInfo {
+        id: job_id.clone(),
+        description: description.clone(),
+        state: JobState::Running,
+        progress: iris_core_domain::types::progress::ProgressInfo {
+            bytes_completed: 0,
+            bytes_total: None,
+            files_completed: 0,
+            files_total: Some(1),
+        },
+        speed_samples: std::collections::VecDeque::new(),
+        speed_bps: None,
+    });
+    let max_in_flight =
+        crate::update::file_ops::max_concurrent_transfers_for_items(&[item.clone()]);
+    let persisted_items = vec![item.clone()];
+    let mut pending = PendingFileOperation::new(
+        job_id.clone(),
+        vec![item],
+        true,
+        Some(PendingUndoAction::RecordTransfer),
+        max_in_flight,
+    );
+    // The retained relay is always no-replace; the existing lifecycle still
+    // provides cancellation, progress and failure handling.
+    pending.remember_resolution = Some(ConflictResolution::Fail);
+    state.pending_operation = Some(pending);
+    iced::Task::perform(
+        async move {
+            let persisted_job_id = job_id.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                app_runtime().persist_pending_job(
+                    &persisted_job_id,
+                    &description,
+                    &persisted_items,
+                    true,
+                )
+            })
+            .await;
+            if let Ok(Err(error)) | Err(error) = result.map_err(|error| error.to_string()) {
+                tracing::warn!(
+                    "failed to persist transfer job; it cannot resume after restart: {error}"
+                );
+            }
+            job_id
+        },
+        |job_id| Message::Job(JobMessage::Persisted(job_id)),
+    )
 }
 
 fn sidebar_context_target_path(state: &AppState) -> Option<String> {

@@ -132,6 +132,8 @@ impl AppRuntime {
             negative_path_cache: Mutex::new(NegativePathCache::default()),
             remote_transport_mappings: Mutex::new(Vec::new()),
             temporary_dir: Mutex::new(temporary_dir),
+            #[cfg(windows)]
+            retained_moves: Mutex::new(HashMap::new()),
         });
         for dir in runtime.cache_directories() {
             let _ = std::fs::create_dir_all(dir);

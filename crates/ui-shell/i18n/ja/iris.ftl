@@ -633,3 +633,15 @@ notification-remote-secret-delete-failed-title = リモート認証情報の削�
 
 pdf-text-scan-incomplete = PDF 本文の走査は不完全です
 pdf-text-scan-match-unknown = PDF 本文の走査は不完全です。一致の有無は不明です
+
+retained-move-title = 復旧用コピーを残す移動
+retained-move-intro = 元のファイルは復旧用コピーとして残ります。今は何も削除しません。
+retained-move-source = 移動元: { $path }
+retained-move-destination = 移動先: { $path }
+retained-move-recovery = 復旧用: { $path }
+retained-move-instructions = 移動後は Jobs → View Move records で Check、Restore、Clear record を選べます。Restore は上書きせずに戻します。Clear record は記録だけを削除します。
+retained-move-cleanup = 復旧用コピーは記録を削除するまで残ります。キャンセルした場合は何も移動せず、保持はすべて解放されます。
+retained-move-confirm = 復旧用コピーを残して移動
+retained-move-unavailable-title = 復旧用コピーを残す移動を実行できません
+retained-move-unavailable-body = 復旧用コピーを残す移動を準備できませんでした。そのため、何も移動していません。{ $error }
+retained-move-superseded-body = この移動の準備中に別の操作が始まったため、何も移動していません。

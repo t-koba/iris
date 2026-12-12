@@ -25,6 +25,33 @@ pub fn start_pending_file_operation_with_undo_action(
     if items.is_empty() {
         return Task::none();
     }
+    #[cfg(windows)]
+    if state.retained_move_preparing.is_some()
+        || matches!(
+            &state.active_dialog,
+            Some(crate::state::DialogState::RetainedMoveConfirm { .. })
+        )
+    {
+        // One retained prompt owns the next job identity until it resolves;
+        // starting another transfer here could reuse that identity.
+        return Task::none();
+    }
+    #[cfg(windows)]
+    if let Some(task) = try_start_retained_move(state, &items, is_move, &undo_action) {
+        return task;
+    }
+    start_pending_file_operation_normal(state, items, is_move, undo_action)
+}
+
+pub(crate) fn start_pending_file_operation_normal(
+    state: &mut AppState,
+    items: Vec<PendingFileItem>,
+    is_move: bool,
+    undo_action: Option<PendingUndoAction>,
+) -> Task<Message> {
+    if items.is_empty() {
+        return Task::none();
+    }
 
     let description = if is_move {
         tr_with(
@@ -609,6 +636,45 @@ fn dispatch_pending_item(
             }
         },
     )
+}
+
+/// Windows-only retained Move entry: exactly one regular local file between concrete
+/// `LocalFsAdapter`s with an NTFS-reservable destination. Captures the proposal
+/// before the prompt; the non-Clone proposal stays in `AppRuntime` keyed by job
+/// identity while the dialog only holds Clone review strings.
+#[cfg(windows)]
+fn try_start_retained_move(
+    state: &mut AppState,
+    items: &[PendingFileItem],
+    is_move: bool,
+    undo_action: &Option<PendingUndoAction>,
+) -> Option<Task<Message>> {
+    // Resume, replay and ordinary Undo never use a fresh RecordTransfer Move.
+    if !matches!(undo_action, Some(PendingUndoAction::RecordTransfer)) {
+        return None;
+    }
+    if items.len() != 1 {
+        return None;
+    }
+    if state.retained_move_preparing.is_some()
+        || state.pending_operation.is_some()
+        || state.active_dialog.is_some()
+    {
+        return None;
+    }
+    let item = items.first().expect("single retained item").clone();
+    if iris_backends::localfs::move_pin::local_move_pin(&item.source).is_some() {
+        return None;
+    }
+    if !app_runtime().retained_move_applies(&item.source, &item.destination_path, is_move) {
+        return None;
+    }
+    let job_id = next_job_id(state);
+    state.retained_move_preparing = Some(job_id.clone());
+    Some(Task::perform(
+        crate::runtime::prepare_retained_proposal(job_id.clone(), item.clone()),
+        |(job_id, item, result)| Message::RetainedMoveReady(job_id, item, result),
+    ))
 }
 
 pub fn fail_pending_job(state: &mut AppState, job_id: &JobId, failure_title: String, reason: &str) {

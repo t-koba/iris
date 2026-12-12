@@ -9,6 +9,8 @@ use crate::runtime::{
     CloudSidebarLocation, ConflictMetadata, SharePointDiscovery, SharePointPage,
     SharePointPickerSession, TransferFailure,
 };
+#[cfg(windows)]
+use crate::state::PendingFileItem;
 use crate::state::{
     BatchRenameMode, CacheEncryptionPolicy, CloudProvider, NetworkProtocol, PreviewData,
     PreviewPosition, ResizeTarget, SettingsSection, SftpSecret, SidebarItem, ThumbnailCacheKey,
@@ -532,6 +534,14 @@ pub enum Message {
     },
     OpenObjectCompleted(Result<(), String>),
     ConflictCheckCompleted(JobId, usize, Result<Option<ConflictMetadata>, String>),
+    #[cfg(windows)]
+    RetainedMoveReady(
+        JobId,
+        PendingFileItem,
+        Result<crate::runtime::RetainedMoveReview, String>,
+    ),
+    #[cfg(windows)]
+    ConfirmRetainedMove(JobId),
     /// Job, item index, cancellation generation at dispatch, outcome.
     PendingItemCompleted(
         JobId,
