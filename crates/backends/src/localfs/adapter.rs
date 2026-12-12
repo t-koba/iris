@@ -3455,7 +3455,7 @@ mod tests {
         let apply_synthetic_dacl = |path: &std::path::Path| {
             for args in [
                 vec!["/inheritancelevel:d".to_owned()],
-                vec!["/grant".to_owned(), "*S-1-5-21-0-0-0-424242:R".to_owned()],
+                vec!["/grant".to_owned(), "*S-1-5-4:R".to_owned()],
             ] {
                 let output = std::process::Command::new("icacls")
                     .arg(path)
@@ -3471,7 +3471,7 @@ mod tests {
             }
         };
         // Preserve inherited access for the runner, but make both DACLs
-        // protected and add the same unassigned synthetic SID ACE. The audit
+        // protected and add the same mapped well-known Interactive SID ACE. The audit
         // helper compares exact ACE bytes and the DACL protection bit.
         apply_synthetic_dacl(&dst_path);
         apply_synthetic_dacl(&acl_reference_path);
