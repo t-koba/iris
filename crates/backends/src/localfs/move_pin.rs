@@ -1106,6 +1106,34 @@ pub mod windows {
             self.target
                 .rename_no_replace(source.as_handle(), self.directory.as_handle())
         }
+
+        /// Delete this exact app-created sibling if it is still empty.
+        /// The directory is opened by identity with DELETE access and
+        /// sharing that excludes DELETE, so it cannot be renamed or
+        /// replaced while held. After the identity and emptiness checks,
+        /// FileDispositionInfo marks that verified handle; deletion takes
+        /// effect on close. A replacement directory at the same path is
+        /// never touched. Returns false when the directory is not empty.
+        pub fn discard_if_empty(
+            parent: &File,
+            leaf: &Path,
+            expected: &StableId,
+        ) -> io::Result<bool> {
+            use crate::common::WindowsRenameTarget;
+            WindowsRenameTarget::new(leaf.as_os_str())?;
+            let path = Path::new(&final_path_by_handle(parent)?).join(leaf);
+            let directory = open_for_disposition(&path, FILE_SHARE_READ | FILE_SHARE_WRITE)?;
+            if directory_identity(&directory, &path)? != *expected {
+                return Err(io::Error::other("recovery directory changed"));
+            }
+            verify_recovery_directory(&directory, false)?;
+            if std::fs::read_dir(&path)?.next().is_some() {
+                return Ok(false);
+            }
+            mark_for_deletion(&directory)?;
+            drop(directory);
+            Ok(true)
+        }
     }
 
     /// Reopen one recorded rename leaf under its absolute parent after restart.

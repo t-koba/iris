@@ -252,8 +252,9 @@ pub(crate) mod retention {
         /// created, after a definite failure before any durable record could
         /// refer to it. The directory identity is re-verified under the live
         /// source pin, no journal row may reference it, and it must still be
-        /// empty. Anything else (drained pin, recorded row, non-empty or
-        /// unverifiable directory) is preserved untouched.
+        /// empty; deletion is bound to the verified directory handle, never
+        /// to its path. Anything else (drained pin, recorded row, non-empty
+        /// or unverifiable directory) is preserved untouched.
         pub fn discard_if_empty(&self, object: &ObjectRef) -> bool {
             let pin = match require_move_source_pin(object, &self.backend) {
                 Ok(pin) => pin,
@@ -293,14 +294,7 @@ pub(crate) mod retention {
             let leaf = self.leaf.clone();
             let expected = self.directory.clone();
             let removed = with_parent(&self.store, pin, |parent, _| {
-                let sibling = RecoverySibling::hold(parent, Path::new(&leaf), &expected)?;
-                let directory = PathBuf::from(final_path_by_handle(sibling.directory())?);
-                let mut entries = std::fs::read_dir(&directory)?;
-                if entries.next().is_some() {
-                    return Ok(false);
-                }
-                drop(sibling);
-                Ok(std::fs::remove_dir(&directory).is_ok())
+                RecoverySibling::discard_if_empty(parent, Path::new(&leaf), &expected)
             });
             matches!(removed, Ok(true))
         }
