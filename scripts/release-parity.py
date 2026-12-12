@@ -19,7 +19,6 @@ and writes nothing.
 """
 
 import argparse
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -29,7 +28,8 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from parity_source_compare import (  # noqa: E402
-    BASELINE_SHA, BLOCK_SAMPLES, BUILD_SCRIPT, FIXTURE, FIXTURE_SHA256, FIXTURE_SIZE,
+    BASELINE_SHA, BLOCK_SAMPLES, BUILD_SCRIPT, CORPUS_HARNESS, EXAMPLES,
+    FIXTURE, FIXTURE_SHA256, FIXTURE_SIZE, HEVC_CONTROLS, digest,
     HARNESS, IDENTITY_SCHEMA, J2K_OPERATION, PARITY_CLAIM, PREVIEW_OPERATIONS, ROUNDS,
     SAMPLES_PER_SIDE, WARMUPS_PER_BLOCK, WINDOWS_FFMPEG_FORBIDDEN_FLAGS,
     WINDOWS_FFMPEG_REQUIRED_FLAGS, ffmpeg_configuration, measurement_rounds,
@@ -361,7 +361,7 @@ def check_pairs(pairs, maps, section_name, policy, label):
                 f"t {statistic:.3f} >= {t_critical:.3f}")
 
 
-def validate_report(report, path, platform, expected, harness_digest, build_script_digest,
+def validate_report(report, path, platform, expected, harness_digests, build_script_digest,
                    policy, run_ids, pinned, product_profile):
     label = f"{platform} report {path}"
     require(report.get("schema") == REPORT_SCHEMA, f"{label}: unexpected schema")
@@ -377,8 +377,9 @@ def validate_report(report, path, platform, expected, harness_digest, build_scri
     require(type(pin) is dict and set(pin) == {"filename", "sha256", "size_bytes"}
             and pin["filename"] == FIXTURE and pin["sha256"] == FIXTURE_SHA256
             and pin["size_bytes"] == FIXTURE_SIZE, f"{label}: fixture pin mismatch")
-    require(report.get("harness_sha256") == harness_digest,
-            f"{label}: harness digest mismatch")
+    require(not set(HEVC_CONTROLS).intersection(report), f"{label}: diagnostic HEVC controls")
+    for key, expected_digest in harness_digests.items():
+        require(report.get(key) == expected_digest, f"{label}: {key} harness digest mismatch")
     require(report.get("build_script_sha256") == build_script_digest,
             f"{label}: build script digest mismatch")
 
@@ -409,6 +410,10 @@ def validate_report(report, path, platform, expected, harness_digest, build_scri
     check_identities(report, policy, platform, expected, label, run_ids, product_profile)
     check_pinned_ffmpeg_runtime(report, platform, label, pinned)
     check_pdfium_attribution(report, platform, label)
+    for side in ('baseline', 'candidate'):
+        corpus = report[side]['corpus']
+        require(all(item['identity'] == corpus['correctness']['identity']
+                    for item in corpus['timings']), f'{label}: {side} child identity mismatch')
     maps = {}
     for name in ("corpus", "j2k"):
         maps[name] = {}
@@ -434,16 +439,17 @@ def main():
         product_profiles = load_product_profiles(
             ROOT / "scripts" / "product-build-profile.json")
         pinned = pinned_ffmpeg_identity()
-        harness_path = args.repo / "crates" / "thumb-preview" / "examples" / HARNESS
-        require(harness_path.is_file(), "repo has no pinned J2K harness")
-        harness_digest = hashlib.sha256(harness_path.read_bytes()).hexdigest()
+        harness_digests = {
+            key: digest(args.repo / EXAMPLES / name)
+            for key, name in (("harness_sha256", HARNESS), ("corpus_harness_sha256", CORPUS_HARNESS))
+        }
         build_script_path = args.repo / BUILD_SCRIPT
         require(build_script_path.is_file(), "repo has no preview build script")
-        build_script_digest = hashlib.sha256(build_script_path.read_bytes()).hexdigest()
+        build_script_digest = digest(build_script_path)
         run_ids = set()
         for platform, path in zip(PLATFORMS, args.reports):
             report = load_report(Path(path), policy["max_report_bytes"], platform)
-            validate_report(report, path, platform, args.expected_sha, harness_digest,
+            validate_report(report, path, platform, args.expected_sha, harness_digests,
                             build_script_digest, policy, run_ids, pinned,
                             product_profiles[platform])
         require(len(run_ids) == 1, "reports come from different workflow runs")

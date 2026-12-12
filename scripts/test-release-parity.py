@@ -22,7 +22,7 @@ m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 sys.path.insert(0, str(ROOT / "scripts"))
 from product_build_profile import load as load_product_profiles  # noqa: E402
-from parity_source_compare import BASELINE_SHA  # noqa: E402
+from parity_source_compare import BASELINE_SHA, CORPUS_INPUTS  # noqa: E402
 
 PRODUCT_PROFILES = load_product_profiles()
 
@@ -162,17 +162,18 @@ def section(platform, revision, operations, median, run_id=RUN_ID, warmups=2, sa
             worktree=None, deltas=None):
     corpus = set(operations) == set(m.PREVIEW_OPERATIONS)
     fixtures = corpus_fixtures() if corpus else [j2k_fixture()]
-    first_pin = next(entry for entry in CORPUS_MANIFEST['files']
-                     if entry['filename'] == 'landscape.jpg') if corpus else None
-    timing_pin = (fixture_pin(first_pin['filename'], first_pin['sha256'], first_pin['size'])
-                  if corpus else fixture_pin(m.FIXTURE, m.FIXTURE_SHA256, m.FIXTURE_SIZE))
+    pins = {f['filename']: fixture_pin(f['filename'], f['sha256'], f['size_bytes'])
+            for f in fixtures}
     result = dict(
         correctness=dict(record="iris.preview_correctness.v1", passed=True,
                          fixtures=fixtures,
                          identity=identity(platform, revision, run_id)),
         timings=[timing(op, platform, revision, median, run_id, warmups, samples,
-                        timing_pin, deltas) for op in operations],
+                        pins[CORPUS_INPUTS.get(op, m.FIXTURE)], deltas) for op in operations],
     )
+    if corpus:
+        for item in result['timings']:
+            item['fresh_process_for'] = item['operation']
     # macOS renders PDFs through CoreGraphics; the smoke emits no PDFium line.
     if platform != "macos":
         name = pdfium_filename(platform)
@@ -194,12 +195,13 @@ def resummarize(report):
 def make_report(platform, candidate=CANDIDATE, baseline=m.BASELINE_SHA, run_id=RUN_ID,
                 baseline_median=100, candidate_median=90,
                 baseline_deltas=None, candidate_deltas=None):
-    operations = sorted(m.PREVIEW_OPERATIONS)
+    operations = list(CORPUS_INPUTS)
     report = dict(
         schema="iris.parity_source_compare.v1",
         parity_claim=m.PARITY_CLAIM,
         source_revision=dict(baseline=baseline, candidate=candidate),
         harness_sha256=HARNESS_DIGEST,
+        corpus_harness_sha256=hashlib.sha256((ROOT / m.EXAMPLES / m.CORPUS_HARNESS).read_bytes()).hexdigest(),
         build_script_sha256=BUILD_SCRIPT_DIGEST,
         fixture_pin=dict(filename=m.FIXTURE, sha256=m.FIXTURE_SHA256,
                          size_bytes=m.FIXTURE_SIZE),
@@ -235,8 +237,8 @@ class ReleaseParityTests(unittest.TestCase):
         self.repo = self.work / "repo"
         examples = self.repo / "crates" / "thumb-preview" / "examples"
         examples.mkdir(parents=True)
-        shutil.copyfile(ROOT / "crates" / "thumb-preview" / "examples" / m.HARNESS,
-                        examples / m.HARNESS)
+        for name in (m.HARNESS, m.CORPUS_HARNESS):
+            shutil.copyfile(ROOT / m.EXAMPLES / name, examples / name)
         script = self.repo / m.BUILD_SCRIPT
         script.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / m.BUILD_SCRIPT, script)
@@ -855,6 +857,23 @@ class ReleaseParityTests(unittest.TestCase):
                 self.save(platform, report)
                 result = self.assert_rejected()
                 self.assertIn("wrong product build profile", result.stderr)
+
+    def test_rejects_legacy_mixed_or_diagnostic_corpus(self):
+        for mutation in ('legacy', 'mixed', 'control', 'stale'):
+            with self.subTest(mutation=mutation):
+                report = copy.deepcopy(self.reports['linux'])
+                if mutation == 'legacy':
+                    for side in ('baseline', 'candidate'):
+                        for item in report[side]['corpus']['timings']:
+                            del item['fresh_process_for']
+                elif mutation == 'mixed':
+                    report['candidate']['corpus']['timings'][0]['fresh_process_for'] = m.J2K_OPERATION
+                elif mutation == 'control':
+                    report['isolated_hevc'] = {}
+                else:
+                    report['corpus_harness_sha256'] = '0' * 64
+                self.save('linux', report)
+                self.assert_rejected()
 
     def test_rejects_wrong_harness_digest(self):
         report = copy.deepcopy(self.reports["linux"])

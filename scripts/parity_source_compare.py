@@ -15,7 +15,8 @@ round; paired records carry round-by-round candidate-minus-baseline deltas
 = [d0+d1, d2+d3, d4+d5, d6+d7]). The verifier averages the four estimates and
 applies the configured magnitude/t criteria; curvature can leave a systematic
 residual and cause a false slowdown report. Every round repeats full
-correctness/output validation. This script writes a bounded JSON report, never
+correctness/output validation. Standard corpus blocks run in fresh processes
+per operation; the Linux fault probe keeps its sequential workload. This script writes a bounded JSON report, never
 uploads bytes, changes release policy or asserts parity. Baseline dependencies
 may need network; run with CARGO_NET_OFFLINE=true only when both dependency sets
 are already cached.
@@ -59,13 +60,14 @@ J2K_OPERATION = "image_generic::extract_image_thumbnail_from_bytes"
 HEVC_OPERATION = "video::extract_hevc_thumbnail"
 HEVC_CONTROLS = ('isolated_hevc', 'hevc_after_pins', 'hevc_after_jpeg', 'hevc_after_cr3',
                  'hevc_after_h264')
-PREVIEW_OPERATIONS = {
-    "image_generic::extract_image_thumbnail",
-    "raw::extract_raw_thumbnail",
-    "video::extract_video_thumbnail",
-    HEVC_OPERATION,
-    "pdf::extract_pdf_thumbnail",
+CORPUS_INPUTS = {
+    "image_generic::extract_image_thumbnail": "landscape.jpg",
+    "raw::extract_raw_thumbnail": "canon-eos-r.cr3",
+    "video::extract_video_thumbnail": "bunny.mp4",
+    "pdf::extract_pdf_thumbnail": "one-page.pdf",
+    HEVC_OPERATION: "hevc.mp4",
 }
+PREVIEW_OPERATIONS = set(CORPUS_INPUTS)
 # Source revision and Cargo.lock legitimately differ; runner/toolchain identity must not.
 IDENTITY_SCHEMA = "iris.preview_identity.v2"
 IDENTITY_KEYS = (
@@ -273,7 +275,18 @@ def parse_records(text, operations, label, probe=False):
                 f'{label}: invalid chronological samples for {item["operation"]}')
     section = dict(correctness=correctness[0], timings=timings,
                    pdfium_runtime=runtimes[0] if runtimes else None)
+    if operations == PREVIEW_OPERATIONS and not probe:
+        validate_exported_section(section, operations, label)
+        for item in timings:
+            timing = item['timing']
+            require(item['identity'] == correctness[0]['identity'],
+                    f'{label}: child identity mismatch')
+            require(timing['warmup_iterations'] == WARMUPS_PER_BLOCK
+                    and timing['sample_count'] == BLOCK_SAMPLES,
+                    f'{label}: child timing budget mismatch')
     if probe:
+        require(all('fresh_process_for' not in item for item in timings),
+                f'{label}: unexpected isolated timing in diagnostic')
         require(faults is not None, f'{label}: missing HEVC fault record')
         require(all(item['identity']['target_os'] == 'linux'
                     and item['identity']['release_opt_level'] == '3' for item in timings),
@@ -407,6 +420,22 @@ def validate_exported_section(section, operations, label):
         sha256, size = pins[fixture['filename']]
         require(fixture['sha256'] == sha256 and fixture['size_bytes'] == size,
                 f'{label}: {fixture["filename"]} fixture pin mismatch')
+
+    if expected_operations == PREVIEW_OPERATIONS:
+        require('hevc_page_faults' not in section, f'{label}: diagnostic corpus')
+        require(observed == list(CORPUS_INPUTS), f'{label}: unexpected child order')
+        outputs = {item['filename']: item['output'] for item in fixtures}
+        for item in timings:
+            operation = item['operation']
+            filename = CORPUS_INPUTS[operation]
+            require(item.get('fresh_process_for') == operation
+                    and item['input']['filename'] == filename,
+                    f'{label}: missing or mismatched fresh process for {operation}')
+            compare_output(outputs[filename], item['output'], f'{label}: {operation} child')
+            if filename == 'one-page.pdf':
+                pixels = item['output'].get('decoded_rgb_sha256')
+                require(type(pixels) is str and SHA256_PATTERN.fullmatch(pixels),
+                        f'{label}: missing PDF child pixel digest')
 
 
 def identity_pair(baseline, candidate):
@@ -764,8 +793,10 @@ def hevc_control(text, corpus, sha, name, label):
 
 def smoke(checkout, example, argument, env, label, pdfium_library=None):
     command = cargo_example_command(example, argument)
-    text, _ = run(command, checkout, env, label)
     probe = FAULT_ENV in env
+    if example == CORPUS_HARNESS and not probe:
+        command.append('--paired')
+    text, _ = run(command, checkout, env, label)
     text, *controls = re.split(r'^PREVIEW_HEVC_CONTROL', text, flags=re.MULTILINE)
     names = HEVC_CONTROLS if probe else ()
     require(len(controls) == len(names) and 'PREVIEW_ISOLATED_HEVC' not in text,
@@ -909,7 +940,7 @@ def compare(args):
             source_revision=dict(baseline=args.baseline, candidate=args.candidate),
             cargo_lock_sha256=dict(baseline=digest(baseline / 'Cargo.lock'),
                                    candidate=digest(candidate / 'Cargo.lock')),
-            harness_sha256=harness_sha,
+            harness_sha256=harness_sha, corpus_harness_sha256=digest(sources[CORPUS_HARNESS]),
             build_script_sha256=build_script_sha,
             fixture_pin=dict(filename=FIXTURE, sha256=FIXTURE_SHA256, size_bytes=FIXTURE_SIZE),
             baseline=reports['baseline'], candidate=reports['candidate'],

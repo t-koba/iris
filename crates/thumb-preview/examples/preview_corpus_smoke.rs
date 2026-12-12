@@ -534,72 +534,218 @@ fn correctness_fixture(
     })
 }
 
-fn check_hevc(hevc: &Path) -> ThumbnailResult {
-    let start = Instant::now();
-    let hevc_thumb = check(
-        "H.265/HEVC MP4",
-        video::extract_video_thumbnail(hevc, MAX_DIMENSION),
-        start,
-        false, // First-frame uniformity of this clip is not established; check decode and dimensions.
-    );
-    assert_eq!((hevc_thumb.width, hevc_thumb.height), (256, 144));
-    assert_eq!(hevc_thumb.source, ThumbnailSource::PartialDecode);
-    hevc_thumb
+const JPEG: &str = "landscape.jpg";
+const SMALL: &str = "sample.jpg";
+const CR3: &str = "canon-eos-r.cr3";
+const H264: &str = "bunny.mp4";
+const PDF: &str = "one-page.pdf";
+const HEVC: &str = "hevc.mp4";
+const TIMED: [&str; 5] = [JPEG, CR3, H264, PDF, HEVC];
+
+fn check_fixture(
+    filename: &str,
+    path: &Path,
+    hint: &ThumbnailHint,
+) -> Result<ThumbnailResult, Box<dyn Error>> {
+    match filename {
+        JPEG => {
+            let info = encoded::probe_encoded_image_path(path).ok_or("missing JPEG dimensions")?;
+            assert_eq!((info.width, info.height), (4000, 3000));
+            let start = Instant::now();
+            let thumb = check(
+                "high-res JPEG",
+                image_generic::extract_image_thumbnail(path, hint),
+                start,
+                true,
+            );
+            assert_eq!((thumb.width, thumb.height), (256, 192));
+            Ok(thumb)
+        }
+        SMALL => {
+            let start = Instant::now();
+            let thumb = check(
+                "small JPEG passthrough",
+                image_generic::extract_image_thumbnail(path, hint),
+                start,
+                false,
+            );
+            assert_eq!((thumb.width, thumb.height), (200, 200));
+            assert_eq!(thumb.source, ThumbnailSource::OriginalEncoded);
+            assert_eq!(thumb.data, std::fs::read(path)?);
+
+            Ok(thumb)
+        }
+        CR3 => {
+            let start = Instant::now();
+            let thumb = check(
+                "CR3",
+                raw::extract_raw_thumbnail(path, MAX_DIMENSION, &CancellationToken::new()),
+                start,
+                true,
+            );
+            assert_eq!(thumb.source, ThumbnailSource::EmbeddedPreview);
+            Ok(thumb)
+        }
+        H264 | HEVC => {
+            let label = if filename == H264 {
+                "H.264 MP4"
+            } else {
+                "H.265/HEVC MP4"
+            };
+            let start = Instant::now();
+            let thumb = check(
+                label,
+                video::extract_video_thumbnail(path, MAX_DIMENSION),
+                start,
+                false, // Black fade-in (H.264) or unknown first-frame uniformity (HEVC).
+            );
+            assert_eq!((thumb.width, thumb.height), (256, 144));
+            assert_eq!(thumb.source, ThumbnailSource::PartialDecode);
+            Ok(thumb)
+        }
+        PDF => {
+            assert_eq!(pdf::pdf_page_count(path), Some(1));
+            let start = Instant::now();
+            let thumb = check(
+                "PDF",
+                pdf::extract_pdf_thumbnail(path, MAX_DIMENSION),
+                start,
+                true,
+            );
+            Ok(thumb)
+        }
+        _ => unreachable!(),
+    }
 }
 
-fn measure_hevc(
-    hevc: &Path,
-    hevc_pin: &(String, u64),
-    hevc_thumb: &ThumbnailResult,
-    identity: &serde_json::Value,
+fn pdf_pixels(thumb: &ThumbnailResult) -> image::ImageResult<image::RgbImage> {
+    Ok(image::load_from_memory_with_format(&thumb.data, image::ImageFormat::Jpeg)?.to_rgb8())
+}
+
+fn measure(
+    spec: &MeasurementSpec<'_>,
+    path: &Path,
+    hint: &ThumbnailHint,
     config: LatencyConfig,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
-    #[cfg(target_os = "linux")]
-    let before = faults::ENABLED.then(faults::read).transpose()?;
-    let hevc_report = latency_report(
-        &MeasurementSpec {
-            operation: "video::extract_hevc_thumbnail",
-            filename: "hevc.mp4",
-            fixture_digest: &hevc_pin.0,
-            fixture_size: hevc_pin.1,
-            output: hevc_thumb,
-            identity,
-            uses_ffmpeg: true,
-            expected_pixels: None,
-        },
-        config,
-        || video::extract_video_thumbnail(hevc, MAX_DIMENSION),
-    )?;
-    #[cfg(target_os = "linux")]
-    if let Some((minor, major)) = before {
-        let (end_minor, end_major) = faults::read()?;
-        let minor = end_minor.checked_sub(minor).ok_or("minflt decreased")?;
-        let major = end_major.checked_sub(major).ok_or("majflt decreased")?;
-        println!("PREVIEW_HEVC_FAULTS {minor} {major}");
+    match spec.filename {
+        JPEG => latency_report(spec, config, || {
+            image_generic::extract_image_thumbnail(path, hint)
+        }),
+        CR3 => latency_report(spec, config, || {
+            raw::extract_raw_thumbnail(path, MAX_DIMENSION, &CancellationToken::new())
+        }),
+        PDF => latency_report(spec, config, || {
+            pdf::extract_pdf_thumbnail(path, MAX_DIMENSION)
+        }),
+        H264 | HEVC => {
+            #[cfg(target_os = "linux")]
+            let before = (faults::ENABLED && spec.filename == HEVC)
+                .then(faults::read)
+                .transpose()?;
+            let report = latency_report(spec, config, || {
+                video::extract_video_thumbnail(path, MAX_DIMENSION)
+            })?;
+            #[cfg(target_os = "linux")]
+            if let Some((minor, major)) = before {
+                let (end_minor, end_major) = faults::read()?;
+                let minor = end_minor.checked_sub(minor).ok_or("minflt decreased")?;
+                let major = end_major.checked_sub(major).ok_or("majflt decreased")?;
+                println!("PREVIEW_HEVC_FAULTS {minor} {major}");
+            }
+            Ok(report)
+        }
+        _ => unreachable!(),
     }
-    Ok(hevc_report)
 }
 
-#[cfg(target_os = "linux")]
-fn hevc_control(
-    dir: &Path,
-    pin: &(String, u64),
+struct Corpus<'a> {
+    dir: &'a Path,
+    hint: ThumbnailHint,
     config: LatencyConfig,
-    scope: &str,
-) -> Result<(), Box<dyn Error>> {
-    let path = dir.join("hevc.mp4");
-    let thumb = check_hevc(&path);
-    let identity = runtime_identity()?;
-    println!(
-        "PREVIEW_CORRECTNESS {}",
-        serde_json::json!({
-            "record": "iris.preview_correctness.v1", "passed": true,
-            "fixtures": [correctness_fixture("hevc.mp4", pin, &thumb)], "identity": identity,
-            "scope": scope,
-        })
-    );
-    let report = measure_hevc(&path, pin, &thumb, &identity, config)?;
-    println!("PREVIEW_LATENCY {}", serde_json::to_string(&report)?);
+}
+
+impl Corpus<'_> {
+    fn report(
+        &self,
+        filename: &str,
+        pin: &(String, u64),
+        output: &ThumbnailResult,
+        identity: &serde_json::Value,
+        pixels: Option<&image::RgbImage>,
+    ) -> Result<serde_json::Value, Box<dyn Error>> {
+        let operation = match filename {
+            JPEG => "image_generic::extract_image_thumbnail",
+            CR3 => "raw::extract_raw_thumbnail",
+            H264 => "video::extract_video_thumbnail",
+            PDF => "pdf::extract_pdf_thumbnail",
+            HEVC => "video::extract_hevc_thumbnail",
+            _ => unreachable!(),
+        };
+        measure(
+            &MeasurementSpec {
+                operation,
+                filename,
+                fixture_digest: &pin.0,
+                fixture_size: pin.1,
+                output,
+                identity,
+                uses_ffmpeg: matches!(filename, H264 | HEVC),
+                expected_pixels: pixels,
+            },
+            &self.dir.join(filename),
+            &self.hint,
+            self.config,
+        )
+    }
+
+    fn isolated(&self, filename: &str) -> Result<(), Box<dyn Error>> {
+        let pin = verify_pinned_fixture(self.dir, filename)?;
+        let thumb = check_fixture(filename, &self.dir.join(filename), &self.hint)?;
+        let pixels = if filename == PDF {
+            print_pdfium_runtime();
+            Some(pdf_pixels(&thumb)?)
+        } else {
+            None
+        };
+        let mut report = self.report(
+            filename,
+            &pin,
+            &thumb,
+            &runtime_identity()?,
+            pixels.as_ref(),
+        )?;
+        report["fresh_process_for"] = report["operation"].clone();
+        println!("PREVIEW_LATENCY {report}");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn hevc_control(&self, pin: &(String, u64), scope: &str) -> Result<(), Box<dyn Error>> {
+        let thumb = check_fixture(HEVC, &self.dir.join(HEVC), &self.hint)?;
+        let identity = runtime_identity()?;
+        println!(
+            "PREVIEW_CORRECTNESS {}",
+            serde_json::json!({
+                "record": "iris.preview_correctness.v1", "passed": true,
+                "fixtures": [correctness_fixture("hevc.mp4", pin, &thumb)], "identity": identity,
+                "scope": scope,
+            })
+        );
+        let report = self.report(HEVC, pin, &thumb, &identity, None)?;
+        println!("PREVIEW_LATENCY {report}");
+        Ok(())
+    }
+}
+
+fn child(dir: &Path, mode: &str) -> Result<(), Box<dyn Error>> {
+    let status = Command::new(std::env::current_exe()?)
+        .arg(dir)
+        .arg(mode)
+        .status()?;
+    if !status.success() {
+        return Err(format!("{mode} child failed: {status}").into());
+    }
     Ok(())
 }
 
@@ -610,129 +756,75 @@ fn main() -> Result<(), Box<dyn Error>> {
     let dir = Path::new(&dir);
     let config = latency_config()?;
     assert!(video::supports_video_thumbnails());
-    #[cfg(target_os = "linux")]
-    let control = if faults::ENABLED {
-        std::env::args_os()
-            .nth(2)
-            .map(|arg| {
-                faults::CONTROLS
-                    .into_iter()
-                    .find(|&name| arg == name)
-                    .ok_or("unknown HEVC control")
-            })
-            .transpose()?
-    } else {
-        None
+    let corpus = Corpus {
+        dir,
+        config,
+        hint: ThumbnailHint {
+            max_dimension: MAX_DIMENSION,
+            preferred_formats: vec![ImageFormat::Jpeg],
+        },
     };
+    let mode = std::env::args_os().nth(2);
+    let mode = mode
+        .as_ref()
+        .map(|s| s.to_str().ok_or("invalid corpus mode"))
+        .transpose()?;
+    #[cfg(target_os = "linux")]
+    let control = mode.filter(|name| faults::ENABLED && faults::CONTROLS.contains(name));
     #[cfg(target_os = "linux")]
     if control == Some(faults::ISOLATED) {
-        let pin = verify_pinned_fixture(dir, "hevc.mp4")?;
-        return hevc_control(dir, &pin, config, faults::ISOLATED);
+        return corpus.hevc_control(&verify_pinned_fixture(dir, HEVC)?, faults::ISOLATED);
     }
+    #[cfg(target_os = "linux")]
+    let mode = if faults::ENABLED {
+        if mode != control {
+            return Err("unknown HEVC control".into());
+        }
+        None
+    } else {
+        mode
+    };
+    let paired = match mode {
+        None => false,
+        Some("--paired") => true,
+        Some(name) if TIMED.contains(&name) => return corpus.isolated(name),
+        _ => return Err("unknown corpus mode".into()),
+    };
     assert!(pdf::supports_pdf_thumbnails());
     // CR3 alone is also supported by raw-core; check full RAW feature availability explicitly.
     assert!(raw::supports_raw_extension("raf") && raw::supports_raw_extension("x3f"));
-    let hint = ThumbnailHint {
-        max_dimension: MAX_DIMENSION,
-        preferred_formats: vec![ImageFormat::Jpeg],
-    };
-
-    // Verify every input before correctness or timing work, including video/PDF.
-    let filenames = [
-        "landscape.jpg",
-        "sample.jpg",
-        "canon-eos-r.cr3",
-        "bunny.mp4",
-        "one-page.pdf",
-        "hevc.mp4",
-    ];
+    let filenames = [JPEG, SMALL, CR3, H264, PDF, HEVC];
     let pins = filenames
         .iter()
         .map(|name| verify_pinned_fixture(dir, name))
         .collect::<Result<Vec<_>, _>>()?;
-    let jpeg_pin = &pins[0];
-    let cr3_pin = &pins[2];
-    let video_pin = &pins[3];
-    let pdf_pin = &pins[4];
-    let hevc_pin = &pins[5];
     #[cfg(target_os = "linux")]
     if control == Some(faults::PINS) {
-        return hevc_control(dir, hevc_pin, config, faults::PINS);
+        return corpus.hevc_control(&pins[5], faults::PINS);
     }
-    let jpeg = dir.join("landscape.jpg");
-    let info = encoded::probe_encoded_image_path(&jpeg).ok_or("missing JPEG dimensions")?;
-    assert_eq!((info.width, info.height), (4000, 3000));
-    let start = Instant::now();
-    let jpeg_thumb = check(
-        "high-res JPEG",
-        image_generic::extract_image_thumbnail(&jpeg, &hint),
-        start,
-        true,
-    );
-    assert_eq!((jpeg_thumb.width, jpeg_thumb.height), (256, 192));
+    let check_one = |name| check_fixture(name, &dir.join(name), &corpus.hint);
+    let jpeg_thumb = check_one(JPEG)?;
     #[cfg(target_os = "linux")]
     if control == Some(faults::JPEG) {
-        return hevc_control(dir, hevc_pin, config, faults::JPEG);
+        return corpus.hevc_control(&pins[5], faults::JPEG);
     }
-
-    let small_jpeg = dir.join("sample.jpg");
-    let start = Instant::now();
-    let small_thumb = check(
-        "small JPEG passthrough",
-        image_generic::extract_image_thumbnail(&small_jpeg, &hint),
-        start,
-        false,
-    );
-    assert_eq!((small_thumb.width, small_thumb.height), (200, 200));
-    assert_eq!(small_thumb.source, ThumbnailSource::OriginalEncoded);
-    assert_eq!(small_thumb.data, std::fs::read(&small_jpeg)?);
-
-    let cr3 = dir.join("canon-eos-r.cr3");
-    let start = Instant::now();
-    let cr3_thumb = check(
-        "CR3",
-        raw::extract_raw_thumbnail(&cr3, MAX_DIMENSION, &CancellationToken::new()),
-        start,
-        true,
-    );
-    assert_eq!(cr3_thumb.source, ThumbnailSource::EmbeddedPreview);
+    let small_thumb = check_one(SMALL)?;
+    let cr3_thumb = check_one(CR3)?;
     #[cfg(target_os = "linux")]
     if control == Some(faults::CR3) {
-        return hevc_control(dir, hevc_pin, config, faults::CR3);
+        return corpus.hevc_control(&pins[5], faults::CR3);
     }
-
-    let video = dir.join("bunny.mp4");
-    let start = Instant::now();
-    let video_thumb = check(
-        "H.264 MP4",
-        video::extract_video_thumbnail(&video, MAX_DIMENSION),
-        start,
-        false, // The pinned clip's first keyframe is an intentional black fade-in.
-    );
-    assert_eq!((video_thumb.width, video_thumb.height), (256, 144));
-    assert_eq!(video_thumb.source, ThumbnailSource::PartialDecode);
+    let video_thumb = check_one(H264)?;
     #[cfg(target_os = "linux")]
     if control == Some(faults::H264) {
-        return hevc_control(dir, hevc_pin, config, faults::H264);
+        return corpus.hevc_control(&pins[5], faults::H264);
     }
-
-    let hevc = dir.join("hevc.mp4");
-    let hevc_thumb = check_hevc(&hevc);
-
-    let path = dir.join("one-page.pdf");
-    assert_eq!(pdf::pdf_page_count(&path), Some(1));
-    let start = Instant::now();
-    let pdf_thumb = check(
-        "PDF",
-        pdf::extract_pdf_thumbnail(&path, MAX_DIMENSION),
-        start,
-        true,
-    );
-    print_pdfium_runtime();
-
-    // Decode the correctness baseline once, outside all timed intervals.
-    let pdf_pixels =
-        image::load_from_memory_with_format(&pdf_thumb.data, image::ImageFormat::Jpeg)?.to_rgb8();
+    let hevc_thumb = check_one(HEVC)?;
+    let pdf_thumb = check_one(PDF)?;
+    if !paired {
+        print_pdfium_runtime();
+    }
+    let pdf_pixels = pdf_pixels(&pdf_thumb)?;
     let identity = runtime_identity()?;
     let outputs = [
         &jpeg_thumb,
@@ -748,7 +840,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .zip(outputs)
         .map(|((filename, pin), thumb)| {
             let mut fixture = correctness_fixture(filename, pin, thumb);
-            if *filename == "one-page.pdf" {
+            if *filename == PDF {
                 fixture["output"]["decoded_rgb_sha256"] =
                     digest_hex(&Sha256::digest(pdf_pixels.as_raw())).into();
             }
@@ -763,81 +855,34 @@ fn main() -> Result<(), Box<dyn Error>> {
             "scope": "JPEG resize/passthrough, CR3 embedded preview, H.264 and H.265/HEVC decode, PDF page count/render; decoded JPEG dimensions and nonuniform photo/RAW/PDF pixels checked; HEVC decoder path and dimensions checked without asserting first-frame uniformity; not sensor demosaic or UI parity",
         })
     );
-    let jpeg_report = latency_report(
-        &MeasurementSpec {
-            operation: "image_generic::extract_image_thumbnail",
-            filename: "landscape.jpg",
-            fixture_digest: &jpeg_pin.0,
-            fixture_size: jpeg_pin.1,
-            output: &jpeg_thumb,
-            identity: &identity,
-            uses_ffmpeg: false,
-            expected_pixels: None,
-        },
-        config,
-        || image_generic::extract_image_thumbnail(&jpeg, &hint),
-    )?;
-    let cr3_report = latency_report(
-        &MeasurementSpec {
-            operation: "raw::extract_raw_thumbnail",
-            filename: "canon-eos-r.cr3",
-            fixture_digest: &cr3_pin.0,
-            fixture_size: cr3_pin.1,
-            output: &cr3_thumb,
-            identity: &identity,
-            uses_ffmpeg: false,
-            expected_pixels: None,
-        },
-        config,
-        || raw::extract_raw_thumbnail(&cr3, MAX_DIMENSION, &CancellationToken::new()),
-    )?;
-    let video_report = latency_report(
-        &MeasurementSpec {
-            operation: "video::extract_video_thumbnail",
-            filename: "bunny.mp4",
-            fixture_digest: &video_pin.0,
-            fixture_size: video_pin.1,
-            output: &video_thumb,
-            identity: &identity,
-            uses_ffmpeg: true,
-            expected_pixels: None,
-        },
-        config,
-        || video::extract_video_thumbnail(&video, MAX_DIMENSION),
-    )?;
-    let pdf_report = latency_report(
-        &MeasurementSpec {
-            operation: "pdf::extract_pdf_thumbnail",
-            filename: "one-page.pdf",
-            fixture_digest: &pdf_pin.0,
-            fixture_size: pdf_pin.1,
-            output: &pdf_thumb,
-            identity: &identity,
-            uses_ffmpeg: false,
-            expected_pixels: Some(&pdf_pixels),
-        },
-        config,
-        || pdf::extract_pdf_thumbnail(&path, MAX_DIMENSION),
-    )?;
-    let hevc_report = measure_hevc(&hevc, hevc_pin, &hevc_thumb, &identity, config)?;
-    println!("PREVIEW_LATENCY {}", serde_json::to_string(&jpeg_report)?);
-    println!("PREVIEW_LATENCY {}", serde_json::to_string(&cr3_report)?);
-    println!("PREVIEW_LATENCY {}", serde_json::to_string(&video_report)?);
-    println!("PREVIEW_LATENCY {}", serde_json::to_string(&pdf_report)?);
-    println!("PREVIEW_LATENCY {}", serde_json::to_string(&hevc_report)?);
+    if paired {
+        for filename in TIMED {
+            child(dir, filename)?;
+        }
+    } else {
+        // Keep the sequential smoke and prefix diagnostic in one allocator history.
+        let mut reports = Vec::with_capacity(TIMED.len());
+        for ((filename, pin), thumb) in filenames.iter().zip(&pins).zip(outputs) {
+            if *filename != SMALL {
+                reports.push(corpus.report(
+                    filename,
+                    pin,
+                    thumb,
+                    &identity,
+                    (*filename == PDF).then_some(&pdf_pixels),
+                )?);
+            }
+        }
+        for report in reports {
+            println!("PREVIEW_LATENCY {report}");
+        }
+    }
     #[cfg(target_os = "linux")]
     if faults::ENABLED {
         // Each child returns from main at its prefix, before earlier thumbnails drop.
         for name in faults::CONTROLS {
             println!("PREVIEW_HEVC_CONTROL {name}");
-            if !Command::new("/proc/self/exe")
-                .arg(dir)
-                .arg(name)
-                .status()?
-                .success()
-            {
-                return Err(format!("{name} control failed").into());
-            }
+            child(dir, name)?;
         }
     }
     println!("Corpus correctness smoke passed; latency reports are bounded diagnostics, not parity evidence.");

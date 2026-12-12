@@ -140,13 +140,42 @@ class ParitySourceCompareTests(unittest.TestCase):
             self.assertEqual((faithful / "sample.txt").read_bytes(),
                              b"line one\nline two\n")
 
+    def test_paired_corpus_requires_each_child_in_order(self):
+        pins = {name: dict(filename=name, sha256=digest, size_bytes=size)
+                for name, (digest, size) in m.pinned_corpus_fixtures().items()}
+        correct = section()['correctness']
+        correct['fixtures'] = [dict(pin, output=output()) for pin in pins.values()]
+        records = [dict(timing(op, samples_ns=[1, 2, 3]), fresh_process_for=op,
+                        input=pins[name]) for op, name in m.CORPUS_INPUTS.items()]
+
+        def stream():
+            return 'PREVIEW_CORRECTNESS ' + json.dumps(correct) + '\n' + ''.join(
+                'PREVIEW_LATENCY ' + json.dumps(item) + '\n' for item in records)
+
+        with mock.patch.object(m, 'run', return_value=(stream(), '')) as run:
+            m.smoke(None, m.CORPUS_HARNESS, 'dir', {}, 'test')
+            self.assertEqual(run.call_args.args[0][-2:], ['dir', '--paired'])
+        records.reverse()
+        with self.assertRaisesRegex(ValueError, 'child order'):
+            m.parse_records(stream(), m.PREVIEW_OPERATIONS, 'test')
+        records.reverse()
+        for item in records:
+            op = item.pop('fresh_process_for')
+            with self.assertRaisesRegex(ValueError, 'fresh process'):
+                m.parse_records(stream(), m.PREVIEW_OPERATIONS, 'test')
+            item['fresh_process_for'] = op
+        records[-1]['fresh_process_for'] = records[0]['operation']
+        with self.assertRaisesRegex(ValueError, 'fresh process'):
+            m.parse_records(stream(), m.PREVIEW_OPERATIONS, 'test')
+
     def test_hevc_faults_are_required_only_in_opt3_corpus(self):
         stream = text(section()).splitlines()[0] + '\n' + ''.join(
             'PREVIEW_LATENCY ' + json.dumps(timing(op)) + '\n' for op in m.PREVIEW_OPERATIONS)
         marker = 'PREVIEW_HEVC_FAULTS 23 0\n'
         def parse(extra, probe=True):
             return m.parse_records(stream + extra, m.PREVIEW_OPERATIONS, 'test', probe)
-        self.assertNotIn('hevc_page_faults', parse('', False))
+        with self.assertRaises(ValueError):
+            parse('', False)
         self.assertEqual(parse(marker)['hevc_page_faults'], dict(minor=23, major=0))
         with self.assertRaises(ValueError):
             parse(marker, False)

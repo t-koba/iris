@@ -160,8 +160,8 @@ same-platform paired reports (`parity-linux/linux.json`, `parity-macos/macos.jso
 evidence accepted for linux, macos and windows"). Each report binds the exact
 baseline and candidate source, harness, fixture and runner identities, records
 `unpaired: []` and carries `parity_claim: none; report-only diagnostic, release hold
-unchanged`. The release gate consumes them only when all three platform reports pass
-identity binding, exact SHA/source checks and the balanced effect test. This is a
+unchanged`. These historical mixed-process reports cannot satisfy the current
+per-operation isolation requirement. This is a
 same-runner source comparison of the decoder migration, not shipped-release parity:
 the reference was never a shipped release, and the reports cover that exact source
 pair and workflow run only.
@@ -208,6 +208,18 @@ python3 scripts/parity_source_compare.py \
   --output "$parent/parity-source.json"
 ```
 
+On every platform and side, `--paired` makes the corpus executable check all
+six fixtures first, then launch itself once per operation in order (JPEG resize,
+CR3, H.264, PDF, HEVC). Each child verifies its own pin and correctness before
+its warmups and samples; PDF pixels and loaded-module attribution come from the
+measuring child. J2K already runs separately. This isolates allocator history
+between operations, not between samples. It neither flushes filesystem caches
+nor measures process startup or a mixed browsing session. Compare only like
+blocks: ordinary sequential smoke and Linux prefix diagnostics are not eligible.
+The producer checks `fresh_process_for` against each operation in every block;
+the verifier requires the same binding on pooled records and checks the staged
+corpus harness digest (`corpus_harness_sha256`) alongside the J2K harness pin.
+
 The bounded JSON (at most 266,240 bytes) retains the full records, source and
 `Cargo.lock` digests, harness/fixture pins, `build_script_sha256`, paired round
 medians and a fail-closed input/operation/identity/output comparison. The release
@@ -221,7 +233,7 @@ than UI latency, makes no parity claim by itself, and leaves the release hold in
 force.
 
 Only the post-failure `opt3-parity-linux` diagnostic enables `--linux-opt3-faults`.
-Each side's `corpus.hevc_page_faults` lists process-wide `/proc/self/stat` minor
+It retains the sequential mixed corpus. Each side's `corpus.hevc_page_faults` lists process-wide `/proc/self/stat` minor
 and major deltas in round order. Reads bracket the whole HEVC latency block
 (including warmups and validation), outside sample timers. After each corpus block the
 same executable starts five fresh processes, in the same alternating side order
