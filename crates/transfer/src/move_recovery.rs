@@ -167,7 +167,7 @@ pub(crate) mod retention {
     pub struct Reservation {
         source: Source,
         store: Arc<JobStore>,
-        sibling: RecoverySibling,
+        sibling: Option<RecoverySibling>,
     }
 
     impl Drop for Source {
@@ -317,8 +317,17 @@ pub(crate) mod retention {
             Ok(Self {
                 source,
                 store: config.store,
-                sibling,
+                sibling: Some(sibling),
             })
+        }
+
+        /// Close the held sibling directory handle without releasing the
+        /// source pin. Failure cleanup opens the sibling for disposition,
+        /// which the held handle's sharing mode would refuse while it is
+        /// open; the pin stays live so cleanup can still verify the
+        /// parent by identity. The reservation can no longer retain.
+        pub fn release_sibling(&mut self) {
+            drop(self.sibling.take());
         }
 
         pub fn matches(&self, object: &ObjectRef) -> bool {
@@ -344,7 +353,7 @@ pub(crate) mod retention {
                 return Err(Refused::Pin);
             }
             let parent = chain.last().ok_or(Refused::Pin)?;
-            let sibling = &self.sibling;
+            let sibling = self.sibling.as_ref().ok_or(Refused::Pin)?;
             let (original_volume, original_parent) = identity(parent)?;
             let (recovery_volume, recovery_parent) = identity(sibling.directory())?;
             if volume != original_volume || volume != recovery_volume {
@@ -384,10 +393,10 @@ pub(crate) mod retention {
     impl Pending {
         /// Blocking. The writer must acknowledge this exact, fresh intent
         /// before the same file handle can change names.
-        pub fn retain(self) -> Result<String, Refused> {
+        pub fn retain(mut self) -> Result<String, Refused> {
             self.record()?;
-            self.reservation
-                .sibling
+            let sibling = self.reservation.sibling.take().ok_or(Refused::Rename)?;
+            sibling
                 .rename_no_replace(&self.file)
                 .map_err(|_| Refused::Rename)?;
             Ok(self.intent.recovery_id)

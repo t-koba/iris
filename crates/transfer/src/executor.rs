@@ -1116,6 +1116,12 @@ async fn execute_copy_delete_move(
 
     #[cfg(windows)]
     if result.is_err() && retention_prepared.load(std::sync::atomic::Ordering::Relaxed) {
+        // Close the reservation's sibling handle first: cleanup opens the
+        // sibling for disposition, which that handle's sharing refuses.
+        // The pin itself stays live until the explicit release below.
+        if let Some(reservation) = reservation_holder.as_mut() {
+            reservation.release_sibling();
+        }
         if let Some((config, object)) = &retention_cleanup {
             let config = config.clone();
             let object = object.clone();
