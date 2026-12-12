@@ -323,6 +323,53 @@ pub fn rename_no_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
 }
 
+#[cfg(windows)]
+use std::os::windows::io::BorrowedHandle;
+
+/// A single NT filename, never a path or alternate stream selector.
+#[cfg(windows)]
+pub(crate) struct WindowsRenameTarget(Vec<u16>);
+
+#[cfg(windows)]
+impl WindowsRenameTarget {
+    pub(crate) fn new(name: &std::ffi::OsStr) -> std::io::Result<Self> {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<_> = name.encode_wide().collect();
+        if wide.is_empty()
+            || name == "."
+            || name == ".."
+            || name
+                .as_encoded_bytes()
+                .iter()
+                .any(|byte| matches!(byte, 0 | b'/' | b':' | b'\\'))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "destination file name is not renameable",
+            ));
+        }
+        if wide.len() > u32::MAX as usize / 2 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "destination file name is too long",
+            ));
+        }
+        Ok(Self(wide))
+    }
+
+    pub(crate) fn rename_no_replace(
+        &self,
+        source: BorrowedHandle<'_>,
+        parent: BorrowedHandle<'_>,
+    ) -> std::io::Result<()> {
+        windows_security_operation(WindowsSecurityOperation::RenameAbsent {
+            source,
+            parent,
+            name: self,
+        })
+    }
+}
+
 /// Narrow Windows boundary for LocalFS staging.
 ///
 /// The staging directory is created with `CreateDirectoryW` plus explicit
@@ -347,7 +394,12 @@ pub fn rename_no_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
 /// parent mismatch fails closed without broadening the DACL; there is no
 /// close-then-path-rename and no full-file copy.
 #[cfg(windows)]
-pub(crate) enum WindowsSecurityOperation {
+pub(crate) enum WindowsSecurityOperation<'a> {
+    RenameAbsent {
+        source: BorrowedHandle<'a>,
+        parent: BorrowedHandle<'a>,
+        name: &'a WindowsRenameTarget,
+    },
     CreatePrivateStagingDir {
         path: std::path::PathBuf,
     },
@@ -414,13 +466,69 @@ pub(crate) fn sentinel_relative_name_is_creatable(name: &str) -> bool {
 }
 
 #[cfg(windows)]
-pub(crate) fn windows_security_operation(op: WindowsSecurityOperation) -> std::io::Result<()> {
+pub(crate) fn windows_security_operation(op: WindowsSecurityOperation<'_>) -> std::io::Result<()> {
     // Single audited Win32 boundary for staging: the protected owner-rights
     // directory creation and the handle-bound staged finalization share one
     // block so the token audit stays at its reviewed baseline. No pre-existing
     // path is ever hardened.
     unsafe {
         match op {
+            WindowsSecurityOperation::RenameAbsent {
+                source,
+                parent,
+                name,
+            } => {
+                use std::os::windows::io::AsRawHandle;
+                use windows_sys::Wdk::Storage::FileSystem::{
+                    FileRenameInformation, NtSetInformationFile, FILE_RENAME_INFORMATION,
+                };
+                use windows_sys::Win32::Foundation::RtlNtStatusToDosError;
+                use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+                let file_name_wide = &name.0;
+                let name_len_bytes = (file_name_wide.len() * 2) as u32;
+                // Use the NT rename call to keep the relative
+                // destination bound to the verified parent handle. The
+                // flexible filename tail is sized from its actual field
+                // offset, but even a one-character name needs the full
+                // FILE_RENAME_INFORMATION ABI minimum. u64 backing
+                // provides the record's alignment.
+                let file_name_offset = std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
+                let info_size = file_name_offset
+                    .checked_add(name_len_bytes as usize)
+                    .map(|size| size.max(std::mem::size_of::<FILE_RENAME_INFORMATION>()))
+                    .filter(|size| *size <= u32::MAX as usize)
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "rename information size exceeds Windows limit",
+                        )
+                    })?;
+                let mut buffer: Vec<u64> = vec![0; info_size.div_ceil(8)];
+                let info_ptr = buffer.as_mut_ptr() as *mut FILE_RENAME_INFORMATION;
+                (*info_ptr).Anonymous.ReplaceIfExists = false;
+                (*info_ptr).RootDirectory = parent.as_raw_handle();
+                (*info_ptr).FileNameLength = name_len_bytes;
+                std::ptr::copy_nonoverlapping(
+                    file_name_wide.as_ptr(),
+                    std::ptr::addr_of_mut!((*info_ptr).FileName).cast::<u16>(),
+                    file_name_wide.len(),
+                );
+                let mut io_status: IO_STATUS_BLOCK = std::mem::zeroed();
+                let rename_status = NtSetInformationFile(
+                    source.as_raw_handle(),
+                    &mut io_status,
+                    buffer.as_ptr() as *const std::ffi::c_void,
+                    info_size as u32,
+                    FileRenameInformation,
+                );
+                if rename_status < 0 {
+                    let error = std::io::Error::from_raw_os_error(RtlNtStatusToDosError(
+                        rename_status,
+                    ) as i32);
+                    return Err(error);
+                }
+                Ok(())
+            }
             WindowsSecurityOperation::CreatePrivateStagingDir { path } => {
                 let wide = windows_path_to_wide(&path)?;
                 use windows_sys::Win32::Foundation::{LocalFree, GENERIC_ALL};
@@ -623,10 +731,8 @@ pub(crate) fn windows_security_operation(op: WindowsSecurityOperation) -> std::i
             } => {
                 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
                 use windows_sys::Wdk::Storage::FileSystem::{
-                    FileRenameInformation, NtCreateFile, NtSetInformationFile, FILE_CREATE,
-                    FILE_DELETE_ON_CLOSE, FILE_NON_DIRECTORY_FILE,
-                    FILE_OPEN_REPARSE_POINT as NT_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION,
-                    FILE_SYNCHRONOUS_IO_NONALERT,
+                    NtCreateFile, FILE_CREATE, FILE_DELETE_ON_CLOSE, FILE_NON_DIRECTORY_FILE,
+                    FILE_OPEN_REPARSE_POINT as NT_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
                 };
                 use windows_sys::Win32::Foundation::{
                     CloseHandle, LocalFree, RtlNtStatusToDosError, HANDLE, INVALID_HANDLE_VALUE,
@@ -659,28 +765,9 @@ pub(crate) fn windows_security_operation(op: WindowsSecurityOperation) -> std::i
                 // cannot leak them.
                 let parent_wide = windows_path_to_wide(parent)?;
                 let stage_wide = windows_path_to_wide(&stage)?;
-                let file_name_wide: Vec<u16> = {
-                    use std::os::windows::ffi::OsStrExt as _PreNameExt;
-                    let file_name = dst.file_name().ok_or_else(|| {
-                        std::io::Error::other(
-                            "destination has no file name for staged finalization",
-                        )
-                    })?;
-                    file_name.encode_wide().collect()
-                };
-                if file_name_wide.is_empty() || file_name_wide.contains(&0) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "destination file name is not renameable",
-                    ));
-                }
-                if file_name_wide.len() > (u32::MAX as usize / 2) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "destination file name is too long",
-                    ));
-                }
-                let name_len_bytes = (file_name_wide.len() * 2) as u32;
+                let name = WindowsRenameTarget::new(dst.file_name().ok_or_else(|| {
+                    std::io::Error::other("destination has no file name for staged finalization")
+                })?)?;
                 // Open the destination-parent directory first and bind its
                 // identity to the expected value captured at staging time.
                 // The same handle anchors the handle-bound rename below, so a
@@ -991,53 +1078,16 @@ pub(crate) fn windows_security_operation(op: WindowsSecurityOperation) -> std::i
                 // parent handle. `ReplaceIfExists` stays false and no
                 // replacement flags are used; a racer keeps the current
                 // conflict policy and the stage DACL is never broadened.
-                {
-                    // Use the NT rename call to keep the relative
-                    // destination bound to the verified parent handle. The
-                    // flexible filename tail is sized from its actual field
-                    // offset, but even a one-character name needs the full
-                    // FILE_RENAME_INFORMATION ABI minimum. u64 backing
-                    // provides the record's alignment.
-                    let file_name_offset = std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
-                    let info_size = file_name_offset
-                        .checked_add(name_len_bytes as usize)
-                        .map(|size| size.max(std::mem::size_of::<FILE_RENAME_INFORMATION>()))
-                        .filter(|size| *size <= u32::MAX as usize)
-                        .ok_or_else(|| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::InvalidInput,
-                                "rename information size exceeds Windows limit",
-                            )
-                        })?;
-                    let mut buffer: Vec<u64> = vec![0; info_size.div_ceil(8)];
-                    let info_ptr = buffer.as_mut_ptr() as *mut FILE_RENAME_INFORMATION;
-                    (*info_ptr).Anonymous.ReplaceIfExists = false;
-                    (*info_ptr).RootDirectory = parent_handle;
-                    (*info_ptr).FileNameLength = name_len_bytes;
-                    std::ptr::copy_nonoverlapping(
-                        file_name_wide.as_ptr(),
-                        (*info_ptr).FileName.as_mut_ptr(),
-                        file_name_wide.len(),
-                    );
-                    let mut io_status: IO_STATUS_BLOCK = std::mem::zeroed();
-                    let rename_status = NtSetInformationFile(
-                        staged,
-                        &mut io_status,
-                        buffer.as_ptr() as *const std::ffi::c_void,
-                        info_size as u32,
-                        FileRenameInformation,
-                    );
-                    if rename_status < 0 {
-                        let error = std::io::Error::from_raw_os_error(RtlNtStatusToDosError(
-                            rename_status,
-                        )
-                            as i32);
-                        CloseHandle(staged);
-                        LocalFree(private_descriptor as _);
-                        LocalFree(sentinel_descriptor as _);
-                        CloseHandle(parent_handle);
-                        return Err(occupied_error(&dst, error));
-                    }
+                // Both verified handles remain open through this synchronous call.
+                if let Err(error) = name.rename_no_replace(
+                    BorrowedHandle::borrow_raw(staged),
+                    BorrowedHandle::borrow_raw(parent_handle),
+                ) {
+                    CloseHandle(staged);
+                    LocalFree(private_descriptor as _);
+                    LocalFree(sentinel_descriptor as _);
+                    CloseHandle(parent_handle);
+                    return Err(occupied_error(&dst, error));
                 }
                 // The rename must preserve the file object; verify the same
                 // installed handle still carries the bound stage identity

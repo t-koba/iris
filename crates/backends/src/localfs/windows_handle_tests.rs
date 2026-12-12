@@ -846,6 +846,70 @@ fn production_pin_binds_identity_and_serves_handle_reads() {
 }
 
 #[test]
+fn production_pin_renames_verified_file_without_replacing_either_name() {
+    use super::stable_id::get_stable_id;
+    use crate::common::WindowsRenameTarget;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ADD_FILE, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let root = temp.path();
+    let target = root.join("target");
+    fs::create_dir(&target).unwrap();
+    let source = root.join("source");
+    let destination = target.join("x");
+    fs::write(&source, b"original").unwrap();
+    fs::write(&destination, b"occupied").unwrap();
+    let expected = get_stable_id(&source).unwrap();
+    let retain = |path: &Path| {
+        OpenOptions::new()
+            .access_mode(FILE_ADD_FILE | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .unwrap()
+    };
+    let parent = retain(root);
+    let target_handle = retain(&target);
+    let (_ancestors, _chain, pin) = production_pin(root, "source");
+    let mut verified = Vec::new();
+    (&pin).read_to_end(&mut verified).unwrap();
+    assert_eq!(verified, b"original");
+
+    let rename = |dir: &File, path: &Path| {
+        WindowsRenameTarget::new(path.file_name().unwrap())
+            .unwrap()
+            .rename_no_replace(pin.as_handle(), dir.as_handle())
+    };
+    assert_eq!(
+        rename(&target_handle, &destination).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(&source).unwrap(), verified);
+    assert_eq!(fs::read(&destination).unwrap(), b"occupied");
+    fs::remove_file(&destination).unwrap();
+
+    let late = fs::write(root.join("source:extra"), b"late");
+    rename(&target_handle, &destination).unwrap();
+    assert!(!source.try_exists().unwrap());
+    assert_eq!(get_stable_id(&destination).unwrap(), expected);
+    fs::write(&source, b"replacement").unwrap();
+    assert_eq!(
+        rename(&parent, &source).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    drop(pin);
+    assert_eq!(fs::read(&source).unwrap(), b"replacement");
+    assert_eq!(fs::read(&destination).unwrap(), verified);
+    match late {
+        Ok(()) => assert_eq!(fs::read(target.join("x:extra")).unwrap(), b"late"),
+        Err(error) => assert_mutation_denied("create named stream", error),
+    }
+}
+
+#[test]
 fn production_pin_rejects_traversal_absolute_and_reparse() {
     let temp = tempfile::tempdir().unwrap();
     require_temp_volume_is_ntfs(&temp);
