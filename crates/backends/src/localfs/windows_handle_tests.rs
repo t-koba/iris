@@ -2469,3 +2469,47 @@ fn destination_reservation_rejects_untrusted_roots_and_invalid_paths() {
     fs::create_dir(&root).unwrap();
     assert!(adapter.reserve_move_destination(leaf).is_err());
 }
+
+#[test]
+fn recovery_sibling_discard_removes_the_empty_created_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let parent = prod::pin_directory(temp.path()).unwrap();
+    let leaf = "iris-discard-empty";
+    let expected = prod::RecoverySibling::create_directory(&parent, leaf).unwrap();
+    let directory = temp.path().join(leaf);
+    assert!(directory.is_dir());
+    assert!(prod::RecoverySibling::discard_if_empty(&parent, Path::new(leaf), &expected).unwrap());
+    assert!(!directory.try_exists().unwrap());
+}
+
+#[test]
+fn recovery_sibling_discard_preserves_a_substituted_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let parent = prod::pin_directory(temp.path()).unwrap();
+    let leaf = "iris-discard-substituted";
+    let expected = prod::RecoverySibling::create_directory(&parent, leaf).unwrap();
+    let directory = temp.path().join(leaf);
+    fs::remove_dir(&directory).unwrap();
+    fs::create_dir(&directory).unwrap();
+    let result = prod::RecoverySibling::discard_if_empty(&parent, Path::new(leaf), &expected);
+    assert!(result.is_err());
+    assert!(directory.is_dir());
+}
+
+#[test]
+fn recovery_sibling_discard_preserves_a_nonempty_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let parent = prod::pin_directory(temp.path()).unwrap();
+    let leaf = "iris-discard-nonempty";
+    let expected = prod::RecoverySibling::create_directory(&parent, leaf).unwrap();
+    let directory = temp.path().join(leaf);
+    fs::write(directory.join("keep.txt"), b"keep").unwrap();
+    assert!(!prod::RecoverySibling::discard_if_empty(&parent, Path::new(leaf), &expected).unwrap());
+    assert_eq!(
+        fs::read(directory.join("keep.txt")).unwrap(),
+        b"keep".to_vec()
+    );
+}
