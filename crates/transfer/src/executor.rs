@@ -3175,6 +3175,8 @@ mod tests {
     #[cfg(windows)]
     struct LocalFsPinMoveAdapter {
         inner: LocalFsAdapter,
+        retention: Option<(JobStore, StableId)>,
+        cancel_before_handoff: Option<TransferControl>,
         release_calls: AtomicU32,
         delete_calls: AtomicU32,
         mid_copy_fault: Option<MidCopyFault>,
@@ -3186,6 +3188,8 @@ mod tests {
         fn new(inner: LocalFsAdapter) -> Self {
             Self {
                 inner,
+                retention: None,
+                cancel_before_handoff: None,
                 release_calls: AtomicU32::new(0),
                 delete_calls: AtomicU32::new(0),
                 mid_copy_fault: None,
@@ -3330,8 +3334,34 @@ mod tests {
         async fn pin_move_source(&self, source: &ObjectRef) -> Result<ObjectRef, BackendError> {
             self.inner.pin_move_source(source).await
         }
+        async fn verify_pinned_move_destination_current(
+            &self,
+            src: &ObjectRef,
+            dst: &ObjectRef,
+        ) -> Result<(), BackendError> {
+            self.inner
+                .verify_pinned_move_destination_current(src, dst)
+                .await?;
+            if let Some(control) = &self.cancel_before_handoff {
+                control.cancel();
+            }
+            Ok(())
+        }
         async fn delete_pinned_move_source(&self, source: &ObjectRef) -> Result<(), BackendError> {
             self.delete_calls.fetch_add(1, Ordering::Relaxed);
+            if let Some((store, directory)) = &self.retention {
+                // Substitute retention for disposition on the executor's verified pin.
+                crate::move_recovery::retention::Pending::take(
+                    source,
+                    &source.key.backend_id,
+                    std::path::Path::new("saved"),
+                    directory,
+                )
+                .unwrap()
+                .retain(Some(store))
+                .unwrap();
+                return Ok(());
+            }
             self.inner.delete_pinned_move_source(source).await
         }
         async fn release_move_source_pin(&self, source: &ObjectRef) -> Result<(), BackendError> {
@@ -3530,17 +3560,41 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn localfs_pinned_move_conflict_keeps_source_and_releases_pin() {
-        check_localfs_retained_source(false).await;
+        check_localfs_retention(RetentionCase::Conflict).await;
     }
 
     #[cfg(windows)]
     #[tokio::test]
     async fn localfs_pinned_move_destination_hash_mismatch_keeps_source_and_releases_pin() {
-        check_localfs_retained_source(true).await;
+        check_localfs_retention(RetentionCase::Mismatch).await;
     }
 
     #[cfg(windows)]
-    async fn check_localfs_retained_source(corrupt_after_write: bool) {
+    #[tokio::test]
+    async fn localfs_pinned_move_verified_retention_restores_after_restart() {
+        check_localfs_retention(RetentionCase::Restore).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn localfs_pinned_move_cancel_after_verify_skips_retention() {
+        check_localfs_retention(RetentionCase::Cancel).await;
+    }
+
+    #[cfg(windows)]
+    #[derive(Clone, Copy, PartialEq)]
+    enum RetentionCase {
+        Conflict,
+        Mismatch,
+        Cancel,
+        Restore,
+    }
+
+    #[cfg(windows)]
+    async fn check_localfs_retention(case: RetentionCase) {
+        use iris_backends::localfs::move_pin::{require_move_source_pin, windows::RecoverySibling};
+        use RetentionCase::*;
+
         let source_root = tempdir().expect("create source tempdir");
         let destination_root = tempdir().expect("create destination tempdir");
         let payload = b"pinned windows source stays";
@@ -3549,18 +3603,20 @@ mod tests {
             .await
             .expect("write synthetic source");
         let destination = destination_root.path().join("moved.bin");
-        let expected: &[u8] = if corrupt_after_write {
+        let expected: &[u8] = if case == Mismatch {
             b"qinned windows source stays"
-        } else {
+        } else if case == Conflict {
             let existing = b"existing destination wins";
             fs::write(&destination, existing)
                 .await
                 .expect("write conflicting destination");
             existing
+        } else {
+            payload
         };
         let src_id = BackendId("local-pin-src".to_string());
         let dst_id = BackendId("local-pin-dst".to_string());
-        let src_backend = LocalFsPinMoveAdapter::new(LocalFsAdapter::new(
+        let mut src_backend = LocalFsPinMoveAdapter::new(LocalFsAdapter::new(
             source_root.path().to_path_buf(),
             src_id.clone(),
         ));
@@ -3569,13 +3625,29 @@ mod tests {
         let dst_backend =
             LocalFsAdapter::new(destination_root.path().to_path_buf(), dst_id.clone());
         let mut wrapped = LocalFsPinMoveAdapter::new(dst_backend);
-        let destination_backend: &dyn BackendAdapter = if corrupt_after_write {
+        let destination_backend: &dyn BackendAdapter = if case == Mismatch {
             wrapped.corrupt_after_write = Some(destination.clone());
             &wrapped
         } else {
             &wrapped.inner
         };
         let src = localfs_pinned_entry(&src_backend.inner, &src_id, "source.bin").await;
+        // Provision the private sibling separately. Only the move's own pin
+        // can supply the file and ancestry at handoff.
+        let directory = {
+            let setup = src_backend.inner.pin_move_source(&src).await.unwrap();
+            let chain = require_move_source_pin(&setup, &src_id)
+                .unwrap()
+                .take_chain()
+                .unwrap();
+            RecoverySibling::create_directory(chain.last().unwrap(), "saved").unwrap()
+        };
+        let db = source_root.path().join("jobs.sqlite");
+        src_backend.retention = Some((JobStore::open(&db).unwrap(), directory));
+        let control = TransferControl::new();
+        if case == Cancel {
+            src_backend.cancel_before_handoff = Some(control.clone());
+        }
         let dst = ObjectRef {
             context: None,
             local_path_is_lossy: false,
@@ -3593,25 +3665,57 @@ mod tests {
             destination_backend,
             &dst,
             &tx,
-            MoveCopyOptions::default(),
+            MoveCopyOptions {
+                control: Some(&control),
+                ..Default::default()
+            },
         )
         .await;
-        if corrupt_after_write {
-            let BackendError::Internal(error) = result.unwrap_err() else {
-                panic!("expected a strong verification failure");
-            };
-            assert!(
-                error
-                    .to_string()
-                    .starts_with("verify strong failed: hash mismatch:"),
-                "{error}"
-            );
-        } else {
-            assert!(
-                matches!(&result, Err(BackendError::Conflict { .. })),
-                "conflicting destination must fail with a conflict, got {result:?}"
-            );
+        assert_eq!(src_backend.release_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            src_backend.delete_calls.load(Ordering::Relaxed),
+            u32::from(case == Restore)
+        );
+        drop(src_backend);
+        let store = JobStore::open(&db).unwrap();
+        match case {
+            Restore => {
+                assert!(result.unwrap().removed_pinned_source);
+                assert!(!source.try_exists().unwrap());
+                let rows = store.move_recoveries(None, 2).unwrap();
+                let [intent] = rows.as_slice() else {
+                    panic!("expected one durable intent")
+                };
+                let retained = source_root.path().join("saved").join(&intent.recovery_id);
+                assert_eq!(fs::read(retained).await.unwrap(), payload);
+                assert!(crate::move_recovery::restore_selected(&store, intent));
+                assert!(crate::move_recovery::clear_selected(&store, intent));
+            }
+            Cancel => {
+                assert!(control.cancel_token().is_cancelled());
+                let BackendError::Internal(error) = result.unwrap_err() else {
+                    panic!("expected cancellation")
+                };
+                assert_eq!(error.to_string(), "transfer canceled");
+            }
+            Mismatch => {
+                let BackendError::Internal(error) = result.unwrap_err() else {
+                    panic!("expected a strong verification failure");
+                };
+                assert!(
+                    error
+                        .to_string()
+                        .starts_with("verify strong failed: hash mismatch:"),
+                    "{error}"
+                );
+            }
+            Conflict => assert!(matches!(result, Err(BackendError::Conflict { .. }))),
         }
+        assert!(store.move_recoveries(None, 1).unwrap().is_empty());
+        assert!(std::fs::read_dir(source_root.path().join("saved"))
+            .unwrap()
+            .next()
+            .is_none());
         assert_eq!(fs::read(&source).await.unwrap(), payload);
         assert_eq!(fs::read(&destination).await.unwrap(), expected);
         let mut entries = fs::read_dir(destination_root.path()).await.unwrap();
@@ -3624,8 +3728,6 @@ mod tests {
             .write(true)
             .open(&source)
             .expect("source pin must no longer block writes");
-        assert_eq!(src_backend.delete_calls.load(Ordering::Relaxed), 0);
-        assert_eq!(src_backend.release_calls.load(Ordering::Relaxed), 1);
     }
 
     #[cfg(windows)]
