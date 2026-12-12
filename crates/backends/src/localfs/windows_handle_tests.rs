@@ -2381,3 +2381,84 @@ async fn adapter_pin_drop_releases_handles_without_explicit_release() {
     assert!(!adapter.capabilities().can_pin_move_source);
     assert!(!adapter.capabilities().can_conditional_trash);
 }
+
+#[test]
+fn destination_reservation_holds_only_physical_ancestry_until_drop() {
+    use super::adapter::LocalFsAdapter;
+    use iris_core_domain::types::object::BackendId;
+
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let ancestor = temp.path().join("ancestor");
+    let root = ancestor.join("root");
+    let parent = root.join("Parent");
+    fs::create_dir_all(&parent).unwrap();
+    let adapter = LocalFsAdapter::new(root.clone(), BackendId("destination".into()));
+    let held = adapter
+        .reserve_move_destination(Path::new("Parent/new.txt"))
+        .unwrap();
+    let physical = prod::final_path_by_handle(&prod::pin_directory(&parent).unwrap()).unwrap();
+    assert!(physical.starts_with(r"\\?\Volume{"));
+    assert_eq!(
+        held.physical_path().as_os_str(),
+        Path::new(&physical).join("new.txt").as_os_str()
+    );
+    assert!(fs::read_dir(&parent).unwrap().next().is_none());
+    for dir in [&ancestor, &root, &parent] {
+        assert_mutation_denied(
+            "rename reserved destination ancestor",
+            fs::rename(dir, dir.with_extension("moved")).unwrap_err(),
+        );
+    }
+    drop(held);
+    for dir in [&parent, &root, &ancestor] {
+        fs::rename(dir, dir.with_extension("moved")).unwrap();
+    }
+}
+
+#[test]
+fn destination_reservation_rejects_untrusted_roots_and_invalid_paths() {
+    use super::adapter::LocalFsAdapter;
+    use iris_core_domain::types::object::BackendId;
+
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let root = temp.path().join("root");
+    let id = BackendId("destination".into());
+    let missing = LocalFsAdapter::new(root.clone(), id.clone());
+    fs::create_dir(&root).unwrap();
+    let leaf = Path::new("new");
+    assert!(missing.reserve_move_destination(leaf).is_err());
+    assert!(LocalFsAdapter::nfs_mount(root.clone(), id.clone())
+        .reserve_move_destination(leaf)
+        .is_err());
+    let adapter = LocalFsAdapter::new(root.clone(), id);
+    fs::create_dir(temp.path().join("outside")).unwrap();
+    create_junction(&temp, r"root\alias", "outside").unwrap();
+    for invalid in [
+        "",
+        "..",
+        "../new",
+        r"C:\new",
+        "new:stream",
+        "new/",
+        "new\\",
+        "new/.",
+        "new.",
+        "new ",
+        "*",
+        "alias/new",
+        "missing/new",
+    ] {
+        assert!(
+            adapter
+                .reserve_move_destination(Path::new(invalid))
+                .is_err(),
+            "accepted {invalid:?}"
+        );
+    }
+    fs::remove_dir(root.join("alias")).unwrap();
+    fs::rename(&root, temp.path().join("original")).unwrap();
+    fs::create_dir(&root).unwrap();
+    assert!(adapter.reserve_move_destination(leaf).is_err());
+}

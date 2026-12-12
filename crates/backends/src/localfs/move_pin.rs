@@ -1254,18 +1254,22 @@ pub mod windows {
         Ok((ancestors, chain, file))
     }
 
-    /// Test seam for the retained-ancestry pin. `seam`, when present, runs
-    /// synchronously after ancestors + root are retained but before any
-    /// descendant opens, while ancestor share reservations are held.
-    /// Production uses `None`; synthetic ancestor-rename tests attempt the
-    /// parent rename/replacement and prove the vulnerable window is closed.
-    fn pin_ntfs_regular_file_capture_with_seam(
+    struct ParentWalk {
+        ancestors: Vec<File>,
+        chain: Vec<File>,
+        root_final: String,
+        root_volume: String,
+        prev_dir_final: String,
+        current: PathBuf,
+    }
+
+    fn retain_parent(
         root: &Path,
         relative: &Path,
-        purpose: PinPurpose<'_>,
+        purpose: &PinPurpose<'_>,
         expected_root_id: Option<&StableId>,
         seam: Option<&dyn Fn()>,
-    ) -> Result<(Vec<File>, Vec<File>, File, StableId), BackendError> {
+    ) -> Result<ParentWalk, BackendError> {
         validate_relative_components(relative).map_err(map_pin_error)?;
         let expected_root = expected_root_id.ok_or_else(|| {
             map_pin_error(io::Error::new(
@@ -1427,21 +1431,11 @@ pub mod windows {
         // lexical reparse prefix cannot divert them.
         let mut prev_dir_final = root_final.clone();
         let mut current = PathBuf::from(&canonical_root_final);
-        for (index, name) in components[..components.len() - 1].iter().enumerate() {
+        let mut prefix = PathBuf::new();
+        for name in &components[..components.len() - 1] {
             current.push(name);
-            let handle = match pin_directory(&current) {
-                Ok(handle) => handle,
-                Err(error) => {
-                    return Err(map_pin_error(error));
-                }
-            };
-            let prefix = {
-                let mut p = PathBuf::new();
-                for part in &components[..=index] {
-                    p.push(part);
-                }
-                p
-            };
+            prefix.push(name);
+            let handle = pin_directory(&current).map_err(map_pin_error)?;
             let validated = (|| -> io::Result<String> {
                 require_plain_directory(&handle)?;
                 require_ntfs_volume(&handle)?;
@@ -1492,7 +1486,82 @@ pub mod windows {
             prev_dir_final = cur_final;
             chain.push(handle);
         }
-        current.push(components[components.len() - 1]);
+        Ok(ParentWalk {
+            ancestors,
+            chain,
+            root_final,
+            root_volume,
+            prev_dir_final,
+            current,
+        })
+    }
+
+    /// Holds every physical ancestor through the destination parent, not the leaf.
+    #[must_use]
+    pub struct MoveDestinationReservation {
+        _chain: Vec<File>,
+        _ancestors: Vec<File>,
+        path: PathBuf,
+    }
+
+    impl MoveDestinationReservation {
+        pub fn physical_path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    pub(in crate::localfs) fn reserve_move_destination(
+        root: &Path,
+        relative: &Path,
+        expected_root: &StableId,
+    ) -> Result<MoveDestinationReservation, BackendError> {
+        let leaf = relative
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| {
+                iris_path_service::file_name_problem(name).is_none()
+                    && name.encode_utf16().count() <= 255
+            }) // NTFS component limit
+            .ok_or(BackendError::Unsupported {
+                operation: "invalid move destination name",
+            })?;
+        let held = retain_parent(
+            root,
+            relative,
+            &PinPurpose::Move(None),
+            Some(expected_root),
+            None,
+        )?;
+        let path = Path::new(&held.prev_dir_final).join(leaf);
+        Ok(MoveDestinationReservation {
+            _chain: held.chain,
+            _ancestors: held.ancestors,
+            path,
+        })
+    }
+
+    /// Test seam for the retained-ancestry pin. `seam`, when present, runs
+    /// synchronously after ancestors + root are retained but before any
+    /// descendant opens, while ancestor share reservations are held.
+    /// Production uses `None`; synthetic ancestor-rename tests attempt the
+    /// parent rename/replacement and prove the vulnerable window is closed.
+    fn pin_ntfs_regular_file_capture_with_seam(
+        root: &Path,
+        relative: &Path,
+        purpose: PinPurpose<'_>,
+        expected_root_id: Option<&StableId>,
+        seam: Option<&dyn Fn()>,
+    ) -> Result<(Vec<File>, Vec<File>, File, StableId), BackendError> {
+        let ParentWalk {
+            ancestors,
+            chain,
+            root_final,
+            root_volume,
+            prev_dir_final,
+            mut current,
+        } = retain_parent(root, relative, &purpose, expected_root_id, seam)?;
+        let file_name = Path::new(relative.file_name().expect("validated relative file name"));
+        current.push(file_name);
         let file_handle = match pin_file(&current) {
             Ok(handle) => handle,
             Err(error) => {
@@ -1545,7 +1614,6 @@ pub mod windows {
                 ));
             }
             // Prove the file remains under its retained parent directory.
-            let file_name = Path::new(components[components.len() - 1]);
             let Some(parent_remainder) = super::final_path_remainder(&prev_dir_final, &file_final)
             else {
                 return Err(io::Error::new(

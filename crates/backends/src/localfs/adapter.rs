@@ -171,6 +171,24 @@ impl LocalFsAdapter {
         }
     }
 
+    /// Blocking: retain the selected local NTFS destination ancestry through
+    /// the relay. Use only the returned physical path with Fail semantics;
+    /// the reservation neither opens the leaf nor guarantees its absence.
+    #[cfg(windows)]
+    pub fn reserve_move_destination(
+        &self,
+        relative: &Path,
+    ) -> Result<move_pin::windows::MoveDestinationReservation, BackendError> {
+        let expected = self
+            .pinned_root_id
+            .as_ref()
+            .filter(|_| !self.network_mount)
+            .ok_or(BackendError::Unsupported {
+                operation: "reserve move destination without trusted local root",
+            })?;
+        move_pin::windows::reserve_move_destination(&self.root, relative, expected)
+    }
+
     fn resolve(&self, object: &ObjectRef) -> Result<PathBuf, BackendError> {
         object.ensure_operable()?;
         let relative = Path::new(&object.display_path);
