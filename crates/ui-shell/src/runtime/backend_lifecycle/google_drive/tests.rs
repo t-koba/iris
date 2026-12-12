@@ -123,6 +123,7 @@ fn test_runtime() -> (tempfile::TempDir, Arc<AppRuntime>, Arc<FakeStore>) {
     let store = Arc::new(FakeStore::default());
     let runtime = AppRuntime::initialize_with_oauth_stores(
         Some(temp.path()),
+        None,
         store.clone(),
         Arc::new(CredentialManager::new()),
         Arc::new(CredentialManager::new()),
@@ -155,7 +156,7 @@ fn provider(runtime: &AppRuntime, refresher: FakeRefresh) -> DriveTokenProvider<
             grant: SCOPE,
         },
         Arc::clone(&runtime.drive_secrets),
-        runtime.cloud_accounts_path.clone(),
+        runtime.cloud_accounts_path(),
         ID.into(),
         None,
     )
@@ -714,7 +715,8 @@ async fn connect_persists_only_public_settings_and_disconnect_deletes_its_secret
     assert_ne!(root, Path::new(&two[0].path));
     assert_eq!(runtime.resolve_backend(&root).backend_id, id);
     let public: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&runtime.cloud_accounts_path).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(runtime.cloud_accounts_path().unwrap()).unwrap())
+            .unwrap();
     assert_eq!(
         public[0],
         serde_json::json!({
@@ -752,7 +754,7 @@ async fn connect_persists_only_public_settings_and_disconnect_deletes_its_secret
 fn assert_unpersisted(runtime: &AppRuntime, store: &FakeStore) {
     assert_eq!(store.writes.load(Ordering::Relaxed), 0);
     assert!(store.values.lock().unwrap().is_empty());
-    assert!(!runtime.cloud_accounts_path.exists());
+    assert!(!runtime.cloud_accounts_path().unwrap().exists());
     assert!(runtime.registered_backends.lock().unwrap().is_empty());
 }
 
@@ -811,7 +813,8 @@ async fn connect_refreshes_pending_access_and_saves_rotation_only_after_root_val
                 assert_eq!(saved_grant, SCOPE.as_str());
                 assert_eq!(runtime.resolve_backend(root).backend_id, id);
                 assert_eq!(runtime.load_cloud_accounts().unwrap().len(), 1);
-                let public = std::fs::read_to_string(&runtime.cloud_accounts_path).unwrap();
+                let public =
+                    std::fs::read_to_string(runtime.cloud_accounts_path().unwrap()).unwrap();
                 for secret in [INITIAL, ACCESS, REFRESH, ROTATED] {
                     assert!(!public.contains(secret));
                 }
@@ -888,7 +891,7 @@ async fn connect_rejects_invalid_or_mismatched_grants_before_any_writes() {
 async fn connect_rolls_back_partial_secret_writes_and_failed_config_publication() {
     let (temp, runtime, store) = test_runtime();
     seed_account(&runtime);
-    let previous = std::fs::read(&runtime.cloud_accounts_path).unwrap();
+    let previous = std::fs::read(runtime.cloud_accounts_path().unwrap()).unwrap();
     store.fail_save.store(true, Ordering::Relaxed);
     assert_eq!(
         connect(&runtime, fake_tokens(Some(REFRESH), SCOPE))
@@ -897,21 +900,21 @@ async fn connect_rolls_back_partial_secret_writes_and_failed_config_publication(
         "could not save the Google Drive secret"
     );
     assert_eq!(
-        std::fs::read(&runtime.cloud_accounts_path).unwrap(),
+        std::fs::read(runtime.cloud_accounts_path().unwrap()).unwrap(),
         previous
     );
     assert!(store.values.lock().unwrap().is_empty());
 
-    std::fs::remove_file(&runtime.cloud_accounts_path).unwrap();
+    std::fs::remove_file(runtime.cloud_accounts_path().unwrap()).unwrap();
     store.fail_save.store(false, Ordering::Relaxed);
-    *store.block_publish_at.lock().unwrap() = Some(runtime.cloud_accounts_path.clone());
+    *store.block_publish_at.lock().unwrap() = runtime.cloud_accounts_path();
     assert_eq!(
         connect(&runtime, fake_tokens(Some(REFRESH), SCOPE))
             .await
             .unwrap_err(),
         "could not publish cloud account configuration"
     );
-    std::fs::remove_dir(&runtime.cloud_accounts_path).unwrap();
+    std::fs::remove_dir(runtime.cloud_accounts_path().unwrap()).unwrap();
     assert!(runtime.load_cloud_accounts().unwrap().is_empty());
     assert!(store.values.lock().unwrap().is_empty());
     assert!(runtime.registered_backends.lock().unwrap().is_empty());

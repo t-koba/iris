@@ -31,12 +31,15 @@ fn map_tile_http_client() -> Result<&'static reqwest::Client, String> {
 }
 
 impl AppRuntime {
-    pub fn map_tile_cache_path(&self, tile: TileCoord) -> PathBuf {
-        self.tile_cache_dir.join(tile_cache_relative_path(tile))
+    pub fn map_tile_cache_path(&self, tile: TileCoord) -> Option<PathBuf> {
+        Some(
+            self.cache_dir("map-tiles")?
+                .join(tile_cache_relative_path(tile)),
+        )
     }
 
     pub fn cached_map_tile(&self, tile: TileCoord) -> Option<Vec<u8>> {
-        let path = self.map_tile_cache_path(tile);
+        let path = self.map_tile_cache_path(tile)?;
         let metadata = std::fs::metadata(&path).ok()?;
         if metadata.len() > MAX_TILE_BYTES as u64 {
             let _ = std::fs::remove_file(path);
@@ -111,7 +114,10 @@ impl AppRuntime {
     }
 
     fn write_map_tile(&self, tile: TileCoord, bytes: &[u8]) -> Result<(), String> {
-        let path = self.map_tile_cache_path(tile);
+        let Some(dir) = self.cache_dir("map-tiles") else {
+            return Ok(());
+        };
+        let path = dir.join(tile_cache_relative_path(tile));
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
@@ -120,7 +126,7 @@ impl AppRuntime {
         std::fs::rename(&tmp, &path).map_err(|error| error.to_string())?;
         let writes = self.map_tile_cache_writes.fetch_add(1, Ordering::Relaxed);
         if writes == 0 || (writes + 1).is_multiple_of(MAP_TILE_CACHE_MAINTENANCE_INTERVAL) {
-            evict_map_tile_cache_dir(&self.tile_cache_dir, DEFAULT_TILE_CACHE_LIMIT_BYTES)?;
+            evict_map_tile_cache_dir(&dir, DEFAULT_TILE_CACHE_LIMIT_BYTES)?;
         }
         Ok(())
     }
@@ -242,11 +248,13 @@ mod tests {
     #[test]
     fn map_tile_cache_path_uses_slippy_layout() {
         let runtime = AppRuntime::initialize();
-        let path = runtime.map_tile_cache_path(TileCoord {
-            z: 8,
-            x: 227,
-            y: 100,
-        });
+        let path = runtime
+            .map_tile_cache_path(TileCoord {
+                z: 8,
+                x: 227,
+                y: 100,
+            })
+            .unwrap();
         assert!(path.ends_with(Path::new("map-tiles").join("8").join("227").join("100.png")));
     }
 

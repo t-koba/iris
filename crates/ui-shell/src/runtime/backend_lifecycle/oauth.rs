@@ -211,7 +211,7 @@ pub(super) struct TokenProvider<R: RefreshSession>(pub(super) Arc<TokenState<R>>
 pub(super) struct TokenState<R: RefreshSession> {
     pub(super) session: R,
     store: Arc<dyn OAuthSecretStore<R::Secret>>,
-    accounts_path: PathBuf,
+    accounts_path: Option<PathBuf>,
     backend_id: String,
     pub(super) validity: Arc<Mutex<TokenValidity>>,
     refresh_lock: Arc<tokio::sync::Mutex<()>>,
@@ -247,7 +247,7 @@ impl<R: RefreshSession> TokenProvider<R> {
     pub(super) fn new(
         session: R,
         store: Arc<dyn OAuthSecretStore<R::Secret>>,
-        accounts_path: PathBuf,
+        accounts_path: Option<PathBuf>,
         backend_id: String,
         access: Option<CachedAccess>,
     ) -> Self {
@@ -316,8 +316,14 @@ impl<R: RefreshSession> TokenProvider<R> {
             tokio::task::spawn_blocking(move || {
                 // Use the connect/disconnect writer lock. Do not resurrect a deleted credential
                 // or overwrite a refresh token that another account writer has replaced.
-                let lock = open_cloud_accounts_lock(&provider.0.accounts_path)
-                    .map_err(|_| TokenError::Unavailable)?;
+                let lock = open_cloud_accounts_lock(
+                    provider
+                        .0
+                        .accounts_path
+                        .as_deref()
+                        .ok_or(TokenError::Unavailable)?,
+                )
+                .map_err(|_| TokenError::Unavailable)?;
                 lock.lock().map_err(|_| TokenError::Unavailable)?;
                 provider.ensure_active()?;
                 if provider.load_refresh_token()? != refresh_token {

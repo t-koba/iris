@@ -233,7 +233,7 @@ impl AppRuntime {
         TokenProvider::new(
             oauth,
             Arc::clone(store),
-            self.cloud_accounts_path.clone(),
+            self.cloud_accounts_path(),
             id.0.clone(),
             access,
         )

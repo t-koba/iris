@@ -1137,9 +1137,9 @@ impl AppRuntime {
             .delete_objects_by_display_path_prefix(&backend_id.0, display_path)
             .unwrap_or_default();
         for stable_id in removed_stable_ids {
-            let _ = self
-                .session_cache
-                .remove_prefix(&format!("thumb:{}:{}:", backend_id.0, stable_id));
+            if let Some(cache) = &self.session_cache {
+                let _ = cache.remove_prefix(&format!("thumb:{}:{}:", backend_id.0, stable_id));
+            }
         }
     }
 
@@ -1240,9 +1240,9 @@ impl AppRuntime {
                 .reconcile_object_path(&backend.0, id, old_path, new_path.as_deref())
                 .unwrap_or_default()
             {
-                let _ = self
-                    .session_cache
-                    .remove_prefix(&format!("thumb:{}:{}:", backend.0, id));
+                if let Some(cache) = &self.session_cache {
+                    let _ = cache.remove_prefix(&format!("thumb:{}:{}:", backend.0, id));
+                }
             }
         }
         let mut snapshot_ids = mutation.snapshots.clone();
@@ -1259,9 +1259,9 @@ impl AppRuntime {
                 )
                 .unwrap_or_default()
             {
-                let _ = self
-                    .session_cache
-                    .remove_prefix(&format!("thumb:{}:{}:", backend.0, id.0));
+                if let Some(cache) = &self.session_cache {
+                    let _ = cache.remove_prefix(&format!("thumb:{}:{}:", backend.0, id.0));
+                }
             }
         }
     }

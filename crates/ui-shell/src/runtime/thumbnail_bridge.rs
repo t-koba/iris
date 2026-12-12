@@ -106,29 +106,27 @@ impl AppRuntime {
             .unwrap_or((None, SourceSize::Unavailable));
         let encrypt = self.should_encrypt_cache(path, resolved.kind);
 
-        let session_cache_key = if encrypt {
-            source_metadata
-                .as_ref()
-                .map(|metadata| thumbnail_session_cache_key(object, hint.max_dimension, metadata))
+        let persistent = source_metadata.as_ref().filter(|_| !encrypt);
+        let session = self
+            .session_cache
+            .as_ref()
+            .filter(|_| encrypt)
+            .zip(source_metadata.as_ref())
+            .map(|(cache, metadata)| {
+                (
+                    cache,
+                    thumbnail_session_cache_key(object, hint.max_dimension, metadata),
+                )
+            });
+        let cached = if let Some((cache, key)) = &session {
+            Self::load_session_thumbnail(cache, key)
+        } else if let Some(metadata) = persistent {
+            self.load_persistent_thumbnail(object, hint, metadata)
         } else {
-            None
+            Ok(None)
         };
-        if encrypt {
-            if let Some(cache_key) = session_cache_key.as_deref() {
-                if let Some(cached) = self
-                    .load_session_thumbnail(cache_key)
-                    .map_err(ThumbnailGenerationError::Failed)?
-                {
-                    return Ok(cached);
-                }
-            }
-        } else if let Some(metadata) = source_metadata.as_ref() {
-            if let Some(cached) = self
-                .load_persistent_thumbnail(object, hint, metadata)
-                .map_err(ThumbnailGenerationError::Failed)?
-            {
-                return Ok(cached);
-            }
+        if let Some(cached) = cached.map_err(ThumbnailGenerationError::Failed)? {
+            return Ok(cached);
         }
 
         let generated = if resolved.kind == VolumeKind::Local && path.exists() {
@@ -163,11 +161,11 @@ impl AppRuntime {
             .map_err(ThumbnailGenerationError::from_backend_error)?
         };
 
-        if let Some(cache_key) = session_cache_key {
-            self.session_cache
+        if let Some((cache, cache_key)) = session {
+            cache
                 .put(&cache_key, &generated.data)
                 .map_err(|error| ThumbnailGenerationError::Failed(error.to_string()))?;
-        } else if let Some(metadata) = source_metadata.as_ref() {
+        } else if let Some(metadata) = persistent {
             self.store_persistent_thumbnail(object, hint, &generated, metadata)
                 .map_err(ThumbnailGenerationError::Failed)?;
         }
@@ -393,12 +391,15 @@ impl AppRuntime {
         ))
     }
 
-    fn load_session_thumbnail(&self, cache_key: &str) -> Result<Option<ThumbnailResult>, String> {
-        match self.session_cache.read(cache_key) {
+    fn load_session_thumbnail(
+        cache: &SessionCache,
+        cache_key: &str,
+    ) -> Result<Option<ThumbnailResult>, String> {
+        match cache.read(cache_key) {
             Ok(bytes) => {
                 let result = thumbnail_result_from_cached_bytes(Path::new(""), bytes, None);
                 if result.is_none() {
-                    let _ = self.session_cache.remove(cache_key);
+                    let _ = cache.remove(cache_key);
                 }
                 Ok(result)
             }
@@ -414,12 +415,11 @@ impl AppRuntime {
         generated: &ThumbnailResult,
         source_metadata: &CachedObject,
     ) -> Result<(), String> {
-        let cache_file_path = persistent_thumbnail_path(
-            &self.catalog_cache_dir,
-            object,
-            hint.max_dimension,
-            &generated.format,
-        );
+        let Some(dir) = self.cache_dir("thumbnail-cache") else {
+            return Ok(());
+        };
+        let cache_file_path =
+            persistent_thumbnail_path(&dir, object, hint.max_dimension, &generated.format);
 
         if let Some(parent) = cache_file_path.parent() {
             std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;

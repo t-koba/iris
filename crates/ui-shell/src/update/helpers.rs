@@ -324,8 +324,9 @@ pub(crate) fn recursive_filter_task(request: RecursiveFilterRequest) -> Task<Mes
                 }
                 let cache_path_for_read = index_cache_path.clone();
                 let records = walk_result.records;
-                let segment = tokio::task::spawn_blocking(move || {
-                    reconcile_records_with_index_cache(&cache_path_for_read, records)
+                let segment = tokio::task::spawn_blocking(move || match cache_path_for_read {
+                    Some(path) => reconcile_records_with_index_cache(&path, records),
+                    None => Segment::new(records),
                 })
                 .await
                 .unwrap_or_default();
@@ -358,12 +359,13 @@ pub(crate) fn recursive_filter_task(request: RecursiveFilterRequest) -> Task<Mes
                     }
                 }
                 let segment = Segment::new(records);
-                let cache_segment = segment.clone();
-                let cache_path_for_write = index_cache_path.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    cache_segment.write_atomic(&cache_path_for_write)
-                })
-                .await;
+                if let Some(cache_path_for_write) = index_cache_path {
+                    let cache_segment = segment.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        cache_segment.write_atomic(&cache_path_for_write)
+                    })
+                    .await;
+                }
                 if cancellation_token.is_cancelled() {
                     return;
                 }

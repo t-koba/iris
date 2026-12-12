@@ -342,23 +342,19 @@ pub struct AppRuntime {
     backend_error_guidance: Mutex<Arc<BackendErrorGuidance>>,
     registered_backends: Mutex<Vec<RegisteredBackend>>,
     sftp_connection_generations: Mutex<HashMap<String, Arc<CancellationToken>>>,
-    cloud_accounts_path: PathBuf,
+    persistent_dir: Option<PathBuf>,
     drive_secrets: Arc<dyn OAuthSecretStore<GoogleDriveSecret>>,
     one_drive_secrets: Arc<dyn OAuthSecretStore<OneDriveSecret>>,
     sharepoint_secrets: Arc<dyn OAuthSecretStore<SharePointSecret>>,
-    cloud_accounts_lock: Option<tokio::sync::Mutex<()>>,
+    cloud_accounts_lock: tokio::sync::Mutex<()>,
     job_store: Arc<JobStore>,
     job_manager: Arc<JobManager>,
     drive_overwrites: drive_overwrite::DriveOverwrites,
     active_transfers: Mutex<HashMap<u64, Arc<TransferControl>>>,
     active_transfer_progress: Mutex<HashMap<u64, ActiveJobProgress>>,
     catalog: Arc<Mutex<CatalogRepository>>,
-    catalog_cache_dir: PathBuf,
-    open_cache_dir: PathBuf,
-    index_cache_dir: PathBuf,
-    tile_cache_dir: PathBuf,
     map_tile_cache_writes: AtomicU64,
-    session_cache: Arc<SessionCache>,
+    session_cache: Option<SessionCache>,
     cache_encryption_policy: Mutex<CacheEncryptionPolicy>,
     thumbnail_tasks: Mutex<HashMap<String, TrackedThumbnailTask>>,
     thumbnail_cache_writes: AtomicU64,
@@ -366,7 +362,7 @@ pub struct AppRuntime {
     negative_path_cache: Mutex<NegativePathCache>,
     /// User-configured remote transfer mappings (SMB/NFS mount -> SSH/rsync).
     remote_transport_mappings: Mutex<Vec<crate::remote_transport::RemoteTransportMapping>>,
-    _temporary_data_dir: Option<tempfile::TempDir>,
+    temporary_dir: Mutex<Option<tempfile::TempDir>>,
 }
 
 impl AppRuntime {
@@ -410,11 +406,23 @@ pub fn app_runtime() -> &'static Arc<AppRuntime> {
 }
 
 /// Release process-lifetime temporary state before the GUI exits. The runtime is held in a
-/// static, so its session-cache `Drop` cannot run on normal shutdown.
+/// static, so its `Drop` cannot run on normal shutdown.
 pub fn shutdown() {
     if let Some(runtime) = APP_RUNTIME.get() {
-        runtime.drive_overwrites.shutdown();
-        runtime.session_cache.shutdown();
+        runtime.shutdown();
+    }
+}
+
+impl AppRuntime {
+    fn shutdown(&self) {
+        self.drive_overwrites.shutdown();
+        if let Some(cache) = &self.session_cache {
+            cache.shutdown();
+        }
+        self.temporary_dir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
     }
 }
 

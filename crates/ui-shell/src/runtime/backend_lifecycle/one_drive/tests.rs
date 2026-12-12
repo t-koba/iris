@@ -105,7 +105,13 @@ fn tokens(refresh: Option<&str>) -> OAuthTokens {
 
 fn runtime_in(path: &Path, store: Arc<FakeStore>) -> Arc<AppRuntime> {
     let credentials = Arc::new(CredentialManager::new());
-    AppRuntime::initialize_with_oauth_stores(Some(path), credentials.clone(), store, credentials)
+    AppRuntime::initialize_with_oauth_stores(
+        Some(path),
+        None,
+        credentials.clone(),
+        store,
+        credentials,
+    )
 }
 
 async fn disconnect(runtime: &Arc<AppRuntime>, path: &Path) -> Result<(), String> {
@@ -138,7 +144,7 @@ async fn one_drive_rejects_missing_refresh_before_verification_or_any_persistenc
         );
     }
     assert!(store.saved.lock().unwrap().is_empty());
-    assert!(!runtime.cloud_accounts_path.exists());
+    assert!(!runtime.cloud_accounts_path().unwrap().exists());
     assert!(runtime.registered_backends.lock().unwrap().is_empty());
 }
 
@@ -151,7 +157,7 @@ async fn one_drive_refreshes_pending_access_and_saves_rotation_only_after_root_v
             let runtime = runtime_in(temp.path(), store.clone());
             let assert_unpersisted = || {
                 assert_eq!(store.writes.load(Ordering::Relaxed), 0);
-                assert!(!runtime.cloud_accounts_path.exists());
+                assert!(!runtime.cloud_accounts_path().unwrap().exists());
                 assert!(runtime.registered_backends.lock().unwrap().is_empty());
             };
             let mut tokens = tokens(Some(REFRESH));
@@ -227,7 +233,7 @@ async fn one_drive_connect_restore_and_disconnect_keep_public_settings_and_secre
             oauth,
             async |_, _| {
                 assert!(store.saved.lock().unwrap().is_empty());
-                assert!(!runtime.cloud_accounts_path.exists());
+                assert!(!runtime.cloud_accounts_path().unwrap().exists());
                 Ok(StableId(ROOT.into()))
             },
         )
@@ -239,7 +245,8 @@ async fn one_drive_connect_restore_and_disconnect_keep_public_settings_and_secre
     let id = cloud_backend_id_for_root(path).unwrap();
     assert!(id.0.starts_with("onedrive:"));
     let config: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&runtime.cloud_accounts_path).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(runtime.cloud_accounts_path().unwrap()).unwrap())
+            .unwrap();
     assert_eq!(
         config,
         serde_json::json!([{
@@ -316,7 +323,7 @@ async fn one_drive_rotation_is_saved_before_access_and_disconnect_closes_admissi
             gate: None,
         },
         Arc::clone(&runtime.one_drive_secrets),
-        runtime.cloud_accounts_path.clone(),
+        runtime.cloud_accounts_path(),
         id.0.clone(),
         None,
     );
@@ -357,7 +364,7 @@ async fn one_drive_rotation_is_saved_before_access_and_disconnect_closes_admissi
             gate: Some(gate.clone()),
         },
         Arc::clone(&runtime.one_drive_secrets),
-        runtime.cloud_accounts_path.clone(),
+        runtime.cloud_accounts_path(),
         id.0.clone(),
         None,
     );

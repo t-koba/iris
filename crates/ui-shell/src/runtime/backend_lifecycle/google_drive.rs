@@ -385,7 +385,7 @@ impl AppRuntime {
         let provider = DriveTokenProvider::new(
             session,
             Arc::clone(&self.drive_secrets),
-            self.cloud_accounts_path.clone(),
+            self.cloud_accounts_path(),
             backend_id.0.clone(),
             access,
         );

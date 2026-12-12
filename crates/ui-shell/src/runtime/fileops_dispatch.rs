@@ -678,6 +678,9 @@ impl AppRuntime {
             return Ok(path.to_path_buf());
         }
 
+        let open_dir = self
+            .cache_dir("open-cache")
+            .ok_or("Opening remote files requires local cache storage")?;
         let source = self.source_object_ref(object, &resolved)?;
         let mut handle = resolved
             .adapter
@@ -691,7 +694,7 @@ impl AppRuntime {
             .await
             .map_err(|error| error.to_string())?;
 
-        let mut local_path = self.open_cache_dir.join(sanitize_file_name(
+        let mut local_path = open_dir.join(sanitize_file_name(
             Path::new(&object.display_path)
                 .file_name()
                 .and_then(|name| name.to_str())

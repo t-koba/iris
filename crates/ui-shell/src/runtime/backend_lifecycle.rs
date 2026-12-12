@@ -18,11 +18,8 @@ impl AppRuntime {
             let data_dir = tempfile::tempdir().unwrap_or_else(|error| {
                 panic!("failed to create isolated test runtime directory: {error}")
             });
-            let mut runtime = Self::initialize_in(data_dir.path());
-            Arc::get_mut(&mut runtime)
-                .expect("new test runtime should be uniquely owned")
-                ._temporary_data_dir = Some(data_dir);
-            runtime
+            let path = data_dir.path().to_owned();
+            Self::initialize_storage(Some(&path), Some(data_dir))
         };
         #[cfg(not(test))]
         let runtime = Self::initialize_at(runtime_data_dir().as_deref());
@@ -38,9 +35,29 @@ impl AppRuntime {
     }
 
     fn initialize_at(data_dir: Option<&Path>) -> Arc<Self> {
+        let temporary_dir = if data_dir.is_none() {
+            let mut builder = tempfile::Builder::new();
+            builder.prefix("iris-cache-");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(std::fs::Permissions::from_mode(0o700));
+            }
+            builder.tempdir().ok()
+        } else {
+            None
+        };
+        Self::initialize_storage(data_dir, temporary_dir)
+    }
+
+    fn initialize_storage(
+        data_dir: Option<&Path>,
+        temporary_dir: Option<tempfile::TempDir>,
+    ) -> Arc<Self> {
         let credentials = Arc::new(CredentialManager::new());
         Self::initialize_with_oauth_stores(
             data_dir,
+            temporary_dir,
             credentials.clone(),
             credentials.clone(),
             credentials,
@@ -49,6 +66,7 @@ impl AppRuntime {
 
     fn initialize_with_oauth_stores(
         persistent_dir: Option<&Path>,
+        temporary_dir: Option<tempfile::TempDir>,
         drive_secrets: Arc<dyn OAuthSecretStore<GoogleDriveSecret>>,
         one_drive_secrets: Arc<dyn OAuthSecretStore<OneDriveSecret>>,
         sharepoint_secrets: Arc<dyn OAuthSecretStore<SharePointSecret>>,
@@ -62,20 +80,9 @@ impl AppRuntime {
         ));
         registry.register(local_backend_id, local_adapter);
 
-        let temporary_dir = persistent_dir.is_none().then(|| {
-            let mut builder = tempfile::Builder::new();
-            builder.prefix("iris-cache-");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                builder.permissions(std::fs::Permissions::from_mode(0o700));
-            }
-            builder
-                .tempdir()
-                .expect("failed to create private runtime cache directory")
-        });
-        let data_dir = persistent_dir.unwrap_or_else(|| temporary_dir.as_ref().unwrap().path());
-        let _ = std::fs::create_dir_all(data_dir);
+        if let Some(dir) = persistent_dir {
+            let _ = std::fs::create_dir_all(dir);
+        }
         let job_store = Arc::new(
             persistent_dir
                 .and_then(|dir| JobStore::open(&dir.join("jobs.sqlite3")).ok())
@@ -87,15 +94,6 @@ impl AppRuntime {
             Arc::clone(&event_bus),
             ConcurrencyLimits::default(),
         ));
-        let cache_dir = |name: &str| {
-            let path = data_dir.join(name);
-            let _ = std::fs::create_dir_all(&path);
-            path
-        };
-        let catalog_cache_dir = cache_dir("thumbnail-cache");
-        let open_cache_dir = cache_dir("open-cache");
-        let index_cache_dir = cache_dir("index");
-        let tile_cache_dir = cache_dir("map-tiles");
         let catalog_repository = persistent_dir
             .filter(|_| !cfg!(test))
             .and_then(|dir| CatalogRepository::open(&dir.join("catalog.sqlite3")).ok())
@@ -103,14 +101,14 @@ impl AppRuntime {
             .unwrap_or_else(|error| panic!("failed to open catalog repository: {error}"));
         let catalog = Arc::new(Mutex::new(catalog_repository));
 
-        Arc::new(Self {
+        let runtime = Arc::new(Self {
             event_bus,
             registry: Mutex::new(registry),
             backend_error_guidance: Mutex::new(Arc::new(BackendErrorGuidance::localized())),
             registered_backends: Mutex::new(Vec::new()),
             sftp_connection_generations: Mutex::new(HashMap::new()),
-            cloud_accounts_path: data_dir.join("cloud-accounts.json"),
-            cloud_accounts_lock: persistent_dir.map(|_| tokio::sync::Mutex::new(())),
+            persistent_dir: persistent_dir.map(Path::to_owned),
+            cloud_accounts_lock: tokio::sync::Mutex::new(()),
             drive_secrets,
             one_drive_secrets,
             sharepoint_secrets,
@@ -120,23 +118,24 @@ impl AppRuntime {
             active_transfers: Mutex::new(HashMap::new()),
             active_transfer_progress: Mutex::new(HashMap::new()),
             catalog,
-            catalog_cache_dir,
-            open_cache_dir,
-            index_cache_dir,
-            tile_cache_dir,
             map_tile_cache_writes: AtomicU64::new(0),
-            session_cache: Arc::new(
-                SessionCache::new()
-                    .unwrap_or_else(|error| panic!("failed to create session cache: {}", error)),
-            ),
+            session_cache: if persistent_dir.is_some() || temporary_dir.is_some() {
+                SessionCache::new().ok()
+            } else {
+                None
+            },
             cache_encryption_policy: Mutex::new(CacheEncryptionPolicy::Auto),
             thumbnail_tasks: Mutex::new(HashMap::new()),
             thumbnail_cache_writes: AtomicU64::new(0),
             known_remote_paths: Mutex::new(HashMap::new()),
             negative_path_cache: Mutex::new(NegativePathCache::default()),
             remote_transport_mappings: Mutex::new(Vec::new()),
-            _temporary_data_dir: temporary_dir,
-        })
+            temporary_dir: Mutex::new(temporary_dir),
+        });
+        for dir in runtime.cache_directories() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        runtime
     }
 
     pub fn set_remote_transport_mappings(
@@ -160,16 +159,39 @@ impl AppRuntime {
             .unwrap_or_else(|error| error.into_inner()) = policy;
     }
 
-    pub fn cache_directories(&self) -> Vec<PathBuf> {
-        vec![
-            self.catalog_cache_dir.clone(),
-            self.open_cache_dir.clone(),
-            self.index_cache_dir.clone(),
-            self.tile_cache_dir.clone(),
-        ]
+    fn cloud_accounts_path(&self) -> Option<PathBuf> {
+        self.persistent_dir
+            .as_ref()
+            .map(|dir| dir.join("cloud-accounts.json"))
     }
 
-    pub fn filter_index_cache_path(&self, root: &Path, show_hidden: bool) -> PathBuf {
+    pub(super) fn cache_dir(&self, name: &str) -> Option<PathBuf> {
+        if let Some(path) = &self.persistent_dir {
+            return Some(path.join(name));
+        }
+        self.temporary_dir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|dir| dir.path().join(name))
+    }
+
+    fn cache_storage(&self) -> impl Iterator<Item = (StorageCategory, PathBuf)> + '_ {
+        [
+            (StorageCategory::Thumbnail, "thumbnail-cache"),
+            (StorageCategory::Thumbnail, "open-cache"),
+            (StorageCategory::Index, "index"),
+            (StorageCategory::Tile, "map-tiles"),
+        ]
+        .into_iter()
+        .filter_map(|(category, name)| Some((category, self.cache_dir(name)?)))
+    }
+
+    pub fn cache_directories(&self) -> Vec<PathBuf> {
+        self.cache_storage().map(|(_, path)| path).collect()
+    }
+
+    pub fn filter_index_cache_path(&self, root: &Path, show_hidden: bool) -> Option<PathBuf> {
         let root = root.to_string_lossy();
         let hidden_mode = if show_hidden {
             "include-hidden"
@@ -177,16 +199,11 @@ impl AppRuntime {
             "hide-hidden"
         };
         let hash = short_config_hash(&["filter-index-v1", hidden_mode, &root]);
-        self.index_cache_dir.join(format!("{hash}.idx"))
+        Some(self.cache_dir("index")?.join(format!("{hash}.idx")))
     }
 
     pub fn storage_directories(&self) -> Vec<(StorageCategory, PathBuf)> {
-        let mut dirs = vec![
-            (StorageCategory::Thumbnail, self.catalog_cache_dir.clone()),
-            (StorageCategory::Thumbnail, self.open_cache_dir.clone()),
-            (StorageCategory::Index, self.index_cache_dir.clone()),
-            (StorageCategory::Tile, self.tile_cache_dir.clone()),
-        ];
+        let mut dirs: Vec<_> = self.cache_storage().collect();
         if let Some(log_dir) = crate::observability::log_dir() {
             dirs.push((StorageCategory::Log, log_dir));
         }
@@ -231,10 +248,10 @@ impl AppRuntime {
     }
 
     pub async fn restore_cloud_backends(&self) -> Vec<CloudSidebarLocation> {
-        let Some(lock) = &self.cloud_accounts_lock else {
+        if self.persistent_dir.is_none() {
             return Vec::new();
         };
-        let _accounts = lock.lock().await;
+        let _accounts = self.cloud_accounts_lock.lock().await;
         let mut configs = self.load_cloud_accounts().unwrap_or_default();
         // The catalog namespace is reserved for views derived from a saved account.
         configs.retain(|config| !cloud_account_backend_id(config).starts_with(SHARED_DRIVE_PREFIX));
@@ -965,11 +982,7 @@ impl AppRuntime {
     ) -> Result<(std::fs::File, tokio::sync::MutexGuard<'_, ()>), String> {
         // Always acquire the local lock first. Drop the OS handle first to release it;
         // never unlink the lock file, since another process may already have it open.
-        let accounts = self
-            .cloud_accounts_lock
-            .as_ref()
-            .ok_or("Cannot save cloud account changes without a per-user data directory")?
-            .blocking_lock();
+        let accounts = self.cloud_accounts_lock.blocking_lock();
         let lock_file = self
             .open_cloud_accounts_lock()
             .map_err(|error| error.to_string())?;
@@ -979,7 +992,11 @@ impl AppRuntime {
 
     fn open_cloud_accounts_lock(&self) -> std::io::Result<std::fs::File> {
         // The config itself is replaced atomically, so lock a persistent sibling file.
-        open_cloud_accounts_lock(&self.cloud_accounts_path)
+        open_cloud_accounts_lock(&self.cloud_accounts_path().ok_or_else(|| {
+            std::io::Error::other(
+                "Cannot save cloud account changes without a per-user data directory",
+            )
+        })?)
     }
 
     fn stage_cloud_account_replacement(
@@ -998,9 +1015,9 @@ impl AppRuntime {
         configs: &[CloudAccountConfig],
     ) -> Result<tempfile::NamedTempFile, String> {
         let parent = self
-            .cloud_accounts_path
-            .parent()
-            .expect("cloud accounts file has a directory");
+            .persistent_dir
+            .as_deref()
+            .ok_or("No per-user data directory")?;
         let mut pending =
             tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
         serde_json::to_writer_pretty(pending.as_file_mut(), configs)
@@ -1014,13 +1031,18 @@ impl AppRuntime {
 
     fn publish_cloud_accounts(&self, pending: tempfile::NamedTempFile) -> Result<(), String> {
         pending
-            .persist(&self.cloud_accounts_path)
+            .persist(
+                self.cloud_accounts_path()
+                    .ok_or("No per-user data directory")?,
+            )
             .map(|_| ())
             .map_err(|error| error.to_string())
     }
 
     fn load_cloud_accounts(&self) -> Result<Vec<CloudAccountConfig>, String> {
-        let path = &self.cloud_accounts_path;
+        let path = self
+            .cloud_accounts_path()
+            .ok_or("No per-user data directory")?;
         if !path.exists() {
             return Ok(Vec::new());
         }
@@ -1130,10 +1152,10 @@ mod tests {
     async fn missing_user_root_keeps_only_private_caches_on_disk() {
         let runtime = AppRuntime::initialize_at(None);
         let root = runtime
-            ._temporary_data_dir
-            .as_ref()
+            .cache_dir("index")
             .unwrap()
-            .path()
+            .parent()
+            .unwrap()
             .to_owned();
         assert!(!runtime.job_store.is_file_backed());
         assert!(runtime
@@ -1146,41 +1168,58 @@ mod tests {
         assert!(std::fs::read_dir(&root)
             .unwrap()
             .all(|entry| entry.unwrap().path().is_dir()));
-        drop(runtime);
+        let retained = runtime.clone();
+        runtime.shutdown();
+        retained.shutdown();
         assert!(!root.exists());
+        assert!(retained.cache_directories().is_empty());
+    }
+
+    #[tokio::test]
+    async fn missing_user_root_and_temp_keeps_local_browsing() {
+        let runtime = AppRuntime::initialize_storage(None, None);
+        assert!(!runtime.job_store.is_file_backed());
+        assert!(runtime.session_cache.is_none());
+        assert!(runtime.cache_directories().is_empty());
+        assert!(runtime.cloud_accounts_path().is_none());
+        assert!(runtime.mutate_cloud_accounts(|_| Ok(())).await.is_err());
+        let local = tempfile::tempdir().unwrap();
+        std::fs::write(local.path().join("photo.jpg"), []).unwrap();
+        assert!(runtime
+            .filter_index_cache_path(local.path(), false)
+            .is_none());
+        let resolved = runtime.resolve_backend(local.path());
+        let dir = runtime
+            .object_ref_for_path(local.path(), &resolved)
+            .unwrap();
+        let entries = runtime
+            .list_directory_children(&dir, &resolved)
+            .await
+            .unwrap();
+        assert_eq!(entries[0].name, "photo.jpg");
+        runtime.shutdown();
     }
 
     #[test]
     fn test_runtime_initializers_use_isolated_temporary_storage() {
         let first = AppRuntime::initialize();
         let second = AppRuntime::initialize();
-        let first_dir = first
-            ._temporary_data_dir
-            .as_ref()
-            .expect("test runtime owns its temporary data directory");
-        let second_dir = second
-            ._temporary_data_dir
-            .as_ref()
-            .expect("test runtime owns its temporary data directory");
-        assert_ne!(first_dir.path(), second_dir.path());
-        assert!(first.cloud_accounts_path.starts_with(first_dir.path()));
-        assert!(first
-            .cache_directories()
-            .iter()
-            .all(|path| path.starts_with(first_dir.path())));
-
-        let singleton = app_runtime();
-        let singleton_dir = singleton
-            ._temporary_data_dir
-            .as_ref()
-            .expect("test singleton owns its temporary data directory");
-        assert!(singleton
-            .cloud_accounts_path
-            .starts_with(singleton_dir.path()));
-        assert!(singleton
-            .cache_directories()
-            .iter()
-            .all(|path| path.starts_with(singleton_dir.path())));
+        assert_ne!(first.persistent_dir, second.persistent_dir);
+        for rt in [&first, &second, app_runtime()] {
+            let root = rt
+                .temporary_dir
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .path()
+                .to_owned();
+            assert!(rt.cloud_accounts_path().unwrap().starts_with(&root));
+            assert!(rt
+                .cache_directories()
+                .iter()
+                .all(|path| path.starts_with(&root)));
+        }
     }
 
     #[tokio::test]
@@ -1212,7 +1251,7 @@ mod tests {
             assert!(error.contains(expected));
             assert!(!error.contains("secret") && !error.contains("invalid:name"));
         }
-        assert!(!runtime.cloud_accounts_path.exists());
+        assert!(!runtime.cloud_accounts_path().unwrap().exists());
     }
 
     #[tokio::test]
@@ -1228,7 +1267,7 @@ mod tests {
         });
         let config: CloudAccountConfig = serde_json::from_value(saved.clone()).unwrap();
         seed_accounts(&runtime, &[config]);
-        let bytes = std::fs::read(&runtime.cloud_accounts_path).unwrap();
+        let bytes = std::fs::read(runtime.cloud_accounts_path().unwrap()).unwrap();
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
             serde_json::json!([saved])
@@ -2167,7 +2206,7 @@ mod tests {
 
     fn seed_accounts(runtime: &AppRuntime, configs: &[CloudAccountConfig]) {
         std::fs::write(
-            &runtime.cloud_accounts_path,
+            runtime.cloud_accounts_path().unwrap(),
             serde_json::to_vec(configs).unwrap(),
         )
         .unwrap();
@@ -2253,7 +2292,11 @@ mod tests {
             assert!(remaining
                 .iter()
                 .all(|account| cloud_account_backend_id(account) == first_id.0));
-            assert!(first.cloud_accounts_path.with_extension("lock").is_file());
+            assert!(first
+                .cloud_accounts_path()
+                .unwrap()
+                .with_extension("lock")
+                .is_file());
         }
     }
 
@@ -2300,7 +2343,7 @@ mod tests {
                 max_list_folder_json_bytes: 8 * 1024 * 1024,
             }],
         );
-        let original = std::fs::read(&runtime.cloud_accounts_path).unwrap();
+        let original = std::fs::read(runtime.cloud_accounts_path().unwrap()).unwrap();
         let saved = Arc::new(Mutex::new("OLD"));
         for (validation, write, expected) in [
             (
@@ -2365,7 +2408,7 @@ mod tests {
                     },
                 )
                 .await;
-            let bytes = std::fs::read(&runtime.cloud_accounts_path).unwrap();
+            let bytes = std::fs::read(runtime.cloud_accounts_path().unwrap()).unwrap();
             if expected.is_empty() {
                 assert_eq!(result.unwrap().name, "Updated");
                 assert_eq!(*saved.lock().unwrap(), "NEW");

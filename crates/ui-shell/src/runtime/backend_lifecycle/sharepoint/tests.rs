@@ -94,7 +94,13 @@ fn library(id: &str) -> DocumentLibrary {
 
 fn runtime_in(path: &Path, store: Arc<FakeStore>) -> Arc<AppRuntime> {
     let credentials = Arc::new(CredentialManager::new());
-    AppRuntime::initialize_with_oauth_stores(Some(path), credentials.clone(), credentials, store)
+    AppRuntime::initialize_with_oauth_stores(
+        Some(path),
+        None,
+        credentials.clone(),
+        credentials,
+        store,
+    )
 }
 
 async fn disconnect(runtime: &Arc<AppRuntime>, path: &Path) -> Result<(), String> {
@@ -155,7 +161,7 @@ fn expired_tokens() -> OAuthTokens {
 
 fn assert_unpersisted(runtime: &AppRuntime, store: &FakeStore) {
     assert_eq!(store.writes.load(Ordering::Relaxed), 0);
-    assert!(!runtime.cloud_accounts_path.exists());
+    assert!(!runtime.cloud_accounts_path().unwrap().exists());
     assert!(runtime.registered_backends.lock().unwrap().is_empty());
 }
 
@@ -312,7 +318,8 @@ async fn sharepoint_connect_restore_and_replace_use_the_saved_drive_and_only_pub
     let id = cloud_backend_id_for_root(path).unwrap();
     assert!(id.0.starts_with(SHAREPOINT_PREFIX));
     let config: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&runtime.cloud_accounts_path).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(runtime.cloud_accounts_path().unwrap()).unwrap())
+            .unwrap();
     assert_eq!(
         config,
         serde_json::json!([{
@@ -344,7 +351,7 @@ async fn sharepoint_connect_restore_and_replace_use_the_saved_drive_and_only_pub
     let mut replacement = config;
     replacement[0]["drive_id"] = serde_json::json!("b!another-library");
     std::fs::write(
-        &restored.cloud_accounts_path,
+        restored.cloud_accounts_path().unwrap(),
         serde_json::to_vec(&replacement).unwrap(),
     )
     .unwrap();
