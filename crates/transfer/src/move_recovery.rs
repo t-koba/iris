@@ -220,8 +220,9 @@ pub(crate) mod retention {
 
     impl MoveRetention {
         /// Blocking: create a new private sibling, never adopt an existing one.
-        /// Keep the setup pin live throughout, then release it yourself before
-        /// moving. Each move takes its own pin and rechecks the directory.
+        /// Keep the pin live and pass the pinned object to the retained relay.
+        /// Release it yourself afterwards, even if provisioning or admission fails.
+        /// Each move rechecks the directory against its own live source pin.
         /// The caller owns the directory's lifetime, including after a failed
         /// creation check; dropping this configuration never removes anything.
         pub fn provision(
@@ -266,11 +267,15 @@ pub(crate) mod retention {
             })
         }
 
+        pub fn matches(&self, object: &ObjectRef) -> bool {
+            let pin = &self.source.0;
+            object.key == pin.key
+                && local_move_pin(object).is_some_and(|other| Arc::ptr_eq(pin, other))
+        }
+
         pub fn take(self, verified: &ObjectRef) -> Result<Pending, Refused> {
             let pin = &self.source.0;
-            if verified.key != pin.key
-                || !local_move_pin(verified).is_some_and(|other| Arc::ptr_eq(pin, other))
-            {
+            if !self.matches(verified) {
                 return Err(Refused::Pin);
             }
             // Drain even a partial pin. A concurrent release can only deny

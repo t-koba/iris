@@ -314,7 +314,9 @@ pub use crate::move_recovery::retention::MoveRetention;
 pub struct MoveCopyOptions<'a> {
     /// Only for an immutable source and a server-side copy within the source backend.
     pub server_side: bool,
-    /// Relay only. Retention replaces disposition; failure never falls back to deletion.
+    /// Relay a live, pre-pinned LocalFS source. Retention replaces disposition;
+    /// failure never falls back to deletion. The caller must release the pin
+    /// after the attempt, including on early refusal (release is idempotent).
     #[cfg(windows)]
     pub retention: Option<MoveRetention>,
     /// Conflict policy for the destination write; defaults to no replacement.
@@ -324,6 +326,16 @@ pub struct MoveCopyOptions<'a> {
     pub user_requested_strong_verify: bool,
     pub high_risk_path: bool,
     pub retry_policy: Option<&'a RetryPolicy>,
+}
+
+impl MoveCopyOptions<'_> {
+    fn uses_pin(&self, advertised: bool) -> bool {
+        #[cfg(windows)]
+        if self.retention.is_some() {
+            return true;
+        }
+        advertised
+    }
 }
 
 /// Journal for recoverable multipart and owned local range sessions. Cancellation
@@ -770,7 +782,8 @@ pub async fn move_via_copy_with_verify_and_control(
     options: MoveCopyOptions<'_>,
 ) -> Result<TransferResult, BackendError> {
     let caps = src_backend.capabilities();
-    if !(caps.can_pin_move_source || caps.can_etag && caps.can_conditional_trash) {
+    let pinned = options.uses_pin(caps.can_pin_move_source);
+    if !(pinned || caps.can_etag && caps.can_conditional_trash) {
         return Err(BackendError::Unsupported {
             operation: "move source without conditional revision removal",
         });
@@ -782,7 +795,7 @@ pub async fn move_via_copy_with_verify_and_control(
             operation: "copy-delete move requires a distinct destination",
         });
     }
-    if caps.can_pin_move_source
+    if pinned
         && !matches!(
             options.on_conflict,
             ConflictResolution::Fail | ConflictResolution::Overwrite
@@ -810,6 +823,8 @@ async fn execute_copy_delete_move(
     progress_tx: &watch::Sender<ProgressInfo>,
     options: MoveCopyOptions<'_>,
 ) -> Result<TransferResult, BackendError> {
+    let caps = src_backend.capabilities();
+    let use_pin = options.uses_pin(caps.can_pin_move_source);
     let MoveCopyOptions {
         #[cfg(windows)]
         retention,
@@ -821,12 +836,14 @@ async fn execute_copy_delete_move(
         high_risk_path,
         retry_policy,
     } = options;
-    let caps = src_backend.capabilities();
     #[cfg(windows)]
-    if retention.is_some() && (server_side || !caps.can_pin_move_source) {
-        return Err(BackendError::Unsupported {
-            operation: "retention requires a pinned local relay",
-        });
+    if retention.is_some() {
+        if server_side {
+            return Err(BackendError::Unsupported {
+                operation: "retention requires a pinned local relay",
+            });
+        }
+        iris_backends::localfs::move_pin::require_move_source_pin(src, &src.key.backend_id)?;
     }
     if server_side
         && !(caps.can_pin_move_source
@@ -837,7 +854,7 @@ async fn execute_copy_delete_move(
             operation: "server-side move with an immutable source",
         });
     }
-    let pinned = if caps.can_pin_move_source {
+    let pinned = if use_pin {
         let capture = src_backend.pin_move_source(src);
         Some(if let Some(control) = control {
             let cancel_token = control.cancel_token();
@@ -865,6 +882,7 @@ async fn execute_copy_delete_move(
                 .await
                 .ok()
                 .and_then(Result::ok)
+                .filter(|reservation| reservation.matches(src))
                 .ok_or(BackendError::Unsupported {
                     operation: "retention preflight",
                 })?,
@@ -3729,42 +3747,42 @@ mod tests {
         let db = source_root.path().join("jobs.sqlite");
         let store = Arc::new(JobStore::open(&db).unwrap());
         let saved = source_root.path().join("saved");
-        let setup_root = if case == MovedDirectory {
-            let other = source_root.path().join("other");
+        let pinned = src_backend.inner.pin_move_source(&src).await.unwrap();
+        let other = source_root.path().join("other");
+        let setup = if case == MovedDirectory {
             fs::create_dir(&other).await.unwrap();
             fs::write(other.join("source.bin"), payload).await.unwrap();
-            other
+            let adapter = LocalFsAdapter::new(other.clone(), src_id.clone());
+            let entry = localfs_pinned_entry(&adapter, &src_id, "source.bin").await;
+            adapter.pin_move_source(&entry).await.unwrap()
         } else {
-            source_root.path().to_owned()
+            pinned.clone()
         };
-        let adapter = LocalFsAdapter::new(setup_root.clone(), src_id.clone());
-        let entry = localfs_pinned_entry(&adapter, &src_id, "source.bin").await;
-        let setup = adapter.pin_move_source(&entry).await.unwrap();
         let provision = || MoveRetention::provision(store.clone(), &setup, &src_id, "saved");
         let retention = provision().unwrap();
         assert!(provision().is_none());
         if case == InvalidDirectory {
-            fs::rename(&saved, setup_root.join("first")).await.unwrap();
+            fs::rename(&saved, source_root.path().join("first"))
+                .await
+                .unwrap();
             provision().unwrap();
         }
-        adapter.release_move_source_pin(&setup).await.unwrap();
         if case == MovedDirectory {
             use iris_backends::localfs::stable_id::get_stable_id;
-            let original = setup_root.join("saved");
+            src_backend
+                .inner
+                .release_move_source_pin(&setup)
+                .await
+                .unwrap();
+            let original = other.join("saved");
             let id = get_stable_id(&original).unwrap();
             fs::rename(original, &saved).await.unwrap();
             // Only parent binding should reject this otherwise valid sibling.
-            let probe = src_backend.inner.pin_move_source(&src).await.unwrap();
-            require_move_source_pin(&probe, &src_id)
+            require_move_source_pin(&pinned, &src_id)
                 .unwrap()
                 .with_parent(|parent| {
                     RecoverySibling::hold(parent, std::path::Path::new("saved"), &id)
                 })
-                .unwrap();
-            src_backend
-                .inner
-                .release_move_source_pin(&probe)
-                .await
                 .unwrap();
         }
         drop(store);
@@ -3783,25 +3801,65 @@ mod tests {
             display_path: "moved.bin".to_string(),
         };
         let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+        let source_backend: &dyn BackendAdapter = if case == Restore {
+            &src_backend.inner
+        } else {
+            &src_backend
+        };
+        let options = MoveCopyOptions {
+            retention: Some(retention),
+            on_conflict: if matches!(case, InvalidDirectory | MovedDirectory) {
+                ConflictResolution::Overwrite
+            } else {
+                ConflictResolution::Fail
+            },
+            control: Some(&control),
+            ..Default::default()
+        };
+        if case == Restore {
+            for (object, server_side, on_conflict) in [
+                (&src, false, ConflictResolution::Fail),
+                (&pinned, true, ConflictResolution::Fail),
+                (&pinned, false, ConflictResolution::Rename),
+            ] {
+                let refused = move_via_copy_with_verify_and_control(
+                    source_backend,
+                    object,
+                    destination_backend,
+                    &dst,
+                    &tx,
+                    MoveCopyOptions {
+                        server_side,
+                        on_conflict,
+                        ..options.clone()
+                    },
+                )
+                .await;
+                assert!(matches!(refused, Err(BackendError::Unsupported { .. })));
+                assert!(!destination.try_exists().unwrap());
+            }
+            assert!(std::fs::rename(&source, source_root.path().join("probe")).is_err());
+        }
         let result = move_via_copy_with_verify_and_control(
-            &src_backend,
-            &src,
+            source_backend,
+            &pinned,
             destination_backend,
             &dst,
             &tx,
-            MoveCopyOptions {
-                retention: Some(retention),
-                on_conflict: if matches!(case, InvalidDirectory | MovedDirectory) {
-                    ConflictResolution::Overwrite
-                } else {
-                    ConflictResolution::Fail
-                },
-                control: Some(&control),
-                ..Default::default()
-            },
+            options,
         )
         .await;
-        assert_eq!(src_backend.release_calls.load(Ordering::Relaxed), 1);
+        assert!(require_move_source_pin(&pinned, &src_id)
+            .unwrap()
+            .try_clone_file()
+            .is_err());
+        source_backend
+            .release_move_source_pin(&pinned)
+            .await
+            .unwrap();
+        if case != Restore {
+            assert_eq!(src_backend.release_calls.load(Ordering::Relaxed), 2);
+        }
         assert_eq!(src_backend.delete_calls.load(Ordering::Relaxed), 0);
         if case != Restore {
             for leaf in ["source.bin", "saved"] {
