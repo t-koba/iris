@@ -22,8 +22,8 @@ of photos, RAW images, video, and PDFs.
 - **Filters:** fuzzy name matching, type, size, date, camera and lens, GPS bounds on a map, PDF
   text, and recursive subfolder search.
 - **File operations:** copy and move (move is copy, verify, then delete the source),
-  pause/resume/cancel, resume after restart, conflict handling, undo, and redo. S3 file moves are
-  supported only on standard AWS endpoints when the source has a nonempty, non-`null`
+  pause/resume/cancel, resume after restart for jobs saved to disk, conflict handling, undo, and redo.
+  S3 file moves are supported only on standard AWS endpoints when the source has a nonempty, non-`null`
   `VersionId`; Iris verifies the destination before deleting only that source version. An earlier
   version may then become visible, and this move cannot be undone. Within the same S3 connection,
   normal copies up to 5 GB use `CopyObject`. On default AWS endpoints, larger copies use

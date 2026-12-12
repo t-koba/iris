@@ -132,9 +132,10 @@ impl JobStore {
         policy: WriterBatchPolicy,
     ) -> Result<Self, JobStoreError> {
         policy.validate()?;
+        let repository = JobStoreRepository::open(db_path)?;
         Ok(Self {
-            reader_db_path: Some(db_path.to_path_buf()),
-            writer: JobStoreWriterTask::spawn(JobStoreRepository::open(db_path)?, policy)?,
+            reader_db_path: repository.is_file_backed().then(|| db_path.to_path_buf()),
+            writer: JobStoreWriterTask::spawn(repository, policy)?,
         })
     }
 
@@ -150,6 +151,11 @@ impl JobStore {
             reader_db_path: None,
             writer: JobStoreWriterTask::spawn(JobStoreRepository::open_in_memory()?, policy)?,
         })
+    }
+
+    /// Whether SQLite opened a named database that can be reopened for recovery.
+    pub fn is_file_backed(&self) -> bool {
+        self.reader_db_path.is_some()
     }
 
     /// Wait for a durable insert; never overwrite an existing intent.
@@ -356,7 +362,7 @@ impl JobStore {
         if let Some(path) = &self.reader_db_path {
             return read(&JobStoreRepository::open(path)?);
         }
-        // A new connection would see a different in-memory database.
+        // A new connection would see a different temporary or in-memory database.
         self.writer.send_with_ack(|ack| {
             WriteCommand::Read(Box::new(move |repository| {
                 let _ = ack.send(read(repository));
@@ -912,19 +918,25 @@ mod tests {
 
     #[test]
     fn volatile_jobs_are_isolated() {
-        let store = JobStore::open_in_memory().expect("open job store");
-        let job = sample_job();
-        store.save_job(&job).expect("save job");
-        store
-            .update_task_progress(&TaskId(7), 512)
-            .expect("update progress");
-        store.flush().expect("flush writer");
+        for store in [
+            JobStore::open_in_memory().unwrap(),
+            JobStore::open(Path::new(":memory:")).unwrap(),
+            JobStore::open(Path::new("")).unwrap(),
+        ] {
+            assert!(!store.is_file_backed());
+            let job = sample_job();
+            store.save_job(&job).expect("save job");
+            store
+                .update_task_progress(&TaskId(7), 512)
+                .expect("update progress");
+            store.flush().expect("flush writer");
 
-        let loaded = store
-            .load_job(&JobId(1))
-            .expect("load job")
-            .expect("job should exist");
-        assert_eq!(loaded.tasks[0].bytes_completed, 512);
+            let loaded = store
+                .load_job(&JobId(1))
+                .expect("load job")
+                .expect("job should exist");
+            assert_eq!(loaded.tasks[0].bytes_completed, 512);
+        }
         let other = JobStore::open_in_memory().unwrap();
         assert!(other.load_all_incomplete_jobs().unwrap().is_empty());
     }

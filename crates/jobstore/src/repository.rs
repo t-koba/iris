@@ -173,8 +173,12 @@ impl JobStoreRepository {
         result
     }
 
+    pub(crate) fn is_file_backed(&self) -> bool {
+        self.conn.path().is_some_and(|path| !path.is_empty())
+    }
+
     fn require_recovery_store(&self) -> Result<(), JobStoreError> {
-        if !self.conn.path().is_some_and(|path| !path.is_empty()) {
+        if !self.is_file_backed() {
             return Err(JobStoreError::Io(std::io::Error::other(
                 "move recovery requires a persistent database",
             )));

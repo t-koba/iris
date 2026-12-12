@@ -511,8 +511,12 @@ async fn relay_copy_data(
                 .and_then(|metadata| (!metadata.is_dir).then_some(metadata.size).flatten())
         })
         .flatten();
+    // Only a reopenable journal can own a persistent stage or remote upload.
+    let resumable = options
+        .resumable
+        .filter(|context| context.job_store.is_file_backed());
     if let (Some(context), Some(part_size), Some(total_len)) = (
-        options.resumable,
+        resumable,
         dst_backend.multipart_part_size(),
         range_total_bytes,
     ) {
@@ -549,7 +553,7 @@ async fn relay_copy_data(
         let total_bytes = range_total_bytes.expect("chunked range write copy requires known size");
         let max_in_flight =
             recommended_workers_for_backend(&src.key.backend_id.0, CHUNKED_RANGE_DEFAULT_IN_FLIGHT);
-        let recorder = options.resumable.map(|context| {
+        let recorder = resumable.map(|context| {
             ChunkStateRecorder::new(
                 Arc::clone(&context.job_store),
                 context.job_id.clone(),
@@ -575,7 +579,7 @@ async fn relay_copy_data(
         .await?;
         return Ok(finish_file(progress_tx, total_bytes));
     }
-    if let Some(context) = options.resumable {
+    if let Some(context) = resumable {
         reconcile_multipart_before_stream(
             dst_backend,
             dst,
@@ -1496,6 +1500,40 @@ mod tests {
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
     }
 
+    fn volatile_context() -> ResumableTransferContext {
+        ResumableTransferContext {
+            job_store: Arc::new(JobStore::open_in_memory().unwrap()),
+            job_id: JobId(1),
+            entry_index: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn volatile_relay_streams_without_journaled_multipart() {
+        let source = MockBackend::new("source", false);
+        let payload = vec![42; CHUNKED_RANGE_MIN_BYTES as usize];
+        source.put("file", &payload);
+        let mut destination = MockBackend::new("s3-multipart:dst", false);
+        destination.range_write_supported = false;
+        let (tx, _rx) = watch::channel(ProgressInfo::single_file(0, None, false));
+        client_relay_copy(
+            &source,
+            &make_ref("source", "file"),
+            &destination,
+            &make_ref("s3-multipart:dst", "copy"),
+            &tx,
+            CopyRelayOptions {
+                resumable: Some(&volatile_context()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(destination.created_multipart_uploads(), 0);
+        assert_eq!(destination.stream_write_count(), 1);
+        assert_eq!(destination.get("copy").unwrap(), payload);
+    }
+
     #[tokio::test]
     async fn local_relay_conflicts_and_installs_across_range_threshold() {
         for total_len in [
@@ -1517,15 +1555,13 @@ mod tests {
             let original = vec![0xa5; total_len as usize + 37];
             std::fs::write(&final_path, &original).unwrap();
             let (tx, _rx) = watch::channel(ProgressInfo::single_file(0, Some(total_len), false));
-            let result = client_relay_copy(
-                &source,
-                &src,
-                &destination,
-                &dst,
-                &tx,
-                CopyRelayOptions::default(),
-            )
-            .await;
+            let context = volatile_context();
+            let options = CopyRelayOptions {
+                resumable: (total_len == CHUNKED_RANGE_MIN_BYTES).then_some(&context),
+                ..CopyRelayOptions::default()
+            };
+            let result =
+                client_relay_copy(&source, &src, &destination, &dst, &tx, options.clone()).await;
             assert!(
                 matches!(result, Err(BackendError::Conflict { .. })),
                 "{result:?}"
@@ -1533,16 +1569,9 @@ mod tests {
             assert_eq!(std::fs::read(&final_path).unwrap(), original);
             assert_eq!(std::fs::read_dir(dst_root.path()).unwrap().count(), 1);
             std::fs::remove_file(&final_path).unwrap();
-            let result = client_relay_copy(
-                &source,
-                &src,
-                &destination,
-                &dst,
-                &tx,
-                CopyRelayOptions::default(),
-            )
-            .await
-            .unwrap();
+            let result = client_relay_copy(&source, &src, &destination, &dst, &tx, options)
+                .await
+                .unwrap();
             assert_eq!(result.bytes_transferred, total_len);
             assert_eq!(std::fs::read(&final_path).unwrap(), payload);
             assert_eq!(std::fs::read_dir(dst_root.path()).unwrap().count(), 1);
