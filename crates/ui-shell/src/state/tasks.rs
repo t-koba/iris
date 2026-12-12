@@ -109,6 +109,8 @@ pub struct BatchRenameDialogState {
     pub pattern_input: String,
     pub replacement_input: String,
     pub start_input: String,
+    pub number_first: bool,
+    pub separator_input: String,
     pub padding_input: String,
     pub date_format_input: String,
     pub preview: Vec<BatchRenamePreviewItem>,

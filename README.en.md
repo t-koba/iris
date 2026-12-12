@@ -64,6 +64,15 @@ of photos, RAW images, video, and PDFs.
 - **Other:** command palette, configurable shortcuts, English/Japanese UI, and light/dark themes.
 - **Select by pattern:** Open the command palette (Ctrl+P or ⌘P), choose **Select by pattern**, type a pattern such as `IMG_????.jpg`, and press Enter. Iris matches whole names of loaded, visible items, case-sensitively. `?` matches one Unicode scalar and `*` zero or more, including line breaks. Everything else is literal. Matches replace the selection without changing the filter, sort or folder. Esc, invalid input or no matches leave the selection unchanged.
 
+### Number files in display order
+
+Select two or more files and choose **Batch Rename → Number** from the command palette.
+By default Iris appends `01`, `02`, … directly to each name before the extension.
+Enter a **Base name** to replace the original stems, or leave it blank to keep them.
+To turn `IMG_9321.jpg` into `01-IMG_9321.jpg`, check **Number first** and enter `-` as
+**Separator**. Iris uses the separator exactly as typed, including spaces. Adjust **Start**
+and **Padding** as needed and check the preview for invalid names or conflicts.
+
 ## Supported systems
 
 | OS | Release build |

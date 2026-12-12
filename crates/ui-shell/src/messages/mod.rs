@@ -382,6 +382,8 @@ pub enum Message {
     BatchRenamePatternChanged(String),
     BatchRenameReplacementChanged(String),
     BatchRenameStartChanged(String),
+    BatchRenameNumberFirstChanged(bool),
+    BatchRenameSeparatorChanged(String),
     BatchRenamePaddingChanged(String),
     BatchRenameDateFormatChanged(String),
     PerformBatchRename,

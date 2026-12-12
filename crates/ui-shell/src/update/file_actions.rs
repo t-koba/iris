@@ -76,6 +76,8 @@ fn begin_batch_rename(state: &mut AppState) {
         pattern_input: String::new(),
         replacement_input: String::new(),
         start_input: "1".to_string(),
+        number_first: false,
+        separator_input: String::new(),
         padding_input: "2".to_string(),
         date_format_input: "%Y%m%d".to_string(),
         preview: Vec::new(),
@@ -203,6 +205,8 @@ enum BatchRenameGenerator {
     NumberSequence {
         base: String,
         start: i64,
+        number_first: bool,
+        separator: String,
         padding: usize,
     },
     Replace {
@@ -228,6 +232,8 @@ impl BatchRenameGenerator {
                     &dialog.start_input,
                     "batch-rename-error-invalid-start",
                 )?,
+                number_first: dialog.number_first,
+                separator: dialog.separator_input.clone(),
                 padding: parse_batch_rename_usize(
                     &dialog.padding_input,
                     "batch-rename-error-invalid-padding",
@@ -271,11 +277,17 @@ impl BatchRenameGenerator {
                 base,
                 start,
                 padding,
+                number_first,
+                separator,
             } => {
                 let (stem, ext) = split_file_name(&item.original_name);
-                let prefix = if base.is_empty() { stem } else { base.clone() };
-                let number = start + position as i64;
-                format!("{prefix}{}{ext}", format_padded_number(number, *padding))
+                let name = if base.is_empty() { &stem } else { base };
+                let number = format_padded_number(start + position as i64, *padding);
+                if *number_first {
+                    format!("{number}{separator}{name}{ext}")
+                } else {
+                    format!("{name}{separator}{number}{ext}")
+                }
             }
             Self::Replace { find, replacement } => item.original_name.replace(find, replacement),
             Self::Regex { regex, replacement } => regex
@@ -584,6 +596,12 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             update_batch_rename_dialog(state, |dialog| {
                 dialog.start_input = value;
             });
+        }
+        Message::BatchRenameNumberFirstChanged(value) => {
+            update_batch_rename_dialog(state, |dialog| dialog.number_first = value);
+        }
+        Message::BatchRenameSeparatorChanged(value) => {
+            update_batch_rename_dialog(state, |dialog| dialog.separator_input = value);
         }
         Message::BatchRenamePaddingChanged(value) => {
             update_batch_rename_dialog(state, |dialog| {
@@ -1294,6 +1312,8 @@ mod tests {
             pattern_input: String::new(),
             replacement_input: String::new(),
             start_input: "1".to_string(),
+            number_first: false,
+            separator_input: String::new(),
             padding_input: "2".to_string(),
             date_format_input: "%Y%m%d".to_string(),
             preview: Vec::new(),
@@ -1416,6 +1436,40 @@ mod tests {
             operations[0].renamed_path,
             PathBuf::from("/tmp/Photo 007.txt")
         );
+    }
+
+    #[test]
+    fn batch_rename_numbers_follow_item_order_and_use_literal_separator() {
+        let mut dialog = dialog_with_items(vec![
+            batch_item("/tmp/IMG_9321.jpg", "IMG_9321.jpg"),
+            batch_item("/tmp/A.png", "A.png"),
+        ]);
+        refresh_batch_rename_preview(&mut dialog);
+        assert_eq!(dialog.preview[0].new_name, "IMG_932101.jpg");
+
+        dialog.number_first = true;
+        dialog.separator_input = "-".into();
+        refresh_batch_rename_preview(&mut dialog);
+        assert!(dialog.can_apply());
+        assert_eq!(dialog.preview[0].new_name, "01-IMG_9321.jpg");
+        assert_eq!(dialog.preview[1].new_name, "02-A.png");
+
+        dialog.replacement_input = "Trip".into();
+        dialog.separator_input = " $1 ".into();
+        refresh_batch_rename_preview(&mut dialog);
+        assert_eq!(dialog.preview[0].new_name, "01 $1 Trip.jpg");
+        dialog.number_first = false;
+        refresh_batch_rename_preview(&mut dialog);
+        assert_eq!(dialog.preview[1].new_name, "Trip $1 02.png");
+    }
+
+    #[test]
+    fn batch_rename_blocks_unsafe_separator() {
+        let mut dialog = dialog_with_items(vec![batch_item("/tmp/a.txt", "a.txt")]);
+        dialog.separator_input = "/".into();
+        refresh_batch_rename_preview(&mut dialog);
+        assert!(dialog.preview[0].blocking);
+        assert!(!dialog.can_apply());
     }
 
     #[test]

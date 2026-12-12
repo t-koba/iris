@@ -259,36 +259,55 @@ pub fn view_batch_rename_dialog(dialog: &BatchRenameDialogState) -> Element<'_, 
         .into()
 }
 
+fn number_field<'a>(
+    label: &str,
+    value: &'a str,
+    changed: fn(String) -> Message,
+) -> Element<'a, Message> {
+    column![
+        text(tr(label)).size(12),
+        text_input("", value).on_input(changed).padding(8).size(12),
+    ]
+    .spacing(4)
+    .width(Length::Fill)
+    .into()
+}
+
 fn view_batch_rename_inputs(dialog: &BatchRenameDialogState) -> Element<'_, Message> {
     match dialog.mode {
         BatchRenameMode::NumberSequence => column![
             text(tr("batch-rename-base-label")).size(12),
-            text_input(
-                &tr("batch-rename-base-placeholder"),
-                &dialog.replacement_input
-            )
-            .on_input(Message::BatchRenameReplacementChanged)
-            .padding(8)
-            .size(12),
             row![
-                column![
-                    text(tr("batch-rename-start-label")).size(12),
-                    text_input("", &dialog.start_input)
-                        .on_input(Message::BatchRenameStartChanged)
-                        .padding(8)
-                        .size(12),
-                ]
-                .spacing(4)
-                .width(Length::Fill),
-                column![
-                    text(tr("batch-rename-padding-label")).size(12),
-                    text_input("", &dialog.padding_input)
-                        .on_input(Message::BatchRenamePaddingChanged)
-                        .padding(8)
-                        .size(12),
-                ]
-                .spacing(4)
-                .width(Length::Fill),
+                text_input(
+                    &tr("batch-rename-base-placeholder"),
+                    &dialog.replacement_input
+                )
+                .on_input(Message::BatchRenameReplacementChanged)
+                .padding(8)
+                .size(12),
+                checkbox(dialog.number_first)
+                    .label(tr("batch-rename-number-first"))
+                    .on_toggle(Message::BatchRenameNumberFirstChanged)
+                    .text_size(12),
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center),
+            row![
+                number_field(
+                    "batch-rename-start-label",
+                    &dialog.start_input,
+                    Message::BatchRenameStartChanged
+                ),
+                number_field(
+                    "batch-rename-padding-label",
+                    &dialog.padding_input,
+                    Message::BatchRenamePaddingChanged
+                ),
+                number_field(
+                    "batch-rename-separator-label",
+                    &dialog.separator_input,
+                    Message::BatchRenameSeparatorChanged
+                ),
             ]
             .spacing(8),
         ]

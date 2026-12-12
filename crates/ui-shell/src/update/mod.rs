@@ -345,6 +345,8 @@ fn dispatch(state: &mut AppState, message: Message) -> Task<Message> {
         | Message::BatchRenamePatternChanged(..)
         | Message::BatchRenameReplacementChanged(..)
         | Message::BatchRenameStartChanged(..)
+        | Message::BatchRenameNumberFirstChanged(..)
+        | Message::BatchRenameSeparatorChanged(..)
         | Message::BatchRenamePaddingChanged(..)
         | Message::BatchRenameDateFormatChanged(..)
         | Message::PerformBatchRename
