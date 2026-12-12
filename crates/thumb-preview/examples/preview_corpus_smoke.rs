@@ -515,6 +515,83 @@ mod faults {
     }
 }
 
+fn correctness_fixture(
+    filename: &str,
+    pin: &(String, u64),
+    thumb: &ThumbnailResult,
+) -> serde_json::Value {
+    serde_json::json!({
+        "filename": filename, "sha256": pin.0, "size_bytes": pin.1,
+        "output": {"width": thumb.width, "height": thumb.height, "format": "jpeg",
+                   "source": format!("{:?}", thumb.source)},
+    })
+}
+
+fn check_hevc(hevc: &Path) -> ThumbnailResult {
+    let start = Instant::now();
+    let hevc_thumb = check(
+        "H.265/HEVC MP4",
+        video::extract_video_thumbnail(hevc, MAX_DIMENSION),
+        start,
+        false, // First-frame uniformity of this clip is not established; check decode and dimensions.
+    );
+    assert_eq!((hevc_thumb.width, hevc_thumb.height), (256, 144));
+    assert_eq!(hevc_thumb.source, ThumbnailSource::PartialDecode);
+    hevc_thumb
+}
+
+fn measure_hevc(
+    hevc: &Path,
+    hevc_pin: &(String, u64),
+    hevc_thumb: &ThumbnailResult,
+    identity: &serde_json::Value,
+    config: LatencyConfig,
+) -> Result<serde_json::Value, Box<dyn Error>> {
+    #[cfg(target_os = "linux")]
+    let before = faults::ENABLED.then(faults::read).transpose()?;
+    let hevc_report = latency_report(
+        &MeasurementSpec {
+            operation: "video::extract_hevc_thumbnail",
+            filename: "hevc.mp4",
+            fixture_digest: &hevc_pin.0,
+            fixture_size: hevc_pin.1,
+            output: hevc_thumb,
+            identity,
+            uses_ffmpeg: true,
+            expected_pixels: None,
+        },
+        config,
+        || video::extract_video_thumbnail(hevc, MAX_DIMENSION),
+    )?;
+    #[cfg(target_os = "linux")]
+    if let Some((minor, major)) = before {
+        let (end_minor, end_major) = faults::read()?;
+        let minor = end_minor.checked_sub(minor).ok_or("minflt decreased")?;
+        let major = end_major.checked_sub(major).ok_or("majflt decreased")?;
+        println!("PREVIEW_HEVC_FAULTS {minor} {major}");
+    }
+    Ok(hevc_report)
+}
+
+#[cfg(target_os = "linux")]
+fn isolated_hevc(dir: &Path, config: LatencyConfig) -> Result<(), Box<dyn Error>> {
+    let pin = verify_pinned_fixture(dir, "hevc.mp4")?;
+    let path = dir.join("hevc.mp4");
+    let thumb = check_hevc(&path);
+    let identity = runtime_identity()?;
+    println!(
+        "PREVIEW_CORRECTNESS {}",
+        serde_json::json!({
+            "record": "iris.preview_correctness.v1", "passed": true,
+            "fixtures": [correctness_fixture("hevc.mp4", &pin, &thumb)], "identity": identity,
+            "scope": "Isolated HEVC decoder path and dimensions",
+        })
+    );
+    let report = measure_hevc(&path, &pin, &thumb, &identity, config)?;
+    println!("PREVIEW_LATENCY {}", serde_json::to_string(&report)?);
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let dir = std::env::args_os()
         .nth(1)
@@ -522,6 +599,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     let dir = Path::new(&dir);
     let config = latency_config()?;
     assert!(video::supports_video_thumbnails());
+    #[cfg(target_os = "linux")]
+    if faults::ENABLED
+        && std::env::args_os()
+            .nth(2)
+            .is_some_and(|arg| arg == "--isolated-hevc")
+    {
+        return isolated_hevc(dir, config);
+    }
     assert!(pdf::supports_pdf_thumbnails());
     // CR3 alone is also supported by raw-core; check full RAW feature availability explicitly.
     assert!(raw::supports_raw_extension("raf") && raw::supports_raw_extension("x3f"));
@@ -594,15 +679,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert_eq!(video_thumb.source, ThumbnailSource::PartialDecode);
 
     let hevc = dir.join("hevc.mp4");
-    let start = Instant::now();
-    let hevc_thumb = check(
-        "H.265/HEVC MP4",
-        video::extract_video_thumbnail(&hevc, MAX_DIMENSION),
-        start,
-        false, // First-frame uniformity of this clip is not established; check decode and dimensions.
-    );
-    assert_eq!((hevc_thumb.width, hevc_thumb.height), (256, 144));
-    assert_eq!(hevc_thumb.source, ThumbnailSource::PartialDecode);
+    let hevc_thumb = check_hevc(&hevc);
 
     let path = dir.join("one-page.pdf");
     assert_eq!(pdf::pdf_page_count(&path), Some(1));
@@ -632,11 +709,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .zip(&pins)
         .zip(outputs)
         .map(|((filename, pin), thumb)| {
-            let mut fixture = serde_json::json!({
-                "filename": filename, "sha256": pin.0, "size_bytes": pin.1,
-                "output": {"width": thumb.width, "height": thumb.height, "format": "jpeg",
-                           "source": format!("{:?}", thumb.source)},
-            });
+            let mut fixture = correctness_fixture(filename, pin, thumb);
             if *filename == "one-page.pdf" {
                 fixture["output"]["decoded_rgb_sha256"] =
                     digest_hex(&Sha256::digest(pdf_pixels.as_raw())).into();
@@ -708,34 +781,25 @@ fn main() -> Result<(), Box<dyn Error>> {
         config,
         || pdf::extract_pdf_thumbnail(&path, MAX_DIMENSION),
     )?;
-    #[cfg(target_os = "linux")]
-    let before = faults::ENABLED.then(faults::read).transpose()?;
-    let hevc_report = latency_report(
-        &MeasurementSpec {
-            operation: "video::extract_hevc_thumbnail",
-            filename: "hevc.mp4",
-            fixture_digest: &hevc_pin.0,
-            fixture_size: hevc_pin.1,
-            output: &hevc_thumb,
-            identity: &identity,
-            uses_ffmpeg: true,
-            expected_pixels: None,
-        },
-        config,
-        || video::extract_video_thumbnail(&hevc, MAX_DIMENSION),
-    )?;
-    #[cfg(target_os = "linux")]
-    if let Some((minor, major)) = before {
-        let (end_minor, end_major) = faults::read()?;
-        let minor = end_minor.checked_sub(minor).ok_or("minflt decreased")?;
-        let major = end_major.checked_sub(major).ok_or("majflt decreased")?;
-        println!("PREVIEW_HEVC_FAULTS {minor} {major}");
-    }
+    let hevc_report = measure_hevc(&hevc, hevc_pin, &hevc_thumb, &identity, config)?;
     println!("PREVIEW_LATENCY {}", serde_json::to_string(&jpeg_report)?);
     println!("PREVIEW_LATENCY {}", serde_json::to_string(&cr3_report)?);
     println!("PREVIEW_LATENCY {}", serde_json::to_string(&video_report)?);
     println!("PREVIEW_LATENCY {}", serde_json::to_string(&pdf_report)?);
     println!("PREVIEW_LATENCY {}", serde_json::to_string(&hevc_report)?);
+    #[cfg(target_os = "linux")]
+    if faults::ENABLED {
+        // Re-exec this exact binary with the same environment but no corpus history.
+        println!("PREVIEW_ISOLATED_HEVC");
+        if !Command::new("/proc/self/exe")
+            .arg(dir)
+            .arg("--isolated-hevc")
+            .status()?
+            .success()
+        {
+            return Err("isolated HEVC control failed".into());
+        }
+    }
     println!("Corpus correctness smoke passed; latency reports are bounded diagnostics, not parity evidence.");
     Ok(())
 }

@@ -155,6 +155,43 @@ class ParitySourceCompareTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 parse(bad)
 
+    def test_isolated_hevc_matches_its_corpus_block_but_pools_separately(self):
+        block = section(filename='hevc.mp4', samples_ns=[1, 3, 2])
+        digest, size = m.pinned_corpus_fixtures()['hevc.mp4']
+        pin = dict(filename='hevc.mp4', sha256=digest, size_bytes=size)
+        out = dict(width=256, height=144, format='jpeg', source='PartialDecode')
+        block['correctness']['fixtures'] = [dict(pin, output=out)]
+        block['timings'][0].update(operation=m.HEVC_OPERATION, input=pin,
+                                   uses_ffmpeg=True, output=dict(out, bytes=123))
+        corpus = text(block) + ''.join(
+            'PREVIEW_LATENCY ' + json.dumps(timing(op)) + '\n'
+            for op in m.PREVIEW_OPERATIONS - {m.HEVC_OPERATION}) + 'PREVIEW_HEVC_FAULTS 3363 0\n'
+        marker = 'PREVIEW_ISOLATED_HEVC\n'
+        control = marker + text(block) + 'PREVIEW_HEVC_FAULTS 0 0\n'
+        sides = dict(baseline=None, candidate=None)
+        shas = dict.fromkeys(sides, identity()['source_revision'])
+
+        def measure(extra, number=1):
+            with mock.patch.object(m, 'run', side_effect=[(corpus + extra, ''),
+                                                         (text(section()), '')] * 2):
+                return m.measure_round(number, m.ROUND_ORDER[number - 1], sides, shas,
+                                       sides, 'corpus', 'fixture', 2, 3, probe=True)
+
+        rounds = [measure(control, n) for n in range(1, m.ROUNDS + 1)]
+        for side in sides:
+            self.assertNotIn('isolated_hevc', rounds[0][side]['corpus'])
+            self.assertEqual(rounds[0][side]['corpus']['hevc_page_faults']['minor'], 3363)
+            pooled = m.pool_round_sections(rounds, side, 'isolated_hevc', {m.HEVC_OPERATION}, side)
+            self.assertEqual(pooled['hevc_page_faults'], [dict(minor=0, major=0)] * m.ROUNDS)
+            self.assertEqual(pooled['timings'][0]['timing']['round_medians_ns'], [2] * m.ROUNDS)
+        for bad in ('', marker + control, marker + text(block),
+                    control.replace(m.HEVC_OPERATION, m.J2K_OPERATION),
+                    control.replace('"cpu"', '"other"'), control.replace(digest, '0' * 64),
+                    control.replace('123}', '124}'), control.replace('"passed": true', '"passed": false'),
+                    control.replace('"warmup_iterations": 2', '"warmup_iterations": 1')):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                measure(bad)
+
     def test_fault_opt_in_does_not_leak_to_official_or_j2k(self):
         sides = dict(baseline=None, candidate=None)
         for probe in (False, True):
