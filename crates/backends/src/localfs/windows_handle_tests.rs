@@ -2403,6 +2403,13 @@ fn destination_reservation_holds_only_physical_ancestry_until_drop() {
         held.physical_path().as_os_str(),
         Path::new(&physical).join("new.txt").as_os_str()
     );
+    let (_, dst) = held.relay_target();
+    assert_eq!(dst.display_path, "new.txt");
+    assert_eq!(dst.key.backend_id, BackendId("destination".into()));
+    assert_eq!(
+        dst.key.stable_id.0,
+        iris_platform_integration::staging::encode_path(held.physical_path())
+    );
     assert!(fs::read_dir(&parent).unwrap().next().is_none());
     for dir in [&ancestor, &root, &parent] {
         assert_mutation_denied(

@@ -3714,7 +3714,15 @@ mod tests {
         fs::write(&source, payload)
             .await
             .expect("write synthetic source");
-        let destination = destination_root.path().join("moved.bin");
+        let parent = destination_root.path().join("parent");
+        fs::create_dir(&parent).await.unwrap();
+        let destination = parent.join("moved.bin");
+        let dst_id = BackendId("local-pin-dst".to_string());
+        let held = LocalFsAdapter::new(destination_root.path().to_path_buf(), dst_id)
+            .reserve_move_destination(std::path::Path::new("parent/moved.bin"))
+            .unwrap();
+        assert!(!destination.try_exists().unwrap());
+        // A competing creator can still win the leaf after the parent is held.
         let expected: &[u8] = if case == Mismatch {
             b"qinned windows source stays"
         } else if matches!(case, Conflict | InvalidDirectory | MovedDirectory) {
@@ -3727,21 +3735,25 @@ mod tests {
             payload
         };
         let src_id = BackendId("local-pin-src".to_string());
-        let dst_id = BackendId("local-pin-dst".to_string());
         let mut src_backend = LocalFsPinMoveAdapter::new(LocalFsAdapter::new(
             source_root.path().to_path_buf(),
             src_id.clone(),
         ));
         assert!(!src_backend.inner.capabilities().can_pin_move_source);
         assert!(!src_backend.inner.capabilities().can_conditional_trash);
-        let dst_backend =
-            LocalFsAdapter::new(destination_root.path().to_path_buf(), dst_id.clone());
-        let mut wrapped = LocalFsPinMoveAdapter::new(dst_backend);
+        let (real, dst) = held.relay_target();
+        let mut wrapped;
         let destination_backend: &dyn BackendAdapter = if case == Mismatch {
-            wrapped.corrupt_after_write = Some(destination.clone());
+            // The fault adapter must own its inner backend, not borrow it.
+            let path = held.physical_path();
+            wrapped = LocalFsPinMoveAdapter::new(LocalFsAdapter::new(
+                path.parent().unwrap().to_owned(),
+                dst.key.backend_id.clone(),
+            ));
+            wrapped.corrupt_after_write = Some(path.to_owned());
             &wrapped
         } else {
-            &wrapped.inner
+            real
         };
         let src = localfs_pinned_entry(&src_backend.inner, &src_id, "source.bin").await;
         let db = source_root.path().join("jobs.sqlite");
@@ -3790,16 +3802,6 @@ mod tests {
         if case == Cancel {
             src_backend.cancel_before_handoff = Some(control.clone());
         }
-        let dst = ObjectRef {
-            context: None,
-            local_path_is_lossy: false,
-            key: ObjectKey {
-                backend_id: dst_id.clone(),
-                stable_id: StableId("moved.bin".to_string()),
-            },
-            parent_stable_id: None,
-            display_path: "moved.bin".to_string(),
-        };
         let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
         let source_backend: &dyn BackendAdapter = if case == Restore {
             &src_backend.inner
@@ -3826,7 +3828,7 @@ mod tests {
                     source_backend,
                     object,
                     destination_backend,
-                    &dst,
+                    dst,
                     &tx,
                     MoveCopyOptions {
                         server_side,
@@ -3840,15 +3842,21 @@ mod tests {
             }
             assert!(std::fs::rename(&source, source_root.path().join("probe")).is_err());
         }
+        let probe = destination_root.path().join("renamed");
+        assert!(std::fs::rename(&parent, &probe).is_err());
         let result = move_via_copy_with_verify_and_control(
             source_backend,
             &pinned,
             destination_backend,
-            &dst,
+            dst,
             &tx,
             options,
         )
         .await;
+        assert!(std::fs::rename(&parent, &probe).is_err());
+        drop(held);
+        std::fs::rename(&parent, &probe).expect("dropping reservation releases destination parent");
+        std::fs::rename(probe, &parent).unwrap();
         assert!(require_move_source_pin(&pinned, &src_id)
             .unwrap()
             .try_clone_file()
@@ -3917,7 +3925,7 @@ mod tests {
             .is_none());
         assert_eq!(fs::read(&source).await.unwrap(), payload);
         assert_eq!(fs::read(&destination).await.unwrap(), expected);
-        let mut entries = fs::read_dir(destination_root.path()).await.unwrap();
+        let mut entries = fs::read_dir(&parent).await.unwrap();
         assert_eq!(
             entries.next_entry().await.unwrap().unwrap().path(),
             destination

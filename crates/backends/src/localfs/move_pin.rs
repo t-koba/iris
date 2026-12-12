@@ -747,6 +747,8 @@ pub struct RecoveryFileProof {
 #[cfg(windows)]
 pub mod windows {
     use super::*;
+    use crate::localfs::adapter::LocalFsAdapter;
+    use iris_core_domain::types::object::BackendId;
     use std::mem::size_of;
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::{AsHandle, AsRawHandle};
@@ -1502,9 +1504,17 @@ pub mod windows {
         _chain: Vec<File>,
         _ancestors: Vec<File>,
         path: PathBuf,
+        adapter: LocalFsAdapter,
+        leaf: ObjectRef,
     }
 
     impl MoveDestinationReservation {
+        /// Borrow the GUID-rooted adapter and its exact entry for a no-replace relay.
+        /// Keep this reservation alive through verification; the leaf is not locked.
+        pub fn relay_target(&self) -> (&LocalFsAdapter, &ObjectRef) {
+            (&self.adapter, &self.leaf)
+        }
+
         pub fn physical_path(&self) -> &Path {
             &self.path
         }
@@ -1514,6 +1524,7 @@ pub mod windows {
         root: &Path,
         relative: &Path,
         expected_root: &StableId,
+        backend_id: &BackendId,
     ) -> Result<MoveDestinationReservation, BackendError> {
         let leaf = relative
             .file_name()
@@ -1532,8 +1543,13 @@ pub mod windows {
             Some(expected_root),
             None,
         )?;
-        let path = Path::new(&held.prev_dir_final).join(leaf);
+        let parent = PathBuf::from(held.prev_dir_final);
+        let path = parent.join(leaf);
+        let adapter = LocalFsAdapter::new(parent, backend_id.clone());
+        let leaf = adapter.make_object_ref(&path, None)?;
         Ok(MoveDestinationReservation {
+            adapter,
+            leaf,
             _chain: held.chain,
             _ancestors: held.ancestors,
             path,
