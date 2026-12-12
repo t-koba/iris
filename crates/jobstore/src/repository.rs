@@ -1017,7 +1017,7 @@ fn str_to_chunk_state(s: &str) -> PersistedChunkState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn make_test_job() -> PersistedJob {
@@ -1064,7 +1064,7 @@ mod tests {
         }
     }
 
-    fn recovery(root: &Path, id: &str) -> MoveRecovery {
+    pub(crate) fn recovery(root: &Path, id: &str) -> MoveRecovery {
         use iris_platform_integration::staging::encode_path;
         #[cfg(unix)]
         let name = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"original-\xff");

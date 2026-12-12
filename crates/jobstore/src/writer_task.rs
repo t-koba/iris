@@ -1,5 +1,5 @@
 use crate::repository::{
-    JobStoreError, JobStoreRepository, PersistedChunkStateRow, PersistedJob,
+    JobStoreError, JobStoreRepository, MoveRecovery, PersistedChunkStateRow, PersistedJob,
     PersistedMultipartUpload, PersistedRangeSession,
 };
 use iris_core_domain::types::transfer::{JobId, JobState, TaskId, TaskState};
@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tracing::warn;
 
 const WRITE_CHANNEL_CAPACITY: usize = 1024;
@@ -49,6 +49,15 @@ impl WriterBatchPolicy {
 }
 
 enum WriteCommand {
+    Read(Box<dyn FnOnce(&JobStoreRepository) + Send>),
+    InsertMoveRecovery {
+        intent: MoveRecovery,
+        ack: mpsc::Sender<Result<(), JobStoreError>>,
+    },
+    RemoveMoveRecovery {
+        intent: MoveRecovery,
+        ack: mpsc::Sender<Result<(), JobStoreError>>,
+    },
     SaveJob {
         job: PersistedJob,
         ack: mpsc::Sender<Result<(), JobStoreError>>,
@@ -107,7 +116,7 @@ enum WriteCommand {
 }
 
 pub struct JobStore {
-    reader_db_path: std::path::PathBuf,
+    reader_db_path: Option<std::path::PathBuf>,
     writer: JobStoreWriterTask,
 }
 
@@ -124,25 +133,51 @@ impl JobStore {
     ) -> Result<Self, JobStoreError> {
         policy.validate()?;
         Ok(Self {
-            reader_db_path: db_path.to_path_buf(),
-            writer: JobStoreWriterTask::open(db_path, policy)?,
+            reader_db_path: Some(db_path.to_path_buf()),
+            writer: JobStoreWriterTask::spawn(JobStoreRepository::open(db_path)?, policy)?,
         })
     }
 
+    /// Isolated, volatile store. Move recovery requires a persistent database.
     pub fn open_in_memory() -> Result<Self, JobStoreError> {
         Self::open_in_memory_with_policy(WriterBatchPolicy::default())
     }
 
     /// Like `open_in_memory`, with the policy validation of `open_with_policy`.
     pub fn open_in_memory_with_policy(policy: WriterBatchPolicy) -> Result<Self, JobStoreError> {
-        let unique = std::env::temp_dir().join(format!(
-            "iris-jobstore-{}.sqlite3",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        Self::open_with_policy(&unique, policy)
+        policy.validate()?;
+        Ok(Self {
+            reader_db_path: None,
+            writer: JobStoreWriterTask::spawn(JobStoreRepository::open_in_memory()?, policy)?,
+        })
+    }
+
+    /// Wait for a durable insert; never overwrite an existing intent.
+    pub fn insert_move_recovery(&self, intent: &MoveRecovery) -> Result<(), JobStoreError> {
+        self.writer
+            .send_with_ack(|ack| WriteCommand::InsertMoveRecovery {
+                intent: intent.clone(),
+                ack,
+            })
+    }
+
+    /// Wait for durable removal of the exact resolved intent.
+    pub fn remove_move_recovery(&self, intent: &MoveRecovery) -> Result<(), JobStoreError> {
+        self.writer
+            .send_with_ack(|ack| WriteCommand::RemoveMoveRecovery {
+                intent: intent.clone(),
+                ack,
+            })
+    }
+
+    /// Read at most `limit` intents strictly after `after`, starting with `None`.
+    pub fn move_recoveries(
+        &self,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<MoveRecovery>, JobStoreError> {
+        let after = after.map(str::to_owned);
+        self.with_reader(move |reader| reader.move_recoveries(after.as_deref(), limit))
     }
 
     pub fn save_job(&self, job: &PersistedJob) -> Result<(), JobStoreError> {
@@ -150,7 +185,8 @@ impl JobStore {
     }
 
     pub fn load_job(&self, job_id: &JobId) -> Result<Option<PersistedJob>, JobStoreError> {
-        self.with_reader(|reader| reader.load_job(job_id))
+        let job_id = job_id.clone();
+        self.with_reader(move |reader| reader.load_job(&job_id))
     }
 
     pub fn load_all_incomplete_jobs(&self) -> Result<Vec<PersistedJob>, JobStoreError> {
@@ -212,7 +248,8 @@ impl JobStore {
         &self,
         job_id: &JobId,
     ) -> Result<Vec<PersistedChunkStateRow>, JobStoreError> {
-        self.with_reader(|reader| reader.load_chunk_states(job_id))
+        let job_id = job_id.clone();
+        self.with_reader(move |reader| reader.load_chunk_states(&job_id))
     }
 
     pub fn save_range_session(&self, session: &PersistedRangeSession) -> Result<(), JobStoreError> {
@@ -256,7 +293,8 @@ impl JobStore {
         job_id: &JobId,
         entry_index: u64,
     ) -> Result<Option<PersistedRangeSession>, JobStoreError> {
-        self.with_reader(|reader| reader.load_range_session(job_id, entry_index))
+        let job_id = job_id.clone();
+        self.with_reader(move |reader| reader.load_range_session(&job_id, entry_index))
     }
 
     pub fn remove_range_session(
@@ -298,7 +336,8 @@ impl JobStore {
         job_id: &JobId,
         entry_index: u64,
     ) -> Result<Option<PersistedMultipartUpload>, JobStoreError> {
-        self.with_reader(|reader| reader.load_multipart_upload(job_id, entry_index))
+        let job_id = job_id.clone();
+        self.with_reader(move |reader| reader.load_multipart_upload(&job_id, entry_index))
     }
 
     pub fn remove_multipart_upload(
@@ -310,12 +349,19 @@ impl JobStore {
             .remove_multipart_upload(job_id.clone(), entry_index)
     }
 
-    fn with_reader<T>(
+    fn with_reader<T: Send + 'static>(
         &self,
-        read: impl FnOnce(&JobStoreRepository) -> Result<T, JobStoreError>,
+        read: impl FnOnce(&JobStoreRepository) -> Result<T, JobStoreError> + Send + 'static,
     ) -> Result<T, JobStoreError> {
-        let reader = JobStoreRepository::open(&self.reader_db_path)?;
-        read(&reader)
+        if let Some(path) = &self.reader_db_path {
+            return read(&JobStoreRepository::open(path)?);
+        }
+        // A new connection would see a different in-memory database.
+        self.writer.send_with_ack(|ack| {
+            WriteCommand::Read(Box::new(move |repository| {
+                let _ = ack.send(read(repository));
+            }))
+        })
     }
 }
 
@@ -325,10 +371,6 @@ struct JobStoreWriterTask {
 }
 
 impl JobStoreWriterTask {
-    fn open(db_path: &Path, policy: WriterBatchPolicy) -> Result<Self, JobStoreError> {
-        Self::spawn(JobStoreRepository::open(db_path)?, policy)
-    }
-
     fn spawn(
         repository: JobStoreRepository,
         policy: WriterBatchPolicy,
@@ -345,11 +387,7 @@ impl JobStoreWriterTask {
     }
 
     fn save_job(&self, job: PersistedJob) -> Result<(), JobStoreError> {
-        let (ack_tx, ack_rx) = mpsc::channel();
-        self.send(WriteCommand::SaveJob { job, ack: ack_tx })?;
-        ack_rx
-            .recv_timeout(Duration::from_secs(5))
-            .map_err(writer_channel_error)?
+        self.send_with_ack(|ack| WriteCommand::SaveJob { job, ack })
     }
 
     fn update_task_progress(
@@ -412,21 +450,17 @@ impl JobStoreWriterTask {
     }
 
     fn flush(&self) -> Result<(), JobStoreError> {
-        let (ack_tx, ack_rx) = mpsc::channel();
-        self.send(WriteCommand::Flush { ack: ack_tx })?;
-        ack_rx
-            .recv_timeout(Duration::from_secs(5))
-            .map_err(writer_channel_error)?
+        self.send_with_ack(|ack| WriteCommand::Flush { ack })
     }
 
     fn send(&self, command: WriteCommand) -> Result<(), JobStoreError> {
         self.tx.send(command).map_err(writer_channel_error)
     }
 
-    fn send_with_ack(
+    fn send_with_ack<T>(
         &self,
-        command: impl FnOnce(mpsc::Sender<Result<(), JobStoreError>>) -> WriteCommand,
-    ) -> Result<(), JobStoreError> {
+        command: impl FnOnce(mpsc::Sender<Result<T, JobStoreError>>) -> WriteCommand,
+    ) -> Result<T, JobStoreError> {
         let (ack_tx, ack_rx) = mpsc::channel();
         self.send(command(ack_tx))?;
         ack_rx
@@ -507,6 +541,12 @@ fn writer_loop(
                         skipped[previous] = true;
                     }
                 }
+                // Later updates must not hide earlier ones from a queued read.
+                WriteCommand::Read(_) => {
+                    latest_task_progress.clear();
+                    latest_job_state.clear();
+                    latest_chunk_state.clear();
+                }
                 _ => {}
             }
         }
@@ -531,11 +571,18 @@ fn apply_command(
     command: WriteCommand,
 ) -> Result<(), JobStoreError> {
     match command {
+        WriteCommand::Read(read) => {
+            read(repository);
+            Ok(())
+        }
+        WriteCommand::InsertMoveRecovery { intent, ack } => {
+            send_repository_result(ack, repository.insert_move_recovery(&intent))
+        }
+        WriteCommand::RemoveMoveRecovery { intent, ack } => {
+            send_repository_result(ack, repository.remove_move_recovery(&intent))
+        }
         WriteCommand::SaveJob { job, ack } => {
-            let result = repository.save_job(&job);
-            let send_result = result.as_ref().map(|_| ()).map_err(writer_result_clone);
-            let _ = ack.send(send_result);
-            result
+            send_repository_result(ack, repository.save_job(&job))
         }
         WriteCommand::UpdateTaskProgress {
             task_id,
@@ -795,7 +842,40 @@ mod tests {
     }
 
     #[test]
-    fn writer_task_persists_job_and_progress() {
+    fn volatile_store_refuses_move_recovery() {
+        let store = JobStore::open_in_memory().unwrap();
+        let intent = crate::repository::tests::recovery(&std::env::temp_dir(), "a");
+        assert!(store.insert_move_recovery(&intent).is_err());
+        assert!(store.move_recoveries(None, 1).is_err());
+        assert!(store.remove_move_recovery(&intent).is_err());
+    }
+
+    #[test]
+    fn recovery_acknowledges_durable_exact_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("jobs.sqlite3");
+        let intent = crate::repository::tests::recovery(root.path(), "b");
+        let store = JobStore::open(&db).unwrap();
+        store.insert_move_recovery(&intent).unwrap();
+        assert!(store.insert_move_recovery(&intent).is_err());
+        drop(store);
+
+        let store = JobStore::open(&db).unwrap();
+        let mut stale = intent.clone();
+        stale.source -= 1;
+        assert!(store.remove_move_recovery(&stale).is_err());
+        assert!(store.move_recoveries(Some("a"), 1).unwrap() == [intent.clone()]);
+        assert!(store.move_recoveries(Some("b"), 1).unwrap().is_empty());
+        store.remove_move_recovery(&intent).unwrap();
+        assert!(JobStore::open(&db)
+            .unwrap()
+            .move_recoveries(None, 1)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn volatile_jobs_are_isolated() {
         let store = JobStore::open_in_memory().expect("open job store");
         let job = sample_job();
         store.save_job(&job).expect("save job");
@@ -809,6 +889,8 @@ mod tests {
             .expect("load job")
             .expect("job should exist");
         assert_eq!(loaded.tasks[0].bytes_completed, 512);
+        let other = JobStore::open_in_memory().unwrap();
+        assert!(other.load_all_incomplete_jobs().unwrap().is_empty());
     }
 
     #[test]
