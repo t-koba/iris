@@ -1060,6 +1060,24 @@ impl BackendAdapter for LocalFsAdapter {
                 operation: "pin immutable move source on NFS share",
             });
         }
+        source.ensure_operable()?;
+        // Bind the opaque native file id to the exact directory entry selected
+        // by this ref. A hardlink shares a native id with another name, but a
+        // path-key mismatch must never let the pin/delete target that other
+        // link instead. Rebuild component-wise so a forward-slash display
+        // path encodes to the same native key produced by listings.
+        let entry_path = move_pin::join_validated_relative(
+            &self.root,
+            std::path::Path::new(&source.display_path),
+        )
+        .map_err(|e| BackendError::Internal(Box::new(e)))?;
+        let expected_entry_key =
+            StableId(iris_platform_integration::staging::encode_path(&entry_path));
+        if source.key.stable_id != expected_entry_key {
+            return Err(BackendError::Unsupported {
+                operation: "local move source entry key does not match its path",
+            });
+        }
         if let Some(pin) = local_move_pin(source) {
             // Idempotent re-pin: validate the live handle is still usable.
             require_move_source_pin(source, &self.backend_id)?;
@@ -1067,9 +1085,6 @@ impl BackendAdapter for LocalFsAdapter {
                 .map_err(|e| BackendError::Internal(Box::new(e)))?;
             return Ok(source.clone());
         }
-        source.ensure_operable()?;
-        move_pin::validate_relative_components(std::path::Path::new(&source.display_path))
-            .map_err(|e| BackendError::Internal(Box::new(e)))?;
         let root = self.root.clone();
         let relative = std::path::PathBuf::from(&source.display_path);
         // The path key is the directory entry, never the file identity: use
@@ -1091,23 +1106,6 @@ impl BackendAdapter for LocalFsAdapter {
                 operation: "pin immutable move source without trusted root identity",
             });
         };
-        // Bind the opaque native file id to the exact directory entry selected
-        // by this ref. A hardlink shares a native id with another name, but a
-        // path-key mismatch must never let the pin/delete target that other
-        // link instead. Rebuild component-wise so a forward-slash display
-        // path encodes to the same native key produced by listings.
-        let entry_path = move_pin::join_validated_relative(
-            &self.root,
-            std::path::Path::new(&source.display_path),
-        )
-        .map_err(|e| BackendError::Internal(Box::new(e)))?;
-        let expected_entry_key =
-            StableId(iris_platform_integration::staging::encode_path(&entry_path));
-        if source.key.stable_id != expected_entry_key {
-            return Err(BackendError::Unsupported {
-                operation: "local move source entry key does not match its path",
-            });
-        }
         // Hold path creation and its owner on the same worker: a cancelled pin
         // future must not leak handles. `spawn_blocking` still runs to
         // completion after cancellation, and every acquired handle is closed by

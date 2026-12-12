@@ -1612,6 +1612,20 @@ async fn adapter_pin_release_unblocks_rename_while_pin_alive() {
     };
     let pinned = adapter.pin_move_source(&source).await.expect("pin");
     let pin = local_move_pin(&pinned).expect("pin context").clone();
+    // Reject stale selection metadata at pin time, before copy setup.
+    let mut renamed = pinned.clone();
+    renamed.display_path = "sub/other".into();
+    assert!(adapter.pin_move_source(&renamed).await.is_err());
+    let other_root = LocalFsAdapter::new(temp.path().to_path_buf(), backend_id);
+    assert!(other_root.pin_move_source(&pinned).await.is_err());
+    let mut lossy = pinned.clone();
+    lossy.local_path_is_lossy = true;
+    assert!(adapter.pin_move_source(&lossy).await.is_err());
+    let repinned = adapter.pin_move_source(&pinned).await.expect("re-pin");
+    assert!(std::sync::Arc::ptr_eq(
+        &pin,
+        local_move_pin(&repinned).unwrap()
+    ));
     assert!(!pin.is_fully_released());
     assert_eq!(pin.chain_len(), 2, "root + intermediate are retained");
     assert!(
