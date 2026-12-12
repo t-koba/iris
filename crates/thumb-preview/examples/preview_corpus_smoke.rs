@@ -494,6 +494,13 @@ mod faults {
     // Cargo tracks option_env! changes when reusing the example binary.
     pub const ENABLED: bool = option_env!("IRIS_OPT3_HEVC_FAULTS").is_some();
 
+    pub const ISOLATED: &str = "isolated_hevc";
+    pub const PINS: &str = "hevc_after_pins";
+    pub const JPEG: &str = "hevc_after_jpeg";
+    pub const CR3: &str = "hevc_after_cr3";
+    pub const H264: &str = "hevc_after_h264";
+    pub const CONTROLS: [&str; 5] = [ISOLATED, PINS, JPEG, CR3, H264];
+
     fn parse(stat: &str) -> Option<(u64, u64)> {
         // comm (field 2) can contain spaces and ')'. Skip through flags (9),
         // then read minflt (10) and majflt (12), not the child counters.
@@ -574,8 +581,12 @@ fn measure_hevc(
 }
 
 #[cfg(target_os = "linux")]
-fn isolated_hevc(dir: &Path, config: LatencyConfig) -> Result<(), Box<dyn Error>> {
-    let pin = verify_pinned_fixture(dir, "hevc.mp4")?;
+fn hevc_control(
+    dir: &Path,
+    pin: &(String, u64),
+    config: LatencyConfig,
+    scope: &str,
+) -> Result<(), Box<dyn Error>> {
     let path = dir.join("hevc.mp4");
     let thumb = check_hevc(&path);
     let identity = runtime_identity()?;
@@ -583,11 +594,11 @@ fn isolated_hevc(dir: &Path, config: LatencyConfig) -> Result<(), Box<dyn Error>
         "PREVIEW_CORRECTNESS {}",
         serde_json::json!({
             "record": "iris.preview_correctness.v1", "passed": true,
-            "fixtures": [correctness_fixture("hevc.mp4", &pin, &thumb)], "identity": identity,
-            "scope": "Isolated HEVC decoder path and dimensions",
+            "fixtures": [correctness_fixture("hevc.mp4", pin, &thumb)], "identity": identity,
+            "scope": scope,
         })
     );
-    let report = measure_hevc(&path, &pin, &thumb, &identity, config)?;
+    let report = measure_hevc(&path, pin, &thumb, &identity, config)?;
     println!("PREVIEW_LATENCY {}", serde_json::to_string(&report)?);
     Ok(())
 }
@@ -600,12 +611,23 @@ fn main() -> Result<(), Box<dyn Error>> {
     let config = latency_config()?;
     assert!(video::supports_video_thumbnails());
     #[cfg(target_os = "linux")]
-    if faults::ENABLED
-        && std::env::args_os()
+    let control = if faults::ENABLED {
+        std::env::args_os()
             .nth(2)
-            .is_some_and(|arg| arg == "--isolated-hevc")
-    {
-        return isolated_hevc(dir, config);
+            .map(|arg| {
+                faults::CONTROLS
+                    .into_iter()
+                    .find(|&name| arg == name)
+                    .ok_or("unknown HEVC control")
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    if control == Some(faults::ISOLATED) {
+        let pin = verify_pinned_fixture(dir, "hevc.mp4")?;
+        return hevc_control(dir, &pin, config, faults::ISOLATED);
     }
     assert!(pdf::supports_pdf_thumbnails());
     // CR3 alone is also supported by raw-core; check full RAW feature availability explicitly.
@@ -633,6 +655,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let video_pin = &pins[3];
     let pdf_pin = &pins[4];
     let hevc_pin = &pins[5];
+    #[cfg(target_os = "linux")]
+    if control == Some(faults::PINS) {
+        return hevc_control(dir, hevc_pin, config, faults::PINS);
+    }
     let jpeg = dir.join("landscape.jpg");
     let info = encoded::probe_encoded_image_path(&jpeg).ok_or("missing JPEG dimensions")?;
     assert_eq!((info.width, info.height), (4000, 3000));
@@ -644,6 +670,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         true,
     );
     assert_eq!((jpeg_thumb.width, jpeg_thumb.height), (256, 192));
+    #[cfg(target_os = "linux")]
+    if control == Some(faults::JPEG) {
+        return hevc_control(dir, hevc_pin, config, faults::JPEG);
+    }
 
     let small_jpeg = dir.join("sample.jpg");
     let start = Instant::now();
@@ -666,6 +696,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         true,
     );
     assert_eq!(cr3_thumb.source, ThumbnailSource::EmbeddedPreview);
+    #[cfg(target_os = "linux")]
+    if control == Some(faults::CR3) {
+        return hevc_control(dir, hevc_pin, config, faults::CR3);
+    }
 
     let video = dir.join("bunny.mp4");
     let start = Instant::now();
@@ -677,6 +711,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
     assert_eq!((video_thumb.width, video_thumb.height), (256, 144));
     assert_eq!(video_thumb.source, ThumbnailSource::PartialDecode);
+    #[cfg(target_os = "linux")]
+    if control == Some(faults::H264) {
+        return hevc_control(dir, hevc_pin, config, faults::H264);
+    }
 
     let hevc = dir.join("hevc.mp4");
     let hevc_thumb = check_hevc(&hevc);
@@ -789,15 +827,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("PREVIEW_LATENCY {}", serde_json::to_string(&hevc_report)?);
     #[cfg(target_os = "linux")]
     if faults::ENABLED {
-        // Re-exec this exact binary with the same environment but no corpus history.
-        println!("PREVIEW_ISOLATED_HEVC");
-        if !Command::new("/proc/self/exe")
-            .arg(dir)
-            .arg("--isolated-hevc")
-            .status()?
-            .success()
-        {
-            return Err("isolated HEVC control failed".into());
+        // Each child returns from main at its prefix, before earlier thumbnails drop.
+        for name in faults::CONTROLS {
+            println!("PREVIEW_HEVC_CONTROL {name}");
+            if !Command::new("/proc/self/exe")
+                .arg(dir)
+                .arg(name)
+                .status()?
+                .success()
+            {
+                return Err(format!("{name} control failed").into());
+            }
         }
     }
     println!("Corpus correctness smoke passed; latency reports are bounded diagnostics, not parity evidence.");

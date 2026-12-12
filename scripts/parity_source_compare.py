@@ -57,6 +57,8 @@ FIXTURE_SHA256 = "e44d3480025d87433287c64775c0486cc2e6f7369c6df5b8a249d89f6d2a2c
 FIXTURE_SIZE = 393
 J2K_OPERATION = "image_generic::extract_image_thumbnail_from_bytes"
 HEVC_OPERATION = "video::extract_hevc_thumbnail"
+HEVC_CONTROLS = ('isolated_hevc', 'hevc_after_pins', 'hevc_after_jpeg', 'hevc_after_cr3',
+                 'hevc_after_h264')
 PREVIEW_OPERATIONS = {
     "image_generic::extract_image_thumbnail",
     "raw::extract_raw_thumbnail",
@@ -732,15 +734,16 @@ def cargo_example_command(example, argument):
             '--example', example[:-3], '--', argument]
 
 
-def isolated_hevc(text, corpus, sha, label):
+def hevc_control(text, corpus, sha, name, label):
     control = parse_records(text, {HEVC_OPERATION}, label, probe=True)
     correct = control['correctness']
+    require(correct.get('scope') == name, f'{label}: incorrect HEVC control scope')
     record, = control['timings']
     reference = next(t for t in corpus['timings'] if t['operation'] == HEVC_OPERATION)
     identity = corpus['correctness']['identity']
     require(control['pdfium_runtime'] is None and identity['source_revision'] == sha
             and identity == reference['identity'] == correct['identity'] == record['identity'],
-            f'{label}: isolated HEVC runtime or identity mismatch')
+            f'{label}: HEVC control runtime or identity mismatch')
     digest, size = pinned_corpus_fixtures()['hevc.mp4']
     pin = dict(filename='hevc.mp4', sha256=digest, size_bytes=size)
     output = dict(width=256, height=144, format='jpeg', source='PartialDecode')
@@ -750,7 +753,7 @@ def isolated_hevc(text, corpus, sha, label):
             and record['uses_ffmpeg'] is reference['uses_ffmpeg'] is True
             and record['output'] == reference['output']
             and all(record['output'].get(k) == v for k, v in output.items()),
-            f'{label}: isolated HEVC input or output mismatch')
+            f'{label}: HEVC control input or output mismatch')
     for item in (record, reference):
         timing = item['timing']
         require(timing['unit'] == 'nanoseconds' and timing['sample_count'] == BLOCK_SAMPLES
@@ -763,13 +766,16 @@ def smoke(checkout, example, argument, env, label, pdfium_library=None):
     command = cargo_example_command(example, argument)
     text, _ = run(command, checkout, env, label)
     probe = FAULT_ENV in env
-    text, marker, isolated = text.partition('PREVIEW_ISOLATED_HEVC\n')
-    require(bool(marker) == probe and 'PREVIEW_ISOLATED_HEVC' not in isolated,
-            f'{label}: missing or unexpected isolated HEVC control')
+    text, *controls = re.split(r'^PREVIEW_HEVC_CONTROL', text, flags=re.MULTILINE)
+    names = HEVC_CONTROLS if probe else ()
+    require(len(controls) == len(names) and 'PREVIEW_ISOLATED_HEVC' not in text,
+            f'{label}: missing or unexpected HEVC controls')
     parsed = parse_records(text, PREVIEW_OPERATIONS if example == CORPUS_HARNESS
                            else {J2K_OPERATION}, label, probe=probe)
-    if probe:
-        parsed['isolated_hevc'] = isolated_hevc(isolated, parsed, env['GITHUB_SHA'], label)
+    for name, section in zip(names, controls):
+        marker, _, body = section.partition('\n')
+        require(marker == f' {name}', f'{label}: expected HEVC control {name}')
+        parsed[name] = hevc_control(body, parsed, env['GITHUB_SHA'], name, f'{label} {name}')
     if pdfium_library is not None:
         require(example == CORPUS_HARNESS, f'{label}: staged PDFium library outside corpus smoke')
         require(parsed['pdfium_runtime'] is not None,
@@ -794,7 +800,8 @@ def measure_round(number, order, checkouts, shas, libraries, corpus, fixture,
             j2k=smoke(checkouts[side], HARNESS, fixture, env, f'{label} J2K smoke'),
         )
         if probe:
-            collected[side]['isolated_hevc'] = collected[side]['corpus'].pop('isolated_hevc')
+            for name in HEVC_CONTROLS:
+                collected[side][name] = collected[side]['corpus'].pop(name)
     return collected
 
 
@@ -914,11 +921,12 @@ def compare(args):
                    'no UI latency, release-gate, platform or feature-parity claim.',
         )
         if args.linux_opt3_faults:
-            control = {side: pool_round_sections(rounds, side, 'isolated_hevc', {HEVC_OPERATION},
-                                                 f'{side} isolated HEVC') for side in reports}
-            control['paired_latency'] = paired_records(control['baseline'], control['candidate'],
-                                                       'isolated HEVC')
-            report['isolated_hevc'] = control
+            for name in HEVC_CONTROLS:
+                control = {side: pool_round_sections(rounds, side, name, {HEVC_OPERATION},
+                                                     f'{side} {name}') for side in reports}
+                control['paired_latency'] = paired_records(control['baseline'], control['candidate'],
+                                                           name)
+                report[name] = control
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(report_bytes(report), encoding='utf-8')
     return output

@@ -155,7 +155,7 @@ class ParitySourceCompareTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 parse(bad)
 
-    def test_isolated_hevc_matches_its_corpus_block_but_pools_separately(self):
+    def test_hevc_controls_match_corpus_but_pool_separately(self):
         block = section(filename='hevc.mp4', samples_ns=[1, 3, 2])
         digest, size = m.pinned_corpus_fixtures()['hevc.mp4']
         pin = dict(filename='hevc.mp4', sha256=digest, size_bytes=size)
@@ -166,8 +166,13 @@ class ParitySourceCompareTests(unittest.TestCase):
         corpus = text(block) + ''.join(
             'PREVIEW_LATENCY ' + json.dumps(timing(op)) + '\n'
             for op in m.PREVIEW_OPERATIONS - {m.HEVC_OPERATION}) + 'PREVIEW_HEVC_FAULTS 3363 0\n'
-        marker = 'PREVIEW_ISOLATED_HEVC\n'
-        control = marker + text(block) + 'PREVIEW_HEVC_FAULTS 0 0\n'
+        controls = []
+        for i, name in enumerate(m.HEVC_CONTROLS):
+            block['correctness']['scope'] = name
+            controls.append(f'PREVIEW_HEVC_CONTROL {name}\n' + text(block)
+                            + f'PREVIEW_HEVC_FAULTS {i} 0\n')
+        control = ''.join(controls)
+        self.assertLess(len((corpus + control).encode()), m.MAX_COMMAND_BYTES)
         sides = dict(baseline=None, candidate=None)
         shas = dict.fromkeys(sides, identity()['source_revision'])
 
@@ -178,13 +183,25 @@ class ParitySourceCompareTests(unittest.TestCase):
                                        sides, 'corpus', 'fixture', 2, 3, probe=True)
 
         rounds = [measure(control, n) for n in range(1, m.ROUNDS + 1)]
-        for side in sides:
-            self.assertNotIn('isolated_hevc', rounds[0][side]['corpus'])
-            self.assertEqual(rounds[0][side]['corpus']['hevc_page_faults']['minor'], 3363)
-            pooled = m.pool_round_sections(rounds, side, 'isolated_hevc', {m.HEVC_OPERATION}, side)
-            self.assertEqual(pooled['hevc_page_faults'], [dict(minor=0, major=0)] * m.ROUNDS)
-            self.assertEqual(pooled['timings'][0]['timing']['round_medians_ns'], [2] * m.ROUNDS)
-        for bad in ('', marker + control, marker + text(block),
+        report = {}
+        for i, name in enumerate(m.HEVC_CONTROLS):
+            pair = report[name] = {}
+            for side in sides:
+                self.assertNotIn(name, rounds[0][side]['corpus'])
+                self.assertEqual(rounds[0][side]['corpus']['hevc_page_faults']['minor'], 3363)
+                pooled = m.pool_round_sections(rounds, side, name, {m.HEVC_OPERATION}, side)
+                self.assertEqual(pooled['hevc_page_faults'], [dict(minor=i, major=0)] * m.ROUNDS)
+                self.assertEqual(pooled['timings'][0]['timing']['round_medians_ns'], [2] * m.ROUNDS)
+                pair[side] = pooled
+            pair['paired_latency'] = m.paired_records(pair['baseline'], pair['candidate'], name)
+        self.assertLess(len(m.report_bytes(report).encode()), m.MAX_REPORT_BYTES)
+        with mock.patch.object(m, 'run', return_value=(text(section()) + 'PREVIEW_HEVC_CONTROL x\n', '')):
+            with self.assertRaises(ValueError):
+                m.smoke(None, m.HARNESS, 'fixture', {}, 'official')
+        for bad in ('', control + controls[-1], control.replace(controls[1], ''),
+                    control.replace(controls[1], controls[0]),
+                    control.replace('"scope": "hevc_after_cr3"', '"scope": "hevc_after_jpeg"'),
+                    control.replace('PREVIEW_HEVC_FAULTS 4 0', ''),
                     control.replace(m.HEVC_OPERATION, m.J2K_OPERATION),
                     control.replace('"cpu"', '"other"'), control.replace(digest, '0' * 64),
                     control.replace('123}', '124}'), control.replace('"passed": true', '"passed": false'),

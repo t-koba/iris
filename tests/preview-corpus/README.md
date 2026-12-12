@@ -224,13 +224,21 @@ Only the post-failure `opt3-parity-linux` diagnostic enables `--linux-opt3-fault
 Each side's `corpus.hevc_page_faults` lists process-wide `/proc/self/stat` minor
 and major deltas in round order. Reads bracket the whole HEVC latency block
 (including warmups and validation), outside sample timers. After each corpus block the
-same executable starts a fresh process for HEVC alone, in the same alternating
-side order across all eight rounds. It verifies the same pin, extracts and checks
-one correctness thumbnail, then measures the same two warmups and three samples
-with the same counters. The separate top-level `isolated_hevc` section contains
-baseline and candidate timings and `hevc_page_faults`, plus its own paired deltas.
-It tests sensitivity to prior preview work, not cold filesystem caches. Neither
-set of counts attributes faults to the decoder or affects the gate.
+same executable starts five fresh processes, in the same alternating side order
+across all eight rounds. Each top-level section names the work before HEVC:
+
+- `isolated_hevc`: verify only the HEVC pin.
+- `hevc_after_pins`: verify all corpus pins.
+- `hevc_after_jpeg`: also check the high-resolution JPEG.
+- `hevc_after_cr3`: also check the small JPEG and CR3.
+- `hevc_after_h264`: also check the H.264 clip.
+
+Each process retains earlier thumbnails and uses its verified pin to check one
+HEVC thumbnail, then measures two warmups and three samples with the same counters.
+Compare baseline and candidate `hevc_page_faults` and paired latency deltas in
+that order to locate the first divergent prefix. This tests sensitivity to prior
+work, not cold filesystem caches. Counts neither identify the faulting code nor
+affect the gate.
 
 `scripts/parity_source_compare.py` remains report-only and never satisfies a release
 prerequisite on its own. Publication uses the separate `scripts/release-parity.py`
