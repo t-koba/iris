@@ -176,6 +176,12 @@ impl JobStore {
             })
     }
 
+    /// Read one validated intent by its exact recovery ID.
+    pub fn move_recovery(&self, id: &str) -> Result<Option<MoveRecovery>, JobStoreError> {
+        let id = id.to_owned();
+        self.with_reader(move |reader| reader.move_recovery(&id))
+    }
+
     /// Read at most `limit` intents strictly after `after`, starting with `None`.
     pub fn move_recoveries(
         &self,

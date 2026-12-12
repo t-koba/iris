@@ -1,7 +1,7 @@
 use crate::schema;
 use iris_core_domain::types::transfer::{JobId, JobState, TaskId, TaskKind, TaskState};
 use rusqlite::Connection;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tracing::debug;
 
 #[derive(Debug, thiserror::Error)]
@@ -105,7 +105,26 @@ pub struct MoveRecovery {
 }
 
 impl MoveRecovery {
-    fn validate(&self) -> Result<(), JobStoreError> {
+    fn from_row(row: &rusqlite::Row<'_>) -> Result<Self, JobStoreError> {
+        let intent = MoveRecovery {
+            recovery_id: row.get(0)?,
+            original_path: row.get(1)?,
+            retained_path: row.get(2)?,
+            volume: row.get::<_, i64>(3)? as u64,
+            original_parent: row.get::<_, i64>(4)? as u64,
+            recovery_parent: row.get::<_, i64>(5)? as u64,
+            source: row.get::<_, i64>(6)? as u64,
+        };
+        intent.paths()?;
+        Ok(intent)
+    }
+
+    pub fn locator(path: &Path) -> String {
+        iris_platform_integration::staging::encode_path(path)
+    }
+
+    /// Validate the intent and decode its (original, retained) native paths.
+    pub fn paths(&self) -> Result<(PathBuf, PathBuf), JobStoreError> {
         use iris_platform_integration::staging::{decode_path, encode_path};
         let invalid = || JobStoreError::Io(std::io::Error::other("invalid move recovery intent"));
         let file = |locator: &str| {
@@ -125,9 +144,11 @@ impl MoveRecovery {
             }
             Ok(path)
         };
+        let original = file(&self.original_path)?;
+        let retained = file(&self.retained_path)?;
         if self.recovery_id.trim().is_empty()
             || self.recovery_id.contains('\0')
-            || file(&self.original_path)?.parent() == file(&self.retained_path)?.parent()
+            || original.parent() == retained.parent()
             || self.original_parent == self.recovery_parent
             || self.source == self.original_parent
             || self.source == self.recovery_parent
@@ -135,7 +156,7 @@ impl MoveRecovery {
         {
             return Err(invalid());
         }
-        Ok(())
+        Ok((original, retained))
     }
 }
 
@@ -205,7 +226,7 @@ impl JobStoreRepository {
 
     fn change_recovery(&self, intent: &MoveRecovery, sql: &str) -> Result<(), JobStoreError> {
         self.require_recovery_store()?;
-        intent.validate()?;
+        intent.paths()?;
         self.full_sync(|| {
             // Preserve all unsigned identity bits in SQLite's signed integers.
             let changed = self.conn.execute(
@@ -229,6 +250,16 @@ impl JobStoreRepository {
         })
     }
 
+    pub fn move_recovery(&self, id: &str) -> Result<Option<MoveRecovery>, JobStoreError> {
+        self.require_recovery_store()?;
+        let mut query = self.conn.prepare(
+            "SELECT recovery_id, original_path, retained_path, volume,
+            original_parent, recovery_parent, source FROM move_recoveries WHERE recovery_id = ?1",
+        )?;
+        let mut rows = query.query([id])?;
+        rows.next()?.map(MoveRecovery::from_row).transpose()
+    }
+
     /// Resume strictly after the last returned recovery ID, or start with None.
     pub fn move_recoveries(
         &self,
@@ -244,17 +275,7 @@ impl JobStoreRepository {
         let mut rows = query.query((after.unwrap_or_default(), limit))?;
         let mut page = Vec::new();
         while let Some(row) = rows.next()? {
-            let intent = MoveRecovery {
-                recovery_id: row.get(0)?,
-                original_path: row.get(1)?,
-                retained_path: row.get(2)?,
-                volume: row.get::<_, i64>(3)? as u64,
-                original_parent: row.get::<_, i64>(4)? as u64,
-                recovery_parent: row.get::<_, i64>(5)? as u64,
-                source: row.get::<_, i64>(6)? as u64,
-            };
-            intent.validate()?;
-            page.push(intent);
+            page.push(MoveRecovery::from_row(row)?);
         }
         Ok(page)
     }

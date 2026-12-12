@@ -54,11 +54,14 @@ pub(super) fn get_stable_id_from_handle_io(
     // The BorrowedHandle keeps the file handle valid throughout the query.
     let handle = unsafe { winapi_util::HandleRef::from_raw_handle(handle.as_raw_handle()) };
     let information = winapi_util::file::information(&handle)?;
-    Ok(StableId(format!(
-        "{}:{}",
+    Ok(windows_file_id(
         information.volume_serial_number(),
-        information.file_index()
-    )))
+        information.file_index(),
+    ))
+}
+
+pub fn windows_file_id(volume: u64, index: u64) -> StableId {
+    StableId(format!("{volume}:{index}"))
 }
 
 #[cfg(windows)]
