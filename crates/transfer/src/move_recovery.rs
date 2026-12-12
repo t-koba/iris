@@ -209,26 +209,14 @@ pub(crate) mod retention {
         pin: &LocalMoveSourcePin,
         action: impl FnOnce(&File, String) -> std::io::Result<T>,
     ) -> Result<T, Refused> {
-        fn probe(message: String) {
-            use std::io::Write as _;
-            let _ = writeln!(std::io::stderr(), "{message}");
-        }
         if !store.is_file_backed() {
             return Err(Refused::Journal);
         }
-        let ancestors_released = pin.is_ancestors_released();
-        let file_id = pin.with_file(stable_id_string);
-        // Booleans only: never print filesystem identities.
-        probe(format!(
-            "DISCARD-PROBE with_parent ancestors_released={ancestors_released} file_ok={} file_matches={}",
-            file_id.is_ok(),
-            file_id.as_ref().ok().map(String::as_str) == Some(pin.stable_id.0.as_str()),
-        ));
-        if ancestors_released || file_id.map_err(|_| Refused::Pin)? != pin.stable_id.0 {
+        if pin.is_ancestors_released()
+            || pin.with_file(stable_id_string).map_err(|_| Refused::Pin)? != pin.stable_id.0
+        {
             return Err(Refused::Pin);
         }
-        let parent_ok = pin.with_parent(stable_id_string).is_ok();
-        probe(format!("DISCARD-PROBE with_parent parent_ok={parent_ok}"));
         pin.with_parent(|parent| action(parent, stable_id_string(parent)?))
             .map_err(|_| Refused::Pin)
     }
@@ -268,16 +256,9 @@ pub(crate) mod retention {
         /// to its path. Anything else (drained pin, recorded row, non-empty
         /// or unverifiable directory) is preserved untouched.
         pub fn discard_if_empty(&self, object: &ObjectRef) -> bool {
-            fn probe(message: String) {
-                use std::io::Write as _;
-                let _ = writeln!(std::io::stderr(), "{message}");
-            }
             let pin = match require_move_source_pin(object, &self.backend) {
                 Ok(pin) => pin,
-                Err(error) => {
-                    probe(format!("DISCARD-PROBE pin refused: {error}"));
-                    return false;
-                }
+                Err(_) => return false,
             };
             let Some((volume, index)) =
                 self.directory
@@ -287,20 +268,13 @@ pub(crate) mod retention {
                         Some((volume.parse::<u64>().ok()?, index.parse::<u64>().ok()?))
                     })
             else {
-                probe(format!(
-                    "DISCARD-PROBE unparseable directory {}",
-                    self.directory.0
-                ));
                 return false;
             };
             let mut after: Option<String> = None;
             loop {
                 let page = match self.store.move_recoveries(after.as_deref(), 64) {
                     Ok(page) => page,
-                    Err(error) => {
-                        probe(format!("DISCARD-PROBE journal scan failed: {error}"));
-                        return false;
-                    }
+                    Err(_) => return false,
                 };
                 if page.is_empty() {
                     break;
@@ -309,7 +283,6 @@ pub(crate) mod retention {
                     .iter()
                     .any(|row| row.volume == volume && row.recovery_parent == index)
                 {
-                    probe("DISCARD-PROBE journal row references sibling".to_owned());
                     return false;
                 }
                 let exhausted = page.len() < 64;
@@ -323,7 +296,6 @@ pub(crate) mod retention {
             let removed = with_parent(&self.store, pin, |parent, _| {
                 RecoverySibling::discard_if_empty(parent, Path::new(&leaf), &expected)
             });
-            probe(format!("DISCARD-PROBE removed={removed:?}"));
             matches!(removed, Ok(true))
         }
     }

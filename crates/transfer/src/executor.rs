@@ -927,30 +927,38 @@ async fn execute_copy_delete_move(
     let retention_cleanup = retention.clone().map(|config| (config, src.clone()));
     #[cfg(windows)]
     let retention_prepared = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // The reservation lives outside the async block below: dropping it
+    // releases the source pin (Source::drop), and the failure cleanup after
+    // the block still needs that live pin to verify the sibling's parent.
+    #[cfg(windows)]
+    let mut reservation_holder: Option<crate::move_recovery::retention::Reservation> = None;
     let result: Result<TransferResult, BackendError> = async {
         let source = pinned.as_ref().unwrap_or(src);
         #[cfg(windows)]
-        let reservation = if let Some(config) = retention {
-            let object = source.clone();
-            let backend = src.key.backend_id.clone();
-            Some(
-                tokio::task::spawn_blocking(move || {
-                    crate::move_recovery::retention::Reservation::prepare(config, &object, &backend)
-                })
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .filter(|reservation| reservation.matches(src))
-                .ok_or(BackendError::Unsupported {
-                    operation: "retention preflight",
-                })?,
-            )
-        } else {
-            None
-        };
-        #[cfg(windows)]
-        if reservation.is_some() {
-            retention_prepared.store(true, std::sync::atomic::Ordering::Relaxed);
+        {
+            reservation_holder = if let Some(config) = retention {
+                let object = source.clone();
+                let backend = src.key.backend_id.clone();
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        crate::move_recovery::retention::Reservation::prepare(
+                            config, &object, &backend,
+                        )
+                    })
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .filter(|reservation| reservation.matches(src))
+                    .ok_or(BackendError::Unsupported {
+                        operation: "retention preflight",
+                    })?,
+                )
+            } else {
+                None
+            };
+            if reservation_holder.is_some() {
+                retention_prepared.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         if let Some(control) = control {
             control.check_cancelled()?;
@@ -1071,7 +1079,7 @@ async fn execute_copy_delete_move(
             }
             copy_result.removed_pinned_source = true;
             #[cfg(windows)]
-            if let Some(reservation) = reservation {
+            if let Some(reservation) = reservation_holder.take() {
                 // The blocking job owns both the reservation and verified pin even
                 // if the transfer future is dropped while the journal is settling.
                 let verified = source_pin.clone();
@@ -1111,15 +1119,7 @@ async fn execute_copy_delete_move(
         if let Some((config, object)) = &retention_cleanup {
             let config = config.clone();
             let object = object.clone();
-            let discarded =
-                tokio::task::spawn_blocking(move || config.discard_if_empty(&object)).await;
-            {
-                use std::io::Write as _;
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "DISCARD-PROBE relay cleanup discarded={discarded:?}"
-                );
-            }
+            let _ = tokio::task::spawn_blocking(move || config.discard_if_empty(&object)).await;
         }
     }
     let release = if let Some(source_pin) = pinned.as_ref() {
