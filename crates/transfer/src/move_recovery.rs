@@ -209,14 +209,24 @@ pub(crate) mod retention {
         pin: &LocalMoveSourcePin,
         action: impl FnOnce(&File, String) -> std::io::Result<T>,
     ) -> Result<T, Refused> {
+        fn probe(message: String) {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "{message}");
+        }
         if !store.is_file_backed() {
             return Err(Refused::Journal);
         }
-        if pin.is_ancestors_released()
-            || pin.with_file(stable_id_string).map_err(|_| Refused::Pin)? != pin.stable_id.0
-        {
+        let ancestors_released = pin.is_ancestors_released();
+        let file_id = pin.with_file(stable_id_string);
+        probe(format!(
+            "DISCARD-PROBE with_parent ancestors_released={ancestors_released} file_id={file_id:?} pin_stable={}",
+            pin.stable_id.0
+        ));
+        if ancestors_released || file_id.map_err(|_| Refused::Pin)? != pin.stable_id.0 {
             return Err(Refused::Pin);
         }
+        let parent_id = pin.with_parent(stable_id_string);
+        probe(format!("DISCARD-PROBE with_parent parent_id={parent_id:?}"));
         pin.with_parent(|parent| action(parent, stable_id_string(parent)?))
             .map_err(|_| Refused::Pin)
     }
