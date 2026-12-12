@@ -259,9 +259,7 @@ pub(crate) mod retention {
             let pin = match require_move_source_pin(object, &self.backend) {
                 Ok(pin) => pin,
                 Err(error) => {
-                    if cfg!(test) {
-                        eprintln!("DISCARD-PROBE pin refused: {error}");
-                    }
+                    eprintln!("DISCARD-PROBE pin refused: {error}");
                     return false;
                 }
             };
@@ -273,9 +271,7 @@ pub(crate) mod retention {
                         Some((volume.parse::<u64>().ok()?, index.parse::<u64>().ok()?))
                     })
             else {
-                if cfg!(test) {
-                    eprintln!("DISCARD-PROBE unparseable directory {}", self.directory.0);
-                }
+                eprintln!("DISCARD-PROBE unparseable directory {}", self.directory.0);
                 return false;
             };
             let mut after: Option<String> = None;
@@ -283,9 +279,7 @@ pub(crate) mod retention {
                 let page = match self.store.move_recoveries(after.as_deref(), 64) {
                     Ok(page) => page,
                     Err(error) => {
-                        if cfg!(test) {
-                            eprintln!("DISCARD-PROBE journal scan failed: {error}");
-                        }
+                        eprintln!("DISCARD-PROBE journal scan failed: {error}");
                         return false;
                     }
                 };
@@ -296,9 +290,7 @@ pub(crate) mod retention {
                     .iter()
                     .any(|row| row.volume == volume && row.recovery_parent == index)
                 {
-                    if cfg!(test) {
-                        eprintln!("DISCARD-PROBE journal row references sibling");
-                    }
+                    eprintln!("DISCARD-PROBE journal row references sibling");
                     return false;
                 }
                 let exhausted = page.len() < 64;
@@ -312,9 +304,7 @@ pub(crate) mod retention {
             let removed = with_parent(&self.store, pin, |parent, _| {
                 RecoverySibling::discard_if_empty(parent, Path::new(&leaf), &expected)
             });
-            if cfg!(test) {
-                eprintln!("DISCARD-PROBE removed={removed:?}");
-            }
+            eprintln!("DISCARD-PROBE removed={removed:?}");
             matches!(removed, Ok(true))
         }
     }

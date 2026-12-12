@@ -1120,58 +1120,18 @@ pub mod windows {
             expected: &StableId,
         ) -> io::Result<bool> {
             use crate::common::WindowsRenameTarget;
-            let probe = |step: &str, error: &io::Error| {
-                if cfg!(test) {
-                    eprintln!("DISCARD-PROBE backends {step}: {error}");
-                }
-            };
-            WindowsRenameTarget::new(leaf.as_os_str()).map_err(|error| {
-                probe("rename-target", &error);
-                error
-            })?;
-            let path = Path::new(&final_path_by_handle(parent).map_err(|error| {
-                probe("final-path", &error);
-                error
-            })?)
-            .join(leaf);
-            let directory = open_for_disposition(&path, FILE_SHARE_READ | FILE_SHARE_WRITE)
-                .map_err(|error| {
-                    probe("open-for-disposition", &error);
-                    error
-                })?;
-            let identity = directory_identity(&directory, &path).map_err(|error| {
-                probe("identity", &error);
-                error
-            })?;
-            if identity != *expected {
-                if cfg!(test) {
-                    eprintln!(
-                        "DISCARD-PROBE backends identity mismatch: {identity:?} != {expected:?}"
-                    );
-                }
+            WindowsRenameTarget::new(leaf.as_os_str())?;
+            let path = Path::new(&final_path_by_handle(parent)?).join(leaf);
+            let directory = open_for_disposition(&path, FILE_SHARE_READ | FILE_SHARE_WRITE)?;
+            if directory_identity(&directory, &path)? != *expected {
                 return Err(io::Error::other("recovery directory changed"));
             }
-            verify_recovery_directory(&directory, false).map_err(|error| {
-                probe("verify", &error);
-                error
-            })?;
+            verify_recovery_directory(&directory, false)?;
             if std::fs::read_dir(&path)?.next().is_some() {
-                if cfg!(test) {
-                    eprintln!("DISCARD-PROBE backends nonempty");
-                }
                 return Ok(false);
             }
-            mark_for_deletion(&directory).map_err(|error| {
-                probe("mark-for-deletion", &error);
-                error
-            })?;
+            mark_for_deletion(&directory)?;
             drop(directory);
-            if cfg!(test) {
-                eprintln!(
-                    "DISCARD-PROBE backends marked for deletion: {}",
-                    path.display()
-                );
-            }
             Ok(true)
         }
     }

@@ -1111,10 +1111,9 @@ async fn execute_copy_delete_move(
         if let Some((config, object)) = &retention_cleanup {
             let config = config.clone();
             let object = object.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                config.discard_if_empty(&object);
-            })
-            .await;
+            let discarded =
+                tokio::task::spawn_blocking(move || config.discard_if_empty(&object)).await;
+            eprintln!("DISCARD-PROBE relay cleanup discarded={discarded:?}");
         }
     }
     let release = if let Some(source_pin) = pinned.as_ref() {
