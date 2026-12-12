@@ -859,7 +859,6 @@ fn production_pin_renames_verified_file_without_replacing_either_name() {
     let expected = get_stable_id(&source).unwrap();
     let target_id = get_stable_id(&target).unwrap();
     let leaf = Path::new("x");
-    let recover = || prod::hold_recovery_file(&target, leaf, &target_id, &expected);
     let retain = |path: &Path| {
         OpenOptions::new()
             .access_mode(FILE_ADD_FILE | FILE_READ_ATTRIBUTES)
@@ -870,6 +869,9 @@ fn production_pin_renames_verified_file_without_replacing_either_name() {
     };
     let parent = retain(root);
     let target_handle = retain(&target);
+    let physical = prod::final_path_by_handle(&target_handle).unwrap();
+    let physical = Path::new(&physical);
+    let recover = || prod::hold_recovery_file(physical, leaf, &target_id, &expected);
     let (_ancestors, _chain, pin) = production_pin(root, "source");
     let mut verified = Vec::new();
     (&pin).read_to_end(&mut verified).unwrap();
@@ -915,10 +917,13 @@ fn production_pin_renames_verified_file_without_replacing_either_name() {
     assert_eq!(fs::read(stream(&destination)).unwrap(), b"late");
     assert!(prod::pin_ntfs_regular_file(&target, leaf, &expected, Some(&target_id)).is_err());
     let wrong_parent = get_stable_id(root).unwrap();
-    assert!(prod::hold_recovery_file(&target, leaf, &wrong_parent, &expected).is_err());
-    for invalid in ["x/.", r".\x", "../target/x", "x:extra", "x::$DATA"] {
+    assert!(prod::hold_recovery_file(physical, leaf, &wrong_parent, &expected).is_err());
+    assert!(prod::hold_recovery_file(&target, leaf, &target_id, &expected).is_err());
+    let alias = physical.with_file_name("TARGET");
+    assert!(prod::hold_recovery_file(&alias, leaf, &target_id, &expected).is_err());
+    for invalid in ["X", "x/.", r".\x", "../target/x", "x:extra", "x::$DATA"] {
         assert!(
-            prod::hold_recovery_file(&target, Path::new(invalid), &target_id, &expected).is_err()
+            prod::hold_recovery_file(physical, Path::new(invalid), &target_id, &expected).is_err()
         );
     }
     let proof = recover().unwrap();

@@ -657,7 +657,6 @@ impl tokio::io::AsyncRead for PinnedPositionalReader {
 
 /// A normalized local volume path starts with a braced, hyphenated GUID.
 /// The trailing backslash distinguishes the root directory from the volume.
-#[cfg(any(windows, test))]
 fn volume_guid_root(path: &str) -> io::Result<&str> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "expected a volume GUID root");
     let (guid, tail) = path
@@ -673,6 +672,48 @@ fn volume_guid_root(path: &str) -> io::Result<&str> {
         return Err(invalid());
     }
     Ok(&path[..path.len() - tail.len()])
+}
+
+// Check the original spelling, before Path can collapse separators or dots.
+fn recovery_path(path: &Path, directory: bool) -> io::Result<&str> {
+    let invalid = || io::Error::other("invalid physical recovery path");
+    let raw = path.to_str().ok_or_else(invalid)?;
+    let tail = &raw[volume_guid_root(raw)?.len()..];
+    if directory && tail.is_empty() {
+        return Ok(raw);
+    }
+    if tail
+        .split('\\')
+        .any(|name| !crate::common::is_nt_component(name.as_ref()))
+    {
+        return Err(invalid());
+    }
+    Ok(raw)
+}
+
+fn recovery_name(value: u128) -> String {
+    format!("iris-{value:032x}")
+}
+
+/// Both recorded names must have the writer's physical sibling layout.
+/// This checks spelling only; identity and exact final paths require handles.
+pub fn validate_recovery_locations(original: &Path, retained: &Path, id: &str) -> io::Result<()> {
+    let invalid = || io::Error::other("invalid recovery location");
+    let original = recovery_path(original, false)?;
+    let retained = recovery_path(retained, false)?;
+    let value = id
+        .strip_prefix("iris-")
+        .and_then(|hex| u128::from_str_radix(hex, 16).ok())
+        .ok_or_else(invalid)?;
+    let (parent, _) = original.rsplit_once('\\').ok_or_else(invalid)?;
+    let (sibling, leaf) = retained.rsplit_once('\\').ok_or_else(invalid)?;
+    if recovery_name(value) != id
+        || leaf != id
+        || sibling.rsplit_once('\\').map(|(p, _)| p) != Some(parent)
+    {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -948,6 +989,15 @@ pub mod windows {
         Recovery(&'a StableId),
     }
 
+    fn pin_directory_info(path: &Path) -> io::Result<(File, String, String)> {
+        let handle = pin_directory(path)?;
+        require_plain_directory(&handle)?;
+        require_ntfs_volume(&handle)?;
+        let final_path = final_path_by_handle(&handle)?;
+        let id = stable_id_string(&handle)?;
+        Ok((handle, final_path, id))
+    }
+
     fn rename_directory(path: &Path, expected: &StableId) -> io::Result<File> {
         use windows_sys::Win32::Storage::FileSystem::FILE_ADD_FILE;
         let directory = hold_directory(path, GENERIC_READ | FILE_ADD_FILE)?;
@@ -964,10 +1014,6 @@ pub mod windows {
             return Err(io::Error::other("directory path changed"));
         }
         super::super::stable_id::get_stable_id_from_handle_io(directory.as_handle())
-    }
-
-    fn recovery_name(value: u128) -> String {
-        format!("iris-{value:032x}")
     }
 
     /// Existing recovery directory next to the pinned source. Never create or
@@ -1049,6 +1095,9 @@ pub mod windows {
         file_id: &StableId,
     ) -> Result<RecoveryFileProof, BackendError> {
         // Validate the original spelling before Path components normalize it.
+        if leaf.to_str().is_none() {
+            return Err(map_pin_error(io::Error::other("invalid recovery leaf")));
+        }
         crate::common::WindowsRenameTarget::new(leaf.as_os_str()).map_err(map_pin_error)?;
         let (ancestors, chain, file, _) = pin_ntfs_regular_file_capture_with_seam(
             parent,
@@ -1062,13 +1111,6 @@ pub mod windows {
             _chain: chain,
             _ancestors: ancestors,
         })
-    }
-
-    impl RecoveryFileProof {
-        /// Compare the physical GUID path without component normalization.
-        pub fn has_exact_path(&self, expected: &Path) -> io::Result<bool> {
-            Ok(Path::new(&final_path_by_handle(&self._file)?).as_os_str() == expected.as_os_str())
-        }
     }
 
     /// Keeps both sides pinned across the caller's final journal check.
@@ -1088,16 +1130,8 @@ pub mod windows {
             original_parent: &StableId,
         ) -> io::Result<Self> {
             let invalid = || io::Error::other("invalid recovery location");
-            let value = recovery_id
-                .strip_prefix("iris-")
-                .and_then(|hex| u128::from_str_radix(hex, 16).ok())
-                .ok_or_else(invalid)?;
+            validate_recovery_locations(original, retained, recovery_id)?;
             let sibling = retained.parent().ok_or_else(invalid)?;
-            if recovery_name(value) != recovery_id
-                || sibling.join(recovery_id).as_os_str() != retained.as_os_str()
-            {
-                return Err(invalid());
-            }
             let proof =
                 hold_recovery_file(sibling, Path::new(recovery_id), recovery_parent, source)
                     .map_err(|_| invalid())?;
@@ -1107,8 +1141,7 @@ pub mod windows {
             let path = PathBuf::from(final_path_by_handle(parent)?);
             let leaf = original.file_name().ok_or_else(invalid)?;
             let target = crate::common::WindowsRenameTarget::new(leaf)?;
-            if !proof.has_exact_path(retained)?
-                || sibling.parent().map(Path::as_os_str) != Some(path.as_os_str())
+            if sibling.parent().map(Path::as_os_str) != Some(path.as_os_str())
                 || path.join(leaf).as_os_str() != original.as_os_str()
                 || stable_id_string(parent)? != original_parent.0
             {
@@ -1248,42 +1281,30 @@ pub mod windows {
                 "move source must name a regular file, not the root",
             )));
         }
-        // Establish the configured root through a no-follow handle first: the
-        // lexical root may itself be reached through a reparse ancestor (for
-        // example a short-name or junctioned Windows temp prefix), so lexical
-        // ancestors must never anchor validation. The probe validates the
-        // live root object (plain directory, NTFS, trusted identity) and
-        // yields its canonical final path; the retained physical chain below
-        // is derived from that canonical path.
         if !root.is_absolute() {
             return Err(map_pin_error(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("move source root '{}' must be absolute", root.display()),
             )));
         }
-        let probe_handle = pin_directory(root).map_err(map_pin_error)?;
-        let canonical_root_final: String = {
-            let outcome = (|| -> io::Result<(String, String)> {
-                require_plain_directory(&probe_handle)?;
-                require_ntfs_volume(&probe_handle)?;
-                let final_path = final_path_by_handle(&probe_handle)?;
-                let id = stable_id_string(&probe_handle)?;
-                Ok((final_path, id))
-            })();
-            match outcome {
-                Ok((final_path, id)) => {
-                    if id != expected_root.0 {
-                        return Err(map_pin_error(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "move source root identity changed",
-                        )));
-                    }
-                    final_path
+        let (probe_handle, canonical_root_final) = match purpose {
+            // Configured roots can have lexical aliases. Hold the trusted
+            // root while acquiring its physical ancestry.
+            PinPurpose::Move(_) => {
+                let (probe, path, id) = pin_directory_info(root).map_err(map_pin_error)?;
+                if id != expected_root.0 {
+                    return Err(map_pin_error(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "move source root identity changed",
+                    )));
                 }
-                Err(error) => {
-                    return Err(map_pin_error(error));
-                }
+                (Some(probe), path)
             }
+            // Never probe a journal-supplied parent ahead of its ancestors.
+            PinPurpose::Recovery(_) => (
+                None,
+                recovery_path(root, true).map_err(map_pin_error)?.to_owned(),
+            ),
         };
         let ancestor_paths = ancestor_chain_paths(&canonical_root_final).map_err(map_pin_error)?;
         let mut ancestors: Vec<File> = Vec::new();
@@ -1299,24 +1320,15 @@ pub mod windows {
         let mut prev_ancestor_final: Option<String> = None;
         for (index, ancestor_path) in ancestor_paths.iter().copied().enumerate() {
             let is_root = index + 1 == ancestor_paths.len();
-            // Open the physical ancestor itself: the root re-opens the
-            // canonical path so its identity and final path prove no root
-            // replacement slipped in between the probe and this retention.
-            let handle = pin_directory(ancestor_path).map_err(map_pin_error)?;
-            let outcome = (|| -> io::Result<(String, String)> {
-                require_plain_directory(&handle)?;
-                require_ntfs_volume(&handle)?;
-                let final_path = final_path_by_handle(&handle)?;
-                let id = stable_id_string(&handle)?;
-                Ok((final_path, id))
-            })();
-            let (final_path, id) = match outcome {
-                Ok(pair) => pair,
-                Err(error) => {
-                    drop(handle);
-                    return Err(map_pin_error(error));
-                }
-            };
+            let (handle, final_path, id) =
+                pin_directory_info(ancestor_path).map_err(map_pin_error)?;
+            if matches!(purpose, PinPurpose::Recovery(_))
+                && Path::new(&final_path).as_os_str() != ancestor_path.as_os_str()
+            {
+                return Err(map_pin_error(io::Error::other(
+                    "recovery directory path changed",
+                )));
+            }
             if index == 0 {
                 drive_final = Some(final_path.clone());
                 drive_volume = Some(volume_of_stable_id(&id).unwrap_or("").to_string());
@@ -1522,6 +1534,11 @@ pub mod windows {
                 }
             }
             let file_final = final_path_by_handle(&file_handle)?;
+            if matches!(purpose, PinPurpose::Recovery(_))
+                && Path::new(&file_final).as_os_str() != current.as_os_str()
+            {
+                return Err(io::Error::other("recovery file path changed"));
+            }
             let Some(remainder) = super::final_path_remainder(&root_final, &file_final) else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1743,8 +1760,36 @@ mod tests {
     }
 
     #[test]
+    fn recovery_requires_raw_physical_sibling_paths() {
+        let root = r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\";
+        let id = recovery_name(123);
+        let retained = format!(r"{root}saved\{id}");
+        let valid = |original: &str, saved: &str| {
+            validate_recovery_locations(Path::new(original), Path::new(saved), &id).is_ok()
+        };
+        assert!(recovery_path(Path::new(root), true).is_ok());
+        let original = format!("{root}原本");
+        assert!(valid(&original, &retained));
+        assert!(!valid(&original, &format!(r"{root}saved\other")));
+        assert!(!valid(&original, &format!(r"{root}other\saved\{id}")));
+        for tail in [
+            "", ".", "..", "x\0", "x:y", "x::$DATA", r"\x", r"x\", r"a\\x", r"a\.\x", r"a\..\x",
+            r"a:b\x", "a/x",
+        ] {
+            assert!(!valid(&format!("{root}{tail}"), &retained), "{tail:?}");
+            assert!(
+                !valid(&original, &format!(r"{root}{tail}\{id}")),
+                "{tail:?}"
+            );
+        }
+    }
+
+    #[test]
     fn move_requires_a_volume_guid_directory() {
         for path in [
+            r"C:\file",
+            r"\\.\C:\file",
+            r"\\?\GLOBALROOT\Device\file",
             r"\\server\share\file",
             r"\\?\UNC\server\share\file",
             r"\\?\Z:\file",

@@ -326,8 +326,7 @@ pub fn rename_no_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 use std::os::windows::io::BorrowedHandle;
 
-#[cfg(any(windows, test))]
-fn is_nt_component(name: &std::ffi::OsStr) -> bool {
+pub(crate) fn is_nt_component(name: &std::ffi::OsStr) -> bool {
     let bytes = name.as_encoded_bytes();
     !matches!(bytes, b"" | b"." | b"..")
         && !bytes

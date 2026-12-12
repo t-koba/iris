@@ -408,7 +408,18 @@ same-user changes. The rename preserves the original file ACL and streams;
 the directory check does not make the file itself private. Lookup and restore
 do not require the directory to remain private.
 
-Errors and cancellation never trigger cleanup. After restart, `locate` checks
+Errors and cancellation never trigger cleanup. Before opening either recorded
+location, lookup, restore and acknowledgment require the writer’s exact sibling
+layout and generated retained name under `\\?\Volume{GUID}\`. Raw names must
+be valid Unicode without empty, `.` or `..` components, forward slashes, NULs
+or stream selectors. Recovery walks from the volume root down, retaining and
+checking plain NTFS directories and exact final spellings at each open, including
+the file. Unlike configured source pinning it never probes the full parent first.
+These opens still use absolute paths. They assume a stable volume namespace and
+no concurrent reparse changes to retained ancestors: post-open checks cannot
+rule out network access during resolution under such changes.
+
+After restart, `locate` checks
 both recorded identities (parent and file) at a candidate name; no proof does
 not mean absence. Lookup is read-only. Explicit restore requires the exact
 selected disk row, the generated recovery ID as the retained leaf, canonical

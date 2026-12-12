@@ -1,6 +1,6 @@
 //! Journaled local move retention prototype and explicit recovery.
 use iris_backends::localfs::{
-    move_pin::{windows::hold_recovery_file, RecoveryFileProof},
+    move_pin::{validate_recovery_locations, windows::hold_recovery_file, RecoveryFileProof},
     stable_id::windows_file_id,
 };
 use iris_jobstore::{
@@ -22,6 +22,9 @@ pub fn locate(store: &JobStore, id: &str) -> Result<Option<HeldLocation>, JobSto
         return Ok(None);
     };
     let (original, retained) = intent.paths()?;
+    if validate_recovery_locations(&original, &retained, id).is_err() {
+        return Ok(None);
+    }
     let held = hold(&intent, &retained, intent.recovery_parent)
         .map(HeldLocation::Retained)
         .or_else(|| hold(&intent, &original, intent.original_parent).map(HeldLocation::Original));
@@ -77,11 +80,10 @@ pub(crate) mod retention {
         if !selected_on_disk(store, selected) {
             return Err(Refused::Journal);
         }
-        let (original, _) = selected.paths().map_err(|_| Refused::Journal)?;
+        let (original, retained) = selected.paths().map_err(|_| Refused::Journal)?;
+        validate_recovery_locations(&original, &retained, &selected.recovery_id)
+            .map_err(|_| Refused::Pin)?;
         let proof = hold(selected, &original, selected.original_parent).ok_or(Refused::Pin)?;
-        if !proof.has_exact_path(&original).map_err(|_| Refused::Pin)? {
-            return Err(Refused::Pin);
-        }
         store
             .remove_move_recovery(selected, proof)
             .map_err(|_| Refused::Journal)
@@ -179,6 +181,8 @@ pub(crate) mod retention {
                 source,
             };
             intent.paths().map_err(|_| Refused::Pin)?;
+            validate_recovery_locations(&original, &retained, &intent.recovery_id)
+                .map_err(|_| Refused::Pin)?;
             Ok(Self {
                 file,
                 sibling,
@@ -392,8 +396,19 @@ pub(crate) mod retention {
             assert!(store.move_recovery(&id).unwrap().is_none());
             assert_eq!(store.move_recoveries(None, 3).unwrap().len(), 1);
             store.insert_move_recovery(&alias).unwrap();
+            assert!(locate(&store, &id).unwrap().is_none());
             assert_eq!(acknowledge(&store, &alias), Err(Refused::Pin));
             assert!(selected_on_disk(&store, &alias));
+            // A malformed unused location must also prevent an original pin.
+            store.remove_move_recovery(&alias, ()).unwrap();
+            let bad = MoveRecovery {
+                retained_path: MoveRecovery::locator(&root.join("nested/saved").join(&id)),
+                ..selected
+            };
+            store.insert_move_recovery(&bad).unwrap();
+            assert!(locate(&store, &id).unwrap().is_none());
+            assert_eq!(acknowledge(&store, &bad), Err(Refused::Pin));
+            assert!(selected_on_disk(&store, &bad));
             assert_eq!(fs::read(root.join(r"nested\原本")).unwrap(), b"original");
         }
 
@@ -414,6 +429,19 @@ pub(crate) mod retention {
                 PathBuf::from(name)
             };
             assert_eq!(acknowledge(&store, &selected), Err(Refused::Pin));
+            // Even a matching retained file cannot authorize an alias for
+            // the recorded destination.
+            store.remove_move_recovery(&selected, ()).unwrap();
+            let alias = MoveRecovery {
+                original_path: MoveRecovery::locator(&root.join(r"nested\原本")),
+                ..selected.clone()
+            };
+            store.insert_move_recovery(&alias).unwrap();
+            assert!(locate(&store, &id).unwrap().is_none());
+            assert_eq!(restore(&store, &alias), Err(Refused::Pin));
+            assert!(selected_on_disk(&store, &alias));
+            store.remove_move_recovery(&alias, ()).unwrap();
+            store.insert_move_recovery(&selected).unwrap();
             // A later directory ACL change must not strand an existing file.
             fixture_acl(root, "O:USERD:P(A;;FA;;;USER)(A;;FR;;;S-1-0-0)", true);
             fs::write(stream(&retained), b"extra").unwrap();
