@@ -100,13 +100,15 @@ pub fn clear_selected(store: &JobStore, selected: &MoveRecovery) -> bool {
 pub(crate) mod retention {
     use super::*;
     use iris_backends::localfs::move_pin::{
-        require_move_source_pin,
+        local_move_pin, require_move_source_pin,
         windows::{final_path_by_handle, stable_id_string, RecoveryRestore, RecoverySibling},
+        LocalMoveSourcePin,
     };
     use iris_core_domain::types::object::{BackendId, ObjectRef, StableId};
     use std::{
         fs::File,
         path::{Path, PathBuf},
+        sync::Arc,
     };
 
     #[derive(Debug, PartialEq)]
@@ -158,9 +160,23 @@ pub(crate) mod retention {
 
     // No clone, external release or cleanup: dropping at any point closes
     // handles only. In particular an ack error need not mean rollback.
-    pub struct Pending {
-        file: File,
+    struct Source(Arc<LocalMoveSourcePin>);
+
+    pub struct Reservation {
+        source: Source,
+        store: Arc<JobStore>,
         sibling: RecoverySibling,
+    }
+
+    impl Drop for Source {
+        fn drop(&mut self) {
+            self.0.release_all();
+        }
+    }
+
+    pub struct Pending {
+        reservation: Reservation,
+        file: File,
         _chain: Vec<File>,
         _ancestors: Vec<File>,
         intent: MoveRecovery,
@@ -175,14 +191,41 @@ pub(crate) mod retention {
         ))
     }
 
-    impl Pending {
-        pub fn take(
+    impl Reservation {
+        pub fn prepare(
+            store: Arc<JobStore>,
             object: &ObjectRef,
             backend: &BackendId,
             recovery_dir: &Path,
             directory_id: &StableId,
         ) -> Result<Self, Refused> {
             let pin = require_move_source_pin(object, backend).map_err(|_| Refused::Pin)?;
+            let source = Source(local_move_pin(object).ok_or(Refused::Pin)?.clone());
+            if !store.is_file_backed() {
+                return Err(Refused::Journal);
+            }
+            if pin.is_ancestors_released()
+                || pin.with_file(stable_id_string).map_err(|_| Refused::Pin)? != pin.stable_id.0
+            {
+                return Err(Refused::Pin);
+            }
+            let sibling = pin
+                .with_parent(|parent| RecoverySibling::hold(parent, recovery_dir, directory_id))
+                .map_err(|_| Refused::Pin)?;
+            Ok(Self {
+                source,
+                store,
+                sibling,
+            })
+        }
+
+        pub fn take(self, verified: &ObjectRef) -> Result<Pending, Refused> {
+            let pin = &self.source.0;
+            if verified.key != pin.key
+                || !local_move_pin(verified).is_some_and(|other| Arc::ptr_eq(pin, other))
+            {
+                return Err(Refused::Pin);
+            }
             // Drain even a partial pin. A concurrent release can only deny
             // the handoff, never invalidate handles already taken.
             let (Some(file), Some(chain), Some(ancestors)) =
@@ -195,8 +238,7 @@ pub(crate) mod retention {
                 return Err(Refused::Pin);
             }
             let parent = chain.last().ok_or(Refused::Pin)?;
-            let sibling = RecoverySibling::hold(parent, recovery_dir, directory_id)
-                .map_err(|_| Refused::Pin)?;
+            let sibling = &self.sibling;
             let (original_volume, original_parent) = identity(parent)?;
             let (recovery_volume, recovery_parent) = identity(sibling.directory())?;
             if volume != original_volume || volume != recovery_volume {
@@ -223,29 +265,31 @@ pub(crate) mod retention {
             intent.paths().map_err(|_| Refused::Pin)?;
             validate_recovery_locations(&original, &retained, &intent.recovery_id)
                 .map_err(|_| Refused::Pin)?;
-            Ok(Self {
+            Ok(Pending {
                 file,
-                sibling,
+                reservation: self,
                 _chain: chain,
                 _ancestors: ancestors,
                 intent,
             })
         }
+    }
 
+    impl Pending {
         /// Blocking. The writer must acknowledge this exact, fresh intent
         /// before the same file handle can change names.
-        pub fn retain(self, store: Option<&JobStore>) -> Result<String, Refused> {
-            self.record(store)?;
-            self.sibling
+        pub fn retain(self) -> Result<String, Refused> {
+            self.record()?;
+            self.reservation
+                .sibling
                 .rename_no_replace(&self.file)
                 .map_err(|_| Refused::Rename)?;
             Ok(self.intent.recovery_id)
         }
 
-        fn record(&self, store: Option<&JobStore>) -> Result<(), Refused> {
-            store
-                .filter(|s| s.is_file_backed())
-                .ok_or(Refused::Journal)?
+        fn record(&self) -> Result<(), Refused> {
+            self.reservation
+                .store
                 .insert_move_recovery(&self.intent)
                 .map_err(|_| Refused::Journal)
         }
@@ -340,25 +384,42 @@ pub(crate) mod retention {
             (temp, id)
         }
 
-        async fn try_pin(root: &Path, sibling: &str, id: &StableId) -> Result<Pending, Refused> {
+        async fn try_pin(
+            store: &Arc<JobStore>,
+            root: &Path,
+            sibling: &str,
+            id: &StableId,
+        ) -> Result<Pending, Refused> {
             let (_, backend, object) = capture(root).await;
-            Pending::take(&object, &backend, Path::new(sibling), id)
+            Reservation::prepare(store.clone(), &object, &backend, Path::new(sibling), id)?
+                .take(&object)
         }
 
-        async fn pin(root: &Path, id: &StableId) -> Pending {
-            try_pin(root, "saved", id).await.unwrap()
+        async fn pin(store: &Arc<JobStore>, root: &Path, id: &StableId) -> Pending {
+            try_pin(store, root, "saved", id).await.unwrap()
         }
 
         #[tokio::test]
         async fn localfs_pinned_move_rejects_invalid_handoff() {
             let (temp, saved) = setup().await;
             let root = temp.path();
-            let refused = |object: &ObjectRef, backend: &BackendId| {
-                assert!(matches!(
-                    Pending::take(object, backend, Path::new("saved"), &saved),
-                    Err(Refused::Pin)
-                ));
+            let store = Arc::new(JobStore::open(&root.join("jobs.sqlite")).unwrap());
+            let prepare = |object: &ObjectRef, backend: &BackendId| {
+                Reservation::prepare(store.clone(), object, backend, Path::new("saved"), &saved)
             };
+            let refused = |object: &ObjectRef, backend: &BackendId| {
+                assert!(matches!(prepare(object, backend), Err(Refused::Pin)));
+            };
+            let (_, backend, object) = capture(root).await;
+            let reservation = prepare(&object, &backend).unwrap();
+            let (other, _) = setup().await;
+            let (_, _, mut different) = capture(other.path()).await;
+            // A matching entry key cannot substitute for the reserved pin.
+            different.key = object.key.clone();
+            assert!(matches!(reservation.take(&different), Err(Refused::Pin)));
+            assert!(require_move_source_pin(&object, &backend)
+                .unwrap()
+                .is_fully_released());
             let (adapter, backend, object) = capture(root).await;
             let mut wrong = object.clone();
             wrong.key.stable_id = saved.clone();
@@ -372,6 +433,14 @@ pub(crate) mod retention {
             drop(pin.take_ancestors().unwrap());
             refused(&object, &backend);
             assert!(pin.is_fully_released());
+
+            let (_, backend, object) = capture(root).await;
+            let reservation = prepare(&object, &backend).unwrap();
+            let pin = require_move_source_pin(&object, &backend).unwrap();
+            drop(pin.take_chain().unwrap());
+            assert!(matches!(reservation.take(&object), Err(Refused::Pin)));
+            assert!(pin.is_fully_released());
+            assert!(store.move_recoveries(None, 1).unwrap().is_empty());
 
             // Preserve all real handles but substitute another native identity.
             use iris_backends::localfs::move_pin::{pinned_context, windows::create_pin};
@@ -391,11 +460,13 @@ pub(crate) mod retention {
         async fn localfs_pinned_move_checks_directory_at_pin_and_retention() {
             let (temp, saved) = setup().await;
             let root = temp.path();
+            let store = Arc::new(JobStore::open(&root.join("jobs.sqlite")).unwrap());
             fixture_acl(root, "O:USERD:P(A;OICI;FA;;;USER)", false);
             assert!(create(root).await.is_err());
             fs::create_dir(root.join(r"nested\ordinary")).unwrap();
             assert!(matches!(
                 try_pin(
+                    &store,
                     root,
                     "ordinary",
                     &get_stable_id(&root.join(r"nested\ordinary")).unwrap()
@@ -421,18 +492,18 @@ pub(crate) mod retention {
                     .open(root.join(r"nested\saved"))
                     .unwrap();
                 assert!(matches!(
-                    try_pin(root, "saved", &saved).await,
+                    try_pin(&store, root, "saved", &saved).await,
                     Err(Refused::Pin)
                 ));
             }
             fixture_acl(root, "O:USERD:P(A;;FA;;;OW)", true);
-            let pending = pin(root, &saved).await;
+            let pending = pin(&store, root, &saved).await;
             let intent = pending.intent.clone();
-            let store = JobStore::open(&root.join("jobs.sqlite")).unwrap();
+
             fixture_acl(root, "O:USERD:P(A;;FA;;;USER)(A;;FR;;;S-1-0-0)", true);
-            assert_eq!(pending.retain(Some(&store)), Err(Refused::Rename));
+            assert_eq!(pending.retain(), Err(Refused::Rename));
             assert!(matches!(
-                try_pin(root, "saved", &saved).await,
+                try_pin(&store, root, "saved", &saved).await,
                 Err(Refused::Pin)
             ));
             let (original, retained) = intent.paths().unwrap();
@@ -445,28 +516,27 @@ pub(crate) mod retention {
         async fn localfs_pinned_move_requires_fresh_durable_ack() {
             let (temp, saved) = setup().await;
             let root = temp.path();
+            let db = root.join("jobs.sqlite");
+            let store = Arc::new(JobStore::open(&db).unwrap());
             let root_id = get_stable_id(root).unwrap();
             let relative = Path::new(r"nested\原本");
             assert!(matches!(
-                try_pin(root, "saved", &root_id).await,
+                try_pin(&store, root, "saved", &root_id).await,
                 Err(Refused::Pin)
             ));
-            assert_eq!(pin(root, &saved).await.retain(None), Err(Refused::Journal));
-            let memory = JobStore::open_in_memory().unwrap();
-            assert_eq!(
-                pin(root, &saved).await.retain(Some(&memory)),
+            let memory = Arc::new(JobStore::open_in_memory().unwrap());
+            assert!(matches!(
+                try_pin(&memory, root, "saved", &saved).await,
                 Err(Refused::Journal)
-            );
-            let db = root.join("jobs.sqlite");
-            let store = JobStore::open(&db).unwrap();
-            let pending = pin(root, &saved).await;
+            ));
+            let pending = pin(&store, root, &saved).await;
             let id = pending.intent.recovery_id.clone();
-            pending.record(Some(&store)).unwrap();
+            pending.record().unwrap();
             assert!(locate(&store, &id).unwrap().is_none());
             assert_eq!(acknowledge(&store, &pending.intent), Err(Refused::Pin));
             drop(pending); // interrupted just after acknowledgement
             drop(store);
-            let store = JobStore::open(&db).unwrap();
+            let store = Arc::new(JobStore::open(&db).unwrap());
             assert!(matches!(
                 locate(&store, &id).unwrap(),
                 Some(HeldLocation::Original(_))
@@ -477,10 +547,10 @@ pub(crate) mod retention {
                 ..selected.clone()
             };
             assert_eq!(acknowledge(&store, &alias), Err(Refused::Journal));
-            let next = pin(root, &saved).await;
+            let next = pin(&store, root, &saved).await;
             assert_ne!(next.intent.recovery_id, id);
-            next.record(Some(&store)).unwrap();
-            assert_eq!(next.retain(Some(&store)), Err(Refused::Journal));
+            next.record().unwrap();
+            assert_eq!(next.retain(), Err(Refused::Journal));
             assert_eq!(store.move_recoveries(None, 3).unwrap().len(), 2);
             acknowledge(&store, &selected).unwrap();
             drop(store);
@@ -511,6 +581,11 @@ pub(crate) mod retention {
             let db = root.join("jobs.sqlite");
             use tokio::io::AsyncReadExt;
             let (adapter, backend, object) = capture(root).await;
+            let store = Arc::new(JobStore::open(&db).unwrap());
+            let prepare = || {
+                Reservation::prepare(store.clone(), &object, &backend, Path::new("saved"), &saved)
+            };
+            let reservation = prepare().unwrap();
             let mut bytes = Vec::new();
             adapter
                 .read(&object, None)
@@ -526,13 +601,13 @@ pub(crate) mod retention {
                 .unwrap()
                 .with_file(|f| Ok(f.as_raw_handle()))
                 .unwrap();
-            let take = || Pending::take(&object, &backend, Path::new("saved"), &saved);
-            let pending = take().unwrap();
+            let pending = reservation.take(&object).unwrap();
             assert_eq!(pending.file.as_raw_handle(), handle);
-            assert!(matches!(take(), Err(Refused::Pin)));
+            assert!(matches!(prepare(), Err(Refused::Pin)));
             adapter.release_move_source_pin(&object).await.unwrap();
             assert!(fs::rename(root.join(r"nested\原本"), root.join("other")).is_err());
-            let id = pending.retain(Some(&JobStore::open(&db).unwrap())).unwrap();
+            let id = pending.retain().unwrap();
+            drop(store);
             let store = JobStore::open(&db).unwrap();
             let selected = store.move_recovery(&id).unwrap().unwrap();
             assert_eq!(
@@ -626,12 +701,12 @@ pub(crate) mod retention {
             let (temp, saved) = setup().await;
             let root = temp.path();
             let db = root.join("jobs.sqlite");
-            let store = JobStore::open(&db).unwrap();
-            let pending = pin(root, &saved).await;
+            let store = Arc::new(JobStore::open(&db).unwrap());
+            let pending = pin(&store, root, &saved).await;
             let collision = pending.intent.clone();
             let (original, occupied) = collision.paths().unwrap();
             fs::write(&occupied, b"occupied").unwrap();
-            assert_eq!(pending.retain(Some(&store)), Err(Refused::Rename));
+            assert_eq!(pending.retain(), Err(Refused::Rename));
             assert!(
                 store
                     .move_recovery(&collision.recovery_id)
@@ -645,7 +720,7 @@ pub(crate) mod retention {
                 locate(&store, &collision.recovery_id).unwrap(),
                 Some(HeldLocation::Original(_))
             ));
-            let id = pin(root, &saved).await.retain(Some(&store)).unwrap();
+            let id = pin(&store, root, &saved).await.retain().unwrap();
             assert!(!original.try_exists().unwrap());
             drop(store);
             fs::write(&original, b"replacement").unwrap();

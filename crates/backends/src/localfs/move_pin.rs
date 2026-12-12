@@ -152,6 +152,20 @@ impl LocalMoveSourcePin {
         f(file)
     }
 
+    /// Borrow the pinned parent without consuming the chain needed for reads.
+    #[cfg(windows)]
+    pub fn with_parent<T>(&self, f: impl FnOnce(&File) -> io::Result<T>) -> io::Result<T> {
+        let chain = self
+            .chain
+            .lock()
+            .map_err(|_| io::Error::other("move source pin is poisoned"))?;
+        let parent = chain
+            .as_ref()
+            .and_then(|handles| handles.last())
+            .ok_or_else(|| io::Error::other("missing move source parent"))?;
+        f(parent)
+    }
+
     /// Clone the handle for pinned reads. Duplicated handles share the Windows
     /// file cursor, and `seek_read` updates it; all readers for this pin must
     /// use the same lock from [`Self::read_cursor_lock`].

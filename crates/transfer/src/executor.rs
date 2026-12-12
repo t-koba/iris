@@ -3218,9 +3218,16 @@ mod tests {
     // opts into `can_pin_move_source` and injects test faults; pin/stat/read/delete/release
     // all run the production `LocalFsAdapter` against tempdirs.
     #[cfg(windows)]
+    enum RetentionOperation {
+        Ready(Arc<JobStore>, StableId),
+        Reserved(crate::move_recovery::retention::Reservation),
+        Spent,
+    }
+
+    #[cfg(windows)]
     struct LocalFsPinMoveAdapter {
         inner: LocalFsAdapter,
-        retention: Option<(JobStore, StableId)>,
+        retention: Option<Mutex<RetentionOperation>>,
         cancel_before_handoff: Option<TransferControl>,
         release_calls: AtomicU32,
         delete_calls: AtomicU32,
@@ -3377,7 +3384,28 @@ mod tests {
             })
         }
         async fn pin_move_source(&self, source: &ObjectRef) -> Result<ObjectRef, BackendError> {
-            self.inner.pin_move_source(source).await
+            let pinned = self.inner.pin_move_source(source).await?;
+            if let Some(operation) = &self.retention {
+                use RetentionOperation::*;
+                let mut state = operation.lock().unwrap();
+                let Ready(store, directory) = &*state else {
+                    return Err(BackendError::Unsupported {
+                        operation: "retention operation reused",
+                    });
+                };
+                let reservation = crate::move_recovery::retention::Reservation::prepare(
+                    store.clone(),
+                    &pinned,
+                    &source.key.backend_id,
+                    std::path::Path::new("saved"),
+                    directory,
+                );
+                *state = Spent;
+                *state = Reserved(reservation.map_err(|_| BackendError::Unsupported {
+                    operation: "retention preflight",
+                })?);
+            }
+            Ok(pinned)
         }
         async fn verify_pinned_move_destination_current(
             &self,
@@ -3394,23 +3422,30 @@ mod tests {
         }
         async fn delete_pinned_move_source(&self, source: &ObjectRef) -> Result<(), BackendError> {
             self.delete_calls.fetch_add(1, Ordering::Relaxed);
-            if let Some((store, directory)) = &self.retention {
-                // Substitute retention for disposition on the executor's verified pin.
-                crate::move_recovery::retention::Pending::take(
-                    source,
-                    &source.key.backend_id,
-                    std::path::Path::new("saved"),
-                    directory,
-                )
-                .unwrap()
-                .retain(Some(store))
-                .unwrap();
-                return Ok(());
+            if let Some(operation) = &self.retention {
+                use RetentionOperation::*;
+                let Reserved(reservation) =
+                    std::mem::replace(&mut *operation.lock().unwrap(), Spent)
+                else {
+                    return Err(BackendError::Unsupported {
+                        operation: "missing retention reservation",
+                    });
+                };
+                return reservation
+                    .take(source)
+                    .and_then(|pending| pending.retain())
+                    .map(|_| ())
+                    .map_err(|_| BackendError::Unsupported {
+                        operation: "retention handoff",
+                    });
             }
             self.inner.delete_pinned_move_source(source).await
         }
         async fn release_move_source_pin(&self, source: &ObjectRef) -> Result<(), BackendError> {
             self.release_calls.fetch_add(1, Ordering::Relaxed);
+            if let Some(operation) = &self.retention {
+                *operation.lock().unwrap() = RetentionOperation::Spent;
+            }
             self.inner.release_move_source_pin(source).await
         }
         async fn write_object(
@@ -3600,6 +3635,12 @@ mod tests {
         assert_eq!(src_backend.release_calls.load(Ordering::Relaxed), 1);
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn localfs_pinned_move_invalid_retention_prevents_overwrite() {
+        check_localfs_retention(RetentionCase::InvalidDirectory).await;
+    }
+
     // A conflicting destination fails the move, keeps the source intact, and
     // still releases the production pin.
     #[cfg(windows)]
@@ -3629,6 +3670,7 @@ mod tests {
     #[cfg(windows)]
     #[derive(Clone, Copy, PartialEq)]
     enum RetentionCase {
+        InvalidDirectory,
         Conflict,
         Mismatch,
         Cancel,
@@ -3650,7 +3692,7 @@ mod tests {
         let destination = destination_root.path().join("moved.bin");
         let expected: &[u8] = if case == Mismatch {
             b"qinned windows source stays"
-        } else if case == Conflict {
+        } else if matches!(case, Conflict | InvalidDirectory) {
             let existing = b"existing destination wins";
             fs::write(&destination, existing)
                 .await
@@ -3688,7 +3730,15 @@ mod tests {
             RecoverySibling::create_directory(chain.last().unwrap(), "saved").unwrap()
         };
         let db = source_root.path().join("jobs.sqlite");
-        src_backend.retention = Some((JobStore::open(&db).unwrap(), directory));
+        let directory = if case == InvalidDirectory {
+            StableId("wrong".into())
+        } else {
+            directory
+        };
+        src_backend.retention = Some(Mutex::new(RetentionOperation::Ready(
+            Arc::new(JobStore::open(&db).unwrap()),
+            directory,
+        )));
         let control = TransferControl::new();
         if case == Cancel {
             src_backend.cancel_before_handoff = Some(control.clone());
@@ -3711,12 +3761,24 @@ mod tests {
             &dst,
             &tx,
             MoveCopyOptions {
+                on_conflict: if case == InvalidDirectory {
+                    ConflictResolution::Overwrite
+                } else {
+                    ConflictResolution::Fail
+                },
                 control: Some(&control),
                 ..Default::default()
             },
         )
         .await;
-        assert_eq!(src_backend.release_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            src_backend.release_calls.load(Ordering::Relaxed),
+            u32::from(case != InvalidDirectory)
+        );
+        assert!(matches!(
+            *src_backend.retention.as_ref().unwrap().lock().unwrap(),
+            RetentionOperation::Spent
+        ));
         assert_eq!(
             src_backend.delete_calls.load(Ordering::Relaxed),
             u32::from(case == Restore)
@@ -3754,6 +3816,12 @@ mod tests {
                     "{error}"
                 );
             }
+            InvalidDirectory => assert!(matches!(
+                result,
+                Err(BackendError::Unsupported {
+                    operation: "retention preflight"
+                })
+            )),
             Conflict => assert!(matches!(result, Err(BackendError::Conflict { .. }))),
         }
         assert!(store.move_recoveries(None, 1).unwrap().is_empty());
