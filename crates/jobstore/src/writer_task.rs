@@ -509,6 +509,39 @@ fn collect_batch(
     (batch, shutdown_requested)
 }
 
+// Only plain replacements can supersede earlier writes. Everything else is
+// an ordering barrier, including job transitions that clean up range sessions.
+fn batch_keep_mask(batch: &[WriteCommand]) -> Vec<bool> {
+    #[derive(Hash, PartialEq, Eq)]
+    enum Key<'a> {
+        Progress(&'a TaskId),
+        Job(&'a JobId),
+        Chunk(&'a JobId, u64, u64),
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut keep = vec![true; batch.len()];
+    for (command, retain) in batch.iter().zip(&mut keep).rev() {
+        let key = match command {
+            WriteCommand::UpdateTaskProgress { task_id, .. } => Key::Progress(task_id),
+            WriteCommand::UpdateJobState { job_id, state, .. }
+                if !matches!(state, JobState::Completed | JobState::Canceled) =>
+            {
+                Key::Job(job_id)
+            }
+            WriteCommand::UpsertChunkState { chunk } => {
+                Key::Chunk(&chunk.job_id, chunk.entry_index, chunk.offset)
+            }
+            _ => {
+                seen = Default::default();
+                continue;
+            }
+        };
+        *retain = seen.insert(key);
+    }
+    keep
+}
+
 #[tracing::instrument(skip(repository, rx))]
 fn writer_loop(
     repository: JobStoreRepository,
@@ -518,41 +551,9 @@ fn writer_loop(
     while let Ok(first_command) = rx.recv() {
         let (batch, shutdown_requested) = collect_batch(first_command, &rx, policy);
 
-        let mut latest_task_progress = std::collections::HashMap::<TaskId, usize>::new();
-        let mut latest_job_state = std::collections::HashMap::<JobId, usize>::new();
-        let mut latest_chunk_state = std::collections::HashMap::<(JobId, u64, u64), usize>::new();
-        let mut skipped = vec![false; batch.len()];
-
-        for (index, command) in batch.iter().enumerate() {
-            match command {
-                WriteCommand::UpdateTaskProgress { task_id, .. } => {
-                    if let Some(previous) = latest_task_progress.insert(task_id.clone(), index) {
-                        skipped[previous] = true;
-                    }
-                }
-                WriteCommand::UpdateJobState { job_id, .. } => {
-                    if let Some(previous) = latest_job_state.insert(job_id.clone(), index) {
-                        skipped[previous] = true;
-                    }
-                }
-                WriteCommand::UpsertChunkState { chunk } => {
-                    let key = (chunk.job_id.clone(), chunk.entry_index, chunk.offset);
-                    if let Some(previous) = latest_chunk_state.insert(key, index) {
-                        skipped[previous] = true;
-                    }
-                }
-                // Later updates must not hide earlier ones from a queued read.
-                WriteCommand::Read(_) => {
-                    latest_task_progress.clear();
-                    latest_job_state.clear();
-                    latest_chunk_state.clear();
-                }
-                _ => {}
-            }
-        }
-
-        for (index, command) in batch.into_iter().enumerate() {
-            if skipped[index] {
+        let keep = batch_keep_mask(&batch);
+        for (command, keep) in batch.into_iter().zip(keep) {
+            if !keep {
                 continue;
             }
             if let Err(error) = apply_command(&repository, command) {
@@ -723,6 +724,41 @@ mod tests {
         WriteCommand::UpdateTaskProgress {
             task_id: TaskId(7),
             bytes_completed,
+        }
+    }
+
+    #[test]
+    fn only_replace_updates_between_barriers() {
+        let job = |state| WriteCommand::UpdateJobState {
+            job_id: JobId(1),
+            state,
+            updated_at: String::new(),
+        };
+        let (ack, _rx) = mpsc::channel();
+        for barrier in [
+            WriteCommand::Flush { ack: ack.clone() },
+            WriteCommand::SaveJob {
+                job: sample_job(),
+                ack,
+            },
+            WriteCommand::Read(Box::new(|_| {})),
+            job(JobState::Completed),
+            job(JobState::Canceled),
+        ] {
+            let batch = [
+                progress(1),
+                job(JobState::Queued),
+                progress(2),
+                job(JobState::Running),
+                barrier,
+                progress(3),
+                job(JobState::Paused),
+                progress(4),
+            ];
+            assert_eq!(
+                batch_keep_mask(&batch),
+                [false, false, true, true, true, false, true, true]
+            );
         }
     }
 
