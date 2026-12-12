@@ -218,15 +218,17 @@ pub(crate) mod retention {
         }
         let ancestors_released = pin.is_ancestors_released();
         let file_id = pin.with_file(stable_id_string);
+        // Booleans only: never print filesystem identities.
         probe(format!(
-            "DISCARD-PROBE with_parent ancestors_released={ancestors_released} file_id={file_id:?} pin_stable={}",
-            pin.stable_id.0
+            "DISCARD-PROBE with_parent ancestors_released={ancestors_released} file_ok={} file_matches={}",
+            file_id.is_ok(),
+            file_id.as_deref() == Ok(pin.stable_id.0.as_str()),
         ));
         if ancestors_released || file_id.map_err(|_| Refused::Pin)? != pin.stable_id.0 {
             return Err(Refused::Pin);
         }
-        let parent_id = pin.with_parent(stable_id_string);
-        probe(format!("DISCARD-PROBE with_parent parent_id={parent_id:?}"));
+        let parent_ok = pin.with_parent(stable_id_string).is_ok();
+        probe(format!("DISCARD-PROBE with_parent parent_ok={parent_ok}"));
         pin.with_parent(|parent| action(parent, stable_id_string(parent)?))
             .map_err(|_| Refused::Pin)
     }
