@@ -123,7 +123,11 @@ pub fn probe_passthrough_candidate(data: &[u8], hint: &ThumbnailHint) -> Option<
 }
 
 /// Service renditions are untrusted: never pass encoded bytes straight to the cache.
-pub(crate) fn decode_direct(data: Vec<u8>, max_dimension: u32) -> Option<ThumbnailResult> {
+pub(crate) fn decode_direct(
+    data: Vec<u8>,
+    max_dimension: u32,
+    policy: crate::pipeline::DirectThumbnailLimits,
+) -> Option<ThumbnailResult> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(data))
         .with_guessed_format()
         .ok()?;
@@ -133,11 +137,10 @@ pub(crate) fn decode_direct(data: Vec<u8>, max_dimension: u32) -> Option<Thumbna
     ) {
         return None;
     }
-    // Allow high-density tiles, not full photos, even when the service claims a small size.
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(512);
-    limits.max_image_height = Some(512);
-    limits.max_alloc = Some(8 * 1024 * 1024);
+    limits.max_image_width = Some(policy.max_edge_px);
+    limits.max_image_height = Some(policy.max_edge_px);
+    limits.max_alloc = Some(policy.max_alloc_bytes);
     reader.limits(limits);
     let mut result = encode_resized_image(reader.decode().ok()?, max_dimension, None)?;
     result.source = ThumbnailSource::DirectApi;

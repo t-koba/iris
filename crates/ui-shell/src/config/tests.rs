@@ -638,13 +638,14 @@ fn notification_timeout_setting_is_clamped_on_read() {
 }
 
 #[test]
-fn pdf_text_search_settings_default_on_old_files_and_preserve_overrides() {
+fn decoder_settings_default_on_old_files_and_preserve_overrides() {
     let mut old = serde_json::to_value(SettingsFile {
         show_hidden_files: true,
         ..SettingsFile::default()
     })
     .unwrap();
     old.as_object_mut().unwrap().remove("pdf_text_search");
+    old.as_object_mut().unwrap().remove("direct_thumbnail");
     let loaded: SettingsFile = serde_json::from_value(old.clone()).unwrap();
     assert!(loaded.show_hidden_files);
     assert_eq!(
@@ -655,6 +656,8 @@ fn pdf_text_search_settings_default_on_old_files_and_preserve_overrides() {
             text_bytes: 1_048_576
         }
     );
+    assert_eq!(loaded.direct_thumbnail.max_edge_px, 512);
+    old["direct_thumbnail"] = serde_json::json!({"max_edge_px": 640});
     // Partial overrides inherit each missing field; zero is a real stop budget.
     old["pdf_text_search"] = serde_json::json!({"text_bytes": 0});
     let loaded: SettingsFile = serde_json::from_value(old).unwrap();
@@ -662,6 +665,8 @@ fn pdf_text_search_settings_default_on_old_files_and_preserve_overrides() {
     assert_eq!(loaded.pdf_text_search.text_bytes, 0);
     let saved = serde_json::to_string(&loaded).unwrap();
     let roundtrip: SettingsFile = serde_json::from_str(&saved).unwrap();
+    assert_eq!(roundtrip.direct_thumbnail.max_edge_px, 640);
+    assert_eq!(roundtrip.direct_thumbnail.max_alloc_bytes, 8_388_608);
     assert_eq!(roundtrip.pdf_text_search, loaded.pdf_text_search);
     assert_eq!(roundtrip.pdf_text_search.limits().text_bytes, 0);
 }

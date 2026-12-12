@@ -208,6 +208,20 @@ folder exceeds it, close Iris and raise the positive byte value for that account
 increase memory use. Other pCloud JSON responses, including upload responses, remain limited to 4 MiB.
 Older connection entries use the 16 MiB default.
 
+### Backend thumbnail limits
+
+Close Iris and edit the top-level `direct_thumbnail` object in `settings.json`. Omitted fields use these defaults:
+
+```json
+"direct_thumbnail": { "max_edge_px": 512, "max_alloc_bytes": 8388608 }
+```
+
+For each uncached backend JPEG, PNG or WebP thumbnail, `max_edge_px` limits both width and height
+in pixels before resizing. `max_alloc_bytes` sets the `image` decoder's `max_alloc` budget in bytes
+(8 MiB), not a cap on total RAM. Use nonnegative integers. Zero for either skips backend thumbnails;
+if decoding exceeds a limit, Iris falls back to the original file. These settings do not change the
+requested thumbnail size, download limits or original-file decoding.
+
 ### PDF text-search limits
 
 You can edit `pdf_text_search` in `settings.json` after closing Iris. Omitted values use these defaults, and

@@ -41,6 +41,13 @@ impl ThumbnailGenerationError {
 }
 
 impl AppRuntime {
+    pub fn set_direct_thumbnail_limits(&self, limits: DirectThumbnailLimits) {
+        *self
+            .direct_thumbnail
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = limits;
+    }
+
     pub fn track_thumbnail_task(
         &self,
         path: &str,
@@ -151,10 +158,15 @@ impl AppRuntime {
             let object_ref = self
                 .source_object_ref(object, &resolved)
                 .map_err(ThumbnailGenerationError::Failed)?;
+            let limits = *self
+                .direct_thumbnail
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             ThumbnailPipeline::generate(
                 resolved.adapter,
                 &object_ref,
                 source_size,
+                limits,
                 hint,
                 content_type,
                 cancel_token,
@@ -995,6 +1007,7 @@ mod tests {
                 resolved.adapter.clone(),
                 &object,
                 size,
+                Default::default(),
                 &ThumbnailHint {
                     max_dimension: 32,
                     preferred_formats: vec![ImageFormat::Jpeg],

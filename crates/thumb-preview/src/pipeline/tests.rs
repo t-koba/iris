@@ -162,6 +162,7 @@ async fn generate_test_video(
         backend,
         &object("sample.mp4"),
         source_size,
+        Default::default(),
         &ThumbnailHint {
             max_dimension: 16,
             preferred_formats: vec![ImageFormat::Jpeg],
@@ -410,6 +411,7 @@ async fn remote_pdf_downloads_if_ranges_or_size_are_unavailable() {
             backend.clone(),
             &object,
             source_size,
+            Default::default(),
             &ThumbnailHint {
                 max_dimension: 32,
                 preferred_formats: vec![ImageFormat::Jpeg],
@@ -522,6 +524,7 @@ async fn remote_pdf_with_no_thumbnail_does_not_fall_back_to_full_download() {
         &object("sample.pdf"),
         // Catalog sizes are only hints; generation refreshes the source length before seeking.
         SourceSize::Cached,
+        Default::default(),
         &ThumbnailHint {
             max_dimension: 32,
             preferred_formats: vec![ImageFormat::Jpeg],
@@ -573,6 +576,7 @@ async fn generate_does_not_redownload_a_complete_short_remote_probe() {
         Arc::new(backend),
         &object,
         SourceSize::Unavailable,
+        Default::default(),
         &hint,
         Some("image/png"),
         &CancellationToken::new(),
@@ -618,6 +622,7 @@ async fn generate_requests_only_the_tail_after_a_large_remote_probe() {
         Arc::new(backend),
         &object,
         SourceSize::Unavailable,
+        Default::default(),
         &hint,
         Some("image/bmp"),
         &CancellationToken::new(),
@@ -662,6 +667,7 @@ async fn generate_raw_thumbnail_via_structured_range_reads() {
             Arc::new(backend),
             &object,
             SourceSize::Unavailable,
+            Default::default(),
             &hint,
             content_type,
             &CancellationToken::new(),
@@ -732,6 +738,7 @@ async fn extensionless_raw_mime_previews_obey_feature_gates() {
             Arc::new(backend),
             &object(&format!("extensionless-{extension}")),
             SourceSize::Unavailable,
+            Default::default(),
             &hint,
             Some(mime),
             &CancellationToken::new(),
@@ -807,6 +814,7 @@ async fn generate_extensionless_remote_dng_preview_from_mime_ranges() {
         Arc::new(backend),
         &object("extensionless-dng"),
         SourceSize::Unavailable,
+        Default::default(),
         &hint,
         Some("image/x-adobe-dng"),
         &CancellationToken::new(),
@@ -836,6 +844,7 @@ async fn generate_unsupported_remote_raw_extension_fails_before_io() {
         Arc::new(backend),
         &object("unsupported.srw"),
         SourceSize::Unavailable,
+        Default::default(),
         &hint,
         Some("image/x-adobe-dng"),
         &CancellationToken::new(),
@@ -868,6 +877,7 @@ async fn generate_raw_without_embedded_preview_returns_unsupported() {
         Arc::new(backend),
         &object,
         SourceSize::Unavailable,
+        Default::default(),
         &hint,
         Some("image/x-adobe-dng"),
         &CancellationToken::new(),
@@ -1023,12 +1033,14 @@ async fn downloaded_temp_file_is_removed_after_decode_success_or_failure() {
 async fn direct_tile(
     backend: Arc<MemoryBackend>,
     size: SourceSize,
+    limits: DirectThumbnailLimits,
     token: &CancellationToken,
 ) -> Result<ThumbnailResult, BackendError> {
     ThumbnailPipeline::generate(
         backend,
         &object("photo.jpg"),
         size,
+        limits,
         &ThumbnailHint {
             max_dimension: 128,
             preferred_formats: vec![ImageFormat::Jpeg],
@@ -1048,6 +1060,7 @@ async fn direct_tile_measures_and_resizes_without_reading_original() {
     let tile = direct_tile(
         backend.clone(),
         SourceSize::Cached,
+        Default::default(),
         &CancellationToken::new(),
     )
     .await
@@ -1059,21 +1072,57 @@ async fn direct_tile_measures_and_resizes_without_reading_original() {
 }
 
 #[tokio::test]
-async fn direct_tile_skips_tiny_original_and_rejects_bad_or_oversized_renditions() {
+async fn direct_tile_skips_tiny_original_and_rejects_bad_renditions() {
     for (size, tile) in [
         (SourceSize::Current(Some(1024)), jpeg(176, 88)),
         (SourceSize::Unavailable, vec![0xff, 0xd8, 0xff]),
-        (SourceSize::Cached, jpeg(513, 64)),
     ] {
         let backend = Arc::new(MemoryBackend {
             bytes: jpeg(32, 16),
             tile: Some(tile),
             ..Default::default()
         });
-        let result = direct_tile(backend, size, &CancellationToken::new())
+        let result = direct_tile(backend, size, Default::default(), &CancellationToken::new())
             .await
             .unwrap();
         assert_eq!(result.source, ThumbnailSource::OriginalEncoded);
+    }
+}
+
+#[tokio::test]
+async fn direct_tile_applies_limits_before_resizing() {
+    let backend = Arc::new(MemoryBackend {
+        bytes: jpeg(32, 16),
+        tile: Some(jpeg(513, 64)),
+        ..Default::default()
+    });
+    let larger = DirectThumbnailLimits {
+        max_edge_px: 513,
+        ..Default::default()
+    };
+    for (limits, expected) in [
+        (
+            DirectThumbnailLimits::default(),
+            ThumbnailSource::OriginalEncoded,
+        ),
+        (larger, ThumbnailSource::DirectApi),
+        (
+            DirectThumbnailLimits {
+                max_alloc_bytes: 1024,
+                ..larger
+            },
+            ThumbnailSource::OriginalEncoded,
+        ),
+    ] {
+        let result = direct_tile(
+            backend.clone(),
+            SourceSize::Cached,
+            limits,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.source, expected);
     }
 }
 
@@ -1086,7 +1135,12 @@ async fn direct_tile_cancellation_drops_pending_request_without_fallback() {
     });
     let result = tokio::time::timeout(
         Duration::from_secs(2),
-        direct_tile(backend.clone(), SourceSize::Cached, &token),
+        direct_tile(
+            backend.clone(),
+            SourceSize::Cached,
+            Default::default(),
+            &token,
+        ),
     )
     .await
     .unwrap();

@@ -34,6 +34,24 @@ const RAW_MIME_EXTENSION_HINTS: &[(&str, &str)] = &[
     ("image/x-sigma-x3f", "x3f"),
 ];
 
+/// Per-rendition input limits for the backend thumbnail decoder. Zero disables direct tiles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectThumbnailLimits {
+    /// Maximum width and height in pixels before resizing (default 512 each).
+    pub max_edge_px: u32,
+    /// `image` decoder allocation budget in bytes (default 8 MiB), not total RAM.
+    pub max_alloc_bytes: u64,
+}
+
+impl Default for DirectThumbnailLimits {
+    fn default() -> Self {
+        Self {
+            max_edge_px: 512,
+            max_alloc_bytes: 8 * 1024 * 1024,
+        }
+    }
+}
+
 /// Fetches thumbnails in order of preference:
 ///
 /// 1. the backend's direct thumbnail API, when the capability exists
@@ -112,6 +130,7 @@ impl ThumbnailPipeline {
         backend: Arc<dyn BackendAdapter>,
         object: &ObjectRef,
         source_size: SourceSize,
+        direct_limits: DirectThumbnailLimits,
         hint: &ThumbnailHint,
         content_type: Option<&str>,
         cancel_token: &CancellationToken,
@@ -128,6 +147,8 @@ impl ThumbnailPipeline {
             _ => 0,
         };
         if probe_size != 0
+            && direct_limits.max_edge_px != 0
+            && direct_limits.max_alloc_bytes != 0
             && !matches!(source_size, SourceSize::Current(Some(size)) if size <= probe_size)
             && backend.capabilities().can_direct_thumbnail
         {
@@ -141,7 +162,7 @@ impl ThumbnailPipeline {
                 Ok(data) => {
                     let edge = hint.max_dimension;
                     let decoded = tokio::task::spawn_blocking(move || {
-                        image_generic::decode_direct(data, edge)
+                        image_generic::decode_direct(data, edge, direct_limits)
                     })
                     .await
                     .map_err(|e| BackendError::Internal(Box::new(e)))?;

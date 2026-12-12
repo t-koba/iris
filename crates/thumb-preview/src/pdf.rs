@@ -517,6 +517,7 @@ mod platform {
                         // Exercise thumbnail generation with the same Cached provenance
                         // produced when catalog metadata may contain a stale length.
                         SourceSize::Cached,
+                        Default::default(),
                         &ThumbnailHint {
                             max_dimension: 64,
                             preferred_formats: vec![super::ImageFormat::Jpeg],

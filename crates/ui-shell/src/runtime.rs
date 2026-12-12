@@ -84,7 +84,7 @@ use iris_platform_integration::mount::{
 use iris_platform_integration::path::{numbered_sibling_path, unique_sibling_path};
 use iris_thumb_preview::encoded::probe_encoded_image_bytes;
 use iris_thumb_preview::metadata::ImageMetadata;
-use iris_thumb_preview::pipeline::ThumbnailPipeline;
+use iris_thumb_preview::pipeline::{DirectThumbnailLimits, ThumbnailPipeline};
 use iris_transfer::executor::{
     client_relay_copy, delete_source_after_verify, move_via_copy_with_verify_and_control,
     CopyRelayOptions, MoveCopyOptions, ResumableTransferContext, TransferControl, TransferResult,
@@ -356,6 +356,7 @@ pub struct AppRuntime {
     map_tile_cache_writes: AtomicU64,
     session_cache: Option<SessionCache>,
     cache_encryption_policy: Mutex<CacheEncryptionPolicy>,
+    direct_thumbnail: Mutex<DirectThumbnailLimits>,
     thumbnail_tasks: Mutex<HashMap<String, TrackedThumbnailTask>>,
     thumbnail_cache_writes: AtomicU64,
     known_remote_paths: Mutex<KnownRemotePaths>,

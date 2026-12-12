@@ -4,6 +4,7 @@ use crate::state::{
     PropertiesPosition, DEFAULT_MEMORY_BUDGET_LIMIT_BYTES, DEFAULT_NOTIFICATION_TIMEOUT_SECS,
     DEFAULT_THUMBNAIL_CACHE_LIMIT_BYTES,
 };
+use iris_thumb_preview::pipeline::DirectThumbnailLimits;
 use serde::de;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeSet, HashSet};
@@ -189,6 +190,7 @@ pub struct LayoutConfig {
     pub remote_copy_undo_enabled: bool,
     pub notification_timeout_secs: u64,
     pub pdf_text_search: PdfTextSearchSettings,
+    pub direct_thumbnail: DirectThumbnailLimits,
     pub list_columns: Vec<ListColumnSpec>,
     pub secondary_list_columns: Vec<ListColumnSpec>,
     pub properties_split_ratio: f32,
@@ -237,6 +239,7 @@ impl Default for LayoutConfig {
             remote_copy_undo_enabled: true,
             notification_timeout_secs: DEFAULT_NOTIFICATION_TIMEOUT_SECS,
             pdf_text_search: PdfTextSearchSettings::default(),
+            direct_thumbnail: DirectThumbnailLimits::default(),
             list_columns: ListColumnSpec::default_columns(),
             secondary_list_columns: ListColumnSpec::default_columns(),
             properties_split_ratio: 0.5,
@@ -249,6 +252,17 @@ impl Default for LayoutConfig {
             quarantined_files: Vec::new(),
         }
     }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(
+    remote = "DirectThumbnailLimits",
+    default = "DirectThumbnailLimits::default",
+    deny_unknown_fields
+)]
+struct DirectThumbnailSettings {
+    max_edge_px: u32,
+    max_alloc_bytes: u64,
 }
 
 /// Search-only per-document byte budgets; not PDF rendering limits.
@@ -297,6 +311,8 @@ pub(crate) struct SettingsFile {
     pub(crate) notification_timeout_secs: u64,
     #[serde(default)]
     pub(crate) pdf_text_search: PdfTextSearchSettings,
+    #[serde(default, with = "DirectThumbnailSettings")]
+    pub(crate) direct_thumbnail: DirectThumbnailLimits,
 }
 
 impl Default for SettingsFile {
@@ -315,6 +331,7 @@ impl Default for SettingsFile {
             remote_copy_undo_enabled: defaults.remote_copy_undo_enabled,
             notification_timeout_secs: defaults.notification_timeout_secs,
             pdf_text_search: defaults.pdf_text_search,
+            direct_thumbnail: defaults.direct_thumbnail,
         }
     }
 }

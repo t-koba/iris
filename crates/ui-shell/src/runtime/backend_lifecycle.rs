@@ -125,6 +125,7 @@ impl AppRuntime {
                 None
             },
             cache_encryption_policy: Mutex::new(CacheEncryptionPolicy::Auto),
+            direct_thumbnail: Mutex::default(),
             thumbnail_tasks: Mutex::new(HashMap::new()),
             thumbnail_cache_writes: AtomicU64::new(0),
             known_remote_paths: Mutex::new(HashMap::new()),

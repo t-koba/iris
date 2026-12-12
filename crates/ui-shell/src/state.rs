@@ -232,6 +232,7 @@ pub struct AppState {
     pub next_notification_id: u64,
     pub notification_timeout_secs: u64,
     pub pdf_text_search: crate::config::PdfTextSearchSettings,
+    pub direct_thumbnail: iris_thumb_preview::pipeline::DirectThumbnailLimits,
 
     pub preview_data: Option<PreviewData>,
     pub preview_target_key: Option<ObjectKey>,
@@ -330,6 +331,7 @@ impl Default for AppState {
             next_notification_id: 1,
             notification_timeout_secs: DEFAULT_NOTIFICATION_TIMEOUT_SECS,
             pdf_text_search: crate::config::PdfTextSearchSettings::default(),
+            direct_thumbnail: iris_thumb_preview::pipeline::DirectThumbnailLimits::default(),
             preview_data: None,
             preview_target_key: None,
             preview_target_stamp: None,
