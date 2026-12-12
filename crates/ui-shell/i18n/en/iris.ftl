@@ -145,6 +145,7 @@ batch-rename-error-empty-find = Find text is required.
 batch-rename-error-empty-regex = Regex is required.
 batch-rename-error-regex = Invalid regex
 batch-rename-error-empty-date-format = Date format is required.
+batch-rename-error-invalid-date-format = Invalid date format.
 batch-rename-apply = Rename
 command-select-pattern = Select by pattern
 pattern-hint = Whole name, case-sensitive: ? one character, * zero or more. Enter to select, Esc to cancel.

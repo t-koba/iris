@@ -145,6 +145,7 @@ batch-rename-error-empty-find = 検索文字列を入力してください。
 batch-rename-error-empty-regex = 正規表現を入力してください。
 batch-rename-error-regex = 正規表現が不正です
 batch-rename-error-empty-date-format = 日付形式を入力してください。
+batch-rename-error-invalid-date-format = 日付形式が正しくありません。
 batch-rename-apply = 名前変更
 command-select-pattern = パターンで選択
 pattern-hint = 名前全体（大文字と小文字を区別）：? は 1 文字、* は 0 文字以上。Enter で選択、Esc でキャンセル。

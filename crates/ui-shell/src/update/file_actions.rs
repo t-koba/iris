@@ -119,25 +119,28 @@ fn refresh_batch_rename_preview(dialog: &mut BatchRenameDialogState) {
 fn build_batch_rename_preview(
     dialog: &BatchRenameDialogState,
 ) -> (Vec<BatchRenamePreviewItem>, Option<String>) {
-    let generator = match BatchRenameGenerator::new(dialog) {
-        Ok(generator) => generator,
-        Err(error) => {
-            return (
-                dialog
-                    .items
-                    .iter()
-                    .map(|item| BatchRenamePreviewItem {
-                        original_name: item.original_name.clone(),
-                        new_name: item.original_name.clone(),
-                        status: Some(error.clone()),
-                        blocking: true,
-                    })
-                    .collect(),
-                Some(error),
-            );
-        }
-    };
+    match try_batch_rename_preview(dialog) {
+        Ok(preview) => (preview, None),
+        Err(error) => (
+            dialog
+                .items
+                .iter()
+                .map(|item| BatchRenamePreviewItem {
+                    original_name: item.original_name.clone(),
+                    new_name: item.original_name.clone(),
+                    status: Some(error.clone()),
+                    blocking: true,
+                })
+                .collect(),
+            Some(error),
+        ),
+    }
+}
 
+fn try_batch_rename_preview(
+    dialog: &BatchRenameDialogState,
+) -> Result<Vec<BatchRenamePreviewItem>, String> {
+    let generator = BatchRenameGenerator::new(dialog)?;
     let existing_paths = dialog
         .existing_paths
         .iter()
@@ -148,7 +151,7 @@ fn build_batch_rename_preview(
         .iter()
         .enumerate()
         .map(|(position, item)| {
-            let new_name = generator.new_name(item, position);
+            let new_name = generator.new_name(item, position)?;
             let mut status = None;
             let mut blocking = false;
             if let Some(error) = crate::format::file_name_error(&new_name) {
@@ -157,14 +160,14 @@ fn build_batch_rename_preview(
             } else if new_name == item.original_name {
                 status = Some(tr("batch-rename-status-unchanged"));
             }
-            BatchRenamePreviewItem {
+            Ok(BatchRenamePreviewItem {
                 original_name: item.original_name.clone(),
                 new_name,
                 status,
                 blocking,
-            }
+            })
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, String>>()?;
 
     let mut destinations: HashMap<PathBuf, Vec<usize>> = HashMap::new();
     for (index, (item, preview_item)) in dialog.items.iter().zip(preview.iter()).enumerate() {
@@ -193,7 +196,7 @@ fn build_batch_rename_preview(
         }
     }
 
-    (preview, None)
+    Ok(preview)
 }
 
 enum BatchRenameGenerator {
@@ -262,8 +265,8 @@ impl BatchRenameGenerator {
         }
     }
 
-    fn new_name(&self, item: &BatchRenameEntry, position: usize) -> String {
-        match self {
+    fn new_name(&self, item: &BatchRenameEntry, position: usize) -> Result<String, String> {
+        Ok(match self {
             Self::NumberSequence {
                 base,
                 start,
@@ -280,12 +283,16 @@ impl BatchRenameGenerator {
                 .to_string(),
             Self::Date { base, format } => {
                 let (stem, ext) = split_file_name(&item.original_name);
-                let prefix = if base.is_empty() { stem } else { base.clone() };
+                let mut name = if base.is_empty() { stem } else { base.clone() };
                 let timestamp = item.mtime.unwrap_or_else(SystemTime::now);
                 let date: DateTime<Local> = DateTime::from(timestamp);
-                format!("{prefix}{}{ext}", date.format(format))
+                date.format(format)
+                    .write_to(&mut name)
+                    .map_err(|_| tr("batch-rename-error-invalid-date-format"))?;
+                name.push_str(&ext);
+                name
             }
-        }
+        })
     }
 }
 
@@ -1439,6 +1446,27 @@ mod tests {
         let error = dialog.error_message.as_deref().unwrap();
         assert!(error.starts_with(&tr("batch-rename-error-regex")));
         assert_eq!(dialog.preview[0].new_name, "a.txt");
+    }
+
+    #[test]
+    fn batch_rename_date_preview_recovers_from_invalid_edits() {
+        let mut dialog = dialog_with_items(vec![batch_item("/tmp/a.txt", "a.txt")]);
+        dialog.mode = BatchRenameMode::Date;
+        dialog.items[0].mtime = Some(SystemTime::UNIX_EPOCH);
+        for pattern in ["%", "%Y%", "%#z"] {
+            dialog.date_format_input = pattern.into();
+            refresh_batch_rename_preview(&mut dialog);
+            assert!(!dialog.can_apply());
+            assert_eq!(
+                dialog.error_message,
+                Some(tr("batch-rename-error-invalid-date-format"))
+            );
+            assert_eq!(dialog.preview[0].new_name, "a.txt");
+        }
+        dialog.date_format_input = "-%%-%s".into();
+        refresh_batch_rename_preview(&mut dialog);
+        assert!(dialog.can_apply());
+        assert_eq!(dialog.preview[0].new_name, "a-%-0.txt");
     }
 
     #[test]
