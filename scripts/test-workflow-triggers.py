@@ -578,20 +578,28 @@ def windows_path_regression_contract():
     normalize_source = (root / "crates/path-service/src/normalize.rs").read_text(encoding="utf-8")
     directory_source = (root / "crates/ui-shell/src/runtime/directory.rs").read_text(encoding="utf-8")
     job = ci_job_block("windows-minimal", workflow=ci)
+    ui_test = "cargo test -p iris-ui-shell --lib --no-default-features --features minimal --locked "
+    commands = (
+        "cargo test -p iris-path-service --lib --locked " + path_test,
+        ui_test + drive_test,
+        ui_test + root_test,
+    )
+    steps = ci_step_blocks(job)
+    for command in commands:
+        if job.count(command) != 1:
+            return False
+        step = next((step for step in steps if command in step), "")
+        _, shell, body = step.partition("\n        shell: bash\n")
+        if not shell or not in_order(
+            body,
+            "status=0",
+            f"output=$({command} 2>&1) || status=$?",
+            'test "$status" -eq 0',
+            'grep -Fq \'1 passed; 0 failed\' <<< "$output"',
+        ):
+            return False
     return (
-        ci_job_has(
-            "windows-minimal",
-            "runs-on: windows-latest",
-            "cargo test -p iris-path-service --lib --locked " + path_test,
-            "cargo test -p iris-ui-shell --lib --no-default-features --features minimal --locked " + drive_test,
-            "cargo test -p iris-ui-shell --lib --no-default-features --features minimal --locked " + root_test,
-            workflow=ci,
-        )
-        and job.count("shell: bash") == 3
-        and job.count("status=0") == 3
-        and job.count("|| status=$?") == 3
-        and job.count('test "$status" -eq 0') == 3
-        and job.count('grep -Fq \'1 passed; 0 failed\' <<< "$output"') == 3
+        "runs-on: windows-latest" in job
         and normalize_source.count("fn normalize_local_path_uses_the_native_separator()") == 2
         and normalize_source.count("#[cfg(windows)]") >= 1
         and normalize_source.count("#[cfg(unix)]") >= 1
