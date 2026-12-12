@@ -3841,6 +3841,56 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn staged_overwrite_preserves_macos_acl() {
+        use std::process::Command;
+
+        let temp = TempDir::new().expect("tempdir");
+        let path = temp.path().join("document");
+        std::fs::write(&path, b"old contents").expect("existing file");
+        let acl = || {
+            let listing = Command::new("/bin/ls")
+                .current_dir(temp.path())
+                .args(["-le", "document"])
+                .output()
+                .expect("read ACL");
+            assert!(listing.status.success());
+            // Skip the long-format file metadata; only compare the ACEs.
+            std::str::from_utf8(&listing.stdout)
+                .expect("listing")
+                .lines()
+                .skip(1)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert!(Command::new("/bin/chmod")
+            .args(["+a", "everyone deny execute"])
+            .arg(&path)
+            .output()
+            .expect("set ACL")
+            .status
+            .success());
+        let before = acl();
+        assert!(before
+            .iter()
+            .any(|ace| ace.ends_with("everyone deny execute")));
+
+        let id = BackendId("overwrite-acl-test".into());
+        let adapter = LocalFsAdapter::new(temp.path().into(), id.clone());
+        adapter
+            .write_from_reader(
+                &file_ref(&id, "document"),
+                Box::pin(std::io::Cursor::new(b"new")),
+                None,
+                ConflictResolution::Overwrite,
+            )
+            .await
+            .expect("staged overwrite");
+        assert_eq!(std::fs::read(&path).expect("contents"), b"new");
+        assert!(acl() == before, "overwrite changed ACL entries");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn staged_overwrite_preserves_executable_bits() {
