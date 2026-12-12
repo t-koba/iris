@@ -863,6 +863,9 @@ fn production_pin_renames_verified_file_without_replacing_either_name() {
     fs::write(&source, b"original").unwrap();
     fs::write(&destination, b"occupied").unwrap();
     let expected = get_stable_id(&source).unwrap();
+    let target_id = get_stable_id(&target).unwrap();
+    let leaf = Path::new("x");
+    let recover = || prod::hold_recovery_file(&target, leaf, &target_id, &expected);
     let retain = |path: &Path| {
         OpenOptions::new()
             .access_mode(FILE_ADD_FILE | FILE_READ_ATTRIBUTES)
@@ -906,13 +909,32 @@ fn production_pin_renames_verified_file_without_replacing_either_name() {
         rename(&parent, &source).unwrap_err().kind(),
         io::ErrorKind::AlreadyExists
     );
-    drop(pin);
+    assert!(recover().is_err(), "live owner must exclude recovery");
+    // Simulate restart: no original file or directory reservations survive.
+    drop((pin, _chain, _ancestors, parent, target_handle));
     assert_eq!(fs::read(&source).unwrap(), b"replacement");
     assert_eq!(fs::read(&destination).unwrap(), verified);
-    match late {
-        Ok(()) => assert_eq!(fs::read(stream(&destination)).unwrap(), b"late"),
-        Err(error) => assert_mutation_denied("create named stream", error),
+    if let Err(error) = late {
+        assert_mutation_denied("create named stream", error);
+        fs::write(stream(&destination), b"late").unwrap();
     }
+    assert_eq!(fs::read(stream(&destination)).unwrap(), b"late");
+    assert!(prod::pin_ntfs_regular_file(&target, leaf, &expected, Some(&target_id)).is_err());
+    let wrong_parent = get_stable_id(root).unwrap();
+    assert!(prod::hold_recovery_file(&target, leaf, &wrong_parent, &expected).is_err());
+    for invalid in ["x/.", r".\x", "../target/x", "x:extra", "x::$DATA"] {
+        assert!(
+            prod::hold_recovery_file(&target, Path::new(invalid), &target_id, &expected).is_err()
+        );
+    }
+    let proof = recover().unwrap();
+    assert!(recover().is_err());
+    drop(proof);
+    let preserved = target.join("preserved");
+    fs::rename(&destination, &preserved).unwrap();
+    fs::write(&destination, &verified).unwrap();
+    assert!(recover().is_err(), "same bytes but different identity");
+    assert_eq!(fs::read(stream(&preserved)).unwrap(), b"late");
 }
 
 #[test]

@@ -681,6 +681,15 @@ fn volume_guid_root(path: &str) -> io::Result<&str> {
 // post-open containment check. No new dependencies or WDK features.
 // ---------------------------------------------------------------------------
 
+/// Holds the recorded file and its physical ancestry until dropped. This is
+/// an identity proof only, not a move source or a guarantee about stream data.
+#[must_use]
+pub struct RecoveryFileProof {
+    _file: File,
+    _chain: Vec<File>,
+    _ancestors: Vec<File>,
+}
+
 #[cfg(windows)]
 pub mod windows {
     use super::*;
@@ -930,6 +939,35 @@ pub mod windows {
         BackendError::Internal(Box::new(error))
     }
 
+    enum PinPurpose<'a> {
+        Move(Option<&'a StableId>),
+        Recovery(&'a StableId),
+    }
+
+    /// Reopen one recorded rename leaf under its absolute parent after restart.
+    /// Recovery preserves the entire file, including any late named streams.
+    pub fn hold_recovery_file(
+        parent: &Path,
+        leaf: &Path,
+        parent_id: &StableId,
+        file_id: &StableId,
+    ) -> Result<RecoveryFileProof, BackendError> {
+        // Validate the original spelling before Path components normalize it.
+        crate::common::WindowsRenameTarget::new(leaf.as_os_str()).map_err(map_pin_error)?;
+        let (ancestors, chain, file, _) = pin_ntfs_regular_file_capture_with_seam(
+            parent,
+            leaf,
+            PinPurpose::Recovery(file_id),
+            Some(parent_id),
+            None,
+        )?;
+        Ok(RecoveryFileProof {
+            _file: file,
+            _chain: chain,
+            _ancestors: ancestors,
+        })
+    }
+
     /// Retained-ancestry NTFS regular-file pin with pin-time identity capture.
     ///
     /// Ancestors are opened top-down and retained after handle validation;
@@ -950,7 +988,7 @@ pub mod windows {
         pin_ntfs_regular_file_capture_with_seam(
             root,
             relative,
-            expected_stable_id,
+            PinPurpose::Move(expected_stable_id),
             expected_root_id,
             None,
         )
@@ -1003,7 +1041,7 @@ pub mod windows {
         let (ancestors, chain, file, _) = pin_ntfs_regular_file_capture_with_seam(
             root,
             relative,
-            Some(expected_stable_id),
+            PinPurpose::Move(Some(expected_stable_id)),
             expected_root_id,
             seam,
         )?;
@@ -1018,7 +1056,7 @@ pub mod windows {
     fn pin_ntfs_regular_file_capture_with_seam(
         root: &Path,
         relative: &Path,
-        expected_stable_id: Option<&StableId>,
+        purpose: PinPurpose<'_>,
         expected_root_id: Option<&StableId>,
         seam: Option<&dyn Fn()>,
     ) -> Result<(Vec<File>, Vec<File>, File, StableId), BackendError> {
@@ -1307,7 +1345,13 @@ pub mod windows {
                 ));
             }
             require_single_link(file_link_count(&file_handle)?)?;
-            require_unnamed_stream_only(&file_handle)?;
+            let expected_stable_id = match purpose {
+                PinPurpose::Move(expected) => {
+                    require_unnamed_stream_only(&file_handle)?;
+                    expected
+                }
+                PinPurpose::Recovery(expected) => Some(expected),
+            };
             let actual = StableId(id.clone());
             if let Some(expected) = expected_stable_id {
                 if actual.0 != expected.0 {
@@ -1428,6 +1472,17 @@ pub mod windows {
 #[cfg(not(windows))]
 pub mod windows {
     use super::*;
+    pub fn hold_recovery_file(
+        _parent: &Path,
+        _leaf: &Path,
+        _parent_id: &StableId,
+        _file_id: &StableId,
+    ) -> Result<RecoveryFileProof, BackendError> {
+        Err(BackendError::Unsupported {
+            operation: "hold recovery file",
+        })
+    }
+
     pub fn pin_ntfs_regular_file(
         _root: &Path,
         _relative: &Path,
