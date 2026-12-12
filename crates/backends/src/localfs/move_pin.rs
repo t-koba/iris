@@ -951,14 +951,19 @@ pub mod windows {
     fn rename_directory(path: &Path, expected: &StableId) -> io::Result<File> {
         use windows_sys::Win32::Storage::FileSystem::FILE_ADD_FILE;
         let directory = hold_directory(path, GENERIC_READ | FILE_ADD_FILE)?;
-        require_plain_directory(&directory)?;
-        require_ntfs_volume(&directory)?;
-        if stable_id_string(&directory)? != expected.0
-            || Path::new(&final_path_by_handle(&directory)?).as_os_str() != path.as_os_str()
-        {
+        if directory_identity(&directory, path)? != *expected {
             return Err(io::Error::other("rename directory changed"));
         }
         Ok(directory)
+    }
+
+    fn directory_identity(directory: &File, path: &Path) -> io::Result<StableId> {
+        require_plain_directory(directory)?;
+        require_ntfs_volume(directory)?;
+        if Path::new(&final_path_by_handle(directory)?).as_os_str() != path.as_os_str() {
+            return Err(io::Error::other("directory path changed"));
+        }
+        super::super::stable_id::get_stable_id_from_handle_io(directory.as_handle())
     }
 
     fn recovery_name(value: u128) -> String {
@@ -973,15 +978,32 @@ pub mod windows {
         target: crate::common::WindowsRenameTarget,
     }
 
-    fn verify_recovery_directory(directory: &File) -> io::Result<()> {
+    fn verify_recovery_directory(directory: &File, newly_created: bool) -> io::Result<()> {
         crate::common::windows_security_operation(
             crate::common::WindowsSecurityOperation::VerifyRecoveryDirectory {
                 handle: directory.as_handle(),
+                newly_created,
             },
         )
     }
 
     impl RecoverySibling {
+        /// Explicit setup only. Keep the original parent and its ancestry pinned
+        /// throughout. Even on verification failure the folder is user-managed.
+        pub fn create_directory(parent: &File, leaf: &str) -> io::Result<StableId> {
+            require_plain_directory(parent)?;
+            require_ntfs_volume(parent)?;
+            let parent_id = stable_id_string(parent)?;
+            let path = Path::new(&final_path_by_handle(parent)?).join(leaf);
+            let directory = crate::common::create_recovery_directory(parent.as_handle(), leaf)?;
+            let id = directory_identity(&directory, &path)?;
+            if id.0 == parent_id || volume_of_stable_id(&id.0) != volume_of_stable_id(&parent_id) {
+                return Err(io::Error::other("unexpected recovery directory identity"));
+            }
+            verify_recovery_directory(&directory, true)?;
+            Ok(id)
+        }
+
         pub fn hold(parent: &File, leaf: &Path, expected: &StableId) -> io::Result<Self> {
             use crate::common::WindowsRenameTarget;
             use ring::rand::{SecureRandom, SystemRandom};
@@ -989,7 +1011,7 @@ pub mod windows {
             WindowsRenameTarget::new(leaf.as_os_str())?;
             let path = Path::new(&final_path_by_handle(parent)?).join(leaf);
             let directory = rename_directory(&path, expected)?;
-            verify_recovery_directory(&directory)?;
+            verify_recovery_directory(&directory, false)?;
             let mut bytes = [0; 16];
             SystemRandom::new()
                 .fill(&mut bytes)
@@ -1012,7 +1034,7 @@ pub mod windows {
         }
 
         pub fn rename_no_replace(self, source: &File) -> io::Result<()> {
-            verify_recovery_directory(&self.directory)?;
+            verify_recovery_directory(&self.directory, false)?;
             self.target
                 .rename_no_replace(source.as_handle(), self.directory.as_handle())
         }

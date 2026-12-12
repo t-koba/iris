@@ -370,7 +370,7 @@ impl WindowsRenameTarget {
     }
 }
 
-/// Narrow Windows boundary for LocalFS staging.
+/// Narrow Windows boundary for LocalFS staging and recovery.
 ///
 /// The staging directory is created with `CreateDirectoryW` plus explicit
 /// `SECURITY_ATTRIBUTES` carrying a single owner-rights allow ACE for
@@ -400,14 +400,13 @@ pub(crate) enum WindowsSecurityOperation<'a> {
         parent: BorrowedHandle<'a>,
         name: &'a WindowsRenameTarget,
     },
-    CreatePrivateStagingDir {
-        path: std::path::PathBuf,
-    },
+    CreatePrivateDirectory(PrivateDirectory<'a>),
     VerifyStagedWriterDacl {
         handle: BorrowedHandle<'a>,
     },
     VerifyRecoveryDirectory {
         handle: BorrowedHandle<'a>,
+        newly_created: bool,
     },
     FinalizeStagedAbsent {
         stage: std::path::PathBuf,
@@ -418,10 +417,36 @@ pub(crate) enum WindowsSecurityOperation<'a> {
 }
 
 #[cfg(windows)]
+pub(crate) enum PrivateDirectory<'a> {
+    Staging(&'a Path),
+    Recovery {
+        parent: BorrowedHandle<'a>,
+        leaf: &'a str,
+        created: &'a mut Option<std::fs::File>,
+    },
+}
+
+#[cfg(windows)]
 pub(crate) fn create_private_staging_dir(path: &Path) -> std::io::Result<()> {
-    windows_security_operation(WindowsSecurityOperation::CreatePrivateStagingDir {
-        path: path.to_path_buf(),
-    })
+    windows_security_operation(WindowsSecurityOperation::CreatePrivateDirectory(
+        PrivateDirectory::Staging(path),
+    ))
+}
+
+#[cfg(windows)]
+pub(crate) fn create_recovery_directory(
+    parent: BorrowedHandle<'_>,
+    leaf: &str,
+) -> std::io::Result<std::fs::File> {
+    let mut created = None;
+    windows_security_operation(WindowsSecurityOperation::CreatePrivateDirectory(
+        PrivateDirectory::Recovery {
+            parent,
+            leaf,
+            created: &mut created,
+        },
+    ))?;
+    created.ok_or_else(|| std::io::Error::other("missing recovery directory handle"))
 }
 
 #[cfg(windows)]
@@ -445,34 +470,140 @@ pub(crate) fn finalize_staged_absent(
     })
 }
 
-/// Validate a handle-relative sentinel name without touching the filesystem.
-/// The name must be non-empty, contain no NUL, and fit in a `UNICODE_STRING`
-/// (`Length`/`MaximumLength` are `u16` byte counts). Used by the Windows
-/// staged finalizer before `NtCreateFile` with `RootDirectory` bound to the
-/// verified parent handle; failures fail closed before rename.
+/// One literal leaf fitting the UNICODE_STRING byte count. No traversal or streams.
 #[cfg(any(windows, test))]
-pub(crate) fn sentinel_relative_name_is_creatable(name: &str) -> bool {
-    if name.is_empty() {
-        return false;
+fn nt_relative_name(name: &str) -> std::io::Result<Vec<u16>> {
+    if name.is_empty()
+        || matches!(name, "." | "..")
+        || name.contains(['\0', '/', '\\', ':'])
+        || name.encode_utf16().count() > u16::MAX as usize / 2
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid relative name",
+        ));
     }
-    let mut units = 0usize;
-    for unit in name.encode_utf16() {
-        if unit == 0 {
-            return false;
-        }
-        units += 1;
-        if units * 2 > u16::MAX as usize {
-            return false;
-        }
-    }
-    units > 0
+    Ok(name.encode_utf16().collect())
 }
 
 #[cfg(windows)]
 pub(crate) fn windows_security_operation(op: WindowsSecurityOperation<'_>) -> std::io::Result<()> {
-    // Staging and recovery share handle-bound security checks. No
-    // pre-existing directory is ever hardened here.
+    use std::io::{Error, ErrorKind};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenUser, PSID, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE,
+        TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    // SAFETY: raw pointers stay inside this synchronous boundary. Borrowed
+    // handles outlive calls; each newly acquired handle has one owner.
     unsafe {
+        // TOKEN_USER followed by space for the largest Windows SID.
+        #[repr(C)]
+        struct UserBuffer {
+            user: TOKEN_USER,
+            sid: [u8; SECURITY_MAX_SID_SIZE as usize],
+        }
+        let mut buffer = std::mem::MaybeUninit::<UserBuffer>::uninit();
+        let recovery = matches!(
+            op,
+            WindowsSecurityOperation::VerifyRecoveryDirectory { .. }
+                | WindowsSecurityOperation::CreatePrivateDirectory(
+                    PrivateDirectory::Recovery { .. }
+                )
+        );
+        // Read only the initialized header. The SID points into buffer, which
+        // remains unmoved through descriptor creation or comparison.
+        let user = if recovery {
+            let mut token = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return Err(Error::last_os_error());
+            }
+            let token = OwnedHandle::from_raw_handle(token);
+            let mut size = 0;
+            if GetTokenInformation(
+                token.as_raw_handle(),
+                TokenUser,
+                buffer.as_mut_ptr().cast(),
+                std::mem::size_of::<UserBuffer>() as u32,
+                &mut size,
+            ) == 0
+            {
+                return Err(Error::last_os_error());
+            }
+            (*buffer.as_ptr()).user.User.Sid
+        } else {
+            std::ptr::null_mut()
+        };
+
+        // Only the staging sentinel uses default security and delete-on-close.
+        let create_relative = |parent: BorrowedHandle<'_>,
+                               leaf: &str,
+                               directory: Option<&SECURITY_DESCRIPTOR>|
+         -> std::io::Result<std::fs::File> {
+            use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+            use windows_sys::Wdk::Storage::FileSystem::{
+                NtCreateFile, FILE_CREATE, FILE_DELETE_ON_CLOSE, FILE_DIRECTORY_FILE,
+                FILE_NON_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT as NT_OPEN_REPARSE_POINT,
+                FILE_SYNCHRONOUS_IO_NONALERT,
+            };
+            use windows_sys::Win32::Foundation::{
+                RtlNtStatusToDosError, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
+                OBJ_CASE_INSENSITIVE, STATUS_SUCCESS, UNICODE_STRING,
+            };
+            use windows_sys::Win32::Storage::FileSystem::{
+                DELETE, FILE_ATTRIBUTE_NORMAL, FILE_READ_ATTRIBUTES, READ_CONTROL, SYNCHRONIZE,
+            };
+            use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+            let mut wide = nt_relative_name(leaf)?;
+            let unicode = UNICODE_STRING {
+                Length: (wide.len() * 2) as u16,
+                MaximumLength: (wide.len() * 2) as u16,
+                Buffer: wide.as_mut_ptr(),
+            };
+            let object_attrs = OBJECT_ATTRIBUTES {
+                Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+                RootDirectory: parent.as_raw_handle(),
+                ObjectName: &unicode,
+                Attributes: OBJ_CASE_INSENSITIVE,
+                SecurityDescriptor: directory.map_or(std::ptr::null(), std::ptr::from_ref),
+                SecurityQualityOfService: std::ptr::null(),
+            };
+            let mut iosb: IO_STATUS_BLOCK = std::mem::zeroed();
+            let mut handle: HANDLE = std::ptr::null_mut();
+            let (access, options) = if directory.is_some() {
+                (GENERIC_READ, FILE_DIRECTORY_FILE)
+            } else {
+                (
+                    READ_CONTROL | DELETE | FILE_READ_ATTRIBUTES,
+                    FILE_DELETE_ON_CLOSE | FILE_NON_DIRECTORY_FILE,
+                )
+            };
+            let nt_status = NtCreateFile(
+                &mut handle,
+                access | SYNCHRONIZE,
+                &object_attrs,
+                &mut iosb,
+                std::ptr::null(),
+                FILE_ATTRIBUTE_NORMAL,
+                0,
+                FILE_CREATE,
+                options | NT_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+                std::ptr::null(),
+                0,
+            );
+            if nt_status != STATUS_SUCCESS {
+                let dos = RtlNtStatusToDosError(nt_status);
+                return Err(std::io::Error::from_raw_os_error(dos as i32));
+            }
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "relative create handle is not bound",
+                ));
+            }
+            Ok(std::fs::File::from_raw_handle(handle))
+        };
         match op {
             WindowsSecurityOperation::RenameAbsent {
                 source,
@@ -530,38 +661,47 @@ pub(crate) fn windows_security_operation(op: WindowsSecurityOperation<'_>) -> st
                 }
                 Ok(())
             }
-            WindowsSecurityOperation::CreatePrivateStagingDir { path } => {
-                let wide = windows_path_to_wide(&path)?;
+            WindowsSecurityOperation::CreatePrivateDirectory(target) => {
                 use windows_sys::Win32::Foundation::{LocalFree, GENERIC_ALL};
                 use windows_sys::Win32::Security::Authorization::{
                     SetEntriesInAclW, EXPLICIT_ACCESS_W, NO_MULTIPLE_TRUSTEE, SET_ACCESS,
-                    TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+                    TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
                 };
                 use windows_sys::Win32::Security::{
                     CreateWellKnownSid, InitializeSecurityDescriptor, SetSecurityDescriptorControl,
-                    SetSecurityDescriptorDacl, WinCreatorOwnerRightsSid, CONTAINER_INHERIT_ACE,
-                    OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
+                    SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
+                    WinCreatorOwnerRightsSid, CONTAINER_INHERIT_ACE, OBJECT_INHERIT_ACE,
+                    PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
                 };
-                let mut sid_buf = [0u32; 17];
-                let mut sid_len = std::mem::size_of_val(&sid_buf) as u32;
-                if CreateWellKnownSid(
-                    WinCreatorOwnerRightsSid,
-                    std::ptr::null_mut(),
-                    sid_buf.as_mut_ptr() as PSID,
-                    &mut sid_len,
-                ) == 0
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
+                let mut sid_buf = [0u32; SECURITY_MAX_SID_SIZE as usize / 4];
+                let (sid, trustee_type) = if recovery {
+                    (user, TRUSTEE_IS_USER)
+                } else {
+                    let mut sid_len = std::mem::size_of_val(&sid_buf) as u32;
+                    if CreateWellKnownSid(
+                        WinCreatorOwnerRightsSid,
+                        std::ptr::null_mut(),
+                        sid_buf.as_mut_ptr() as PSID,
+                        &mut sid_len,
+                    ) == 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    (sid_buf.as_mut_ptr() as PSID, TRUSTEE_IS_WELL_KNOWN_GROUP)
+                };
                 let trustee = TRUSTEE_W {
                     pMultipleTrustee: std::ptr::null_mut(),
                     MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
                     TrusteeForm: TRUSTEE_IS_SID,
-                    TrusteeType: TRUSTEE_IS_WELL_KNOWN_GROUP,
-                    ptstrName: sid_buf.as_mut_ptr() as _,
+                    TrusteeType: trustee_type,
+                    ptstrName: sid.cast(),
                 };
                 let explicit = EXPLICIT_ACCESS_W {
-                    grfAccessPermissions: GENERIC_ALL,
+                    grfAccessPermissions: if recovery {
+                        windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS
+                    } else {
+                        GENERIC_ALL
+                    },
                     grfAccessMode: SET_ACCESS,
                     grfInheritance: OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
                     Trustee: trustee,
@@ -571,10 +711,13 @@ pub(crate) fn windows_security_operation(op: WindowsSecurityOperation<'_>) -> st
                 if status != 0 {
                     return Err(std::io::Error::from_raw_os_error(status as i32));
                 }
-                let mut sd_buf = [0u32; 16];
-                let sd = sd_buf.as_mut_ptr() as PSECURITY_DESCRIPTOR;
+                // The absolute descriptor borrows the SID and ACL until create returns.
                 let created = (|| {
-                    if InitializeSecurityDescriptor(sd, 1) == 0 {
+                    let mut descriptor = SECURITY_DESCRIPTOR::default();
+                    let sd = std::ptr::addr_of_mut!(descriptor) as PSECURITY_DESCRIPTOR;
+                    if InitializeSecurityDescriptor(sd, 1) == 0
+                        || (recovery && SetSecurityDescriptorOwner(sd, sid, 0) == 0)
+                    {
                         return Err(std::io::Error::last_os_error());
                     }
                     if SetSecurityDescriptorDacl(sd, 1, dacl, 0) == 0 {
@@ -583,6 +726,17 @@ pub(crate) fn windows_security_operation(op: WindowsSecurityOperation<'_>) -> st
                     if SetSecurityDescriptorControl(sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED) == 0 {
                         return Err(std::io::Error::last_os_error());
                     }
+                    let wide = match target {
+                        PrivateDirectory::Recovery {
+                            parent,
+                            leaf,
+                            created,
+                        } => {
+                            *created = Some(create_relative(parent, leaf, Some(&descriptor))?);
+                            return Ok(());
+                        }
+                        PrivateDirectory::Staging(path) => windows_path_to_wide(path)?,
+                    };
                     let attrs = windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
                         nLength: std::mem::size_of::<
                             windows_sys::Win32::Security::SECURITY_ATTRIBUTES,
@@ -603,25 +757,25 @@ pub(crate) fn windows_security_operation(op: WindowsSecurityOperation<'_>) -> st
                 created
             }
             WindowsSecurityOperation::VerifyStagedWriterDacl { handle }
-            | WindowsSecurityOperation::VerifyRecoveryDirectory { handle } => {
-                use std::io::{Error, ErrorKind};
-                use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+            | WindowsSecurityOperation::VerifyRecoveryDirectory { handle, .. } => {
+                let newly_created = matches!(
+                    op,
+                    WindowsSecurityOperation::VerifyRecoveryDirectory {
+                        newly_created: true,
+                        ..
+                    }
+                );
                 use windows_sys::Win32::Foundation::{LocalFree, GENERIC_ALL};
                 use windows_sys::Win32::Security::Authorization::{
                     GetSecurityInfo, SE_FILE_OBJECT,
                 };
                 use windows_sys::Win32::Security::{
-                    EqualSid, GetAce, GetSecurityDescriptorControl, GetTokenInformation,
-                    IsWellKnownSid, TokenUser, WinCreatorOwnerRightsSid, ACCESS_ALLOWED_ACE,
-                    ACE_HEADER, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, INHERITED_ACE,
-                    OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PSID, SECURITY_MAX_SID_SIZE,
-                    SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
+                    EqualSid, GetAce, GetSecurityDescriptorControl, IsWellKnownSid,
+                    WinCreatorOwnerRightsSid, ACCESS_ALLOWED_ACE, ACE_HEADER,
+                    CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, INHERITED_ACE,
+                    OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, SE_DACL_PROTECTED,
                 };
                 use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
-                use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-                let recovery =
-                    matches!(op, WindowsSecurityOperation::VerifyRecoveryDirectory { .. });
                 let mut info = DACL_SECURITY_INFORMATION;
                 let mut owner: PSID = std::ptr::null_mut();
                 let owner_out = if recovery {
@@ -646,7 +800,7 @@ pub(crate) fn windows_security_operation(op: WindowsSecurityOperation<'_>) -> st
                     return Err(Error::from_raw_os_error(status as i32));
                 }
                 // Owner, DACL and ACE all borrow this one OS descriptor. Release
-                // it after every validation path, including token query errors.
+                // it after every validation path, including invalid descriptors.
                 let result = (|| {
                     let invalid =
                         || Error::new(ErrorKind::InvalidInput, "unexpected owner or private DACL");
@@ -661,35 +815,8 @@ pub(crate) fn windows_security_operation(op: WindowsSecurityOperation<'_>) -> st
                     if (control & SE_DACL_PROTECTED != 0) != recovery {
                         return Err(invalid());
                     }
-                    if recovery {
-                        let mut token = std::ptr::null_mut();
-                        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-                            return Err(Error::last_os_error());
-                        }
-                        let token = OwnedHandle::from_raw_handle(token);
-                        // TOKEN_USER followed by space for the largest Windows SID.
-                        #[repr(C)]
-                        struct UserBuffer {
-                            user: TOKEN_USER,
-                            sid: [u8; SECURITY_MAX_SID_SIZE as usize],
-                        }
-                        let mut buffer = std::mem::MaybeUninit::<UserBuffer>::uninit();
-                        let mut size = 0;
-                        if GetTokenInformation(
-                            token.as_raw_handle(),
-                            TokenUser,
-                            buffer.as_mut_ptr().cast(),
-                            std::mem::size_of::<UserBuffer>() as u32,
-                            &mut size,
-                        ) == 0
-                        {
-                            return Err(Error::last_os_error());
-                        }
-                        // Read only the initialized header; SID points into buffer.
-                        if owner.is_null() || EqualSid(owner, (*buffer.as_ptr()).user.User.Sid) == 0
-                        {
-                            return Err(invalid());
-                        }
+                    if recovery && (owner.is_null() || EqualSid(owner, user) == 0) {
+                        return Err(invalid());
                     }
                     let mut ace = std::ptr::null_mut();
                     if GetAce(dacl, 0, &mut ace) == 0 || ace.is_null() {
@@ -711,7 +838,7 @@ pub(crate) fn windows_security_operation(op: WindowsSecurityOperation<'_>) -> st
                     let propagation = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
                     if !matches!((*allow).Mask, GENERIC_ALL | FILE_ALL_ACCESS)
                         || u32::from(header.AceFlags) & !propagation != required
-                        || (IsWellKnownSid(sid, WinCreatorOwnerRightsSid) == 0
+                        || ((newly_created || IsWellKnownSid(sid, WinCreatorOwnerRightsSid) == 0)
                             && (!recovery || EqualSid(owner, sid) == 0))
                     {
                         return Err(invalid());
@@ -727,15 +854,8 @@ pub(crate) fn windows_security_operation(op: WindowsSecurityOperation<'_>) -> st
                 expected_stage,
                 expected_parent,
             } => {
-                use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
-                use windows_sys::Wdk::Storage::FileSystem::{
-                    NtCreateFile, FILE_CREATE, FILE_DELETE_ON_CLOSE, FILE_NON_DIRECTORY_FILE,
-                    FILE_OPEN_REPARSE_POINT as NT_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
-                };
                 use windows_sys::Win32::Foundation::{
-                    CloseHandle, LocalFree, RtlNtStatusToDosError, HANDLE, INVALID_HANDLE_VALUE,
-                    OBJ_CASE_INSENSITIVE, STATUS_OBJECT_NAME_COLLISION, STATUS_SUCCESS,
-                    UNICODE_STRING,
+                    CloseHandle, LocalFree, INVALID_HANDLE_VALUE,
                 };
                 use windows_sys::Win32::Security::Authorization::{
                     GetSecurityInfo, SetSecurityInfo, SE_FILE_OBJECT,
@@ -753,7 +873,6 @@ pub(crate) fn windows_security_operation(op: WindowsSecurityOperation<'_>) -> st
                     FILE_SHARE_WRITE, FILE_TYPE_DISK, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE,
                     WRITE_DAC,
                 };
-                use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
                 let parent = dst.parent().ok_or_else(|| {
                     std::io::Error::other("destination has no parent for staged finalization")
                 })?;
@@ -830,60 +949,19 @@ pub(crate) fn windows_security_operation(op: WindowsSecurityOperation<'_>) -> st
                 ) = loop {
                     let id = NEXT_SENTINEL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let sentinel_name = format!(".iris-sentinel-{}-{id}", std::process::id());
-                    if !sentinel_relative_name_is_creatable(&sentinel_name) {
-                        CloseHandle(parent_handle);
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "sentinel name is not creatable",
-                        ));
-                    }
-                    let sentinel_wide: Vec<u16> = sentinel_name.encode_utf16().collect();
-                    let unicode = UNICODE_STRING {
-                        Length: (sentinel_wide.len() * 2) as u16,
-                        MaximumLength: (sentinel_wide.len() * 2) as u16,
-                        Buffer: sentinel_wide.as_ptr() as *mut u16,
+                    let sentinel = match create_relative(
+                        BorrowedHandle::borrow_raw(parent_handle),
+                        &sentinel_name,
+                        None,
+                    ) {
+                        Ok(file) => file,
+                        Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                        Err(e) => {
+                            CloseHandle(parent_handle);
+                            return Err(e);
+                        }
                     };
-                    let object_attrs = OBJECT_ATTRIBUTES {
-                        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
-                        RootDirectory: parent_handle,
-                        ObjectName: &unicode,
-                        Attributes: OBJ_CASE_INSENSITIVE,
-                        SecurityDescriptor: std::ptr::null(),
-                        SecurityQualityOfService: std::ptr::null(),
-                    };
-                    let mut iosb: IO_STATUS_BLOCK = std::mem::zeroed();
-                    let mut sentinel_handle: HANDLE = std::ptr::null_mut();
-                    let nt_status = NtCreateFile(
-                        &mut sentinel_handle,
-                        READ_CONTROL | DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                        &object_attrs,
-                        &mut iosb,
-                        std::ptr::null(),
-                        FILE_ATTRIBUTE_NORMAL,
-                        0,
-                        FILE_CREATE,
-                        FILE_DELETE_ON_CLOSE
-                            | FILE_NON_DIRECTORY_FILE
-                            | NT_OPEN_REPARSE_POINT
-                            | FILE_SYNCHRONOUS_IO_NONALERT,
-                        std::ptr::null(),
-                        0,
-                    );
-                    if nt_status == STATUS_OBJECT_NAME_COLLISION {
-                        continue;
-                    }
-                    if nt_status != STATUS_SUCCESS {
-                        CloseHandle(parent_handle);
-                        let dos = RtlNtStatusToDosError(nt_status);
-                        return Err(std::io::Error::from_raw_os_error(dos as i32));
-                    }
-                    if sentinel_handle.is_null() || sentinel_handle == INVALID_HANDLE_VALUE {
-                        CloseHandle(parent_handle);
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "sentinel handle is not bound",
-                        ));
-                    }
+                    let sentinel_handle = sentinel.as_raw_handle();
                     // The sentinel must be a regular non-reparse file; a
                     // planted link or directory fails closed. The handle is
                     // exact, so no pathname recheck is needed or performed.
@@ -900,7 +978,6 @@ pub(crate) fn windows_security_operation(op: WindowsSecurityOperation<'_>) -> st
                         }
                     };
                     if !sentinel_regular {
-                        CloseHandle(sentinel_handle);
                         CloseHandle(parent_handle);
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidInput,
@@ -923,7 +1000,7 @@ pub(crate) fn windows_security_operation(op: WindowsSecurityOperation<'_>) -> st
                         if !descriptor.is_null() {
                             LocalFree(descriptor as _);
                         }
-                        CloseHandle(sentinel_handle);
+
                         CloseHandle(parent_handle);
                         return Err(std::io::Error::from_raw_os_error(status as i32));
                     }
@@ -931,7 +1008,7 @@ pub(crate) fn windows_security_operation(op: WindowsSecurityOperation<'_>) -> st
                         if !descriptor.is_null() {
                             LocalFree(descriptor as _);
                         }
-                        CloseHandle(sentinel_handle);
+
                         CloseHandle(parent_handle);
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidInput,
@@ -948,7 +1025,7 @@ pub(crate) fn windows_security_operation(op: WindowsSecurityOperation<'_>) -> st
                     {
                         let error = std::io::Error::last_os_error();
                         LocalFree(descriptor as _);
-                        CloseHandle(sentinel_handle);
+
                         CloseHandle(parent_handle);
                         return Err(error);
                     }
@@ -958,7 +1035,7 @@ pub(crate) fn windows_security_operation(op: WindowsSecurityOperation<'_>) -> st
                     // no byte copy or cast is made. The delete-on-close
                     // sentinel disappears when its exact handle closes while
                     // the descriptor outlives the rename below.
-                    CloseHandle(sentinel_handle);
+
                     break (descriptor, dacl, protected);
                 };
                 // Open the completed private staged file with rename and DACL
@@ -1859,18 +1936,25 @@ mod tests {
     }
 
     #[test]
-    fn handle_relative_sentinel_names_fail_closed_before_nt_create() {
-        // Synthetic guard for the Windows ABA fix: the sentinel must be created
-        // relative to the verified parent handle (`NtCreateFile` with
-        // `RootDirectory`), never via a parent pathname, so its name has to
-        // fit in a `UNICODE_STRING` and contain no NUL. Failures fail closed
-        // before rename with no pathname fallback.
-        assert!(sentinel_relative_name_is_creatable(".iris-sentinel-123-0"));
-        assert!(sentinel_relative_name_is_creatable(
-            ".iris-sentinel-1-18446744073709551615"
-        ));
-        assert!(!sentinel_relative_name_is_creatable(""));
-        assert!(!sentinel_relative_name_is_creatable("a\0b"));
-        assert!(!sentinel_relative_name_is_creatable(&"a".repeat(40_000)));
+    fn relative_creation_requires_one_counted_leaf() {
+        for name in [
+            ".iris-sentinel-1-18446744073709551615",
+            "保存",
+            &"a".repeat(32767),
+        ] {
+            assert!(nt_relative_name(name).is_ok());
+        }
+        for name in [
+            "",
+            ".",
+            "..",
+            "a\0b",
+            "a/b",
+            r"a\b",
+            "a:b",
+            &"a".repeat(32768),
+        ] {
+            assert!(nt_relative_name(name).is_err());
+        }
     }
 }

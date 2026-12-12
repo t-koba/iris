@@ -213,9 +213,8 @@ pub(crate) mod retention {
         use iris_backends::localfs::stable_id::get_stable_id;
         use std::fs;
 
-        // Windows PowerShell's .NET Framework CreateDirectory overload applies
-        // the descriptor at creation. Specify the owner even when elevated.
-        fn fixture_acl(root: &Path, descriptor: &str) -> bool {
+        // Independently inspect the existing folder; edit only for negative fixtures.
+        fn fixture_acl(root: &Path, descriptor: &str, set: bool) -> bool {
             let output = std::process::Command::new("powershell.exe")
                 .args(["-NoProfile", "-NonInteractive", "-Command", r#"
                     $ErrorActionPreference = 'Stop'
@@ -231,10 +230,8 @@ pub(crate) mod retention {
                     $acl = [Security.AccessControl.DirectorySecurity]::new()
                     $acl.SetSecurityDescriptorSddlForm($sddl, 'Owner,Access')
                     $path = $env:IRIS_FIXTURE
-                    if ([IO.Directory]::Exists($path)) {
+                    if ($env:IRIS_EDIT -eq '1') {
                         [IO.Directory]::SetAccessControl($path, $acl)
-                    } else {
-                        [void][IO.Directory]::CreateDirectory($path, $acl)
                     }
                     # Ignore only the auto-inherited control bit, not protection or ACE flags.
                     $actual = [IO.Directory]::GetAccessControl($path).GetSecurityDescriptorSddlForm('Owner,Access')
@@ -244,6 +241,7 @@ pub(crate) mod retention {
                 "#])
                 .env("IRIS_FIXTURE", root.join(r"nested\saved"))
                 .env("IRIS_SDDL", descriptor)
+                .env("IRIS_EDIT", if set { "1" } else { "0" })
                 .output().unwrap();
             if output.status.code() == Some(77) {
                 return false;
@@ -256,15 +254,27 @@ pub(crate) mod retention {
             true
         }
 
-        fn setup() -> tempfile::TempDir {
-            let temp = tempfile::tempdir().unwrap();
-            fs::create_dir(temp.path().join("nested")).unwrap();
-            fixture_acl(temp.path(), "O:USERD:P(A;;FA;;;USER)");
-            fs::write(temp.path().join(r"nested\原本"), b"original").unwrap();
-            temp
+        fn create(root: &Path) -> std::io::Result<StableId> {
+            let relative = Path::new(r"nested\原本");
+            let (_ancestors, chain, _file) = pin_ntfs_regular_file(
+                root,
+                relative,
+                &get_stable_id(&root.join(relative)).unwrap(),
+                Some(&get_stable_id(root).unwrap()),
+            )
+            .unwrap();
+            RecoverySibling::create_directory(chain.last().unwrap(), "saved")
         }
 
-        fn try_pin(root: &Path, sibling: &str) -> Result<Pending, Refused> {
+        fn setup() -> (tempfile::TempDir, StableId) {
+            let temp = tempfile::tempdir().unwrap();
+            fs::create_dir(temp.path().join("nested")).unwrap();
+            fs::write(temp.path().join(r"nested\原本"), b"original").unwrap();
+            let id = create(temp.path()).unwrap();
+            (temp, id)
+        }
+
+        fn try_pin(root: &Path, sibling: &str, id: &StableId) -> Result<Pending, Refused> {
             let relative = Path::new(r"nested\原本");
             Pending::pin(
                 root,
@@ -272,28 +282,39 @@ pub(crate) mod retention {
                 relative,
                 &get_stable_id(&root.join(relative)).unwrap(),
                 Path::new(sibling),
-                &get_stable_id(&root.join("nested").join(sibling)).unwrap(),
+                id,
             )
         }
 
-        fn pin(root: &Path) -> Pending {
-            try_pin(root, "saved").unwrap()
+        fn pin(root: &Path, id: &StableId) -> Pending {
+            try_pin(root, "saved", id).unwrap()
         }
 
         #[test]
         fn localfs_pinned_move_checks_directory_at_pin_and_retention() {
-            let temp = setup();
+            let (temp, saved) = setup();
             let root = temp.path();
+            fixture_acl(root, "O:USERD:P(A;OICI;FA;;;USER)", false);
+            assert!(create(root).is_err());
             fs::create_dir(root.join(r"nested\ordinary")).unwrap();
-            assert!(matches!(try_pin(root, "ordinary"), Err(Refused::Pin)));
+            assert!(matches!(
+                try_pin(
+                    root,
+                    "ordinary",
+                    &get_stable_id(&root.join(r"nested\ordinary")).unwrap()
+                ),
+                Err(Refused::Pin)
+            ));
 
             // Change only the trustee or only the owner. Keep saved empty
             // until we restore the private descriptor below.
             use std::os::windows::fs::OpenOptionsExt;
             for descriptor in ["O:USERD:P(A;;FA;;;WD)", "O:BAD:P(A;;FA;;;OW)"] {
-                if !fixture_acl(root, descriptor) {
+                if !fixture_acl(root, descriptor, true) {
                     continue;
                 }
+                assert!(create(root).is_err());
+                assert!(fixture_acl(root, descriptor, false));
                 // Match rename_directory: access denial must not explain refusal.
                 fs::OpenOptions::new()
                     .access_mode(0x8000_0002) // GENERIC_READ | FILE_ADD_FILE
@@ -301,15 +322,15 @@ pub(crate) mod retention {
                     .custom_flags(0x0220_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
                     .open(root.join(r"nested\saved"))
                     .unwrap();
-                assert!(matches!(try_pin(root, "saved"), Err(Refused::Pin)));
+                assert!(matches!(try_pin(root, "saved", &saved), Err(Refused::Pin)));
             }
-            fixture_acl(root, "O:USERD:P(A;;FA;;;OW)");
-            let pending = pin(root);
+            fixture_acl(root, "O:USERD:P(A;;FA;;;OW)", true);
+            let pending = pin(root, &saved);
             let intent = pending.intent.clone();
             let store = JobStore::open(&root.join("jobs.sqlite")).unwrap();
-            fixture_acl(root, "O:USERD:P(A;;FA;;;USER)(A;;FR;;;S-1-0-0)");
+            fixture_acl(root, "O:USERD:P(A;;FA;;;USER)(A;;FR;;;S-1-0-0)", true);
             assert_eq!(pending.retain(Some(&store)), Err(Refused::Rename));
-            assert!(matches!(try_pin(root, "saved"), Err(Refused::Pin)));
+            assert!(matches!(try_pin(root, "saved", &saved), Err(Refused::Pin)));
             let (original, retained) = intent.paths().unwrap();
             assert_eq!(fs::read(original).unwrap(), b"original");
             assert!(!retained.try_exists().unwrap());
@@ -318,7 +339,7 @@ pub(crate) mod retention {
 
         #[test]
         fn localfs_pinned_move_requires_fresh_durable_ack() {
-            let temp = setup();
+            let (temp, saved) = setup();
             let root = temp.path();
             let root_id = get_stable_id(root).unwrap();
             let relative = Path::new(r"nested\原本");
@@ -334,12 +355,15 @@ pub(crate) mod retention {
                 ),
                 Err(Refused::Pin)
             ));
-            assert_eq!(pin(root).retain(None), Err(Refused::Journal));
+            assert_eq!(pin(root, &saved).retain(None), Err(Refused::Journal));
             let memory = JobStore::open_in_memory().unwrap();
-            assert_eq!(pin(root).retain(Some(&memory)), Err(Refused::Journal));
+            assert_eq!(
+                pin(root, &saved).retain(Some(&memory)),
+                Err(Refused::Journal)
+            );
             let db = root.join("jobs.sqlite");
             let store = JobStore::open(&db).unwrap();
-            let pending = pin(root);
+            let pending = pin(root, &saved);
             let id = pending.intent.recovery_id.clone();
             pending.record(Some(&store)).unwrap();
             assert!(locate(&store, &id).unwrap().is_none());
@@ -357,7 +381,7 @@ pub(crate) mod retention {
                 ..selected.clone()
             };
             assert_eq!(acknowledge(&store, &alias), Err(Refused::Journal));
-            let next = pin(root);
+            let next = pin(root, &saved);
             assert_ne!(next.intent.recovery_id, id);
             next.record(Some(&store)).unwrap();
             assert_eq!(next.retain(Some(&store)), Err(Refused::Journal));
@@ -375,10 +399,10 @@ pub(crate) mod retention {
 
         #[test]
         fn localfs_pinned_move_restore_after_restart() {
-            let temp = setup();
+            let (temp, saved) = setup();
             let root = temp.path();
             let db = root.join("jobs.sqlite");
-            let id = pin(root)
+            let id = pin(root, &saved)
                 .retain(Some(&JobStore::open(&db).unwrap()))
                 .unwrap();
             let store = JobStore::open(&db).unwrap();
@@ -391,7 +415,7 @@ pub(crate) mod retention {
             };
             assert_eq!(acknowledge(&store, &selected), Err(Refused::Pin));
             // A later directory ACL change must not strand an existing file.
-            fixture_acl(root, "O:USERD:P(A;;FA;;;USER)(A;;FR;;;S-1-0-0)");
+            fixture_acl(root, "O:USERD:P(A;;FA;;;USER)(A;;FR;;;S-1-0-0)", true);
             fs::write(stream(&retained), b"extra").unwrap();
             // Preserve the recovery directory and file IDs under a different
             // original parent at the same spelling.
@@ -435,11 +459,11 @@ pub(crate) mod retention {
 
         #[test]
         fn localfs_pinned_move_retention_collision_and_restart() {
-            let temp = setup();
+            let (temp, saved) = setup();
             let root = temp.path();
             let db = root.join("jobs.sqlite");
             let store = JobStore::open(&db).unwrap();
-            let pending = pin(root);
+            let pending = pin(root, &saved);
             let collision = pending.intent.clone();
             let (original, occupied) = collision.paths().unwrap();
             fs::write(&occupied, b"occupied").unwrap();
@@ -457,7 +481,7 @@ pub(crate) mod retention {
                 locate(&store, &collision.recovery_id).unwrap(),
                 Some(HeldLocation::Original(_))
             ));
-            let id = pin(root).retain(Some(&store)).unwrap();
+            let id = pin(root, &saved).retain(Some(&store)).unwrap();
             assert!(!original.try_exists().unwrap());
             drop(store);
             fs::write(&original, b"replacement").unwrap();

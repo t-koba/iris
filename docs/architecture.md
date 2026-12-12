@@ -388,7 +388,14 @@ selection refuses the move before writing. Native rename, ordinary copy, and exp
 delete remain available.
 
 The internal Windows retention prototype pins a local NTFS regular file and a
-pre-existing, identity-checked sibling directory. The journal requires distinct
+selected, identity-checked sibling directory. Separate explicit setup can create
+one caller-named folder relative to the pinned original parent (`NtCreateFile`,
+`FILE_CREATE`), owned by the process user with a protected user-only full-access
+DACL from birth. Setup verifies the exact path, identity and security on the
+returned handle and returns the identity for retention. It never adopts or
+changes an existing entry. This is persistent user-managed storage, not a
+per-transfer temporary directory: even failed verification leaves it in place.
+Retention never creates it implicitly. The journal requires distinct
 parents, so the random retained name is **inside** that directory, not beside the
 file. With both handles and the physical ancestry held, it waits for a durable
 file-backed JobStore insert before renaming by handle without replacement.
