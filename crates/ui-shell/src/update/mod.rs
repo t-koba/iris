@@ -317,6 +317,7 @@ fn dispatch(state: &mut AppState, message: Message) -> Task<Message> {
         | Message::DismissResponsiveRightPanel
         | Message::CopyToOtherPane
         | Message::MoveToOtherPane
+        | Message::OpenPatternPrompt
         | Message::OpenCommandPalette
         | Message::CloseCommandPalette
         | Message::CommandPaletteInputChanged(..)
@@ -2732,6 +2733,75 @@ mod tests {
         assert_eq!(pane.selected_indices, [1].into_iter().collect());
         assert_eq!(state.preview_target_key.as_ref(), pane.entry_object_key(1));
         assert!(state.preview_loading);
+    }
+
+    #[test]
+    fn command_palette_pattern_replaces_only_visible_matches() {
+        let mut state = AppState::default();
+        let pane = state.active_pane_mut();
+        pane.replace_entries(vec![
+            local_entry("/tmp/[a]+é.txt", false),
+            local_entry("/tmp/[a]+é.TXT", true),
+            local_entry("/tmp/[a]+🌸.txt", true),
+            local_entry("/tmp/[a]+\n.\n.txt", true),
+            local_entry("/tmp/x[a]+é.txt", true),
+        ]);
+        pane.set_filter_query("kind:folder".into());
+        let first = pane
+            .visible_indices()
+            .iter()
+            .copied()
+            .find(|i| [2, 3].contains(i))
+            .unwrap();
+        pane.select_single(1);
+        let _ = update(&mut state, Message::OpenCommandPalette);
+        let _ = update(
+            &mut state,
+            Message::CommandPaletteInputChanged("select_by_pattern".into()),
+        );
+        let _ = update(&mut state, Message::ExecuteCommandPaletteSelection);
+        for pattern in ["", "[a]+??.txt"] {
+            let _ = update(
+                &mut state,
+                Message::CommandPaletteInputChanged(pattern.into()),
+            );
+            let _ = update(&mut state, Message::ExecuteCommandPaletteSelection);
+            assert!(state.pattern_prompt.as_ref().unwrap().error.is_some());
+            assert_eq!(state.active_pane().selected_indices, [1].into());
+        }
+        let _ = update(
+            &mut state,
+            Message::CommandPaletteInputChanged("[a]+?*.txt".into()),
+        );
+        let _ = update(&mut state, Message::ExecuteCommandPaletteSelection);
+        assert!(!state.command_palette_open);
+        let pane = state.active_pane();
+        assert_eq!(pane.selected_indices, [2, 3].into());
+        assert_eq!(pane.focused_index, Some(first));
+        assert_eq!(pane.selection_anchor_index(), Some(first));
+        assert_eq!(pane.filter_query, "kind:folder");
+    }
+
+    #[test]
+    fn command_palette_pattern_rejects_changed_folder_and_cancels() {
+        let mut state = AppState::default();
+        let _ = update(&mut state, Message::OpenPatternPrompt);
+        let pane = state.active_pane_mut();
+        pane.current_path = "/other".into();
+        pane.replace_entries(vec![
+            local_entry("/other/a", false),
+            local_entry("/other/b", false),
+        ]);
+        pane.select_single(1);
+        let _ = update(&mut state, Message::CommandPaletteInputChanged("*".into()));
+        let _ = update(&mut state, Message::ExecuteCommandPaletteSelection);
+        assert_eq!(
+            state.pattern_prompt.as_ref().unwrap().error,
+            Some("pattern-folder-changed")
+        );
+        let _ = update(&mut state, Message::CloseCommandPalette);
+        assert!(state.pattern_prompt.is_none());
+        assert_eq!(state.active_pane().selected_indices, [1].into());
     }
 
     #[test]

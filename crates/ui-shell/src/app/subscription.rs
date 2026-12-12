@@ -34,6 +34,17 @@ pub fn subscription(state: &AppState) -> Subscription<Message> {
         window::events().map(|(id, event)| Message::WindowEvent(id, event)),
     ];
 
+    // The focused text input captures Escape to unfocus, bypassing keyboard::listen.
+    if state.command_palette_open {
+        subscriptions.push(iced::event::listen_with(|event, status, _| match event {
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                ..
+            }) if status == iced::event::Status::Captured => Some(Message::CloseCommandPalette),
+            _ => None,
+        }));
+    }
+
     for pane_idx in 0..2 {
         let current_path = &state.pane(pane_idx).current_path;
         if !current_path.is_empty() && !app_runtime().is_virtual_display_path(current_path) {

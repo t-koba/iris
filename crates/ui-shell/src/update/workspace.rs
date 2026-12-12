@@ -150,6 +150,7 @@ fn open_command_palette(state: &mut AppState) -> Task<Message> {
 }
 
 fn close_command_palette(state: &mut AppState) {
+    state.pattern_prompt = None;
     state.command_palette_open = false;
     state.command_palette_query.clear();
     state.command_palette_selected = 0;
@@ -217,13 +218,25 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
         Message::QuickLookSelectPrevious => {
             return select_previous_quick_look_item(state);
         }
+        Message::OpenPatternPrompt => {
+            state.pattern_prompt = Some(crate::state::PatternPrompt {
+                tab: state.pane_tabs(state.active_pane).active_tab_identity(),
+                folder: state.active_pane().directory_target(),
+                error: None,
+            });
+            return open_command_palette(state);
+        }
         Message::OpenCommandPalette => {
+            state.pattern_prompt = None;
             return open_command_palette(state);
         }
         Message::CloseCommandPalette => {
             close_command_palette(state);
         }
         Message::CommandPaletteInputChanged(value) => {
+            if let Some(prompt) = &mut state.pattern_prompt {
+                prompt.error = None;
+            }
             state.command_palette_query = value;
             state.command_palette_selected = 0;
         }
@@ -234,6 +247,26 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             move_command_palette_selection(state, -1);
         }
         Message::ExecuteCommandPaletteSelection => {
+            if let Some(mut prompt) = state.pattern_prompt.take() {
+                let pane = state.active_pane;
+                let result = if std::sync::Arc::ptr_eq(
+                    &prompt.tab,
+                    &state.pane_tabs(pane).active_tab_identity(),
+                ) && prompt.folder == state.active_pane().directory_target()
+                {
+                    let pattern = state.command_palette_query.clone();
+                    state.active_pane_mut().select_by_pattern(&pattern)
+                } else {
+                    Err("pattern-folder-changed")
+                };
+                if let Err(error) = result {
+                    prompt.error = Some(error);
+                    state.pattern_prompt = Some(prompt);
+                    return Task::none();
+                }
+                close_command_palette(state);
+                return super::pane::refresh_preview_and_reveal(state, pane);
+            }
             return execute_command_palette_index(state, state.command_palette_selected);
         }
         Message::ExecuteCommandPaletteIndex(index) => {

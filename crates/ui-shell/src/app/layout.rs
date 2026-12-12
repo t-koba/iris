@@ -583,7 +583,11 @@ fn view_with_command_palette<'a>(
     };
 
     let input = text_input(
-        &tr("command-palette-placeholder"),
+        &tr(if state.pattern_prompt.is_some() {
+            "command-select-pattern"
+        } else {
+            "command-palette-placeholder"
+        }),
         &state.command_palette_query,
     )
     .id(crate::app::ids::command_palette_input_id())
@@ -595,9 +599,14 @@ fn view_with_command_palette<'a>(
     if results.is_empty() {
         result_list = result_list.push(
             container(
-                text(tr("command-palette-no-results"))
-                    .size(12)
-                    .color(theme::muted_color(&crate::app::theme(state))),
+                text(tr(state
+                    .pattern_prompt
+                    .as_ref()
+                    .map_or("command-palette-no-results", |prompt| {
+                        prompt.error.unwrap_or("pattern-hint")
+                    })))
+                .size(12)
+                .color(theme::muted_color(&crate::app::theme(state))),
             )
             .padding([10, 8])
             .width(Length::Fill),
@@ -649,7 +658,13 @@ fn view_with_command_palette<'a>(
     let palette_content = container(
         Column::new()
             .push(input)
-            .push(scrollable(result_list).height(Length::Fixed(302.0)))
+            .push(
+                scrollable(result_list).height(if state.pattern_prompt.is_some() {
+                    Length::Shrink
+                } else {
+                    Length::Fixed(302.0)
+                }),
+            )
             .spacing(8)
             .width(Length::Fill),
     )

@@ -48,6 +48,9 @@ struct CommandSpec {
 }
 
 pub fn command_palette_results(state: &AppState) -> Vec<CommandPaletteItem> {
+    if state.pattern_prompt.is_some() {
+        return Vec::new();
+    }
     let query = state.command_palette_query.trim();
     let commands = command_specs(state);
 
@@ -306,6 +309,13 @@ fn command_specs(state: &AppState) -> Vec<CommandSpec> {
             "next tab switch",
             Some("Ctrl+Tab"),
             TabMessage::SwitchNext { pane: pane_idx }.into(),
+        ),
+        command(
+            "select_by_pattern",
+            "command-select-pattern",
+            "select by pattern wildcard glob name",
+            None,
+            Message::OpenPatternPrompt,
         ),
         command(
             "focus_filter",

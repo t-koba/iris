@@ -55,7 +55,7 @@ fn move_focus(
     refresh_preview_and_reveal(state, pane_idx)
 }
 
-fn refresh_preview_and_reveal(state: &mut AppState, pane_idx: usize) -> Task<Message> {
+pub(super) fn refresh_preview_and_reveal(state: &mut AppState, pane_idx: usize) -> Task<Message> {
     let preview = refresh_preview_for_selection(state);
     let pane = state.pane(pane_idx);
     let Some(index) = pane.focused_index else {

@@ -50,6 +50,12 @@ pub use tasks::{
     PendingUndoAction,
 };
 
+pub(crate) struct PatternPrompt {
+    pub tab: Arc<()>,
+    pub folder: DirectoryTarget,
+    pub error: Option<&'static str>,
+}
+
 pub(crate) struct PendingSftpOpen {
     pub id: String,
     pub pane: usize,
@@ -157,6 +163,7 @@ pub struct AppState {
     pub locale: Option<String>,
     pub shortcut_overrides: Vec<ShortcutOverride>,
     pub shortcut_recording_action: Option<String>,
+    pub(crate) pattern_prompt: Option<PatternPrompt>,
     pub command_palette_open: bool,
     pub command_palette_query: String,
     pub command_palette_selected: usize,
@@ -267,6 +274,7 @@ impl Default for AppState {
             locale: None,
             shortcut_overrides: Vec::new(),
             shortcut_recording_action: None,
+            pattern_prompt: None,
             command_palette_open: false,
             command_palette_query: String::new(),
             command_palette_selected: 0,

@@ -13,8 +13,39 @@ impl PaneState {
     }
 
     pub fn select_all(&mut self) {
-        self.selected_indices = self.visible_indices().iter().copied().collect();
-        self.focused_index = self.first_visible_index();
+        self.replace_selection(
+            self.visible_indices().iter().copied().collect(),
+            self.first_visible_index(),
+        );
+    }
+
+    pub(crate) fn select_by_pattern(&mut self, pattern: &str) -> Result<(), &'static str> {
+        if pattern.is_empty() {
+            return Err("pattern-invalid");
+        }
+        let body = regex::escape(pattern)
+            .replace(r"\*", ".*")
+            .replace(r"\?", ".");
+        let matcher =
+            regex::Regex::new(&format!(r"(?s)\A{body}\z")).map_err(|_| "pattern-invalid")?;
+        let mut matches = self
+            .visible_indices()
+            .iter()
+            .copied()
+            .filter(|&index| self.entry(index).is_some_and(|e| matcher.is_match(&e.name)))
+            .peekable();
+        let first = matches.peek().copied().ok_or("pattern-no-match")?;
+        self.replace_selection(matches.collect(), Some(first));
+        Ok(())
+    }
+
+    fn replace_selection(
+        &mut self,
+        indices: std::collections::HashSet<EntryIndex>,
+        first: Option<EntryIndex>,
+    ) {
+        self.selected_indices = indices;
+        self.focused_index = first;
         self.selection_anchor_key = self
             .focused_index
             .and_then(|index| self.entry_object_key(index).cloned());

@@ -453,6 +453,7 @@ pub enum Message {
 
     KeyPressed(keyboard::Key, keyboard::Modifiers),
     ModifiersChanged(keyboard::Modifiers),
+    OpenPatternPrompt,
     OpenCommandPalette,
     CloseCommandPalette,
     CommandPaletteInputChanged(String),

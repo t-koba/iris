@@ -50,6 +50,7 @@ of photos, RAW images, video, and PDFs.
   or file contents. Not verified does not mean missing. Checking never restores files, clears
   records or enables local copy-delete moves.
 - **Other:** command palette, configurable shortcuts, English/Japanese UI, and light/dark themes.
+- **Select by pattern:** Open the command palette (Ctrl+P or ⌘P), choose **Select by pattern**, type a pattern such as `IMG_????.jpg`, and press Enter. Iris matches whole names of loaded, visible items, case-sensitively. `?` matches one Unicode scalar and `*` zero or more, including line breaks. Everything else is literal. Matches replace the selection without changing the filter, sort or folder. Esc, invalid input or no matches leave the selection unchanged.
 
 ## Supported systems
 
