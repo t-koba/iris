@@ -372,6 +372,10 @@ pub(crate) mod retention {
         /// Pin `unpinned` through the real adapter, then derive the escaped
         /// review paths and a random sibling leaf inside `spawn_blocking`.
         /// The sibling directory is only previewed, never created here.
+        /// Takes ownership of `destination` even on failure: when no proposal
+        /// is returned it is dropped, releasing the held parent. If pinning
+        /// succeeded but a later step fails, the pin is released explicitly
+        /// before returning; dropping the `Arc` alone is only the backstop.
         pub async fn propose(
             source: std::sync::Arc<iris_backends::localfs::adapter::LocalFsAdapter>,
             unpinned: &ObjectRef,
@@ -392,6 +396,9 @@ pub(crate) mod retention {
                 });
             }
             let pinned = source.pin_move_source(unpinned).await?;
+            // Explicit-release guard for every post-pin failure path below.
+            // On success it is simply dropped; the proposal owns the pin.
+            let pin_guard = local_move_pin(&pinned).cloned();
             let backend = pinned.key.backend_id.clone();
             let run = move || -> Result<
                 (
@@ -431,6 +438,7 @@ pub(crate) mod retention {
                     recovery_physical,
                 ))
             };
+            let outcome = tokio::task::spawn_blocking(run).await;
             let (
                 pinned,
                 destination,
@@ -438,11 +446,23 @@ pub(crate) mod retention {
                 destination_physical,
                 recovery_leaf,
                 recovery_physical,
-            ) = tokio::task::spawn_blocking(run).await.map_err(|error| {
-                iris_core_domain::types::error::BackendError::Internal(Box::new(
-                    std::io::Error::other(error.to_string()),
-                ))
-            })??;
+            ) = match outcome {
+                Ok(Ok(parts)) => parts,
+                Ok(Err(error)) => {
+                    if let Some(pin) = &pin_guard {
+                        pin.release_all();
+                    }
+                    return Err(error);
+                }
+                Err(error) => {
+                    if let Some(pin) = &pin_guard {
+                        pin.release_all();
+                    }
+                    return Err(BackendError::Internal(Box::new(std::io::Error::other(
+                        error.to_string(),
+                    ))));
+                }
+            };
             Ok(Self {
                 source,
                 pinned,
