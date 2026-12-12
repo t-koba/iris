@@ -1601,6 +1601,60 @@ fn production_pin_rejects_intermediate_symlink_and_releases_chain() {
     fs::rename(&moved_root, &root).unwrap();
 }
 
+fn try_production_move_pin(
+    path: &Path,
+) -> Result<
+    std::sync::Arc<super::move_pin::LocalMoveSourcePin>,
+    iris_core_domain::types::error::BackendError,
+> {
+    let root = path.parent().unwrap();
+    let expected = super::stable_id::get_stable_id(path).unwrap();
+    let trusted_root = super::stable_id::get_stable_id(root).unwrap();
+    let (ancestors, chain, file_pin) = prod::pin_ntfs_regular_file(
+        root,
+        Path::new(path.file_name().unwrap()),
+        &expected,
+        Some(&trusted_root),
+    )?;
+    // Build the production pin struct so deletion goes through the pinned path.
+    // The key is the directory entry; the native identity is the pin's stable id.
+    let key = iris_core_domain::types::object::ObjectKey {
+        backend_id: iris_core_domain::types::object::BackendId("test".to_string()),
+        stable_id: iris_core_domain::types::object::StableId(
+            iris_platform_integration::staging::encode_path(path),
+        ),
+    };
+    Ok(prod::create_pin(key, expected, ancestors, chain, file_pin))
+}
+
+#[test]
+fn production_pin_refuses_named_streams_at_acquisition_and_deletion() {
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let path = temp.path().join("source");
+    let stream = temp.path().join("source:extra");
+    fs::write(&path, b"primary").unwrap();
+    fs::write(&stream, b"existing").unwrap();
+    assert!(try_production_move_pin(&path).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"primary");
+    assert_eq!(fs::read(&stream).unwrap(), b"existing");
+
+    fs::remove_file(&stream).unwrap();
+    let pin = try_production_move_pin(&path).expect("retry after removing named stream");
+    let late = fs::write(&stream, b"late");
+    println!("named stream write while pinned: {late:?}");
+    if late.is_ok() {
+        assert!(prod::mark_pinned_for_deletion(&pin).is_err());
+        assert!(!pin.is_released());
+    }
+    drop(pin);
+    assert_eq!(fs::read(&path).unwrap(), b"primary");
+    match late {
+        Ok(()) => assert_eq!(fs::read(&stream).unwrap(), b"late"),
+        Err(error) => assert_mutation_denied("create named stream", error),
+    }
+}
+
 #[test]
 fn production_pin_late_hardlink_preserved_by_posix_pinned_deletion() {
     let temp = tempfile::tempdir().unwrap();
@@ -1609,20 +1663,7 @@ fn production_pin_late_hardlink_preserved_by_posix_pinned_deletion() {
     let path = root.join("original");
     let alias = root.join("late-alias");
     fs::write(&path, b"linked").unwrap();
-    let expected = super::stable_id::get_stable_id(&path).unwrap();
-    let trusted_root = super::stable_id::get_stable_id(root).unwrap();
-    let (ancestors, chain, file_pin) =
-        prod::pin_ntfs_regular_file(root, Path::new("original"), &expected, Some(&trusted_root))
-            .unwrap();
-    // Build the production pin struct so deletion goes through the pinned path.
-    // The key is the directory entry; the native identity is the pin's stable id.
-    let key = iris_core_domain::types::object::ObjectKey {
-        backend_id: iris_core_domain::types::object::BackendId("test".to_string()),
-        stable_id: iris_core_domain::types::object::StableId(
-            iris_platform_integration::staging::encode_path(&path),
-        ),
-    };
-    let pin = prod::create_pin(key, expected.clone(), ancestors, chain, file_pin);
+    let pin = try_production_move_pin(&path).unwrap();
     assert_eq!(pin.chain_len(), 1, "single-level chain");
     assert!(
         !pin.is_ancestors_released(),

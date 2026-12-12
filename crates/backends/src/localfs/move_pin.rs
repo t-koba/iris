@@ -1,7 +1,7 @@
 //! Production Windows NTFS regular-file move-source pin.
 //!
 //! The pin binds to a validated root and a selected file identity, blocks
-//! mutable writers while held, serves stat/full/range reads from the pinned
+//! unnamed stream writers while held, serves stat/full/range reads from the pinned
 //! handle via positional reads, and deletes only the pinned link by handle
 //! after the caller has verified the copy. Capabilities stay disabled
 //! (`can_pin_move_source` and `can_conditional_trash` remain false) until a
@@ -25,7 +25,7 @@
 //! object: every descendant open resolves under an already-retained parent
 //! and its final-path containment is checked against the live retained root,
 //! not merely stale text. The file itself is opened with `FILE_SHARE_READ`
-//! (denying writers, rename and unlink). A validate-then-resolve-by-path
+//! (denying unnamed stream writers, rename and unlink). A validate-then-resolve-by-path
 //! check alone would leave a replacement window and is not used.
 //!
 //! Pinned reads use positional `read_at`/`seek_read` via
@@ -42,6 +42,10 @@
 //! rename proceeds while the pinned ref stays alive; drop is the backstop.
 //! Ancestors are acquired and released only for the pin lifecycle, never for
 //! the adapter lifetime.
+//!
+//! Only the unnamed data stream is copied. Stream enumeration at acquisition
+//! and just before disposition is not atomic with deletion: sharing does not
+//! guarantee exclusion of named stream creation after the last check.
 //!
 //! Deletion uses link-specific POSIX disposition
 //! (`FILE_DISPOSITION_FLAG_POSIX_SEMANTICS`); a late hard link removes only
@@ -686,13 +690,13 @@ pub mod windows {
     use windows_sys::Win32::Foundation::GENERIC_READ;
     use windows_sys::Win32::Storage::FileSystem::{
         FileAttributeTagInfo, FileDispositionInfo, FileDispositionInfoEx, FileStandardInfo,
-        GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
-        SetFileInformationByHandle, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_FLAG_DELETE,
-        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_INFO_BY_HANDLE_CLASS,
-        FILE_NAME_NORMALIZED, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FILE_STANDARD_INFO, VOLUME_NAME_GUID,
+        FileStreamInfo, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+        GetVolumeInformationByHandleW, SetFileInformationByHandle, DELETE,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
+        FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_INFO_BY_HANDLE_CLASS, FILE_NAME_NORMALIZED, FILE_SHARE_MODE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_STANDARD_INFO, VOLUME_NAME_GUID,
     };
 
     pub fn open_for_disposition(path: &Path, sharing: FILE_SHARE_MODE) -> io::Result<File> {
@@ -721,6 +725,35 @@ pub mod windows {
 
     trait FileInformationRecord {
         const CLASS: FILE_INFO_BY_HANDLE_CLASS;
+    }
+
+    // FILE_STREAM_INFO with inline UTF-16 storage for exactly ::$DATA.
+    // A larger result must fail the query or report another entry.
+    #[repr(C, align(8))]
+    #[derive(Default)]
+    struct StreamInfo {
+        next_offset: u32,
+        name_bytes: u32,
+        stream_size: i64,
+        allocation_size: i64,
+        name: [u16; 7],
+    }
+
+    impl FileInformationRecord for StreamInfo {
+        const CLASS: FILE_INFO_BY_HANDLE_CLASS = FileStreamInfo;
+    }
+
+    fn require_unnamed_stream_only(handle: &File) -> io::Result<()> {
+        let info = file_information::<StreamInfo>(handle)?;
+        if info.next_offset != 0
+            || info.name_bytes as usize != std::mem::size_of_val(&info.name)
+            || info.name != (*b"::$DATA").map(u16::from)
+        {
+            return Err(io::Error::other(
+                "move source requires only the unnamed data stream",
+            ));
+        }
+        Ok(())
     }
 
     impl FileInformationRecord for FILE_STANDARD_INFO {
@@ -1274,6 +1307,7 @@ pub mod windows {
                 ));
             }
             require_single_link(file_link_count(&file_handle)?)?;
+            require_unnamed_stream_only(&file_handle)?;
             let actual = StableId(id.clone());
             if let Some(expected) = expected_stable_id {
                 if actual.0 != expected.0 {
@@ -1379,8 +1413,11 @@ pub mod windows {
         // Link-specific POSIX disposition removes only the pinned link: a late
         // hard link created after pinning is preserved. No link-count gate is
         // used here (it would be racy); unsupported platforms fail closed.
-        let result = pin.with_file(mark_for_posix_deletion);
-        result.map_err(map_pin_error)?;
+        pin.with_file(|handle| {
+            require_unnamed_stream_only(handle)?;
+            mark_for_posix_deletion(handle)
+        })
+        .map_err(map_pin_error)?;
         // Take effect on close: drop the file handle, keep the chain until the
         // pin itself is dropped.
         pin.take_file();
