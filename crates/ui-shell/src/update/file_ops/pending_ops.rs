@@ -25,6 +25,18 @@ pub fn start_pending_file_operation_with_undo_action(
     if items.is_empty() {
         return Task::none();
     }
+    if state.pending_operation.is_some() {
+        // One operation owns the lifecycle at a time. Reject a second start
+        // (for example a drop during a running transfer) instead of replacing
+        // the running pending operation.
+        state.add_notification(
+            NotificationSeverity::Warning,
+            tr("notification-operation-busy-title"),
+            tr("notification-operation-busy-message"),
+            vec![],
+        );
+        return Task::none();
+    }
     #[cfg(windows)]
     if state.retained_move_preparing.is_some()
         || matches!(
