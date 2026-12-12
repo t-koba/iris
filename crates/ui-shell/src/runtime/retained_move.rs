@@ -63,6 +63,22 @@ fn is_regular_source_file(path: &Path) -> bool {
     }
 }
 
+/// A retained Move is only offered when the destination leaf is absent and
+/// its parent directory exists. An existing destination keeps the ordinary
+/// Move conflict flow (skip/rename/overwrite); a missing parent stays on the
+/// ordinary path too, which can create it. The retained relay itself remains
+/// no-replace against late races.
+#[cfg(any(test, windows))]
+fn retained_destination_available(path: &Path) -> bool {
+    if std::fs::symlink_metadata(path).is_ok() {
+        return false;
+    }
+    match path.parent() {
+        Some(parent) => std::fs::metadata(parent).is_ok_and(|meta| meta.is_dir()),
+        None => false,
+    }
+}
+
 /// True when the resolved backend is backed by a concrete `LocalFsAdapter`.
 #[cfg(windows)]
 fn is_concrete_local_adapter(resolved: &ResolvedBackend) -> bool {
@@ -111,6 +127,9 @@ impl super::AppRuntime {
             return false;
         }
         if !is_concrete_local_adapter(&src_resolved) || !is_concrete_local_adapter(&dst_resolved) {
+            return false;
+        }
+        if !retained_destination_available(dst_path) {
             return false;
         }
         let metadata = match std::fs::symlink_metadata(src_path) {
@@ -246,6 +265,9 @@ async fn prepare_retained_proposal_inner(
     }
     if !is_concrete_local_adapter(&src_resolved) || !is_concrete_local_adapter(&dst_resolved) {
         return Err("Retained Move requires concrete local adapters".to_string());
+    }
+    if !retained_destination_available(dst_path) {
+        return Err("Move destination is not available for a retained Move".to_string());
     }
     // Fresh adapters with the same root/backend carry the same pinning and
     // reservation binding as the registered ones without holding their state.
@@ -414,6 +436,17 @@ mod tests {
             false,
             false,
         ));
+    }
+
+    #[test]
+    fn retained_destination_requires_absent_leaf_and_existing_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let absent = dir.path().join("new.bin");
+        assert!(retained_destination_available(&absent));
+        std::fs::write(&absent, b"taken").unwrap();
+        assert!(!retained_destination_available(&absent));
+        let orphan = dir.path().join("missing").join("new.bin");
+        assert!(!retained_destination_available(&orphan));
     }
 
     #[test]
