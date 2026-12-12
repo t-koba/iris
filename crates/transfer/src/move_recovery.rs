@@ -418,18 +418,9 @@ pub(crate) mod retention {
                     .map(PathBuf::from)
                     .map_err(|error| BackendError::Internal(Box::new(error)))?;
                 let destination_physical = destination.physical_path().to_owned();
-                static LEAF_COUNTER: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(1);
-                let count = LEAF_COUNTER
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    as u128;
-                let nanos = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|elapsed| elapsed.as_nanos())
-                    .unwrap_or(count);
-                let pid = std::process::id() as u128;
-                let value = nanos ^ (count << 64) ^ (pid << 96);
-                let leaf = format!("iris-{value:032x}");
+                let leaf =
+                    iris_backends::localfs::move_pin::windows::new_recovery_name()
+                        .map_err(|error| BackendError::Internal(Box::new(error)))?;
                 let recovery_physical = parent_physical.join(&leaf);
                 Ok((
                     pinned,

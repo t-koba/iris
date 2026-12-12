@@ -1048,6 +1048,19 @@ pub mod windows {
         )
     }
 
+    /// A fresh unpredictable recovery name in the writer's `iris-<hex>`
+    /// layout, from the OS random source. Used for both the pre-created
+    /// private sibling leaf and the retained name recorded in the journal.
+    pub fn new_recovery_name() -> io::Result<String> {
+        use ring::rand::{SecureRandom, SystemRandom};
+
+        let mut bytes = [0; 16];
+        SystemRandom::new()
+            .fill(&mut bytes)
+            .map_err(|_| io::Error::other("randomness unavailable"))?;
+        Ok(recovery_name(u128::from_le_bytes(bytes)))
+    }
+
     impl RecoverySibling {
         /// Explicit setup only. Keep the original parent and its ancestry pinned
         /// throughout. Even on verification failure the folder is user-managed.
@@ -1067,17 +1080,11 @@ pub mod windows {
 
         pub fn hold(parent: &File, leaf: &Path, expected: &StableId) -> io::Result<Self> {
             use crate::common::WindowsRenameTarget;
-            use ring::rand::{SecureRandom, SystemRandom};
-
             WindowsRenameTarget::new(leaf.as_os_str())?;
             let path = Path::new(&final_path_by_handle(parent)?).join(leaf);
             let directory = rename_directory(&path, expected)?;
             verify_recovery_directory(&directory, false)?;
-            let mut bytes = [0; 16];
-            SystemRandom::new()
-                .fill(&mut bytes)
-                .map_err(|_| io::Error::other("randomness unavailable"))?;
-            let name = recovery_name(u128::from_le_bytes(bytes));
+            let name = new_recovery_name()?;
             let target = WindowsRenameTarget::new(name.as_ref())?;
             Ok(Self {
                 directory,

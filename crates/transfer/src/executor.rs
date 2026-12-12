@@ -326,15 +326,22 @@ impl RetainedMoveProposal {
         use iris_core_domain::types::options::ConflictResolution;
         control.check_cancelled()?;
         let backend = self.pinned.key.backend_id.clone();
-        let retention = crate::move_recovery::retention::MoveRetention::provision(
-            self.store.clone(),
-            &self.pinned,
-            &backend,
-            &self.recovery_leaf,
-        )
-        .map_err(|_| BackendError::Unsupported {
-            operation: "retention preflight",
-        })?;
+        let retention = {
+            let store = self.store.clone();
+            let pinned = self.pinned.clone();
+            let backend = backend.clone();
+            let leaf = self.recovery_leaf.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::move_recovery::retention::MoveRetention::provision(
+                    store, &pinned, &backend, &leaf,
+                )
+            })
+            .await
+            .map_err(|error| BackendError::Internal(Box::new(std::io::Error::other(error))))?
+            .map_err(|_| BackendError::Unsupported {
+                operation: "retention preflight",
+            })?
+        };
         let (dst_backend, dst) = self.reservation.relay_target();
         move_via_copy_with_verify_and_control(
             &*self.source,
@@ -3810,6 +3817,26 @@ mod tests {
             payload
         );
         assert!(store.move_recoveries(None, 1).unwrap().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn retained_proposal_drop_releases_source_and_destination() {
+        let (source_root, dest_root, source, unpinned, held, store, _) = proposal_parts(None).await;
+        let proposal = RetainedMoveProposal::propose(source, &unpinned, store, held)
+            .await
+            .unwrap();
+        let (_, _, sibling) = proposal.review();
+        assert!(!sibling.try_exists().unwrap());
+        drop(proposal);
+        std::fs::rename(
+            source_root.path().join("source.bin"),
+            source_root.path().join("renamed.bin"),
+        )
+        .expect("dropping the proposal releases the source pin");
+        let parent = dest_root.path().join("parent");
+        std::fs::rename(&parent, dest_root.path().join("moved-parent"))
+            .expect("dropping the proposal releases the destination parent");
     }
 
     #[cfg(windows)]
