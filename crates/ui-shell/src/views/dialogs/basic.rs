@@ -418,12 +418,12 @@ pub fn view_remote_undo_confirmation_dialog(item_count: usize) -> Element<'stati
 /// explains restore/check/clear plus cleanup. Confirm hands the stored proposal
 /// into the job lifecycle with `Fail` semantics; cancel drops it.
 #[cfg(windows)]
-pub fn view_retained_move_dialog(
-    job_id: &iris_core_domain::types::transfer::JobId,
-    source: &str,
-    destination: &str,
-    recovery: &str,
-) -> Element<'_, Message> {
+pub fn view_retained_move_dialog<'a>(
+    job_id: &'a iris_core_domain::types::transfer::JobId,
+    source: &'a str,
+    destination: &'a str,
+    recovery: &'a str,
+) -> Element<'a, Message> {
     let content = column![
         text(tr("retained-move-title")).size(16),
         iced::widget::rule::horizontal(1),

@@ -288,14 +288,6 @@ fn dispatch(state: &mut AppState, message: Message) -> Task<Message> {
         state.context_menu = None;
     }
 
-    #[cfg(windows)]
-    if matches!(
-        message,
-        Message::RetainedMoveReady(..) | Message::ConfirmRetainedMove(..)
-    ) {
-        return file_actions::handle(state, message);
-    }
-
     match message {
         Message::ActivatePaneAndRun { pane, message } => {
             state.active_pane = pane.min(1);
@@ -410,6 +402,10 @@ fn dispatch(state: &mut AppState, message: Message) -> Task<Message> {
         | Message::ItemActionDelete
         | Message::SidebarContextOpen
         | Message::SidebarContextOpenInNewWindow => file_actions::handle(state, message),
+        #[cfg(windows)]
+        Message::RetainedMoveReady(..) | Message::ConfirmRetainedMove(..) => {
+            file_actions::handle(state, message)
+        }
 
         Message::Dialog(message) => dialogs::handle_dialog(state, message),
         Message::Conflict(message) => dialogs::handle_conflict(state, message),
