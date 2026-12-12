@@ -391,9 +391,11 @@ conditional-trash contract or an immutable pinned-source contract; otherwise met
 selection refuses the move before writing. Native rename, ordinary copy, and explicit
 delete remain available.
 
-The internal Windows retention prototype pins a local NTFS regular file and a
-selected, identity-checked sibling directory. Separate explicit setup can create
-one caller-named folder relative to the pinned original parent (`NtCreateFile`,
+The internal Windows retention prototype consumes the local adapter’s live NTFS
+file and ancestry handles once, without reopening the source. It checks the
+entry key, backend and handle identity and pins the selected sibling directory.
+Explicit setup can create one caller-named folder relative to the pinned
+original parent (`NtCreateFile`,
 `FILE_CREATE`), owned by the process user with a protected user-only full-access
 DACL from birth. Setup verifies the exact path, identity and security on the
 returned handle and returns the identity for retention. It never adopts or

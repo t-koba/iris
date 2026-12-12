@@ -99,11 +99,11 @@ pub fn clear_selected(store: &JobStore, selected: &MoveRecovery) -> bool {
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod retention {
     use super::*;
-    use iris_backends::localfs::move_pin::windows::{
-        final_path_by_handle, pin_ntfs_regular_file, stable_id_string, RecoveryRestore,
-        RecoverySibling,
+    use iris_backends::localfs::move_pin::{
+        require_move_source_pin,
+        windows::{final_path_by_handle, stable_id_string, RecoveryRestore, RecoverySibling},
     };
-    use iris_core_domain::types::object::StableId;
+    use iris_core_domain::types::object::{BackendId, ObjectRef, StableId};
     use std::{
         fs::File,
         path::{Path, PathBuf},
@@ -176,21 +176,27 @@ pub(crate) mod retention {
     }
 
     impl Pending {
-        pub fn pin(
-            root: &Path,
-            root_id: &StableId,
-            relative: &Path,
-            expected: &StableId,
+        pub fn take(
+            object: &ObjectRef,
+            backend: &BackendId,
             recovery_dir: &Path,
             directory_id: &StableId,
         ) -> Result<Self, Refused> {
-            let (ancestors, chain, file) =
-                pin_ntfs_regular_file(root, relative, expected, Some(root_id))
-                    .map_err(|_| Refused::Pin)?;
+            let pin = require_move_source_pin(object, backend).map_err(|_| Refused::Pin)?;
+            // Drain even a partial pin. A concurrent release can only deny
+            // the handoff, never invalidate handles already taken.
+            let (Some(file), Some(chain), Some(ancestors)) =
+                (pin.take_file(), pin.take_chain(), pin.take_ancestors())
+            else {
+                return Err(Refused::Pin);
+            };
+            let (volume, source) = identity(&file)?;
+            if windows_file_id(volume, source) != pin.stable_id {
+                return Err(Refused::Pin);
+            }
             let parent = chain.last().ok_or(Refused::Pin)?;
             let sibling = RecoverySibling::hold(parent, recovery_dir, directory_id)
                 .map_err(|_| Refused::Pin)?;
-            let (volume, source) = identity(&file)?;
             let (original_volume, original_parent) = identity(parent)?;
             let (recovery_volume, recovery_parent) = identity(sibling.directory())?;
             if volume != original_volume || volume != recovery_volume {
@@ -248,7 +254,8 @@ pub(crate) mod retention {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use iris_backends::localfs::stable_id::get_stable_id;
+        use iris_backends::localfs::{adapter::LocalFsAdapter, stable_id::get_stable_id};
+        use iris_core_domain::{backend_adapter::BackendAdapter, types::object::ObjectKey};
         use std::fs;
 
         // Independently inspect the existing folder; edit only for negative fixtures.
@@ -292,55 +299,108 @@ pub(crate) mod retention {
             true
         }
 
-        fn create(root: &Path) -> std::io::Result<StableId> {
-            let relative = Path::new(r"nested\原本");
-            let (_ancestors, chain, _file) = pin_ntfs_regular_file(
-                root,
-                relative,
-                &get_stable_id(&root.join(relative)).unwrap(),
-                Some(&get_stable_id(root).unwrap()),
-            )
-            .unwrap();
+        async fn capture(root: &Path) -> (LocalFsAdapter, BackendId, ObjectRef) {
+            let backend = BackendId("local".into());
+            let adapter = LocalFsAdapter::new(root.into(), backend.clone());
+            let dir = ObjectRef {
+                key: ObjectKey {
+                    backend_id: backend.clone(),
+                    stable_id: StableId("nested".into()),
+                },
+                display_path: "nested".into(),
+                parent_stable_id: None,
+                local_path_is_lossy: false,
+                context: None,
+            };
+            let page = adapter.list_names(&dir, None).await.unwrap();
+            let entry = page
+                .entries
+                .iter()
+                .map(iris_core_domain::types::list::ListedEntry::name)
+                .find(|n| n.name == "原本")
+                .unwrap();
+            let object = adapter.pin_move_source(&entry.object_ref).await.unwrap();
+            (adapter, backend, object)
+        }
+
+        async fn create(root: &Path) -> std::io::Result<StableId> {
+            let (_, backend, object) = capture(root).await;
+            let chain = require_move_source_pin(&object, &backend)
+                .unwrap()
+                .take_chain()
+                .unwrap();
             RecoverySibling::create_directory(chain.last().unwrap(), "saved")
         }
 
-        fn setup() -> (tempfile::TempDir, StableId) {
+        async fn setup() -> (tempfile::TempDir, StableId) {
             let temp = tempfile::tempdir().unwrap();
             fs::create_dir(temp.path().join("nested")).unwrap();
             fs::write(temp.path().join(r"nested\原本"), b"original").unwrap();
-            let id = create(temp.path()).unwrap();
+            let id = create(temp.path()).await.unwrap();
             (temp, id)
         }
 
-        fn try_pin(root: &Path, sibling: &str, id: &StableId) -> Result<Pending, Refused> {
-            let relative = Path::new(r"nested\原本");
-            Pending::pin(
-                root,
-                &get_stable_id(root).unwrap(),
-                relative,
-                &get_stable_id(&root.join(relative)).unwrap(),
-                Path::new(sibling),
-                id,
-            )
+        async fn try_pin(root: &Path, sibling: &str, id: &StableId) -> Result<Pending, Refused> {
+            let (_, backend, object) = capture(root).await;
+            Pending::take(&object, &backend, Path::new(sibling), id)
         }
 
-        fn pin(root: &Path, id: &StableId) -> Pending {
-            try_pin(root, "saved", id).unwrap()
+        async fn pin(root: &Path, id: &StableId) -> Pending {
+            try_pin(root, "saved", id).await.unwrap()
         }
 
-        #[test]
-        fn localfs_pinned_move_checks_directory_at_pin_and_retention() {
-            let (temp, saved) = setup();
+        #[tokio::test]
+        async fn localfs_pinned_move_rejects_invalid_handoff() {
+            let (temp, saved) = setup().await;
+            let root = temp.path();
+            let refused = |object: &ObjectRef, backend: &BackendId| {
+                assert!(matches!(
+                    Pending::take(object, backend, Path::new("saved"), &saved),
+                    Err(Refused::Pin)
+                ));
+            };
+            let (adapter, backend, object) = capture(root).await;
+            let mut wrong = object.clone();
+            wrong.key.stable_id = saved.clone();
+            refused(&wrong, &backend);
+            refused(&object, &BackendId("other".into()));
+            adapter.release_move_source_pin(&object).await.unwrap();
+            refused(&object, &backend);
+
+            let (_, backend, object) = capture(root).await;
+            let pin = require_move_source_pin(&object, &backend).unwrap();
+            drop(pin.take_ancestors().unwrap());
+            refused(&object, &backend);
+            assert!(pin.is_fully_released());
+
+            // Preserve all real handles but substitute another native identity.
+            use iris_backends::localfs::move_pin::{pinned_context, windows::create_pin};
+            let (_, backend, object) = capture(root).await;
+            let pin = require_move_source_pin(&object, &backend).unwrap();
+            let inconsistent = create_pin(
+                object.key.clone(),
+                saved.clone(),
+                pin.take_ancestors().unwrap(),
+                pin.take_chain().unwrap(),
+                pin.take_file().unwrap(),
+            );
+            refused(&pinned_context(&object, inconsistent), &backend);
+        }
+
+        #[tokio::test]
+        async fn localfs_pinned_move_checks_directory_at_pin_and_retention() {
+            let (temp, saved) = setup().await;
             let root = temp.path();
             fixture_acl(root, "O:USERD:P(A;OICI;FA;;;USER)", false);
-            assert!(create(root).is_err());
+            assert!(create(root).await.is_err());
             fs::create_dir(root.join(r"nested\ordinary")).unwrap();
             assert!(matches!(
                 try_pin(
                     root,
                     "ordinary",
                     &get_stable_id(&root.join(r"nested\ordinary")).unwrap()
-                ),
+                )
+                .await,
                 Err(Refused::Pin)
             ));
 
@@ -351,7 +411,7 @@ pub(crate) mod retention {
                 if !fixture_acl(root, descriptor, true) {
                     continue;
                 }
-                assert!(create(root).is_err());
+                assert!(create(root).await.is_err());
                 assert!(fixture_acl(root, descriptor, false));
                 // Match rename_directory: access denial must not explain refusal.
                 fs::OpenOptions::new()
@@ -360,48 +420,46 @@ pub(crate) mod retention {
                     .custom_flags(0x0220_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
                     .open(root.join(r"nested\saved"))
                     .unwrap();
-                assert!(matches!(try_pin(root, "saved", &saved), Err(Refused::Pin)));
+                assert!(matches!(
+                    try_pin(root, "saved", &saved).await,
+                    Err(Refused::Pin)
+                ));
             }
             fixture_acl(root, "O:USERD:P(A;;FA;;;OW)", true);
-            let pending = pin(root, &saved);
+            let pending = pin(root, &saved).await;
             let intent = pending.intent.clone();
             let store = JobStore::open(&root.join("jobs.sqlite")).unwrap();
             fixture_acl(root, "O:USERD:P(A;;FA;;;USER)(A;;FR;;;S-1-0-0)", true);
             assert_eq!(pending.retain(Some(&store)), Err(Refused::Rename));
-            assert!(matches!(try_pin(root, "saved", &saved), Err(Refused::Pin)));
+            assert!(matches!(
+                try_pin(root, "saved", &saved).await,
+                Err(Refused::Pin)
+            ));
             let (original, retained) = intent.paths().unwrap();
             assert_eq!(fs::read(original).unwrap(), b"original");
             assert!(!retained.try_exists().unwrap());
             acknowledge(&store, &intent).unwrap();
         }
 
-        #[test]
-        fn localfs_pinned_move_requires_fresh_durable_ack() {
-            let (temp, saved) = setup();
+        #[tokio::test]
+        async fn localfs_pinned_move_requires_fresh_durable_ack() {
+            let (temp, saved) = setup().await;
             let root = temp.path();
             let root_id = get_stable_id(root).unwrap();
             let relative = Path::new(r"nested\原本");
-            let source_id = get_stable_id(&root.join(relative)).unwrap();
             assert!(matches!(
-                Pending::pin(
-                    root,
-                    &root_id,
-                    relative,
-                    &source_id,
-                    Path::new("saved"),
-                    &root_id
-                ),
+                try_pin(root, "saved", &root_id).await,
                 Err(Refused::Pin)
             ));
-            assert_eq!(pin(root, &saved).retain(None), Err(Refused::Journal));
+            assert_eq!(pin(root, &saved).await.retain(None), Err(Refused::Journal));
             let memory = JobStore::open_in_memory().unwrap();
             assert_eq!(
-                pin(root, &saved).retain(Some(&memory)),
+                pin(root, &saved).await.retain(Some(&memory)),
                 Err(Refused::Journal)
             );
             let db = root.join("jobs.sqlite");
             let store = JobStore::open(&db).unwrap();
-            let pending = pin(root, &saved);
+            let pending = pin(root, &saved).await;
             let id = pending.intent.recovery_id.clone();
             pending.record(Some(&store)).unwrap();
             assert!(locate(&store, &id).unwrap().is_none());
@@ -419,7 +477,7 @@ pub(crate) mod retention {
                 ..selected.clone()
             };
             assert_eq!(acknowledge(&store, &alias), Err(Refused::Journal));
-            let next = pin(root, &saved);
+            let next = pin(root, &saved).await;
             assert_ne!(next.intent.recovery_id, id);
             next.record(Some(&store)).unwrap();
             assert_eq!(next.retain(Some(&store)), Err(Refused::Journal));
@@ -446,14 +504,35 @@ pub(crate) mod retention {
             assert_eq!(fs::read(root.join(r"nested\原本")).unwrap(), b"original");
         }
 
-        #[test]
-        fn localfs_pinned_move_restore_after_restart() {
-            let (temp, saved) = setup();
+        #[tokio::test]
+        async fn localfs_pinned_move_restore_after_restart() {
+            let (temp, saved) = setup().await;
             let root = temp.path();
             let db = root.join("jobs.sqlite");
-            let id = pin(root, &saved)
-                .retain(Some(&JobStore::open(&db).unwrap()))
+            use tokio::io::AsyncReadExt;
+            let (adapter, backend, object) = capture(root).await;
+            let mut bytes = Vec::new();
+            adapter
+                .read(&object, None)
+                .await
+                .unwrap()
+                .stream
+                .read_to_end(&mut bytes)
+                .await
                 .unwrap();
+            assert_eq!(bytes, b"original");
+            use std::os::windows::io::AsRawHandle;
+            let handle = require_move_source_pin(&object, &backend)
+                .unwrap()
+                .with_file(|f| Ok(f.as_raw_handle()))
+                .unwrap();
+            let take = || Pending::take(&object, &backend, Path::new("saved"), &saved);
+            let pending = take().unwrap();
+            assert_eq!(pending.file.as_raw_handle(), handle);
+            assert!(matches!(take(), Err(Refused::Pin)));
+            adapter.release_move_source_pin(&object).await.unwrap();
+            assert!(fs::rename(root.join(r"nested\原本"), root.join("other")).is_err());
+            let id = pending.retain(Some(&JobStore::open(&db).unwrap())).unwrap();
             let store = JobStore::open(&db).unwrap();
             let selected = store.move_recovery(&id).unwrap().unwrap();
             assert_eq!(
@@ -542,13 +621,13 @@ pub(crate) mod retention {
             assert_eq!(fs::read(stream(&original)).unwrap(), b"extra");
         }
 
-        #[test]
-        fn localfs_pinned_move_retention_collision_and_restart() {
-            let (temp, saved) = setup();
+        #[tokio::test]
+        async fn localfs_pinned_move_retention_collision_and_restart() {
+            let (temp, saved) = setup().await;
             let root = temp.path();
             let db = root.join("jobs.sqlite");
             let store = JobStore::open(&db).unwrap();
-            let pending = pin(root, &saved);
+            let pending = pin(root, &saved).await;
             let collision = pending.intent.clone();
             let (original, occupied) = collision.paths().unwrap();
             fs::write(&occupied, b"occupied").unwrap();
@@ -566,7 +645,7 @@ pub(crate) mod retention {
                 locate(&store, &collision.recovery_id).unwrap(),
                 Some(HeldLocation::Original(_))
             ));
-            let id = pin(root, &saved).retain(Some(&store)).unwrap();
+            let id = pin(root, &saved).await.retain(Some(&store)).unwrap();
             assert!(!original.try_exists().unwrap());
             drop(store);
             fs::write(&original, b"replacement").unwrap();
