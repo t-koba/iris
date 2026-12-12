@@ -6,7 +6,14 @@ type RestoredPendingOperation = (Vec<PendingFileItem>, usize, bool, BTreeSet<usi
 use crate::state::MoveRecord;
 
 // One record fits the sidebar; look ahead once without counting the journal.
-fn move_record_after(store: &JobStore, after: Option<&str>) -> Result<Option<Arc<MoveRecord>>, ()> {
+fn move_record_after(
+    store: &JobStore,
+    after: Option<&str>,
+    drain: bool,
+) -> Result<Option<Arc<MoveRecord>>, ()> {
+    if drain {
+        store.flush().map_err(|_| ())?;
+    }
     let mut rows = store.move_recoveries(after, 2).map_err(|_| ())?.into_iter();
     let Some(row) = rows.next() else {
         return Ok(None);
@@ -26,8 +33,9 @@ impl AppRuntime {
     pub(crate) fn move_record_after(
         &self,
         after: Option<&str>,
+        drain: bool,
     ) -> Result<Option<Arc<MoveRecord>>, ()> {
-        move_record_after(&self.job_store, after)
+        move_record_after(&self.job_store, after, drain)
     }
 
     pub(crate) fn check_move(
@@ -37,14 +45,23 @@ impl AppRuntime {
         iris_transfer::move_recovery::check_selected(&self.job_store, selected)
     }
 
-    pub(crate) fn restore_move(&self, selected: &iris_jobstore::repository::MoveRecovery) -> bool {
+    pub(crate) fn execute_move_recovery(
+        &self,
+        op: crate::messages::MoveOperation,
+        selected: &iris_jobstore::repository::MoveRecovery,
+    ) -> bool {
         #[cfg(windows)]
         {
-            iris_transfer::move_recovery::restore_selected(&self.job_store, selected)
+            use crate::messages::MoveOperation::*;
+            use iris_transfer::move_recovery::{clear_selected, restore_selected};
+            match op {
+                Restore => restore_selected(&self.job_store, selected),
+                ClearRecord => clear_selected(&self.job_store, selected),
+            }
         }
         #[cfg(not(windows))]
         {
-            let _ = selected;
+            let _ = (op, selected);
             false
         }
     }
@@ -488,7 +505,7 @@ mod tests {
         use iris_jobstore::repository::MoveRecovery;
         let temp = tempfile::tempdir().unwrap();
         let store = JobStore::open(&temp.path().join("jobs.db")).unwrap();
-        assert!(move_record_after(&store, None).unwrap().is_none());
+        assert!(move_record_after(&store, None, false).unwrap().is_none());
         for id in ["second", "first"] {
             store
                 .insert_move_recovery(&MoveRecovery {
@@ -504,7 +521,7 @@ mod tests {
                 })
                 .unwrap();
         }
-        let first = move_record_after(&store, None).unwrap().unwrap();
+        let first = move_record_after(&store, None, false).unwrap().unwrap();
         assert!(first
             .original
             .contains(r"private\n\u{202e}\u{2066}\u{2028}"));
@@ -514,14 +531,21 @@ mod tests {
             iris_transfer::move_recovery::check_selected(&store, &first.selected),
             None
         );
+        #[cfg(windows)]
+        assert!(!iris_transfer::move_recovery::clear_selected(
+            &store,
+            &first.selected
+        ));
+        let refreshed = move_record_after(&store, None, true).unwrap().unwrap();
+        assert!(refreshed.selected == first.selected);
         assert_eq!(format!("{first:?}"), "MoveRecord(<private>)");
         assert!(first.has_next);
-        let last = move_record_after(&store, Some(&first.selected.recovery_id))
+        let last = move_record_after(&store, Some(&first.selected.recovery_id), false)
             .unwrap()
             .unwrap();
         assert!(last.recovery.contains("second"));
         assert!(!last.has_next);
-        assert!(move_record_after(&JobStore::open_in_memory().unwrap(), None).is_err());
+        assert!(move_record_after(&JobStore::open_in_memory().unwrap(), None, true).is_err());
     }
 
     #[test]

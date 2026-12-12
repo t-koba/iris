@@ -86,6 +86,13 @@ pub fn restore_selected(store: &JobStore, selected: &MoveRecovery) -> bool {
     retention::restore(store, selected).is_ok()
 }
 
+/// Blocking, explicit removal of just the verified record. On false the
+/// outcome is unknown: flush the writer and reload before retrying.
+#[cfg(windows)]
+pub fn clear_selected(store: &JobStore, selected: &MoveRecovery) -> bool {
+    retention::acknowledge(store, selected).is_ok()
+}
+
 // Not wired into method selection or disposition. No path mutation fallback
 // exists on other platforms.
 #[cfg(windows)]

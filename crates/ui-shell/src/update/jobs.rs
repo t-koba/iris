@@ -12,14 +12,24 @@ fn reset_move_scroll() -> Task<Message> {
     )
 }
 
+fn inspector_visible(state: &AppState) -> bool {
+    state.sidebar_visible
+        && state.sidebar_jobs_visible
+        && (!state.responsive_sidebar_dismissed
+            || crate::app::resolved_layout::ResolvedLayout::resolve(state).sidebar_inline)
+}
+
 fn load_move(state: &mut AppState, after: Option<String>) -> Task<Message> {
+    let drain = state.move_flush_required;
     let request = Arc::new(());
     state.move_inspection = MoveInspection::Loading(request.clone());
     Task::perform(
         async move {
-            tokio::task::spawn_blocking(move || app_runtime().move_record_after(after.as_deref()))
-                .await
-                .unwrap_or(Err(()))
+            tokio::task::spawn_blocking(move || {
+                app_runtime().move_record_after(after.as_deref(), drain)
+            })
+            .await
+            .unwrap_or(Err(()))
         },
         move |result| JobMessage::MoveLoaded(request.clone(), result).into(),
     )
@@ -33,8 +43,7 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
             }
             if matches!(message, JobMessage::CloseMoves) {
                 state.move_inspection = MoveInspection::Closed;
-            } else if state.sidebar_visible
-                && state.sidebar_jobs_visible
+            } else if inspector_visible(state)
                 && !matches!(state.move_inspection, MoveInspection::Loading(_))
             {
                 return load_move(state, None);
@@ -43,6 +52,9 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
         JobMessage::MoveLoaded(request, result) => {
             if matches!(&state.move_inspection, MoveInspection::Loading(current) if Arc::ptr_eq(current, &request))
             {
+                if result.is_ok() {
+                    state.move_flush_required = false;
+                }
                 state.move_inspection = match result {
                     Ok(Some(record)) => MoveInspection::Record {
                         record,
@@ -57,7 +69,8 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
         }
         JobMessage::SelectedMove(request, action) => {
             use crate::messages::MoveAction::*;
-            use iris_transfer::move_recovery::VerifiedLocation::Retained;
+            use crate::messages::MoveOperation::ClearRecord;
+            let visible = inspector_visible(state);
             let MoveInspection::Record {
                 record,
                 token,
@@ -72,51 +85,49 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
             // Rotate on every transition, including dispatch, cancellation and completion.
             let next = Arc::new(());
             match action {
-                RestoreFinished(ok) if matches!(check, MoveCheck::Restoring) => {
-                    *check = MoveCheck::Outcome(ok)
+                Finished(op, ok) if matches!(check, MoveCheck::Running(active) if *active == op) => {
+                    state.move_flush_required = op == ClearRecord && !ok;
+                    *check = MoveCheck::Outcome(op, ok)
                 }
                 Checked(result) if matches!(check, MoveCheck::Checking) => {
                     *check = MoveCheck::Checked(result)
                 }
-                _ if !state.sidebar_visible
-                    || !state.sidebar_jobs_visible
-                    || matches!(check, MoveCheck::Restoring) =>
-                {
-                    return Task::none()
-                }
+                _ if !visible || matches!(check, MoveCheck::Running(_)) => return Task::none(),
                 Close => {
                     state.move_inspection = MoveInspection::Closed;
                     return Task::none();
                 }
                 Refresh => return load_move(state, None),
+                _ if matches!(check, MoveCheck::Outcome(ClearRecord, _)) => return Task::none(),
                 Next if record.has_next => {
                     let after = record.selected.recovery_id.clone();
                     return load_move(state, Some(after));
                 }
-                AskRestore if matches!(check, MoveCheck::Checked(Some(Retained))) => {
-                    *check = MoveCheck::Confirming
+                Ask(op) if matches!(check, MoveCheck::Checked(Some(at)) if *at == op.location()) => {
+                    *check = MoveCheck::Confirming(op)
                 }
-                CancelRestore if matches!(check, MoveCheck::Confirming) => {
-                    *check = MoveCheck::Checked(Some(Retained))
+                CancelPrompt => {
+                    let MoveCheck::Confirming(op) = check else {
+                        return Task::none();
+                    };
+                    *check = MoveCheck::Checked(Some(op.location()))
                 }
-                ConfirmRestore if matches!(check, MoveCheck::Confirming) => {
-                    *check = MoveCheck::Restoring;
+                Confirm(op) if matches!(check, MoveCheck::Confirming(active) if *active == op) => {
+                    *check = MoveCheck::Running(op);
                     *token = next.clone();
                     let record = record.clone();
                     return Task::perform(
                         async move {
                             tokio::task::spawn_blocking(move || {
-                                app_runtime().restore_move(&record.selected)
+                                app_runtime().execute_move_recovery(op, &record.selected)
                             })
                             .await
                             .unwrap_or(false)
                         },
-                        move |ok| {
-                            JobMessage::SelectedMove(next.clone(), RestoreFinished(ok)).into()
-                        },
+                        move |ok| JobMessage::SelectedMove(next.clone(), Finished(op, ok)).into(),
                     );
                 }
-                Check if !matches!(check, MoveCheck::Checking | MoveCheck::Confirming) => {
+                Check if !matches!(check, MoveCheck::Checking | MoveCheck::Confirming(_)) => {
                     *check = MoveCheck::Checking;
                     *token = next.clone();
                     let record = record.clone();
@@ -255,7 +266,7 @@ fn restore_pending_operation(state: &mut AppState, job_id: &JobId) -> bool {
 }
 
 #[test]
-fn move_inspection_binds_checks_and_restore_to_one_selection_and_attempt() {
+fn move_inspection_binds_checks_and_operations_to_one_selection_and_attempt() {
     use JobMessage::*;
     let mut state = AppState::default();
     let _ = sidebar::handle(&mut state, SidebarMessage::ToggleJobs);
@@ -291,7 +302,7 @@ fn move_inspection_binds_checks_and_restore_to_one_selection_and_attempt() {
         let record = crate::state::MoveRecord {
             original: "source".into(),
             recovery: "saved".into(),
-            has_next: false,
+            has_next: true,
             selected: iris_jobstore::repository::MoveRecovery {
                 recovery_id: "same".into(),
                 original_path: "private".into(),
@@ -337,40 +348,82 @@ fn move_inspection_binds_checks_and_restore_to_one_selection_and_attempt() {
     send(&mut state, Check);
     reject(&mut state, late, Checked(Some(Retained)));
     let previous = send(&mut state, Checked(Some(Original)));
+    use crate::messages::MoveOperation::{ClearRecord, Restore};
     let original = token(&state);
-    reject(&mut state, original, AskRestore);
+    reject(&mut state, original, Ask(Restore));
+    send(&mut state, Ask(ClearRecord));
+    let hidden_prompt = token(&state);
+    let _ = sidebar::handle(&mut state, SidebarMessage::ToggleVisibility);
+    assert!(matches!(state.move_inspection, MoveInspection::Closed));
+    let _ = sidebar::handle(&mut state, SidebarMessage::ToggleVisibility);
+    load(&mut state);
+    reject(&mut state, hidden_prompt, Confirm(ClearRecord));
     send(&mut state, Check);
     reject(&mut state, previous, Checked(Some(Retained)));
     send(&mut state, Checked(Some(Retained)));
-    send(&mut state, AskRestore);
+    send(&mut state, Ask(Restore));
     let stale = token(&state);
     let _ = sidebar::handle(&mut state, SidebarMessage::ToggleJobs);
     assert!(matches!(state.move_inspection, MoveInspection::Closed));
     let _ = sidebar::handle(&mut state, SidebarMessage::ToggleJobs);
     load(&mut state);
-    for success in [false, true] {
-        send(&mut state, Check);
-        send(&mut state, Checked(Some(Retained)));
-        let asked = send(&mut state, AskRestore);
-        let cancelled = send(&mut state, CancelRestore);
-        reject(&mut state, asked, AskRestore);
-        send(&mut state, AskRestore);
-        reject(&mut state, stale.clone(), ConfirmRestore);
-        reject(&mut state, cancelled, ConfirmRestore);
-        let confirmed = send(&mut state, ConfirmRestore);
-        reject(&mut state, confirmed, ConfirmRestore);
-        let running = token(&state);
-        for action in [Close, Refresh, Check, ConfirmRestore] {
-            reject(&mut state, running.clone(), action);
+    for (op, other, at) in [
+        (Restore, ClearRecord, Retained),
+        (ClearRecord, Restore, Original),
+    ] {
+        for success in [false, true] {
+            send(&mut state, Check);
+            send(&mut state, Checked(Some(at)));
+            let checked = token(&state);
+            reject(&mut state, checked, Ask(other));
+            let asked = send(&mut state, Ask(op));
+            let cancelled = send(&mut state, CancelPrompt);
+            reject(&mut state, asked, Ask(op));
+            send(&mut state, Ask(op));
+            reject(&mut state, stale.clone(), Confirm(op));
+            reject(&mut state, cancelled, Confirm(op));
+            let prompt = token(&state);
+            reject(&mut state, prompt, Confirm(other));
+            let confirmed = send(&mut state, Confirm(op));
+            reject(&mut state, confirmed, Confirm(op));
+            let running = token(&state);
+            for action in [
+                Close,
+                Refresh,
+                Next,
+                Check,
+                Confirm(op),
+                Finished(other, true),
+            ] {
+                reject(&mut state, running.clone(), action);
+            }
+            let _ = sidebar::handle(&mut state, SidebarMessage::ToggleJobs);
+            send(&mut state, Finished(op, success));
+            let hidden = token(&state);
+            let _ = sidebar::handle(&mut state, SidebarMessage::ToggleJobs);
+            reject(&mut state, hidden, Refresh);
+            reject(&mut state, running, Finished(op, !success));
+            let outcome = token(&state);
+            reject(&mut state, outcome.clone(), Ask(op));
+            assert!(
+                matches!(state.move_inspection, MoveInspection::Record { check: MoveCheck::Outcome(done, ok), .. } if done == op && ok == success)
+            );
+            assert_eq!(state.move_flush_required, op == ClearRecord && !success);
+            if op == ClearRecord {
+                reject(&mut state, outcome.clone(), Check);
+                reject(&mut state, outcome, Next);
+                if !success {
+                    let abandoned = start(&mut state);
+                    let _ = handle(&mut state, CloseMoves);
+                    let retry = start(&mut state);
+                    let _ = handle(&mut state, MoveLoaded(abandoned, Ok(None)));
+                    let _ = handle(&mut state, MoveLoaded(retry, Err(())));
+                    assert!(state.move_flush_required);
+                }
+                let fresh = load(&mut state);
+                assert!(!state.move_flush_required);
+                reject(&mut state, fresh, Ask(op));
+            }
         }
-        let _ = sidebar::handle(&mut state, SidebarMessage::ToggleJobs);
-        send(&mut state, RestoreFinished(success));
-        let _ = sidebar::handle(&mut state, SidebarMessage::ToggleJobs);
-        reject(&mut state, running, RestoreFinished(!success));
-        let outcome = token(&state);
-        reject(&mut state, outcome, AskRestore);
-        assert!(
-            matches!(state.move_inspection, MoveInspection::Record { check: MoveCheck::Outcome(ok), .. } if ok == success)
-        );
     }
 }

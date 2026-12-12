@@ -534,31 +534,39 @@ fn move_inspector(inspection: &MoveInspection) -> Element<'_, Message> {
             check,
         } => {
             use crate::messages::MoveAction::*;
+            use crate::messages::MoveOperation::{ClearRecord, Restore};
             use crate::state::MoveCheck;
             use iris_transfer::move_recovery::VerifiedLocation;
             let selected = |key, op| action(key, JobMessage::SelectedMove(token.clone(), op));
             let note = match check {
-                MoveCheck::Confirming => "move-records-prompt",
-                MoveCheck::Restoring => "move-records-restoring",
-                MoveCheck::Outcome(true) => "move-records-restored",
-                MoveCheck::Outcome(false) => "move-records-uncertain",
+                MoveCheck::Confirming(ClearRecord) => "move-records-clear-prompt",
+                MoveCheck::Running(ClearRecord) => "move-records-clearing",
+                MoveCheck::Outcome(ClearRecord, true) => "move-records-cleared",
+                MoveCheck::Outcome(ClearRecord, false) => "move-records-clear-uncertain",
+                MoveCheck::Confirming(Restore) => "move-records-prompt",
+                MoveCheck::Running(Restore) => "move-records-restoring",
+                MoveCheck::Outcome(Restore, true) => "move-records-restored",
+                MoveCheck::Outcome(Restore, false) => "move-records-uncertain",
                 MoveCheck::Unchecked => "move-records-note",
                 MoveCheck::Checking => "move-records-checking",
                 MoveCheck::Checked(None) => "move-records-unverified",
                 MoveCheck::Checked(Some(VerifiedLocation::Original)) => "move-records-at-original",
                 MoveCheck::Checked(Some(VerifiedLocation::Retained)) => "move-records-at-recovery",
             };
-            if !matches!(check, MoveCheck::Restoring | MoveCheck::Confirming) {
+            if !matches!(check, MoveCheck::Running(_) | MoveCheck::Confirming(_)) {
                 let mut actions = Row::new()
                     .push(selected("common-close", Close))
                     .push(selected("command-refresh", Refresh));
-                if !matches!(check, MoveCheck::Checking) {
+                let reload = matches!(check, MoveCheck::Outcome(ClearRecord, _));
+                if !reload && !matches!(check, MoveCheck::Checking) {
                     actions = actions.push(selected("move-records-check", Check));
                 }
                 if matches!(check, MoveCheck::Checked(Some(VerifiedLocation::Retained))) {
-                    actions = actions.push(selected("move-records-restore", AskRestore));
+                    actions = actions.push(selected("move-records-restore", Ask(Restore)));
+                } else if matches!(check, MoveCheck::Checked(Some(VerifiedLocation::Original))) {
+                    actions = actions.push(selected("move-records-clear", Ask(ClearRecord)));
                 }
-                if record.has_next {
+                if !reload && record.has_next {
                     actions = actions.push(selected("move-records-next", Next));
                 }
                 buttons = buttons.push(actions.wrap());
@@ -571,11 +579,15 @@ fn move_inspector(inspection: &MoveInspection) -> Element<'_, Message> {
                 text(tr("move-records-recovery")).size(11),
                 path(record.recovery.as_str()),
             ];
-            let details = if matches!(check, MoveCheck::Confirming) {
+            let details = if let MoveCheck::Confirming(op) = check {
+                let confirm = match op {
+                    Restore => "move-records-confirm",
+                    ClearRecord => "move-records-confirm-clear",
+                };
                 details.push(
                     Row::new()
-                        .push(selected("common-cancel", CancelRestore))
-                        .push(selected("move-records-confirm", ConfirmRestore))
+                        .push(selected("common-cancel", CancelPrompt))
+                        .push(selected(confirm, Confirm(*op)))
                         .wrap(),
                 )
             } else {

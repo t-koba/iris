@@ -122,24 +122,29 @@ pub(crate) enum MoveInspection {
 }
 
 impl MoveInspection {
-    // Hiding Jobs cancels a prompt, not a dispatched rename or its report.
+    // Cancel prompts but preserve dispatched work and its report.
     pub(crate) fn hide(&mut self) {
-        if !matches!(
-            self,
+        match self {
             Self::Record {
-                check: MoveCheck::Restoring | MoveCheck::Outcome(_),
+                check: MoveCheck::Running(_),
                 ..
-            }
-        ) {
-            *self = Self::Closed;
+            } => (),
+            Self::Record {
+                check: MoveCheck::Outcome(..),
+                token,
+                ..
+            } => *token = Arc::new(()),
+            _ => *self = Self::Closed,
         }
     }
 }
 
+use crate::messages::MoveOperation;
+
 pub(crate) enum MoveCheck {
-    Confirming,
-    Restoring,
-    Outcome(bool),
+    Confirming(MoveOperation),
+    Running(MoveOperation),
+    Outcome(MoveOperation, bool),
     Unchecked,
     Checking,
     Checked(Option<iris_transfer::move_recovery::VerifiedLocation>),
@@ -240,6 +245,8 @@ pub struct AppState {
     pub active_dialog: Option<DialogState>,
     pub context_menu: Option<ContextMenuState>,
 
+    // An unanswered clear can outlive the inspector, including canceled loads.
+    pub(crate) move_flush_required: bool,
     pub(crate) move_inspection: MoveInspection,
     pub jobs: Vec<JobDisplayInfo>,
 
@@ -341,6 +348,7 @@ impl Default for AppState {
             clipboard: None,
             active_dialog: None,
             context_menu: None,
+            move_flush_required: false,
             move_inspection: MoveInspection::Closed,
             jobs: Vec::new(),
             pending_operation: None,

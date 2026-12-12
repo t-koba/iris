@@ -94,6 +94,22 @@ pub enum ConflictMessage {
     ToggleRememberChoice,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveOperation {
+    Restore,
+    ClearRecord,
+}
+
+impl MoveOperation {
+    pub(crate) fn location(self) -> iris_transfer::move_recovery::VerifiedLocation {
+        use iris_transfer::move_recovery::VerifiedLocation::*;
+        match self {
+            Self::Restore => Retained,
+            Self::ClearRecord => Original,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum MoveAction {
     Close,
@@ -101,10 +117,10 @@ pub enum MoveAction {
     Next,
     Check,
     Checked(Option<iris_transfer::move_recovery::VerifiedLocation>),
-    AskRestore,
-    CancelRestore,
-    ConfirmRestore,
-    RestoreFinished(bool),
+    Ask(MoveOperation),
+    CancelPrompt,
+    Confirm(MoveOperation),
+    Finished(MoveOperation, bool),
 }
 
 #[derive(Debug, Clone)]

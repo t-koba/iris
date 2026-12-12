@@ -50,9 +50,13 @@ of photos, RAW images, video, and PDFs.
   or file contents. Not verified does not mean missing. Checking changes nothing.
   If Recovery matched, choose **Restore…**, review both paths, then **Cancel** or **Confirm restore**.
   Iris rechecks the record and IDs before moving the file back to Original without overwriting.
-  Hiding Jobs does not cancel a confirmed restore; reopen Jobs for the result. If uncertain, the
-  file may already have moved. Check again before retrying. Restore leaves the record in place
-  and does not enable local copy-delete moves.
+  Restore keeps the record. If the outcome is uncertain, the file may already have moved.
+  Check again before retrying. Only a Check matching Original offers **Clear record…**.
+  Review both paths, then **Cancel** or **Confirm clear record**. Iris rechecks the record and
+  Original before removing just this recovery record permanently. Neither file is affected.
+  Refresh to reload records. If clearing was uncertain, Iris waits for pending writes before
+  listing records; if the record remains, Check again before retrying. Hiding Jobs does not
+  cancel either confirmed action; reopen Jobs for the result. Local copy-delete moves remain disabled.
 - **Other:** command palette, configurable shortcuts, English/Japanese UI, and light/dark themes.
 - **Select by pattern:** Open the command palette (Ctrl+P or ⌘P), choose **Select by pattern**, type a pattern such as `IMG_????.jpg`, and press Enter. Iris matches whole names of loaded, visible items, case-sensitively. `?` matches one Unicode scalar and `*` zero or more, including line breaks. Everything else is literal. Matches replace the selection without changing the filter, sort or folder. Esc, invalid input or no matches leave the selection unchanged.
 
