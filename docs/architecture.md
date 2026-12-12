@@ -386,3 +386,14 @@ remain refused. Other copy-delete moves require either the backend's strong-ETag
 conditional-trash contract or an immutable pinned-source contract; otherwise method
 selection refuses the move before writing. Native rename, ordinary copy, and explicit
 delete remain available.
+
+The internal Windows retention prototype pins a local NTFS regular file and a
+pre-existing, identity-checked sibling directory. The journal requires distinct
+parents, so the random retained name is **inside** that directory, not beside the
+file. With both handles and the physical ancestry held, it waits for a durable
+file-backed JobStore insert before renaming by handle without replacement.
+Errors and cancellation never trigger cleanup. After restart, `locate` checks
+both recorded identities (parent and file) at a candidate name; no proof does
+not mean absence. This is not production Move: the prototype neither provisions
+a private recovery directory nor resolves outstanding intents, and does not
+connect retention to transfer verification or disposition.

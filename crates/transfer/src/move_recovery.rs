@@ -1,4 +1,4 @@
-//! Read-only inspection of journaled local moves after restart.
+//! Journaled local move retention prototype and restart inspection.
 use iris_backends::localfs::{
     move_pin::{windows::hold_recovery_file, RecoveryFileProof},
     stable_id::windows_file_id,
@@ -38,6 +38,245 @@ pub fn locate(store: &JobStore, id: &str) -> Result<Option<HeldLocation>, JobSto
     Ok(held)
 }
 
+// Not wired into method selection or disposition. No path mutation fallback
+// exists on other platforms.
+#[cfg(windows)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod retention {
+    use super::*;
+    use iris_backends::localfs::move_pin::windows::{
+        final_path_by_handle, pin_ntfs_regular_file, stable_id_string, RecoverySibling,
+    };
+    use iris_core_domain::types::object::StableId;
+    use iris_jobstore::repository::MoveRecovery;
+    use std::{
+        fs::File,
+        path::{Path, PathBuf},
+    };
+
+    #[derive(Debug, PartialEq)]
+    pub enum Refused {
+        Pin,
+        Journal,
+        Rename,
+    }
+
+    // No clone, external release or cleanup: dropping at any point closes
+    // handles only. In particular an ack error need not mean rollback.
+    pub struct Pending {
+        file: File,
+        sibling: RecoverySibling,
+        _chain: Vec<File>,
+        _ancestors: Vec<File>,
+        intent: MoveRecovery,
+    }
+
+    fn identity(file: &File) -> Result<(u64, u64), Refused> {
+        let id = stable_id_string(file).map_err(|_| Refused::Pin)?;
+        let (volume, index) = id.split_once(':').ok_or(Refused::Pin)?;
+        Ok((
+            volume.parse().map_err(|_| Refused::Pin)?,
+            index.parse().map_err(|_| Refused::Pin)?,
+        ))
+    }
+
+    impl Pending {
+        pub fn pin(
+            root: &Path,
+            root_id: &StableId,
+            relative: &Path,
+            expected: &StableId,
+            recovery_dir: &Path,
+            directory_id: &StableId,
+        ) -> Result<Self, Refused> {
+            // Do not let component normalization turn a directory spelling
+            // into a file or an alternate stream into a base-file operation.
+            let bytes = relative.as_os_str().as_encoded_bytes();
+            if bytes.contains(&b':')
+                || !relative
+                    .file_name()
+                    .is_some_and(|leaf| bytes.ends_with(leaf.as_encoded_bytes()))
+            {
+                return Err(Refused::Pin);
+            }
+            let (ancestors, chain, file) =
+                pin_ntfs_regular_file(root, relative, expected, Some(root_id))
+                    .map_err(|_| Refused::Pin)?;
+            let parent = chain.last().ok_or(Refused::Pin)?;
+            let sibling = RecoverySibling::hold(parent, recovery_dir, directory_id)
+                .map_err(|_| Refused::Pin)?;
+            let (volume, source) = identity(&file)?;
+            let (original_volume, original_parent) = identity(parent)?;
+            let (recovery_volume, recovery_parent) = identity(sibling.directory())?;
+            if volume != original_volume || volume != recovery_volume {
+                return Err(Refused::Pin);
+            }
+            // Use the physical GUID paths under the retained ancestry, not a
+            // lexical root alias. The pin rejects invalid UTF-16, never repairs it.
+            let path = |handle| {
+                final_path_by_handle(handle)
+                    .map(PathBuf::from)
+                    .map_err(|_| Refused::Pin)
+            };
+            let original = path(&file)?;
+            let retained = path(sibling.directory())?.join(sibling.name());
+            let intent = MoveRecovery {
+                recovery_id: sibling.name().into(),
+                original_path: MoveRecovery::locator(&original),
+                retained_path: MoveRecovery::locator(&retained),
+                volume,
+                original_parent,
+                recovery_parent,
+                source,
+            };
+            intent.paths().map_err(|_| Refused::Pin)?;
+            Ok(Self {
+                file,
+                sibling,
+                _chain: chain,
+                _ancestors: ancestors,
+                intent,
+            })
+        }
+
+        /// Blocking. The writer must acknowledge this exact, fresh intent
+        /// before the same file handle can change names.
+        pub fn retain(self, store: Option<&JobStore>) -> Result<String, Refused> {
+            self.record(store)?;
+            self.sibling
+                .rename_no_replace(&self.file)
+                .map_err(|_| Refused::Rename)?;
+            Ok(self.intent.recovery_id)
+        }
+
+        fn record(&self, store: Option<&JobStore>) -> Result<(), Refused> {
+            store
+                .filter(|s| s.is_file_backed())
+                .ok_or(Refused::Journal)?
+                .insert_move_recovery(&self.intent)
+                .map_err(|_| Refused::Journal)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use iris_backends::localfs::stable_id::get_stable_id;
+        use std::fs;
+
+        fn setup() -> tempfile::TempDir {
+            let temp = tempfile::tempdir().unwrap();
+            fs::create_dir_all(temp.path().join(r"nested\saved")).unwrap();
+            fs::write(temp.path().join(r"nested\原本"), b"original").unwrap();
+            temp
+        }
+
+        fn pin(root: &Path) -> Pending {
+            let relative = Path::new(r"nested\原本");
+            Pending::pin(
+                root,
+                &get_stable_id(root).unwrap(),
+                relative,
+                &get_stable_id(&root.join(relative)).unwrap(),
+                Path::new("saved"),
+                &get_stable_id(&root.join(r"nested\saved")).unwrap(),
+            )
+            .unwrap()
+        }
+
+        #[test]
+        fn localfs_pinned_move_requires_fresh_durable_ack() {
+            let temp = setup();
+            let root = temp.path();
+            let root_id = get_stable_id(root).unwrap();
+            let relative = Path::new(r"nested\原本");
+            let source_id = get_stable_id(&root.join(relative)).unwrap();
+            assert!(matches!(
+                Pending::pin(
+                    root,
+                    &root_id,
+                    relative,
+                    &source_id,
+                    Path::new("saved"),
+                    &root_id
+                ),
+                Err(Refused::Pin)
+            ));
+            assert_eq!(pin(root).retain(None), Err(Refused::Journal));
+            let memory = JobStore::open_in_memory().unwrap();
+            assert_eq!(pin(root).retain(Some(&memory)), Err(Refused::Journal));
+            let db = root.join("jobs.sqlite");
+            let store = JobStore::open(&db).unwrap();
+            let pending = pin(root);
+            let id = pending.intent.recovery_id.clone();
+            pending.record(Some(&store)).unwrap();
+            assert!(locate(&store, &id).unwrap().is_none());
+            drop(pending); // interrupted just after acknowledgement
+            drop(store);
+            let store = JobStore::open(&db).unwrap();
+            assert!(matches!(
+                locate(&store, &id).unwrap(),
+                Some(HeldLocation::Original(_))
+            ));
+            let next = pin(root);
+            assert_ne!(next.intent.recovery_id, id);
+            next.record(Some(&store)).unwrap();
+            assert_eq!(next.retain(Some(&store)), Err(Refused::Journal));
+            assert_eq!(store.move_recoveries(None, 3).unwrap().len(), 2);
+            assert_eq!(fs::read(root.join(r"nested\原本")).unwrap(), b"original");
+        }
+
+        #[test]
+        fn localfs_pinned_move_retention_collision_and_restart() {
+            let temp = setup();
+            let root = temp.path();
+            let db = root.join("jobs.sqlite");
+            let store = JobStore::open(&db).unwrap();
+            let pending = pin(root);
+            let collision = pending.intent.clone();
+            let (original, occupied) = collision.paths().unwrap();
+            fs::write(&occupied, b"occupied").unwrap();
+            assert_eq!(pending.retain(Some(&store)), Err(Refused::Rename));
+            assert!(
+                store
+                    .move_recovery(&collision.recovery_id)
+                    .unwrap()
+                    .as_ref()
+                    == Some(&collision)
+            );
+            assert_eq!(fs::read(&occupied).unwrap(), b"occupied");
+            assert_eq!(fs::read(&original).unwrap(), b"original");
+            assert!(matches!(
+                locate(&store, &collision.recovery_id).unwrap(),
+                Some(HeldLocation::Original(_))
+            ));
+            let id = pin(root).retain(Some(&store)).unwrap();
+            assert!(!original.try_exists().unwrap());
+            drop(store);
+            fs::write(&original, b"replacement").unwrap();
+            let store = JobStore::open(&db).unwrap();
+            let intent = store.move_recovery(&id).unwrap().unwrap();
+            let (_, retained) = intent.paths().unwrap();
+            let proof = locate(&store, &id).unwrap();
+            assert!(matches!(proof, Some(HeldLocation::Retained(_))));
+            assert!(fs::rename(&retained, root.join("other")).is_err());
+            drop(proof);
+            assert!(locate(&store, &collision.recovery_id).unwrap().is_none());
+            assert!(store.move_recovery(&id).unwrap().as_ref() == Some(&intent));
+            store.remove_move_recovery(&intent).unwrap();
+            assert!(locate(&store, &id).unwrap().is_none());
+            let stale = MoveRecovery {
+                source: identity(&File::open(&occupied).unwrap()).unwrap().1,
+                ..intent
+            };
+            store.insert_move_recovery(&stale).unwrap();
+            assert!(locate(&store, &id).unwrap().is_none());
+            assert_eq!(fs::read(original).unwrap(), b"replacement");
+            assert_eq!(fs::read(retained).unwrap(), b"original");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -66,71 +305,5 @@ mod tests {
         assert!(locate(&store, "a").unwrap().is_none());
         assert!(locate(&store, "ab").unwrap().is_none());
         assert!(store.move_recovery("ab").unwrap() == Some(intent));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn localfs_pinned_move_recovery_after_restart() {
-        use iris_backends::localfs::{
-            move_pin::windows::pin_ntfs_regular_file, stable_id::get_stable_id,
-        };
-        use std::{fs, path::Path};
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        let db = root.join("jobs.sqlite");
-        let saved = root.join("saved");
-        let original = root.join("source");
-        let retained = saved.join("file");
-        fs::create_dir(&saved).unwrap();
-        fs::write(&original, b"original").unwrap();
-        let ids = |path: &Path| -> (u64, u64) {
-            let id = get_stable_id(path).unwrap();
-            let (volume, index) = id.0.split_once(':').unwrap();
-            (volume.parse().unwrap(), index.parse().unwrap())
-        };
-        let (volume, source) = ids(&original);
-        let intent = MoveRecovery {
-            recovery_id: "move".into(),
-            original_path: MoveRecovery::locator(&original),
-            retained_path: MoveRecovery::locator(&retained),
-            volume,
-            original_parent: ids(root).1,
-            recovery_parent: ids(&saved).1,
-            source,
-        };
-        let store = JobStore::open(&db).unwrap();
-        let owner = pin_ntfs_regular_file(
-            root,
-            Path::new("source"),
-            &windows_file_id(volume, source),
-            Some(&windows_file_id(volume, intent.original_parent)),
-        )
-        .unwrap();
-        store.insert_move_recovery(&intent).unwrap();
-        assert!(locate(&store, "move").unwrap().is_none());
-        drop(owner);
-        assert!(matches!(
-            locate(&store, "move").unwrap(),
-            Some(HeldLocation::Original(_))
-        ));
-        drop(store);
-        fs::rename(&original, &retained).unwrap();
-        fs::write(&original, b"replacement").unwrap();
-        let store = JobStore::open(&db).unwrap();
-        let proof = locate(&store, "move").unwrap();
-        assert!(matches!(proof, Some(HeldLocation::Retained(_))));
-        assert!(fs::rename(&retained, saved.join("other")).is_err());
-        drop(proof);
-        assert!(locate(&store, "missing").unwrap().is_none());
-        assert!(store.move_recovery("move").unwrap().as_ref() == Some(&intent));
-        store.remove_move_recovery(&intent).unwrap();
-        let stale = MoveRecovery {
-            source: ids(&db).1,
-            ..intent
-        };
-        store.insert_move_recovery(&stale).unwrap();
-        assert!(locate(&store, "move").unwrap().is_none());
-        assert_eq!(fs::read(original).unwrap(), b"replacement");
-        assert_eq!(fs::read(retained).unwrap(), b"original");
     }
 }

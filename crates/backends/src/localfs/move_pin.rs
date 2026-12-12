@@ -725,8 +725,12 @@ pub mod windows {
     /// FILE_SHARE_DELETE so the directory itself cannot be renamed/replaced
     /// until the handle closes.
     pub fn pin_directory(path: &Path) -> io::Result<File> {
+        hold_directory(path, GENERIC_READ)
+    }
+
+    fn hold_directory(path: &Path, access: u32) -> io::Result<File> {
         std::fs::OpenOptions::new()
-            .access_mode(GENERIC_READ)
+            .access_mode(access)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
@@ -942,6 +946,57 @@ pub mod windows {
     enum PinPurpose<'a> {
         Move(Option<&'a StableId>),
         Recovery(&'a StableId),
+    }
+
+    /// Existing recovery directory next to the pinned source. Never create or
+    /// remove it by path. Its parent must remain pinned by the caller.
+    pub struct RecoverySibling {
+        directory: File,
+        name: String,
+        target: crate::common::WindowsRenameTarget,
+    }
+
+    impl RecoverySibling {
+        pub fn hold(parent: &File, leaf: &Path, expected: &StableId) -> io::Result<Self> {
+            use crate::common::WindowsRenameTarget;
+            use ring::rand::{SecureRandom, SystemRandom};
+            use windows_sys::Win32::Storage::FileSystem::FILE_ADD_FILE;
+
+            WindowsRenameTarget::new(leaf.as_os_str())?;
+            let path = Path::new(&final_path_by_handle(parent)?).join(leaf);
+            let directory = hold_directory(&path, GENERIC_READ | FILE_ADD_FILE)?;
+            require_plain_directory(&directory)?;
+            require_ntfs_volume(&directory)?;
+            if stable_id_string(&directory)? != expected.0
+                || Path::new(&final_path_by_handle(&directory)?) != path
+            {
+                return Err(io::Error::other("recovery directory changed"));
+            }
+            let mut bytes = [0; 16];
+            SystemRandom::new()
+                .fill(&mut bytes)
+                .map_err(|_| io::Error::other("randomness unavailable"))?;
+            let name = format!("iris-{:032x}", u128::from_le_bytes(bytes));
+            let target = WindowsRenameTarget::new(name.as_ref())?;
+            Ok(Self {
+                directory,
+                name,
+                target,
+            })
+        }
+
+        pub fn directory(&self) -> &File {
+            &self.directory
+        }
+
+        pub fn name(&self) -> &str {
+            &self.name
+        }
+
+        pub fn rename_no_replace(self, source: &File) -> io::Result<()> {
+            self.target
+                .rename_no_replace(source.as_handle(), self.directory.as_handle())
+        }
     }
 
     /// Reopen one recorded rename leaf under its absolute parent after restart.
