@@ -21,18 +21,23 @@ impl AppRuntime {
             let mut runtime = Self::initialize_in(data_dir.path());
             Arc::get_mut(&mut runtime)
                 .expect("new test runtime should be uniquely owned")
-                ._test_data_dir = Some(data_dir);
+                ._temporary_data_dir = Some(data_dir);
             runtime
         };
         #[cfg(not(test))]
-        let runtime = Self::initialize_in(&runtime_data_dir());
+        let runtime = Self::initialize_at(runtime_data_dir().as_deref());
 
         #[cfg(not(test))]
         runtime.refresh_mounted_backends();
         runtime
     }
 
+    #[cfg(test)]
     pub(super) fn initialize_in(data_dir: &Path) -> Arc<Self> {
+        Self::initialize_at(Some(data_dir))
+    }
+
+    fn initialize_at(data_dir: Option<&Path>) -> Arc<Self> {
         let credentials = Arc::new(CredentialManager::new());
         Self::initialize_with_oauth_stores(
             data_dir,
@@ -43,7 +48,7 @@ impl AppRuntime {
     }
 
     fn initialize_with_oauth_stores(
-        data_dir: &Path,
+        persistent_dir: Option<&Path>,
         drive_secrets: Arc<dyn OAuthSecretStore<GoogleDriveSecret>>,
         one_drive_secrets: Arc<dyn OAuthSecretStore<OneDriveSecret>>,
         sharepoint_secrets: Arc<dyn OAuthSecretStore<SharePointSecret>>,
@@ -57,13 +62,24 @@ impl AppRuntime {
         ));
         registry.register(local_backend_id, local_adapter);
 
-        let job_store_path = data_dir.join("jobs.sqlite3");
-        if let Some(parent) = job_store_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
+        let temporary_dir = persistent_dir.is_none().then(|| {
+            let mut builder = tempfile::Builder::new();
+            builder.prefix("iris-cache-");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(std::fs::Permissions::from_mode(0o700));
+            }
+            builder
+                .tempdir()
+                .expect("failed to create private runtime cache directory")
+        });
+        let data_dir = persistent_dir.unwrap_or_else(|| temporary_dir.as_ref().unwrap().path());
+        let _ = std::fs::create_dir_all(data_dir);
         let job_store = Arc::new(
-            JobStore::open(&job_store_path)
-                .or_else(|_| JobStore::open_in_memory())
+            persistent_dir
+                .and_then(|dir| JobStore::open(&dir.join("jobs.sqlite3")).ok())
+                .map_or_else(JobStore::open_in_memory, Ok)
                 .unwrap_or_else(|error| panic!("failed to open job store: {}", error)),
         );
         let job_manager = Arc::new(JobManager::new(
@@ -71,25 +87,20 @@ impl AppRuntime {
             Arc::clone(&event_bus),
             ConcurrencyLimits::default(),
         ));
-        let catalog_db_path = data_dir.join("catalog.sqlite3");
-        if let Some(parent) = catalog_db_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let catalog_cache_dir = data_dir.join("thumbnail-cache");
-        let _ = std::fs::create_dir_all(&catalog_cache_dir);
-        let open_cache_dir = data_dir.join("open-cache");
-        let _ = std::fs::create_dir_all(&open_cache_dir);
-        let index_cache_dir = data_dir.join("index");
-        let _ = std::fs::create_dir_all(&index_cache_dir);
-        let tile_cache_dir = data_dir.join("map-tiles");
-        let _ = std::fs::create_dir_all(&tile_cache_dir);
-        #[cfg(not(test))]
-        let catalog_repository = CatalogRepository::open(&catalog_db_path)
-            .or_else(|_| CatalogRepository::open_in_memory())
-            .unwrap_or_else(|error| panic!("failed to open catalog repository: {}", error));
-        #[cfg(test)]
-        let catalog_repository = CatalogRepository::open_in_memory()
-            .unwrap_or_else(|error| panic!("failed to open catalog repository: {}", error));
+        let cache_dir = |name: &str| {
+            let path = data_dir.join(name);
+            let _ = std::fs::create_dir_all(&path);
+            path
+        };
+        let catalog_cache_dir = cache_dir("thumbnail-cache");
+        let open_cache_dir = cache_dir("open-cache");
+        let index_cache_dir = cache_dir("index");
+        let tile_cache_dir = cache_dir("map-tiles");
+        let catalog_repository = persistent_dir
+            .filter(|_| !cfg!(test))
+            .and_then(|dir| CatalogRepository::open(&dir.join("catalog.sqlite3")).ok())
+            .map_or_else(CatalogRepository::open_in_memory, Ok)
+            .unwrap_or_else(|error| panic!("failed to open catalog repository: {error}"));
         let catalog = Arc::new(Mutex::new(catalog_repository));
 
         Arc::new(Self {
@@ -99,7 +110,7 @@ impl AppRuntime {
             registered_backends: Mutex::new(Vec::new()),
             sftp_connection_generations: Mutex::new(HashMap::new()),
             cloud_accounts_path: data_dir.join("cloud-accounts.json"),
-            cloud_accounts_lock: tokio::sync::Mutex::new(()),
+            cloud_accounts_lock: persistent_dir.map(|_| tokio::sync::Mutex::new(())),
             drive_secrets,
             one_drive_secrets,
             sharepoint_secrets,
@@ -124,8 +135,7 @@ impl AppRuntime {
             known_remote_paths: Mutex::new(HashMap::new()),
             negative_path_cache: Mutex::new(NegativePathCache::default()),
             remote_transport_mappings: Mutex::new(Vec::new()),
-            #[cfg(test)]
-            _test_data_dir: None,
+            _temporary_data_dir: temporary_dir,
         })
     }
 
@@ -221,7 +231,10 @@ impl AppRuntime {
     }
 
     pub async fn restore_cloud_backends(&self) -> Vec<CloudSidebarLocation> {
-        let _accounts = self.cloud_accounts_lock.lock().await;
+        let Some(lock) = &self.cloud_accounts_lock else {
+            return Vec::new();
+        };
+        let _accounts = lock.lock().await;
         let mut configs = self.load_cloud_accounts().unwrap_or_default();
         // The catalog namespace is reserved for views derived from a saved account.
         configs.retain(|config| !cloud_account_backend_id(config).starts_with(SHARED_DRIVE_PREFIX));
@@ -952,7 +965,11 @@ impl AppRuntime {
     ) -> Result<(std::fs::File, tokio::sync::MutexGuard<'_, ()>), String> {
         // Always acquire the local lock first. Drop the OS handle first to release it;
         // never unlink the lock file, since another process may already have it open.
-        let accounts = self.cloud_accounts_lock.blocking_lock();
+        let accounts = self
+            .cloud_accounts_lock
+            .as_ref()
+            .ok_or("Cannot save cloud account changes without a per-user data directory")?
+            .blocking_lock();
         let lock_file = self
             .open_cloud_accounts_lock()
             .map_err(|error| error.to_string())?;
@@ -1109,16 +1126,40 @@ mod tests {
     use super::*;
     use crate::i18n::{initialize, tr};
 
+    #[tokio::test]
+    async fn missing_user_root_keeps_only_private_caches_on_disk() {
+        let runtime = AppRuntime::initialize_at(None);
+        let root = runtime
+            ._temporary_data_dir
+            .as_ref()
+            .unwrap()
+            .path()
+            .to_owned();
+        assert!(!runtime.job_store.is_file_backed());
+        assert!(runtime
+            .cache_directories()
+            .iter()
+            .all(|dir| dir.starts_with(&root) && dir.is_dir()));
+        assert!(runtime.restore_cloud_backends().await.is_empty());
+        let result = runtime.mutate_cloud_accounts(|_| Ok(())).await;
+        assert!(result.unwrap_err().contains("per-user"));
+        assert!(std::fs::read_dir(&root)
+            .unwrap()
+            .all(|entry| entry.unwrap().path().is_dir()));
+        drop(runtime);
+        assert!(!root.exists());
+    }
+
     #[test]
     fn test_runtime_initializers_use_isolated_temporary_storage() {
         let first = AppRuntime::initialize();
         let second = AppRuntime::initialize();
         let first_dir = first
-            ._test_data_dir
+            ._temporary_data_dir
             .as_ref()
             .expect("test runtime owns its temporary data directory");
         let second_dir = second
-            ._test_data_dir
+            ._temporary_data_dir
             .as_ref()
             .expect("test runtime owns its temporary data directory");
         assert_ne!(first_dir.path(), second_dir.path());
@@ -1130,7 +1171,7 @@ mod tests {
 
         let singleton = app_runtime();
         let singleton_dir = singleton
-            ._test_data_dir
+            ._temporary_data_dir
             .as_ref()
             .expect("test singleton owns its temporary data directory");
         assert!(singleton

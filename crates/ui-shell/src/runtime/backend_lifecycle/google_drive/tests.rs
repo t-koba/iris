@@ -122,7 +122,7 @@ fn test_runtime() -> (tempfile::TempDir, Arc<AppRuntime>, Arc<FakeStore>) {
     let temp = tempfile::tempdir().unwrap();
     let store = Arc::new(FakeStore::default());
     let runtime = AppRuntime::initialize_with_oauth_stores(
-        temp.path(),
+        Some(temp.path()),
         store.clone(),
         Arc::new(CredentialManager::new()),
         Arc::new(CredentialManager::new()),

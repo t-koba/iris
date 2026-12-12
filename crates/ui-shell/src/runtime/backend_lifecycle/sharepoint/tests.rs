@@ -94,7 +94,7 @@ fn library(id: &str) -> DocumentLibrary {
 
 fn runtime_in(path: &Path, store: Arc<FakeStore>) -> Arc<AppRuntime> {
     let credentials = Arc::new(CredentialManager::new());
-    AppRuntime::initialize_with_oauth_stores(path, credentials.clone(), credentials, store)
+    AppRuntime::initialize_with_oauth_stores(Some(path), credentials.clone(), credentials, store)
 }
 
 async fn disconnect(runtime: &Arc<AppRuntime>, path: &Path) -> Result<(), String> {

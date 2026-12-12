@@ -346,7 +346,7 @@ pub struct AppRuntime {
     drive_secrets: Arc<dyn OAuthSecretStore<GoogleDriveSecret>>,
     one_drive_secrets: Arc<dyn OAuthSecretStore<OneDriveSecret>>,
     sharepoint_secrets: Arc<dyn OAuthSecretStore<SharePointSecret>>,
-    cloud_accounts_lock: tokio::sync::Mutex<()>,
+    cloud_accounts_lock: Option<tokio::sync::Mutex<()>>,
     job_store: Arc<JobStore>,
     job_manager: Arc<JobManager>,
     drive_overwrites: drive_overwrite::DriveOverwrites,
@@ -366,8 +366,7 @@ pub struct AppRuntime {
     negative_path_cache: Mutex<NegativePathCache>,
     /// User-configured remote transfer mappings (SMB/NFS mount -> SSH/rsync).
     remote_transport_mappings: Mutex<Vec<crate::remote_transport::RemoteTransportMapping>>,
-    #[cfg(test)]
-    _test_data_dir: Option<tempfile::TempDir>,
+    _temporary_data_dir: Option<tempfile::TempDir>,
 }
 
 impl AppRuntime {
@@ -633,11 +632,10 @@ fn resolve_destination_path(
 }
 
 #[cfg(not(test))]
-fn runtime_data_dir() -> PathBuf {
+fn runtime_data_dir() -> Option<PathBuf> {
     dirs_next::data_local_dir()
         .or_else(dirs_next::config_dir)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("iris")
+        .map(|dir| dir.join("iris"))
 }
 
 #[cfg(windows)]
