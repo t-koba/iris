@@ -255,36 +255,74 @@ fn temp_fixture_volume_is_ntfs() {
     require_temp_volume_is_ntfs(&temp);
 }
 
-#[test]
-fn writable_mapping_after_origin_handle_close_refuses_file_pin() {
+#[tokio::test]
+async fn writable_mapping_after_origin_handle_close_refuses_file_pin() {
+    use super::adapter::LocalFsAdapter;
+    use iris_core_domain::backend_adapter::BackendAdapter;
+    use iris_core_domain::types::error::BackendError;
+    use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef, StableId};
+
+    let assert_denied = |operation: &str, result: Result<ObjectRef, BackendError>| {
+        let error = match result {
+            Err(BackendError::Internal(error)) => error.downcast::<io::Error>().unwrap(),
+            Err(error) => panic!("{operation}: unexpected error: {error}"),
+            Ok(_) => panic!("{operation}: pin unexpectedly succeeded"),
+        };
+        assert_mutation_denied(operation, *error);
+    };
+
     let temp = tempfile::tempdir().unwrap();
     require_temp_volume_is_ntfs(&temp);
     let path = temp.path().join("mapped-source");
     let initial = b"original-content";
     fs::write(&path, initial).unwrap();
 
-    let source = OpenOptions::new()
+    let backend_id = BackendId("mapped-source".into());
+    let adapter = LocalFsAdapter::new(temp.path().into(), backend_id.clone());
+    let source = ObjectRef {
+        context: Some(super::move_pin::native_file_context(
+            super::stable_id::get_stable_id(&path).unwrap(),
+        )),
+        local_path_is_lossy: false,
+        key: ObjectKey {
+            backend_id,
+            stable_id: StableId(iris_platform_integration::staging::encode_path(&path)),
+        },
+        parent_stable_id: None,
+        display_path: "mapped-source".into(),
+    };
+    let writer = OpenOptions::new()
         .read(true)
         .write(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .open(&path)
         .unwrap();
-    let mapping = WritableMapping::new(&source, initial.len()).unwrap();
-    drop(source); // The writable view, not the originating file handle, remains live.
+    assert_denied(
+        "pin source with a share-all writer",
+        adapter.pin_move_source(&source).await,
+    );
 
-    let error = match pin(&path) {
-        Err(error) => error,
-        Ok(handle) => {
-            drop(handle);
-            panic!("a source pin must refuse while a writable mapping remains live");
-        }
-    };
-    assert_mutation_denied("pin source with a live writable mapping", error);
+    let mapping = WritableMapping::new(&writer, initial.len()).unwrap();
+    drop(writer);
+    assert_denied(
+        "pin source with only a live writable mapping",
+        adapter.pin_move_source(&source).await,
+    );
 
     // Prove the mapping remains a real writer after the source handle closes and
     // after the pin attempt; no source removal is requested by this probe.
     mapping.overwrite(b"mapped---content").unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"mapped---content");
+    drop(mapping);
+
+    let pinned = adapter
+        .pin_move_source(&source)
+        .await
+        .expect("pin after unmap");
+    adapter.release_move_source_pin(&pinned).await.unwrap();
+    assert!(super::move_pin::local_move_pin(&pinned)
+        .unwrap()
+        .is_fully_released());
     assert!(path.try_exists().unwrap());
 }
 
