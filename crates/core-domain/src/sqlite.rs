@@ -4,17 +4,21 @@ use rusqlite::Connection;
 use std::path::Path;
 use std::time::Duration;
 
-/// Opens `path` (an in-memory database when `None`) and creates the schema.
-///
-/// A database written with another `schema_version` is rebuilt: both stores hold data that can be
-/// recreated or that an older layout cannot resume.
+pub enum VersionMismatch {
+    Rebuild,
+    Refuse,
+}
+
+/// Only an empty, unversioned database is fresh. Existing stores choose whether
+/// their contents can be discarded when the schema version differs.
 pub fn open(
     path: Option<&Path>,
     mmap_bytes: u64,
     schema_version: i64,
     schema: &str,
+    mismatch: VersionMismatch,
 ) -> rusqlite::Result<Connection> {
-    let conn = match path {
+    let mut conn = match path {
         Some(path) => {
             let conn = Connection::open(path)?;
             conn.execute_batch(&format!(
@@ -40,13 +44,30 @@ pub fn open(
     conn.execute_batch("PRAGMA temp_store=MEMORY;")?;
     conn.busy_timeout(Duration::from_secs(5))?;
 
-    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    // Keep version checking and initialization atomic: a failed first open
+    // must not leave a partially populated, unversioned store.
+    conn.pragma_update(None, "foreign_keys", false)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version != schema_version {
-        drop_all_tables(&conn)?;
+        match mismatch {
+            VersionMismatch::Rebuild => drop_all_tables(&tx)?,
+            VersionMismatch::Refuse => {
+                if version != 0 || tx.prepare("SELECT 1 FROM sqlite_master")?.exists([])? {
+                    return Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                        Some(format!(
+                            "Unsupported database version {version}; expected {schema_version}"
+                        )),
+                    ));
+                }
+            }
+        }
     }
-    conn.execute_batch("PRAGMA foreign_keys=ON;")?;
-    conn.execute_batch(schema)?;
-    conn.pragma_update(None, "user_version", schema_version)?;
+    tx.execute_batch(schema)?;
+    tx.pragma_update(None, "user_version", schema_version)?;
+    tx.commit()?;
+    conn.pragma_update(None, "foreign_keys", true)?;
     Ok(conn)
 }
 
@@ -58,7 +79,6 @@ fn drop_all_tables(conn: &Connection) -> rusqlite::Result<()> {
         )?
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
-    conn.execute_batch("PRAGMA foreign_keys=OFF;")?;
     for table in tables {
         conn.execute_batch(&format!("DROP TABLE \"{}\";", table.replace('"', "\"\"")))?;
     }

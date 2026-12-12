@@ -1,9 +1,21 @@
+use iris_core_domain::sqlite::{self, VersionMismatch};
 use rusqlite::Connection;
 use std::path::Path;
 
 const SCHEMA_VERSION: i64 = 1;
 
 const SCHEMA: &str = "
+-- Originals can outlive even completed or canceled jobs. Never cascade these rows.
+CREATE TABLE IF NOT EXISTS move_recoveries (
+    recovery_id TEXT PRIMARY KEY NOT NULL CHECK (recovery_id <> ''),
+    original_path TEXT NOT NULL,
+    retained_path TEXT NOT NULL UNIQUE,
+    volume INTEGER NOT NULL,
+    original_parent INTEGER NOT NULL,
+    recovery_parent INTEGER NOT NULL,
+    source INTEGER NOT NULL
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS persisted_jobs (
     id          INTEGER PRIMARY KEY,
     state       TEXT NOT NULL,
@@ -76,9 +88,15 @@ CREATE TABLE IF NOT EXISTS persisted_multipart_uploads (
 );
 ";
 
-/// A database with a different schema version holds jobs that cannot be resumed; it is rebuilt.
+/// Refuse incompatible stores rather than orphan retained originals or unfinished uploads.
 pub fn open(path: Option<&Path>, mmap_bytes: u64) -> rusqlite::Result<Connection> {
-    let conn = iris_core_domain::sqlite::open(path, mmap_bytes, SCHEMA_VERSION, SCHEMA)?;
+    let conn = sqlite::open(
+        path,
+        mmap_bytes,
+        SCHEMA_VERSION,
+        SCHEMA,
+        VersionMismatch::Refuse,
+    )?;
     // Additive migrations: rebuilding the store would orphan resumable uploads.
     // Legacy completed tasks keep a null installed path: no durable proof exists
     // of which sibling was installed.

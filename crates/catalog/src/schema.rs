@@ -1,3 +1,4 @@
+use iris_core_domain::sqlite::{self, VersionMismatch};
 use rusqlite::Connection;
 use std::fs;
 use std::io;
@@ -100,7 +101,13 @@ pub fn open(path: Option<&Path>, mmap_bytes: u64) -> rusqlite::Result<Connection
     if let (Some(path), Some(owned)) = (path, owned.as_deref()) {
         retire_before_rebuild(path, owned)?;
     }
-    let conn = iris_core_domain::sqlite::open(path, mmap_bytes, SCHEMA_VERSION, SCHEMA)?;
+    let conn = sqlite::open(
+        path,
+        mmap_bytes,
+        SCHEMA_VERSION,
+        SCHEMA,
+        VersionMismatch::Rebuild,
+    )?;
     initialize_generation_counter(&conn)?;
     if let Some(owned) = owned {
         // Failed deletions remain owned by this directory and are retried on every open,

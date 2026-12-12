@@ -90,6 +90,55 @@ pub struct PersistedRangeSession {
     pub total_len: u64,
 }
 
+/// Pre-rename intent. Both paths are staging::encode_path locators. A rename
+/// stays on one volume, so the three native file indices share its serial.
+/// Deliberately not Debug: the locators contain private paths.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MoveRecovery {
+    pub recovery_id: String,
+    pub original_path: String,
+    pub retained_path: String,
+    pub volume: u64,
+    pub original_parent: u64,
+    pub recovery_parent: u64,
+    pub source: u64,
+}
+
+impl MoveRecovery {
+    fn validate(&self) -> Result<(), JobStoreError> {
+        use iris_platform_integration::staging::{decode_path, encode_path};
+        let invalid = || JobStoreError::Io(std::io::Error::other("invalid move recovery intent"));
+        let file = |locator: &str| {
+            let path = decode_path(locator).map_err(|_| invalid())?;
+            let bytes = path.as_os_str().as_encoded_bytes();
+            if !path.is_absolute()
+                || bytes.contains(&0)
+                || !path
+                    .file_name()
+                    .is_some_and(|name| bytes.ends_with(name.as_encoded_bytes()))
+                || path
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+                || encode_path(&path) != locator
+            {
+                return Err(invalid());
+            }
+            Ok(path)
+        };
+        if self.recovery_id.trim().is_empty()
+            || self.recovery_id.contains('\0')
+            || file(&self.original_path)?.parent() == file(&self.retained_path)?.parent()
+            || self.original_parent == self.recovery_parent
+            || self.source == self.original_parent
+            || self.source == self.recovery_parent
+            || [self.original_parent, self.recovery_parent, self.source].contains(&0)
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
 /// The job store is small; 16 MB of mmap is enough.
 const JOBSTORE_MMAP_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -109,6 +158,101 @@ impl JobStoreRepository {
         Ok(Self {
             conn: schema::open(None, JOBSTORE_MMAP_BYTES)?,
         })
+    }
+
+    fn full_sync<T>(
+        &self,
+        write: impl FnOnce() -> Result<T, JobStoreError>,
+    ) -> Result<T, JobStoreError> {
+        let synchronous: i64 = self
+            .conn
+            .pragma_query_value(None, "synchronous", |row| row.get(0))?;
+        self.conn.pragma_update(None, "synchronous", "FULL")?;
+        let result = write();
+        self.conn.pragma_update(None, "synchronous", synchronous)?;
+        result
+    }
+
+    fn require_recovery_store(&self) -> Result<(), JobStoreError> {
+        if !self.conn.path().is_some_and(|path| !path.is_empty()) {
+            return Err(JobStoreError::Io(std::io::Error::other(
+                "move recovery requires a persistent database",
+            )));
+        }
+        Ok(())
+    }
+
+    /// Must succeed before renaming the source. Never replace an earlier intent.
+    pub fn insert_move_recovery(&self, intent: &MoveRecovery) -> Result<(), JobStoreError> {
+        self.change_recovery(intent, "INSERT INTO move_recoveries
+            (recovery_id, original_path, retained_path, volume, original_parent, recovery_parent, source)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
+    }
+
+    /// Only after resolution; a stale or missing intent fails closed.
+    pub fn remove_move_recovery(&self, intent: &MoveRecovery) -> Result<(), JobStoreError> {
+        self.change_recovery(
+            intent,
+            "DELETE FROM move_recoveries WHERE recovery_id = ?1
+            AND original_path = ?2 AND retained_path = ?3 AND volume = ?4
+            AND original_parent = ?5 AND recovery_parent = ?6 AND source = ?7",
+        )
+    }
+
+    fn change_recovery(&self, intent: &MoveRecovery, sql: &str) -> Result<(), JobStoreError> {
+        self.require_recovery_store()?;
+        intent.validate()?;
+        self.full_sync(|| {
+            // Preserve all unsigned identity bits in SQLite's signed integers.
+            let changed = self.conn.execute(
+                sql,
+                rusqlite::params![
+                    intent.recovery_id,
+                    intent.original_path,
+                    intent.retained_path,
+                    intent.volume as i64,
+                    intent.original_parent as i64,
+                    intent.recovery_parent as i64,
+                    intent.source as i64
+                ],
+            )?;
+            if changed != 1 {
+                return Err(JobStoreError::Io(std::io::Error::other(
+                    "move recovery intent changed",
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    /// Resume strictly after the last returned recovery ID, or start with None.
+    pub fn move_recoveries(
+        &self,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<MoveRecovery>, JobStoreError> {
+        self.require_recovery_store()?;
+        let mut query = self.conn.prepare(
+            "SELECT recovery_id, original_path, retained_path, volume,
+            original_parent, recovery_parent, source FROM move_recoveries
+            WHERE recovery_id > ?1 ORDER BY recovery_id LIMIT ?2",
+        )?;
+        let mut rows = query.query((after.unwrap_or_default(), limit))?;
+        let mut page = Vec::new();
+        while let Some(row) = rows.next()? {
+            let intent = MoveRecovery {
+                recovery_id: row.get(0)?,
+                original_path: row.get(1)?,
+                retained_path: row.get(2)?,
+                volume: row.get::<_, i64>(3)? as u64,
+                original_parent: row.get::<_, i64>(4)? as u64,
+                recovery_parent: row.get::<_, i64>(5)? as u64,
+                source: row.get::<_, i64>(6)? as u64,
+            };
+            intent.validate()?;
+            page.push(intent);
+        }
+        Ok(page)
     }
 
     /// Finished (completed or canceled) jobs cannot be resumed, so saving one deletes it.
@@ -443,28 +587,25 @@ impl JobStoreRepository {
     ) -> Result<(), JobStoreError> {
         // The file may be installed immediately after this acknowledgement.
         // Unlike ordinary progress rows, this proof must survive a power loss.
-        let synchronous: i64 = self
-            .conn
-            .pragma_query_value(None, "synchronous", |row| row.get(0))?;
-        self.conn.pragma_update(None, "synchronous", "FULL")?;
-        let result = self.conn.execute(
-            "UPDATE persisted_range_sessions SET file_identity = ?1
+        let result = self.full_sync(|| {
+            Ok(self.conn.execute(
+                "UPDATE persisted_range_sessions SET file_identity = ?1
              WHERE job_id = ?2 AND entry_index = ?3 AND session_id = ?4
              AND binding = ?5 AND staging_path = ?6 AND total_len = ?7
              AND file_identity IS ?8 AND (file_identity IS NULL OR file_identity = ?1)",
-            rusqlite::params![
-                identity,
-                session.job_id.0 as i64,
-                session.entry_index as i64,
-                session.session_id,
-                session.binding,
-                session.staging_path,
-                session.total_len as i64,
-                session.file_identity
-            ],
-        );
-        self.conn.pragma_update(None, "synchronous", synchronous)?;
-        if result? != 1 {
+                rusqlite::params![
+                    identity,
+                    session.job_id.0 as i64,
+                    session.entry_index as i64,
+                    session.session_id,
+                    session.binding,
+                    session.staging_path,
+                    session.total_len as i64,
+                    session.file_identity
+                ],
+            )?)
+        })?;
+        if result != 1 {
             return Err(JobStoreError::Io(std::io::Error::other(
                 "range file identity changed",
             )));
@@ -508,11 +649,7 @@ impl JobStoreRepository {
         }
 
         let stage_etag = format!("stage:{}", session.session_id);
-        let synchronous: i64 = self
-            .conn
-            .pragma_query_value(None, "synchronous", |row| row.get(0))?;
-        self.conn.pragma_update(None, "synchronous", "FULL")?;
-        let result = (|| {
+        self.full_sync(|| {
             let tx = rusqlite::Transaction::new_unchecked(
                 &self.conn,
                 rusqlite::TransactionBehavior::Immediate,
@@ -591,11 +728,7 @@ impl JobStoreRepository {
             }
             tx.commit()?;
             Ok(())
-        })();
-        self.conn
-            .pragma_update(None, "synchronous", synchronous)
-            .map_err(JobStoreError::from)?;
-        result
+        })
     }
 
     pub fn load_range_session(
@@ -929,6 +1062,119 @@ mod tests {
                 },
             ],
         }
+    }
+
+    fn recovery(root: &Path, id: &str) -> MoveRecovery {
+        use iris_platform_integration::staging::encode_path;
+        #[cfg(unix)]
+        let name = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"original-\xff");
+        #[cfg(windows)]
+        let name = <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[0xd800]);
+        MoveRecovery {
+            recovery_id: id.into(),
+            original_path: encode_path(&root.join(name)),
+            retained_path: encode_path(&root.join("recovery").join(id)),
+            volume: 1,
+            original_parent: 2,
+            recovery_parent: 3,
+            source: u64::MAX,
+        }
+    }
+
+    #[test]
+    fn recovery_survives_rejected_schema_versions() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("jobs.sqlite3");
+        let repo = JobStoreRepository::open(&db).unwrap();
+        let intent = recovery(root.path(), "a");
+        repo.insert_move_recovery(&intent).unwrap();
+        let version = |conn: &Connection| -> i64 {
+            conn.pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap()
+        };
+        let expected = version(&repo.conn);
+        drop(repo);
+        for incompatible in [expected + 1, 0] {
+            let conn = Connection::open(&db).unwrap();
+            conn.pragma_update(None, "user_version", incompatible)
+                .unwrap();
+            assert!(JobStoreRepository::open(&db).is_err());
+            assert_eq!(version(&conn), incompatible);
+            conn.pragma_update(None, "user_version", expected).unwrap();
+            drop(conn);
+            let repo = JobStoreRepository::open(&db).unwrap();
+            assert!(repo.move_recoveries(None, 1).unwrap() == std::slice::from_ref(&intent));
+        }
+    }
+
+    #[test]
+    fn recovery_survives_job_deletion_and_pages_across_resolution() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("jobs.sqlite3");
+        let repo = JobStoreRepository::open(&db).unwrap();
+        let mut job = make_test_job();
+        repo.save_job(&job).unwrap();
+        let a = recovery(root.path(), "a");
+        let b = recovery(root.path(), "b");
+        repo.insert_move_recovery(&b).unwrap();
+        repo.insert_move_recovery(&a).unwrap();
+        let mut collision = recovery(root.path(), "c");
+        collision.recovery_id = a.recovery_id.clone();
+        assert!(repo.insert_move_recovery(&collision).is_err());
+        collision.recovery_id = "c".into();
+        collision.retained_path = a.retained_path.clone();
+        assert!(repo.insert_move_recovery(&collision).is_err());
+        assert_eq!(
+            repo.conn
+                .pragma_query_value(None, "synchronous", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        job.state = JobState::Completed;
+        repo.save_job(&job).unwrap();
+        drop(repo);
+
+        let repo = JobStoreRepository::open(&db).unwrap();
+        assert!(repo.load_job(&job.id).unwrap().is_none());
+        let first = repo.move_recoveries(None, 1).unwrap();
+        assert!(first == [a.clone()]);
+        let mut stale = a.clone();
+        stale.source -= 1;
+        assert!(repo.remove_move_recovery(&stale).is_err());
+        repo.remove_move_recovery(&a).unwrap();
+        assert!(repo.remove_move_recovery(&a).is_err());
+        assert!(
+            repo.move_recoveries(Some(&first[0].recovery_id), 1)
+                .unwrap()
+                == [b]
+        );
+        assert!(repo.move_recoveries(Some("b"), 1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn recovery_rejects_fallback_and_invalid_intents() {
+        let root = tempfile::tempdir().unwrap();
+        let mut intent = recovery(root.path(), "a");
+        for repo in [
+            JobStoreRepository::open_in_memory().unwrap(),
+            JobStoreRepository::open(Path::new("")).unwrap(),
+        ] {
+            assert!(repo.insert_move_recovery(&intent).is_err());
+            assert!(repo.move_recoveries(None, 1).is_err());
+            assert!(repo.remove_move_recovery(&intent).is_err());
+        }
+        let repo = JobStoreRepository::open(&root.path().join("jobs.sqlite3")).unwrap();
+        repo.insert_move_recovery(&intent).unwrap();
+        repo.conn
+            .execute("UPDATE move_recoveries SET source = 0", [])
+            .unwrap();
+        assert!(repo.move_recoveries(None, 1).is_err());
+        intent = recovery(root.path(), "b");
+        intent.original_path =
+            iris_platform_integration::staging::encode_path(Path::new("relative"));
+        assert!(repo.insert_move_recovery(&intent).is_err());
+        intent.original_path.clear();
+        assert!(repo.insert_move_recovery(&intent).is_err());
     }
 
     #[test]
