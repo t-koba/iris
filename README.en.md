@@ -42,6 +42,10 @@ of photos, RAW images, video, and PDFs.
   destination such as S3 or pCloud cannot preserve them. Symbolic links are copied as links; if the
   destination cannot create links, Iris copies the link target's contents and does not follow links
   pointing to a parent folder.
+- **Windows Move records:** In the sidebar, open Jobs → View Move records, even with no active jobs.
+  Next shows one more record; Refresh starts over. Close hides the private paths. Quotes and escapes
+  distinguish recorded names (for example, `\\` represents one backslash). Iris does not check whether
+  either file exists, restore files, clear records or enable local copy-delete moves.
 - **Other:** command palette, configurable shortcuts, English/Japanese UI, and light/dark themes.
 
 ## Supported systems

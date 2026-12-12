@@ -3,7 +3,29 @@ use std::collections::BTreeSet;
 
 type RestoredPendingOperation = (Vec<PendingFileItem>, usize, bool, BTreeSet<usize>);
 
+use crate::state::MoveRecord;
+
+// One record fits the sidebar; look ahead once without counting the journal.
+fn move_record_after(store: &JobStore, after: Option<&str>) -> Result<Option<MoveRecord>, ()> {
+    let mut rows = store.move_recoveries(after, 2).map_err(|_| ())?.into_iter();
+    let Some(row) = rows.next() else {
+        return Ok(None);
+    };
+    let (original, recovery) = row.paths().map_err(|_| ())?;
+    // Quoted native paths escape controls, bidi directives, literal escapes and
+    // invalid Unicode without replacing distinct names with the same U+FFFD.
+    Ok(Some(MoveRecord {
+        original: format!("{original:?}"),
+        recovery: format!("{recovery:?}"),
+        next_after: rows.next().map(|_| row.recovery_id),
+    }))
+}
+
 impl AppRuntime {
+    pub(crate) fn move_record_after(&self, after: Option<&str>) -> Result<Option<MoveRecord>, ()> {
+        move_record_after(&self.job_store, after)
+    }
+
     pub fn restore_jobs(&self) -> Vec<iris_transfer::job_manager::RestoredJob> {
         self.job_manager
             .restore_jobs(|task| self.persisted_task_is_reachable(task))
@@ -437,6 +459,41 @@ mod tests {
     use super::*;
     use crate::state::{PendingFileOperation, PendingUndoAction};
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn move_inspection_pages_recorded_names_without_files() {
+        use iris_jobstore::repository::MoveRecovery;
+        let temp = tempfile::tempdir().unwrap();
+        let store = JobStore::open(&temp.path().join("jobs.db")).unwrap();
+        assert!(move_record_after(&store, None).unwrap().is_none());
+        for id in ["second", "first"] {
+            store
+                .insert_move_recovery(&MoveRecovery {
+                    recovery_id: id.into(),
+                    original_path: MoveRecovery::locator(
+                        &temp.path().join("private\n\u{202e}\u{2066}\u{2028}"),
+                    ),
+                    retained_path: MoveRecovery::locator(&temp.path().join("held").join(id)),
+                    volume: 1,
+                    original_parent: 2,
+                    recovery_parent: 3,
+                    source: 4,
+                })
+                .unwrap();
+        }
+        let first = move_record_after(&store, None).unwrap().unwrap();
+        assert!(first
+            .original
+            .contains(r"private\n\u{202e}\u{2066}\u{2028}"));
+        assert!(first.recovery.contains("first"));
+        assert_eq!(format!("{first:?}"), "MoveRecord(<private>)");
+        let last = move_record_after(&store, first.next_after.as_deref())
+            .unwrap()
+            .unwrap();
+        assert!(last.recovery.contains("second"));
+        assert!(last.next_after.is_none());
+        assert!(move_record_after(&JobStore::open_in_memory().unwrap(), None).is_err());
+    }
 
     #[test]
     fn completed_task_without_installed_path_cannot_enter_copy_undo() {

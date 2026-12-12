@@ -771,6 +771,13 @@ jobs:
           test "$status" -eq 0
           grep -Fq '1 passed; 0 failed' <<< "$output"
 
+      - name: Windows Move record inspection
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p iris-ui-shell --lib --no-default-features --features minimal --locked move_inspection_ | tee "$RUNNER_TEMP/move-inspection.txt"
+          grep -F '2 passed; 0 failed' "$RUNNER_TEMP/move-inspection.txt"
+
       - name: Windows drive breadcrumb regression
         shell: bash
         run: |

@@ -103,6 +103,27 @@ impl PaneTabs {
     }
 }
 
+pub(crate) enum MoveInspection {
+    Closed,
+    Loading(Arc<()>),
+    Record(MoveRecord),
+    Empty,
+    Unavailable,
+}
+
+#[derive(Clone)]
+pub struct MoveRecord {
+    pub(crate) original: String,
+    pub(crate) recovery: String,
+    pub(crate) next_after: Option<String>,
+}
+
+impl std::fmt::Debug for MoveRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MoveRecord(<private>)")
+    }
+}
+
 pub struct AppState {
     panes: [PaneTabs; 2],
     pub active_pane: usize,
@@ -184,6 +205,7 @@ pub struct AppState {
     pub active_dialog: Option<DialogState>,
     pub context_menu: Option<ContextMenuState>,
 
+    pub(crate) move_inspection: MoveInspection,
     pub jobs: Vec<JobDisplayInfo>,
 
     pub pending_operation: Option<PendingFileOperation>,
@@ -282,6 +304,7 @@ impl Default for AppState {
             clipboard: None,
             active_dialog: None,
             context_menu: None,
+            move_inspection: MoveInspection::Closed,
             jobs: Vec::new(),
             pending_operation: None,
             undo_journal: UndoJournal::default(),

@@ -7,8 +7,8 @@ use crate::messages::{
     ConnectionMessage, JobMessage, Message, PaneMessage, SettingsMessage, SftpMessage,
     SidebarMessage,
 };
-use crate::state::JobDisplayInfo;
 use crate::state::{AppState, SidebarDropTarget};
+use crate::state::{JobDisplayInfo, MoveInspection};
 use crate::views::theme;
 use iced::widget::{
     button, container, mouse_area, scrollable, space, text, text_input, tooltip, Column, Row,
@@ -428,13 +428,18 @@ fn saved_sftp_group(state: &AppState, muted: Color) -> Option<Column<'_, Message
 fn view_sidebar_jobs(state: &AppState) -> Element<'_, Message> {
     let muted = theme::muted_color(&crate::app::theme(state));
 
+    let mut panel = Column::new().spacing(2);
+    if cfg!(windows) {
+        panel = panel.push(move_inspector(&state.move_inspection));
+    }
     if state.jobs.is_empty() {
-        return container(text(tr("sidebar-running-jobs-empty")).size(10).color(muted))
-            .padding([4, 12])
-            .width(Length::Fill)
+        return panel
+            .push(
+                container(text(tr("sidebar-running-jobs-empty")).size(10).color(muted))
+                    .padding([4, 12]),
+            )
             .into();
     }
-
     let mut col = Column::new().spacing(4).padding([4, 8]);
     for job in &state.jobs {
         let progress = progress_percent(job);
@@ -500,7 +505,47 @@ fn view_sidebar_jobs(state: &AppState) -> Element<'_, Message> {
         col = col.push(row);
     }
 
-    scrollable(col).height(Length::Shrink).into()
+    panel.push(scrollable(col).height(Length::Fill)).into()
+}
+
+fn move_inspector(inspection: &MoveInspection) -> Element<'_, Message> {
+    let action = |key, message: JobMessage| {
+        button(text(tr(key)).size(11))
+            .padding(2)
+            .style(button::text)
+            .on_press(message.into())
+    };
+    let mut controls = Row::new().push(action("common-close", JobMessage::CloseMoves));
+    if !matches!(inspection, MoveInspection::Loading(_)) {
+        controls = controls.push(action("command-refresh", JobMessage::InspectMoves));
+    }
+    let body: Element<'_, Message> = match inspection {
+        MoveInspection::Closed => return action("move-records", JobMessage::InspectMoves).into(),
+        MoveInspection::Loading(_) => text(tr("pane-loading")).size(11).into(),
+        MoveInspection::Empty => text(tr("move-records-empty")).size(11).into(),
+        MoveInspection::Unavailable => text(tr("move-records-unavailable")).size(11).into(),
+        MoveInspection::Record(record) => {
+            if record.next_after.is_some() {
+                controls = controls.push(action("move-records-next", JobMessage::NextMove));
+            }
+            let path = |value| text(value).size(11).wrapping(text::Wrapping::Glyph);
+            iced::widget::column![
+                text(tr("move-records-note")).size(11),
+                text(tr("move-records-original")).size(11),
+                path(record.original.as_str()),
+                text(tr("move-records-recovery")).size(11),
+                path(record.recovery.as_str()),
+            ]
+            .spacing(2)
+            .padding([0, 6])
+            .into()
+        }
+    };
+    iced::widget::column![
+        controls.wrap(),
+        container(scrollable(body)).max_height(theme::SIDEBAR_JOBS_MAX_HEIGHT / 2.0)
+    ]
+    .into()
 }
 
 /// Falls back to the file count when the byte total is unknown.

@@ -245,6 +245,7 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
         }
         Message::DismissResponsiveSidebar => {
             state.responsive_sidebar_dismissed = true;
+            state.move_inspection = crate::state::MoveInspection::Closed;
         }
         Message::DismissResponsiveRightPanel => {
             state.responsive_right_panel_dismissed = true;

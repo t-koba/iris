@@ -96,6 +96,13 @@ pub enum ConflictMessage {
 
 #[derive(Debug, Clone)]
 pub enum JobMessage {
+    InspectMoves,
+    NextMove,
+    CloseMoves,
+    MoveLoaded(
+        std::sync::Arc<()>,
+        Result<Option<crate::state::MoveRecord>, ()>,
+    ),
     /// The job was written to the job store and its transfers may start.
     Persisted(JobId),
     Pause(JobId),

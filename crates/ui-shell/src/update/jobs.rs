@@ -2,8 +2,53 @@ use super::*;
 use crate::messages::JobMessage;
 use iris_core_domain::types::transfer::JobId;
 
+use crate::state::MoveInspection;
+use std::sync::Arc;
+
 pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
     match message {
+        JobMessage::InspectMoves | JobMessage::NextMove => {
+            if !state.sidebar_visible
+                || !state.sidebar_jobs_visible
+                || matches!(state.move_inspection, MoveInspection::Loading(_))
+            {
+                return Task::none();
+            }
+            let after = if matches!(message, JobMessage::NextMove) {
+                let MoveInspection::Record(record) = &mut state.move_inspection else {
+                    return Task::none();
+                };
+                let Some(cursor) = record.next_after.take() else {
+                    return Task::none();
+                };
+                Some(cursor)
+            } else {
+                None
+            };
+            let request = Arc::new(());
+            state.move_inspection = MoveInspection::Loading(request.clone());
+            return Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        app_runtime().move_record_after(after.as_deref())
+                    })
+                    .await
+                    .unwrap_or(Err(()))
+                },
+                move |result| JobMessage::MoveLoaded(request.clone(), result).into(),
+            );
+        }
+        JobMessage::CloseMoves => state.move_inspection = MoveInspection::Closed,
+        JobMessage::MoveLoaded(request, result) => {
+            if matches!(&state.move_inspection, MoveInspection::Loading(current) if Arc::ptr_eq(current, &request))
+            {
+                state.move_inspection = match result {
+                    Ok(Some(record)) => MoveInspection::Record(record),
+                    Ok(None) => MoveInspection::Empty,
+                    Err(()) => MoveInspection::Unavailable,
+                };
+            }
+        }
         JobMessage::Persisted(job_id) => {
             if let Some(pending) = &mut state.pending_operation {
                 if pending.job_id == job_id {
@@ -118,4 +163,31 @@ fn restore_pending_operation(state: &mut AppState, job_id: &JobId) -> bool {
     pending.persisted = true;
     state.pending_operation = Some(pending);
     true
+}
+
+#[test]
+fn move_inspection_rejects_late_pages_even_after_reopening() {
+    use JobMessage::*;
+    let mut state = AppState::default();
+    let _ = sidebar::handle(&mut state, SidebarMessage::ToggleJobs);
+    assert!(matches!(state.move_inspection, MoveInspection::Closed));
+    let start = |state: &mut AppState| {
+        let _ = handle(state, InspectMoves);
+        let MoveInspection::Loading(token) = &state.move_inspection else {
+            panic!()
+        };
+        token.clone()
+    };
+    let old = start(&mut state);
+    let _ = handle(&mut state, CloseMoves);
+    let current = start(&mut state);
+    let _ = handle(&mut state, MoveLoaded(old, Ok(None)));
+    assert!(matches!(state.move_inspection, MoveInspection::Loading(_)));
+    let _ = handle(&mut state, MoveLoaded(current, Err(())));
+    assert!(matches!(state.move_inspection, MoveInspection::Unavailable));
+    let refreshed = start(&mut state);
+    let _ = handle(&mut state, MoveLoaded(refreshed, Ok(None)));
+    assert!(matches!(state.move_inspection, MoveInspection::Empty));
+    let _ = sidebar::handle(&mut state, SidebarMessage::ToggleJobs);
+    assert!(matches!(state.move_inspection, MoveInspection::Closed));
 }

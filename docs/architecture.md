@@ -427,6 +427,13 @@ replying. A reply timeout leaves the outcome unknown, not canceled: the command
 may still be queued. Drain the writer and reload the journal before acting.
 Neither name is deleted.
 Database operations are neither atomic with filesystem changes nor a guarantee
-of their ordering across power loss. There is no UI, automatic cleanup or restore,
+of their ordering across power loss.
+
+Windows Jobs offers read-only inspection independently of active jobs. Only explicit
+inspection, refresh or next reads the journal, off the UI thread. Each page shows
+one record with one lookahead by recovery ID, not a snapshot: refresh to see earlier
+insertions. Closing discards the page and invalidates outstanding replies. Quoted
+native paths are recorded names, not filesystem observations. The UI never locates,
+restores or acknowledges records. There is no automatic cleanup or restore,
 private directory provisioning or production LocalFS copy-delete Move;
 retention remains disconnected from transfer verification and disposition.
