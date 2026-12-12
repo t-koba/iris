@@ -50,10 +50,14 @@ of photos, RAW images, video, and PDFs.
   or file contents. Not verified does not mean missing. Checking changes nothing.
   If Recovery matched, choose **Restore…**, review both paths, then **Cancel** or **Confirm restore**.
   Iris rechecks the record and IDs before moving the file back to Original without overwriting.
+  If another file occupies Original, leave Recovery alone. Only if safe, rename the other file
+  first, then Check again and retry Restore. Never delete a file to make room.
   Restore keeps the record. If the outcome is uncertain, the file may already have moved.
   Check again before retrying. Only a Check matching Original offers **Clear record…**.
   Review both paths, then **Cancel** or **Confirm clear record**. Iris rechecks the record and
   Original before removing just this recovery record permanently. Neither file is affected.
+  Before renaming, moving or deleting the restored file, clear its record while Original still
+  matches. Otherwise Iris may no longer be able to verify it.
   Refresh to reload records. If clearing was uncertain, Iris waits for pending writes before
   listing records; if the record remains, Check again before retrying. Hiding Jobs does not
   cancel either confirmed action; reopen Jobs for the result. Local copy-delete moves remain disabled.
