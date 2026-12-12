@@ -4,28 +4,62 @@
 //! source's metadata). Creating a file or directory, however, always stamps the current time, so
 //! that one value is set back to the source's, and only when it actually differs.
 
-use std::fs::{File, FileTimes};
+use std::fs::{File, Metadata};
 use std::io;
 use std::path::Path;
 use std::time::SystemTime;
 
 /// Gives `path` the modification time `mtime` unless it already has it.
 ///
+/// Checks the final component, not ancestors or identity with an earlier install.
 /// Returns whether the time had to be changed.
 pub fn preserve_modified_time(path: &Path, mtime: SystemTime) -> io::Result<bool> {
-    let metadata = std::fs::metadata(path)?;
+    // A trailing slash would make Unix resolve a directory link before O_NOFOLLOW.
+    #[cfg(unix)]
+    let (path, directory_required) = {
+        let entry = path.components().as_path();
+        (entry, entry.as_os_str() != path.as_os_str())
+    };
+    let metadata = std::fs::symlink_metadata(path)?;
+    #[cfg(unix)]
+    if directory_required && !metadata.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    validate_destination(&metadata)?;
     if metadata.modified().ok() == Some(mtime) {
         return Ok(false);
     }
-    open_for_times(path, metadata.is_dir())?.set_times(FileTimes::new().set_modified(mtime))?;
-    Ok(true)
+    preserve_modified_time_of(&open_for_times(path)?, mtime)
+}
+
+fn validate_destination(metadata: &Metadata) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "destination is a reparse point",
+            ));
+        }
+    }
+    if !metadata.is_file() && !metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file or directory",
+        ));
+    }
+    Ok(())
 }
 
 /// Gives the open file `file` the modification time `mtime` unless it already has it.
 ///
 /// Used by writers right before they close the file, so no separate open is needed.
 pub fn preserve_modified_time_of(file: &File, mtime: SystemTime) -> io::Result<bool> {
-    if file.metadata()?.modified().ok() == Some(mtime) {
+    let metadata = file.metadata()?;
+    validate_destination(&metadata)?;
+    if metadata.modified().ok() == Some(mtime) {
         return Ok(false);
     }
     file.set_modified(mtime)?;
@@ -35,29 +69,32 @@ pub fn preserve_modified_time_of(file: &File, mtime: SystemTime) -> io::Result<b
 /// `futimens` only needs ownership, not write access, so a read-only descriptor works for files
 /// (including read-only ones) and directories alike.
 #[cfg(unix)]
-fn open_for_times(path: &Path, _is_dir: bool) -> io::Result<File> {
-    File::open(path)
+fn open_for_times(path: &Path) -> io::Result<File> {
+    use rustix::fs::{open, Mode, OFlags};
+
+    // A FIFO could replace the checked entry before open.
+    let flags =
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
+    Ok(open(path, flags, Mode::empty())?.into())
 }
 
-/// `SetFileTime` needs `FILE_WRITE_ATTRIBUTES`; directories also need backup semantics to open.
 #[cfg(windows)]
-fn open_for_times(path: &Path, is_dir: bool) -> io::Result<File> {
+fn open_for_times(path: &Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_WRITE_ATTRIBUTES,
+    };
 
-    const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-
-    let mut options = std::fs::OpenOptions::new();
-    options.access_mode(FILE_WRITE_ATTRIBUTES);
-    if is_dir {
-        options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
-    }
-    options.open(path)
+    File::options()
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open_for_times(path: &Path, _is_dir: bool) -> io::Result<File> {
-    std::fs::OpenOptions::new().write(true).open(path)
+fn open_for_times(_: &Path) -> io::Result<File> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(test)]
@@ -70,6 +107,35 @@ mod tests {
             .expect("metadata")
             .modified()
             .expect("mtime")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_directory_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let before = mtime(&target);
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        for path in [link.join(""), link] {
+            assert!(preserve_modified_time(&path, SystemTime::UNIX_EPOCH).is_err());
+        }
+        assert_eq!(mtime(&target), before);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn refuses_fifo_before_and_after_open() {
+        use rustix::fs::{mkfifoat, Mode, CWD};
+        let temp = tempfile::tempdir().unwrap();
+        let fifo = temp.path().join("fifo");
+        mkfifoat(CWD, &fifo, Mode::RWXU).unwrap();
+        let before = mtime(&fifo);
+        assert!(preserve_modified_time(&fifo, SystemTime::UNIX_EPOCH).is_err());
+        let file = open_for_times(&fifo).unwrap();
+        assert!(preserve_modified_time_of(&file, SystemTime::UNIX_EPOCH).is_err());
+        assert_eq!(mtime(&fifo), before);
     }
 
     #[test]

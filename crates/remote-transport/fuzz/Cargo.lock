@@ -1187,6 +1187,7 @@ dependencies = [
  "objc2",
  "objc2-foundation",
  "open",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

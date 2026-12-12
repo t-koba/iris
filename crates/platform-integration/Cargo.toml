@@ -20,8 +20,9 @@ tracing = { workspace = true }
 [dev-dependencies]
 tempfile = "3"
 
-# Sample default Unix creation permissions without mutating the process umask.
 [target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
+# Sample default Unix creation permissions without mutating the process umask.
 tempfile = "3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
