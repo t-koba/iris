@@ -96,7 +96,6 @@ pub fn clear_selected(store: &JobStore, selected: &MoveRecovery) -> bool {
 // Not wired into method selection or disposition. No path mutation fallback
 // exists on other platforms.
 #[cfg(windows)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod retention {
     use super::*;
     use iris_backends::localfs::move_pin::{

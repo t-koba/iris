@@ -1937,6 +1937,8 @@ impl AppRuntime {
                 progress_tx,
                 MoveCopyOptions {
                     server_side: server_side_move,
+                    #[cfg(windows)]
+                    retention: None,
                     on_conflict: relay_conflict,
                     control: Some(control),
                     resumable: resumable.as_ref(),
