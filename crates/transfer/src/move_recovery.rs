@@ -214,36 +214,52 @@ pub(crate) mod retention {
         use std::fs;
 
         // Windows PowerShell's .NET Framework CreateDirectory overload applies
-        // the descriptor at creation. Elevated tokens can default to a group
-        // owner, so specify the user even for the OWNER RIGHTS fixture.
-        fn fixture_acl(root: &Path, grant: &str) {
+        // the descriptor at creation. Specify the owner even when elevated.
+        fn fixture_acl(root: &Path, descriptor: &str) -> bool {
             let output = std::process::Command::new("powershell.exe")
                 .args(["-NoProfile", "-NonInteractive", "-Command", r#"
                     $ErrorActionPreference = 'Stop'
-                    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+                    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+                    $sddl = $env:IRIS_SDDL.Replace('USER', $identity.User.Value)
+                    if ($sddl.StartsWith('O:BA')) {
+                        $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+                        if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+                            if ($env:RUNNER_ENVIRONMENT -eq 'github-hosted') { throw 'Expected enabled Administrators' }
+                            exit 77
+                        }
+                    }
                     $acl = [Security.AccessControl.DirectorySecurity]::new()
-                    $acl.SetSecurityDescriptorSddlForm("O:${user}D:P" + $env:IRIS_GRANT.Replace('USER', $user), 'Owner,Access')
+                    $acl.SetSecurityDescriptorSddlForm($sddl, 'Owner,Access')
                     $path = $env:IRIS_FIXTURE
                     if ([IO.Directory]::Exists($path)) {
                         [IO.Directory]::SetAccessControl($path, $acl)
                     } else {
                         [void][IO.Directory]::CreateDirectory($path, $acl)
                     }
+                    # Ignore only the auto-inherited control bit, not protection or ACE flags.
+                    $actual = [IO.Directory]::GetAccessControl($path).GetSecurityDescriptorSddlForm('Owner,Access')
+                    if ($actual.Replace('D:PAI', 'D:P') -ne $acl.GetSecurityDescriptorSddlForm('Owner,Access')) {
+                        throw 'Unexpected recovery directory owner or DACL'
+                    }
                 "#])
                 .env("IRIS_FIXTURE", root.join(r"nested\saved"))
-                .env("IRIS_GRANT", grant)
+                .env("IRIS_SDDL", descriptor)
                 .output().unwrap();
+            if output.status.code() == Some(77) {
+                return false;
+            }
             assert!(
                 output.status.success(),
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
+            true
         }
 
         fn setup() -> tempfile::TempDir {
             let temp = tempfile::tempdir().unwrap();
             fs::create_dir(temp.path().join("nested")).unwrap();
-            fixture_acl(temp.path(), "(A;;FA;;;USER)");
+            fixture_acl(temp.path(), "O:USERD:P(A;;FA;;;USER)");
             fs::write(temp.path().join(r"nested\原本"), b"original").unwrap();
             temp
         }
@@ -271,11 +287,27 @@ pub(crate) mod retention {
             fs::create_dir(root.join(r"nested\ordinary")).unwrap();
             assert!(matches!(try_pin(root, "ordinary"), Err(Refused::Pin)));
 
-            fixture_acl(root, "(A;;FA;;;OW)");
+            // Change only the trustee or only the owner. Keep saved empty
+            // until we restore the private descriptor below.
+            use std::os::windows::fs::OpenOptionsExt;
+            for descriptor in ["O:USERD:P(A;;FA;;;WD)", "O:BAD:P(A;;FA;;;OW)"] {
+                if !fixture_acl(root, descriptor) {
+                    continue;
+                }
+                // Match rename_directory: access denial must not explain refusal.
+                fs::OpenOptions::new()
+                    .access_mode(0x8000_0002) // GENERIC_READ | FILE_ADD_FILE
+                    .share_mode(3) // read and write
+                    .custom_flags(0x0220_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+                    .open(root.join(r"nested\saved"))
+                    .unwrap();
+                assert!(matches!(try_pin(root, "saved"), Err(Refused::Pin)));
+            }
+            fixture_acl(root, "O:USERD:P(A;;FA;;;OW)");
             let pending = pin(root);
             let intent = pending.intent.clone();
             let store = JobStore::open(&root.join("jobs.sqlite")).unwrap();
-            fixture_acl(root, "(A;;FA;;;USER)(A;;FR;;;S-1-0-0)");
+            fixture_acl(root, "O:USERD:P(A;;FA;;;USER)(A;;FR;;;S-1-0-0)");
             assert_eq!(pending.retain(Some(&store)), Err(Refused::Rename));
             assert!(matches!(try_pin(root, "saved"), Err(Refused::Pin)));
             let (original, retained) = intent.paths().unwrap();
@@ -359,7 +391,7 @@ pub(crate) mod retention {
             };
             assert_eq!(acknowledge(&store, &selected), Err(Refused::Pin));
             // A later directory ACL change must not strand an existing file.
-            fixture_acl(root, "(A;;FA;;;USER)(A;;FR;;;S-1-0-0)");
+            fixture_acl(root, "O:USERD:P(A;;FA;;;USER)(A;;FR;;;S-1-0-0)");
             fs::write(stream(&retained), b"extra").unwrap();
             // Preserve the recovery directory and file IDs under a different
             // original parent at the same spelling.
