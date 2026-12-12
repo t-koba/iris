@@ -3155,6 +3155,8 @@ mod tests {
     enum MidCopyFault {
         ReadFailure,
         Cancel(TransferControl),
+        #[cfg(windows)]
+        Stall(Arc<tokio::sync::Notify>),
     }
 
     struct MidCopyFaultReader {
@@ -3174,6 +3176,11 @@ mod tests {
                 return Poll::Ready(Ok(()));
             }
             if this.forwarded_first_byte {
+                #[cfg(windows)]
+                if let MidCopyFault::Stall(pending) = &this.fault {
+                    pending.notify_one();
+                    return Poll::Pending;
+                }
                 return Poll::Ready(Err(std::io::Error::other(
                     "injected mid-copy source read failure",
                 )));
@@ -3229,6 +3236,8 @@ mod tests {
             };
             let io = inner.downcast_ref::<std::io::Error>().unwrap();
             let (kind, message) = match fault {
+                #[cfg(windows)]
+                MidCopyFault::Stall(_) => unreachable!(),
                 MidCopyFault::ReadFailure => (
                     std::io::ErrorKind::Other,
                     "injected mid-copy source read failure",
@@ -3515,21 +3524,24 @@ mod tests {
     }
 
     #[cfg(windows)]
-    async fn aborted_localfs_pinned_move(fault: MidCopyFault) -> BackendError {
+    async fn aborted_localfs_pinned_move(fault: MidCopyFault) -> Option<BackendError> {
         let control = match &fault {
-            MidCopyFault::ReadFailure => None,
+            MidCopyFault::ReadFailure | MidCopyFault::Stall(_) => None,
             MidCopyFault::Cancel(control) => Some(control),
         };
-        let source_root = tempdir().expect("create source tempdir");
+        let sandbox = tempdir().expect("create source tempdir");
+        let source_root = sandbox.path().join("source");
+        std::fs::create_dir(&source_root).unwrap();
+        let source = source_root.join("source.bin");
         let destination_root = tempdir().expect("create destination tempdir");
         let payload = b"pinned windows mid-copy failure bytes";
-        fs::write(source_root.path().join("source.bin"), payload)
+        fs::write(&source, payload)
             .await
             .expect("write synthetic source");
         let src_id = BackendId("local-pin-src".to_string());
         let dst_id = BackendId("local-pin-dst".to_string());
         let src_backend = LocalFsPinMoveAdapter {
-            inner: LocalFsAdapter::new(source_root.path().to_path_buf(), src_id.clone()),
+            inner: LocalFsAdapter::new(source_root.clone(), src_id.clone()),
             release_calls: AtomicU32::new(0),
             delete_calls: AtomicU32::new(0),
             mid_copy_fault: Some(fault.clone()),
@@ -3553,7 +3565,7 @@ mod tests {
             display_path: "moved.bin".to_string(),
         };
         let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
-        let result = move_via_copy_with_verify_and_control(
+        let movement = move_via_copy_with_verify_and_control(
             &src_backend,
             &src,
             &dst_backend,
@@ -3563,15 +3575,37 @@ mod tests {
                 control,
                 ..Default::default()
             },
-        )
-        .await;
-        let error = result.expect_err("mid-copy fault must fail the move");
-        assert_eq!(
-            fs::read(source_root.path().join("source.bin"))
-                .await
-                .unwrap(),
-            payload
         );
+        let error = if let MidCopyFault::Stall(pending) = &fault {
+            let mut movement = Box::pin(movement);
+            tokio::select! {
+                _ = &mut movement => panic!("move finished before stalling"),
+                signal = tokio::time::timeout(Duration::from_secs(10), pending.notified()) => {
+                    signal.expect("second pinned read never polled");
+                }
+            }
+            let renamed = source_root.join("renamed.bin");
+            let relocated = sandbox.path().join("relocated");
+            for (from, to) in [(&source, &renamed), (&source_root, &relocated)] {
+                let denied = std::fs::rename(from, to).unwrap_err();
+                // ERROR_ACCESS_DENIED or ERROR_SHARING_VIOLATION.
+                assert!(matches!(denied.raw_os_error(), Some(5 | 32)), "{denied}");
+            }
+            // Drop the owner, not a pinned borrow. No cooperative release runs.
+            drop(movement);
+            std::fs::rename(&source, &renamed).expect("file still pinned");
+            std::fs::rename(&renamed, &source).unwrap();
+            std::fs::rename(&source_root, &relocated).expect("directory still pinned");
+            std::fs::rename(&relocated, &source_root).unwrap();
+            None
+        } else {
+            Some(
+                movement
+                    .await
+                    .expect_err("mid-copy fault must fail the move"),
+            )
+        };
+        assert_eq!(fs::read(&source).await.unwrap(), payload);
         assert!(!destination_root.path().join("moved.bin").exists());
         let residue: Vec<_> = std::fs::read_dir(destination_root.path())
             .expect("list destination")
@@ -3582,14 +3616,28 @@ mod tests {
             "mid-copy failure must clean destination staging, found {residue:?}"
         );
         assert_eq!(src_backend.delete_calls.load(Ordering::Relaxed), 0);
-        assert_eq!(src_backend.release_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            src_backend.release_calls.load(Ordering::Relaxed),
+            u32::from(error.is_some())
+        );
         error
     }
 
     #[cfg(windows)]
     #[tokio::test]
+    async fn localfs_pinned_move_drop_mid_copy_releases_pins() {
+        let pending = Arc::new(tokio::sync::Notify::new());
+        assert!(aborted_localfs_pinned_move(MidCopyFault::Stall(pending))
+            .await
+            .is_none());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
     async fn localfs_pinned_move_mid_copy_source_read_failure_aborts() {
-        let error = aborted_localfs_pinned_move(MidCopyFault::ReadFailure).await;
+        let error = aborted_localfs_pinned_move(MidCopyFault::ReadFailure)
+            .await
+            .unwrap();
         let BackendError::Internal(injected) = &error else {
             panic!("expected the injected I/O failure, got {error:?}");
         };
@@ -3611,7 +3659,9 @@ mod tests {
     #[tokio::test]
     async fn localfs_pinned_move_mid_copy_cancellation_aborts() {
         let control = TransferControl::new();
-        let error = aborted_localfs_pinned_move(MidCopyFault::Cancel(control.clone())).await;
+        let error = aborted_localfs_pinned_move(MidCopyFault::Cancel(control.clone()))
+            .await
+            .unwrap();
         assert!(control.cancel_token().is_cancelled());
         let BackendError::Internal(canceled) = &error else {
             panic!("expected transfer cancellation, got {error:?}");
