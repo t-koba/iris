@@ -22,3 +22,7 @@ pub fn inline_rename_input_id(pane_idx: usize, display_path: &str) -> Id {
 pub fn command_palette_input_id() -> Id {
     Id::new("command-palette-input")
 }
+
+pub fn move_inspector_scroll_id() -> Id {
+    Id::new("move-inspector-scroll")
+}

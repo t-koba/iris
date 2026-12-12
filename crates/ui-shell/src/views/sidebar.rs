@@ -543,7 +543,8 @@ fn move_inspector(inspection: &MoveInspection) -> Element<'_, Message> {
     };
     iced::widget::column![
         controls.wrap(),
-        container(scrollable(body)).max_height(theme::SIDEBAR_JOBS_MAX_HEIGHT / 2.0)
+        container(scrollable(body).id(crate::app::ids::move_inspector_scroll_id()))
+            .max_height(theme::SIDEBAR_JOBS_MAX_HEIGHT / 2.0)
     ]
     .into()
 }

@@ -47,6 +47,10 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
                     Ok(None) => MoveInspection::Empty,
                     Err(()) => MoveInspection::Unavailable,
                 };
+                return iced::widget::operation::scroll_to(
+                    crate::app::ids::move_inspector_scroll_id(),
+                    iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
+                );
             }
         }
         JobMessage::Persisted(job_id) => {
@@ -181,12 +185,15 @@ fn move_inspection_rejects_late_pages_even_after_reopening() {
     let old = start(&mut state);
     let _ = handle(&mut state, CloseMoves);
     let current = start(&mut state);
-    let _ = handle(&mut state, MoveLoaded(old, Ok(None)));
+    assert_eq!(handle(&mut state, MoveLoaded(old, Ok(None))).units(), 0);
     assert!(matches!(state.move_inspection, MoveInspection::Loading(_)));
     let _ = handle(&mut state, MoveLoaded(current, Err(())));
     assert!(matches!(state.move_inspection, MoveInspection::Unavailable));
     let refreshed = start(&mut state);
-    let _ = handle(&mut state, MoveLoaded(refreshed, Ok(None)));
+    assert_eq!(
+        handle(&mut state, MoveLoaded(refreshed, Ok(None))).units(),
+        1
+    );
     assert!(matches!(state.move_inspection, MoveInspection::Empty));
     let _ = sidebar::handle(&mut state, SidebarMessage::ToggleJobs);
     assert!(matches!(state.move_inspection, MoveInspection::Closed));
