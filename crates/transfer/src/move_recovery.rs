@@ -3,7 +3,10 @@ use iris_backends::localfs::{
     move_pin::{windows::hold_recovery_file, RecoveryFileProof},
     stable_id::windows_file_id,
 };
-use iris_jobstore::{repository::JobStoreError, writer_task::JobStore};
+use iris_jobstore::{
+    repository::{JobStoreError, MoveRecovery},
+    writer_task::JobStore,
+};
 
 /// Holds the recorded file and ancestry until dropped. Neither variant says
 /// anything about the other name or authorizes replacing it.
@@ -19,27 +22,27 @@ pub fn locate(store: &JobStore, id: &str) -> Result<Option<HeldLocation>, JobSto
         return Ok(None);
     };
     let (original, retained) = intent.paths()?;
-    let source = windows_file_id(intent.volume, intent.source);
-    let hold = |path: &std::path::Path, parent| {
-        hold_recovery_file(
-            path.parent()?,
-            path.file_name()?.as_ref(),
-            &windows_file_id(intent.volume, parent),
-            &source,
-        )
-        .ok()
-    };
-    let held = hold(&retained, intent.recovery_parent)
+    let held = hold(&intent, &retained, intent.recovery_parent)
         .map(HeldLocation::Retained)
-        .or_else(|| hold(&original, intent.original_parent).map(HeldLocation::Original));
+        .or_else(|| hold(&intent, &original, intent.original_parent).map(HeldLocation::Original));
     if held.is_some() && store.move_recovery(id)?.as_ref() != Some(&intent) {
         return Ok(None);
     }
     Ok(held)
 }
 
+fn hold(intent: &MoveRecovery, path: &std::path::Path, parent: u64) -> Option<RecoveryFileProof> {
+    hold_recovery_file(
+        path.parent()?,
+        path.file_name()?.as_ref(),
+        &windows_file_id(intent.volume, parent),
+        &windows_file_id(intent.volume, intent.source),
+    )
+    .ok()
+}
+
 #[cfg(any(windows, test))]
-fn selected_on_disk(store: &JobStore, selected: &iris_jobstore::repository::MoveRecovery) -> bool {
+fn selected_on_disk(store: &JobStore, selected: &MoveRecovery) -> bool {
     store.is_file_backed()
         && matches!(store.move_recovery(&selected.recovery_id), Ok(Some(row)) if row == *selected)
 }
@@ -55,7 +58,6 @@ pub(crate) mod retention {
         RecoverySibling,
     };
     use iris_core_domain::types::object::StableId;
-    use iris_jobstore::repository::MoveRecovery;
     use std::{
         fs::File,
         path::{Path, PathBuf},
@@ -66,6 +68,22 @@ pub(crate) mod retention {
         Pin,
         Journal,
         Rename,
+    }
+
+    /// Resolve only the selected row, never either file. Keep the conflicting
+    /// file pin through the writer's synchronous compare-and-remove reply.
+    pub(crate) fn acknowledge(store: &JobStore, selected: &MoveRecovery) -> Result<(), Refused> {
+        if !selected_on_disk(store, selected) {
+            return Err(Refused::Journal);
+        }
+        let (original, _) = selected.paths().map_err(|_| Refused::Journal)?;
+        let proof = hold(selected, &original, selected.original_parent).ok_or(Refused::Pin)?;
+        if !proof.has_exact_path(&original).map_err(|_| Refused::Pin)? {
+            return Err(Refused::Pin);
+        }
+        store
+            .remove_move_recovery(selected)
+            .map_err(|_| Refused::Journal)
     }
 
     /// Blocking, explicit restore only. Neither success nor refusal resolves
@@ -241,6 +259,7 @@ pub(crate) mod retention {
             let id = pending.intent.recovery_id.clone();
             pending.record(Some(&store)).unwrap();
             assert!(locate(&store, &id).unwrap().is_none());
+            assert_eq!(acknowledge(&store, &pending.intent), Err(Refused::Pin));
             drop(pending); // interrupted just after acknowledgement
             drop(store);
             let store = JobStore::open(&db).unwrap();
@@ -248,11 +267,25 @@ pub(crate) mod retention {
                 locate(&store, &id).unwrap(),
                 Some(HeldLocation::Original(_))
             ));
+            let selected = store.move_recovery(&id).unwrap().unwrap();
+            let alias = MoveRecovery {
+                original_path: MoveRecovery::locator(&root.join(relative)),
+                ..selected.clone()
+            };
+            assert_eq!(acknowledge(&store, &alias), Err(Refused::Journal));
             let next = pin(root);
             assert_ne!(next.intent.recovery_id, id);
             next.record(Some(&store)).unwrap();
             assert_eq!(next.retain(Some(&store)), Err(Refused::Journal));
             assert_eq!(store.move_recoveries(None, 3).unwrap().len(), 2);
+            acknowledge(&store, &selected).unwrap();
+            drop(store);
+            let store = JobStore::open(&db).unwrap();
+            assert!(store.move_recovery(&id).unwrap().is_none());
+            assert_eq!(store.move_recoveries(None, 3).unwrap().len(), 1);
+            store.insert_move_recovery(&alias).unwrap();
+            assert_eq!(acknowledge(&store, &alias), Err(Refused::Pin));
+            assert!(selected_on_disk(&store, &alias));
             assert_eq!(fs::read(root.join(r"nested\原本")).unwrap(), b"original");
         }
 
@@ -272,6 +305,7 @@ pub(crate) mod retention {
                 name.push(":late");
                 PathBuf::from(name)
             };
+            assert_eq!(acknowledge(&store, &selected), Err(Refused::Pin));
             fs::write(stream(&retained), b"extra").unwrap();
             // Preserve the recovery directory and file IDs under a different
             // original parent at the same spelling.
@@ -286,6 +320,8 @@ pub(crate) mod retention {
 
             fs::write(&original, b"occupied").unwrap();
             assert_eq!(restore(&store, &selected), Err(Refused::Rename));
+            assert_eq!(acknowledge(&store, &selected), Err(Refused::Pin));
+            assert!(selected_on_disk(&store, &selected));
             assert_eq!(fs::read(&original).unwrap(), b"occupied");
             fs::rename(&original, root.join("occupied")).unwrap();
             store.remove_move_recovery(&selected).unwrap();
@@ -294,14 +330,21 @@ pub(crate) mod retention {
             store.insert_move_recovery(&selected).unwrap();
             restore(&store, &selected).unwrap();
             assert!(!retained.try_exists().unwrap());
-            assert_eq!(fs::read(&original).unwrap(), b"original");
-            assert_eq!(fs::read(stream(&original)).unwrap(), b"extra");
             assert!(selected_on_disk(&store, &selected));
             assert!(matches!(
                 locate(&store, &id).unwrap(),
                 Some(HeldLocation::Original(_))
             ));
             assert_eq!(restore(&store, &selected), Err(Refused::Pin));
+            acknowledge(&store, &selected).unwrap();
+            drop(store);
+            assert!(JobStore::open(&db)
+                .unwrap()
+                .move_recovery(&id)
+                .unwrap()
+                .is_none());
+            assert_eq!(fs::read(&original).unwrap(), b"original");
+            assert_eq!(fs::read(stream(&original)).unwrap(), b"extra");
         }
 
         #[test]
@@ -358,7 +401,6 @@ pub(crate) mod retention {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iris_jobstore::repository::MoveRecovery;
 
     #[test]
     fn localfs_pinned_move_recovery_exact_disk_lookup() {

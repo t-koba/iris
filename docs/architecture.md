@@ -399,7 +399,15 @@ selected disk row, the generated recovery ID as the retained leaf, canonical
 physical paths and matching file and directory identities. It reopens only the
 held sibling’s immediate parent for insertion and rechecks the row under both
 holds before a handle-relative no-replace rename, preserving late streams.
-The journal check and rename are not atomic. Even success leaves the record
-for separate explicit acknowledgment. There is no UI, automatic restore,
+Even success leaves the record for separate explicit acknowledgment.
+
+After restore or interruption before retention, acknowledgment pins the recorded
+file under its recorded original parent and checks its exact physical GUID path.
+The pin requests DELETE and shares only read, excluding other cooperating Iris
+retain, restore and acknowledgment pins on that file through the synchronous
+exact-row removal reply. Neither name is deleted. Raw JobStore removal checks
+only the row; callers must establish and hold filesystem proof themselves.
+Database operations are neither atomic with filesystem changes nor a guarantee
+of their ordering across power loss. There is no UI, automatic cleanup or restore,
 private directory provisioning or production LocalFS copy-delete Move;
 retention remains disconnected from transfer verification and disposition.

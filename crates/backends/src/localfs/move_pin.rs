@@ -1032,6 +1032,13 @@ pub mod windows {
         })
     }
 
+    impl RecoveryFileProof {
+        /// Compare the physical GUID path without component normalization.
+        pub fn has_exact_path(&self, expected: &Path) -> io::Result<bool> {
+            Ok(Path::new(&final_path_by_handle(&self._file)?).as_os_str() == expected.as_os_str())
+        }
+    }
+
     /// Keeps both sides pinned across the caller's final journal check.
     pub struct RecoveryRestore {
         proof: RecoveryFileProof,
@@ -1068,7 +1075,7 @@ pub mod windows {
             let path = PathBuf::from(final_path_by_handle(parent)?);
             let leaf = original.file_name().ok_or_else(invalid)?;
             let target = crate::common::WindowsRenameTarget::new(leaf)?;
-            if Path::new(&final_path_by_handle(&proof._file)?).as_os_str() != retained.as_os_str()
+            if !proof.has_exact_path(retained)?
                 || sibling.parent().map(Path::as_os_str) != Some(path.as_os_str())
                 || path.join(leaf).as_os_str() != original.as_os_str()
                 || stable_id_string(parent)? != original_parent.0
