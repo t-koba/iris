@@ -948,6 +948,23 @@ pub mod windows {
         Recovery(&'a StableId),
     }
 
+    fn rename_directory(path: &Path, expected: &StableId) -> io::Result<File> {
+        use windows_sys::Win32::Storage::FileSystem::FILE_ADD_FILE;
+        let directory = hold_directory(path, GENERIC_READ | FILE_ADD_FILE)?;
+        require_plain_directory(&directory)?;
+        require_ntfs_volume(&directory)?;
+        if stable_id_string(&directory)? != expected.0
+            || Path::new(&final_path_by_handle(&directory)?).as_os_str() != path.as_os_str()
+        {
+            return Err(io::Error::other("rename directory changed"));
+        }
+        Ok(directory)
+    }
+
+    fn recovery_name(value: u128) -> String {
+        format!("iris-{value:032x}")
+    }
+
     /// Existing recovery directory next to the pinned source. Never create or
     /// remove it by path. Its parent must remain pinned by the caller.
     pub struct RecoverySibling {
@@ -960,23 +977,15 @@ pub mod windows {
         pub fn hold(parent: &File, leaf: &Path, expected: &StableId) -> io::Result<Self> {
             use crate::common::WindowsRenameTarget;
             use ring::rand::{SecureRandom, SystemRandom};
-            use windows_sys::Win32::Storage::FileSystem::FILE_ADD_FILE;
 
             WindowsRenameTarget::new(leaf.as_os_str())?;
             let path = Path::new(&final_path_by_handle(parent)?).join(leaf);
-            let directory = hold_directory(&path, GENERIC_READ | FILE_ADD_FILE)?;
-            require_plain_directory(&directory)?;
-            require_ntfs_volume(&directory)?;
-            if stable_id_string(&directory)? != expected.0
-                || Path::new(&final_path_by_handle(&directory)?) != path
-            {
-                return Err(io::Error::other("recovery directory changed"));
-            }
+            let directory = rename_directory(&path, expected)?;
             let mut bytes = [0; 16];
             SystemRandom::new()
                 .fill(&mut bytes)
                 .map_err(|_| io::Error::other("randomness unavailable"))?;
-            let name = format!("iris-{:032x}", u128::from_le_bytes(bytes));
+            let name = recovery_name(u128::from_le_bytes(bytes));
             let target = WindowsRenameTarget::new(name.as_ref())?;
             Ok(Self {
                 directory,
@@ -1021,6 +1030,63 @@ pub mod windows {
             _chain: chain,
             _ancestors: ancestors,
         })
+    }
+
+    /// Keeps both sides pinned across the caller's final journal check.
+    pub struct RecoveryRestore {
+        proof: RecoveryFileProof,
+        directory: File,
+        target: crate::common::WindowsRenameTarget,
+    }
+
+    impl RecoveryRestore {
+        pub fn hold(
+            retained: &Path,
+            recovery_id: &str,
+            recovery_parent: &StableId,
+            source: &StableId,
+            original: &Path,
+            original_parent: &StableId,
+        ) -> io::Result<Self> {
+            let invalid = || io::Error::other("invalid recovery location");
+            let value = recovery_id
+                .strip_prefix("iris-")
+                .and_then(|hex| u128::from_str_radix(hex, 16).ok())
+                .ok_or_else(invalid)?;
+            let sibling = retained.parent().ok_or_else(invalid)?;
+            if recovery_name(value) != recovery_id
+                || sibling.join(recovery_id).as_os_str() != retained.as_os_str()
+            {
+                return Err(invalid());
+            }
+            let proof =
+                hold_recovery_file(sibling, Path::new(recovery_id), recovery_parent, source)
+                    .map_err(|_| invalid())?;
+            // The sibling is the pin root. Its immediate physical parent is
+            // the last retained ancestor, not a caller-selected directory.
+            let parent = proof._ancestors.last().ok_or_else(invalid)?;
+            let path = PathBuf::from(final_path_by_handle(parent)?);
+            let leaf = original.file_name().ok_or_else(invalid)?;
+            let target = crate::common::WindowsRenameTarget::new(leaf)?;
+            if Path::new(&final_path_by_handle(&proof._file)?).as_os_str() != retained.as_os_str()
+                || sibling.parent().map(Path::as_os_str) != Some(path.as_os_str())
+                || path.join(leaf).as_os_str() != original.as_os_str()
+                || stable_id_string(parent)? != original_parent.0
+            {
+                return Err(invalid());
+            }
+            let directory = rename_directory(&path, original_parent)?;
+            Ok(Self {
+                proof,
+                directory,
+                target,
+            })
+        }
+
+        pub fn rename_no_replace(self) -> io::Result<()> {
+            self.target
+                .rename_no_replace(self.proof._file.as_handle(), self.directory.as_handle())
+        }
     }
 
     /// Retained-ancestry NTFS regular-file pin with pin-time identity capture.

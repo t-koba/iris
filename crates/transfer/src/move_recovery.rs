@@ -1,4 +1,4 @@
-//! Journaled local move retention prototype and restart inspection.
+//! Journaled local move retention prototype and explicit recovery.
 use iris_backends::localfs::{
     move_pin::{windows::hold_recovery_file, RecoveryFileProof},
     stable_id::windows_file_id,
@@ -38,6 +38,12 @@ pub fn locate(store: &JobStore, id: &str) -> Result<Option<HeldLocation>, JobSto
     Ok(held)
 }
 
+#[cfg(any(windows, test))]
+fn selected_on_disk(store: &JobStore, selected: &iris_jobstore::repository::MoveRecovery) -> bool {
+    store.is_file_backed()
+        && matches!(store.move_recovery(&selected.recovery_id), Ok(Some(row)) if row == *selected)
+}
+
 // Not wired into method selection or disposition. No path mutation fallback
 // exists on other platforms.
 #[cfg(windows)]
@@ -45,7 +51,8 @@ pub fn locate(store: &JobStore, id: &str) -> Result<Option<HeldLocation>, JobSto
 pub(crate) mod retention {
     use super::*;
     use iris_backends::localfs::move_pin::windows::{
-        final_path_by_handle, pin_ntfs_regular_file, stable_id_string, RecoverySibling,
+        final_path_by_handle, pin_ntfs_regular_file, stable_id_string, RecoveryRestore,
+        RecoverySibling,
     };
     use iris_core_domain::types::object::StableId;
     use iris_jobstore::repository::MoveRecovery;
@@ -59,6 +66,29 @@ pub(crate) mod retention {
         Pin,
         Journal,
         Rename,
+    }
+
+    /// Blocking, explicit restore only. Neither success nor refusal resolves
+    /// the record. The last journal observation is not a lock on the row.
+    pub(crate) fn restore(store: &JobStore, selected: &MoveRecovery) -> Result<(), Refused> {
+        if !selected_on_disk(store, selected) {
+            return Err(Refused::Journal);
+        }
+        let (original, retained) = selected.paths().map_err(|_| Refused::Journal)?;
+        let id = |index| windows_file_id(selected.volume, index);
+        let held = RecoveryRestore::hold(
+            &retained,
+            &selected.recovery_id,
+            &id(selected.recovery_parent),
+            &id(selected.source),
+            &original,
+            &id(selected.original_parent),
+        )
+        .map_err(|_| Refused::Pin)?;
+        if !selected_on_disk(store, selected) {
+            return Err(Refused::Journal);
+        }
+        held.rename_no_replace().map_err(|_| Refused::Rename)
     }
 
     // No clone, external release or cleanup: dropping at any point closes
@@ -227,6 +257,54 @@ pub(crate) mod retention {
         }
 
         #[test]
+        fn localfs_pinned_move_restore_after_restart() {
+            let temp = setup();
+            let root = temp.path();
+            let db = root.join("jobs.sqlite");
+            let id = pin(root)
+                .retain(Some(&JobStore::open(&db).unwrap()))
+                .unwrap();
+            let store = JobStore::open(&db).unwrap();
+            let selected = store.move_recovery(&id).unwrap().unwrap();
+            let (original, retained) = selected.paths().unwrap();
+            let stream = |path: &Path| {
+                let mut name = path.as_os_str().to_owned();
+                name.push(":late");
+                PathBuf::from(name)
+            };
+            fs::write(stream(&retained), b"extra").unwrap();
+            // Preserve the recovery directory and file IDs under a different
+            // original parent at the same spelling.
+            fs::rename(root.join("nested"), root.join("old")).unwrap();
+            fs::create_dir(root.join("nested")).unwrap();
+            fs::rename(root.join(r"old\saved"), root.join(r"nested\saved")).unwrap();
+            assert_eq!(restore(&store, &selected), Err(Refused::Pin));
+            assert!(!original.try_exists().unwrap());
+            fs::rename(root.join(r"nested\saved"), root.join(r"old\saved")).unwrap();
+            fs::rename(root.join("nested"), root.join("other")).unwrap();
+            fs::rename(root.join("old"), root.join("nested")).unwrap();
+
+            fs::write(&original, b"occupied").unwrap();
+            assert_eq!(restore(&store, &selected), Err(Refused::Rename));
+            assert_eq!(fs::read(&original).unwrap(), b"occupied");
+            fs::rename(&original, root.join("occupied")).unwrap();
+            store.remove_move_recovery(&selected).unwrap();
+            assert_eq!(restore(&store, &selected), Err(Refused::Journal));
+            assert_eq!(fs::read(&retained).unwrap(), b"original");
+            store.insert_move_recovery(&selected).unwrap();
+            restore(&store, &selected).unwrap();
+            assert!(!retained.try_exists().unwrap());
+            assert_eq!(fs::read(&original).unwrap(), b"original");
+            assert_eq!(fs::read(stream(&original)).unwrap(), b"extra");
+            assert!(selected_on_disk(&store, &selected));
+            assert!(matches!(
+                locate(&store, &id).unwrap(),
+                Some(HeldLocation::Original(_))
+            ));
+            assert_eq!(restore(&store, &selected), Err(Refused::Pin));
+        }
+
+        #[test]
         fn localfs_pinned_move_retention_collision_and_restart() {
             let temp = setup();
             let root = temp.path();
@@ -304,6 +382,13 @@ mod tests {
         assert!(store.move_recovery("a").unwrap().is_none());
         assert!(locate(&store, "a").unwrap().is_none());
         assert!(locate(&store, "ab").unwrap().is_none());
-        assert!(store.move_recovery("ab").unwrap() == Some(intent));
+        assert!(selected_on_disk(&store, &intent));
+        let memory = JobStore::open_in_memory().unwrap();
+        assert!(!selected_on_disk(&memory, &intent));
+        let stale = MoveRecovery {
+            original_path: MoveRecovery::locator(&root.join("other")),
+            ..intent
+        };
+        assert!(!selected_on_disk(&store, &stale));
     }
 }

@@ -394,6 +394,12 @@ file. With both handles and the physical ancestry held, it waits for a durable
 file-backed JobStore insert before renaming by handle without replacement.
 Errors and cancellation never trigger cleanup. After restart, `locate` checks
 both recorded identities (parent and file) at a candidate name; no proof does
-not mean absence. This is not production Move: the prototype neither provisions
-a private recovery directory nor resolves outstanding intents, and does not
-connect retention to transfer verification or disposition.
+not mean absence. Lookup is read-only. Explicit restore requires the exact
+selected disk row, the generated recovery ID as the retained leaf, canonical
+physical paths and matching file and directory identities. It reopens only the
+held sibling’s immediate parent for insertion and rechecks the row under both
+holds before a handle-relative no-replace rename, preserving late streams.
+The journal check and rename are not atomic. Even success leaves the record
+for separate explicit acknowledgment. There is no UI, automatic restore,
+private directory provisioning or production LocalFS copy-delete Move;
+retention remains disconnected from transfer verification and disposition.
