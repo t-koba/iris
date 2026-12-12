@@ -326,6 +326,15 @@ pub fn rename_no_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 use std::os::windows::io::BorrowedHandle;
 
+#[cfg(any(windows, test))]
+fn is_nt_component(name: &std::ffi::OsStr) -> bool {
+    let bytes = name.as_encoded_bytes();
+    !matches!(bytes, b"" | b"." | b"..")
+        && !bytes
+            .iter()
+            .any(|byte| matches!(byte, 0 | b'/' | b':' | b'\\'))
+}
+
 /// A single NT filename, never a path or alternate stream selector.
 #[cfg(windows)]
 pub(crate) struct WindowsRenameTarget(Vec<u16>);
@@ -334,20 +343,13 @@ pub(crate) struct WindowsRenameTarget(Vec<u16>);
 impl WindowsRenameTarget {
     pub(crate) fn new(name: &std::ffi::OsStr) -> std::io::Result<Self> {
         use std::os::windows::ffi::OsStrExt;
-        let wide: Vec<_> = name.encode_wide().collect();
-        if wide.is_empty()
-            || name == "."
-            || name == ".."
-            || name
-                .as_encoded_bytes()
-                .iter()
-                .any(|byte| matches!(byte, 0 | b'/' | b':' | b'\\'))
-        {
+        if !is_nt_component(name) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "destination file name is not renameable",
             ));
         }
+        let wide: Vec<_> = name.encode_wide().collect();
         if wide.len() > u32::MAX as usize / 2 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -473,17 +475,15 @@ pub(crate) fn finalize_staged_absent(
 /// One literal leaf fitting the UNICODE_STRING byte count. No traversal or streams.
 #[cfg(any(windows, test))]
 fn nt_relative_name(name: &str) -> std::io::Result<Vec<u16>> {
-    if name.is_empty()
-        || matches!(name, "." | "..")
-        || name.contains(['\0', '/', '\\', ':'])
-        || name.encode_utf16().count() > u16::MAX as usize / 2
-    {
+    const MAX_UNITS: usize = u16::MAX as usize / 2;
+    let wide: Vec<_> = name.encode_utf16().take(MAX_UNITS + 1).collect();
+    if wide.len() > MAX_UNITS || !is_nt_component(name.as_ref()) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "invalid relative name",
         ));
     }
-    Ok(name.encode_utf16().collect())
+    Ok(wide)
 }
 
 #[cfg(windows)]
