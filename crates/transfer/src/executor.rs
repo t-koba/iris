@@ -3402,7 +3402,8 @@ mod tests {
         let source_root = tempdir().expect("create source tempdir");
         let destination_root = tempdir().expect("create destination tempdir");
         let payload = b"pinned windows move bytes";
-        fs::write(source_root.path().join("source.bin"), payload)
+        let source = source_root.path().join("source.bin");
+        fs::write(&source, payload)
             .await
             .expect("write synthetic source");
         let src_id = BackendId("local-pin-src".to_string());
@@ -3432,16 +3433,36 @@ mod tests {
             display_path: "moved.bin".to_string(),
         };
         let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
-        let result = move_via_copy_with_verify_and_control(
-            &src_backend,
-            &src,
-            &dst_backend,
-            &dst,
-            &tx,
-            MoveCopyOptions::default(),
-        )
-        .await
-        .expect("pinned LocalFS move must succeed");
+        let try_move = || {
+            move_via_copy_with_verify_and_control(
+                &src_backend,
+                &src,
+                &dst_backend,
+                &dst,
+                &tx,
+                MoveCopyOptions::default(),
+            )
+        };
+
+        let alias = source_root.path().join("alias.bin");
+        fs::hard_link(&source, &alias).await.unwrap();
+        let error = try_move().await.expect_err("must refuse a second link");
+        let BackendError::Internal(inner) = error else {
+            panic!("unexpected pin error: {error:?}");
+        };
+        let io = inner.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(io.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(io.to_string(), "refusing a file with 2 links");
+        for path in [&source, &alias] {
+            assert_eq!(fs::read(path).await.unwrap(), payload);
+        }
+        let mut entries = fs::read_dir(destination_root.path()).await.unwrap();
+        assert!(entries.next_entry().await.unwrap().is_none());
+        assert_eq!(src_backend.delete_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(src_backend.release_calls.load(Ordering::Relaxed), 0);
+
+        fs::remove_file(&alias).await.unwrap();
+        let result = try_move().await.expect("pinned LocalFS move must succeed");
         assert!(result.removed_pinned_source);
         assert_eq!(result.bytes_transferred, payload.len() as u64);
         assert_eq!(
@@ -3450,7 +3471,7 @@ mod tests {
                 .unwrap(),
             payload
         );
-        assert!(!source_root.path().join("source.bin").exists());
+        assert!(!source.exists());
         assert_eq!(src_backend.delete_calls.load(Ordering::Relaxed), 1);
         assert_eq!(src_backend.release_calls.load(Ordering::Relaxed), 1);
     }
