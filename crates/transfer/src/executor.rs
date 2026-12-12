@@ -342,8 +342,6 @@ impl RetainedMoveProposal {
                 operation: "retention preflight",
             })?
         };
-        let cleanup = retention.clone();
-        let cleanup_object = self.pinned.clone();
         let (dst_backend, dst) = self.reservation.relay_target();
         let result = move_via_copy_with_verify_and_control(
             &*self.source,
@@ -359,15 +357,9 @@ impl RetainedMoveProposal {
             },
         )
         .await;
-        if result.is_err() {
-            // The sibling this attempt created has no durable owner unless a
-            // recovery row was recorded; discard it only when it is still the
-            // exact, empty directory (see MoveRetention::discard_if_empty).
-            let _ = tokio::task::spawn_blocking(move || {
-                cleanup.discard_if_empty(&cleanup_object);
-            })
-            .await;
-        }
+        // On definite failure the relay itself discards the exact empty
+        // sibling this attempt created, before releasing the source pin
+        // (see execute_copy_delete_move).
         result
     }
 }
@@ -931,6 +923,10 @@ async fn execute_copy_delete_move(
     } else {
         None
     };
+    #[cfg(windows)]
+    let retention_cleanup = retention.clone().map(|config| (config, src.clone()));
+    #[cfg(windows)]
+    let retention_prepared = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let result: Result<TransferResult, BackendError> = async {
         let source = pinned.as_ref().unwrap_or(src);
         #[cfg(windows)]
@@ -952,6 +948,10 @@ async fn execute_copy_delete_move(
         } else {
             None
         };
+        #[cfg(windows)]
+        if reservation.is_some() {
+            retention_prepared.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Some(control) = control {
             control.check_cancelled()?;
         }
@@ -1106,6 +1106,17 @@ async fn execute_copy_delete_move(
     }
     .await;
 
+    #[cfg(windows)]
+    if result.is_err() && retention_prepared.load(std::sync::atomic::Ordering::Relaxed) {
+        if let Some((config, object)) = &retention_cleanup {
+            let config = config.clone();
+            let object = object.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                config.discard_if_empty(&object);
+            })
+            .await;
+        }
+    }
     let release = if let Some(source_pin) = pinned.as_ref() {
         src_backend.release_move_source_pin(source_pin).await
     } else {
@@ -4109,7 +4120,7 @@ mod tests {
         }
         assert_eq!(src_backend.delete_calls.load(Ordering::Relaxed), 0);
         if case != Restore {
-            for leaf in ["source.bin", "saved"] {
+            for leaf in ["source.bin"] {
                 let path = source_root.path().join(leaf);
                 let probe = source_root.path().join("release-probe");
                 std::fs::rename(&path, &probe)
@@ -4158,10 +4169,16 @@ mod tests {
             Conflict => assert!(matches!(result, Err(BackendError::Conflict { .. }))),
         }
         assert!(store.move_recoveries(None, 1).unwrap().is_empty());
-        assert!(std::fs::read_dir(source_root.path().join("saved"))
-            .unwrap()
-            .next()
-            .is_none());
+        if case == Restore {
+            assert!(std::fs::read_dir(source_root.path().join("saved"))
+                .unwrap()
+                .next()
+                .is_none());
+        } else {
+            // Definite failure before any durable record: the relay removed
+            // the exact empty sibling it created, before releasing the pin.
+            assert!(!source_root.path().join("saved").try_exists().unwrap());
+        }
         assert_eq!(fs::read(&source).await.unwrap(), payload);
         assert_eq!(fs::read(&destination).await.unwrap(), expected);
         let mut entries = fs::read_dir(&parent).await.unwrap();
