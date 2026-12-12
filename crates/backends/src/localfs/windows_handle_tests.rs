@@ -891,7 +891,13 @@ fn production_pin_renames_verified_file_without_replacing_either_name() {
     assert_eq!(fs::read(&destination).unwrap(), b"occupied");
     fs::remove_file(&destination).unwrap();
 
-    let late = fs::write(root.join("source:extra"), b"late");
+    // Joining "x:extra" would discard the directory as X: is a drive prefix.
+    let stream = |file: &Path| {
+        let mut path = file.as_os_str().to_owned();
+        path.push(":extra");
+        path
+    };
+    let late = fs::write(stream(&source), b"late");
     rename(&target_handle, &destination).unwrap();
     assert!(!source.try_exists().unwrap());
     assert_eq!(get_stable_id(&destination).unwrap(), expected);
@@ -904,7 +910,7 @@ fn production_pin_renames_verified_file_without_replacing_either_name() {
     assert_eq!(fs::read(&source).unwrap(), b"replacement");
     assert_eq!(fs::read(&destination).unwrap(), verified);
     match late {
-        Ok(()) => assert_eq!(fs::read(target.join("x:extra")).unwrap(), b"late"),
+        Ok(()) => assert_eq!(fs::read(stream(&destination)).unwrap(), b"late"),
         Err(error) => assert_mutation_denied("create named stream", error),
     }
 }
