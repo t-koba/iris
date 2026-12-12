@@ -983,8 +983,14 @@ mod tests {
             .unwrap();
         let load = || store.load_job(&job.id);
         assert_eq!(load().unwrap().unwrap().description, job.description);
+        let held = JobStoreRepository::open_reader(&db).unwrap();
         tx.commit().unwrap();
+        assert_eq!(
+            held.load_job(&job.id).unwrap().unwrap().description,
+            job.description
+        );
         assert_eq!(load().unwrap().unwrap().description, "changed");
+        drop(held);
 
         writer.pragma_update(None, "user_version", 0).unwrap();
         assert!(load().is_err());
