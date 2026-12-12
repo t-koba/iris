@@ -19,11 +19,10 @@ deliberately explicit rather than inferential:
 - The Iris executable's FFmpeg imports are recorded as a separate review
   component because the dynamic link itself is part of the shipped runtime.
 - On macOS, pinned static liblzma is an additional allowed 0BSD `static`
-  component. FFmpeg's macOS exported-symbols list hides liblzma symbols, so
-  `nm -gU` cannot prove containment. The evidence is build provenance: the
-  reviewed pin's source hash and the static archive hash from the verified
-  staged `liblzma-build.json`/manifest, bound to the exact bytes of every
-  staged libav*/libsw* dylib. The runtime report's `static_libraries` must
+  component only for dylibs whose Apple ld object table includes members
+  of the pinned archive. The producer checks the complete `liblzma-build.json`
+  link inventory against the manifest, signed Mach-O UUIDs and FFmpeg pin.
+  The runtime report's `static_libraries` (hash only for non-containing dylibs) must
   cover that complete set and agree with the staged bytes and manifests; a
   truncated or mismatched report, a dynamic liblzma dependency, or a stage
   without a verified static liblzma component is refused. Mapping rules never

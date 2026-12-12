@@ -32,9 +32,9 @@ from release_evidence import validate_closure  # noqa: E402
 
 STATIC_DYLIB = "Iris.app/Contents/Frameworks/libavcodec.62.dylib"
 FFMPEG_DOCS = "Iris.app/Contents/Resources/ffmpeg/"
-MACOS_NATIVE = ("Iris.app/Contents/MacOS/Iris",
-                "Iris.app/Contents/Frameworks/libavcodec.62.dylib",
-                "Iris.app/Contents/Frameworks/libswresample.4.dylib")
+MACOS_NATIVE = ("Iris.app/Contents/MacOS/Iris", *(
+    producer.FRAMEWORKS + f"lib{name}.62.dylib" for name in
+    json.loads((ROOT / "packaging/linux/ffmpeg.json").read_text())["libraries"]))
 LINUX_NATIVE = ("Iris.AppDir/usr/bin/Iris",
                 "Iris.AppDir/usr/lib/iris/libavcodec.so.62",
                 "Iris.AppDir/usr/lib/iris/libavformat.so.61",
@@ -85,6 +85,10 @@ def lzma_pin(stage):
     return pin
 
 
+def uuid(name):
+    return f"12345678-1111-2222-3333-{MACOS_NATIVE.index(producer.FRAMEWORKS + name):012}"
+
+
 def write_macos_static_evidence(stage):
     """Synthetic build provenance bound to this offline stage's exact bytes."""
     pin = lzma_pin(stage)
@@ -94,15 +98,18 @@ def write_macos_static_evidence(stage):
                                    signing_fingerprint=pin["fingerprint"]),
                     license_metadata_sha256=producer.sha256(docs_dir / "xz-COPYING.0BSD"),
                     static_archive_sha256="ab" * 32, cmake="cmake version test synthetic")
+    libraries = {Path(name).name: producer.sha256(stage / name)
+                 for name in MACOS_NATIVE if "/Frameworks/" in name and name.endswith(".dylib")}
+    static = Path(STATIC_DYLIB).name
+    evidence["links"] = {name: dict(uuid=uuid(name), sha256=sha, map_sha256="cd" * 32,
+                                    members=["xz.o"] if name == static else [])
+                         for name, sha in libraries.items()}
     (docs_dir / "liblzma-build.json").write_text(json.dumps(evidence, indent=2) + "\n",
                                                   encoding="utf-8")
     digests_by_name = {path.name: producer.sha256(path) for path in docs_dir.iterdir()}
-    libraries = {Path(name).name: producer.sha256(stage / name)
-                 for name in MACOS_NATIVE if "/Frameworks/" in name and name.endswith(".dylib")}
-    runtime = dict(liblzma=evidence,
-                   static_libraries={name: dict(sha256=sha, source_sha256=pin["sha256"],
-                                                static_archive_sha256=evidence["static_archive_sha256"])
-                                     for name, sha in libraries.items()})
+    entries = {name: dict(sha256=sha) for name, sha in libraries.items()}
+    entries[static].update(source_sha256=pin["sha256"], static_archive_sha256=evidence["static_archive_sha256"])
+    runtime = dict(liblzma=evidence, build_libraries=libraries, static_libraries=entries)
     (stage / producer.RUNTIME_REPORT).write_text(json.dumps(runtime, indent=2) + "\n",
                                                  encoding="utf-8")
     build_manifest = dict(liblzma=evidence, documents=digests_by_name,
@@ -182,6 +189,7 @@ def offline_scan(stage):
         return lzma_pin(stage) if stage.name == "macos" else original_pin(mapping)
 
     with patch.object(producer, "external_dependencies", return_value={}), \
+            patch.object(producer, "run_tool", side_effect=lambda args: "uuid " + uuid(Path(args[-1]).name)), \
             patch.object(producer, "lzma_pin", side_effect=local_pin):
         yield
 
@@ -216,7 +224,7 @@ class PosixNativeEvidence(TestCase):
         static = [row for row in components if row["mode"] == "static"]
         if platform == "macos":
             self.assertEqual({Path(row["artifact"]["path"]) for row in static},
-                             {stage / name for name in MACOS_NATIVE if "/Frameworks/" in name})
+                             {stage / STATIC_DYLIB})
             for row in static:
                 self.assertEqual(row["license"]["id"], "0BSD")
                 self.assertEqual(row["license"]["disposition"], "allowed")
@@ -289,6 +297,10 @@ class PosixNativeEvidence(TestCase):
             refuse(lambda: runtime_path.write_text(json.dumps(dict(
                 liblzma=baseline_runtime["liblzma"], static_libraries={})), encoding="utf-8"),
                 "runtime lacks verified static library evidence")
+            negative = Path(MACOS_NATIVE[-1]).name
+            refuse(edit_report("source_sha256", baseline_runtime["liblzma"]["source"]["sha256"], negative),
+                   "invalid runtime static library evidence")
+            refuse(edit_report("sha256", "cd" * 32, negative), "static liblzma bytes differ")
             refuse(edit_report("sha256", "cd" * 32),
                    "static liblzma bytes differ from the staged dylib")
             refuse(edit_report("source_sha256", "ee" * 64),
@@ -322,8 +334,7 @@ class PosixNativeEvidence(TestCase):
             dynamic = root / "liblzma.5.dylib"
             dynamic.write_bytes(b"\xfe\xed\xfa\xcf synthetic dynamic liblzma")
             errors = io.StringIO()
-            original_pin = producer.lzma_pin
-            with patch.object(producer, "lzma_pin", side_effect=lambda mapping: lzma_pin(stage)), \
+            with offline_scan(stage), \
                     patch.object(producer, "external_dependencies",
                                  return_value={dynamic: producer.binding(dynamic)}), \
                     redirect_stderr(errors):

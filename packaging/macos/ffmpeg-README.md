@@ -26,14 +26,17 @@ and hash-bound by `manifest.json`.
 verified signing identity, configure policy, generated decoder inventory, build
 tools, source hashes and pre/post-signing dylib hashes. `liblzma-build.json`
 records the XZ source pin, signature identity, source-license digests, CMake
-flags/version and static archive hash. `config.h`, `config_components.h` and
+flags/version and static archive hash. Its `links` inventory records each
+Apple ld map digest, linked archive members (empty for non-containing outputs),
+Mach-O UUID and installed hash. The build checks the map target, archive
+path and member names against the pinned build and tracks the same UUID
+through install/strip and signing. Raw maps stay in build scratch.
+`config.h`, `config_components.h` and
 `config.mak` retain generated configuration, with private build paths redacted.
 `Contents/Resources/ffmpeg-runtime.json` records actual libav*/libsw* version,
 configuration, license-function result and signed-library hash, the
-`static_libraries` map binding every staged dylib's exact sha256 to the reviewed
-liblzma source hash and static archive hash from the verified staged
-`liblzma-build.json`/manifest (macOS exported-symbols lists hide liblzma
-symbols, so symbol inspection cannot prove containment), the complete Mach-O
+`static_libraries` map of all signed dylib hashes (adding liblzma source and
+archive hashes only where the linker recorded members), the complete Mach-O
 closure, and mandatory
 default-feature preview-corpus results.
 The outer app signature is applied afterwards; this inventory does not claim

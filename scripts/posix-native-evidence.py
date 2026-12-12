@@ -22,6 +22,7 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+from macos_link_maps import containing_libraries, macho_uuid
 from release_evidence import (MODES, OBLIGATIONS, ffmpeg_component,
                               load_json, require, validate_closure)
 
@@ -353,16 +354,7 @@ def lzma_pin(mapping):
 
 
 def static_lzma_runtime(mapping, stage, staged):
-    """Bind the reviewed static liblzma build to every staged FFmpeg dylib.
-
-    FFmpeg's macOS exported-symbols list hides liblzma symbols, so symbol
-    inspection cannot prove containment. The evidence is build provenance: the
-    reviewed pin's source hash and the verified staged liblzma-build.json's
-    static archive hash, bound to the exact bytes of every staged FFmpeg dylib.
-    The report must cover the complete staged dylib set; report keys never
-    decide coverage. A dynamic liblzma dependency is refused by the native
-    dependency closure.
-    """
+    """Verify the complete signed inventory; return only archive-containing outputs."""
     pin = lzma_pin(mapping)
     runtime = read_json(stage / RUNTIME_REPORT)
     build_manifest = read_json(stage / BUILD_MANIFEST)
@@ -401,21 +393,29 @@ def static_lzma_runtime(mapping, stage, staged):
              and FFMPEG_DYLIB.fullmatch(name[len(FRAMEWORKS):]) is not None}
     require(names and set(libraries) == names == set(staged_libraries) == set(build_libraries),
             "static liblzma report omits a staged FFmpeg dylib")
-    verified = {}
+    expected = read_json(ROOT / mapping["pins"]["ffmpeg"])["libraries"]
+    require(sorted(ffmpeg_component(name) or "" for name in names) == sorted(expected)
+            and runtime.get("build_libraries") == build_libraries, "incomplete FFmpeg build inventory")
+    containing = containing_libraries(evidence, build_libraries)
     for name in sorted(names):
         path = FRAMEWORKS + name
         entry = libraries[name]
-        require(isinstance(entry, dict)
-                and set(entry) == {"sha256", "static_archive_sha256", "source_sha256"},
+        fields = {"sha256"}
+        if name in containing:
+            fields.update(("static_archive_sha256", "source_sha256"))
+        require(isinstance(entry, dict) and set(entry) == fields,
                 "invalid runtime static library evidence: " + name)
         require(entry["sha256"] == staged[path]["sha256"] == staged_libraries[name],
                 "static liblzma bytes differ from the staged dylib: " + name)
+        loads = run_tool(["otool", "-l", str(stage / path)])
+        require(macho_uuid(loads) == evidence["links"][name]["uuid"], "staged link UUID mismatch")
+        if name not in containing:
+            continue
         require(entry["source_sha256"] == pin["sha256"] == evidence["source"]["sha256"],
                 "unreviewed static liblzma source hash: " + name)
         require(entry["static_archive_sha256"] == evidence["static_archive_sha256"],
                 "unreviewed static liblzma archive hash: " + name)
-        verified[name] = entry["sha256"]
-    return verified
+    return {FRAMEWORKS + name for name in containing}
 
 
 def build(args):
@@ -441,10 +441,8 @@ def build(args):
     primary = reference(mapping["evidence_files"][0],
                         staged[mapping["evidence_files"][0]]["sha256"])
     rules = [(compile_rule(rule["path"]), rule) for rule in mapping["staged_rules"]]
-    static_rules = any("static_component" in rule for _, rule in rules)
-    verified_static = static_lzma_runtime(mapping, stage, staged) if args.platform == "macos" and static_rules else None
+    verified_static = static_lzma_runtime(mapping, stage, staged) if args.platform == "macos" else set()
     components, staged_components = [], {}
-    static_count = 0
     for name, row in staged.items():
         matches = [rule for pattern, rule in rules if pattern.fullmatch(name)]
         require(len(matches) == 1, "unmapped staged file: " + name)
@@ -470,16 +468,11 @@ def build(args):
                 obligations=obligations))
             staged_components.setdefault(name, []).append((cid, spec["mode"]))
             if "static_component" in rule:
-                require(verified_static is not None,
+                require(args.platform == "macos",
                         "static native component requires staged macOS runtime evidence")
-                # The reviewed rule plus this staged file's verified hash bind
-                # the static component. The report must still have a complete,
-                # byte-matching entry: its key set decides no coverage.
-                basename = Path(name).name
-                require(basename in verified_static,
-                        "static liblzma report omits a staged dylib: " + name)
-                require(verified_static[basename] == row["sha256"],
-                        "static liblzma bytes differ from the staged dylib: " + name)
+                if name not in verified_static:
+                    continue
+                verified_static.remove(name)
                 static_cid, static_spec = component_template(
                     rule["static_component"], mapping["components"], pins,
                     mapping["evidence_files"], name, mode="static")
@@ -496,9 +489,7 @@ def build(args):
                     obligations={key: dict(status="provided", evidence=static_refs)
                                  for key in OBLIGATIONS}))
                 staged_components[name].append((static_cid, "static"))
-                static_count += 1
-    if static_rules:
-        require(static_count > 0, "no static liblzma component bound to staged bytes")
+    require(not verified_static, "incomplete static liblzma component coverage")
     require(len({row["id"] for row in components}) == len(components),
             "duplicate reviewed native component id")
 

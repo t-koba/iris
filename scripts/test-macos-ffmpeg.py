@@ -20,6 +20,17 @@ m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 
 
+def uuid(path):
+    name = path.name.split('.')[0][3:]
+    return f'12345678-1111-2222-3333-{m.POLICY["libraries"].index(name):012}'
+
+
+def links(paths):
+    return {path.name: dict(uuid=uuid(path), sha256='11' * 32, map_sha256='cc' * 32,
+                            members=['xz.o'] if name == 'avcodec' else [])
+            for name, path in paths.items()}
+
+
 class CandidateContracts(unittest.TestCase):
     def test_pinned_download_retries_are_configurable_and_bounded(self):
         def successful_download(*args, **kwargs):
@@ -301,6 +312,39 @@ class CandidateContracts(unittest.TestCase):
                 self.assertEqual(evidence['static_archive_sha256'], m.digest(prefix / 'lib/liblzma.a'))
                 self.assertEqual(evidence['cmake'], 'cmake version test')
 
+    def test_link_map_checks_archive_target_members_and_strip_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            target = root / 'libavcodec/libavcodec.62.dylib'
+            target.parent.mkdir()
+            target.touch()
+            installed = root / 'libavcodec.62.1.2.dylib'
+            installed.write_bytes(b'stripped')
+            archive = root / 'liblzma.a'
+            archive.write_bytes(b'archive')
+            (root / 'liblzma-build.json').write_text(json.dumps(dict(static_archive_sha256=m.digest(archive))))
+            link_map = target.with_suffix('.dylib.map')
+            text = (f'# Path: {target}\n# Arch: arm64\n# Object files:\n[  0] linker synthesized\n'
+                    f'[  1] libavcodec/a.o\n[  2] {archive}(xz.c.o)\n# Sections:\n')
+
+            def collect(ids=None):
+                with patch.object(m, 'run', return_value='xz.c.o'), \
+                        patch.object(m, 'link_uuid', side_effect=ids or uuid):
+                    return m.collect_links(root, {'avcodec': installed}, archive, root, 'arm64')
+
+            with self.assertRaisesRegex(ValueError, 'missing FFmpeg link'):
+                collect()
+            for old, new in ((str(target), target.name), ('# Sections:', ''), ('[  2]', '[  3]'),
+                             (str(archive), '/other/liblzma.a'), ('xz.c.o', 'unknown.o'), ('arm64', 'x86_64'),
+                             ('(xz.c.o)', ''), ('# Object files:', '# Symbols:')):
+                link_map.write_text(text.replace(old, new))
+                with self.assertRaises(ValueError):
+                    collect()
+            link_map.write_text(text)
+            with self.assertRaisesRegex(ValueError, 'installed dylib differs'):
+                collect(['original', 'different'])
+            self.assertEqual(collect()['links'][installed.name]['members'], ['xz.c.o'])
+
     def test_static_lzma_provenance_binds_all_staged_dylibs(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -308,19 +352,19 @@ class CandidateContracts(unittest.TestCase):
             codec.write_bytes(b'synthetic final codec bytes')
             resample.write_bytes(b'synthetic final resampler bytes')
             archive = 'ab' * 32
+            paths = {'avcodec': codec, 'swresample': resample}
             manifest = dict(
-                liblzma=dict(source=m.LZMA, static_archive_sha256=archive),
+                liblzma=dict(source=m.LZMA, static_archive_sha256=archive, links=links(paths)),
                 # `libraries` is the pre-signing build identity; `staged_libraries`
                 # is the hash of the bytes actually shipped and reported.
-                libraries={codec.name: '11' * 64, resample.name: '22' * 64},
+                libraries={p.name: '11' * 32 for p in paths.values()},
                 staged_libraries={codec.name: m.digest(codec), resample.name: m.digest(resample)})
-            paths = {'avcodec': codec, 'swresample': resample}
             deps = {codec: (['/usr/lib/libz.1.dylib'], [], '@loader_path/' + codec.name),
                     resample: (['/usr/lib/libz.1.dylib'], [], '@loader_path/' + resample.name)}
 
             def verify(arg_paths=None, arg_manifest=None, arg_deps=None, expected=None):
                 with patch.object(m, 'macho', side_effect=lambda path: (arg_deps or deps)[path]), \
-                        patch.object(m, 'run', side_effect=AssertionError('no native command required')):
+                        patch.object(m, 'link_uuid', side_effect=uuid):
                     if expected:
                         with self.assertRaisesRegex(ValueError, expected):
                             m.static_lzma_libraries(arg_paths or paths, arg_manifest or manifest)
@@ -328,10 +372,9 @@ class CandidateContracts(unittest.TestCase):
                         return m.static_lzma_libraries(arg_paths or paths, arg_manifest or manifest)
 
             result = verify()
-            expected = {name: dict(sha256=manifest['staged_libraries'][name],
-                                   source_sha256=m.LZMA['sha256'],
-                                   static_archive_sha256=archive)
-                        for name in (codec.name, resample.name)}
+            expected = {codec.name: dict(sha256=m.digest(codec), source_sha256=m.LZMA['sha256'],
+                                         static_archive_sha256=archive),
+                        resample.name: dict(sha256=m.digest(resample))}
             self.assertEqual(result, expected)
             self.assertNotIn(str(root), json.dumps(result))
             self.assertNotIn('symbols', json.dumps(result))
@@ -344,6 +387,15 @@ class CandidateContracts(unittest.TestCase):
             bad = json.loads(json.dumps(manifest))
             bad['liblzma']['source'] = dict(m.LZMA, sha256='ee' * 64)
             verify(arg_manifest=bad, expected='static liblzma build provenance')
+            for field, value, reason in [('uuid', '00000000-1111-2222-3333-444444444444', 'UUID mismatch'),
+                                         ('sha256', 'bb' * 32, 'invalid link map binding'),
+                                         ('members', [], 'no linked static'),
+                                         ('members', ['/private/x.o'], 'invalid link map members')]:
+                bad = json.loads(json.dumps(manifest))
+                bad['liblzma']['links'][codec.name][field] = value
+                verify(arg_manifest=bad, expected=reason)
+            del bad['liblzma']['links'][resample.name]
+            verify(arg_manifest=bad, expected='incomplete link map')
             dynamic = dict(deps)
             dynamic[codec] = (['/usr/lib/liblzma.5.dylib'], [], '@loader_path/' + codec.name)
             verify(arg_deps=dynamic, expected='dynamic liblzma dependency')
@@ -377,12 +429,12 @@ class CandidateContracts(unittest.TestCase):
             evidence = dict(source=m.LZMA, signature=dict(verified=True),
                             license_metadata_sha256='ab' * 64,
                             static_archive_sha256='cd' * 32)
-            record = dict(evidence, cmake='cmake version test')
+            record = dict(evidence, cmake='cmake version test', links=links(paths))
             (docs / 'liblzma-build.json').write_text(json.dumps(record, indent=2))
             manifest = dict(policy=m.MACOS_POLICY, signature_verified=True, tools={}, liblzma=record,
                             enabled_codecs=[],
                             documents={p.name: m.digest(p) for p in docs.iterdir()},
-                            libraries={p.name: '11' * 64 for p in paths.values()},
+                            libraries={p.name: '11' * 32 for p in paths.values()},
                             staged_libraries={p.name: m.digest(p) for p in paths.values()})
             (docs / 'manifest.json').write_text(json.dumps(manifest))
             pin = dict(m.POLICY, sha256=m.digest(docs / 'source.tar.xz'))
@@ -394,6 +446,7 @@ class CandidateContracts(unittest.TestCase):
                         patch.object(m, 'closure', return_value=[(macos / 'Iris', 'dep', paths['avcodec'])]), \
                         patch.object(m, 'generated_config', return_value=[]), \
                         patch.object(m.common, 'signature'), \
+                        patch.object(m, 'link_uuid', side_effect=uuid), \
                         patch.object(m, 'lzma_evidence', return_value=evidence), \
                         patch.object(m, 'runtime', return_value=[]):
                     return m.check(app, Path(tmp) / 'sdk')
@@ -402,7 +455,8 @@ class CandidateContracts(unittest.TestCase):
             self.assertEqual(report['static_libraries'], {
                 path.name: dict(sha256=manifest['staged_libraries'][path.name],
                                 source_sha256=m.LZMA['sha256'],
-                                static_archive_sha256='cd' * 32) for path in paths.values()})
+                                static_archive_sha256='cd' * 32) if path == paths['avcodec']
+                else dict(sha256=m.digest(path)) for path in paths.values()})
             record['static_archive_sha256'] = 'ff' * 32
             (docs / 'liblzma-build.json').write_text(json.dumps(record, indent=2))
             stored = json.loads((docs / 'manifest.json').read_text())
@@ -737,13 +791,33 @@ Load command 2
                 lzma = work / 'liblzma'
                 (lzma / 'lib').mkdir(parents=True, exist_ok=True)
                 (lzma / 'lib/liblzma.a').write_bytes(b'static')
-                (docs / 'liblzma-build.json').write_text('{}')
+                (docs / 'liblzma-build.json').write_text(json.dumps(dict(
+                    static_archive_sha256=m.digest(lzma / 'lib/liblzma.a'))))
                 return lzma
 
             def fake_fetch(url, output):
                 output.write_bytes(b'synthetic')
 
             def fake_run(*args, **kwargs):
+                if args[0] == 'uname':
+                    return 'arm64'
+                if args[0] == 'ar':
+                    return 'xz.o'
+                if args[0] == 'otool':
+                    return 'cmd LC_UUID\n uuid ' + uuid(args[-1])
+                if args[0] == 'make':
+                    source = kwargs['cwd']
+                    self.assertEqual(args[1:5], ('-f', 'Makefile', '-f', 'iris-maps.mk'))
+                    flags = (source / args[4]).read_text().splitlines()
+                    for name in m.POLICY['libraries']:
+                        self.assertIn(f'{name}LINK_SO_ARGS += -Wl,-map,$@.map', flags)
+                        target = source / f'lib{name}/lib{name}.1.dylib'
+                        target.parent.mkdir(exist_ok=True)
+                        target.touch()
+                        member = f'[  2] {work}/liblzma/lib/liblzma.a[1](xz.o)\n' if name == 'avcodec' else ''
+                        target.with_suffix('.dylib.map').write_text(
+                            f'# Path: {target.relative_to(source)}\n# Arch: arm64\n# Object files:\n'
+                            f'[  0] linker synthesized\n[  1] lib{name}/first.o\n{member}# Sections:\n')
                 if '--version' in args:
                     return 'clang version 17'
                 if args[:2] == ('xcrun', '-f'):
@@ -795,6 +869,9 @@ Load command 2
             docs = prefix / 'share/iris-ffmpeg'
             manifest = json.loads((docs / 'manifest.json').read_text())
             self.assertEqual(manifest['runtime'], records)
+            inventory = manifest['liblzma']['links']
+            self.assertEqual({n for n, r in inventory.items() if r['members']}, {'libavcodec.1.2.3.dylib'})
+            self.assertNotIn(str(work), json.dumps(inventory))
             self.assertEqual({r['library']: r['sha256'] for r in manifest['runtime']}, expected)
             self.assertEqual(manifest['libraries'], expected)
             self.assertEqual(manifest['documents'], {p.name: m.POLICY['sha256']
@@ -1152,7 +1229,10 @@ class ProductRuntime(unittest.TestCase):
                 (docs / 'COPYING.LGPLv2.1').write_text('synthetic notice')
                 for name, relative, _ in m.common.RUST_NOTICES:
                     (docs / name).write_bytes((ROOT / relative).read_bytes())
-                manifest = dict(policy=m.MACOS_POLICY, signature_verified=True, liblzma={}, enabled_codecs=[],
+                record = dict(links=links({'avcodec': library}))
+                record['links'][library.name]['sha256'] = m.digest(library)
+                (docs / 'liblzma-build.json').write_text(json.dumps(record))
+                manifest = dict(policy=m.MACOS_POLICY, signature_verified=True, liblzma=record, enabled_codecs=[],
                                 documents={p.name: m.digest(p) for p in docs.iterdir()},
                                 libraries={library.name: m.digest(library)})
                 pin = dict(m.POLICY, sha256=m.digest(docs / 'source.tar.xz'))

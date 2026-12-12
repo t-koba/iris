@@ -367,12 +367,12 @@ review report を生成します。producer は stage 内の全 file を再 hash
 どの staged file にも一致する rule がなければ、また native file に review 済み license component が
 なければ Sidecar を書かずに失敗します。FFmpeg は review disposition の LGPL component として
 notice/source/relinking の義務を伴い、OS 提供ライブラリは review 済み mapping に載った
-license bucket だけを使います（未掲載なら拒否）。macOS では pinned な static liblzma を
-0BSD の allowed component として追加します。FFmpeg の macOS dylib は exported-symbols list で
-liblzma シンボルを隠すため `nm -gU` では含有を証明できません。代わりに review 済み pin の
-source hash と staged `liblzma-build.json` の static archive hash を、全 libav*/libsw* dylib の
-staged bytes hash に束ねた build provenance を evidence とします。runtime report の
-`static_libraries` は全 dylib を網羅し、各 entry が staged bytes/manifest と一致し、
+license bucket だけを使います（未掲載なら拒否）。macOS では FFmpeg の各 dylib の
+Apple ld link map で、pin した liblzma.a の member が確認できたものだけに、
+0BSD の allowed static component を追加します。公開シンボルからは推測しません。
+`liblzma-build.json` に全 dylib の map hash、member 名（非含有は空配列）、LC_UUID、
+install 後の hash を記録し、パスを含む map 自体は同梱しません。strip・署名後も UUID が
+一致し、runtime report の `static_libraries` が全 dylib の署名済み bytes と manifest に一致し、
 動的 liblzma dependency が無いことを検証します。pin/manifest の hash が一致しない場合、
 report が欠ける場合、static component が 1 つも無い場合は sidecar を書きません。
 sidecar は `dist/<platform>` の外に置き、

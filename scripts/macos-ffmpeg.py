@@ -16,6 +16,9 @@ import time
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+from macos_link_maps import archive_members, containing_libraries, macho_uuid
+
 spec = importlib.util.spec_from_file_location("ffmpeg_policy", ROOT / "scripts/linux-ffmpeg.py")
 common = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(common)
@@ -360,17 +363,37 @@ def runtime_identity(prefix, *, candidate=False):
     return records
 
 
-def static_lzma_libraries(paths, manifest):
-    """Bind reviewed static liblzma build provenance to final dylib bytes.
+def link_uuid(path):
+    return macho_uuid(run('otool', '-l', path))
 
-    FFmpeg's macOS exported-symbols list hides liblzma symbols, so `nm -gU`
-    cannot prove containment. The evidence is instead the reviewed build
-    record -- the pinned liblzma source hash and the static archive hash from
-    the verified staged liblzma-build.json/manifest -- bound to the exact bytes
-    of every staged FFmpeg dylib. No dynamic liblzma load command is allowed.
-    Every dylib is reported; a report key or exported symbol never decides
-    coverage. Names and hashes only, never loader paths, enter the report.
-    """
+
+def collect_links(source, paths, archive, docs, arch):
+    record_path = docs / 'liblzma-build.json'
+    record = json.loads(record_path.read_text())
+    require(digest(archive) == record['static_archive_sha256'], 'static archive changed during link')
+    available = set(run('ar', '-t', archive).splitlines())
+    links = {}
+    for name, installed in paths.items():
+        # Darwin links the major-version target; install may rename and strip the copy.
+        major = installed.name.split('.')[1]
+        target = source / f'lib{name}/lib{name}.{major}.dylib'
+        link_map = target.with_suffix('.dylib.map')
+        require(target.is_file() and not target.is_symlink() and link_map.is_file()
+                and not link_map.is_symlink(), 'missing FFmpeg link output or map')
+        with link_map.open() as stream:
+            members = archive_members(stream, source, target, archive, available, arch)
+        uuid = link_uuid(target)
+        require(link_uuid(installed) == uuid, 'installed dylib differs from link output')
+        links[installed.name] = dict(uuid=uuid, sha256=digest(installed),
+                                     map_sha256=digest(link_map), members=members)
+    record['links'] = links
+    containing_libraries(record, {name: link['sha256'] for name, link in links.items()})
+    record_path.write_text(json.dumps(record, indent=2) + '\n')
+    return record
+
+
+def static_lzma_libraries(paths, manifest):
+    """Verify every signed output, attaching provenance only for observed members."""
     record = manifest['liblzma']
     source = record.get('source')
     archive = record.get('static_archive_sha256')
@@ -382,6 +405,7 @@ def static_lzma_libraries(paths, manifest):
     names = {path.name for path in paths.values()}
     require(names == set(staged) == set(built),
             'unexpected static liblzma dylib coverage set')
+    containing = containing_libraries(record, built)
     # `libraries` retains the pre-signing build identity; `staged_libraries`
     # records the final signed bytes that are checked and reported here.
     result = {}
@@ -391,9 +415,10 @@ def static_lzma_libraries(paths, manifest):
         deps, _, _ = macho(path)
         require(not any(re.search(r'(^|/)liblzma[.]', dep) for dep in deps),
                 'dynamic liblzma dependency in staged dylib: ' + name)
-        result[name] = dict(sha256=staged[name], source_sha256=source['sha256'],
-                            static_archive_sha256=archive)
-    require(result, 'no staged dylib bound to reviewed static liblzma build')
+        require(link_uuid(path) == record['links'][name]['uuid'], 'staged link UUID mismatch')
+        result[name] = dict(sha256=staged[name])
+        if name in containing:
+            result[name].update(source_sha256=source['sha256'], static_archive_sha256=archive)
     return result
 
 
@@ -516,9 +541,12 @@ def build(prefix, sdk, *, candidate=False):
     run('./configure', f'--prefix={prefix}', f'--libdir={prefix}/lib', *policy['configure_flags'],
         cwd=source, env=env, seconds=setting('IRIS_FFMPEG_BUILD_SECONDS', 3600))
     codecs = generated_config((source / 'config.h').read_text(), (source / 'config_components.h').read_text())
-    run('make', f"-j{setting('IRIS_FFMPEG_JOBS', 2)}", cwd=source, env=env,
-        seconds=setting('IRIS_FFMPEG_BUILD_SECONDS', 3600))
-    run('make', 'install', cwd=source, env=env, seconds=setting('IRIS_FFMPEG_BUILD_SECONDS', 3600))
+    # Append after FFmpeg has defined its recursive per-library link arguments.
+    maps = source / 'iris-maps.mk'
+    maps.write_text(''.join(f'{name}LINK_SO_ARGS += -Wl,-map,$@.map\n' for name in policy['libraries']))
+    for goal in (f"-j{setting('IRIS_FFMPEG_JOBS', 2)}", 'install'):
+        run('make', '-f', 'Makefile', '-f', maps.name, goal, cwd=source, env=env,
+            seconds=setting('IRIS_FFMPEG_BUILD_SECONDS', 3600))
     for filename in ('source.tar.xz', 'source.tar.xz.asc', 'signing-key.asc', 'signature.status'):
         shutil.copy2(work / filename, docs)
     for filename in ('COPYING.LGPLv2.1', 'config.h', 'config_components.h', 'ffbuild/config.mak'):
@@ -529,13 +557,14 @@ def build(prefix, sdk, *, candidate=False):
     paths = libraries(prefix)
     for path in paths.values():
         closure(path, paths.values(), sdk)
+    arch = run('uname', '-m')
+    record = collect_links(source, paths, lzma / 'lib/liblzma.a', docs, arch)
     manifest = dict(policy=manifest_policy(policy, candidate), signature_verified=True, enabled_codecs=codecs,
-                    liblzma=json.loads((docs / 'liblzma-build.json').read_text()),
-                    libraries={p.name: digest(p) for p in paths.values()},
+                    liblzma=record, libraries={name: row['sha256'] for name, row in record['links'].items()},
                     documents={p.name: digest(p) for p in docs.iterdir()},
                     tools=dict(clang=run(env['CC'], '--version').splitlines()[0],
                                sdk=run('xcrun', '--show-sdk-version'), os=run('sw_vers', '-productVersion'),
-                               architecture=run('uname', '-m'), rustc=run('rustc', '--version')))
+                               architecture=arch, rustc=run('rustc', '--version')))
     records = runtime_identity(prefix, candidate=candidate)
     require({r['library']: r['sha256'] for r in records} == manifest['libraries'],
             'runtime identity does not match candidate bytes')
@@ -560,6 +589,9 @@ def verify_prefix(prefix, *, candidate=False):
             'candidate documents changed')
     common.check_rust_notices(docs)
     require(manifest['libraries'] == {p.name: digest(p) for p in paths.values()}, 'candidate bytes changed')
+    require(json.loads((docs / 'liblzma-build.json').read_text()) == manifest['liblzma'],
+            'liblzma build record differs from manifest')
+    containing_libraries(manifest['liblzma'], manifest['libraries'])
     return paths, docs, manifest
 
 
