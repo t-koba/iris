@@ -221,10 +221,6 @@ fn pin_directory_chain(root: &Path, relative: &Path) -> io::Result<Vec<File>> {
     Ok(pins)
 }
 
-fn require_plain_directory(handle: &File) -> io::Result<()> {
-    prod::require_plain_directory(handle)
-}
-
 fn log_nonempty_disposition_attempt(context: &str, pin: &File) {
     match mark_for_deletion(pin) {
         Err(error) => println!("{context}: disposition of nonempty directory was denied: {error}"),
@@ -820,7 +816,6 @@ fn production_pin_binds_identity_and_serves_handle_reads() {
         prod::pin_ntfs_regular_file(root, Path::new(relative), &expected, Some(&trusted_root))
             .expect("production pin must succeed");
     assert!(!chain.is_empty(), "component chain retains root");
-    let root_pin = &chain[0];
     // Identity is bound at pin time.
     let actual = super::stable_id::get_stable_id_from_handle(file_pin.as_handle()).unwrap();
     assert_eq!(actual, expected);
@@ -829,7 +824,7 @@ fn production_pin_binds_identity_and_serves_handle_reads() {
     (&file_pin).read_to_end(&mut bytes).unwrap();
     assert_eq!(bytes, b"pinned-content");
     // Final-path containment holds inside the validated root.
-    let root_final = prod::final_path_by_handle(&root_pin).unwrap();
+    let root_final = prod::final_path_by_handle(&chain[0]).unwrap();
     let volume = prod::final_path_by_handle(&ancestors[0]).unwrap();
     assert!(volume.starts_with(r"\\?\Volume{") && volume.ends_with(r"}\"));
     assert!(root_final.starts_with(&volume));
@@ -840,8 +835,7 @@ fn production_pin_binds_identity_and_serves_handle_reads() {
         remainder,
         Path::new(relative)
     ));
-    drop(file_pin);
-    drop(root_pin);
+    drop((file_pin, chain, ancestors));
     assert_eq!(fs::read(&full).unwrap(), b"pinned-content");
 }
 
@@ -1085,8 +1079,6 @@ fn production_pin_concurrent_component_replacement_is_safe() {
             .unwrap();
     // Component-wise pin retains root + `sub`: intermediate renames are blocked.
     assert_eq!(chain.len(), 2, "root + one intermediate");
-    let root_pin = &chain[0];
-    let sub_pin = &chain[1];
     // The retained intermediate handle blocks its own rename while held.
     assert!(
         fs::rename(&sub, root.join("sub-moved")).is_err(),
@@ -1115,16 +1107,13 @@ fn production_pin_concurrent_component_replacement_is_safe() {
             use std::io::Read;
             positional.read_to_end(&mut bytes).unwrap();
         }
-        // `sub_pin` keeps the intermediate alive for the whole scope.
-        let _ = sub_pin;
         bytes
     });
     assert_eq!(attacker, b"original");
     // The pin still refers to the original revision by handle.
     let actual = super::stable_id::get_stable_id_from_handle(file_pin.as_handle()).unwrap();
     assert_eq!(actual, expected);
-    drop(file_pin);
-    drop(root_pin);
+    drop((file_pin, chain, _ancestors));
     // No data was lost: at least the original bytes survive somewhere.
     let mut survivors = Vec::new();
     for candidate in [
@@ -1924,7 +1913,6 @@ fn production_pin_same_handle_deletion_preserves_path_replacement() {
         prod::pin_ntfs_regular_file(root, Path::new("original"), &expected, Some(&trusted_root))
             .unwrap();
     assert_eq!(chain.len(), 1);
-    let root_pin = &chain[0];
     // Writers, rename and unlink are blocked while pinned.
     assert_mutation_denied(
         "rename pinned file",
@@ -1934,8 +1922,7 @@ fn production_pin_same_handle_deletion_preserves_path_replacement() {
     // Simulate a verified copy, then delete only the pinned revision by handle
     // with link-specific POSIX disposition.
     prod::mark_for_posix_deletion(&file_pin).unwrap();
-    drop(file_pin);
-    drop(root_pin);
+    drop((file_pin, chain, _ancestors));
     assert!(!path.try_exists().unwrap());
     // The freed name is reusable and independent of the deleted revision.
     fs::write(&path, b"replacement").unwrap();

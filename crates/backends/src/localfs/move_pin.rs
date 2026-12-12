@@ -1537,7 +1537,6 @@ pub mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
     use std::sync::{Arc, Mutex};
 
     #[test]
@@ -1777,7 +1776,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn file_ext_read_at_does_not_change_shared_cursor() {
-        use std::io::{Read, Seek, SeekFrom};
+        use std::io::{Read, Seek, SeekFrom, Write};
         use std::os::unix::fs::FileExt;
 
         let temp = tempfile::tempdir().unwrap();
