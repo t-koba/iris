@@ -308,7 +308,50 @@ impl Default for TransferControl {
 }
 
 #[cfg(windows)]
-pub use crate::move_recovery::retention::{MoveRetention, Refused as RetentionError};
+pub use crate::move_recovery::retention::{
+    MoveRetention, Refused as RetentionError, RetainedMoveProposal,
+};
+
+#[cfg(windows)]
+impl RetainedMoveProposal {
+    /// Check cancellation before creating the private sibling, then run the
+    /// retained relay exactly as the synthetic harness: provision from the
+    /// pinned source with `Fail` semantics and no resume or fallback.
+    /// Single consumption: `self` is moved and cannot be reused.
+    pub async fn confirm(
+        self,
+        control: &TransferControl,
+        progress: &watch::Sender<ProgressInfo>,
+    ) -> Result<TransferResult, BackendError> {
+        use iris_core_domain::types::options::ConflictResolution;
+        control.check_cancelled()?;
+        let backend = self.pinned.key.backend_id.clone();
+        let retention = crate::move_recovery::retention::MoveRetention::provision(
+            self.store.clone(),
+            &self.pinned,
+            &backend,
+            &self.recovery_leaf,
+        )
+        .map_err(|_| BackendError::Unsupported {
+            operation: "retention preflight",
+        })?;
+        let (dst_backend, dst) = self.reservation.relay_target();
+        move_via_copy_with_verify_and_control(
+            &*self.source,
+            &self.pinned,
+            dst_backend,
+            dst,
+            progress,
+            MoveCopyOptions {
+                retention: Some(retention),
+                on_conflict: ConflictResolution::Fail,
+                control: Some(control),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct MoveCopyOptions<'a> {
@@ -3689,6 +3732,164 @@ mod tests {
     #[tokio::test]
     async fn localfs_pinned_move_cancel_after_verify_skips_retention() {
         check_localfs_retention(RetentionCase::Cancel).await;
+    }
+
+    #[cfg(windows)]
+    async fn proposal_parts(
+        competing: Option<&[u8]>,
+    ) -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        std::sync::Arc<LocalFsAdapter>,
+        ObjectRef,
+        iris_backends::localfs::move_pin::windows::MoveDestinationReservation,
+        std::sync::Arc<JobStore>,
+        &'static [u8],
+    ) {
+        let payload: &'static [u8] = b"proposal retained bytes";
+        let source_root = tempdir().expect("create source tempdir");
+        let destination_root = tempdir().expect("create destination tempdir");
+        fs::write(source_root.path().join("source.bin"), payload)
+            .await
+            .expect("write synthetic source");
+        let parent = destination_root.path().join("parent");
+        fs::create_dir(&parent).await.unwrap();
+        let held = LocalFsAdapter::new(
+            destination_root.path().to_path_buf(),
+            BackendId("local-pin-dst".to_string()),
+        )
+        .reserve_move_destination(std::path::Path::new("parent/moved.bin"))
+        .unwrap();
+        if let Some(bytes) = competing {
+            fs::write(parent.join("moved.bin"), bytes).await.unwrap();
+        }
+        let src_id = BackendId("local-pin-src".to_string());
+        let source = std::sync::Arc::new(LocalFsAdapter::new(
+            source_root.path().to_path_buf(),
+            src_id.clone(),
+        ));
+        let unpinned = localfs_pinned_entry(&source, &src_id, "source.bin").await;
+        let db = source_root.path().join("jobs.sqlite");
+        let store = std::sync::Arc::new(JobStore::open(&db).unwrap());
+        (
+            source_root,
+            destination_root,
+            source,
+            unpinned,
+            held,
+            store,
+            payload,
+        )
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn retained_proposal_cancel_before_sibling_creates_nothing() {
+        let (source_root, _dest_root, source, unpinned, held, store, payload) =
+            proposal_parts(None).await;
+        let proposal = RetainedMoveProposal::propose(source, &unpinned, store.clone(), held)
+            .await
+            .unwrap();
+        let (physical, destination, sibling) = proposal.review();
+        assert!(!physical.as_os_str().is_empty());
+        assert!(!destination.as_os_str().is_empty());
+        let sibling = sibling.to_owned();
+        let destination_exists = destination.try_exists().unwrap();
+        assert!(!sibling.try_exists().unwrap());
+        assert!(!destination_exists);
+        let control = TransferControl::new();
+        control.cancel();
+        let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+        let error = proposal.confirm(&control, &tx).await.unwrap_err();
+        assert_eq!(error.to_string(), "transfer canceled");
+        assert!(!sibling.try_exists().unwrap());
+        assert_eq!(
+            fs::read(source_root.path().join("source.bin"))
+                .await
+                .unwrap(),
+            payload
+        );
+        assert!(store.move_recoveries(None, 1).unwrap().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn retained_proposal_competing_destination_keeps_source() {
+        let (source_root, dest_root, source, unpinned, held, store, payload) =
+            proposal_parts(Some(b"existing destination wins")).await;
+        let proposal = RetainedMoveProposal::propose(source, &unpinned, store.clone(), held)
+            .await
+            .unwrap();
+        let (_, _, sibling) = proposal.review();
+        let sibling = sibling.to_owned();
+        let control = TransferControl::new();
+        let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+        let error = proposal.confirm(&control, &tx).await.unwrap_err();
+        assert!(matches!(error, BackendError::Conflict { .. }));
+        assert_eq!(
+            fs::read(source_root.path().join("source.bin"))
+                .await
+                .unwrap(),
+            payload
+        );
+        assert_eq!(
+            fs::read(dest_root.path().join("parent/moved.bin"))
+                .await
+                .unwrap(),
+            b"existing destination wins"
+        );
+        assert!(store.move_recoveries(None, 1).unwrap().is_empty());
+        // The private sibling may exist but must stay empty on conflict.
+        if sibling.try_exists().unwrap() {
+            assert!(std::fs::read_dir(&sibling).unwrap().next().is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn retained_proposal_success_restores_after_restart() {
+        let (source_root, dest_root, source, unpinned, held, store, payload) =
+            proposal_parts(None).await;
+        let proposal = RetainedMoveProposal::propose(source, &unpinned, store.clone(), held)
+            .await
+            .unwrap();
+        let (_, destination, sibling) = proposal.review();
+        assert_eq!(
+            destination.file_name().unwrap(),
+            std::ffi::OsStr::new("moved.bin")
+        );
+        let sibling = sibling.to_owned();
+        assert!(!sibling.try_exists().unwrap());
+        let control = TransferControl::new();
+        let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+        let result = proposal.confirm(&control, &tx).await.unwrap();
+        assert!(result.removed_pinned_source);
+        assert!(!source_root.path().join("source.bin").try_exists().unwrap());
+        assert_eq!(
+            fs::read(dest_root.path().join("parent/moved.bin"))
+                .await
+                .unwrap(),
+            payload
+        );
+        drop(store);
+        let store = JobStore::open(&source_root.path().join("jobs.sqlite")).unwrap();
+        let rows = store.move_recoveries(None, 2).unwrap();
+        let [intent] = rows.as_slice() else {
+            panic!("expected one durable intent");
+        };
+        assert!(crate::move_recovery::restore_selected(&store, intent));
+        assert!(crate::move_recovery::clear_selected(&store, intent));
+        assert_eq!(
+            fs::read(source_root.path().join("source.bin"))
+                .await
+                .unwrap(),
+            payload
+        );
+        assert!(JobStore::open(&source_root.path().join("jobs.sqlite"))
+            .unwrap()
+            .move_recovery(&intent.recovery_id)
+            .unwrap()
+            .is_none());
     }
 
     #[cfg(windows)]

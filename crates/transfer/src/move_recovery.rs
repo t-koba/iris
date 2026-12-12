@@ -100,7 +100,10 @@ pub(crate) mod retention {
     use super::*;
     use iris_backends::localfs::move_pin::{
         local_move_pin, require_move_source_pin,
-        windows::{final_path_by_handle, stable_id_string, RecoveryRestore, RecoverySibling},
+        windows::{
+            final_path_by_handle, stable_id_string, MoveDestinationReservation, RecoveryRestore,
+            RecoverySibling,
+        },
         LocalMoveSourcePin,
     };
     use iris_core_domain::types::object::{BackendId, ObjectRef, StableId};
@@ -344,6 +347,141 @@ pub(crate) mod retention {
                 .store
                 .insert_move_recovery(&self.intent)
                 .map_err(|_| Refused::Journal)
+        }
+    }
+
+    /// Windows-only retained Move proposal: pin the source, preview the
+    /// escaped physical source, the reserved destination and a random
+    /// recovery sibling directory without creating it. Single use: `confirm`
+    /// consumes the proposal, `Drop` releases the pin and the reservation.
+    /// No resume, reuse or implicit fallback.
+    #[cfg(windows)]
+    pub struct RetainedMoveProposal {
+        pub(crate) source: std::sync::Arc<iris_backends::localfs::adapter::LocalFsAdapter>,
+        pub(crate) pinned: ObjectRef,
+        pub(crate) store: std::sync::Arc<JobStore>,
+        pub(crate) reservation: MoveDestinationReservation,
+        pub(crate) source_physical: PathBuf,
+        pub(crate) destination_physical: PathBuf,
+        pub(crate) recovery_leaf: String,
+        pub(crate) recovery_physical: PathBuf,
+    }
+
+    #[cfg(windows)]
+    impl RetainedMoveProposal {
+        /// Pin `unpinned` through the real adapter, then derive the escaped
+        /// review paths and a random sibling leaf inside `spawn_blocking`.
+        /// The sibling directory is only previewed, never created here.
+        pub async fn propose(
+            source: std::sync::Arc<iris_backends::localfs::adapter::LocalFsAdapter>,
+            unpinned: &ObjectRef,
+            store: std::sync::Arc<JobStore>,
+            destination: MoveDestinationReservation,
+        ) -> Result<Self, iris_core_domain::types::error::BackendError> {
+            use iris_backends::localfs::move_pin::local_move_pin;
+            use iris_core_domain::backend_adapter::BackendAdapter;
+            use iris_core_domain::types::error::BackendError;
+            if !store.is_file_backed() {
+                return Err(BackendError::Unsupported {
+                    operation: "retained move proposal requires a file-backed journal",
+                });
+            }
+            if local_move_pin(unpinned).is_some() {
+                return Err(BackendError::Unsupported {
+                    operation: "retained move proposal requires an unpinned source",
+                });
+            }
+            let pinned = source.pin_move_source(unpinned).await?;
+            let backend = pinned.key.backend_id.clone();
+            let run = move || -> Result<
+                (
+                    ObjectRef,
+                    MoveDestinationReservation,
+                    PathBuf,
+                    PathBuf,
+                    String,
+                    PathBuf,
+                ),
+                BackendError,
+            > {
+                let pin = require_move_source_pin(&pinned, &backend).map_err(|_| {
+                    BackendError::Unsupported {
+                        operation: "retained move proposal lost its pin",
+                    }
+                })?;
+                let source_physical = pin
+                    .with_file(|file| final_path_by_handle(file))
+                    .map(PathBuf::from)
+                    .map_err(|error| BackendError::Internal(Box::new(error)))?;
+                let parent_physical = pin
+                    .with_parent(|parent| final_path_by_handle(parent))
+                    .map(PathBuf::from)
+                    .map_err(|error| BackendError::Internal(Box::new(error)))?;
+                let destination_physical = destination.physical_path().to_owned();
+                static LEAF_COUNTER: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
+                let count = LEAF_COUNTER
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    as u128;
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_nanos())
+                    .unwrap_or(count);
+                let pid = std::process::id() as u128;
+                let value = nanos ^ (count << 64) ^ (pid << 96);
+                let leaf = format!("iris-{value:032x}");
+                let recovery_physical = parent_physical.join(&leaf);
+                Ok((
+                    pinned,
+                    destination,
+                    source_physical,
+                    destination_physical,
+                    leaf,
+                    recovery_physical,
+                ))
+            };
+            let (
+                pinned,
+                destination,
+                source_physical,
+                destination_physical,
+                recovery_leaf,
+                recovery_physical,
+            ) = tokio::task::spawn_blocking(run).await.map_err(|error| {
+                iris_core_domain::types::error::BackendError::Internal(Box::new(
+                    std::io::Error::other(error.to_string()),
+                ))
+            })??;
+            Ok(Self {
+                source,
+                pinned,
+                store,
+                reservation: destination,
+                source_physical,
+                destination_physical,
+                recovery_leaf,
+                recovery_physical,
+            })
+        }
+
+        /// Escaped physical source, reserved destination and previewed
+        /// recovery sibling directory. Nothing here is created or locked
+        /// beyond the proposal itself.
+        pub fn review(&self) -> (&Path, &Path, &Path) {
+            (
+                &self.source_physical,
+                &self.destination_physical,
+                &self.recovery_physical,
+            )
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for RetainedMoveProposal {
+        fn drop(&mut self) {
+            if let Some(pin) = local_move_pin(&self.pinned) {
+                pin.release_all();
+            }
         }
     }
 
