@@ -135,7 +135,8 @@ impl JobStore {
         policy.validate()?;
         let repository = JobStoreRepository::open(db_path)?;
         Ok(Self {
-            reader_db_path: repository.is_file_backed().then(|| db_path.to_path_buf()),
+            // Reopen the resolved filename, not a relative path or writer URI.
+            reader_db_path: repository.disk_path().map(Path::to_path_buf),
             writer: JobStoreWriterTask::spawn(repository, policy)?,
         })
     }
@@ -375,7 +376,7 @@ impl JobStore {
         read: impl FnOnce(&JobStoreRepository) -> Result<T, JobStoreError> + Send + 'static,
     ) -> Result<T, JobStoreError> {
         if let Some(path) = &self.reader_db_path {
-            return read(&JobStoreRepository::open(path)?);
+            return read(&JobStoreRepository::open_reader(path)?);
         }
         // A new connection would see a different temporary or in-memory database.
         self.writer.send_with_ack(|ack| {
@@ -967,6 +968,35 @@ mod tests {
             .move_recoveries(None, 1)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn disk_reader_sees_only_committed_jobs_and_never_initializes_storage() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("jobs.sqlite3");
+        let store = JobStore::open(&db).unwrap();
+        let job = sample_job();
+        store.save_job(&job).unwrap();
+        let mut writer = rusqlite::Connection::open(&db).unwrap();
+        let tx = writer.transaction().unwrap();
+        tx.execute("UPDATE persisted_jobs SET description = 'changed'", [])
+            .unwrap();
+        let load = || store.load_job(&job.id);
+        assert_eq!(load().unwrap().unwrap().description, job.description);
+        tx.commit().unwrap();
+        assert_eq!(load().unwrap().unwrap().description, "changed");
+
+        writer.pragma_update(None, "user_version", 0).unwrap();
+        assert!(load().is_err());
+        assert_eq!(
+            writer
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        let missing = root.path().join("missing.sqlite3");
+        assert!(JobStoreRepository::open_reader(&missing).is_err());
+        assert!(!missing.exists());
     }
 
     #[test]

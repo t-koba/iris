@@ -175,6 +175,23 @@ impl JobStoreRepository {
         })
     }
 
+    pub(crate) fn open_reader(path: &Path) -> Result<Self, JobStoreError> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        // Keep the version check, job and task queries on one snapshot until drop.
+        conn.execute_batch("BEGIN DEFERRED")?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version != schema::SCHEMA_VERSION {
+            return Err(JobStoreError::Database(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                Some(format!(
+                    "Unsupported database version {version}; expected {}",
+                    schema::SCHEMA_VERSION
+                )),
+            )));
+        }
+        Ok(Self { conn })
+    }
+
     pub fn open_in_memory() -> Result<Self, JobStoreError> {
         Ok(Self {
             conn: schema::open(None, JOBSTORE_MMAP_BYTES)?,
@@ -194,12 +211,15 @@ impl JobStoreRepository {
         result
     }
 
-    pub(crate) fn is_file_backed(&self) -> bool {
-        self.conn.path().is_some_and(|path| !path.is_empty())
+    pub(crate) fn disk_path(&self) -> Option<&Path> {
+        self.conn
+            .path()
+            .filter(|path| !path.is_empty())
+            .map(Path::new)
     }
 
     fn require_recovery_store(&self) -> Result<(), JobStoreError> {
-        if !self.is_file_backed() {
+        if self.disk_path().is_none() {
             return Err(JobStoreError::Io(std::io::Error::other(
                 "move recovery requires a persistent database",
             )));

@@ -2,7 +2,7 @@ use iris_core_domain::sqlite::{self, VersionMismatch};
 use rusqlite::Connection;
 use std::path::Path;
 
-const SCHEMA_VERSION: i64 = 1;
+pub(crate) const SCHEMA_VERSION: i64 = 1;
 
 const SCHEMA: &str = "
 -- Originals can outlive even completed or canceled jobs. Never cascade these rows.
