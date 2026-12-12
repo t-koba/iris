@@ -605,6 +605,19 @@ fn dialog_snapshot(dialog: Option<&DialogState>) -> Option<DialogSnapshot> {
             kind: "RemoteUndoConfirmation".into(),
             summary: format!("items={item_count}"),
         },
+        #[cfg(windows)]
+        DialogState::RetainedMoveConfirm {
+            source,
+            destination,
+            recovery,
+            ..
+        } => DialogSnapshot {
+            kind: "RetainedMoveConfirm".into(),
+            summary: format!(
+                "source={}, destination={}, recovery={}",
+                source, destination, recovery
+            ),
+        },
     })
 }
 
