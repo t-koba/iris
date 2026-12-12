@@ -1002,6 +1002,45 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn missing_session_cache_never_falls_back_to_plaintext() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
+        Arc::get_mut(&mut runtime).unwrap().session_cache.take();
+        let dir = runtime.cache_dir("thumbnail-cache").unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = temp.path().join("sample.png");
+        image::RgbImage::new(32, 32).save(&path).unwrap();
+        let mut object = runtime.object_ref_for_drop_path(&path).unwrap();
+        object.display_path = path.to_str().unwrap().into();
+        let hint = ThumbnailHint {
+            max_dimension: 16,
+            preferred_formats: vec![ImageFormat::Jpeg],
+        };
+
+        for (policy, persist) in [
+            (CacheEncryptionPolicy::Always, false),
+            (CacheEncryptionPolicy::Never, true),
+        ] {
+            runtime.set_cache_encryption_policy(policy);
+            let thumbnail = runtime
+                .generate_thumbnail(&object, &hint, Some("image/png"), &CancellationToken::new())
+                .await
+                .unwrap();
+            assert!(!thumbnail.data.is_empty());
+            let key = &object.key;
+            let entry = runtime
+                .catalog
+                .lock()
+                .unwrap()
+                .get_thumbnail(&key.backend_id.0, &key.stable_id.0, hint.max_dimension)
+                .unwrap();
+            assert_eq!(entry.is_some(), persist);
+            let file = dir.read_dir().unwrap().next().transpose().unwrap();
+            assert_eq!(file.map(|f| f.path()), entry.map(|e| e.cache_file_path));
+        }
+    }
+
     #[test]
     fn persistent_thumbnail_is_current_requires_matching_source_snapshot() {
         let mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
