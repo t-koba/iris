@@ -17,7 +17,7 @@ use crate::types::options::{
 use crate::types::progress::ByteRange;
 use crate::types::read_handle::ReadHandle;
 use crate::types::session::BackendSession;
-use crate::types::thumbnail::{ThumbnailHint, ThumbnailResult};
+use crate::types::thumbnail::ThumbnailHint;
 
 const WRITE_FROM_READER_MISSING_LENGTH_OPERATION: &str =
     "write_from_reader requires content length";
@@ -481,12 +481,13 @@ pub trait BackendAdapter: Send + Sync + std::any::Any {
         })
     }
 
-    /// Thumbnails rendered by the storage service; most backends have none and keep this default.
+    /// Return encoded service thumbnail bytes, bounding the body while reading it.
+    /// The preview pipeline validates the image and measures the decoded tile.
     async fn get_thumbnail(
         &self,
         _object: &ObjectRef,
         _hint: ThumbnailHint,
-    ) -> Result<ThumbnailResult, BackendError> {
+    ) -> Result<Vec<u8>, BackendError> {
         Err(BackendError::Unsupported {
             operation: "get_thumbnail",
         })

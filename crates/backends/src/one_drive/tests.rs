@@ -1034,7 +1034,7 @@ fn tile_hint() -> iris_core_domain::types::thumbnail::ThumbnailHint {
 
 fn medium(host: &Mock) -> String {
     json(&format!(
-        r#"{{"value":[{{"medium":{{"width":176,"height":88,"url":"{}/tile?signature=private"}}}}]}}"#,
+        r#"{{"value":[{{"medium":{{"url":"{}/tile?signature=private"}}}}]}}"#,
         host.origin()
     ))
 }
@@ -1059,12 +1059,12 @@ async fn thumbnail_routes_and_separates_authorization() {
         ));
         assert_eq!(tokens.calls(), 0);
         let server = graph.serve(vec![medium(&host)]);
-        let image = host.serve(vec![reply("200 OK", "", "RIFF1234WEBP")]);
+        let image = host.serve(vec![reply("200 OK", "", "opaque bytes")]);
         let result = adapter
             .get_thumbnail(&object("disk!file"), tile_hint())
             .await
             .unwrap();
-        assert_eq!(result.data, b"RIFF1234WEBP");
+        assert_eq!(result, b"opaque bytes");
         let request = &server.await.unwrap()[0];
         assert_eq!(
             target(request),

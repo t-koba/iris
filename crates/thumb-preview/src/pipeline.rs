@@ -138,10 +138,10 @@ impl ThumbnailPipeline {
             };
             ensure_not_cancelled(cancel_token)?;
             match direct {
-                Ok(result) => {
+                Ok(data) => {
                     let edge = hint.max_dimension;
                     let decoded = tokio::task::spawn_blocking(move || {
-                        image_generic::decode_direct(result.data, edge)
+                        image_generic::decode_direct(data, edge)
                     })
                     .await
                     .map_err(|e| BackendError::Internal(Box::new(e)))?;

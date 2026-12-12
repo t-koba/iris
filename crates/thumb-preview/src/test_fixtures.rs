@@ -450,24 +450,15 @@ impl BackendAdapter for MemoryBackend {
         &self,
         _: &ObjectRef,
         _: iris_core_domain::types::thumbnail::ThumbnailHint,
-    ) -> Result<iris_core_domain::types::thumbnail::ThumbnailResult, BackendError> {
-        use iris_core_domain::types::thumbnail::*;
+    ) -> Result<Vec<u8>, BackendError> {
         if let Some(token) = &self.cancel_tile {
             token.cancel();
             return std::future::pending().await;
         }
-        let Some(data) = self.tile.clone() else {
-            return unsupported("thumbnail");
-        };
-        Ok(ThumbnailResult {
-            data,
-            format: ImageFormat::Jpeg,
-            width: 1,
-            height: 1,
-            source: ThumbnailSource::DirectApi,
-            duration_secs: None,
-            page_count: None,
-        })
+        match &self.tile {
+            Some(data) => Ok(data.clone()),
+            None => unsupported("thumbnail"),
+        }
     }
 
     fn capabilities(&self) -> CapabilitySet {

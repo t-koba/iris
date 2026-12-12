@@ -19,7 +19,7 @@ use iris_core_domain::{
         progress::ByteRange,
         read_handle::ReadHandle,
         session::BackendSession,
-        thumbnail::{ThumbnailHint, ThumbnailResult},
+        thumbnail::ThumbnailHint,
     },
 };
 use reqwest::StatusCode;
@@ -288,7 +288,7 @@ impl BackendAdapter for OneDriveAdapter {
         &self,
         object: &ObjectRef,
         hint: ThumbnailHint,
-    ) -> Result<ThumbnailResult, BackendError> {
+    ) -> Result<Vec<u8>, BackendError> {
         let unavailable = BackendError::Unsupported {
             operation: "Graph medium thumbnail",
         };

@@ -12,7 +12,6 @@ use iris_core_domain::types::progress::ByteRange;
 use iris_core_domain::types::progress::ProgressInfo;
 use iris_core_domain::types::read_handle::ReadHandle;
 use iris_core_domain::types::session::BackendSession;
-use iris_core_domain::types::thumbnail::{ThumbnailHint, ThumbnailResult};
 use iris_transfer::executor::{client_relay_copy, CopyRelayOptions};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -196,16 +195,6 @@ impl BackendAdapter for MemoryBackend {
     ) -> Result<OperationTicket, BackendError> {
         Err(BackendError::Unsupported {
             operation: "memory backend delete",
-        })
-    }
-
-    async fn get_thumbnail(
-        &self,
-        _object: &ObjectRef,
-        _hint: ThumbnailHint,
-    ) -> Result<ThumbnailResult, BackendError> {
-        Err(BackendError::Unsupported {
-            operation: "memory backend thumbnail",
         })
     }
 

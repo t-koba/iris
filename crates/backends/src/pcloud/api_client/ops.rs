@@ -155,11 +155,8 @@ impl PCloudApiClient {
                 operation: "get_thumbnail for this file type",
             });
         }
-        let bytes = response
-            .bytes()
+        self.read_bounded_body("getthumb", response, None, self.max_json_bytes)
             .await
-            .map_err(|e| internal_reqwest_error("getthumb", e))?;
-        Ok(bytes.to_vec())
     }
 
     pub async fn upload_file_to_folder(
@@ -313,7 +310,7 @@ impl PCloudApiClient {
         max_json_bytes: usize,
     ) -> Result<Option<T>, BackendError> {
         let bytes = self
-            .read_bounded_json_body(method, response, progress, max_json_bytes)
+            .read_bounded_body(method, response, progress, max_json_bytes)
             .await?;
         let body: PCloudResponse<T> =
             serde_json::from_slice(&bytes).map_err(|e| internal_response_error(method, e))?;
@@ -321,18 +318,18 @@ impl PCloudApiClient {
         Ok(body.data)
     }
 
-    async fn read_bounded_json_body(
+    async fn read_bounded_body(
         &self,
         method: &str,
         mut response: reqwest::Response,
         progress: Option<&watch::Sender<tokio::time::Instant>>,
-        max_json_bytes: usize,
+        limit: usize,
     ) -> Result<Vec<u8>, BackendError> {
         if response
             .content_length()
-            .is_some_and(|len| len > max_json_bytes as u64)
+            .is_some_and(|len| len > limit as u64)
         {
-            return Err(json_too_large_error(method, max_json_bytes));
+            return Err(body_too_large_error(method, limit));
         }
         let mut body = Vec::new();
         while let Some(chunk) = response
@@ -344,11 +341,8 @@ impl PCloudApiClient {
                 if let Some(progress) = progress {
                     progress.send_replace(tokio::time::Instant::now());
                 }
-                let remaining = max_json_bytes
-                    .checked_sub(body.len())
-                    .ok_or_else(|| json_too_large_error(method, max_json_bytes))?;
-                if chunk.len() > remaining {
-                    return Err(json_too_large_error(method, max_json_bytes));
+                if chunk.len() > limit - body.len() {
+                    return Err(body_too_large_error(method, limit));
                 }
                 body.extend_from_slice(&chunk);
             }
@@ -357,10 +351,10 @@ impl PCloudApiClient {
     }
 }
 
-fn json_too_large_error(method: &str, max_json_bytes: usize) -> BackendError {
+fn body_too_large_error(method: &str, limit: usize) -> BackendError {
     internal_response_error(
         method,
-        std::io::Error::other(format!("JSON body exceeds limit of {max_json_bytes} bytes")),
+        std::io::Error::other(format!("body exceeds limit of {limit} bytes")),
     )
 }
 
@@ -926,7 +920,7 @@ mod tests {
         api
     }
 
-    fn assert_json_too_large(error: &BackendError, method: &str) {
+    fn assert_body_too_large(error: &BackendError, method: &str) {
         assert_token_redacted(error);
         let display = error.to_string();
         assert!(display.contains(&format!("pCloud {method} response failed")));
@@ -1065,7 +1059,7 @@ mod tests {
             .stat_file(7)
             .await
             .expect_err("oversized body must fail");
-        assert_json_too_large(&error, "stat");
+        assert_body_too_large(&error, "stat");
         server.await.expect("mock server task");
     }
 
@@ -1079,7 +1073,7 @@ mod tests {
             .stat_file(7)
             .await
             .expect_err("oversized chunked body must fail on the stream bound");
-        assert_json_too_large(&error, "stat");
+        assert_body_too_large(&error, "stat");
         server.await.expect("mock server task");
     }
 
@@ -1126,7 +1120,7 @@ mod tests {
                 .list_folder(123456)
                 .await
                 .expect_err("folder response over configured cap must fail");
-            assert_json_too_large(&error, "listfolder");
+            assert_body_too_large(&error, "listfolder");
             server.await.expect("mock server task");
         }
     }
@@ -1158,7 +1152,7 @@ mod tests {
             .upload_file_to_folder(1, "entry.bin", b"small body".to_vec())
             .await
             .expect_err("oversized upload body must fail");
-        assert_json_too_large(&error, "uploadfile");
+        assert_body_too_large(&error, "uploadfile");
         server.await.expect("mock server task");
     }
 
@@ -1173,7 +1167,7 @@ mod tests {
             .upload_file_to_folder(1, "entry.bin", b"small body".to_vec())
             .await
             .expect_err("oversized chunked upload body must fail on the stream bound");
-        assert_json_too_large(&error, "uploadfile");
+        assert_body_too_large(&error, "uploadfile");
         server.await.expect("mock server task");
     }
 
@@ -1193,6 +1187,19 @@ mod tests {
             .contains("pCloud listfolder response failed"));
         assert!(matches!(error, BackendError::Internal(_)));
         server.await.expect("mock server task");
+    }
+
+    #[tokio::test]
+    async fn thumbnail_body_limit_applies_to_declared_and_chunked_lengths() {
+        for framing in [ResponseFraming::ContentLength, ResponseFraming::Chunked] {
+            let (base, server) = json_response_server(vec![0; 513], false, framing).await;
+            let error = client_with_json_limit(base, 512)
+                .get_thumb(1, 64, 64)
+                .await
+                .unwrap_err();
+            assert_body_too_large(&error, "getthumb");
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]

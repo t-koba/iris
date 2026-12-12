@@ -19,9 +19,7 @@ use iris_core_domain::types::options::{ConflictResolution, CopyOptions, DeleteMo
 use iris_core_domain::types::progress::ByteRange;
 use iris_core_domain::types::read_handle::ReadHandle;
 use iris_core_domain::types::session::BackendSession;
-use iris_core_domain::types::thumbnail::{
-    ImageFormat, ThumbnailHint, ThumbnailResult, ThumbnailSource,
-};
+use iris_core_domain::types::thumbnail::ThumbnailHint;
 use std::io;
 use std::path::Path;
 use std::pin::Pin;
@@ -675,20 +673,10 @@ impl BackendAdapter for PCloudAdapter {
         &self,
         object: &ObjectRef,
         hint: ThumbnailHint,
-    ) -> Result<ThumbnailResult, BackendError> {
+    ) -> Result<Vec<u8>, BackendError> {
         let (_, file_id) = Self::parse_id(object)?;
         let dim = hint.max_dimension;
-        let data = self.api().await?.get_thumb(file_id, dim, dim).await?;
-
-        Ok(ThumbnailResult {
-            data,
-            format: ImageFormat::Jpeg,
-            width: dim,
-            height: dim,
-            source: ThumbnailSource::DirectApi,
-            duration_secs: None,
-            page_count: None,
-        })
+        self.api().await?.get_thumb(file_id, dim, dim).await
     }
 
     async fn get_metadata(

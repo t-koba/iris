@@ -1,10 +1,6 @@
 use super::{preauthenticated_url, GraphClient, GraphError, GraphPage};
 use futures_util::{stream, TryStreamExt};
-use iris_core_domain::types::{
-    progress::ByteRange,
-    read_handle::ReadHandle,
-    thumbnail::{ImageFormat, ThumbnailResult, ThumbnailSource},
-};
+use iris_core_domain::types::{progress::ByteRange, read_handle::ReadHandle};
 use reqwest::{header, Response, StatusCode};
 use std::io;
 use tokio_util::io::StreamReader;
@@ -17,8 +13,6 @@ struct ThumbnailSet {
 #[derive(Default, serde::Deserialize)]
 #[serde(default)]
 struct Medium {
-    width: u32,
-    height: u32,
     url: String,
 }
 
@@ -50,7 +44,7 @@ impl GraphClient {
         self.send(request).await
     }
 
-    pub(super) async fn thumbnail(&self, id: &str) -> Result<Option<ThumbnailResult>, GraphError> {
+    pub(super) async fn thumbnail(&self, id: &str) -> Result<Option<Vec<u8>>, GraphError> {
         let mut endpoint = self.item_url(id, Some("thumbnails"))?;
         endpoint.query_pairs_mut().append_pair("select", "medium");
         let page: GraphPage<ThumbnailSet> = self.json(endpoint).await?;
@@ -70,30 +64,13 @@ impl GraphClient {
         if response.headers().contains_key(header::CONTENT_RANGE) {
             return Err(GraphError::InvalidDownload);
         }
-        let data = Self::bounded_body(
+        Self::bounded_body(
             response,
             self.limits.max_thumbnail_bytes,
             GraphError::InvalidDownload,
         )
-        .await?;
-        // Provisional metadata only. The pipeline decodes and measures before caching.
-        let format = match data.as_slice() {
-            [0xff, 0xd8, 0xff, ..] => ImageFormat::Jpeg,
-            bytes if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => ImageFormat::Png,
-            bytes if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") => {
-                ImageFormat::WebP
-            }
-            _ => return Ok(None),
-        };
-        Ok(Some(ThumbnailResult {
-            data,
-            format,
-            width: medium.width,
-            height: medium.height,
-            source: ThumbnailSource::DirectApi,
-            duration_secs: None,
-            page_count: None,
-        }))
+        .await
+        .map(Some)
     }
 
     pub(super) async fn download(
