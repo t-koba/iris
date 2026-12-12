@@ -213,24 +213,75 @@ pub(crate) mod retention {
         use iris_backends::localfs::stable_id::get_stable_id;
         use std::fs;
 
+        // Windows PowerShell's .NET Framework CreateDirectory overload applies
+        // the descriptor at creation. Elevated tokens can default to a group
+        // owner, so specify the user even for the OWNER RIGHTS fixture.
+        fn fixture_acl(root: &Path, grant: &str) {
+            let output = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", r#"
+                    $ErrorActionPreference = 'Stop'
+                    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+                    $acl = [Security.AccessControl.DirectorySecurity]::new()
+                    $acl.SetSecurityDescriptorSddlForm("O:${user}D:P" + $env:IRIS_GRANT.Replace('USER', $user), 'Owner,Access')
+                    $path = $env:IRIS_FIXTURE
+                    if ([IO.Directory]::Exists($path)) {
+                        [IO.Directory]::SetAccessControl($path, $acl)
+                    } else {
+                        [void][IO.Directory]::CreateDirectory($path, $acl)
+                    }
+                "#])
+                .env("IRIS_FIXTURE", root.join(r"nested\saved"))
+                .env("IRIS_GRANT", grant)
+                .output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
         fn setup() -> tempfile::TempDir {
             let temp = tempfile::tempdir().unwrap();
-            fs::create_dir_all(temp.path().join(r"nested\saved")).unwrap();
+            fs::create_dir(temp.path().join("nested")).unwrap();
+            fixture_acl(temp.path(), "(A;;FA;;;USER)");
             fs::write(temp.path().join(r"nested\原本"), b"original").unwrap();
             temp
         }
 
-        fn pin(root: &Path) -> Pending {
+        fn try_pin(root: &Path, sibling: &str) -> Result<Pending, Refused> {
             let relative = Path::new(r"nested\原本");
             Pending::pin(
                 root,
                 &get_stable_id(root).unwrap(),
                 relative,
                 &get_stable_id(&root.join(relative)).unwrap(),
-                Path::new("saved"),
-                &get_stable_id(&root.join(r"nested\saved")).unwrap(),
+                Path::new(sibling),
+                &get_stable_id(&root.join("nested").join(sibling)).unwrap(),
             )
-            .unwrap()
+        }
+
+        fn pin(root: &Path) -> Pending {
+            try_pin(root, "saved").unwrap()
+        }
+
+        #[test]
+        fn localfs_pinned_move_checks_directory_at_pin_and_retention() {
+            let temp = setup();
+            let root = temp.path();
+            fs::create_dir(root.join(r"nested\ordinary")).unwrap();
+            assert!(matches!(try_pin(root, "ordinary"), Err(Refused::Pin)));
+
+            fixture_acl(root, "(A;;FA;;;OW)");
+            let pending = pin(root);
+            let intent = pending.intent.clone();
+            let store = JobStore::open(&root.join("jobs.sqlite")).unwrap();
+            fixture_acl(root, "(A;;FA;;;USER)(A;;FR;;;S-1-0-0)");
+            assert_eq!(pending.retain(Some(&store)), Err(Refused::Rename));
+            assert!(matches!(try_pin(root, "saved"), Err(Refused::Pin)));
+            let (original, retained) = intent.paths().unwrap();
+            assert_eq!(fs::read(original).unwrap(), b"original");
+            assert!(!retained.try_exists().unwrap());
+            acknowledge(&store, &intent).unwrap();
         }
 
         #[test]
@@ -307,6 +358,8 @@ pub(crate) mod retention {
                 PathBuf::from(name)
             };
             assert_eq!(acknowledge(&store, &selected), Err(Refused::Pin));
+            // A later directory ACL change must not strand an existing file.
+            fixture_acl(root, "(A;;FA;;;USER)(A;;FR;;;S-1-0-0)");
             fs::write(stream(&retained), b"extra").unwrap();
             // Preserve the recovery directory and file IDs under a different
             // original parent at the same spelling.

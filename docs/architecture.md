@@ -392,6 +392,15 @@ pre-existing, identity-checked sibling directory. The journal requires distinct
 parents, so the random retained name is **inside** that directory, not beside the
 file. With both handles and the physical ancestry held, it waits for a durable
 file-backed JobStore insert before renaming by handle without replacement.
+At open and again immediately before retention, the held directory must be
+owned by the process token user and have a protected DACL with exactly one
+explicit full-access allow ACE for that user or OWNER RIGHTS. These checks
+are observations, not locks against subsequent ACL edits. They do not protect
+against existing file access, rights on the parent, privileged processes or
+same-user changes. The rename preserves the original file ACL and streams;
+the directory check does not make the file itself private. Lookup and restore
+do not require the directory to remain private.
+
 Errors and cancellation never trigger cleanup. After restart, `locate` checks
 both recorded identities (parent and file) at a candidate name; no proof does
 not mean absence. Lookup is read-only. Explicit restore requires the exact

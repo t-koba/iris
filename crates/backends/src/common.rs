@@ -404,7 +404,10 @@ pub(crate) enum WindowsSecurityOperation<'a> {
         path: std::path::PathBuf,
     },
     VerifyStagedWriterDacl {
-        handle: isize,
+        handle: BorrowedHandle<'a>,
+    },
+    VerifyRecoveryDirectory {
+        handle: BorrowedHandle<'a>,
     },
     FinalizeStagedAbsent {
         stage: std::path::PathBuf,
@@ -467,10 +470,8 @@ pub(crate) fn sentinel_relative_name_is_creatable(name: &str) -> bool {
 
 #[cfg(windows)]
 pub(crate) fn windows_security_operation(op: WindowsSecurityOperation<'_>) -> std::io::Result<()> {
-    // Single audited Win32 boundary for staging: the protected owner-rights
-    // directory creation and the handle-bound staged finalization share one
-    // block so the token audit stays at its reviewed baseline. No pre-existing
-    // path is ever hardened.
+    // Staging and recovery share handle-bound security checks. No
+    // pre-existing directory is ever hardened here.
     unsafe {
         match op {
             WindowsSecurityOperation::RenameAbsent {
@@ -601,127 +602,124 @@ pub(crate) fn windows_security_operation(op: WindowsSecurityOperation<'_>) -> st
                 LocalFree(dacl as _);
                 created
             }
-            WindowsSecurityOperation::VerifyStagedWriterDacl { handle } => {
+            WindowsSecurityOperation::VerifyStagedWriterDacl { handle }
+            | WindowsSecurityOperation::VerifyRecoveryDirectory { handle } => {
+                use std::io::{Error, ErrorKind};
+                use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
                 use windows_sys::Win32::Foundation::{LocalFree, GENERIC_ALL};
                 use windows_sys::Win32::Security::Authorization::{
                     GetSecurityInfo, SE_FILE_OBJECT,
                 };
                 use windows_sys::Win32::Security::{
-                    CreateWellKnownSid, EqualSid, GetAce, GetSecurityDescriptorControl,
-                    WinCreatorOwnerRightsSid, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
-                    INHERITED_ACE, OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID,
-                    SE_DACL_PROTECTED,
+                    EqualSid, GetAce, GetSecurityDescriptorControl, GetTokenInformation,
+                    IsWellKnownSid, TokenUser, WinCreatorOwnerRightsSid, ACCESS_ALLOWED_ACE,
+                    ACE_HEADER, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, INHERITED_ACE,
+                    OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PSID, SECURITY_MAX_SID_SIZE,
+                    SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
                 };
                 use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
-                let file_handle = handle as *mut std::ffi::c_void;
-                if file_handle.is_null() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "staged writer handle is not bound",
-                    ));
-                }
-                let mut dacl: *mut windows_sys::Win32::Security::ACL = std::ptr::null_mut();
-                let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+                use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+                let recovery =
+                    matches!(op, WindowsSecurityOperation::VerifyRecoveryDirectory { .. });
+                let mut info = DACL_SECURITY_INFORMATION;
+                let mut owner: PSID = std::ptr::null_mut();
+                let owner_out = if recovery {
+                    info |= OWNER_SECURITY_INFORMATION;
+                    std::ptr::addr_of_mut!(owner)
+                } else {
+                    std::ptr::null_mut()
+                };
+                let mut dacl = std::ptr::null_mut();
+                let mut descriptor = std::ptr::null_mut();
                 let status = GetSecurityInfo(
-                    file_handle,
+                    handle.as_raw_handle(),
                     SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION,
-                    std::ptr::null_mut(),
+                    info,
+                    owner_out,
                     std::ptr::null_mut(),
                     &mut dacl,
                     std::ptr::null_mut(),
                     &mut descriptor,
                 );
                 if status != 0 {
-                    if !descriptor.is_null() {
-                        LocalFree(descriptor as _);
+                    return Err(Error::from_raw_os_error(status as i32));
+                }
+                // Owner, DACL and ACE all borrow this one OS descriptor. Release
+                // it after every validation path, including token query errors.
+                let result = (|| {
+                    let invalid =
+                        || Error::new(ErrorKind::InvalidInput, "unexpected owner or private DACL");
+                    if descriptor.is_null() || dacl.is_null() || (*dacl).AceCount != 1 {
+                        return Err(invalid());
                     }
-                    return Err(std::io::Error::from_raw_os_error(status as i32));
-                }
-                if descriptor.is_null() || dacl.is_null() {
-                    if !descriptor.is_null() {
-                        LocalFree(descriptor as _);
+                    let mut control = 0;
+                    let mut revision = 0;
+                    if GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) == 0 {
+                        return Err(Error::last_os_error());
                     }
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "staged DACL is unavailable",
-                    ));
-                }
-                let mut control: u16 = 0;
-                let mut revision: u32 = 0;
-                if GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) == 0 {
-                    let error = std::io::Error::last_os_error();
-                    LocalFree(descriptor as _);
-                    return Err(error);
-                }
-                if (control & SE_DACL_PROTECTED) != 0 {
-                    LocalFree(descriptor as _);
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "staged DACL is protected",
-                    ));
-                }
-                if (*dacl).AceCount != 1 {
-                    LocalFree(descriptor as _);
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "staged DACL is not owner-only",
-                    ));
-                }
-                let mut sid_buf = [0u32; 17];
-                let mut sid_len = std::mem::size_of_val(&sid_buf) as u32;
-                if CreateWellKnownSid(
-                    WinCreatorOwnerRightsSid,
-                    std::ptr::null_mut(),
-                    sid_buf.as_mut_ptr() as PSID,
-                    &mut sid_len,
-                ) == 0
-                {
-                    let error = std::io::Error::last_os_error();
-                    LocalFree(descriptor as _);
-                    return Err(error);
-                }
-                let owner_rights: PSID = sid_buf.as_mut_ptr() as PSID;
-                let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
-                if GetAce(dacl, 0, &mut ace) == 0 || ace.is_null() {
-                    LocalFree(descriptor as _);
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "staged DACL entry is unavailable",
-                    ));
-                }
-                let header = &*(ace as *const windows_sys::Win32::Security::ACE_HEADER);
-                let matched = if header.AceType == 0 && header.AceSize as usize >= 12 {
-                    let mask = *(ace as *const u8).add(4) as u32
-                        | (*(ace as *const u8).add(5) as u32) << 8
-                        | (*(ace as *const u8).add(6) as u32) << 16
-                        | (*(ace as *const u8).add(7) as u32) << 24;
-                    let ace_sid = (ace as *const u8).add(8) as PSID;
-                    let flags = header.AceFlags as u32;
-                    // Inherited OWNER RIGHTS files carry INHERITED_ACE; Windows may
-                    // retain the parent OI/CI propagation bits on the inherited
-                    // ACE. Require INHERITED_ACE and forbid any other flag so a
-                    // broadened or explicit ACE still fails closed.
-                    const ALLOWED_INHERIT_FLAGS: u32 =
-                        INHERITED_ACE | OBJECT_INHERIT_ACE as u32 | CONTAINER_INHERIT_ACE as u32;
-                    // Windows maps GENERIC_ALL to FILE_ALL_ACCESS on an
-                    // effective file ACE; accept only these equivalent full
-                    // access masks, never a partial or extra-rights mask.
-                    (mask == GENERIC_ALL || mask == FILE_ALL_ACCESS)
-                        && (flags & INHERITED_ACE) != 0
-                        && (flags & !ALLOWED_INHERIT_FLAGS) == 0
-                        && EqualSid(owner_rights, ace_sid) != 0
-                } else {
-                    false
-                };
-                LocalFree(descriptor as _);
-                if !matched {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "staged DACL is not owner-only",
-                    ));
-                }
-                Ok(())
+                    if (control & SE_DACL_PROTECTED != 0) != recovery {
+                        return Err(invalid());
+                    }
+                    if recovery {
+                        let mut token = std::ptr::null_mut();
+                        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                            return Err(Error::last_os_error());
+                        }
+                        let token = OwnedHandle::from_raw_handle(token);
+                        // TOKEN_USER followed by space for the largest Windows SID.
+                        #[repr(C)]
+                        struct UserBuffer {
+                            user: TOKEN_USER,
+                            sid: [u8; SECURITY_MAX_SID_SIZE as usize],
+                        }
+                        let mut buffer = std::mem::MaybeUninit::<UserBuffer>::uninit();
+                        let mut size = 0;
+                        if GetTokenInformation(
+                            token.as_raw_handle(),
+                            TokenUser,
+                            buffer.as_mut_ptr().cast(),
+                            std::mem::size_of::<UserBuffer>() as u32,
+                            &mut size,
+                        ) == 0
+                        {
+                            return Err(Error::last_os_error());
+                        }
+                        // Read only the initialized header; SID points into buffer.
+                        if owner.is_null() || EqualSid(owner, (*buffer.as_ptr()).user.User.Sid) == 0
+                        {
+                            return Err(invalid());
+                        }
+                    }
+                    let mut ace = std::ptr::null_mut();
+                    if GetAce(dacl, 0, &mut ace) == 0 || ace.is_null() {
+                        return Err(invalid());
+                    }
+                    let header = &*ace.cast::<ACE_HEADER>();
+                    // Only a plain ACCESS_ALLOWED_ACE (type 0) with an effective
+                    // full grant. Windows may map GENERIC_ALL to FILE_ALL_ACCESS.
+                    if header.AceType != 0
+                        || usize::from(header.AceSize) < std::mem::size_of::<ACCESS_ALLOWED_ACE>()
+                    {
+                        return Err(invalid());
+                    }
+                    let allow = ace.cast::<ACCESS_ALLOWED_ACE>();
+                    let sid = std::ptr::addr_of_mut!((*allow).SidStart).cast();
+                    // Staging requires inherited OWNER RIGHTS. Recovery requires
+                    // an explicit grant; only propagation bits are optional.
+                    let required = if recovery { 0 } else { INHERITED_ACE };
+                    let propagation = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+                    if !matches!((*allow).Mask, GENERIC_ALL | FILE_ALL_ACCESS)
+                        || u32::from(header.AceFlags) & !propagation != required
+                        || (IsWellKnownSid(sid, WinCreatorOwnerRightsSid) == 0
+                            && (!recovery || EqualSid(owner, sid) == 0))
+                    {
+                        return Err(invalid());
+                    }
+                    Ok(())
+                })();
+                LocalFree(descriptor);
+                result
             }
             WindowsSecurityOperation::FinalizeStagedAbsent {
                 stage,

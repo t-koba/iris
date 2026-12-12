@@ -973,6 +973,14 @@ pub mod windows {
         target: crate::common::WindowsRenameTarget,
     }
 
+    fn verify_recovery_directory(directory: &File) -> io::Result<()> {
+        crate::common::windows_security_operation(
+            crate::common::WindowsSecurityOperation::VerifyRecoveryDirectory {
+                handle: directory.as_handle(),
+            },
+        )
+    }
+
     impl RecoverySibling {
         pub fn hold(parent: &File, leaf: &Path, expected: &StableId) -> io::Result<Self> {
             use crate::common::WindowsRenameTarget;
@@ -981,6 +989,7 @@ pub mod windows {
             WindowsRenameTarget::new(leaf.as_os_str())?;
             let path = Path::new(&final_path_by_handle(parent)?).join(leaf);
             let directory = rename_directory(&path, expected)?;
+            verify_recovery_directory(&directory)?;
             let mut bytes = [0; 16];
             SystemRandom::new()
                 .fill(&mut bytes)
@@ -1003,6 +1012,7 @@ pub mod windows {
         }
 
         pub fn rename_no_replace(self, source: &File) -> io::Result<()> {
+            verify_recovery_directory(&self.directory)?;
             self.target
                 .rename_no_replace(source.as_handle(), self.directory.as_handle())
         }

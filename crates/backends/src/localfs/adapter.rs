@@ -1595,7 +1595,7 @@ fn open_verified_staged_writer(
     use std::os::windows::fs::{
         MetadataExt as _VerifiedMetaExt, OpenOptionsExt as _VerifiedOpenExt,
     };
-    use std::os::windows::io::{AsHandle as _VerifiedHandleExt, AsRawHandle as _VerifiedRawExt};
+    use std::os::windows::io::AsHandle as _VerifiedHandleExt;
     use windows_sys::Win32::Foundation::GENERIC_WRITE;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -1637,13 +1637,12 @@ fn open_verified_staged_writer(
     // carry the single inherited OWNER RIGHTS allow ACE. The check runs through
     // the audited Windows security boundary against the open handle, never a
     // pathname, so a swapped or broadened DACL cannot reach the stream.
-    {
-        let raw = file.as_raw_handle() as isize;
-        crate::common::windows_security_operation(
-            crate::common::WindowsSecurityOperation::VerifyStagedWriterDacl { handle: raw },
-        )
-        .map_err(|e| BackendError::Internal(Box::new(e)))?;
-    }
+    crate::common::windows_security_operation(
+        crate::common::WindowsSecurityOperation::VerifyStagedWriterDacl {
+            handle: file.as_handle(),
+        },
+    )
+    .map_err(|e| BackendError::Internal(Box::new(e)))?;
     Ok(file)
 }
 
