@@ -222,7 +222,7 @@ pub(crate) mod retention {
         probe(format!(
             "DISCARD-PROBE with_parent ancestors_released={ancestors_released} file_ok={} file_matches={}",
             file_id.is_ok(),
-            file_id.as_deref() == Ok(pin.stable_id.0.as_str()),
+            file_id.as_ref().ok().map(String::as_str) == Some(pin.stable_id.0.as_str()),
         ));
         if ancestors_released || file_id.map_err(|_| Refused::Pin)? != pin.stable_id.0 {
             return Err(Refused::Pin);
