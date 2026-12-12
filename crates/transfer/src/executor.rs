@@ -2901,9 +2901,20 @@ mod tests {
     #[tokio::test]
     async fn server_move_verifies_the_pinned_revision_even_when_live_etag_matches() {
         let original = b"old revision";
-        for corrupt in [false, true] {
+        for (corrupt, short, omit_length) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, true, true),
+        ] {
+            let valid = !corrupt && !short;
             let mut backend = MockBackend::new("versioned", corrupt);
             backend.versioned = true;
+            if short {
+                // Both verification reads return the same prefix of the pinned bytes.
+                backend.short_next_reads(2);
+                backend.read_without_content_length = omit_length;
+            }
             let src = make_ref("versioned", "a.bin");
             let mut dst = make_ref("versioned", "b.bin");
             dst.key.stable_id = StableId("b.bin".into());
@@ -2921,16 +2932,18 @@ mod tests {
                 },
             )
             .await;
-            assert_eq!(result.is_ok(), !corrupt, "{result:?}");
-            assert_eq!(rx.borrow().files_completed, u64::from(!corrupt));
-            if corrupt {
+            assert_eq!(result.is_ok(), valid, "{result:?}");
+            assert_eq!(rx.borrow().files_completed, u64::from(valid));
+            if short {
+                assert!(result.unwrap_err().to_string().contains("size mismatch"));
+            } else if corrupt {
                 assert!(result.unwrap_err().to_string().contains("hash mismatch"));
             }
             assert_ne!(backend.get(&src.display_path).unwrap(), original);
             assert_eq!(backend.pin_release_calls.load(Ordering::Relaxed), 1);
             assert_eq!(
                 *backend.removed_revision.lock().unwrap(),
-                (!corrupt).then(|| original.to_vec())
+                valid.then(|| original.to_vec())
             );
             assert!(backend.deleted_paths().is_empty());
         }
