@@ -184,16 +184,6 @@ pub(crate) mod retention {
             recovery_dir: &Path,
             directory_id: &StableId,
         ) -> Result<Self, Refused> {
-            // Do not let component normalization turn a directory spelling
-            // into a file or an alternate stream into a base-file operation.
-            let bytes = relative.as_os_str().as_encoded_bytes();
-            if bytes.contains(&b':')
-                || !relative
-                    .file_name()
-                    .is_some_and(|leaf| bytes.ends_with(leaf.as_encoded_bytes()))
-            {
-                return Err(Refused::Pin);
-            }
             let (ancestors, chain, file) =
                 pin_ntfs_regular_file(root, relative, expected, Some(root_id))
                     .map_err(|_| Refused::Pin)?;

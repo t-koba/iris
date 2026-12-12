@@ -950,19 +950,27 @@ fn production_pin_rejects_traversal_absolute_and_reparse() {
     let trusted_root = super::stable_id::get_stable_id(&root).unwrap();
     let trusted_temp = super::stable_id::get_stable_id(temp.path()).unwrap();
 
-    // Traversal and absolute paths never reach the handle.
-    assert!(prod::pin_ntfs_regular_file(
-        &root,
-        Path::new("../outside/secret"),
-        &expected,
-        Some(&trusted_root)
-    )
-    .is_err());
-    assert!(
-        prod::pin_ntfs_regular_file(&root, Path::new(""), &expected, Some(&trusted_root)).is_err()
-    );
-    assert!(validate_relative_components(Path::new("../x")).is_err());
-    assert!(validate_relative_components(Path::new("")).is_err());
+    for spelling in [
+        "../outside/secret",
+        r"C:\outside\file",
+        "",
+        "file/",
+        r"file\",
+        "file/.",
+        r"file\.",
+        r"file/\.",
+        r"dir\file./.",
+        "file:stream",
+        "dir:stream/file",
+    ] {
+        let path = Path::new(spelling);
+        assert_eq!(
+            validate_relative_components(path).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(prod::pin_ntfs_regular_file(&root, path, &expected, Some(&trusted_root)).is_err());
+    }
+    assert!(validate_relative_components(Path::new(r"dir/./file.")).is_ok());
 
     // Symlink file and symlink component are rejected by handle reparse check
     // or by the final-path remainder mismatch.

@@ -302,25 +302,24 @@ pub fn require_move_source_pin<'a>(
 
 /// Reject traversal, absolute and non-normal components. Regular-file pins only.
 pub fn validate_relative_components(relative: &Path) -> io::Result<()> {
-    let mut count = 0;
-    for component in relative.components() {
-        match component {
-            Component::Normal(_) => count += 1,
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "move source path '{}' must be relative with only normal components",
-                        relative.display()
-                    ),
-                ));
-            }
+    // Components discard trailing separators and `/.`. Check the raw NT
+    // leaf first, without rejecting internal `.` or filenames ending in `.`.
+    if cfg!(windows) {
+        let bytes = relative.as_os_str().as_encoded_bytes();
+        let leaf = bytes.rsplit(|b| matches!(b, b'/' | b'\\')).next();
+        if matches!(leaf, Some(b"" | b".")) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "move source must name a file",
+            ));
         }
     }
-    if count == 0 {
+    if relative.as_os_str().is_empty() || !relative.components().all(|component| {
+        matches!(component, Component::Normal(name) if !cfg!(windows) || crate::common::is_nt_component(name))
+    }) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "move source must name a regular file, not the root",
+            "move source must be relative with only normal file name components",
         ));
     }
     Ok(())
@@ -1260,31 +1259,11 @@ pub mod windows {
                 "move source root identity is unavailable",
             ))
         })?;
-        let mut components: Vec<std::ffi::OsString> = Vec::new();
-        for component in relative.components() {
-            match component {
-                Component::Normal(name) => components.push(name.to_os_string()),
-                _ => {
-                    return Err(map_pin_error(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "move source path '{}' must be relative with only normal components",
-                            relative.display()
-                        ),
-                    )));
-                }
-            }
-        }
-        if components.is_empty() {
-            return Err(map_pin_error(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "move source must name a regular file, not the root",
-            )));
-        }
+        let components: Vec<_> = relative.iter().collect();
         if !root.is_absolute() {
             return Err(map_pin_error(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("move source root '{}' must be absolute", root.display()),
+                "move source root must be absolute",
             )));
         }
         let (probe_handle, canonical_root_final) = match purpose {
@@ -1499,7 +1478,7 @@ pub mod windows {
             prev_dir_final = cur_final;
             chain.push(handle);
         }
-        current.push(&components[components.len() - 1]);
+        current.push(components[components.len() - 1]);
         let file_handle = match pin_file(&current) {
             Ok(handle) => handle,
             Err(error) => {
@@ -1552,7 +1531,7 @@ pub mod windows {
                 ));
             }
             // Prove the file remains under its retained parent directory.
-            let file_name = Path::new(&components[components.len() - 1]);
+            let file_name = Path::new(components[components.len() - 1]);
             let Some(parent_remainder) = super::final_path_remainder(&prev_dir_final, &file_final)
             else {
                 return Err(io::Error::new(
@@ -1725,6 +1704,8 @@ mod tests {
         assert!(validate_relative_components(Path::new("a/../b")).is_err());
         // `CurDir` normalizes away in `components()` and stays within root.
         assert!(validate_relative_components(Path::new("a/./b")).is_ok());
+        #[cfg(not(windows))]
+        assert!(validate_relative_components(Path::new(r"a:b\c/.")).is_ok());
         #[cfg(windows)]
         assert!(validate_relative_components(Path::new("C:\\a")).is_err());
         #[cfg(not(windows))]
