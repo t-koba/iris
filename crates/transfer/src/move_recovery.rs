@@ -247,6 +247,63 @@ pub(crate) mod retention {
                 directory,
             })
         }
+
+        /// Best-effort removal of the exact sibling this configuration
+        /// created, after a definite failure before any durable record could
+        /// refer to it. The directory identity is re-verified under the live
+        /// source pin, no journal row may reference it, and it must still be
+        /// empty. Anything else (drained pin, recorded row, non-empty or
+        /// unverifiable directory) is preserved untouched.
+        pub fn discard_if_empty(&self, object: &ObjectRef) -> bool {
+            let pin = match require_move_source_pin(object, &self.backend) {
+                Ok(pin) => pin,
+                Err(_) => return false,
+            };
+            let Some((volume, index)) =
+                self.directory
+                    .0
+                    .split_once(':')
+                    .and_then(|(volume, index)| {
+                        Some((volume.parse::<u64>().ok()?, index.parse::<u64>().ok()?))
+                    })
+            else {
+                return false;
+            };
+            let mut after: Option<String> = None;
+            loop {
+                let page = match self.store.move_recoveries(after.as_deref(), 64) {
+                    Ok(page) => page,
+                    Err(_) => return false,
+                };
+                if page.is_empty() {
+                    break;
+                }
+                if page
+                    .iter()
+                    .any(|row| row.volume == volume && row.recovery_parent == index)
+                {
+                    return false;
+                }
+                let exhausted = page.len() < 64;
+                after = page.last().map(|row| row.recovery_id.clone());
+                if exhausted {
+                    break;
+                }
+            }
+            let leaf = self.leaf.clone();
+            let expected = self.directory.clone();
+            let removed = with_parent(&self.store, pin, |parent, _| {
+                let sibling = RecoverySibling::hold(parent, Path::new(&leaf), &expected)?;
+                let directory = PathBuf::from(final_path_by_handle(sibling.directory())?);
+                let mut entries = std::fs::read_dir(&directory)?;
+                if entries.next().is_some() {
+                    return Ok(false);
+                }
+                drop(sibling);
+                Ok(std::fs::remove_dir(&directory).is_ok())
+            });
+            matches!(removed, Ok(true))
+        }
     }
 
     impl Reservation {

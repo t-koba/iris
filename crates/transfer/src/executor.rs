@@ -342,8 +342,10 @@ impl RetainedMoveProposal {
                 operation: "retention preflight",
             })?
         };
+        let cleanup = retention.clone();
+        let cleanup_object = self.pinned.clone();
         let (dst_backend, dst) = self.reservation.relay_target();
-        move_via_copy_with_verify_and_control(
+        let result = move_via_copy_with_verify_and_control(
             &*self.source,
             &self.pinned,
             dst_backend,
@@ -356,7 +358,17 @@ impl RetainedMoveProposal {
                 ..Default::default()
             },
         )
-        .await
+        .await;
+        if result.is_err() {
+            // The sibling this attempt created has no durable owner unless a
+            // recovery row was recorded; discard it only when it is still the
+            // exact, empty directory (see MoveRetention::discard_if_empty).
+            let _ = tokio::task::spawn_blocking(move || {
+                cleanup.discard_if_empty(&cleanup_object);
+            })
+            .await;
+        }
+        result
     }
 }
 
@@ -3866,10 +3878,9 @@ mod tests {
             b"existing destination wins"
         );
         assert!(store.move_recoveries(None, 1).unwrap().is_empty());
-        // The private sibling may exist but must stay empty on conflict.
-        if sibling.try_exists().unwrap() {
-            assert!(std::fs::read_dir(&sibling).unwrap().next().is_none());
-        }
+        // A definite late conflict owns cleanup: the app-created private
+        // sibling is gone, not merely empty.
+        assert!(!sibling.try_exists().unwrap());
     }
 
     #[cfg(windows)]
