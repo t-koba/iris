@@ -3447,13 +3447,49 @@ mod tests {
 
         let temp = TempDir::new().expect("tempdir");
         let reference_path = temp.path().join("reference.txt");
+        let acl_reference_path = temp.path().join("acl-reference.txt");
         std::fs::write(&reference_path, b"reference").expect("direct-parent reference");
+        std::fs::write(&acl_reference_path, b"custom ACL reference").expect("ACL reference");
         let dst_path = temp.path().join("dst.txt");
         std::fs::write(&dst_path, b"original bytes").expect("existing destination");
+        let apply_synthetic_dacl = |path: &std::path::Path| {
+            for args in [
+                vec!["/inheritancelevel:d".to_owned()],
+                vec!["/grant".to_owned(), "*S-1-5-21-0-0-0-424242:R".to_owned()],
+            ] {
+                let output = std::process::Command::new("icacls")
+                    .arg(path)
+                    .args(&args)
+                    .output()
+                    .expect("run icacls for synthetic DACL");
+                assert!(
+                    output.status.success(),
+                    "icacls failed to set synthetic protected DACL; stdout: {}; stderr: {}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        };
+        // Preserve inherited access for the runner, but make both DACLs
+        // protected and add the same unassigned synthetic SID ACE. The audit
+        // helper compares exact ACE bytes and the DACL protection bit.
+        apply_synthetic_dacl(&dst_path);
+        apply_synthetic_dacl(&acl_reference_path);
+        let (_, _, before_matches_parent) =
+            windows_staging_audit(temp.path(), &dst_path, &reference_path)
+                .expect("baseline parent-DACL audit");
+        assert!(
+            !before_matches_parent,
+            "synthetic protected DACL must differ from the inherited parent DACL"
+        );
+        let (_, _, before_matches_synthetic) =
+            windows_staging_audit(temp.path(), &dst_path, &acl_reference_path)
+                .expect("baseline synthetic-DACL audit");
+        assert!(
+            before_matches_synthetic,
+            "destination and synthetic reference must begin with identical DACL entries/protection"
+        );
         let before = get_stable_id(&dst_path).expect("initial file identity");
-        let (before_private, _, before_equal) =
-            windows_staging_audit(temp.path(), &dst_path, &reference_path).expect("baseline audit");
-        let _ = (before_private, before_equal);
         let target = WriteDestination::new_staged(&dst_path).expect("stage");
         let staging_dir = target
             .path()
@@ -3484,6 +3520,13 @@ mod tests {
             before,
             "existing-file overwrite must reuse the file object and its DACL"
         );
+        let (_, _, after_matches_synthetic) =
+            windows_staging_audit(temp.path(), &dst_path, &acl_reference_path)
+                .expect("post-overwrite synthetic-DACL audit");
+        assert!(
+            after_matches_synthetic,
+            "in-place overwrite must preserve the destination's custom ACEs and DACL protection"
+        );
         let entries: Vec<_> = std::fs::read_dir(temp.path())
             .expect("list")
             .map(|entry| {
@@ -3506,8 +3549,8 @@ mod tests {
         );
         assert_eq!(
             entries.len(),
-            2,
-            "overwrite must leave only reference and destination, found {entries:?}"
+            3,
+            "overwrite must leave only the two references and destination, found {entries:?}"
         );
     }
 
