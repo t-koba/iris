@@ -26,7 +26,7 @@ pub use backend_lifecycle::sharepoint::{
 pub(crate) use fileops_dispatch::local_list_entry;
 pub use fileops_dispatch::CreatedFolder;
 #[cfg(windows)]
-pub(crate) use retained_move::{prepare_retained_proposal, RetainedMoveReview};
+pub(crate) use retained_move::prepare_retained_proposal;
 pub use thumbnail_bridge::ThumbnailGenerationError;
 #[cfg(test)]
 pub(crate) use transfer_driver::tests::{

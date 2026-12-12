@@ -685,7 +685,13 @@ fn try_start_retained_move(
     state.retained_move_preparing = Some(job_id.clone());
     Some(Task::perform(
         crate::runtime::prepare_retained_proposal(job_id.clone(), item.clone()),
-        |(job_id, item, result)| Message::RetainedMoveReady(job_id, item, result),
+        |(job_id, item, result)| {
+            Message::RetainedMoveReady(
+                job_id,
+                item,
+                result.map(|review| (review.source, review.destination, review.recovery)),
+            )
+        },
     ))
 }
 

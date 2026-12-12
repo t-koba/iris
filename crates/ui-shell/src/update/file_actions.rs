@@ -1259,7 +1259,7 @@ fn handle_retained_move_ready(
     state: &mut AppState,
     job_id: iris_core_domain::types::transfer::JobId,
     item: crate::state::PendingFileItem,
-    result: Result<crate::runtime::RetainedMoveReview, String>,
+    result: Result<(String, String, String), String>,
 ) -> iced::Task<crate::messages::Message> {
     use crate::state::DialogState;
 
@@ -1272,7 +1272,7 @@ fn handle_retained_move_ready(
     }
     state.retained_move_preparing = None;
     match result {
-        Ok(review) => {
+        Ok((source, destination, recovery)) => {
             if state.pending_operation.is_some() || state.active_dialog.is_some() {
                 app_runtime().remove_retained_move_proposal(&job_id);
                 state.add_notification(
@@ -1285,9 +1285,9 @@ fn handle_retained_move_ready(
             }
             state.active_dialog = Some(DialogState::RetainedMoveConfirm {
                 job_id,
-                source: review.source,
-                destination: review.destination,
-                recovery: review.recovery,
+                source,
+                destination,
+                recovery,
                 item,
             });
             iced::Task::none()
@@ -1356,7 +1356,7 @@ fn handle_retained_move_confirm(
         speed_bps: None,
     });
     let max_in_flight =
-        crate::update::file_ops::max_concurrent_transfers_for_items(&[item.clone()]);
+        crate::update::file_ops::max_concurrent_transfers_for_items(std::slice::from_ref(&item));
     let persisted_items = vec![item.clone()];
     let mut pending = PendingFileOperation::new(
         job_id.clone(),
