@@ -441,10 +441,14 @@ Database operations are neither atomic with filesystem changes nor a guarantee
 of their ordering across power loss.
 
 Windows Jobs offers read-only inspection independently of active jobs. Only explicit
-inspection, refresh or next reads the journal, off the UI thread. Each page shows
-one record with one lookahead by recovery ID, not a snapshot: refresh to see earlier
-insertions. Closing discards the page and invalidates outstanding replies. Quoted
-native paths are recorded names, not filesystem observations. The UI never locates,
-restores or acknowledges records. There is no automatic cleanup or restore,
+inspection, refresh or next pages through the journal, off the UI thread. Each page
+shows one record with one lookahead by recovery ID: refresh to see earlier insertions.
+Quoted native paths are recorded names, not filesystem observations. Only Check
+requests file access. A single-use token binds the click and reply to the private
+row snapshot; closing or paging invalidates it even when the same ID returns.
+The blocking worker requires that exact file-backed row before probing either path,
+shares `locate`’s retained-first identity checks, and rereads the row under the pin.
+It drops the pin before returning only a point-in-time match or no verification.
+The UI never restores or acknowledges records. There is no automatic cleanup or restore,
 private directory provisioning or production LocalFS copy-delete Move;
 retention remains disconnected from transfer verification and disposition.

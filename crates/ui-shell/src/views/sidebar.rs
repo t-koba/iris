@@ -519,18 +519,42 @@ fn move_inspector(inspection: &MoveInspection) -> Element<'_, Message> {
     if !matches!(inspection, MoveInspection::Loading(_)) {
         controls = controls.push(action("command-refresh", JobMessage::InspectMoves));
     }
+    let mut buttons = Column::new().push(controls.wrap());
     let body: Element<'_, Message> = match inspection {
         MoveInspection::Closed => return action("move-records", JobMessage::InspectMoves).into(),
         MoveInspection::Loading(_) => text(tr("pane-loading")).size(11).into(),
         MoveInspection::Empty => text(tr("move-records-empty")).size(11).into(),
         MoveInspection::Unavailable => text(tr("move-records-unavailable")).size(11).into(),
-        MoveInspection::Record(record) => {
-            if record.next_after.is_some() {
-                controls = controls.push(action("move-records-next", JobMessage::NextMove));
+        MoveInspection::Record {
+            record,
+            token,
+            check,
+        } => {
+            use crate::state::MoveCheck;
+            use iris_transfer::move_recovery::VerifiedLocation;
+            let note = match check {
+                MoveCheck::Unchecked => "move-records-note",
+                MoveCheck::Checking => "move-records-checking",
+                MoveCheck::Checked(None) => "move-records-unverified",
+                MoveCheck::Checked(Some(VerifiedLocation::Original)) => "move-records-at-original",
+                MoveCheck::Checked(Some(VerifiedLocation::Retained)) => "move-records-at-recovery",
+            };
+            let mut actions = Row::new().push(
+                button(text(tr("move-records-check")).size(11))
+                    .padding(2)
+                    .style(button::text)
+                    .on_press_maybe(
+                        (!matches!(check, MoveCheck::Checking))
+                            .then(|| JobMessage::CheckMove(token.clone()).into()),
+                    ),
+            );
+            if record.has_next {
+                actions = actions.push(action("move-records-next", JobMessage::NextMove));
             }
+            buttons = buttons.push(actions.wrap());
             let path = |value| text(value).size(11).wrapping(text::Wrapping::Glyph);
             iced::widget::column![
-                text(tr("move-records-note")).size(11),
+                text(tr(note)).size(11),
                 text(tr("move-records-original")).size(11),
                 path(record.original.as_str()),
                 text(tr("move-records-recovery")).size(11),
@@ -542,7 +566,7 @@ fn move_inspector(inspection: &MoveInspection) -> Element<'_, Message> {
         }
     };
     iced::widget::column![
-        controls.wrap(),
+        buttons,
         container(scrollable(body).id(crate::app::ids::move_inspector_scroll_id()))
             .max_height(theme::SIDEBAR_JOBS_MAX_HEIGHT / 2.0)
     ]

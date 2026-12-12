@@ -2,8 +2,15 @@ use super::*;
 use crate::messages::JobMessage;
 use iris_core_domain::types::transfer::JobId;
 
-use crate::state::MoveInspection;
+use crate::state::{MoveCheck, MoveInspection};
 use std::sync::Arc;
+
+fn reset_move_scroll() -> Task<Message> {
+    iced::widget::operation::scroll_to(
+        crate::app::ids::move_inspector_scroll_id(),
+        iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
+    )
+}
 
 pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
     match message {
@@ -15,13 +22,13 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
                 return Task::none();
             }
             let after = if matches!(message, JobMessage::NextMove) {
-                let MoveInspection::Record(record) = &mut state.move_inspection else {
+                let MoveInspection::Record { record, .. } = &mut state.move_inspection else {
                     return Task::none();
                 };
-                let Some(cursor) = record.next_after.take() else {
+                if !record.has_next {
                     return Task::none();
-                };
-                Some(cursor)
+                }
+                Some(record.selected.recovery_id.clone())
             } else {
                 None
             };
@@ -43,14 +50,53 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
             if matches!(&state.move_inspection, MoveInspection::Loading(current) if Arc::ptr_eq(current, &request))
             {
                 state.move_inspection = match result {
-                    Ok(Some(record)) => MoveInspection::Record(record),
+                    Ok(Some(record)) => MoveInspection::Record {
+                        record,
+                        token: request,
+                        check: MoveCheck::Unchecked,
+                    },
                     Ok(None) => MoveInspection::Empty,
                     Err(()) => MoveInspection::Unavailable,
                 };
-                return iced::widget::operation::scroll_to(
-                    crate::app::ids::move_inspector_scroll_id(),
-                    iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
-                );
+                return reset_move_scroll();
+            }
+        }
+        JobMessage::CheckMove(request) => {
+            let MoveInspection::Record {
+                record,
+                token,
+                check,
+            } = &mut state.move_inspection
+            else {
+                return Task::none();
+            };
+            if !state.sidebar_visible
+                || !state.sidebar_jobs_visible
+                || !Arc::ptr_eq(token, &request)
+                || matches!(check, MoveCheck::Checking)
+            {
+                return Task::none();
+            }
+            *check = MoveCheck::Checking;
+            let record = record.clone();
+            return Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || app_runtime().check_move(&record.selected))
+                        .await
+                        .unwrap_or(None)
+                },
+                move |result| JobMessage::MoveChecked(request.clone(), result).into(),
+            );
+        }
+        JobMessage::MoveChecked(request, result) => {
+            let MoveInspection::Record { token, check, .. } = &mut state.move_inspection else {
+                return Task::none();
+            };
+            if Arc::ptr_eq(token, &request) && matches!(check, MoveCheck::Checking) {
+                *check = MoveCheck::Checked(result);
+                // A repeat check must reject both queued clicks and old results.
+                *token = Arc::new(());
+                return reset_move_scroll();
             }
         }
         JobMessage::Persisted(job_id) => {
@@ -195,6 +241,53 @@ fn move_inspection_rejects_late_pages_even_after_reopening() {
         1
     );
     assert!(matches!(state.move_inspection, MoveInspection::Empty));
+    let load = |state: &mut AppState| {
+        let token = start(state);
+        let record = crate::state::MoveRecord {
+            original: "source".into(),
+            recovery: "saved".into(),
+            has_next: false,
+            selected: iris_jobstore::repository::MoveRecovery {
+                recovery_id: "same".into(),
+                original_path: "private".into(),
+                retained_path: "saved".into(),
+                volume: 1,
+                original_parent: 2,
+                recovery_parent: 3,
+                source: 4,
+            },
+        };
+        assert_eq!(
+            handle(state, MoveLoaded(token.clone(), Ok(Some(Arc::new(record))))).units(),
+            1
+        );
+        token
+    };
+    let first = load(&mut state);
+    assert_eq!(handle(&mut state, CheckMove(first.clone())).units(), 1);
+    let second = load(&mut state);
+    assert_eq!(handle(&mut state, CheckMove(first.clone())).units(), 0);
+    assert_eq!(handle(&mut state, CheckMove(second.clone())).units(), 1);
+    assert_eq!(handle(&mut state, CheckMove(second.clone())).units(), 0);
+    assert_eq!(handle(&mut state, MoveChecked(first, None)).units(), 0);
+    use iris_transfer::move_recovery::VerifiedLocation::Original;
+    assert_eq!(
+        handle(&mut state, MoveChecked(second.clone(), Some(Original))).units(),
+        1
+    );
+    let MoveInspection::Record {
+        check: MoveCheck::Checked(Some(Original)),
+        token,
+        ..
+    } = &state.move_inspection
+    else {
+        panic!()
+    };
+    let retry = token.clone();
+    assert_eq!(handle(&mut state, CheckMove(second.clone())).units(), 0);
+    assert_eq!(handle(&mut state, CheckMove(retry.clone())).units(), 1);
+    assert_eq!(handle(&mut state, MoveChecked(second, None)).units(), 0);
     let _ = sidebar::handle(&mut state, SidebarMessage::ToggleJobs);
+    assert_eq!(handle(&mut state, MoveChecked(retry, None)).units(), 0);
     assert!(matches!(state.move_inspection, MoveInspection::Closed));
 }

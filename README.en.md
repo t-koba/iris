@@ -44,8 +44,11 @@ of photos, RAW images, video, and PDFs.
   pointing to a parent folder.
 - **Windows Move records:** In the sidebar, open Jobs → View Move records, even with no active jobs.
   Next shows one more record; Refresh starts over. Close hides the private paths. Quotes and escapes
-  distinguish recorded names (for example, `\\` represents one backslash). Iris does not check whether
-  either file exists, restore files, clear records or enable local copy-delete moves.
+  distinguish recorded names (for example, `\\` represents one backslash). Viewing does not access the files.
+  Choose **Check** to compare the file and parent IDs on local NTFS for this record only.
+  A match at Original or Recovery applies only at check time and says nothing about the other path
+  or file contents. Not verified does not mean missing. Checking never restores files, clears
+  records or enables local copy-delete moves.
 - **Other:** command palette, configurable shortcuts, English/Japanese UI, and light/dark themes.
 
 ## Supported systems

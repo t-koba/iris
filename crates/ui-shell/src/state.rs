@@ -106,16 +106,26 @@ impl PaneTabs {
 pub(crate) enum MoveInspection {
     Closed,
     Loading(Arc<()>),
-    Record(MoveRecord),
+    Record {
+        record: Arc<MoveRecord>,
+        token: Arc<()>,
+        check: MoveCheck,
+    },
     Empty,
     Unavailable,
 }
 
-#[derive(Clone)]
+pub(crate) enum MoveCheck {
+    Unchecked,
+    Checking,
+    Checked(Option<iris_transfer::move_recovery::VerifiedLocation>),
+}
+
 pub struct MoveRecord {
+    pub(crate) selected: iris_jobstore::repository::MoveRecovery,
     pub(crate) original: String,
     pub(crate) recovery: String,
-    pub(crate) next_after: Option<String>,
+    pub(crate) has_next: bool,
 }
 
 impl std::fmt::Debug for MoveRecord {

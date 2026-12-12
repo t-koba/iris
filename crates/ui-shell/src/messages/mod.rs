@@ -99,9 +99,14 @@ pub enum JobMessage {
     InspectMoves,
     NextMove,
     CloseMoves,
+    CheckMove(std::sync::Arc<()>),
+    MoveChecked(
+        std::sync::Arc<()>,
+        Option<iris_transfer::move_recovery::VerifiedLocation>,
+    ),
     MoveLoaded(
         std::sync::Arc<()>,
-        Result<Option<crate::state::MoveRecord>, ()>,
+        Result<Option<std::sync::Arc<crate::state::MoveRecord>>, ()>,
     ),
     /// The job was written to the job store and its transfers may start.
     Persisted(JobId),
