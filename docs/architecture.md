@@ -404,9 +404,12 @@ Even success leaves the record for separate explicit acknowledgment.
 After restore or interruption before retention, acknowledgment pins the recorded
 file under its recorded original parent and checks its exact physical GUID path.
 The pin requests DELETE and shares only read, excluding other cooperating Iris
-retain, restore and acknowledgment pins on that file through the synchronous
-exact-row removal reply. Neither name is deleted. Raw JobStore removal checks
-only the row; callers must establish and hold filesystem proof themselves.
+retain, restore and acknowledgment pins on that file. The caller establishes
+filesystem proof and transfers it to the JobStore writer, which checks only the
+exact row. The writer holds the pin through removal and releases it before
+replying. A reply timeout leaves the outcome unknown, not canceled: the command
+may still be queued. Drain the writer and reload the journal before acting.
+Neither name is deleted.
 Database operations are neither atomic with filesystem changes nor a guarantee
 of their ordering across power loss. There is no UI, automatic cleanup or restore,
 private directory provisioning or production LocalFS copy-delete Move;

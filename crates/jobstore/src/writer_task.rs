@@ -56,6 +56,7 @@ enum WriteCommand {
     },
     RemoveMoveRecovery {
         intent: MoveRecovery,
+        guard: Box<dyn Send>,
         ack: mpsc::Sender<Result<(), JobStoreError>>,
     },
     SaveJob {
@@ -168,10 +169,18 @@ impl JobStore {
     }
 
     /// Wait for durable removal of the exact resolved intent.
-    pub fn remove_move_recovery(&self, intent: &MoveRecovery) -> Result<(), JobStoreError> {
+    /// The writer holds the caller's proof through removal and drops it before
+    /// replying. A timeout does not cancel queued work: the outcome is unknown.
+    /// Reload the journal after the writer drains before deciding what to do.
+    pub fn remove_move_recovery(
+        &self,
+        intent: &MoveRecovery,
+        guard: impl Send + 'static,
+    ) -> Result<(), JobStoreError> {
         self.writer
             .send_with_ack(|ack| WriteCommand::RemoveMoveRecovery {
                 intent: intent.clone(),
+                guard: Box::new(guard),
                 ack,
             })
     }
@@ -591,8 +600,10 @@ fn apply_command(
         WriteCommand::InsertMoveRecovery { intent, ack } => {
             send_repository_result(ack, repository.insert_move_recovery(&intent))
         }
-        WriteCommand::RemoveMoveRecovery { intent, ack } => {
-            send_repository_result(ack, repository.remove_move_recovery(&intent))
+        WriteCommand::RemoveMoveRecovery { intent, guard, ack } => {
+            let result = repository.remove_move_recovery(&intent);
+            drop(guard);
+            send_repository_result(ack, result)
         }
         WriteCommand::SaveJob { job, ack } => {
             send_repository_result(ack, repository.save_job(&job))
@@ -895,7 +906,43 @@ mod tests {
         let intent = crate::repository::tests::recovery(&std::env::temp_dir(), "a");
         assert!(store.insert_move_recovery(&intent).is_err());
         assert!(store.move_recoveries(None, 1).is_err());
-        assert!(store.remove_move_recovery(&intent).is_err());
+        assert!(store.remove_move_recovery(&intent, ()).is_err());
+    }
+
+    #[test]
+    fn queued_removal_holds_guard_past_caller_disconnect_until_commit() {
+        struct Probe {
+            reader: JobStoreRepository,
+            id: String,
+            dropped: mpsc::Sender<bool>,
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let removed = self.reader.move_recovery(&self.id).unwrap().is_none();
+                self.dropped.send(removed).unwrap();
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("jobs.sqlite3");
+        let repo = JobStoreRepository::open(&db).unwrap();
+        let intent = crate::repository::tests::recovery(root.path(), "b");
+        repo.insert_move_recovery(&intent).unwrap();
+        let (dropped, observed) = mpsc::channel();
+        let guard = Box::new(Probe {
+            reader: JobStoreRepository::open(&db).unwrap(),
+            id: intent.recovery_id.clone(),
+            dropped,
+        });
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (ack, caller) = mpsc::channel();
+        tx.send(WriteCommand::RemoveMoveRecovery { intent, guard, ack })
+            .unwrap();
+        // Model an expired reply timeout before the writer takes the command.
+        drop(caller);
+        assert_eq!(observed.try_recv(), Err(mpsc::TryRecvError::Empty));
+        apply_command(&repo, rx.recv().unwrap()).unwrap();
+        assert!(observed.try_recv().unwrap(), "guard dropped before commit");
     }
 
     #[test]
@@ -911,10 +958,10 @@ mod tests {
         let store = JobStore::open(&db).unwrap();
         let mut stale = intent.clone();
         stale.source -= 1;
-        assert!(store.remove_move_recovery(&stale).is_err());
+        assert!(store.remove_move_recovery(&stale, ()).is_err());
         assert!(store.move_recoveries(Some("a"), 1).unwrap() == [intent.clone()]);
         assert!(store.move_recoveries(Some("b"), 1).unwrap().is_empty());
-        store.remove_move_recovery(&intent).unwrap();
+        store.remove_move_recovery(&intent, ()).unwrap();
         assert!(JobStore::open(&db)
             .unwrap()
             .move_recoveries(None, 1)

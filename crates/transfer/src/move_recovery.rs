@@ -70,8 +70,9 @@ pub(crate) mod retention {
         Rename,
     }
 
-    /// Resolve only the selected row, never either file. Keep the conflicting
-    /// file pin through the writer's synchronous compare-and-remove reply.
+    /// Resolve only the selected row, never either file. Transfer the pin
+    /// to the writer: even after a reply timeout it may still remove the row.
+    /// On journal error, drain the writer and reload rather than assume failure.
     pub(crate) fn acknowledge(store: &JobStore, selected: &MoveRecovery) -> Result<(), Refused> {
         if !selected_on_disk(store, selected) {
             return Err(Refused::Journal);
@@ -82,7 +83,7 @@ pub(crate) mod retention {
             return Err(Refused::Pin);
         }
         store
-            .remove_move_recovery(selected)
+            .remove_move_recovery(selected, proof)
             .map_err(|_| Refused::Journal)
     }
 
@@ -324,7 +325,7 @@ pub(crate) mod retention {
             assert!(selected_on_disk(&store, &selected));
             assert_eq!(fs::read(&original).unwrap(), b"occupied");
             fs::rename(&original, root.join("occupied")).unwrap();
-            store.remove_move_recovery(&selected).unwrap();
+            store.remove_move_recovery(&selected, ()).unwrap();
             assert_eq!(restore(&store, &selected), Err(Refused::Journal));
             assert_eq!(fs::read(&retained).unwrap(), b"original");
             store.insert_move_recovery(&selected).unwrap();
@@ -384,7 +385,7 @@ pub(crate) mod retention {
             drop(proof);
             assert!(locate(&store, &collision.recovery_id).unwrap().is_none());
             assert!(store.move_recovery(&id).unwrap().as_ref() == Some(&intent));
-            store.remove_move_recovery(&intent).unwrap();
+            store.remove_move_recovery(&intent, ()).unwrap();
             assert!(locate(&store, &id).unwrap().is_none());
             let stale = MoveRecovery {
                 source: identity(&File::open(&occupied).unwrap()).unwrap().1,
