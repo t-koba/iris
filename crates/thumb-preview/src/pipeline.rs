@@ -18,7 +18,6 @@ use std::sync::Arc;
 use tempfile::NamedTempFile;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
 
 const JPEG_HEADER_PROBE_BYTES: u64 = 64 * 1024;
 const ENCODED_IMAGE_HEADER_PROBE_BYTES: u64 = 128 * 1024;
@@ -112,29 +111,50 @@ impl ThumbnailPipeline {
     pub async fn generate(
         backend: Arc<dyn BackendAdapter>,
         object: &ObjectRef,
-        #[cfg_attr(
-            not(any(feature = "video", all(feature = "pdf", not(target_os = "macos")))),
-            allow(unused_variables)
-        )]
         source_size: SourceSize,
         hint: &ThumbnailHint,
         content_type: Option<&str>,
         cancel_token: &CancellationToken,
     ) -> Result<ThumbnailResult, BackendError> {
         ensure_not_cancelled(cancel_token)?;
-        if backend.capabilities().can_direct_thumbnail {
-            match backend.get_thumbnail(object, hint.clone()).await {
-                Ok(mut result) => {
-                    debug!("thumbnail via DirectThumbnail API");
-                    result.source = ThumbnailSource::DirectApi;
-                    return Ok(result);
+        let file_type = classify_for_local_path(Path::new(&object.display_path), content_type);
+        // Keep document and video metadata generation intact. When the original
+        // already fits the header probe, a separate rendition buys little.
+        let probe_size = match file_type {
+            Some(MediaFormat::Jpeg) => JPEG_HEADER_PROBE_BYTES,
+            Some(MediaFormat::Image | MediaFormat::ModernImage | MediaFormat::Raw) => {
+                ENCODED_IMAGE_HEADER_PROBE_BYTES
+            }
+            _ => 0,
+        };
+        if probe_size != 0
+            && !matches!(source_size, SourceSize::Current(Some(size)) if size <= probe_size)
+            && backend.capabilities().can_direct_thumbnail
+        {
+            let direct = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => return Err(cancellation_error()),
+                result = backend.get_thumbnail(object, hint.clone()) => result,
+            };
+            ensure_not_cancelled(cancel_token)?;
+            match direct {
+                Ok(result) => {
+                    let edge = hint.max_dimension;
+                    let decoded = tokio::task::spawn_blocking(move || {
+                        image_generic::decode_direct(result.data, edge)
+                    })
+                    .await
+                    .map_err(|e| BackendError::Internal(Box::new(e)))?;
+                    ensure_not_cancelled(cancel_token)?;
+                    if let Some(tile) = decoded {
+                        return Ok(tile);
+                    }
                 }
                 Err(BackendError::Unsupported { .. }) => {}
                 Err(e) => return Err(e),
             }
         }
 
-        let file_type = classify_for_local_path(Path::new(&object.display_path), content_type);
         let input_context = ImageInputContext {
             backend: backend.as_ref(),
             object,
@@ -671,7 +691,7 @@ async fn current_range_size(
             match metadata {
                 Ok(metadata) => metadata.size,
                 Err(error) => {
-                    debug!(%error, "could not refresh size for ranged read");
+                    tracing::debug!(%error, "could not refresh size for ranged read");
                     None
                 }
             }

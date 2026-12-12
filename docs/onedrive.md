@@ -18,6 +18,8 @@ Before you click **Connect Library**, Iris keeps the SharePoint picker’s token
 
 ## File operations
 
+For visible image tiles in OneDrive and SharePoint, Iris can use a Microsoft Graph thumbnail instead of reading the original. If no thumbnail is available, Iris generates one from the file, which may require downloading it. Small files can go straight to that path. Full previews, video duration and PDF page counts still use the original file.
+
 Iris can list folders, read metadata and file bytes (including ranges), create folders, upload or replace files, move or rename items, and move deleted items to the recycle bin or delete them permanently. Uploads use Graph upload sessions with at most 10 MiB buffered per fragment; Microsoft service limits still apply.
 
 For cross-provider moves from OneDrive, Iris verifies the copy and sends the source file to the recycle bin only if its revision still matches the one recorded before copying. If the revision changed or cannot be confirmed, Iris leaves both the source and the copied destination and reports that the move could not finish. Iris does not recursively delete OneDrive source folders during these moves. A folder move can therefore be incomplete even when its files were copied. Explicit **Delete Permanently** still bypasses the recycle bin.

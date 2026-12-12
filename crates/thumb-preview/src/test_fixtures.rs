@@ -274,6 +274,8 @@ pub fn object(path: &str) -> iris_core_domain::types::object::ObjectRef {
 #[derive(Default)]
 pub struct MemoryBackend {
     pub bytes: Vec<u8>,
+    pub tile: Option<Vec<u8>>,
+    pub cancel_tile: Option<tokio_util::sync::CancellationToken>,
     pub reads: std::sync::Arc<std::sync::Mutex<Vec<Option<ByteRange>>>>,
     pub content_type: Option<String>,
     pub stat_calls: std::sync::atomic::AtomicUsize,
@@ -444,8 +446,33 @@ impl BackendAdapter for MemoryBackend {
         Ok(object.key.stable_id.clone())
     }
 
+    async fn get_thumbnail(
+        &self,
+        _: &ObjectRef,
+        _: iris_core_domain::types::thumbnail::ThumbnailHint,
+    ) -> Result<iris_core_domain::types::thumbnail::ThumbnailResult, BackendError> {
+        use iris_core_domain::types::thumbnail::*;
+        if let Some(token) = &self.cancel_tile {
+            token.cancel();
+            return std::future::pending().await;
+        }
+        let Some(data) = self.tile.clone() else {
+            return unsupported("thumbnail");
+        };
+        Ok(ThumbnailResult {
+            data,
+            format: ImageFormat::Jpeg,
+            width: 1,
+            height: 1,
+            source: ThumbnailSource::DirectApi,
+            duration_secs: None,
+            page_count: None,
+        })
+    }
+
     fn capabilities(&self) -> CapabilitySet {
         CapabilitySet {
+            can_direct_thumbnail: self.tile.is_some() || self.cancel_tile.is_some(),
             can_range_read: !self.disable_range_reads,
             ..CapabilitySet::default()
         }

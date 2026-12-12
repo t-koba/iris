@@ -76,6 +76,7 @@ impl Mock {
                 connect_timeout: DEADLINE,
                 read_idle_timeout: DEADLINE,
                 max_json_bytes,
+                max_thumbnail_bytes: 1024,
                 upload_chunk_bytes: FRAGMENT_ALIGNMENT,
             },
             Url::parse(&format!("{}/v1.0/", self.origin())).unwrap(),
@@ -1023,3 +1024,89 @@ async fn reports_supported_capabilities_and_rejects_unknown_length_without_readi
 
 #[path = "write_tests.rs"]
 mod write_tests;
+
+fn tile_hint() -> iris_core_domain::types::thumbnail::ThumbnailHint {
+    iris_core_domain::types::thumbnail::ThumbnailHint {
+        max_dimension: 128,
+        preferred_formats: vec![],
+    }
+}
+
+fn medium(host: &Mock) -> String {
+    json(&format!(
+        r#"{{"value":[{{"medium":{{"width":176,"height":88,"url":"{}/tile?signature=private"}}}}]}}"#,
+        host.origin()
+    ))
+}
+
+#[tokio::test]
+async fn thumbnail_routes_and_separates_authorization() {
+    for route in ["me/drive", "drives/b!team"] {
+        let graph = Mock::bind().await;
+        let host = Mock::bind().await;
+        let tokens = Tokens::default();
+        let mut client = graph.client(&tokens, 4096);
+        if route.starts_with("drives") {
+            client = client.for_drive_id("b!team").unwrap();
+        }
+        let adapter = OneDriveAdapter::new(client, BackendId("test-drive".into()));
+        assert!(adapter.capabilities().can_direct_thumbnail);
+        let mut preview = tile_hint();
+        preview.max_dimension = 1280;
+        assert!(matches!(
+            adapter.get_thumbnail(&object("disk!file"), preview).await,
+            Err(BackendError::Unsupported { .. })
+        ));
+        assert_eq!(tokens.calls(), 0);
+        let server = graph.serve(vec![medium(&host)]);
+        let image = host.serve(vec![reply("200 OK", "", "RIFF1234WEBP")]);
+        let result = adapter
+            .get_thumbnail(&object("disk!file"), tile_hint())
+            .await
+            .unwrap();
+        assert_eq!(result.data, b"RIFF1234WEBP");
+        let request = &server.await.unwrap()[0];
+        assert_eq!(
+            target(request),
+            format!("/v1.0/{route}/items/disk!file/thumbnails?select=medium")
+        );
+        assert_eq!(
+            header_value(request, "authorization"),
+            Some("Bearer mock-graph-token")
+        );
+        let request = &image.await.unwrap()[0];
+        assert_eq!(header_value(request, "authorization"), None);
+        assert_eq!(header_value(request, "accept-encoding"), Some("identity"));
+        assert_eq!(tokens.calls(), 1);
+    }
+}
+
+#[tokio::test]
+async fn thumbnail_fallback_only_for_missing_renditions() {
+    let graph = Mock::bind().await;
+    let host = Mock::bind().await;
+    let adapter = graph.adapter(&Tokens::default(), 4096);
+    let server = graph.serve(vec![
+        json(r#"{"value":[]}"#),
+        reply("404 Missing", "", ""),
+        reply("429 Busy", "", ""),
+        medium(&host),
+        medium(&host),
+        medium(&host),
+    ]);
+    let images = host.serve(vec![
+        redirect("https://invalid.example/private"),
+        chunked("200 OK", "", &"x".repeat(1025)),
+        reply("401 Unauthorized", "", ""),
+    ]);
+    for missing in [true, true, false, false, false, false] {
+        let error = adapter
+            .get_thumbnail(&object("disk!file"), tile_hint())
+            .await
+            .unwrap_err();
+        assert!(!format!("{error:?} {error}").contains("private"));
+        assert_eq!(matches!(error, BackendError::Unsupported { .. }), missing);
+    }
+    server.await.unwrap();
+    images.await.unwrap();
+}

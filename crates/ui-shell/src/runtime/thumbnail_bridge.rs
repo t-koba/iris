@@ -99,11 +99,13 @@ impl AppRuntime {
             .map_err(ThumbnailGenerationError::from_backend_error)?;
         let path = Path::new(&object.display_path);
         let resolved = self.resolve_backend(path);
-        let (source_metadata, source_size) = self
-            .load_source_metadata(object, &resolved, content_type)
-            .await
-            .map(|(metadata, size)| (Some(metadata), size))
-            .unwrap_or((None, SourceSize::Unavailable));
+        let (source_metadata, source_size) = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return Err(ThumbnailGenerationError::Canceled),
+            result = self.load_source_metadata(object, &resolved, content_type) => result
+                .map(|(metadata, size)| (Some(metadata), size))
+                .unwrap_or((None, SourceSize::Unavailable)),
+        };
         let encrypt = self.should_encrypt_cache(path, resolved.kind);
 
         let persistent = source_metadata.as_ref().filter(|_| !encrypt);
@@ -161,6 +163,9 @@ impl AppRuntime {
             .map_err(ThumbnailGenerationError::from_backend_error)?
         };
 
+        if cancel_token.is_cancelled() {
+            return Err(ThumbnailGenerationError::Canceled);
+        }
         if let Some((cache, cache_key)) = session {
             cache
                 .put(&cache_key, &generated.data)

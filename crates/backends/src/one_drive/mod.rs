@@ -27,6 +27,8 @@ pub struct GraphLimits {
     pub connect_timeout: Duration,
     pub read_idle_timeout: Duration,
     pub max_json_bytes: usize,
+    /// Maximum encoded medium thumbnail, defaults to 512 KiB.
+    pub max_thumbnail_bytes: usize,
     /// Maximum buffered upload fragment, defaults to 10 MiB. Must be a positive
     /// multiple of 320 KiB and strictly below 60 MiB (Graph upload-session rules).
     pub upload_chunk_bytes: usize,
@@ -37,6 +39,7 @@ impl Default for GraphLimits {
         Self {
             connect_timeout: Duration::from_secs(10),
             read_idle_timeout: Duration::from_secs(30),
+            max_thumbnail_bytes: 512 * 1024,
             max_json_bytes: 4 * 1024 * 1024,
             upload_chunk_bytes: 10 * 1024 * 1024,
         }
@@ -161,6 +164,7 @@ impl GraphClient {
         base: Url,
     ) -> Result<Self, GraphError> {
         if limits.max_json_bytes == 0
+            || limits.max_thumbnail_bytes == 0
             || limits.upload_chunk_bytes == 0
             || limits.upload_chunk_bytes >= FRAGMENT_LIMIT
             || !limits.upload_chunk_bytes.is_multiple_of(FRAGMENT_ALIGNMENT)
@@ -410,24 +414,35 @@ impl GraphClient {
         self.decode_json(response).await
     }
 
-    async fn decode_json<T: DeserializeOwned>(
-        &self,
+    async fn decode_json<T: DeserializeOwned>(&self, response: Response) -> Result<T, GraphError> {
+        let body = Self::bounded_body(
+            response,
+            self.limits.max_json_bytes,
+            GraphError::JsonTooLarge,
+        )
+        .await?;
+        serde_json::from_slice(&body).map_err(|_| GraphError::InvalidJson)
+    }
+
+    async fn bounded_body(
         mut response: Response,
-    ) -> Result<T, GraphError> {
+        limit: usize,
+        overflow: GraphError,
+    ) -> Result<Vec<u8>, GraphError> {
         if response
             .content_length()
-            .is_some_and(|len| len > self.limits.max_json_bytes as u64)
+            .is_some_and(|len| len > limit as u64)
         {
-            return Err(GraphError::JsonTooLarge);
+            return Err(overflow);
         }
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(GraphError::transport)? {
-            if chunk.len() > self.limits.max_json_bytes - body.len() {
-                return Err(GraphError::JsonTooLarge);
+            if chunk.len() > limit - body.len() {
+                return Err(overflow);
             }
             body.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&body).map_err(|_| GraphError::InvalidJson)
+        Ok(body)
     }
 }
 

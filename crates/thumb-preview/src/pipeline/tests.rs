@@ -1019,3 +1019,77 @@ async fn downloaded_temp_file_is_removed_after_decode_success_or_failure() {
         assert!(!path.exists(), "decoder leaked {path:?}");
     }
 }
+
+async fn direct_tile(
+    backend: Arc<MemoryBackend>,
+    size: SourceSize,
+    token: &CancellationToken,
+) -> Result<ThumbnailResult, BackendError> {
+    ThumbnailPipeline::generate(
+        backend,
+        &object("photo.jpg"),
+        size,
+        &ThumbnailHint {
+            max_dimension: 128,
+            preferred_formats: vec![ImageFormat::Jpeg],
+        },
+        None,
+        token,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn direct_tile_measures_and_resizes_without_reading_original() {
+    let backend = Arc::new(MemoryBackend {
+        tile: Some(jpeg(176, 88)),
+        ..Default::default()
+    });
+    let tile = direct_tile(
+        backend.clone(),
+        SourceSize::Cached,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(backend.reads.lock().unwrap().is_empty());
+    assert_eq!(tile.source, ThumbnailSource::DirectApi);
+    assert_eq!((tile.width, tile.height), (128, 64));
+    assert_eq!(jpeg::jpeg_dimensions(&tile.data), Some((128, 64)));
+}
+
+#[tokio::test]
+async fn direct_tile_skips_tiny_original_and_rejects_bad_or_oversized_renditions() {
+    for (size, tile) in [
+        (SourceSize::Current(Some(1024)), jpeg(176, 88)),
+        (SourceSize::Unavailable, vec![0xff, 0xd8, 0xff]),
+        (SourceSize::Cached, jpeg(513, 64)),
+    ] {
+        let backend = Arc::new(MemoryBackend {
+            bytes: jpeg(32, 16),
+            tile: Some(tile),
+            ..Default::default()
+        });
+        let result = direct_tile(backend, size, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(result.source, ThumbnailSource::OriginalEncoded);
+    }
+}
+
+#[tokio::test]
+async fn direct_tile_cancellation_drops_pending_request_without_fallback() {
+    let token = CancellationToken::new();
+    let backend = Arc::new(MemoryBackend {
+        cancel_tile: Some(token.clone()),
+        ..Default::default()
+    });
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        direct_tile(backend.clone(), SourceSize::Cached, &token),
+    )
+    .await
+    .unwrap();
+    assert!(result.is_err());
+    assert!(backend.reads.lock().unwrap().is_empty());
+}

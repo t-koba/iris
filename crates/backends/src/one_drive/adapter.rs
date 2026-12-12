@@ -19,6 +19,7 @@ use iris_core_domain::{
         progress::ByteRange,
         read_handle::ReadHandle,
         session::BackendSession,
+        thumbnail::{ThumbnailHint, ThumbnailResult},
     },
 };
 use reqwest::StatusCode;
@@ -283,9 +284,41 @@ impl BackendAdapter for OneDriveAdapter {
             .map_err(|error| object_error(error, object, "read"))
     }
 
+    async fn get_thumbnail(
+        &self,
+        object: &ObjectRef,
+        hint: ThumbnailHint,
+    ) -> Result<ThumbnailResult, BackendError> {
+        let unavailable = BackendError::Unsupported {
+            operation: "Graph medium thumbnail",
+        };
+        // The medium rendition has a nominal long edge of 176 pixels.
+        if !(1..=176).contains(&hint.max_dimension) {
+            return Err(unavailable);
+        }
+        match self.client.thumbnail(self.object_id(object)?).await {
+            Ok(Some(result)) => Ok(result),
+            Ok(None) => Err(unavailable),
+            Err(GraphError::Status(status) | GraphError::DownloadStatus(status))
+                if matches!(
+                    status,
+                    StatusCode::NO_CONTENT
+                        | StatusCode::NOT_FOUND
+                        | StatusCode::GONE
+                        | StatusCode::UNSUPPORTED_MEDIA_TYPE
+                        | StatusCode::NOT_IMPLEMENTED
+                ) =>
+            {
+                Err(unavailable)
+            }
+            Err(error) => Err(object_error(error, object, "thumbnail")),
+        }
+    }
+
     fn capabilities(&self) -> CapabilitySet {
         CapabilitySet {
             can_range_read: true,
+            can_direct_thumbnail: true,
             can_rename: true,
             can_trash: true,
             can_conditional_trash: true,

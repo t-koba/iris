@@ -1,11 +1,101 @@
-use super::{preauthenticated_url, GraphClient, GraphError};
+use super::{preauthenticated_url, GraphClient, GraphError, GraphPage};
 use futures_util::{stream, TryStreamExt};
-use iris_core_domain::types::{progress::ByteRange, read_handle::ReadHandle};
+use iris_core_domain::types::{
+    progress::ByteRange,
+    read_handle::ReadHandle,
+    thumbnail::{ImageFormat, ThumbnailResult, ThumbnailSource},
+};
 use reqwest::{header, Response, StatusCode};
 use std::io;
 use tokio_util::io::StreamReader;
 
+#[derive(serde::Deserialize)]
+struct ThumbnailSet {
+    medium: Option<Medium>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct Medium {
+    width: u32,
+    height: u32,
+    url: String,
+}
+
+fn check_encoding(response: &Response) -> Result<(), GraphError> {
+    if !response
+        .headers()
+        .get_all(header::CONTENT_ENCODING)
+        .iter()
+        .all(|value| value.as_bytes().eq_ignore_ascii_case(b"identity"))
+    {
+        return Err(GraphError::InvalidDownload);
+    }
+    Ok(())
+}
+
 impl GraphClient {
+    async fn fetch(
+        &self,
+        location: reqwest::Url,
+        requested: Option<&RequestedRange>,
+    ) -> Result<Response, GraphError> {
+        let mut request = self
+            .http
+            .get(location)
+            .header(header::ACCEPT_ENCODING, "identity");
+        if let Some(range) = requested {
+            request = request.header(header::RANGE, range.header());
+        }
+        self.send(request).await
+    }
+
+    pub(super) async fn thumbnail(&self, id: &str) -> Result<Option<ThumbnailResult>, GraphError> {
+        let mut endpoint = self.item_url(id, Some("thumbnails"))?;
+        endpoint.query_pairs_mut().append_pair("select", "medium");
+        let page: GraphPage<ThumbnailSet> = self.json(endpoint).await?;
+        let Some(medium) = page.items.into_iter().find_map(|set| set.medium) else {
+            return Ok(None);
+        };
+        if medium.url.is_empty() {
+            return Ok(None);
+        }
+        let location = preauthenticated_url(&self.base, &medium.url)
+            .ok_or(GraphError::InvalidDownloadLocation)?;
+        let response = self.fetch(location, None).await?;
+        if response.status() != StatusCode::OK {
+            return Err(GraphError::DownloadStatus(response.status()));
+        }
+        check_encoding(&response)?;
+        if response.headers().contains_key(header::CONTENT_RANGE) {
+            return Err(GraphError::InvalidDownload);
+        }
+        let data = Self::bounded_body(
+            response,
+            self.limits.max_thumbnail_bytes,
+            GraphError::InvalidDownload,
+        )
+        .await?;
+        // Provisional metadata only. The pipeline decodes and measures before caching.
+        let format = match data.as_slice() {
+            [0xff, 0xd8, 0xff, ..] => ImageFormat::Jpeg,
+            bytes if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => ImageFormat::Png,
+            bytes if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") => {
+                ImageFormat::WebP
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(ThumbnailResult {
+            data,
+            format,
+            width: medium.width,
+            height: medium.height,
+            source: ThumbnailSource::DirectApi,
+            duration_secs: None,
+            page_count: None,
+        }))
+    }
+
     pub(super) async fn download(
         &self,
         id: &str,
@@ -23,14 +113,7 @@ impl GraphClient {
 
         // Graph authorizes the first request only. The Location already grants access,
         // and Graph accepts the Range header on the download host, not /content.
-        let mut request = self
-            .http
-            .get(location)
-            .header(header::ACCEPT_ENCODING, "identity");
-        if let Some(range) = &requested {
-            request = request.header(header::RANGE, range.header());
-        }
-        let response = self.send(request).await?;
+        let response = self.fetch(location, requested.as_ref()).await?;
         let expected_status = if requested.is_some() {
             StatusCode::PARTIAL_CONTENT
         } else {
@@ -43,14 +126,7 @@ impl GraphClient {
                 GraphError::DownloadStatus(response.status())
             });
         }
-        if !response
-            .headers()
-            .get_all(header::CONTENT_ENCODING)
-            .iter()
-            .all(|value| value.as_bytes().eq_ignore_ascii_case(b"identity"))
-        {
-            return Err(GraphError::InvalidDownload);
-        }
+        check_encoding(&response)?;
         let content_range = if let Some(range) = requested {
             Some(
                 range
