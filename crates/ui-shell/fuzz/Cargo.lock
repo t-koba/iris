@@ -3238,6 +3238,7 @@ dependencies = [
  "chrono",
  "dirs-next",
  "embed-resource",
+ "flate2",
  "fluent-bundle",
  "getrandom 0.4.3",
  "iced",

@@ -37,6 +37,7 @@ raw-core = ["iris-thumb-preview/raw-core"]
 minimal = ["iris-thumb-preview/minimal"]
 
 [dependencies]
+flate2 = { workspace = true }
 async-trait = { workspace = true }
 iris-core-domain = { workspace = true }
 iris-backends = { workspace = true }
@@ -91,6 +92,7 @@ name = "navigation_sort_100k"
 harness = false
 
 [build-dependencies]
+flate2 = { workspace = true }
 embed-resource = "3.0.12"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]

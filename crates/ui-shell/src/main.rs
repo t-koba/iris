@@ -1,5 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod noto;
+
 use iced::application;
 use iced::window;
 use iced::window::icon;
@@ -22,8 +24,6 @@ static GLOBAL: MiMalloc = MiMalloc;
 // - Noto Sans CJK JP: ASCII, Latin extensions, symbols, kana, the CJK Unified Ideographs block
 //   (U+4E00-9FFF), compatibility ideographs and half/full-width forms; 16 MB -> 5.3 MB.
 // - Material Symbols Outlined: only the code points used in the code (48 glyphs); 10 MB -> 83 KB.
-const NOTO_SANS_CJK_JP_REGULAR: &[u8] =
-    include_bytes!("../../../assets/fonts/NotoSansCJKjp-Regular-subset.otf");
 const MATERIAL_SYMBOLS_OUTLINED: &[u8] =
     include_bytes!("../../../assets/fonts/MaterialSymbolsOutlined-subset.ttf");
 
@@ -36,7 +36,7 @@ fn main() -> iced::Result {
         .title(app::title)
         .theme(app::theme)
         .subscription(app::subscription)
-        .font(NOTO_SANS_CJK_JP_REGULAR)
+        .font(noto::font())
         .font(MATERIAL_SYMBOLS_OUTLINED)
         .default_font(Font::with_name("Noto Sans CJK JP"));
 
