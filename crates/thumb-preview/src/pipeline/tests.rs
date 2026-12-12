@@ -1147,3 +1147,27 @@ async fn direct_tile_cancellation_drops_pending_request_without_fallback() {
     assert!(result.is_err());
     assert!(backend.reads.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn direct_tile_skips_request_when_either_limit_is_zero() {
+    for limits in [
+        DirectThumbnailLimits {
+            max_edge_px: 0,
+            ..Default::default()
+        },
+        DirectThumbnailLimits {
+            max_alloc_bytes: 0,
+            ..Default::default()
+        },
+    ] {
+        let token = CancellationToken::new();
+        let backend = Arc::new(MemoryBackend {
+            bytes: jpeg(32, 16),
+            cancel_tile: Some(token.clone()),
+            ..Default::default()
+        });
+        let result = direct_tile(backend, SourceSize::Cached, limits, &token).await;
+        assert!(!token.is_cancelled());
+        assert_eq!(result.unwrap().source, ThumbnailSource::OriginalEncoded);
+    }
+}
