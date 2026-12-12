@@ -1235,14 +1235,12 @@ class WorkflowContractTests(unittest.TestCase):
                 pdfium_flag = {
                     "linux": ' --pdfium-library "$RUNNER_TEMP/iris-pdfium-stage/usr/lib/iris/libpdfium.so"',
                 }.get(platform, "")
-                self.assertIn(
-                    f'--corpus "$RUNNER_TEMP/iris-preview-corpus"{pdfium_flag} '
-                    f'--output audit/parity/{platform}.json\n', block)
-                self.assertIn('--candidate "$SOURCE_SHA"', block)
+                probe = (" ${{ inputs.linux_opt_level_3_diagnostic && '--linux-opt3-faults' || '' }}"
+                         if platform == "linux" else "")
                 self.assertIn(
                     f'        run: python3 scripts/parity_source_compare.py --repo . '
                     f'--candidate "$SOURCE_SHA" --corpus "$RUNNER_TEMP/iris-preview-corpus"'
-                    f'{pdfium_flag} --output audit/parity/{platform}.json\n', block)
+                    f'{pdfium_flag} --output audit/parity/{platform}.json{probe}\n', block)
             if platform == "linux":
                 self.assertIn("sudo apt-get install -y", block)
                 for package in ("pkg-config", "clang", "nasm"):

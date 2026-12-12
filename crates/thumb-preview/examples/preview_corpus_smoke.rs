@@ -489,6 +489,32 @@ fn validate_timed_output(
     }
 }
 
+#[cfg(target_os = "linux")]
+mod faults {
+    // Cargo tracks option_env! changes when reusing the example binary.
+    pub const ENABLED: bool = option_env!("IRIS_OPT3_HEVC_FAULTS").is_some();
+
+    fn parse(stat: &str) -> Option<(u64, u64)> {
+        // comm (field 2) can contain spaces and ')'. Skip through flags (9),
+        // then read minflt (10) and majflt (12), not the child counters.
+        let mut fields = stat.rsplit_once(')')?.1.split_ascii_whitespace();
+        Some((fields.nth(7)?.parse().ok()?, fields.nth(1)?.parse().ok()?))
+    }
+
+    pub fn read() -> std::io::Result<(u64, u64)> {
+        parse(&std::fs::read_to_string("/proc/self/stat")?)
+            .ok_or(std::io::ErrorKind::InvalidData.into())
+    }
+
+    #[test]
+    fn process_counters_only() {
+        let prefix = "1 (a ) b) R 4 5 6 7 8 9";
+        assert_eq!(parse(&format!("{prefix} 10 11 12 13")), Some((10, 12)));
+        assert_eq!(parse(&format!("{prefix} 10 11")), None);
+        assert_eq!(parse(&format!("{prefix} -1 11 12")), None);
+    }
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let dir = std::env::args_os()
         .nth(1)
@@ -682,6 +708,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         config,
         || pdf::extract_pdf_thumbnail(&path, MAX_DIMENSION),
     )?;
+    #[cfg(target_os = "linux")]
+    let before = faults::ENABLED.then(faults::read).transpose()?;
     let hevc_report = latency_report(
         &MeasurementSpec {
             operation: "video::extract_hevc_thumbnail",
@@ -696,6 +724,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         config,
         || video::extract_video_thumbnail(&hevc, MAX_DIMENSION),
     )?;
+    #[cfg(target_os = "linux")]
+    if let Some((minor, major)) = before {
+        let (end_minor, end_major) = faults::read()?;
+        let minor = end_minor.checked_sub(minor).ok_or("minflt decreased")?;
+        let major = end_major.checked_sub(major).ok_or("majflt decreased")?;
+        println!("PREVIEW_HEVC_FAULTS {minor} {major}");
+    }
     println!("PREVIEW_LATENCY {}", serde_json::to_string(&jpeg_report)?);
     println!("PREVIEW_LATENCY {}", serde_json::to_string(&cr3_report)?);
     println!("PREVIEW_LATENCY {}", serde_json::to_string(&video_report)?);

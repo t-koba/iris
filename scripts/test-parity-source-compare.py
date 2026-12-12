@@ -140,6 +140,30 @@ class ParitySourceCompareTests(unittest.TestCase):
             self.assertEqual((faithful / "sample.txt").read_bytes(),
                              b"line one\nline two\n")
 
+    def test_hevc_faults_are_required_only_in_opt3_corpus(self):
+        stream = text(section()).splitlines()[0] + '\n' + ''.join(
+            'PREVIEW_LATENCY ' + json.dumps(timing(op)) + '\n' for op in m.PREVIEW_OPERATIONS)
+        marker = 'PREVIEW_HEVC_FAULTS 23 0\n'
+        def parse(extra, probe=True):
+            return m.parse_records(stream + extra, m.PREVIEW_OPERATIONS, 'test', probe)
+        self.assertNotIn('hevc_page_faults', parse('', False))
+        self.assertEqual(parse(marker)['hevc_page_faults'], dict(minor=23, major=0))
+        with self.assertRaises(ValueError):
+            parse(marker, False)
+        for bad in ('', marker * 2, 'PREVIEW_HEVC_FAULTS -1 0',
+                    f'PREVIEW_HEVC_FAULTS 0 {2**64}', 'PREVIEW_HEVC_FAULTS 2 3 4'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parse(bad)
+
+    def test_fault_opt_in_does_not_leak_to_official_or_j2k(self):
+        sides = dict(baseline=None, candidate=None)
+        for probe in (False, True):
+            with mock.patch.dict(os.environ, {m.FAULT_ENV: '1'}), mock.patch.object(m, 'smoke') as run:
+                m.measure_round(1, m.ROUND_ORDER[0], sides, sides, sides, 'corpus', 'fixture',
+                                2, 3, probe=probe)
+            self.assertEqual([m.FAULT_ENV in call.args[3] for call in run.call_args_list],
+                             [probe, False] * 2)
+
     def test_parse_records_accepts_exact_set_and_rejects_bad_streams(self):
         parsed = m.parse_records(text(section()), {m.J2K_OPERATION}, 'synthetic')
         self.assertEqual(parsed['correctness']['record'], 'iris.preview_correctness.v1')
@@ -290,6 +314,13 @@ class ParitySourceCompareTests(unittest.TestCase):
         for key, value in m.timing_statistics(samples, 'test').items():
             self.assertEqual(timing[key], value)
         self.assertEqual(pooled['correctness'], rounds[0]['baseline']['corpus']['correctness'])
+
+        self.assertNotIn('hevc_page_faults', pooled)
+        faults = [dict(minor=i, major=0) for i in range(m.ROUNDS)]
+        for item, delta in zip(rounds, faults):
+            item['baseline']['corpus']['hevc_page_faults'] = delta
+        pooled = m.pool_round_sections(rounds, 'baseline', 'corpus', {m.J2K_OPERATION}, 'test')
+        self.assertEqual(pooled['hevc_page_faults'], faults)
 
         changed = copy.deepcopy(rounds)
         changed[1]['baseline']['corpus']['timings'][0]['timing']['samples_ns'] = blocks[1][:-1]

@@ -220,6 +220,12 @@ is report-only: it makes no parity claim, measures crate-level extraction rather
 than UI latency, makes no parity claim by itself, and leaves the release hold in
 force.
 
+Only the post-failure `opt3-parity-linux` diagnostic enables `--linux-opt3-faults`.
+Each side's `corpus.hevc_page_faults` lists process-wide `/proc/self/stat` minor
+and major deltas in round order. Reads bracket the whole HEVC latency block
+(including warmups and validation), outside sample timers. These counts do not
+attribute faults to the decoder or affect the gate.
+
 `scripts/parity_source_compare.py` remains report-only and never satisfies a release
 prerequisite on its own. Publication uses the separate `scripts/release-parity.py`
 verifier, which requires all three same-platform linux/macos/windows pairs, zero

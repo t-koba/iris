@@ -42,6 +42,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE_SHA = "8e55c491f27b3cb9ca7c7245610812d3e7dcb5cc"
 EXAMPLES = Path("crates/thumb-preview/examples")
+FAULT_ENV = "IRIS_OPT3_HEVC_FAULTS"
 CORPUS_HARNESS = "preview_corpus_smoke.rs"
 HARNESS = "j2k_corpus_smoke.rs"
 GENERATOR = "generate_j2k_fixture.rs"
@@ -226,10 +227,19 @@ def run(command, cwd, env, label):
         return stdout.read().decode('utf-8'), tail
 
 
-def parse_records(text, operations, label):
+def parse_records(text, operations, label, probe=False):
     """Accept exactly one correctness record, the latency set and an optional runtime."""
     correctness, timings, runtimes = [], [], []
+    faults = None
     for line in text.splitlines():
+        if line.startswith('PREVIEW_HEVC_FAULTS'):
+            match = re.fullmatch(r'PREVIEW_HEVC_FAULTS ([0-9]{1,20}) ([0-9]{1,20})', line)
+            require(probe and faults is None and match and operations == PREVIEW_OPERATIONS,
+                    f'{label}: unexpected, duplicate or malformed HEVC fault record')
+            minor, major = map(int, match.groups())
+            require(max(minor, major) < 2**64, f'{label}: HEVC fault count overflow')
+            faults = dict(minor=minor, major=major)
+            continue
         if line.startswith('PREVIEW_PDFIUM_RUNTIME '):
             record = json.loads(line[len('PREVIEW_PDFIUM_RUNTIME '):])
             require(type(record) is dict and set(record) == {'path', 'required'}
@@ -257,8 +267,15 @@ def parse_records(text, operations, label):
                 and all(type(sample) is int and sample >= 0 for sample in samples)
                 and len(samples) == timing.get('sample_count'),
                 f'{label}: invalid chronological samples for {item["operation"]}')
-    return dict(correctness=correctness[0], timings=timings,
-                pdfium_runtime=runtimes[0] if runtimes else None)
+    section = dict(correctness=correctness[0], timings=timings,
+                   pdfium_runtime=runtimes[0] if runtimes else None)
+    if probe:
+        require(faults is not None, f'{label}: missing HEVC fault record')
+        require(all(item['identity']['target_os'] == 'linux'
+                    and item['identity']['release_opt_level'] == '3' for item in timings),
+                f'{label}: expected Linux opt-level 3 timings')
+        section['hevc_page_faults'] = faults
+    return section
 
 
 def percentile(sorted_values, percent):
@@ -693,6 +710,7 @@ def pinned_toolchain(checkout):
 
 def cargo_env(sha, warmups, samples, pdfium_library=None, toolchain=None):
     env = os.environ.copy()
+    env.pop(FAULT_ENV, None)
     env.update(IRIS_PREVIEW_LATENCY_WARMUPS=str(warmups),
                IRIS_PREVIEW_LATENCY_SAMPLES=str(samples), GITHUB_SHA=sha)
     if pdfium_library is not None:
@@ -716,7 +734,7 @@ def smoke(checkout, example, argument, env, label, pdfium_library=None):
     command = cargo_example_command(example, argument)
     text, _ = run(command, checkout, env, label)
     parsed = parse_records(text, PREVIEW_OPERATIONS if example == CORPUS_HARNESS
-                           else {J2K_OPERATION}, label)
+                           else {J2K_OPERATION}, label, probe=FAULT_ENV in env)
     if pdfium_library is not None:
         require(example == CORPUS_HARNESS, f'{label}: staged PDFium library outside corpus smoke')
         require(parsed['pdfium_runtime'] is not None,
@@ -727,15 +745,16 @@ def smoke(checkout, example, argument, env, label, pdfium_library=None):
 
 
 def measure_round(number, order, checkouts, shas, libraries, corpus, fixture,
-                  warmups, samples_per_block, toolchain=None):
+                  warmups, samples_per_block, toolchain=None, probe=False):
     """Run the full corpus and J2K smokes for both sides in this round's order."""
     collected = {}
     for side in order:
         label = f'round {number} {side}'
         env = cargo_env(shas[side], warmups, samples_per_block, libraries[side],
                         toolchain)
+        corpus_env = {**env, FAULT_ENV: '1'} if probe else env
         collected[side] = dict(
-            corpus=smoke(checkouts[side], CORPUS_HARNESS, corpus, env,
+            corpus=smoke(checkouts[side], CORPUS_HARNESS, corpus, corpus_env,
                          f'{label} corpus smoke', libraries[side]),
             j2k=smoke(checkouts[side], HARNESS, fixture, env, f'{label} J2K smoke'),
         )
@@ -753,6 +772,8 @@ def pool_round_sections(rounds, side, name, operations, label):
         # a divergent round fails closed instead of being silently dropped.
         paired_records(first, item[side][name], f'{label} round {index}')
     section = copy.deepcopy(first)
+    if 'hevc_page_faults' in first:
+        section['hevc_page_faults'] = [item[side][name]['hevc_page_faults'] for item in rounds]
     pooled = {record['operation']: record['timing'] for record in section['timings']}
     require(set(pooled) == set(operations), f'{label}: timing operation set mismatch')
     for timing in pooled.values():
@@ -785,6 +806,9 @@ def pool_round_sections(rounds, side, name, operations, label):
 
 
 def compare(args):
+    if args.linux_opt3_faults:
+        require(sys.platform == 'linux' and os.environ.get('CARGO_PROFILE_RELEASE_OPT_LEVEL') == '3',
+                'HEVC fault probe requires the Linux opt-level 3 diagnostic')
     repo, corpus, output = args.repo.resolve(), args.corpus.resolve(), args.output.resolve()
     require(repo.is_dir() and corpus.is_dir(), 'repo and corpus directories are required')
     require(SHA_PATTERN.fullmatch(args.baseline) and SHA_PATTERN.fullmatch(args.candidate),
@@ -821,7 +845,7 @@ def compare(args):
         }
         rounds = [
             measure_round(number, order, checkouts, shas, libraries, corpus, fixture,
-                          args.warmups, BLOCK_SAMPLES, toolchain)
+                          args.warmups, BLOCK_SAMPLES, toolchain, args.linux_opt3_faults)
             for number, order in enumerate(ROUND_ORDER, 1)
         ]
         reports = {
@@ -859,6 +883,7 @@ def compare(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--linux-opt3-faults', action='store_true')
     parser.add_argument('--repo', type=Path, default=ROOT)
     parser.add_argument('--baseline', default=BASELINE_SHA)
     parser.add_argument('--candidate', required=True)
