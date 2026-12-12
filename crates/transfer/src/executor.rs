@@ -3808,7 +3808,7 @@ mod tests {
         control.cancel();
         let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
         let error = proposal.confirm(&control, &tx).await.unwrap_err();
-        assert_eq!(error.to_string(), "transfer canceled");
+        assert_eq!(error.to_string(), "internal error: transfer canceled");
         assert!(!sibling.try_exists().unwrap());
         assert_eq!(
             fs::read(source_root.path().join("source.bin"))
