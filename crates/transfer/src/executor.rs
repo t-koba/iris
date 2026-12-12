@@ -44,7 +44,21 @@ pub struct TransferResult {
     pub destination_etag: Option<String>,
 }
 
+// copy_buf retries Interrupted synchronously, but cancellation is permanent.
+#[derive(Debug)]
+struct RelayCanceled;
+
+impl std::fmt::Display for RelayCanceled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("transfer canceled")
+    }
+}
+
+impl std::error::Error for RelayCanceled {}
+
 struct ProgressReader {
+    #[cfg(test)]
+    reported_cancel: bool,
     inner: Pin<Box<dyn AsyncRead + Send>>,
     progress_tx: watch::Sender<ProgressInfo>,
     bytes_read: u64,
@@ -67,6 +81,16 @@ const PROGRESS_NOTIFY_SLOW_BPS: u64 = 1024 * 1024;
 const PROGRESS_NOTIFY_FAST_BPS: u64 = 50 * 1024 * 1024;
 
 impl ProgressReader {
+    fn canceled(&mut self) -> Poll<std::io::Result<()>> {
+        // Fail the test instead of spinning inside one copy_buf poll on regression.
+        #[cfg(test)]
+        assert!(
+            !std::mem::replace(&mut self.reported_cancel, true),
+            "retried canceled read"
+        );
+        Poll::Ready(Err(std::io::Error::other(RelayCanceled)))
+    }
+
     fn new(
         inner: Pin<Box<dyn AsyncRead + Send>>,
         bytes_total: Option<u64>,
@@ -82,6 +106,8 @@ impl ProgressReader {
             last_notify_at: Instant::now(),
             bytes_total,
             pause_rx,
+            #[cfg(test)]
+            reported_cancel: false,
             cancel_wait: Box::pin(cancel_token.clone().cancelled_owned()),
             cancel_token,
             wait_for_resume: None,
@@ -114,18 +140,8 @@ impl AsyncRead for ProgressReader {
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
 
-        if this.cancel_token.is_cancelled() {
-            return Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "transfer canceled",
-            )));
-        }
-
-        if this.cancel_wait.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "transfer canceled",
-            )));
+        if this.cancel_token.is_cancelled() || this.cancel_wait.as_mut().poll(cx).is_ready() {
+            return this.canceled();
         }
 
         while *this.pause_rx.borrow() {
@@ -161,10 +177,7 @@ impl AsyncRead for ProgressReader {
             }
 
             if this.cancel_token.is_cancelled() {
-                return Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::Interrupted,
-                    "transfer canceled",
-                )));
+                return this.canceled();
             }
         }
 
@@ -634,9 +647,20 @@ async fn write_relay_stream(
         control.cancel_token(),
     );
 
-    let write_result = dst_backend
+    let write_result = match dst_backend
         .write_from_reader(dst, Box::pin(reader), total_bytes, on_conflict)
-        .await?;
+        .await
+    {
+        Err(BackendError::Internal(error))
+            if error
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::get_ref)
+                .is_some_and(|cause| cause.is::<RelayCanceled>()) =>
+        {
+            return transfer_canceled()
+        }
+        result => result?,
+    };
     let destination_etag = write_result.etag;
     let destination = write_result.stable_id.map(|id| {
         let mut destination = dst.clone();
@@ -1004,8 +1028,8 @@ mod tests {
             .expect("cancellation should wake stalled read")
             .expect("read task should not panic")
             .expect_err("canceled read should fail");
-        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
-        assert_eq!(error.to_string(), "transfer canceled");
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        assert!(error.get_ref().unwrap().is::<RelayCanceled>());
     }
 
     #[tokio::test]
@@ -1044,8 +1068,8 @@ mod tests {
             .expect("cancellation should wake paused read")
             .expect("read task should not panic")
             .expect_err("canceled read should fail");
-        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
-        assert_eq!(error.to_string(), "transfer canceled");
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        assert!(error.get_ref().unwrap().is::<RelayCanceled>());
         assert!(
             *control.pause_tx.borrow(),
             "cancellation must not resume the reader"
@@ -3127,21 +3151,18 @@ mod tests {
         mid_copy_fault: Option<MidCopyFault>,
     }
 
-    #[cfg(windows)]
     #[derive(Clone)]
     enum MidCopyFault {
         ReadFailure,
         Cancel(TransferControl),
     }
 
-    #[cfg(windows)]
     struct MidCopyFaultReader {
         inner: Pin<Box<dyn AsyncRead + Send>>,
         fault: MidCopyFault,
         forwarded_first_byte: bool,
     }
 
-    #[cfg(windows)]
     impl AsyncRead for MidCopyFaultReader {
         fn poll_read(
             self: Pin<&mut Self>,
@@ -3175,6 +3196,47 @@ mod tests {
                 }
                 other => other,
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn buffered_local_relay_distinguishes_cancellation_from_read_failure() {
+        let control = TransferControl::default();
+        for fault in [
+            MidCopyFault::ReadFailure,
+            MidCopyFault::Cancel(control.clone()),
+        ] {
+            let root = tempdir().unwrap();
+            let backend = LocalFsAdapter::new(root.path().to_path_buf(), BackendId("dst".into()));
+            let (tx, _rx) = watch::channel(ProgressInfo::single_file(0, None, false));
+            let error = write_relay_stream(
+                Box::pin(MidCopyFaultReader {
+                    inner: Box::pin(Cursor::new(b"ab")),
+                    fault: fault.clone(),
+                    forwarded_first_byte: false,
+                }),
+                Some(2),
+                &backend,
+                &make_ref("dst", "copy.bin"),
+                &tx,
+                ConflictResolution::Overwrite,
+                &control,
+            )
+            .await
+            .unwrap_err();
+            let BackendError::Internal(inner) = error else {
+                panic!("unexpected error: {error}")
+            };
+            let io = inner.downcast_ref::<std::io::Error>().unwrap();
+            let (kind, message) = match fault {
+                MidCopyFault::ReadFailure => (
+                    std::io::ErrorKind::Other,
+                    "injected mid-copy source read failure",
+                ),
+                MidCopyFault::Cancel(_) => (std::io::ErrorKind::Interrupted, "transfer canceled"),
+            };
+            assert_eq!(io.kind(), kind);
+            assert_eq!(io.to_string(), message);
         }
     }
 
