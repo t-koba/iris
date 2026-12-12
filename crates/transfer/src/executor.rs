@@ -372,9 +372,15 @@ pub async fn client_relay_copy(
         dst,
         progress_tx,
         options,
-        false,
+        RelayMode::Copy,
     )
     .await
+}
+
+enum RelayMode {
+    Copy,
+    Move,
+    PinnedMove,
 }
 
 async fn relay_copy(
@@ -384,16 +390,29 @@ async fn relay_copy(
     dst: &ObjectRef,
     progress_tx: &watch::Sender<ProgressInfo>,
     options: CopyRelayOptions<'_>,
-    pinned: bool,
+    mode: RelayMode,
 ) -> Result<TransferResult, BackendError> {
+    let pinned = matches!(mode, RelayMode::PinnedMove);
     let src_capabilities = src_backend.capabilities();
+    let conditional_move =
+        matches!(mode, RelayMode::Move) && src_capabilities.can_conditional_trash;
     // Range sources require stat metadata; a non-range source may use size only when a
     // strong ETag can bind the subsequent full read to the same representation.
     let src_metadata = match src_backend.stat(src).await {
         Ok(metadata) => Some(metadata),
-        Err(error) if pinned || src_capabilities.can_range_read => return Err(error),
+        Err(error) if pinned || conditional_move || src_capabilities.can_range_read => {
+            return Err(error)
+        }
         Err(_) => None,
     };
+    if conditional_move {
+        require_move_etag(
+            src_metadata
+                .as_ref()
+                .filter(|m| !m.is_dir)
+                .and_then(|m| m.etag.as_deref()),
+        )?;
+    }
     let mut result = relay_copy_data(
         src_backend,
         src,
@@ -702,6 +721,14 @@ pub fn finish_file(progress_tx: &watch::Sender<ProgressInfo>, bytes: u64) -> Tra
     }
 }
 
+fn require_move_etag(source_etag: Option<&str>) -> Result<&str, BackendError> {
+    source_etag
+        .filter(|tag| is_strong_http_etag(tag))
+        .ok_or(BackendError::Unsupported {
+            operation: "move source without a strong ETag captured before copying",
+        })
+}
+
 /// Only called after verification succeeded. Sources without conditional removal are rejected;
 /// a verified destination does not prove that the source path still names the copied revision.
 #[tracing::instrument(
@@ -716,11 +743,7 @@ pub async fn delete_source_after_verify(
     debug!("removing source after successful verify");
     let capabilities = src_backend.capabilities();
     if capabilities.can_conditional_trash {
-        let etag = source_etag.filter(|tag| is_strong_http_etag(tag)).ok_or(
-            BackendError::Unsupported {
-                operation: "move source without a strong ETag captured before copying",
-            },
-        )?;
+        let etag = require_move_etag(source_etag)?;
         src_backend.trash_if_match(src, etag).await?;
     } else {
         return Err(BackendError::Unsupported {
@@ -868,7 +891,11 @@ async fn execute_copy_delete_move(
                     resumable,
                     retry_policy,
                 },
-                pinned.is_some(),
+                if pinned.is_some() {
+                    RelayMode::PinnedMove
+                } else {
+                    RelayMode::Move
+                },
             )
             .instrument(info_span!("transfer.copy_relay"))
             .await?
@@ -3913,13 +3940,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn relay_move_without_a_strong_tag_never_creates_or_overwrites() {
+        let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+        for tag in [None, Some(r#"W/"weak""#), Some("malformed")] {
+            let mut source = MockBackend::new("src", false);
+            source.conditional_trash_etag = Some(Mutex::new(tag.map(str::to_owned)));
+            source.put("a.bin", b"source");
+            let destination = MockBackend::new("dst", false);
+            for on_conflict in [ConflictResolution::Fail, ConflictResolution::Overwrite] {
+                if matches!(on_conflict, ConflictResolution::Overwrite) {
+                    destination.put("b.bin", b"existing");
+                }
+                let before = destination.get("b.bin");
+                let result = move_via_copy_with_verify_and_control(
+                    &source,
+                    &make_ref("src", "a.bin"),
+                    &destination,
+                    &make_ref("dst", "b.bin"),
+                    &tx,
+                    MoveCopyOptions {
+                        on_conflict,
+                        ..Default::default()
+                    },
+                )
+                .await;
+                assert!(matches!(result, Err(BackendError::Unsupported { .. })));
+                assert_eq!(destination.get("b.bin"), before);
+                assert_eq!(*destination.stream_writes.lock().unwrap(), 0);
+                assert!(source.read_ranges.lock().unwrap().is_empty());
+                assert!(source.get("a.bin").is_some());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn relay_move_trashes_only_a_matching_revision_captured_before_the_copy() {
         let old = r#""old""#;
         let new = r#""new""#;
         let payload = b"same bytes even after a revision change";
-        for (captured, live) in [(Some(old), old), (Some(old), new), (None, new)] {
+        for live in [old, new] {
             let mut source = MockBackend::new("src", false);
-            source.conditional_trash_etag = Some(Mutex::new(captured.map(str::to_owned)));
+            source.conditional_trash_etag = Some(Mutex::new(Some(old.into())));
             source.put("a.bin", payload);
             let mut destination = MockBackend::new("dst", false);
             let gate = Arc::new(VerificationReadGate {
@@ -3960,15 +4021,13 @@ mod tests {
             })
             .await
             .unwrap();
-            match captured {
-                Some(tag) if tag == live => {
-                    assert_eq!(result.unwrap().source_etag.as_deref(), Some(old))
-                }
-                Some(_) => assert!(matches!(result, Err(BackendError::Conflict { .. }))),
-                None => assert!(matches!(result, Err(BackendError::Unsupported { .. }))),
+            if live == old {
+                assert_eq!(result.unwrap().source_etag.as_deref(), Some(old));
+            } else {
+                assert!(matches!(result, Err(BackendError::Conflict { .. })));
             }
             assert!(source.deleted_paths().is_empty());
-            assert_eq!(source.get("a.bin").is_none(), captured == Some(live));
+            assert_eq!(source.get("a.bin").is_none(), old == live);
             assert_eq!(
                 destination.get("b.bin").as_deref(),
                 Some(payload.as_slice())
