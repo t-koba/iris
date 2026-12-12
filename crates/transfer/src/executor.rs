@@ -1113,7 +1113,13 @@ async fn execute_copy_delete_move(
             let object = object.clone();
             let discarded =
                 tokio::task::spawn_blocking(move || config.discard_if_empty(&object)).await;
-            eprintln!("DISCARD-PROBE relay cleanup discarded={discarded:?}");
+            {
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "DISCARD-PROBE relay cleanup discarded={discarded:?}"
+                );
+            }
         }
     }
     let release = if let Some(source_pin) = pinned.as_ref() {
@@ -4169,6 +4175,13 @@ mod tests {
         }
         assert!(store.move_recoveries(None, 1).unwrap().is_empty());
         if case == Restore {
+            assert!(std::fs::read_dir(source_root.path().join("saved"))
+                .unwrap()
+                .next()
+                .is_none());
+        } else if matches!(case, InvalidDirectory | MovedDirectory) {
+            // Reservation preparation refused before the attempt started, so
+            // no cleanup ran; the provisioned sibling is preserved untouched.
             assert!(std::fs::read_dir(source_root.path().join("saved"))
                 .unwrap()
                 .next()

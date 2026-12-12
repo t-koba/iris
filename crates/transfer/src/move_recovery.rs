@@ -256,10 +256,14 @@ pub(crate) mod retention {
         /// to its path. Anything else (drained pin, recorded row, non-empty
         /// or unverifiable directory) is preserved untouched.
         pub fn discard_if_empty(&self, object: &ObjectRef) -> bool {
+            fn probe(message: String) {
+                use std::io::Write as _;
+                let _ = writeln!(std::io::stderr(), "{message}");
+            }
             let pin = match require_move_source_pin(object, &self.backend) {
                 Ok(pin) => pin,
                 Err(error) => {
-                    eprintln!("DISCARD-PROBE pin refused: {error}");
+                    probe(format!("DISCARD-PROBE pin refused: {error}"));
                     return false;
                 }
             };
@@ -271,7 +275,10 @@ pub(crate) mod retention {
                         Some((volume.parse::<u64>().ok()?, index.parse::<u64>().ok()?))
                     })
             else {
-                eprintln!("DISCARD-PROBE unparseable directory {}", self.directory.0);
+                probe(format!(
+                    "DISCARD-PROBE unparseable directory {}",
+                    self.directory.0
+                ));
                 return false;
             };
             let mut after: Option<String> = None;
@@ -279,7 +286,7 @@ pub(crate) mod retention {
                 let page = match self.store.move_recoveries(after.as_deref(), 64) {
                     Ok(page) => page,
                     Err(error) => {
-                        eprintln!("DISCARD-PROBE journal scan failed: {error}");
+                        probe(format!("DISCARD-PROBE journal scan failed: {error}"));
                         return false;
                     }
                 };
@@ -290,7 +297,7 @@ pub(crate) mod retention {
                     .iter()
                     .any(|row| row.volume == volume && row.recovery_parent == index)
                 {
-                    eprintln!("DISCARD-PROBE journal row references sibling");
+                    probe("DISCARD-PROBE journal row references sibling".to_owned());
                     return false;
                 }
                 let exhausted = page.len() < 64;
@@ -304,7 +311,7 @@ pub(crate) mod retention {
             let removed = with_parent(&self.store, pin, |parent, _| {
                 RecoverySibling::discard_if_empty(parent, Path::new(&leaf), &expected)
             });
-            eprintln!("DISCARD-PROBE removed={removed:?}");
+            probe(format!("DISCARD-PROBE removed={removed:?}"));
             matches!(removed, Ok(true))
         }
     }
