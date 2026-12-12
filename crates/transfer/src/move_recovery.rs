@@ -190,30 +190,78 @@ pub(crate) mod retention {
         ))
     }
 
-    impl Reservation {
-        pub fn prepare(
+    /// A private NTFS sibling bound to one backend and source parent.
+    /// Clones share the journal, not open filesystem handles or a source pin.
+    #[derive(Clone)]
+    pub struct MoveRetention {
+        store: Arc<JobStore>,
+        backend: BackendId,
+        parent: String,
+        leaf: String,
+        directory: StableId,
+    }
+
+    fn with_parent<T>(
+        store: &JobStore,
+        pin: &LocalMoveSourcePin,
+        action: impl FnOnce(&File, String) -> std::io::Result<T>,
+    ) -> Result<T, Refused> {
+        if !store.is_file_backed() {
+            return Err(Refused::Journal);
+        }
+        if pin.is_ancestors_released()
+            || pin.with_file(stable_id_string).map_err(|_| Refused::Pin)? != pin.stable_id.0
+        {
+            return Err(Refused::Pin);
+        }
+        pin.with_parent(|parent| action(parent, stable_id_string(parent)?))
+            .map_err(|_| Refused::Pin)
+    }
+
+    impl MoveRetention {
+        /// Blocking: create a new private sibling, never adopt an existing one.
+        /// Keep the setup pin live throughout, then release it yourself before
+        /// moving. Each move takes its own pin and rechecks the directory.
+        /// The caller owns the directory's lifetime, including after a failed
+        /// creation check; dropping this configuration never removes anything.
+        pub fn provision(
             store: Arc<JobStore>,
             object: &ObjectRef,
             backend: &BackendId,
-            recovery_dir: &Path,
-            directory_id: &StableId,
+            leaf: &str,
+        ) -> Option<Self> {
+            let pin = require_move_source_pin(object, backend).ok()?;
+            let (parent, directory) = with_parent(&store, pin, |parent, id| {
+                Ok((id, RecoverySibling::create_directory(parent, leaf)?))
+            })
+            .ok()?;
+            Some(Self {
+                store,
+                backend: backend.clone(),
+                parent,
+                leaf: leaf.into(),
+                directory,
+            })
+        }
+    }
+
+    impl Reservation {
+        pub fn prepare(
+            config: MoveRetention,
+            object: &ObjectRef,
+            backend: &BackendId,
         ) -> Result<Self, Refused> {
             let pin = require_move_source_pin(object, backend).map_err(|_| Refused::Pin)?;
             let source = Source(local_move_pin(object).ok_or(Refused::Pin)?.clone());
-            if !store.is_file_backed() {
-                return Err(Refused::Journal);
-            }
-            if pin.is_ancestors_released()
-                || pin.with_file(stable_id_string).map_err(|_| Refused::Pin)? != pin.stable_id.0
-            {
-                return Err(Refused::Pin);
-            }
-            let sibling = pin
-                .with_parent(|parent| RecoverySibling::hold(parent, recovery_dir, directory_id))
-                .map_err(|_| Refused::Pin)?;
+            let sibling = with_parent(&config.store, pin, |parent, id| {
+                if config.backend != *backend || config.parent != id {
+                    return Err(std::io::Error::other("retention scope mismatch"));
+                }
+                RecoverySibling::hold(parent, Path::new(&config.leaf), &config.directory)
+            })?;
             Ok(Self {
                 source,
-                store,
+                store: config.store,
                 sibling,
             })
         }
@@ -368,11 +416,9 @@ pub(crate) mod retention {
 
         async fn create(root: &Path) -> std::io::Result<StableId> {
             let (_, backend, object) = capture(root).await;
-            let chain = require_move_source_pin(&object, &backend)
+            require_move_source_pin(&object, &backend)
                 .unwrap()
-                .take_chain()
-                .unwrap();
-            RecoverySibling::create_directory(chain.last().unwrap(), "saved")
+                .with_parent(|parent| RecoverySibling::create_directory(parent, "saved"))
         }
 
         async fn setup() -> (tempfile::TempDir, StableId) {
@@ -383,6 +429,17 @@ pub(crate) mod retention {
             (temp, id)
         }
 
+        // Negative fixtures also need to inject invalid IDs, ACLs and stores.
+        fn fixture(store: &Arc<JobStore>, root: &Path, leaf: &str, id: &StableId) -> MoveRetention {
+            MoveRetention {
+                store: store.clone(),
+                backend: BackendId("local".into()),
+                parent: get_stable_id(&root.join("nested")).unwrap().0,
+                leaf: leaf.into(),
+                directory: id.clone(),
+            }
+        }
+
         async fn try_pin(
             store: &Arc<JobStore>,
             root: &Path,
@@ -390,7 +447,7 @@ pub(crate) mod retention {
             id: &StableId,
         ) -> Result<Pending, Refused> {
             let (_, backend, object) = capture(root).await;
-            Reservation::prepare(store.clone(), &object, &backend, Path::new(sibling), id)?
+            Reservation::prepare(fixture(store, root, sibling, id), &object, &backend)?
                 .take(&object)
         }
 
@@ -404,11 +461,19 @@ pub(crate) mod retention {
             let root = temp.path();
             let store = Arc::new(JobStore::open(&root.join("jobs.sqlite")).unwrap());
             let prepare = |object: &ObjectRef, backend: &BackendId| {
-                Reservation::prepare(store.clone(), object, backend, Path::new("saved"), &saved)
+                Reservation::prepare(fixture(&store, root, "saved", &saved), object, backend)
             };
             let refused = |object: &ObjectRef, backend: &BackendId| {
                 assert!(matches!(prepare(object, backend), Err(Refused::Pin)));
             };
+            let (_, backend, object) = capture(root).await;
+            let mut foreign = fixture(&store, root, "saved", &saved);
+            foreign.backend = BackendId("other".into());
+            assert!(matches!(
+                Reservation::prepare(foreign, &object, &backend),
+                Err(Refused::Pin)
+            ));
+
             let (_, backend, object) = capture(root).await;
             let reservation = prepare(&object, &backend).unwrap();
             let (other, _) = setup().await;
@@ -429,7 +494,11 @@ pub(crate) mod retention {
 
             let (_, backend, object) = capture(root).await;
             let pin = require_move_source_pin(&object, &backend).unwrap();
+            let provision = |store| MoveRetention::provision(store, &object, &backend, "new");
+            assert!(provision(Arc::new(JobStore::open_in_memory().unwrap())).is_none());
             drop(pin.take_ancestors().unwrap());
+            assert!(provision(store.clone()).is_none());
+            assert!(!root.join("nested/new").try_exists().unwrap());
             refused(&object, &backend);
             assert!(pin.is_fully_released());
 
@@ -581,9 +650,8 @@ pub(crate) mod retention {
             use tokio::io::AsyncReadExt;
             let (adapter, backend, object) = capture(root).await;
             let store = Arc::new(JobStore::open(&db).unwrap());
-            let prepare = || {
-                Reservation::prepare(store.clone(), &object, &backend, Path::new("saved"), &saved)
-            };
+            let prepare =
+                || Reservation::prepare(fixture(&store, root, "saved", &saved), &object, &backend);
             let reservation = prepare().unwrap();
             let mut bytes = Vec::new();
             adapter

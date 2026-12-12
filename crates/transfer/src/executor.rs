@@ -307,14 +307,8 @@ impl Default for TransferControl {
     }
 }
 
-/// Pre-provisioned private sibling directory for retaining a pinned NTFS source.
 #[cfg(windows)]
-#[derive(Clone)]
-pub struct MoveRetention {
-    pub store: Arc<JobStore>,
-    pub sibling_leaf: std::path::PathBuf,
-    pub expected_id: iris_core_domain::types::object::StableId,
-}
+pub use crate::move_recovery::retention::MoveRetention;
 
 #[derive(Clone, Default)]
 pub struct MoveCopyOptions<'a> {
@@ -866,13 +860,7 @@ async fn execute_copy_delete_move(
             let backend = src.key.backend_id.clone();
             Some(
                 tokio::task::spawn_blocking(move || {
-                    crate::move_recovery::retention::Reservation::prepare(
-                        config.store,
-                        &object,
-                        &backend,
-                        &config.sibling_leaf,
-                        &config.expected_id,
-                    )
+                    crate::move_recovery::retention::Reservation::prepare(config, &object, &backend)
                 })
                 .await
                 .ok()
@@ -3656,6 +3644,7 @@ mod tests {
     #[tokio::test]
     async fn localfs_pinned_move_invalid_retention_prevents_overwrite() {
         check_localfs_retention(RetentionCase::InvalidDirectory).await;
+        check_localfs_retention(RetentionCase::MovedDirectory).await;
     }
 
     // A conflicting destination fails the move, keeps the source intact, and
@@ -3688,6 +3677,7 @@ mod tests {
     #[derive(Clone, Copy, PartialEq)]
     enum RetentionCase {
         InvalidDirectory,
+        MovedDirectory,
         Conflict,
         Mismatch,
         Cancel,
@@ -3709,7 +3699,7 @@ mod tests {
         let destination = destination_root.path().join("moved.bin");
         let expected: &[u8] = if case == Mismatch {
             b"qinned windows source stays"
-        } else if matches!(case, Conflict | InvalidDirectory) {
+        } else if matches!(case, Conflict | InvalidDirectory | MovedDirectory) {
             let existing = b"existing destination wins";
             fs::write(&destination, existing)
                 .await
@@ -3736,22 +3726,48 @@ mod tests {
             &wrapped.inner
         };
         let src = localfs_pinned_entry(&src_backend.inner, &src_id, "source.bin").await;
-        // Provision the private sibling separately. Only the move's own pin
-        // can supply the file and ancestry at handoff.
-        let directory = {
-            let setup = src_backend.inner.pin_move_source(&src).await.unwrap();
-            let chain = require_move_source_pin(&setup, &src_id)
-                .unwrap()
-                .take_chain()
-                .unwrap();
-            RecoverySibling::create_directory(chain.last().unwrap(), "saved").unwrap()
-        };
         let db = source_root.path().join("jobs.sqlite");
-        let directory = if case == InvalidDirectory {
-            StableId("wrong".into())
+        let store = Arc::new(JobStore::open(&db).unwrap());
+        let saved = source_root.path().join("saved");
+        let setup_root = if case == MovedDirectory {
+            let other = source_root.path().join("other");
+            fs::create_dir(&other).await.unwrap();
+            fs::write(other.join("source.bin"), payload).await.unwrap();
+            other
         } else {
-            directory
+            source_root.path().to_owned()
         };
+        let adapter = LocalFsAdapter::new(setup_root.clone(), src_id.clone());
+        let entry = localfs_pinned_entry(&adapter, &src_id, "source.bin").await;
+        let setup = adapter.pin_move_source(&entry).await.unwrap();
+        let provision = || MoveRetention::provision(store.clone(), &setup, &src_id, "saved");
+        let retention = provision().unwrap();
+        assert!(provision().is_none());
+        if case == InvalidDirectory {
+            fs::rename(&saved, setup_root.join("first")).await.unwrap();
+            provision().unwrap();
+        }
+        adapter.release_move_source_pin(&setup).await.unwrap();
+        if case == MovedDirectory {
+            use iris_backends::localfs::stable_id::get_stable_id;
+            let original = setup_root.join("saved");
+            let id = get_stable_id(&original).unwrap();
+            fs::rename(original, &saved).await.unwrap();
+            // Only parent binding should reject this otherwise valid sibling.
+            let probe = src_backend.inner.pin_move_source(&src).await.unwrap();
+            require_move_source_pin(&probe, &src_id)
+                .unwrap()
+                .with_parent(|parent| {
+                    RecoverySibling::hold(parent, std::path::Path::new("saved"), &id)
+                })
+                .unwrap();
+            src_backend
+                .inner
+                .release_move_source_pin(&probe)
+                .await
+                .unwrap();
+        }
+        drop(store);
         let control = TransferControl::new();
         if case == Cancel {
             src_backend.cancel_before_handoff = Some(control.clone());
@@ -3774,12 +3790,8 @@ mod tests {
             &dst,
             &tx,
             MoveCopyOptions {
-                retention: Some(MoveRetention {
-                    store: Arc::new(JobStore::open(&db).unwrap()),
-                    sibling_leaf: "saved".into(),
-                    expected_id: directory,
-                }),
-                on_conflict: if case == InvalidDirectory {
+                retention: Some(retention),
+                on_conflict: if matches!(case, InvalidDirectory | MovedDirectory) {
                     ConflictResolution::Overwrite
                 } else {
                     ConflictResolution::Fail
@@ -3832,7 +3844,7 @@ mod tests {
                     "{error}"
                 );
             }
-            InvalidDirectory => assert!(matches!(
+            InvalidDirectory | MovedDirectory => assert!(matches!(
                 result,
                 Err(BackendError::Unsupported {
                     operation: "retention preflight"
