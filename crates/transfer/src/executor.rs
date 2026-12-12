@@ -3124,12 +3124,20 @@ mod tests {
         inner: LocalFsAdapter,
         release_calls: AtomicU32,
         delete_calls: AtomicU32,
-        fail_after_first_byte: bool,
+        mid_copy_fault: Option<MidCopyFault>,
+    }
+
+    #[cfg(windows)]
+    #[derive(Clone)]
+    enum MidCopyFault {
+        ReadFailure,
+        Cancel(TransferControl),
     }
 
     #[cfg(windows)]
     struct MidCopyFaultReader {
         inner: Pin<Box<dyn AsyncRead + Send>>,
+        fault: MidCopyFault,
         forwarded_first_byte: bool,
     }
 
@@ -3158,6 +3166,10 @@ mod tests {
                     if !read.is_empty() {
                         buf.put_slice(read);
                         this.forwarded_first_byte = true;
+                        // Return the real byte; ProgressReader must stop the next read.
+                        if let MidCopyFault::Cancel(control) = &this.fault {
+                            control.cancel();
+                        }
                     }
                     Poll::Ready(Ok(()))
                 }
@@ -3188,12 +3200,13 @@ mod tests {
             range: Option<ByteRange>,
         ) -> Result<ReadHandle, BackendError> {
             let handle = self.inner.read(object, range).await?;
-            if !self.fail_after_first_byte {
+            let Some(fault) = self.mid_copy_fault.clone() else {
                 return Ok(handle);
-            }
+            };
             Ok(ReadHandle {
                 stream: Box::pin(MidCopyFaultReader {
                     inner: handle.stream,
+                    fault,
                     forwarded_first_byte: false,
                 }),
                 content_length: handle.content_length,
@@ -3327,7 +3340,7 @@ mod tests {
             inner: LocalFsAdapter::new(source_root.path().to_path_buf(), src_id.clone()),
             release_calls: AtomicU32::new(0),
             delete_calls: AtomicU32::new(0),
-            fail_after_first_byte: false,
+            mid_copy_fault: None,
         };
         // Production LocalFS never advertises identity-bound source removal.
         assert!(!src_backend.inner.capabilities().can_pin_move_source);
@@ -3392,7 +3405,7 @@ mod tests {
             inner: LocalFsAdapter::new(source_root.path().to_path_buf(), src_id.clone()),
             release_calls: AtomicU32::new(0),
             delete_calls: AtomicU32::new(0),
-            fail_after_first_byte: false,
+            mid_copy_fault: None,
         };
         assert!(!src_backend.inner.capabilities().can_pin_move_source);
         assert!(!src_backend.inner.capabilities().can_conditional_trash);
@@ -3439,12 +3452,12 @@ mod tests {
         assert_eq!(src_backend.release_calls.load(Ordering::Relaxed), 1);
     }
 
-    // A mid-copy source read failure aborts the pinned move, keeps the source
-    // intact, leaves no destination or staging residue, and still releases the
-    // production pin without attempting a pinned delete.
     #[cfg(windows)]
-    #[tokio::test]
-    async fn localfs_pinned_move_mid_copy_source_read_failure_aborts() {
+    async fn aborted_localfs_pinned_move(fault: MidCopyFault) -> BackendError {
+        let control = match &fault {
+            MidCopyFault::ReadFailure => None,
+            MidCopyFault::Cancel(control) => Some(control),
+        };
         let source_root = tempdir().expect("create source tempdir");
         let destination_root = tempdir().expect("create destination tempdir");
         let payload = b"pinned windows mid-copy failure bytes";
@@ -3457,7 +3470,7 @@ mod tests {
             inner: LocalFsAdapter::new(source_root.path().to_path_buf(), src_id.clone()),
             release_calls: AtomicU32::new(0),
             delete_calls: AtomicU32::new(0),
-            fail_after_first_byte: true,
+            mid_copy_fault: Some(fault.clone()),
         };
         // Production LocalFS never advertises identity-bound source removal.
         assert!(!src_backend.inner.capabilities().can_pin_move_source);
@@ -3484,25 +3497,13 @@ mod tests {
             &dst_backend,
             &dst,
             &tx,
-            MoveCopyOptions::default(),
+            MoveCopyOptions {
+                control,
+                ..Default::default()
+            },
         )
         .await;
-        let error = result.expect_err("mid-copy source failure must fail the move");
-        let BackendError::Internal(injected) = &error else {
-            panic!("expected the injected I/O failure, got {error:?}");
-        };
-        assert_eq!(
-            injected
-                .downcast_ref::<std::io::Error>()
-                .map(std::io::Error::kind),
-            Some(std::io::ErrorKind::Other)
-        );
-        assert!(
-            injected
-                .to_string()
-                .contains("injected mid-copy source read failure"),
-            "unexpected I/O error: {injected}"
-        );
+        let error = result.expect_err("mid-copy fault must fail the move");
         assert_eq!(
             fs::read(source_root.path().join("source.bin"))
                 .await
@@ -3520,6 +3521,44 @@ mod tests {
         );
         assert_eq!(src_backend.delete_calls.load(Ordering::Relaxed), 0);
         assert_eq!(src_backend.release_calls.load(Ordering::Relaxed), 1);
+        error
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn localfs_pinned_move_mid_copy_source_read_failure_aborts() {
+        let error = aborted_localfs_pinned_move(MidCopyFault::ReadFailure).await;
+        let BackendError::Internal(injected) = &error else {
+            panic!("expected the injected I/O failure, got {error:?}");
+        };
+        assert_eq!(
+            injected
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::Other)
+        );
+        assert!(
+            injected
+                .to_string()
+                .contains("injected mid-copy source read failure"),
+            "unexpected I/O error: {injected}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn localfs_pinned_move_mid_copy_cancellation_aborts() {
+        let control = TransferControl::new();
+        let error = aborted_localfs_pinned_move(MidCopyFault::Cancel(control.clone())).await;
+        assert!(control.cancel_token().is_cancelled());
+        let BackendError::Internal(canceled) = &error else {
+            panic!("expected transfer cancellation, got {error:?}");
+        };
+        assert_eq!(
+            canceled.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::Interrupted
+        );
+        assert_eq!(canceled.to_string(), "transfer canceled");
     }
 
     #[tokio::test]
