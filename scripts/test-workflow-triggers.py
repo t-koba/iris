@@ -690,11 +690,15 @@ def source_safety_scan_contract(workflow=ci):
     checkout = "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7"
     source_step = "      - name: Source safety policy\n"
     actionlint_step = "      - name: Install pinned actionlint 1.7.12"
+    scanner_run = re.search(r"(?m)^        run: (.*)$", steps[1]) if len(steps) >= 2 else None
     return (
         len(steps) >= 2
         and steps[0].startswith(checkout)
         and steps[1].startswith(source_step)
-        and steps[1].count(scanner_command) == 1
+        and scanner_run is not None
+        and scanner_run.group(1) == scanner_command
+        and not re.search(r"(?m)^        if:", steps[1])
+        and not re.search(r"(?m)^    if:", job)
         and job.count(scanner_command) == 1
         and workflow.count(scanner_command) == 1
         and job.find(source_step) < job.find(actionlint_step)
@@ -703,7 +707,7 @@ def source_safety_scan_contract(workflow=ci):
 
 
 def source_safety_scan_mutation_regression():
-    """Reject unnamed preceding steps and moving the scan into actionlint."""
+    """Reject skipped or relocated scans and a step that only prints the command."""
     source_header = "      - name: Source safety policy\n"
     unnamed_predecessor = ci.replace(
         source_header,
@@ -713,7 +717,8 @@ def source_safety_scan_mutation_regression():
 
     source_step = ci_step_block("Source safety policy", "workflow-contracts")
     scanner_command = "python3 scripts/check-unsafe-rust.py"
-    if source_step.count(scanner_command) != 1:
+    scanner_run = "        run: " + scanner_command
+    if source_step.count(scanner_run) != 1:
         return False
     skipped_source = source_step.replace(scanner_command, "printf 'skip scan'", 1)
     relocated = ci.replace(source_step, skipped_source, 1)
@@ -727,9 +732,16 @@ def source_safety_scan_mutation_regression():
         1,
     )
     relocated = relocated.replace(actionlint_step, relocated_actionlint, 1)
+    printed_only = source_step.replace(
+        scanner_run,
+        "        run: echo " + scanner_command,
+        1,
+    )
+    printed_only_workflow = ci.replace(source_step, printed_only, 1)
     return (
         not source_safety_scan_contract(unnamed_predecessor)
         and not source_safety_scan_contract(relocated)
+        and not source_safety_scan_contract(printed_only_workflow)
     )
 
 
