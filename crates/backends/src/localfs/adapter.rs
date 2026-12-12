@@ -3359,12 +3359,13 @@ mod tests {
         // created with `NtCreateFile` bound to the verified parent handle
         // (`RootDirectory`), never via a parent pathname, so an
         // ancestor/path swap during creation cannot redirect the copied DACL.
+        // The one-character destination exercises the rename-record ABI minimum.
         use crate::common::windows_staging_audit;
 
         let temp = TempDir::new().expect("tempdir");
         let reference_path = temp.path().join("reference.txt");
         std::fs::write(&reference_path, b"reference").expect("direct-parent reference");
-        let dst_path = temp.path().join("new.txt");
+        let dst_path = temp.path().join("a");
         assert!(!dst_path.exists());
         let target = WriteDestination::new_staged(&dst_path).expect("stage");
         std::fs::write(target.path(), b"payload bytes").expect("staged payload");

@@ -995,10 +995,13 @@ pub(crate) fn windows_security_operation(op: WindowsSecurityOperation) -> std::i
                     // Use the NT rename call to keep the relative
                     // destination bound to the verified parent handle. The
                     // flexible filename tail is sized from its actual field
-                    // offset; u64 backing provides the record's alignment.
+                    // offset, but even a one-character name needs the full
+                    // FILE_RENAME_INFORMATION ABI minimum. u64 backing
+                    // provides the record's alignment.
                     let file_name_offset = std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
                     let info_size = file_name_offset
                         .checked_add(name_len_bytes as usize)
+                        .map(|size| size.max(std::mem::size_of::<FILE_RENAME_INFORMATION>()))
                         .filter(|size| *size <= u32::MAX as usize)
                         .ok_or_else(|| {
                             std::io::Error::new(
