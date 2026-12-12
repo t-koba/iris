@@ -651,6 +651,26 @@ impl tokio::io::AsyncRead for PinnedPositionalReader {
     }
 }
 
+/// A normalized local volume path starts with a braced, hyphenated GUID.
+/// The trailing backslash distinguishes the root directory from the volume.
+#[cfg(any(windows, test))]
+fn volume_guid_root(path: &str) -> io::Result<&str> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "expected a volume GUID root");
+    let (guid, tail) = path
+        .strip_prefix(r"\\?\Volume{")
+        .and_then(|s| s.split_once(r"}\"))
+        .ok_or_else(invalid)?;
+    if guid.len() != 36
+        || !guid.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+    {
+        return Err(invalid());
+    }
+    Ok(&path[..path.len() - tail.len()])
+}
+
 // ---------------------------------------------------------------------------
 // Windows handle implementation. Only APIs already exercised by the existing
 // synthetic probes are used, plus `GetFinalPathNameByHandleW` for the
@@ -672,7 +692,7 @@ pub mod windows {
         FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_INFO_BY_HANDLE_CLASS,
         FILE_NAME_NORMALIZED, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FILE_STANDARD_INFO,
+        FILE_STANDARD_INFO, VOLUME_NAME_GUID,
     };
 
     pub fn open_for_disposition(path: &Path, sharing: FILE_SHARE_MODE) -> io::Result<File> {
@@ -832,17 +852,14 @@ pub mod windows {
     }
 
     pub fn final_path_by_handle(handle: &File) -> io::Result<String> {
-        // Query length first, then the normalized final path. Both calls use the
-        // live handle, so the result describes the opened object, not a path.
+        // Shares have no volume GUID path, even when mapped to a drive letter.
+        // Require this namespace on both calls, without a DOS fallback.
+        let flags = FILE_NAME_NORMALIZED | VOLUME_NAME_GUID;
         // SAFETY: the first call queries with a null, zero-length buffer; the
         // second receives storage sized from that result plus a terminator.
         let (written, buf) = unsafe {
-            let needed = GetFinalPathNameByHandleW(
-                handle.as_raw_handle(),
-                std::ptr::null_mut(),
-                0,
-                FILE_NAME_NORMALIZED,
-            );
+            let needed =
+                GetFinalPathNameByHandleW(handle.as_raw_handle(), std::ptr::null_mut(), 0, flags);
             if needed == 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -851,19 +868,21 @@ pub mod windows {
                 handle.as_raw_handle(),
                 buf.as_mut_ptr(),
                 buf.len() as u32,
-                FILE_NAME_NORMALIZED,
+                flags,
             );
             (written, buf)
         };
         if written == 0 || written as usize >= buf.len() {
             return Err(io::Error::last_os_error());
         }
-        String::from_utf16(&buf[..written as usize]).map_err(|error| {
+        let path = String::from_utf16(&buf[..written as usize]).map_err(|error| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("final handle path is not valid UTF-16: {error}"),
             )
-        })
+        })?;
+        volume_guid_root(&path)?;
+        Ok(path)
     }
 
     pub fn stable_id_string(handle: &File) -> io::Result<String> {
@@ -923,31 +942,19 @@ pub mod windows {
         )?;
         Ok((ancestors, chain, file))
     }
-    /// Ancestor chain for a configured root, top-down from the volume/drive
-    /// root to the root itself inclusive. Built from `Path::ancestors` so the
-    /// drive/share root (which cannot be renamed) is the trust anchor; every
-    /// later open resolves under an already-retained parent.
-    fn ancestor_chain_paths(root: &Path) -> io::Result<Vec<PathBuf>> {
-        if !root.is_absolute() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("move source root '{}' must be absolute", root.display()),
-            ));
-        }
-        let mut chain: Vec<PathBuf> = root
+    /// Keep the verbatim root separator explicitly, independent of how
+    /// `Path::ancestors` represents the volume prefix.
+    fn ancestor_chain_paths(root: &str) -> io::Result<Vec<&Path>> {
+        let anchor = Path::new(volume_guid_root(root)?);
+        let mut chain: Vec<_> = Path::new(root)
             .ancestors()
-            .filter(|ancestor| !ancestor.as_os_str().is_empty())
-            .map(Path::to_path_buf)
+            .take_while(|path| path.as_os_str().len() > anchor.as_os_str().len())
             .collect();
-        if chain.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("move source root '{}' has no anchor", root.display()),
-            ));
-        }
+        chain.push(anchor);
         chain.reverse();
         Ok(chain)
     }
+
     /// Strict NTFS regular-file pin with a deterministic test seam.
     ///
     /// Wrapper over [`pin_ntfs_regular_file_capture_with_seam`] that
@@ -1047,8 +1054,7 @@ pub mod windows {
                 }
             }
         };
-        let canonical_root_path = PathBuf::from(&canonical_root_final);
-        let ancestor_paths = ancestor_chain_paths(&canonical_root_path).map_err(map_pin_error)?;
+        let ancestor_paths = ancestor_chain_paths(&canonical_root_final).map_err(map_pin_error)?;
         let mut ancestors: Vec<File> = Vec::new();
         let mut chain: Vec<File> = Vec::with_capacity(components.len() + 1);
         let mut drive_final: Option<String> = None;
@@ -1060,17 +1066,12 @@ pub mod windows {
         // proves containment in the volume; this proves the chain itself was
         // not diverted between opens.
         let mut prev_ancestor_final: Option<String> = None;
-        for (index, ancestor_path) in ancestor_paths.iter().enumerate() {
+        for (index, ancestor_path) in ancestor_paths.iter().copied().enumerate() {
             let is_root = index + 1 == ancestor_paths.len();
             // Open the physical ancestor itself: the root re-opens the
             // canonical path so its identity and final path prove no root
             // replacement slipped in between the probe and this retention.
-            let open_path = if is_root {
-                &canonical_root_path
-            } else {
-                ancestor_path
-            };
-            let handle = pin_directory(open_path).map_err(map_pin_error)?;
+            let handle = pin_directory(ancestor_path).map_err(map_pin_error)?;
             let outcome = (|| -> io::Result<(String, String)> {
                 require_plain_directory(&handle)?;
                 require_ntfs_volume(&handle)?;
@@ -1106,7 +1107,7 @@ pub mod windows {
                         "ancestor component escaped its volume root",
                     )));
                 };
-                let drive_root_path = &ancestor_paths[0];
+                let drive_root_path = ancestor_paths[0];
                 let expected_rel = ancestor_path.strip_prefix(drive_root_path).map_err(|_| {
                     map_pin_error(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -1189,7 +1190,7 @@ pub mod windows {
         // under the root text. Descendants open from the canonical root so a
         // lexical reparse prefix cannot divert them.
         let mut prev_dir_final = root_final.clone();
-        let mut current = canonical_root_path.clone();
+        let mut current = PathBuf::from(&canonical_root_final);
         for (index, name) in components[..components.len() - 1].iter().enumerate() {
             current.push(name);
             let handle = match pin_directory(&current) {
@@ -1487,6 +1488,21 @@ mod tests {
         #[cfg(not(windows))]
         {
             assert!(join_validated_relative(root, Path::new("/a")).is_err());
+        }
+    }
+
+    #[test]
+    fn move_requires_a_volume_guid_directory() {
+        for path in [
+            r"\\server\share\file",
+            r"\\?\UNC\server\share\file",
+            r"\\?\Z:\file",
+            r"\\?\Volume{}\file",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdeg}\file",
+            r"\\?\Volume{01234567889ab-cdef-0123-456789abcdef}\file",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}",
+        ] {
+            assert!(volume_guid_root(path).is_err(), "{path}");
         }
     }
 

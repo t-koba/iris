@@ -778,7 +778,7 @@ fn production_pin_binds_identity_and_serves_handle_reads() {
 
     let expected = super::stable_id::get_stable_id(&full).unwrap();
     let trusted_root = super::stable_id::get_stable_id(root).unwrap();
-    let (_ancestors, chain, file_pin) =
+    let (ancestors, chain, file_pin) =
         prod::pin_ntfs_regular_file(root, Path::new(relative), &expected, Some(&trusted_root))
             .expect("production pin must succeed");
     assert!(!chain.is_empty(), "component chain retains root");
@@ -792,6 +792,9 @@ fn production_pin_binds_identity_and_serves_handle_reads() {
     assert_eq!(bytes, b"pinned-content");
     // Final-path containment holds inside the validated root.
     let root_final = prod::final_path_by_handle(&root_pin).unwrap();
+    let volume = prod::final_path_by_handle(&ancestors[0]).unwrap();
+    assert!(volume.starts_with(r"\\?\Volume{") && volume.ends_with(r"}\"));
+    assert!(root_final.starts_with(&volume));
     let file_final = prod::final_path_by_handle(&file_pin).unwrap();
     let remainder = super::move_pin::final_path_remainder(&root_final, &file_final)
         .expect("pinned file inside root");
