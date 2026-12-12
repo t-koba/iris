@@ -3141,7 +3141,7 @@ mod tests {
 
     // Windows-only synthetic end-to-end of the production LocalFS pin
     // lifecycle through `move_via_copy_with_verify_and_control`. The wrapper
-    // only advertises `can_pin_move_source`; pin/stat/read/delete/release
+    // opts into `can_pin_move_source` and injects test faults; pin/stat/read/delete/release
     // all run the production `LocalFsAdapter` against tempdirs.
     #[cfg(windows)]
     struct LocalFsPinMoveAdapter {
@@ -3149,6 +3149,20 @@ mod tests {
         release_calls: AtomicU32,
         delete_calls: AtomicU32,
         mid_copy_fault: Option<MidCopyFault>,
+        corrupt_after_write: Option<std::path::PathBuf>,
+    }
+
+    #[cfg(windows)]
+    impl LocalFsPinMoveAdapter {
+        fn new(inner: LocalFsAdapter) -> Self {
+            Self {
+                inner,
+                release_calls: AtomicU32::new(0),
+                delete_calls: AtomicU32::new(0),
+                mid_copy_fault: None,
+                corrupt_after_write: None,
+            }
+        }
     }
 
     #[derive(Clone)]
@@ -3310,9 +3324,17 @@ mod tests {
             content_length: Option<u64>,
             on_conflict: ConflictResolution,
         ) -> Result<WriteOutcome, BackendError> {
-            self.inner
+            let outcome = self
+                .inner
                 .write_from_reader(dst, reader, content_length, on_conflict)
-                .await
+                .await?;
+            if let Some(path) = &self.corrupt_after_write {
+                // The real write has committed, but the relay cannot start verification yet.
+                let mut bytes = fs::read(path).await.unwrap();
+                bytes[0] ^= 1;
+                fs::write(path, bytes).await.unwrap();
+            }
+            Ok(outcome)
         }
         async fn mkdir(&self, parent: &ObjectRef, name: &str) -> Result<ObjectRef, BackendError> {
             self.inner.mkdir(parent, name).await
@@ -3408,12 +3430,10 @@ mod tests {
             .expect("write synthetic source");
         let src_id = BackendId("local-pin-src".to_string());
         let dst_id = BackendId("local-pin-dst".to_string());
-        let src_backend = LocalFsPinMoveAdapter {
-            inner: LocalFsAdapter::new(source_root.path().to_path_buf(), src_id.clone()),
-            release_calls: AtomicU32::new(0),
-            delete_calls: AtomicU32::new(0),
-            mid_copy_fault: None,
-        };
+        let src_backend = LocalFsPinMoveAdapter::new(LocalFsAdapter::new(
+            source_root.path().to_path_buf(),
+            src_id.clone(),
+        ));
         // Production LocalFS never advertises identity-bound source removal.
         assert!(!src_backend.inner.capabilities().can_pin_move_source);
         assert!(!src_backend.inner.capabilities().can_conditional_trash);
@@ -3481,28 +3501,51 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn localfs_pinned_move_conflict_keeps_source_and_releases_pin() {
+        check_localfs_retained_source(false).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn localfs_pinned_move_destination_hash_mismatch_keeps_source_and_releases_pin() {
+        check_localfs_retained_source(true).await;
+    }
+
+    #[cfg(windows)]
+    async fn check_localfs_retained_source(corrupt_after_write: bool) {
         let source_root = tempdir().expect("create source tempdir");
         let destination_root = tempdir().expect("create destination tempdir");
         let payload = b"pinned windows source stays";
-        let existing = b"existing destination wins";
-        fs::write(source_root.path().join("source.bin"), payload)
+        let source = source_root.path().join("source.bin");
+        fs::write(&source, payload)
             .await
             .expect("write synthetic source");
-        fs::write(destination_root.path().join("moved.bin"), existing)
-            .await
-            .expect("write conflicting destination");
+        let destination = destination_root.path().join("moved.bin");
+        let expected: &[u8] = if corrupt_after_write {
+            b"qinned windows source stays"
+        } else {
+            let existing = b"existing destination wins";
+            fs::write(&destination, existing)
+                .await
+                .expect("write conflicting destination");
+            existing
+        };
         let src_id = BackendId("local-pin-src".to_string());
         let dst_id = BackendId("local-pin-dst".to_string());
-        let src_backend = LocalFsPinMoveAdapter {
-            inner: LocalFsAdapter::new(source_root.path().to_path_buf(), src_id.clone()),
-            release_calls: AtomicU32::new(0),
-            delete_calls: AtomicU32::new(0),
-            mid_copy_fault: None,
-        };
+        let src_backend = LocalFsPinMoveAdapter::new(LocalFsAdapter::new(
+            source_root.path().to_path_buf(),
+            src_id.clone(),
+        ));
         assert!(!src_backend.inner.capabilities().can_pin_move_source);
         assert!(!src_backend.inner.capabilities().can_conditional_trash);
         let dst_backend =
             LocalFsAdapter::new(destination_root.path().to_path_buf(), dst_id.clone());
+        let mut wrapped = LocalFsPinMoveAdapter::new(dst_backend);
+        let destination_backend: &dyn BackendAdapter = if corrupt_after_write {
+            wrapped.corrupt_after_write = Some(destination.clone());
+            &wrapped
+        } else {
+            &wrapped.inner
+        };
         let src = localfs_pinned_entry(&src_backend.inner, &src_id, "source.bin").await;
         let dst = ObjectRef {
             context: None,
@@ -3518,28 +3561,40 @@ mod tests {
         let result = move_via_copy_with_verify_and_control(
             &src_backend,
             &src,
-            &dst_backend,
+            destination_backend,
             &dst,
             &tx,
             MoveCopyOptions::default(),
         )
         .await;
-        assert!(
-            matches!(&result, Err(BackendError::Conflict { .. })),
-            "conflicting destination must fail with a conflict, got {result:?}"
-        );
+        if corrupt_after_write {
+            let BackendError::Internal(error) = result.unwrap_err() else {
+                panic!("expected a strong verification failure");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("verify strong failed: hash mismatch:"),
+                "{error}"
+            );
+        } else {
+            assert!(
+                matches!(&result, Err(BackendError::Conflict { .. })),
+                "conflicting destination must fail with a conflict, got {result:?}"
+            );
+        }
+        assert_eq!(fs::read(&source).await.unwrap(), payload);
+        assert_eq!(fs::read(&destination).await.unwrap(), expected);
+        let mut entries = fs::read_dir(destination_root.path()).await.unwrap();
         assert_eq!(
-            fs::read(source_root.path().join("source.bin"))
-                .await
-                .unwrap(),
-            payload
+            entries.next_entry().await.unwrap().unwrap().path(),
+            destination
         );
-        assert_eq!(
-            fs::read(destination_root.path().join("moved.bin"))
-                .await
-                .unwrap(),
-            existing
-        );
+        assert!(entries.next_entry().await.unwrap().is_none());
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&source)
+            .expect("source pin must no longer block writes");
         assert_eq!(src_backend.delete_calls.load(Ordering::Relaxed), 0);
         assert_eq!(src_backend.release_calls.load(Ordering::Relaxed), 1);
     }
@@ -3562,10 +3617,8 @@ mod tests {
         let src_id = BackendId("local-pin-src".to_string());
         let dst_id = BackendId("local-pin-dst".to_string());
         let src_backend = LocalFsPinMoveAdapter {
-            inner: LocalFsAdapter::new(source_root.clone(), src_id.clone()),
-            release_calls: AtomicU32::new(0),
-            delete_calls: AtomicU32::new(0),
             mid_copy_fault: Some(fault.clone()),
+            ..LocalFsPinMoveAdapter::new(LocalFsAdapter::new(source_root.clone(), src_id.clone()))
         };
         // Production LocalFS never advertises identity-bound source removal.
         assert!(!src_backend.inner.capabilities().can_pin_move_source);
