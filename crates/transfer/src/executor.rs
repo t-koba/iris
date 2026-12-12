@@ -3124,6 +3124,46 @@ mod tests {
         inner: LocalFsAdapter,
         release_calls: AtomicU32,
         delete_calls: AtomicU32,
+        fail_after_first_byte: bool,
+    }
+
+    #[cfg(windows)]
+    struct MidCopyFaultReader {
+        inner: Pin<Box<dyn AsyncRead + Send>>,
+        forwarded_first_byte: bool,
+    }
+
+    #[cfg(windows)]
+    impl AsyncRead for MidCopyFaultReader {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            if buf.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            if this.forwarded_first_byte {
+                return Poll::Ready(Err(std::io::Error::other(
+                    "injected mid-copy source read failure",
+                )));
+            }
+
+            let mut byte = [0_u8; 1];
+            let mut one_byte = ReadBuf::new(&mut byte);
+            match this.inner.as_mut().poll_read(cx, &mut one_byte) {
+                Poll::Ready(Ok(())) => {
+                    let read = one_byte.filled();
+                    if !read.is_empty() {
+                        buf.put_slice(read);
+                        this.forwarded_first_byte = true;
+                    }
+                    Poll::Ready(Ok(()))
+                }
+                other => other,
+            }
+        }
     }
 
     #[cfg(windows)]
@@ -3147,7 +3187,18 @@ mod tests {
             object: &ObjectRef,
             range: Option<ByteRange>,
         ) -> Result<ReadHandle, BackendError> {
-            self.inner.read(object, range).await
+            let handle = self.inner.read(object, range).await?;
+            if !self.fail_after_first_byte {
+                return Ok(handle);
+            }
+            Ok(ReadHandle {
+                stream: Box::pin(MidCopyFaultReader {
+                    inner: handle.stream,
+                    forwarded_first_byte: false,
+                }),
+                content_length: handle.content_length,
+                content_range: handle.content_range,
+            })
         }
         async fn pin_move_source(&self, source: &ObjectRef) -> Result<ObjectRef, BackendError> {
             self.inner.pin_move_source(source).await
@@ -3276,6 +3327,7 @@ mod tests {
             inner: LocalFsAdapter::new(source_root.path().to_path_buf(), src_id.clone()),
             release_calls: AtomicU32::new(0),
             delete_calls: AtomicU32::new(0),
+            fail_after_first_byte: false,
         };
         // Production LocalFS never advertises identity-bound source removal.
         assert!(!src_backend.inner.capabilities().can_pin_move_source);
@@ -3340,6 +3392,7 @@ mod tests {
             inner: LocalFsAdapter::new(source_root.path().to_path_buf(), src_id.clone()),
             release_calls: AtomicU32::new(0),
             delete_calls: AtomicU32::new(0),
+            fail_after_first_byte: false,
         };
         assert!(!src_backend.inner.capabilities().can_pin_move_source);
         assert!(!src_backend.inner.capabilities().can_conditional_trash);
@@ -3381,6 +3434,89 @@ mod tests {
                 .await
                 .unwrap(),
             existing
+        );
+        assert_eq!(src_backend.delete_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(src_backend.release_calls.load(Ordering::Relaxed), 1);
+    }
+
+    // A mid-copy source read failure aborts the pinned move, keeps the source
+    // intact, leaves no destination or staging residue, and still releases the
+    // production pin without attempting a pinned delete.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn localfs_pinned_move_mid_copy_source_read_failure_aborts() {
+        let source_root = tempdir().expect("create source tempdir");
+        let destination_root = tempdir().expect("create destination tempdir");
+        let payload = b"pinned windows mid-copy failure bytes";
+        fs::write(source_root.path().join("source.bin"), payload)
+            .await
+            .expect("write synthetic source");
+        let src_id = BackendId("local-pin-src".to_string());
+        let dst_id = BackendId("local-pin-dst".to_string());
+        let src_backend = LocalFsPinMoveAdapter {
+            inner: LocalFsAdapter::new(source_root.path().to_path_buf(), src_id.clone()),
+            release_calls: AtomicU32::new(0),
+            delete_calls: AtomicU32::new(0),
+            fail_after_first_byte: true,
+        };
+        // Production LocalFS never advertises identity-bound source removal.
+        assert!(!src_backend.inner.capabilities().can_pin_move_source);
+        assert!(!src_backend.inner.capabilities().can_conditional_trash);
+        assert!(src_backend.capabilities().can_pin_move_source);
+        assert!(!src_backend.capabilities().can_conditional_trash);
+        let dst_backend =
+            LocalFsAdapter::new(destination_root.path().to_path_buf(), dst_id.clone());
+        let src = localfs_pinned_entry(&src_backend.inner, &src_id, "source.bin").await;
+        let dst = ObjectRef {
+            context: None,
+            local_path_is_lossy: false,
+            key: ObjectKey {
+                backend_id: dst_id.clone(),
+                stable_id: StableId("moved.bin".to_string()),
+            },
+            parent_stable_id: None,
+            display_path: "moved.bin".to_string(),
+        };
+        let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+        let result = move_via_copy_with_verify_and_control(
+            &src_backend,
+            &src,
+            &dst_backend,
+            &dst,
+            &tx,
+            MoveCopyOptions::default(),
+        )
+        .await;
+        let error = result.expect_err("mid-copy source failure must fail the move");
+        let BackendError::Internal(injected) = &error else {
+            panic!("expected the injected I/O failure, got {error:?}");
+        };
+        assert_eq!(
+            injected
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::Other)
+        );
+        assert!(
+            injected
+                .to_string()
+                .contains("injected mid-copy source read failure"),
+            "unexpected I/O error: {injected}"
+        );
+        assert_eq!(
+            fs::read(source_root.path().join("source.bin"))
+                .await
+                .unwrap(),
+            payload
+        );
+        assert!(!destination_root.path().join("moved.bin").exists());
+        let residue: Vec<_> = std::fs::read_dir(destination_root.path())
+            .expect("list destination")
+            .map(|entry| entry.expect("read destination entry").file_name())
+            .collect();
+        assert!(
+            residue.is_empty(),
+            "mid-copy failure must clean destination staging, found {residue:?}"
         );
         assert_eq!(src_backend.delete_calls.load(Ordering::Relaxed), 0);
         assert_eq!(src_backend.release_calls.load(Ordering::Relaxed), 1);

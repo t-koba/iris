@@ -602,7 +602,7 @@ def windows_path_regression_contract():
 
 
 def windows_localfs_move_probes_contract():
-    """Windows CI targets the adapter lifecycle, native handle probes and stable IDs."""
+    """Windows CI targets LocalFS pin lifecycle, executor failures, and handle regressions."""
     job = ci_job_block("windows-minimal")
     adapter = ci_step_block("Windows LocalFS adapter lifecycle regressions", "windows-minimal")
     handle = ci_step_block("Windows LocalFS handle probes", "windows-minimal")
@@ -623,6 +623,11 @@ def windows_localfs_move_probes_contract():
     conflict_test = re.search(
         r"#\[cfg\(windows\)\]\s*#\[tokio::test\]\s*"
         r"async fn localfs_pinned_move_conflict_keeps_source_and_releases_pin\(",
+        executor_source,
+    )
+    mid_copy_failure_test = re.search(
+        r"#\[cfg\(windows\)\]\s*#\[tokio::test\]\s*"
+        r"async fn localfs_pinned_move_mid_copy_source_read_failure_aborts\(",
         executor_source,
     )
     return (
@@ -646,6 +651,7 @@ def windows_localfs_move_probes_contract():
         and "self.inner.release_move_source_pin(source).await" in executor_source
         and success_test is not None
         and conflict_test is not None
+        and mid_copy_failure_test is not None
     )
 
 
