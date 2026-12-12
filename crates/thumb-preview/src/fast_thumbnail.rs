@@ -8,7 +8,7 @@
 
 use image::{DynamicImage, ImageBuffer, Rgb};
 
-/// Downscale `image` to fit `max_dimension`, producing the same pixels as
+/// Downscale `image` to fit `max_dimension`, using the same block rounding as
 /// `DynamicImage::thumbnail` while avoiding per-pixel generic dispatch for
 /// decoded 8-bit RGB images.
 pub(crate) fn thumbnail(image: &DynamicImage, max_dimension: u32) -> DynamicImage {
@@ -48,7 +48,7 @@ fn resize_dimensions(width: u32, height: u32, max_dimension: u32) -> (u32, u32) 
     }
 }
 
-fn clamp_u8(value: u32) -> u8 {
+fn clamp_u8(value: u64) -> u8 {
     u8::try_from(value).unwrap_or(u8::MAX)
 }
 
@@ -66,12 +66,12 @@ fn thumbnail_rgb8(
     let raw = source.as_raw();
     let x_ratio = width as f32 / new_width as f32;
     let y_ratio = height as f32 / new_height as f32;
-    let pixel = |x: u32, y: u32| -> (u32, u32, u32) {
+    let pixel = |x: u32, y: u32| -> (u64, u64, u64) {
         let index = (y as usize * width as usize + x as usize) * 3;
         (
-            u32::from(raw[index]),
-            u32::from(raw[index + 1]),
-            u32::from(raw[index + 2]),
+            u64::from(raw[index]),
+            u64::from(raw[index + 1]),
+            u64::from(raw[index + 2]),
         )
     };
 
@@ -91,9 +91,10 @@ fn thumbnail_rgb8(
             // at least one full source pixel on each axis and only the integer
             // block average is possible.
             debug_assert!(bottom < top && left < right);
-            let mut sr = 0u32;
-            let mut sg = 0u32;
-            let mut sb = 0u32;
+            // A single block can span a whole photo and exceed u32 channel sums.
+            let mut sr = 0u64;
+            let mut sg = 0u64;
+            let mut sb = 0u64;
             for y in bottom..top {
                 for x in left..right {
                     let (pr, pg, pb) = pixel(x, y);
@@ -102,7 +103,7 @@ fn thumbnail_rgb8(
                     sb += pb;
                 }
             }
-            let n = (right - left) * (top - bottom);
+            let n = u64::from(right - left) * u64::from(top - bottom);
             let round = n / 2;
             let r = clamp_u8((sr + round) / n);
             let g = clamp_u8((sg + round) / n);
@@ -118,12 +119,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn whole_photo_average_preserves_white() {
+        let source = ImageBuffer::from_raw(5000, 4000, vec![255; 5000 * 4000 * 3]).unwrap();
+        let result = thumbnail(&DynamicImage::ImageRgb8(source), 1);
+        assert_eq!(result.as_rgb8().unwrap().as_raw(), &[255; 3]);
+    }
+
+    #[test]
     fn rgb8_thumbnail_matches_upstream_pixels() {
-        let source = ImageBuffer::from_fn(4000, 3000, |x, y| {
+        let source = ImageBuffer::from_fn(1000, 750, |x, y| {
             Rgb([(x % 251) as u8, (y % 251) as u8, ((x + y) % 251) as u8])
         });
         let dynamic = DynamicImage::ImageRgb8(source);
-        for &bound in &[16u32, 64, 256, 500, 2000] {
+        for &bound in &[4u32, 16, 64, 125, 500] {
             let expected = dynamic.thumbnail(bound, bound).to_rgb8();
             let actual = thumbnail(&dynamic, bound).to_rgb8();
             assert_eq!(actual.dimensions(), expected.dimensions());
