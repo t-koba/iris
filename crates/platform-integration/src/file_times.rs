@@ -109,7 +109,7 @@ mod tests {
             .expect("mtime")
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn refuses_directory_links() {
         let temp = tempfile::tempdir().unwrap();
@@ -117,9 +117,30 @@ mod tests {
         std::fs::create_dir(&target).unwrap();
         let before = mtime(&target);
         let link = temp.path().join("link");
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        for path in [link.join(""), link] {
-            assert!(preserve_modified_time(&path, SystemTime::UNIX_EPOCH).is_err());
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd")
+            .current_dir(temp.path())
+            .args(["/d", "/c", "mklink", "/J", "link", "target"])
+            .status()
+            .unwrap()
+            .success());
+
+        let wanted = SystemTime::UNIX_EPOCH;
+        assert!(preserve_modified_time(&link, wanted).is_err());
+        #[cfg(unix)]
+        assert!(preserve_modified_time(&link.join(""), wanted).is_err());
+
+        // Simulate a link substituted after the initial metadata check.
+        #[cfg(unix)]
+        assert!(open_for_times(&link).is_err());
+        #[cfg(windows)]
+        {
+            if let Ok(file) = open_for_times(&link) {
+                assert!(preserve_modified_time_of(&file, wanted).is_err());
+            }
+            std::fs::remove_dir(&link).unwrap();
         }
         assert_eq!(mtime(&target), before);
     }

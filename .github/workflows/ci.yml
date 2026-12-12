@@ -738,6 +738,9 @@ jobs:
       - name: Minimal release build
         run: cargo build --release -p iris-ui-shell --no-default-features --features minimal --locked
 
+      - name: Windows file timestamp regressions
+        run: "cargo test -p iris-platform-integration --lib --locked file_times::tests::"
+
       - name: Windows local filesystem mutation regressions
         run: "cargo test -p iris-backends --lib common::tests:: --locked"
 
