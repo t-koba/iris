@@ -534,7 +534,7 @@ fn move_inspector(inspection: &MoveInspection) -> Element<'_, Message> {
             check,
         } => {
             use crate::messages::MoveAction::*;
-            use crate::messages::MoveOperation::{ClearRecord, Restore};
+            use crate::messages::MoveOperation::{ClearRecord, DiscardRetained, Restore};
             use crate::state::MoveCheck;
             use iris_transfer::move_recovery::VerifiedLocation;
             let selected = |key, op| action(key, JobMessage::SelectedMove(token.clone(), op));
@@ -543,6 +543,10 @@ fn move_inspector(inspection: &MoveInspection) -> Element<'_, Message> {
                 MoveCheck::Running(ClearRecord) => "move-records-clearing",
                 MoveCheck::Outcome(ClearRecord, true) => "move-records-cleared",
                 MoveCheck::Outcome(ClearRecord, false) => "move-records-clear-uncertain",
+                MoveCheck::Confirming(DiscardRetained) => "move-records-discard-prompt",
+                MoveCheck::Running(DiscardRetained) => "move-records-discarding",
+                MoveCheck::Outcome(DiscardRetained, true) => "move-records-discarded",
+                MoveCheck::Outcome(DiscardRetained, false) => "move-records-discard-uncertain",
                 MoveCheck::Confirming(Restore) => "move-records-prompt",
                 MoveCheck::Running(Restore) => "move-records-restoring",
                 MoveCheck::Outcome(Restore, true) => "move-records-restored",
@@ -557,12 +561,16 @@ fn move_inspector(inspection: &MoveInspection) -> Element<'_, Message> {
                 let mut actions = Row::new()
                     .push(selected("common-close", Close))
                     .push(selected("command-refresh", Refresh));
-                let reload = matches!(check, MoveCheck::Outcome(ClearRecord, _));
+                let reload = matches!(
+                    check,
+                    MoveCheck::Outcome(ClearRecord, _) | MoveCheck::Outcome(DiscardRetained, _)
+                );
                 if !reload && !matches!(check, MoveCheck::Checking) {
                     actions = actions.push(selected("move-records-check", Check));
                 }
                 if matches!(check, MoveCheck::Checked(Some(VerifiedLocation::Retained))) {
                     actions = actions.push(selected("move-records-restore", Ask(Restore)));
+                    actions = actions.push(selected("move-records-discard", Ask(DiscardRetained)));
                 } else if matches!(check, MoveCheck::Checked(Some(VerifiedLocation::Original))) {
                     actions = actions.push(selected("move-records-clear", Ask(ClearRecord)));
                 }
@@ -583,6 +591,7 @@ fn move_inspector(inspection: &MoveInspection) -> Element<'_, Message> {
                 let confirm = match op {
                     Restore => "move-records-confirm",
                     ClearRecord => "move-records-confirm-clear",
+                    DiscardRetained => "move-records-confirm-discard",
                 };
                 details.push(
                     Row::new()

@@ -100,6 +100,7 @@ pub enum ConflictMessage {
 pub enum MoveOperation {
     Restore,
     ClearRecord,
+    DiscardRetained,
 }
 
 impl MoveOperation {
@@ -107,6 +108,7 @@ impl MoveOperation {
         use iris_transfer::move_recovery::VerifiedLocation::*;
         match self {
             Self::Restore => Retained,
+            Self::DiscardRetained => Retained,
             Self::ClearRecord => Original,
         }
     }

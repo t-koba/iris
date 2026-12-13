@@ -53,10 +53,13 @@ impl AppRuntime {
         #[cfg(windows)]
         {
             use crate::messages::MoveOperation::*;
-            use iris_transfer::move_recovery::{clear_selected, restore_selected};
+            use iris_transfer::move_recovery::{
+                clear_selected, discard_selected, restore_selected,
+            };
             match op {
                 Restore => restore_selected(&self.job_store, selected),
                 ClearRecord => clear_selected(&self.job_store, selected),
+                DiscardRetained => discard_selected(&self.job_store, selected),
             }
         }
         #[cfg(not(windows))]

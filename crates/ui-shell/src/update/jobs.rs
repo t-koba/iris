@@ -69,7 +69,7 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
         }
         JobMessage::SelectedMove(request, action) => {
             use crate::messages::MoveAction::*;
-            use crate::messages::MoveOperation::ClearRecord;
+            use crate::messages::MoveOperation::{ClearRecord, DiscardRetained};
             let visible = inspector_visible(state);
             let MoveInspection::Record {
                 record,
@@ -86,7 +86,7 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
             let next = Arc::new(());
             match action {
                 Finished(op, ok) if matches!(check, MoveCheck::Running(active) if *active == op) => {
-                    state.move_flush_required = op == ClearRecord && !ok;
+                    state.move_flush_required = (op == ClearRecord || op == DiscardRetained) && !ok;
                     *check = MoveCheck::Outcome(op, ok)
                 }
                 Checked(result) if matches!(check, MoveCheck::Checking) => {
@@ -348,9 +348,10 @@ fn move_inspection_binds_checks_and_operations_to_one_selection_and_attempt() {
     send(&mut state, Check);
     reject(&mut state, late, Checked(Some(Retained)));
     let previous = send(&mut state, Checked(Some(Original)));
-    use crate::messages::MoveOperation::{ClearRecord, Restore};
+    use crate::messages::MoveOperation::{ClearRecord, DiscardRetained, Restore};
     let original = token(&state);
-    reject(&mut state, original, Ask(Restore));
+    reject(&mut state, original.clone(), Ask(Restore));
+    reject(&mut state, original, Ask(DiscardRetained));
     send(&mut state, Ask(ClearRecord));
     let hidden_prompt = token(&state);
     let _ = sidebar::handle(&mut state, SidebarMessage::ToggleVisibility);
@@ -360,16 +361,30 @@ fn move_inspection_binds_checks_and_operations_to_one_selection_and_attempt() {
     reject(&mut state, hidden_prompt, Confirm(ClearRecord));
     send(&mut state, Check);
     reject(&mut state, previous, Checked(Some(Retained)));
+    send(&mut state, Checked(None));
+    let unverified = token(&state);
+    reject(&mut state, unverified.clone(), Ask(Restore));
+    reject(&mut state, unverified.clone(), Ask(ClearRecord));
+    reject(&mut state, unverified, Ask(DiscardRetained));
+    send(&mut state, Check);
     send(&mut state, Checked(Some(Retained)));
+    let retained = token(&state);
+    reject(&mut state, retained, Ask(ClearRecord));
     send(&mut state, Ask(Restore));
     let stale = token(&state);
     let _ = sidebar::handle(&mut state, SidebarMessage::ToggleJobs);
     assert!(matches!(state.move_inspection, MoveInspection::Closed));
     let _ = sidebar::handle(&mut state, SidebarMessage::ToggleJobs);
     load(&mut state);
+    let unchecked = token(&state);
+    reject(&mut state, unchecked.clone(), Ask(Restore));
+    reject(&mut state, unchecked.clone(), Ask(ClearRecord));
+    reject(&mut state, unchecked, Ask(DiscardRetained));
     for (op, other, at) in [
         (Restore, ClearRecord, Retained),
         (ClearRecord, Restore, Original),
+        (DiscardRetained, ClearRecord, Retained),
+        (ClearRecord, DiscardRetained, Original),
     ] {
         for success in [false, true] {
             send(&mut state, Check);
@@ -383,7 +398,17 @@ fn move_inspection_binds_checks_and_operations_to_one_selection_and_attempt() {
             reject(&mut state, stale.clone(), Confirm(op));
             reject(&mut state, cancelled, Confirm(op));
             let prompt = token(&state);
-            reject(&mut state, prompt, Confirm(other));
+            reject(&mut state, prompt.clone(), Confirm(other));
+            // Restore and DiscardRetained share the Retained gate: neither may
+            // confirm the other's attempt.
+            let sibling = match op {
+                Restore => Some(DiscardRetained),
+                DiscardRetained => Some(Restore),
+                ClearRecord => None,
+            };
+            if let Some(sib) = sibling {
+                reject(&mut state, prompt, Confirm(sib));
+            }
             let confirmed = send(&mut state, Confirm(op));
             reject(&mut state, confirmed, Confirm(op));
             let running = token(&state);
@@ -397,6 +422,9 @@ fn move_inspection_binds_checks_and_operations_to_one_selection_and_attempt() {
             ] {
                 reject(&mut state, running.clone(), action);
             }
+            if let Some(sib) = sibling {
+                reject(&mut state, running.clone(), Finished(sib, true));
+            }
             let _ = sidebar::handle(&mut state, SidebarMessage::ToggleJobs);
             send(&mut state, Finished(op, success));
             let hidden = token(&state);
@@ -408,10 +436,15 @@ fn move_inspection_binds_checks_and_operations_to_one_selection_and_attempt() {
             assert!(
                 matches!(state.move_inspection, MoveInspection::Record { check: MoveCheck::Outcome(done, ok), .. } if done == op && ok == success)
             );
-            assert_eq!(state.move_flush_required, op == ClearRecord && !success);
-            if op == ClearRecord {
-                reject(&mut state, outcome.clone(), Check);
-                reject(&mut state, outcome, Next);
+            assert_eq!(
+                state.move_flush_required,
+                (op == ClearRecord || op == DiscardRetained) && !success
+            );
+            if op == ClearRecord || op == DiscardRetained {
+                if op == ClearRecord {
+                    reject(&mut state, outcome.clone(), Check);
+                    reject(&mut state, outcome, Next);
+                }
                 if !success {
                     let abandoned = start(&mut state);
                     let _ = handle(&mut state, CloseMoves);
