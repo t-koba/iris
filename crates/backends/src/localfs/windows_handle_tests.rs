@@ -2561,6 +2561,54 @@ fn recovery_discard_reports_absent_for_a_missing_leaf() {
 }
 
 #[test]
+fn recovery_discard_rejects_a_missing_parent() {
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let sibling = temp.path().join("sibling");
+    fs::create_dir(&sibling).unwrap();
+    let leaf = "retained.bin";
+    let retained = sibling.join(leaf);
+    fs::write(&retained, b"retained").unwrap();
+    let parent_id = super::stable_id::get_stable_id(&sibling).unwrap();
+    let file_id = super::stable_id::get_stable_id(&retained).unwrap();
+    let parent = prod::pin_directory(temp.path()).unwrap();
+    let physical = prod::final_path_by_handle(&parent).unwrap();
+    let missing_parent = Path::new(&physical).join("sibling");
+    fs::remove_dir_all(&sibling).unwrap();
+    // The parent chain was never verified: a missing parent is an error,
+    // never `Absent`.
+    let result =
+        prod::discard_recovery_file(&missing_parent, Path::new(leaf), &parent_id, &file_id);
+    assert!(matches!(result, Err(_)));
+    assert!(!sibling.try_exists().unwrap());
+}
+
+#[test]
+fn recovery_discard_rejects_a_replaced_parent_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let leaf = "retained.bin";
+    let retained = temp.path().join(leaf);
+    fs::write(&retained, b"retained").unwrap();
+    let other = temp.path().join("other");
+    fs::create_dir(&other).unwrap();
+    // The path names the real parent but binds a different directory's
+    // identity: the parent verification must fail before the leaf is read.
+    let wrong_parent_id = super::stable_id::get_stable_id(&other).unwrap();
+    let file_id = super::stable_id::get_stable_id(&retained).unwrap();
+    let parent = prod::pin_directory(temp.path()).unwrap();
+    let physical = prod::final_path_by_handle(&parent).unwrap();
+    let result = prod::discard_recovery_file(
+        Path::new(&physical),
+        Path::new(leaf),
+        &wrong_parent_id,
+        &file_id,
+    );
+    assert!(matches!(result, Err(_)));
+    assert_eq!(fs::read(&retained).unwrap(), b"retained");
+}
+
+#[test]
 fn recovery_discard_preserves_a_substituted_file() {
     let temp = tempfile::tempdir().unwrap();
     require_temp_volume_is_ntfs(&temp);

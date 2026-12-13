@@ -1166,8 +1166,9 @@ pub mod windows {
     /// Outcome of an identity-bound discard of a retained Move original.
     /// `Discarded` carries the marked proof: it doubles as the journal guard
     /// during row removal, and the file disappears when the proof handles
-    /// close. `Absent` means the leaf is already gone under its verified
-    /// parent.
+    /// close. `Absent` means the leaf is missing under a parent chain that
+    /// was verified immediately before, with the parent identity re-verified
+    /// inside the capture; it never covers a missing or replaced parent.
     pub enum RecoveryDiscard {
         Discarded(RecoveryFileProof),
         Absent,
@@ -1175,9 +1176,13 @@ pub mod windows {
 
     /// Delete the retained original by identity without touching the
     /// destination. The leaf spelling is validated exactly like
-    /// [`hold_recovery_file`]; the parent chain and the file identity are
-    /// captured the same way, so a substituted file at the same leaf stays
-    /// an error and is never reported as absent.
+    /// [`hold_recovery_file`]. The parent chain (including its identity) is
+    /// verified first with every error propagated unchanged, so a missing or
+    /// replaced parent is always an error and never `Absent`; only a leaf
+    /// that is missing under that just-verified parent — observed as an
+    /// I/O `NotFound` from the capture's leaf open, with the parent identity
+    /// re-verified inside the capture — reports `Absent`. A substituted file
+    /// at the same leaf stays an error and is never reported as absent.
     pub fn discard_recovery_file(
         parent: &Path,
         leaf: &Path,
@@ -1189,6 +1194,17 @@ pub mod windows {
             return Err(map_pin_error(io::Error::other("invalid recovery leaf")));
         }
         crate::common::WindowsRenameTarget::new(leaf.as_os_str()).map_err(map_pin_error)?;
+        // Verify the parent chain and its identity before touching the leaf.
+        // Every failure here — including a missing parent — propagates as an
+        // error; the verification handles are released immediately since the
+        // capture below re-verifies the parent identity itself.
+        drop(retain_parent(
+            parent,
+            leaf,
+            &PinPurpose::Recovery(file_id),
+            Some(parent_id),
+            None,
+        )?);
         match pin_ntfs_regular_file_capture_with_seam(
             parent,
             leaf,
@@ -1204,7 +1220,6 @@ pub mod windows {
                     _ancestors: ancestors,
                 }))
             }
-            Err(BackendError::NotFound { .. }) => Ok(RecoveryDiscard::Absent),
             Err(BackendError::Internal(error))
                 if error
                     .downcast_ref::<io::Error>()
@@ -1825,6 +1840,9 @@ pub mod windows {
         })
     }
 
+    /// Never constructed here: discarding a retained Move original is
+    /// Windows-only, so this stub always fails with `Unsupported` and never
+    /// reports `Absent` (not even for a missing parent or leaf).
     pub enum RecoveryDiscard {
         Discarded(RecoveryFileProof),
         Absent,
