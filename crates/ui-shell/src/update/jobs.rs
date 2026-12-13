@@ -169,14 +169,45 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
         } => {
             // The durable cancel already ran in the confirm path's blocking
             // persist task; only the UI-side remainder runs here, and only
-            // when the replacement is actually stored. A failed persist keeps
-            // the old job retryable and still starts the replacement's pending
-            // operation, exactly as a plain persist failure does.
+            // when the replacement is actually stored. A failed persist with a
+            // superseded job restores the stashed live failed operation instead
+            // of starting the replacement, so Retry(old) keeps working even
+            // when the old job existed only in memory.
             if persisted_ok {
+                let _ = state.retained_retry_backup.take();
                 if let Some(old) = supersedes.as_ref() {
                     if *old != job_id {
                         supersede_retained_job(state, old);
                     }
+                }
+                return apply_persisted_job(state, &job_id);
+            }
+            if let Some(old) = supersedes.as_ref() {
+                if *old != job_id {
+                    if let Some(saved) = state.retained_retry_backup.take() {
+                        if saved.job_id == *old {
+                            state.pending_operation = Some(*saved);
+                            if let Some(job) = state.jobs.iter_mut().find(|job| job.id == job_id) {
+                                job.state = JobState::Failed;
+                                reset_job_speed(job);
+                            }
+                            #[cfg(windows)]
+                            app_runtime().remove_retained_move_proposal(&job_id);
+                            state.add_notification(
+                                NotificationSeverity::Error,
+                                tr("retained-move-replacement-not-saved-title"),
+                                tr("retained-move-replacement-not-saved-body"),
+                                vec![NotificationAction::Dismiss],
+                            );
+                            return Task::none();
+                        }
+                        // Stale backup (job_id mismatch): dropped with the
+                        // take above, never resurrected. Fall through to the
+                        // plain persist-failure behavior below.
+                    }
+                    // No backup: the old job was never in memory here, so keep
+                    // the previous behavior and still start the replacement,
+                    // exactly as a plain persist failure does.
                 }
             }
             return apply_persisted_job(state, &job_id);
@@ -1215,8 +1246,9 @@ fn retained_replacement_persisted_supersedes_only_after_successful_persist() {
     app_runtime().cancel_job(&new_id);
     app_runtime().cancel_job(&old_id);
 
-    // Failed persist: the old job stays retryable, while the replacement's
-    // pending operation is still processed as a plain persist failure does.
+    // Failed persist without a backup (the old job was never in memory here):
+    // the old job stays retryable, while the replacement's pending operation
+    // is still processed as a plain persist failure does.
     let (mut state, new_id, old_id) = seed();
     let _ = handle(
         &mut state,
@@ -1262,6 +1294,272 @@ fn retained_replacement_persisted_supersedes_only_after_successful_persist() {
             .as_ref()
             .is_some_and(|pending| pending.persisted),
         "the replacement is marked persisted without a superseded job"
+    );
+    app_runtime().cancel_job(&new_id);
+    app_runtime().cancel_job(&old_id);
+}
+
+#[test]
+fn retained_replacement_persist_success_clears_backup_and_starts_replacement() {
+    use crate::state::{JobDisplayInfo, PendingFileItem, PendingFileOperation, PendingUndoAction};
+    use crate::test_support::local_entry;
+    use iris_core_domain::types::progress::ProgressInfo;
+    use iris_core_domain::types::transfer::JobState;
+
+    let mut state = AppState::default();
+    let old_id = JobId(9_800_630);
+    let new_id = JobId(9_800_631);
+    let item = PendingFileItem {
+        source: local_entry("/src/retained.txt", false).object_ref,
+        destination_path: "/dst/retained.txt".to_owned(),
+        installed_path: None,
+        undoable: true,
+    };
+    let mut old_pending = PendingFileOperation::new(
+        old_id.clone(),
+        vec![item.clone()],
+        true,
+        Some(PendingUndoAction::RecordTransfer),
+        1,
+    );
+    old_pending.retained_move = true;
+    old_pending.persisted = true;
+    old_pending.failed = vec![0];
+    // Stashed by the confirm path before installing the replacement.
+    state.retained_retry_backup = Some(Box::new(old_pending));
+    let mut replacement = PendingFileOperation::new(
+        new_id.clone(),
+        vec![item],
+        true,
+        Some(PendingUndoAction::RecordTransfer),
+        1,
+    );
+    replacement.retained_move = true;
+    state.pending_operation = Some(replacement);
+    for (id, job_state) in [
+        (old_id.clone(), JobState::Failed),
+        (new_id.clone(), JobState::Running),
+    ] {
+        state.jobs.push(JobDisplayInfo {
+            id,
+            description: String::new(),
+            state: job_state,
+            progress: ProgressInfo {
+                bytes_completed: 0,
+                bytes_total: None,
+                files_completed: 0,
+                files_total: Some(1),
+            },
+            speed_samples: std::collections::VecDeque::new(),
+            speed_bps: None,
+        });
+    }
+    state.add_notification(
+        NotificationSeverity::Error,
+        "failed".to_string(),
+        "failed".to_string(),
+        vec![NotificationAction::Retry(old_id.clone())],
+    );
+
+    let _ = handle(
+        &mut state,
+        JobMessage::RetainedReplacementPersisted {
+            job_id: new_id.clone(),
+            supersedes: Some(old_id.clone()),
+            persisted_ok: true,
+        },
+    );
+
+    assert!(
+        state.retained_retry_backup.is_none(),
+        "a successful persist consumes the backup"
+    );
+    assert_eq!(
+        state
+            .jobs
+            .iter()
+            .find(|job| job.id == old_id)
+            .map(|job| job.state.clone()),
+        Some(JobState::Canceled)
+    );
+    let pending = state
+        .pending_operation
+        .as_ref()
+        .expect("replacement pending operation");
+    assert_eq!(pending.job_id, new_id);
+    assert!(pending.persisted);
+    assert!(
+        pending.conflict_check_pending,
+        "the replacement is processed as the Persisted arm does"
+    );
+    app_runtime().cancel_job(&new_id);
+    app_runtime().cancel_job(&old_id);
+}
+
+#[test]
+fn retained_replacement_persist_failure_restores_backup_and_retry_routes_to_fresh_consent() {
+    use crate::state::{JobDisplayInfo, PendingFileItem, PendingFileOperation, PendingUndoAction};
+    use crate::test_support::local_entry;
+    use iris_core_domain::types::progress::ProgressInfo;
+    use iris_core_domain::types::transfer::JobState;
+
+    let mut state = AppState::default();
+    let old_id = JobId(9_800_620);
+    let new_id = JobId(9_800_621);
+    let item = PendingFileItem {
+        source: local_entry("/src/retained.txt", false).object_ref,
+        destination_path: "/dst/retained.txt".to_owned(),
+        installed_path: None,
+        undoable: true,
+    };
+    // The live failed operation, in memory only: the confirm path stashes a
+    // clone before installing the replacement pending operation.
+    let mut old_pending = PendingFileOperation::new(
+        old_id.clone(),
+        vec![item.clone()],
+        true,
+        Some(PendingUndoAction::RecordTransfer),
+        1,
+    );
+    old_pending.retained_move = true;
+    old_pending.persisted = true;
+    old_pending.failed = vec![0];
+    state.retained_retry_backup = Some(Box::new(old_pending));
+    let mut replacement = PendingFileOperation::new(
+        new_id.clone(),
+        vec![item.clone()],
+        true,
+        Some(PendingUndoAction::RecordTransfer),
+        1,
+    );
+    replacement.retained_move = true;
+    state.pending_operation = Some(replacement);
+    for (id, job_state) in [
+        (old_id.clone(), JobState::Failed),
+        (new_id.clone(), JobState::Running),
+    ] {
+        let mut speed_samples = std::collections::VecDeque::new();
+        if id == new_id {
+            speed_samples.push_back((std::time::Instant::now(), 1024));
+        }
+        state.jobs.push(JobDisplayInfo {
+            id,
+            description: String::new(),
+            state: job_state,
+            progress: ProgressInfo {
+                bytes_completed: 0,
+                bytes_total: None,
+                files_completed: 0,
+                files_total: Some(1),
+            },
+            speed_samples,
+            speed_bps: Some(1.0),
+        });
+    }
+    state.add_notification(
+        NotificationSeverity::Error,
+        "failed".to_string(),
+        "failed".to_string(),
+        vec![NotificationAction::Retry(old_id.clone())],
+    );
+
+    let _ = handle(
+        &mut state,
+        JobMessage::RetainedReplacementPersisted {
+            job_id: new_id.clone(),
+            supersedes: Some(old_id.clone()),
+            persisted_ok: false,
+        },
+    );
+
+    // The backup is restored verbatim; the replacement never starts.
+    assert!(
+        state.retained_retry_backup.is_none(),
+        "the failed persist consumes the backup"
+    );
+    let pending = state
+        .pending_operation
+        .as_ref()
+        .expect("restored failed operation");
+    assert_eq!(pending.job_id, old_id);
+    assert!(pending.retained_move);
+    assert_eq!(pending.failed, vec![0]);
+    assert_eq!(pending.items.len(), 1);
+    assert_eq!(pending.items[0].destination_path, item.destination_path);
+    assert_eq!(
+        pending.items[0].source.display_path,
+        item.source.display_path
+    );
+    let replacement_entry = state
+        .jobs
+        .iter()
+        .find(|job| job.id == new_id)
+        .expect("replacement job entry");
+    assert_eq!(
+        replacement_entry.state,
+        JobState::Failed,
+        "the unpersisted replacement must not stay Running"
+    );
+    assert!(
+        replacement_entry.speed_samples.is_empty() && replacement_entry.speed_bps.is_none(),
+        "the replacement entry stops reporting speed"
+    );
+    assert_eq!(
+        state
+            .jobs
+            .iter()
+            .find(|job| job.id == old_id)
+            .map(|job| job.state.clone()),
+        Some(JobState::Failed),
+        "the old job stays retryable"
+    );
+    assert!(
+        state.notifications.iter().any(|notice| notice
+            .actions
+            .iter()
+            .any(|action| action.job_id() == Some(&old_id))),
+        "the old Retry decision stays until fresh consent confirms"
+    );
+    assert!(
+        state
+            .notifications
+            .iter()
+            .any(|notice| notice.title == tr("retained-move-replacement-not-saved-title")),
+        "a failed replacement persist notifies instead of starting"
+    );
+
+    // Retry(old) must route to the retained fresh-consent entry: the restored
+    // pending stays installed and, on Linux, notifies unavailable without
+    // writes (mirrors retained_retry_in_session_preserves_pending_and_notifies_unavailable).
+    let _ = handle(&mut state, JobMessage::Retry(old_id.clone()));
+    let pending = state
+        .pending_operation
+        .as_ref()
+        .expect("retained Retry keeps the restored failed operation");
+    assert_eq!(pending.job_id, old_id);
+    assert!(pending.retained_move);
+    assert_eq!(pending.failed, vec![0]);
+    assert_eq!(
+        state
+            .jobs
+            .iter()
+            .find(|job| job.id == old_id)
+            .map(|job| job.state.clone()),
+        Some(JobState::Failed)
+    );
+    assert!(
+        state
+            .notifications
+            .iter()
+            .any(|notice| notice.title == tr("retained-move-unavailable-title")),
+        "retained Retry without a live proposal notifies instead of writing"
+    );
+    assert!(
+        state.notifications.iter().any(|notice| notice
+            .actions
+            .iter()
+            .any(|action| action.job_id() == Some(&old_id))),
+        "the Retry decision stays until fresh consent confirms"
     );
     app_runtime().cancel_job(&new_id);
     app_runtime().cancel_job(&old_id);

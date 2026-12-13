@@ -255,6 +255,13 @@ pub struct AppState {
     /// Blocks other mutations like `pending_operation` until the consent resolves.
     #[cfg(windows)]
     pub retained_move_preparing: Option<iris_core_domain::types::transfer::JobId>,
+    /// In-memory backup of the superseded live failed operation, stashed by the
+    /// retained-retry confirm path before it installs the replacement pending
+    /// operation. Restored only when the replacement persist fails
+    /// (`RetainedReplacementPersisted` with `persisted_ok == false` and a
+    /// matching `supersedes`); cleared on a successful persist and overwritten
+    /// by the next superseding confirm. Unconditional so Linux restores work.
+    pub retained_retry_backup: Option<Box<PendingFileOperation>>,
     pub undo_journal: UndoJournal,
 
     pub notifications: Vec<Notification>,
@@ -359,6 +366,7 @@ impl Default for AppState {
             pending_operation: None,
             #[cfg(windows)]
             retained_move_preparing: None,
+            retained_retry_backup: None,
             undo_journal: UndoJournal::default(),
             notifications: Vec::new(),
             next_notification_id: 1,

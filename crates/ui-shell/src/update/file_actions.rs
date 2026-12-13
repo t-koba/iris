@@ -1392,6 +1392,20 @@ fn handle_retained_move_confirm(
     // provides cancellation, progress and failure handling.
     pending.remember_resolution = Some(ConflictResolution::Fail);
     pending.retained_move = true;
+    // Stash the superseded live failed operation before overwriting it, so a
+    // later persist failure can restore Retry. Only in the supersede-own-pending
+    // case; a stale backup is overwritten here, never resurrected elsewhere.
+    if let Some(old) = supersedes.as_ref() {
+        if state
+            .pending_operation
+            .as_ref()
+            .is_some_and(|current| current.job_id == *old)
+        {
+            if let Some(current) = state.pending_operation.as_ref() {
+                state.retained_retry_backup = Some(Box::new(current.clone()));
+            }
+        }
+    }
     state.pending_operation = Some(pending);
     // Durable ordering: the superseded retained job is canceled strictly after
     // the replacement is persisted, inside the same blocking task. Canceling
