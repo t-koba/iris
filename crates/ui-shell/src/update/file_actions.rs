@@ -1368,6 +1368,7 @@ fn handle_retained_move_confirm(
     // The retained relay is always no-replace; the existing lifecycle still
     // provides cancellation, progress and failure handling.
     pending.remember_resolution = Some(ConflictResolution::Fail);
+    pending.retained_move = true;
     state.pending_operation = Some(pending);
     iced::Task::perform(
         async move {
@@ -1377,6 +1378,7 @@ fn handle_retained_move_confirm(
                     &persisted_job_id,
                     &description,
                     &persisted_items,
+                    true,
                     true,
                 )
             })

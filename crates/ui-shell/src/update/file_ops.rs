@@ -19,6 +19,8 @@ mod dnd_ops;
 mod pending_ops;
 
 pub use dnd_ops::{current_dnd_operation, perform_dnd_drop, perform_external_drop};
+#[cfg(windows)]
+pub(crate) use pending_ops::try_start_retained_move;
 pub use pending_ops::{
     apply_conflict_resolution, cancel_job_state, dismiss_job_decisions, fail_pending_job,
     process_pending_operation, resolve_failed_items, start_pending_file_operation,

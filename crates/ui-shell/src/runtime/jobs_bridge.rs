@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::BTreeSet;
 
-type RestoredPendingOperation = (Vec<PendingFileItem>, usize, bool, BTreeSet<usize>);
+type RestoredPendingOperation = (Vec<PendingFileItem>, usize, bool, BTreeSet<usize>, bool);
 
 use crate::state::MoveRecord;
 
@@ -81,6 +81,7 @@ impl AppRuntime {
         description: &str,
         items: &[PendingFileItem],
         is_move: bool,
+        retained_move: bool,
     ) -> Result<(), String> {
         // Do not persist a lossy source and restore it later as an unmarked Unicode alias.
         for item in items {
@@ -127,6 +128,7 @@ impl AppRuntime {
             created_at: created_at.clone(),
             updated_at: created_at,
             description: description.to_string(),
+            retained_move,
             tasks,
         };
 
@@ -219,7 +221,13 @@ impl AppRuntime {
             current_index = items.len();
         }
 
-        Ok(Some((items, current_index, is_move, skipped)))
+        Ok(Some((
+            items,
+            current_index,
+            is_move,
+            skipped,
+            job.retained_move,
+        )))
     }
 
     /// Transfer callbacks cannot overwrite cancellation, even if they passed an earlier
@@ -567,7 +575,13 @@ mod tests {
         };
         let runtime = app_runtime();
         runtime
-            .persist_pending_job(&job_id, "legacy copy", std::slice::from_ref(&item), false)
+            .persist_pending_job(
+                &job_id,
+                "legacy copy",
+                std::slice::from_ref(&item),
+                false,
+                false,
+            )
             .unwrap();
         // The old writer recorded state alone: there is no proof of the installed path.
         runtime
@@ -579,12 +593,13 @@ mod tests {
             Some(TaskState::Completed)
         );
 
-        let (items, current_index, is_move, skipped) = runtime
+        let (items, current_index, is_move, skipped, retained_move) = runtime
             .restore_pending_operation(&job_id)
             .unwrap()
             .expect("restored job");
         assert_eq!(current_index, 1);
         assert!(!is_move);
+        assert!(!retained_move);
         assert_eq!(items[0].installed_path, None);
         assert!(
             skipped.contains(&0),

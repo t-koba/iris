@@ -651,3 +651,4 @@ retained-move-confirm = 復旧用コピーを残して移動
 retained-move-unavailable-title = 復旧用コピーを残す移動を実行できません
 retained-move-unavailable-body = 復旧用コピーを残す移動を準備できませんでした。そのため、何も移動していません。{ $error }
 retained-move-superseded-body = この移動の準備中に別の操作が始まったため、何も移動していません。
+retained-move-expired = この移動は1回限りの復旧用コピーを残す転送として確認されましたが、現在は利用できません。何も移動していません。移動をやり直して復旧用コピーを残す転送を確認するか、Jobs → View Move records を確認してください。

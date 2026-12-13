@@ -2180,6 +2180,7 @@ async fn local_directory_move_to_drive_fails_closed_before_overwrite() {
                     None,
                 ),
                 true,
+                false,
                 ConflictResolution::Overwrite,
                 0,
             )

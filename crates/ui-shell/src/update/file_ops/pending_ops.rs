@@ -113,6 +113,7 @@ pub(crate) fn start_pending_file_operation_normal(
                     &description,
                     &persisted_items,
                     is_move,
+                    false,
                 )
             })
             .await;
@@ -617,6 +618,7 @@ fn dispatch_pending_item(
             pending.drive_move_retries.get(&task_index).cloned(),
         ),
         pending.is_move,
+        pending.retained_move,
         resolution,
         base_bytes_completed,
     );
@@ -655,7 +657,7 @@ fn dispatch_pending_item(
 /// before the prompt; the non-Clone proposal stays in `AppRuntime` keyed by job
 /// identity while the dialog only holds Clone review strings.
 #[cfg(windows)]
-fn try_start_retained_move(
+pub(crate) fn try_start_retained_move(
     state: &mut AppState,
     items: &[PendingFileItem],
     is_move: bool,

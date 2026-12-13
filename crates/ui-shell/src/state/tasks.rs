@@ -208,6 +208,9 @@ pub struct PendingFileOperation {
     /// Next item that has never been started.
     pub current_index: usize,
     pub is_move: bool,
+    /// Whether the move keeps a retained source (Windows retained Move).
+    /// Restored from the persisted job; ordinary operations never set this.
+    pub retained_move: bool,
     pub remember_resolution: Option<ConflictResolution>,
     pub job_id: JobId,
     /// Transfer tasks whose destination outcome has not been settled yet. Conflict metadata
@@ -250,6 +253,7 @@ impl PendingFileOperation {
             items,
             current_index: 0,
             is_move,
+            retained_move: false,
             remember_resolution: None,
             job_id,
             in_flight: 0,

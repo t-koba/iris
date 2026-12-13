@@ -655,3 +655,4 @@ retained-move-confirm = Move and keep recovery copy
 retained-move-unavailable-title = Recovery Move unavailable
 retained-move-unavailable-body = The recovery Move could not be prepared, so nothing was moved. { $error }
 retained-move-superseded-body = Another operation started while this Move was being prepared, so nothing was moved.
+retained-move-expired = This Move was confirmed for a one-time retained transfer that is no longer available. Nothing was moved. Start the Move again to confirm a retained transfer, or check Jobs → View Move records.

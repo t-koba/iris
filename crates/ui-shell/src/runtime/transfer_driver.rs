@@ -48,6 +48,10 @@ pub(super) struct TransferExecutionContext<'a> {
     task_index: usize,
     record_chunk_state: bool,
     is_move: bool,
+    /// Whether the move keeps a retained source (Windows retained Move).
+    /// Plumbed only in step 1; the driver guard and Retry routing read it in
+    /// step 2.
+    pub(super) retained_move: bool,
     drive_target: Option<&'a ObjectRef>,
     drive_move_retry: Option<&'a DriveTransferMove>,
     pub(super) overwrites: &'a Mutex<Vec<crate::undo::UndoItem>>,
@@ -478,6 +482,7 @@ impl AppRuntime {
             task_index,
             (item, None, None),
             is_move,
+            false,
             resolution,
             base_bytes_completed,
         );
@@ -485,6 +490,10 @@ impl AppRuntime {
     }
 
     /// Capture the cancellation generation and error guidance on the UI thread.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Carries the retained-move flag alongside the captured generation and guidance"
+    )]
     pub(crate) fn apply_pending_item_recording(
         self: Arc<Self>,
         job_id: JobId,
@@ -495,6 +504,7 @@ impl AppRuntime {
             Option<DriveTransferMove>,
         ),
         is_move: bool,
+        retained_move: bool,
         resolution: ConflictResolution,
         base_bytes_completed: u64,
     ) -> impl std::future::Future<
@@ -515,6 +525,7 @@ impl AppRuntime {
                     task_index,
                     item,
                     is_move,
+                    retained_move,
                     resolution,
                     base_bytes_completed,
                     dispatch_generation,
@@ -550,6 +561,7 @@ impl AppRuntime {
             Option<DriveTransferMove>,
         ),
         is_move: bool,
+        retained_move: bool,
         resolution: ConflictResolution,
         base_bytes_completed: u64,
         dispatch_generation: u64,
@@ -620,6 +632,7 @@ impl AppRuntime {
             task_index,
             record_chunk_state: true,
             is_move,
+            retained_move,
             drive_target: drive_target.as_ref(),
             drive_move_retry: drive_move_retry.as_ref(),
             overwrites,
@@ -1179,6 +1192,7 @@ impl AppRuntime {
                 record_chunk_state: false,
                 // Overwrite children must also be copies until every child is applied.
                 is_move: context.is_move && !is_drive_destination,
+                retained_move: context.retained_move,
                 drive_target: None,
                 drive_move_retry: None,
                 overwrites: context.overwrites,
@@ -1846,12 +1860,13 @@ impl AppRuntime {
         let same_backend = self.same_backend(src_path, &src_resolved, dst, &dst_resolved);
         let high_risk_path = is_high_risk_path(&src_resolved, &dst_resolved, src_path, dst);
         let started_at = std::time::Instant::now();
-        // Windows-only one-time retained Move: consume the pre-captured proposal
-        // with this job's TransferControl/progress and Fail semantics. Ordinary
-        // copy-delete (with reconcile) never retains; generic Move capabilities
-        // stay false.
-        #[cfg(windows)]
-        if is_move {
+        // One-time retained Move: consume the pre-captured proposal with this job's
+        // TransferControl/progress and Fail semantics. Ordinary copy-delete (with
+        // reconcile) never retains; generic Move capabilities stay false. A
+        // retained job without a live proposal fails closed before any write or
+        // relay on all platforms; Retry routes to fresh consent.
+        if is_move && context.retained_move {
+            #[cfg(windows)]
             if let Some(proposal) = self.take_retained_move_proposal(context.job_id) {
                 let result = proposal
                     .confirm(control, progress_tx)
@@ -1869,6 +1884,7 @@ impl AppRuntime {
                 );
                 return Ok(result);
             }
+            return Err(crate::i18n::tr("retained-move-expired"));
         }
         let resumable = context
             .record_chunk_state
@@ -2331,6 +2347,7 @@ pub(crate) mod tests {
             task_index: 0,
             record_chunk_state: false,
             is_move: true,
+            retained_move: false,
             drive_target: None,
             drive_move_retry: None,
             overwrites: &overwrites,
@@ -3714,6 +3731,54 @@ pub(crate) mod tests {
                 assert_eq!(std::fs::read_dir(source).unwrap().count(), 0);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn retained_move_without_proposal_fails_closed_without_writes() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_RETAINED_JOB: AtomicU64 = AtomicU64::new(9_700_100);
+        let runtime = app_runtime();
+        let job_id = JobId(NEXT_RETAINED_JOB.fetch_add(1, Ordering::Relaxed));
+        runtime
+            .job_manager
+            .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source.txt");
+        let destination = temp.path().join("destination.txt");
+        std::fs::write(&source, b"source content").unwrap();
+        let expected = crate::i18n::tr("retained-move-expired");
+        let (result, _) = std::sync::Arc::clone(runtime)
+            .apply_pending_item_recording(
+                job_id.clone(),
+                0,
+                (
+                    PendingFileItem {
+                        source: local_ref(&source),
+                        destination_path: destination.to_str().unwrap().to_owned(),
+                        installed_path: None,
+                        undoable: true,
+                    },
+                    None,
+                    None,
+                ),
+                true,
+                true,
+                ConflictResolution::Fail,
+                0,
+            )
+            .await;
+        let error = result.expect_err("retained Move without a live proposal must fail closed");
+        assert!(
+            error.message().contains(&expected),
+            "expired proposal error, got: {error}"
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), b"source content");
+        assert!(
+            !destination.exists(),
+            "no destination write for an expired retained Move"
+        );
+        runtime.cancel_job(&job_id);
     }
 
     #[tokio::test]

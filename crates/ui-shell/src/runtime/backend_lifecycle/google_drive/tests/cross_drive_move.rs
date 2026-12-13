@@ -192,6 +192,7 @@ impl Pair {
                 0,
                 (self.item(), None, retry),
                 true,
+                false,
                 policy,
                 0,
             )

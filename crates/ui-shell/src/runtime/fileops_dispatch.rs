@@ -1096,7 +1096,8 @@ mod tests {
                         installed_path: None,
                         undoable: true,
                     }],
-                    false
+                    false,
+                    false,
                 )
                 .unwrap_err()
                 .contains(expected));

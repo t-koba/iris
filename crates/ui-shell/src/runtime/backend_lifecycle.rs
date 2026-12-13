@@ -1626,7 +1626,13 @@ mod tests {
             };
             let id = JobId(9_901_101);
             runtime
-                .persist_pending_job(&id, "WebDAV conflict", std::slice::from_ref(&item), is_move)
+                .persist_pending_job(
+                    &id,
+                    "WebDAV conflict",
+                    std::slice::from_ref(&item),
+                    is_move,
+                    false,
+                )
                 .unwrap();
 
             let (result, ()) = bounded(
@@ -1730,6 +1736,7 @@ mod tests {
                     "WebDAV transfer conflict",
                     std::slice::from_ref(&item),
                     is_move,
+                    false,
                 )
                 .unwrap();
 

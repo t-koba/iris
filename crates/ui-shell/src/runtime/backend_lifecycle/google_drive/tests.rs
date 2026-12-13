@@ -1115,6 +1115,7 @@ impl DriveRelayFixture {
                     None,
                 ),
                 is_move,
+                false,
                 ConflictResolution::Overwrite,
                 0,
             )
@@ -2353,6 +2354,7 @@ async fn drive_to_local_move_retry_reconciles_without_second_install_or_journal_
                 0,
                 (f.download_source(), None, Some(receipt)),
                 true,
+                false,
                 ConflictResolution::Fail,
                 0,
             ),
@@ -2431,6 +2433,7 @@ async fn new_drive_to_local_move_refuses_without_copy_or_trash_but_can_skip() {
                     0,
                     (f.download_source(), None, None),
                     true,
+                    false,
                     policy,
                     0,
                 ) => result,
