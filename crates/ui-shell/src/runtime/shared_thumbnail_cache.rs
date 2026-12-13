@@ -355,6 +355,11 @@ pub(crate) fn store_generated_in(
 /// Whether `bytes` is a PNG whose Thumb metadata matches the given
 /// current source revision (same checks as the loader).
 fn existing_entry_valid(bytes: &[u8], uri: &str, mtime_secs: u64, size: u64) -> bool {
+    // Metadata alone is not enough: a truncated/corrupt PNG whose text
+    // chunks survived must still be replaceable. Require a full decode.
+    if image::load_from_memory(bytes).is_err() {
+        return false;
+    }
     let Some(chunks) = read_png_text_chunks(bytes) else {
         return false;
     };
@@ -941,5 +946,40 @@ mod tests {
         ));
         let loaded = load_verified_in(&base, &source, 200).unwrap();
         assert_ne!(loaded, stale);
+    }
+    #[test]
+    fn corrupt_larger_entry_is_replaceable() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = write_source(temp.path(), "photo.jpg", b"image-bytes");
+        let base = temp.path().join("cache");
+        let path = shared_thumbnail_path_in(&base, &source, 200).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let (mtime, size) = expected_revision(&source);
+        let uri = source_uri(&source).unwrap();
+        // Valid metadata at 256px, but truncated before any pixel data:
+        // undecodable, so it must not block repair.
+        let mut corrupt = build_png(
+            256,
+            256,
+            &[
+                (THUMB_URI_KEY, uri.as_str()),
+                (THUMB_MTIME_KEY, &current_mtime_secs(&source).to_string()),
+                (THUMB_SIZE_KEY, &size.to_string()),
+            ],
+        );
+        // Keep signature + IHDR + text chunks, drop IDAT/IEND payload tail
+        // beyond the first IDAT header: truncating mid-file guarantees the
+        // decoder rejects it while IHDR/text parsing still succeeds.
+        corrupt.truncate(120);
+        std::fs::write(&path, &corrupt).unwrap();
+        assert!(store_generated_in(
+            &base,
+            &source,
+            200,
+            &jpeg_thumbnail(240, 120),
+            mtime,
+            size
+        ));
+        load_verified_in(&base, &source, 200).unwrap();
     }
 }
