@@ -40,6 +40,45 @@ impl ThumbnailGenerationError {
     }
 }
 
+// Win32 file-attribute flags for Cloud Files placeholders
+// (GetFileAttributesW `FILE_ATTRIBUTE_*`, see
+// `windows-sys`/`winapi` docs and
+// https://learn.microsoft.com/en-us/windows/win32/fileio/file-attribute-constants).
+/// Recall-on-data-access: placeholder content is not fully local; a data
+/// read would hydrate (download) the file.
+const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+/// Recall-on-open: placeholder that hydrates when opened for reading.
+const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+/// Pinned: the user pinned the file to stay available locally, so opening
+/// it carries no hydration risk.
+const FILE_ATTRIBUTE_PINNED: u32 = 0x0008_0000;
+
+/// Whether Win32 `file_attributes` describe an online-only Cloud Files
+/// placeholder (OneDrive-like sync root) whose thumbnailing would hydrate.
+///
+/// Pure classifier over fabricated bits so it compiles and is tested on all
+/// platforms: true when a recall bit is set and pinned is clear.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn cloud_placeholder_hydration_risk(file_attributes: u32) -> bool {
+    file_attributes & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN) != 0
+        && file_attributes & FILE_ATTRIBUTE_PINNED == 0
+}
+
+/// Whether `path` is an online-only Cloud Files placeholder (Windows only).
+///
+/// Uses `fs::metadata` (follow-symlink semantics), matching the local-path
+/// revision binding `load_source_metadata` uses for local backends; a
+/// stat-only metadata fetch never hydrates. Any error falls through to the
+/// existing behavior (`false`).
+#[cfg(windows)]
+pub(crate) fn source_is_cloud_placeholder(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+
+    std::fs::metadata(path)
+        .map(|metadata| cloud_placeholder_hydration_risk(metadata.file_attributes()))
+        .unwrap_or(false)
+}
+
 impl AppRuntime {
     pub fn set_direct_thumbnail_limits(&self, limits: DirectThumbnailLimits) {
         *self
@@ -146,6 +185,16 @@ impl AppRuntime {
             if let Some(shared) = Self::load_shared_thumbnail(path, hint) {
                 return Ok(shared);
             }
+        }
+
+        // Windows Cloud Files: never hydrate online-only placeholders for
+        // browse-time thumbnails. Explicit opens still hydrate through the
+        // backend adapter read path; this miss only skips background decode.
+        #[cfg(windows)]
+        if resolved.kind == VolumeKind::Local && source_is_cloud_placeholder(path) {
+            return Err(ThumbnailGenerationError::Unsupported(
+                "online-only cloud placeholder",
+            ));
         }
 
         let generated = if resolved.kind == VolumeKind::Local && path.exists() {
@@ -1159,5 +1208,34 @@ mod tests {
                 &test_cached_object(Some(10), Some(second_mtime))
             )
         );
+    }
+
+    #[test]
+    fn thumbnail_cloud_placeholder_hydration_risk_classification() {
+        // Plain file: no recall bits, no pin.
+        assert!(!cloud_placeholder_hydration_risk(0));
+        // Recall-on-data-access alone is a hydration risk.
+        assert!(cloud_placeholder_hydration_risk(
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+        ));
+        // Recall-on-open alone is a hydration risk.
+        assert!(cloud_placeholder_hydration_risk(
+            FILE_ATTRIBUTE_RECALL_ON_OPEN
+        ));
+        // Either recall bit without pin is still a risk.
+        assert!(cloud_placeholder_hydration_risk(
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN
+        ));
+        // Pinned (fully local) files never hydrate, even with recall bits.
+        assert!(!cloud_placeholder_hydration_risk(
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_PINNED
+        ));
+        assert!(!cloud_placeholder_hydration_risk(
+            FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_PINNED
+        ));
+        // Pinned alone is not a risk.
+        assert!(!cloud_placeholder_hydration_risk(FILE_ATTRIBUTE_PINNED));
+        // Unrelated bits (e.g. read-only + archive) are not a risk.
+        assert!(!cloud_placeholder_hydration_risk(0x0000_0001 | 0x0000_0020));
     }
 }
