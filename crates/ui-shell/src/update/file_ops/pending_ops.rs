@@ -671,11 +671,15 @@ pub(crate) fn try_start_retained_move(
     if items.len() != 1 {
         return None;
     }
-    if state.retained_move_preparing.is_some()
-        || state.pending_operation.is_some()
-        || state.active_dialog.is_some()
-    {
+    if state.retained_move_preparing.is_some() || state.active_dialog.is_some() {
         return None;
+    }
+    // The live failed operation stays installed while the fresh prompt is
+    // prepared and shown; only a different job's pending blocks the start.
+    if let Some(pending) = state.pending_operation.as_ref() {
+        if supersedes.as_ref() != Some(&pending.job_id) {
+            return None;
+        }
     }
     let item = items.first().expect("single retained item").clone();
     if iris_backends::localfs::move_pin::local_move_pin(&item.source).is_some() {

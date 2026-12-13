@@ -1274,7 +1274,15 @@ fn handle_retained_move_ready(
     state.retained_move_preparing = None;
     match result {
         Ok((source, destination, recovery)) => {
-            if state.pending_operation.is_some() || state.active_dialog.is_some() {
+            // The live failed operation stays installed while the fresh prompt
+            // resolves; only a different job's pending (or any open dialog)
+            // makes this proposal stale.
+            let own_pending = match (&state.pending_operation, &supersedes) {
+                (None, _) => true,
+                (Some(pending), Some(superseded)) => pending.job_id == *superseded,
+                (Some(_), None) => false,
+            };
+            if !own_pending || state.active_dialog.is_some() {
                 app_runtime().remove_retained_move_proposal(&job_id);
                 state.add_notification(
                     NotificationSeverity::Error,
@@ -1331,7 +1339,15 @@ fn handle_retained_move_confirm(
         }) if dialog_job == &job_id => (item.clone(), supersedes.clone()),
         _ => return iced::Task::none(),
     };
-    if state.pending_operation.is_some() {
+    // The live failed operation stays installed until fresh consent confirms;
+    // accepting replaces it only when nothing is pending or the pending is the
+    // superseded job this prompt retries. Any other pending stays stale.
+    let own_pending = match (&state.pending_operation, &supersedes) {
+        (None, _) => true,
+        (Some(pending), Some(superseded)) => pending.job_id == *superseded,
+        (Some(_), None) => false,
+    };
+    if !own_pending {
         // Stale confirm: a newer operation owns the lifecycle; drop the prompt.
         app_runtime().remove_retained_move_proposal(&job_id);
         state.active_dialog = None;
@@ -1388,26 +1404,12 @@ fn handle_retained_move_confirm(
             let task_job_id = job_id.clone();
             let task_supersedes = supersedes.clone();
             let result = tokio::task::spawn_blocking(move || {
-                let outcome = app_runtime().persist_pending_job(
+                let persisted_ok = app_runtime().persist_retained_replacement(
                     &task_job_id,
                     &description,
                     &persisted_items,
-                    true,
-                    true,
+                    &task_supersedes,
                 );
-                let persisted_ok = outcome.is_ok();
-                if let Err(error) = outcome {
-                    tracing::warn!(
-                        "failed to persist transfer job; it cannot resume after restart: {error}"
-                    );
-                }
-                if persisted_ok {
-                    if let Some(old) = task_supersedes.as_ref() {
-                        if *old != task_job_id {
-                            app_runtime().cancel_job(old);
-                        }
-                    }
-                }
                 (task_job_id, task_supersedes, persisted_ok)
             })
             .await;

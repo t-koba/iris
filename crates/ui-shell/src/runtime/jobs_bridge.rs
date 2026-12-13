@@ -252,6 +252,35 @@ impl AppRuntime {
         Ok(())
     }
 
+    /// Durable ordering for a retained replacement: persist the replacement
+    /// first, and only then cancel the superseded retained job. Canceling
+    /// first would lose both jobs on a crash or persist failure in between. A
+    /// crash between persist-success and cancel is safe by design: both jobs
+    /// remain in the store, both retained-flagged fail closed in the driver,
+    /// and fresh consent's destination-absent gate prevents double moves.
+    /// Returns whether the replacement was stored; a failed persist leaves the
+    /// superseded job untouched so it stays retryable.
+    pub fn persist_retained_replacement(
+        &self,
+        new_job_id: &JobId,
+        description: &str,
+        items: &[PendingFileItem],
+        supersedes: &Option<JobId>,
+    ) -> bool {
+        if let Err(error) = self.persist_pending_job(new_job_id, description, items, true, true) {
+            tracing::warn!(
+                "failed to persist transfer job; it cannot resume after restart: {error}"
+            );
+            return false;
+        }
+        if let Some(old) = supersedes.as_ref() {
+            if *old != *new_job_id {
+                self.cancel_job(old);
+            }
+        }
+        true
+    }
+
     pub fn pause_job(&self, job_id: &JobId) {
         let active = self
             .active_transfers
@@ -615,5 +644,118 @@ mod tests {
         );
         pending.skipped = skipped;
         assert_eq!(pending.applied_items().count(), 0);
+    }
+
+    fn retained_replacement_item(
+        temp: &tempfile::TempDir,
+        name: &str,
+        lossy: bool,
+    ) -> PendingFileItem {
+        let source = temp.path().join(format!("{name}-source.txt"));
+        let destination = temp.path().join(format!("{name}-destination.txt"));
+        std::fs::write(&source, b"retained payload").unwrap();
+        let mut object =
+            crate::test_support::local_entry(source.to_str().unwrap(), false).object_ref;
+        object.local_path_is_lossy = lossy;
+        PendingFileItem {
+            source: object,
+            destination_path: destination.to_str().unwrap().to_owned(),
+            installed_path: None,
+            undoable: true,
+        }
+    }
+
+    #[test]
+    fn persist_retained_replacement_stores_before_canceling_superseded() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = AppRuntime::initialize_in(temp.path());
+        let old_id = JobId(9_801_100);
+        let new_id = JobId(9_801_101);
+        let item = retained_replacement_item(&temp, "ok", false);
+        runtime
+            .persist_pending_job(
+                &old_id,
+                "retained move",
+                std::slice::from_ref(&item),
+                true,
+                true,
+            )
+            .unwrap();
+        assert!(runtime
+            .restore_pending_operation(&old_id)
+            .unwrap()
+            .is_some());
+
+        assert!(runtime.persist_retained_replacement(
+            &new_id,
+            "retained move",
+            std::slice::from_ref(&item),
+            &Some(old_id.clone()),
+        ));
+
+        let (_, _, _, _, retained) = runtime
+            .restore_pending_operation(&new_id)
+            .unwrap()
+            .expect("replacement is stored");
+        assert!(retained, "the replacement keeps the retained flag");
+        // The store row is kept but marked canceled, so a restart cannot
+        // resurrect the superseded job as an ordinary transfer.
+        runtime.job_store.flush().unwrap();
+        let superseded = runtime
+            .job_store
+            .load_job(&old_id)
+            .unwrap()
+            .expect("superseded row");
+        assert_eq!(superseded.state, JobState::Canceled);
+    }
+
+    #[test]
+    fn persist_retained_replacement_failure_keeps_superseded_job() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = AppRuntime::initialize_in(temp.path());
+        let old_id = JobId(9_801_200);
+        let new_id = JobId(9_801_201);
+        let item = retained_replacement_item(&temp, "ok", false);
+        runtime
+            .persist_pending_job(
+                &old_id,
+                "retained move",
+                std::slice::from_ref(&item),
+                true,
+                true,
+            )
+            .unwrap();
+
+        // A lossy source cannot be persisted and restored losslessly, so the
+        // real persist path fails deterministically without touching the store.
+        let unpersistable = retained_replacement_item(&temp, "lossy", true);
+        assert!(!runtime.persist_retained_replacement(
+            &new_id,
+            "retained move",
+            std::slice::from_ref(&unpersistable),
+            &Some(old_id.clone()),
+        ));
+
+        assert!(
+            runtime
+                .restore_pending_operation(&new_id)
+                .unwrap()
+                .is_none(),
+            "a failed persist stores nothing"
+        );
+        runtime.job_store.flush().unwrap();
+        let untouched = runtime
+            .job_store
+            .load_job(&old_id)
+            .unwrap()
+            .expect("superseded job");
+        assert_eq!(untouched.state, JobState::Queued);
+        assert!(
+            runtime
+                .restore_pending_operation(&old_id)
+                .unwrap()
+                .is_some(),
+            "the superseded job stays retryable after a failed persist"
+        );
     }
 }

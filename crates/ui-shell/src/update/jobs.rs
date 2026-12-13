@@ -463,9 +463,9 @@ pub(crate) fn supersede_retained_job(state: &mut AppState, old_job_id: &JobId) {
 }
 
 /// Retained Retry for a failed job from this session: ask for fresh consent
-/// for the failed items. The old job stays retryable until consent confirms
-/// and supersedes it; only the live pending operation is cleared so the new
-/// prompt can start.
+/// for the failed items. The old failed pending stays installed while the
+/// fresh prompt is prepared and shown, so dismissing the prompt or a
+/// preparation failure leaves the job retryable; confirming replaces it.
 fn retry_retained_in_session(state: &mut AppState, job_id: &JobId) -> Task<Message> {
     if retained_retry_busy(state, job_id) {
         notify_operation_busy(state);
@@ -487,14 +487,6 @@ fn retry_retained_in_session(state: &mut AppState, job_id: &JobId) -> Task<Messa
         }
         None => return Task::none(),
     };
-    if state
-        .pending_operation
-        .as_ref()
-        .is_some_and(|pending| pending.job_id == *job_id)
-    {
-        state.pending_operation = None;
-        state.active_dialog = None;
-    }
     retry_retained_fresh_consent(state, items, undo_action, Some(job_id.clone()))
 }
 
@@ -740,7 +732,7 @@ fn move_inspection_binds_checks_and_operations_to_one_selection_and_attempt() {
 }
 
 #[test]
-fn retained_retry_in_session_clears_pending_and_notifies_unavailable() {
+fn retained_retry_in_session_preserves_pending_and_notifies_unavailable() {
     use crate::state::{JobDisplayInfo, PendingFileItem, PendingFileOperation, PendingUndoAction};
     use crate::test_support::local_entry;
     use iris_core_domain::types::progress::ProgressInfo;
@@ -787,12 +779,18 @@ fn retained_retry_in_session_clears_pending_and_notifies_unavailable() {
 
     let _ = handle(&mut state, JobMessage::Retry(job_id.clone()));
 
-    assert!(
-        state.pending_operation.is_none(),
-        "retained Retry must not start an ordinary transfer"
-    );
-    // Deferred supersede: Retry clears the live operation for the fresh prompt
-    // but never cancels the old job; it stays Failed and retryable.
+    // The live failed operation stays installed while the fresh prompt is
+    // prepared and shown, so a second Retry still finds failed retained items
+    // instead of falling back to the unrestorable restored path.
+    let pending = state
+        .pending_operation
+        .as_ref()
+        .expect("retained Retry keeps the live failed operation");
+    assert_eq!(pending.job_id, job_id);
+    assert!(pending.retained_move);
+    assert_eq!(pending.failed, vec![0]);
+    // Deferred supersede: Retry never cancels the old job; it stays Failed
+    // and retryable until fresh consent confirms.
     assert_eq!(
         state
             .jobs
