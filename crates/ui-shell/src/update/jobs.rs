@@ -1726,11 +1726,16 @@ impl Drop for RetainedRetryConsentSubstDrive {
     }
 }
 
+/// Eligible cross-drive retained item shared by the try-start guard tests: an
+/// existing regular source file with an absent destination on a subst-mapped
+/// second drive, so `retained_move_applies` accepts it and only the guard under
+/// test can reject the start.
 #[cfg(windows)]
-#[test]
-fn retained_retry_consent_try_start_accepts_pending_equal_to_supersedes() {
-    use crate::state::{PendingFileItem, PendingUndoAction};
-    use crate::test_support::local_entry;
+fn eligible_retained_fixture() -> (
+    tempfile::TempDir,
+    RetainedRetryConsentSubstDrive,
+    crate::state::PendingFileItem,
+) {
     use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef, StableId};
 
     let dir = tempfile::tempdir().expect("create retained-retry try-start tempdir");
@@ -1759,23 +1764,24 @@ fn retained_retry_consent_try_start_accepts_pending_equal_to_supersedes() {
         parent_stable_id: None,
         display_path: source_path.to_string_lossy().into_owned(),
     };
-    let item = PendingFileItem {
+    let item = crate::state::PendingFileItem {
         source,
         destination_path: destination,
         installed_path: None,
         undoable: true,
     };
+    (dir, drive, item)
+}
+
+#[cfg(windows)]
+#[test]
+fn retained_retry_consent_try_start_accepts_pending_equal_to_supersedes() {
+    use crate::state::PendingUndoAction;
+
+    let (_dir, _drive, item) = eligible_retained_fixture();
     let old_id = JobId(9_801_601);
     let mut state = AppState::default();
-    state.pending_operation = Some(retained_retry_consent_failed_pending(
-        &old_id,
-        PendingFileItem {
-            source: local_entry("/src/retained.txt", false).object_ref,
-            destination_path: "/dst/retained.txt".to_owned(),
-            installed_path: None,
-            undoable: true,
-        },
-    ));
+    state.pending_operation = Some(retained_retry_consent_failed_pending(&old_id, item.clone()));
     retained_retry_consent_seed_failed_job(&mut state, &old_id);
 
     // Guard 1 accept: the live failed job is the superseded one, so the fresh
@@ -1804,23 +1810,16 @@ fn retained_retry_consent_try_start_accepts_pending_equal_to_supersedes() {
     assert_eq!(pending.job_id, old_id);
     assert_eq!(pending.failed, vec![0]);
     drop(task);
-    drop(drive);
 }
 
 #[cfg(windows)]
 #[test]
 fn retained_retry_consent_try_start_rejects_different_pending() {
-    use crate::state::{PendingFileItem, PendingUndoAction};
-    use crate::test_support::local_entry;
+    use crate::state::PendingUndoAction;
 
+    let (_dir, _drive, item) = eligible_retained_fixture();
     let old_id = JobId(9_801_701);
     let other_id = JobId(9_801_702);
-    let item = PendingFileItem {
-        source: local_entry("/src/retained.txt", false).object_ref,
-        destination_path: "/dst/retained.txt".to_owned(),
-        installed_path: None,
-        undoable: true,
-    };
     let mut state = AppState::default();
     state.pending_operation = Some(retained_retry_consent_failed_pending(
         &other_id,
@@ -1829,6 +1828,7 @@ fn retained_retry_consent_try_start_rejects_different_pending() {
     retained_retry_consent_seed_failed_job(&mut state, &other_id);
 
     // Guard 1 reject: another job owns the lifecycle, so no fresh prompt starts.
+    // The item is eligible, so only the pending guard can reject here.
     let task = super::file_ops::try_start_retained_move(
         &mut state,
         std::slice::from_ref(&item),
@@ -1851,7 +1851,9 @@ fn retained_retry_consent_try_start_rejects_different_pending() {
     assert_eq!(pending.job_id, other_id);
     assert_eq!(pending.failed, vec![0]);
 
-    // A prompt that is already preparing also refuses a second start.
+    // A prompt that is already preparing also refuses a second start. The
+    // pending job matches `supersedes` and the item is eligible, so only the
+    // preparing guard can reject here.
     state.retained_move_preparing = Some(JobId(9_801_703));
     let task = super::file_ops::try_start_retained_move(
         &mut state,
