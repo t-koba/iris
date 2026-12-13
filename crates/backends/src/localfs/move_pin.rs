@@ -999,7 +999,7 @@ pub mod windows {
         BackendError::Internal(Box::new(error))
     }
 
-    enum PinPurpose<'a> {
+    pub(crate) enum PinPurpose<'a> {
         Move(Option<&'a StableId>),
         Recovery(&'a StableId),
     }
@@ -1665,7 +1665,7 @@ pub mod windows {
     /// `NotFound` after the parent chain was verified in that same walk;
     /// `Failed` covers every other failure, including ANY `retain_parent`
     /// error (never `LeafAbsent`).
-    enum CaptureOutcome {
+    pub(crate) enum CaptureOutcome {
         Pinned(Vec<File>, Vec<File>, File, StableId),
         LeafAbsent,
         Failed(BackendError),
@@ -1678,7 +1678,7 @@ pub mod windows {
     /// unnamed-stream/purpose-expected and containment checks, exactly as
     /// before; `Err` => `Failed`); success => `Pinned`. The `seam` passes
     /// through to `retain_parent` unchanged.
-    fn pin_ntfs_regular_file_capture_staged(
+    pub(crate) fn pin_ntfs_regular_file_capture_staged(
         root: &Path,
         relative: &Path,
         purpose: PinPurpose<'_>,

@@ -2695,3 +2695,69 @@ fn recovery_discard_seam_race_is_an_error_not_absent() {
     assert_eq!(fs::read(&other).unwrap(), b"other");
     assert!(temp.path().is_dir());
 }
+
+#[test]
+fn staged_capture_parent_walk_not_found_is_failed_not_absent() {
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    // Root holds one intermediate directory with the retained leaf. The seam
+    // removes that intermediate after ancestors + root are retained but before
+    // `sub` is opened, so the parent walk itself reports `NotFound`.
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    let sub = root.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let file = sub.join("file.txt");
+    fs::write(&file, b"pinned").unwrap();
+    let root_id = super::stable_id::get_stable_id(&root).unwrap();
+    let file_id = super::stable_id::get_stable_id(&file).unwrap();
+    let parent = prod::pin_directory(&root).unwrap();
+    let physical = prod::final_path_by_handle(&parent).unwrap();
+    drop(parent);
+
+    let seam_file = file.clone();
+    let seam_sub = sub.clone();
+    let seam = || {
+        // `sub` is not yet held at seam time, so removing the leaf and its
+        // parent succeeds deterministically while the retained root stays held.
+        fs::remove_file(&seam_file).unwrap();
+        fs::remove_dir(&seam_sub).unwrap();
+    };
+    let outcome = prod::pin_ntfs_regular_file_capture_staged(
+        Path::new(&physical),
+        Path::new("sub/file.txt"),
+        prod::PinPurpose::Recovery(&file_id),
+        Some(&root_id),
+        Some(&seam as &dyn Fn()),
+    );
+    // The seam ran: the intermediate is gone.
+    assert!(!seam_sub.try_exists().unwrap());
+    // A parent-walk `NotFound` is a failure, never leaf absence. Mapping it to
+    // `LeafAbsent` would drop the journal without ever verifying the capture.
+    match outcome {
+        prod::CaptureOutcome::Failed(_) => {}
+        prod::CaptureOutcome::LeafAbsent => {
+            panic!("parent-walk NotFound must be Failed, never LeafAbsent")
+        }
+        prod::CaptureOutcome::Pinned(..) => {
+            panic!("pin must fail after the seam removed the parent walk target")
+        }
+    }
+
+    // Control: the same capture on a restored layout pins successfully,
+    // proving the fixture itself is valid.
+    fs::create_dir(&sub).unwrap();
+    fs::write(&file, b"pinned").unwrap();
+    let control_file_id = super::stable_id::get_stable_id(&file).unwrap();
+    let control = prod::pin_ntfs_regular_file_capture_staged(
+        Path::new(&physical),
+        Path::new("sub/file.txt"),
+        prod::PinPurpose::Recovery(&control_file_id),
+        Some(&root_id),
+        None,
+    );
+    assert!(
+        matches!(control, prod::CaptureOutcome::Pinned(..)),
+        "intact layout must pin"
+    );
+}
