@@ -105,3 +105,8 @@ mimalloc = { version = "0.1", default-features = false }
 objc2 = "0.6.5"
 objc2-app-kit = "0.3.2"
 objc2-foundation = "0.3.2"
+
+[package.metadata.cargo-machete]
+# The md-5 crate's library name is `md5`, which cargo-machete cannot match
+# to the hyphenated dependency name; it is used by the shared thumbnail cache.
+ignored = ["md-5"]
