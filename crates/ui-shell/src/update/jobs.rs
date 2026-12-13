@@ -1709,14 +1709,11 @@ impl RetainedRetryConsentSubstDrive {
             if std::path::Path::new(&format!("{letter}:\\")).exists() {
                 continue;
             }
-            let quoted = format!("\"{}\"", target.to_string_lossy());
-            let status = std::process::Command::new("cmd")
-                .args([
-                    "/C".to_string(),
-                    "subst".to_string(),
-                    format!("{letter}:"),
-                    quoted,
-                ])
+            // Invoke subst.exe directly: wrapping in manually quoted
+            // `cmd /C` arguments mangles the target path.
+            let status = std::process::Command::new("subst")
+                .arg(format!("{letter}:"))
+                .arg(target)
                 .status()
                 .expect("run subst for retained-retry try-start");
             assert!(
@@ -1740,8 +1737,8 @@ impl RetainedRetryConsentSubstDrive {
 impl Drop for RetainedRetryConsentSubstDrive {
     fn drop(&mut self) {
         let spec = format!("{}:", self.letter);
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "subst", spec.as_str(), "/D"])
+        let _ = std::process::Command::new("subst")
+            .args([spec.as_str(), "/D"])
             .status();
     }
 }
