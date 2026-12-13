@@ -16,6 +16,13 @@ pub mod webdav;
 ///
 /// reqwest is built without a bundled provider so only one crypto library is linked (ring, as
 /// used by the S3 client and SSH); building a client without a provider would panic.
+// `ring::default_provider()` is deprecated in newer rustls (it offers no
+// post-quantum key-exchange groups), but the 0.23 public API cannot build
+// that provider explicitly: the `Ring` secure-random/key-provider and
+// `SUPPORTED_SIG_ALGS` pieces are private. The deprecated call still exists
+// on bumped versions, so scope the warning here until rustls exposes an
+// explicit provider constructor.
+#[allow(deprecated)]
 pub fn ensure_tls_crypto_provider() {
     static INSTALL: std::sync::Once = std::sync::Once::new();
     INSTALL.call_once(|| {
