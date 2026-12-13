@@ -736,6 +736,7 @@ mod tests {
             created_at: "2025-01-01T00:00:00Z".into(),
             updated_at: "2025-01-01T00:00:00Z".into(),
             description: "sample".into(),
+            retained_move: false,
             tasks: vec![PersistedTask {
                 id: TaskId(7),
                 job_id: JobId(1),

@@ -4851,6 +4851,7 @@ mod tests {
                 created_at: "2026-07-09T00:00:00Z".into(),
                 updated_at: "2026-07-09T00:00:00Z".into(),
                 description: "resumable copy".into(),
+                retained_move: false,
                 tasks: vec![PersistedTask {
                     id: TaskId(7),
                     job_id: job_id.clone(),
@@ -5024,6 +5025,7 @@ mod tests {
                     created_at: String::new(),
                     updated_at: String::new(),
                     description: "installed range recovery".into(),
+                    retained_move: false,
                     tasks: vec![],
                 })
                 .unwrap();
@@ -5278,6 +5280,7 @@ mod tests {
                 created_at: String::new(),
                 updated_at: String::new(),
                 description: "owned range".into(),
+                retained_move: false,
                 tasks: vec![],
             };
             store.save_job(&job).unwrap();
@@ -5624,6 +5627,7 @@ mod tests {
                     created_at: "2026-07-10T00:00:00Z".into(),
                     updated_at: "2026-07-10T00:00:00Z".into(),
                     description: "conditional completion recovery".into(),
+                    retained_move: false,
                     tasks: Vec::new(),
                 })
                 .unwrap();
@@ -5775,6 +5779,7 @@ mod tests {
                 created_at: "2026-07-10T00:00:00Z".into(),
                 updated_at: "2026-07-10T00:00:00Z".into(),
                 description: "multipart recovery abort retry".into(),
+                retained_move: false,
                 tasks: Vec::new(),
             })
             .unwrap();
@@ -5852,6 +5857,7 @@ mod tests {
                     created_at: "2026-07-10T00:00:00Z".into(),
                     updated_at: "2026-07-10T00:00:00Z".into(),
                     description: "list recovery".into(),
+                    retained_move: false,
                     tasks: Vec::new(),
                 })
                 .unwrap();
@@ -6007,6 +6013,7 @@ mod tests {
                     created_at: "2026-07-10T00:00:00Z".into(),
                     updated_at: "2026-07-10T00:00:00Z".into(),
                     description: "cancellable multipart recovery probe".into(),
+                    retained_move: false,
                     tasks: Vec::new(),
                 })
                 .unwrap();
@@ -6123,6 +6130,7 @@ mod tests {
                     created_at: "2026-07-10T00:00:00Z".into(),
                     updated_at: "2026-07-10T00:00:00Z".into(),
                     description: "move competitor".into(),
+                    retained_move: false,
                     tasks: Vec::new(),
                 })
                 .unwrap();
@@ -6187,6 +6195,7 @@ mod tests {
                     created_at: "2026-07-10T00:00:00Z".into(),
                     updated_at: "2026-07-10T00:00:00Z".into(),
                     description: "move exact".into(),
+                    retained_move: false,
                     tasks: Vec::new(),
                 })
                 .unwrap();
@@ -6251,6 +6260,7 @@ mod tests {
                     created_at: "2026-07-10T00:00:00Z".into(),
                     updated_at: "2026-07-10T00:00:00Z".into(),
                     description: "move cleanup failure".into(),
+                    retained_move: false,
                     tasks: Vec::new(),
                 })
                 .unwrap();
@@ -6305,6 +6315,7 @@ mod tests {
                 created_at: "2026-07-10T00:00:00Z".into(),
                 updated_at: "2026-07-10T00:00:00Z".into(),
                 description: "multipart overwrite".into(),
+                retained_move: false,
                 tasks: Vec::new(),
             })
             .unwrap();
@@ -6427,6 +6438,7 @@ mod tests {
                     created_at: "2026-07-10T00:00:00Z".into(),
                     updated_at: "2026-07-10T00:00:00Z".into(),
                     description: "stale multipart retirement".into(),
+                    retained_move: false,
                     tasks: Vec::new(),
                 })
                 .unwrap();
@@ -6787,6 +6799,7 @@ mod tests {
                 created_at: "2026-07-10T00:00:00Z".into(),
                 updated_at: "2026-07-10T00:00:00Z".into(),
                 description: "resumable multipart copy".into(),
+                retained_move: false,
                 tasks: Vec::new(),
             })
             .expect("save multipart job");

@@ -12,6 +12,7 @@ fn sample_job(task_count: u64) -> PersistedJob {
         created_at: "2026-01-01T00:00:00Z".into(),
         updated_at: "2026-01-01T00:00:00Z".into(),
         description: "concurrent-500".into(),
+        retained_move: false,
         tasks: (0..task_count)
             .map(|index| PersistedTask {
                 id: TaskId(index + 1),

@@ -24,7 +24,8 @@ CREATE TABLE IF NOT EXISTS persisted_jobs (
     state       TEXT NOT NULL,
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL,
-    description TEXT NOT NULL
+    description TEXT NOT NULL,
+    retained_move INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS persisted_tasks (
@@ -143,6 +144,18 @@ pub fn open(path: Option<&Path>, mmap_bytes: u64) -> rusqlite::Result<Connection
         conn.execute_batch(
             "ALTER TABLE persisted_range_sessions
              ADD COLUMN checksum_barrier_generation INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    let has_retained_move: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('persisted_jobs')
+         WHERE name = 'retained_move')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_retained_move {
+        conn.execute_batch(
+            "ALTER TABLE persisted_jobs
+             ADD COLUMN retained_move INTEGER NOT NULL DEFAULT 0;",
         )?;
     }
     Ok(conn)

@@ -20,6 +20,9 @@ pub struct PersistedJob {
     pub created_at: String,
     pub updated_at: String,
     pub description: String,
+    /// Whether the move keeps a retained source (Windows retained Move). Rows
+    /// written before the column existed load as ordinary operations.
+    pub retained_move: bool,
     pub tasks: Vec<PersistedTask>,
 }
 
@@ -336,18 +339,20 @@ impl JobStoreRepository {
         let tx = self.conn.unchecked_transaction()?;
 
         tx.execute(
-            "INSERT INTO persisted_jobs (id, state, created_at, updated_at, description)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO persisted_jobs (id, state, created_at, updated_at, description, retained_move)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (id) DO UPDATE SET
                 state = excluded.state,
                 updated_at = excluded.updated_at,
-                description = excluded.description",
+                description = excluded.description,
+                retained_move = excluded.retained_move",
             rusqlite::params![
                 job.id.0 as i64,
                 job_state_to_str(&job.state),
                 job.created_at,
                 job.updated_at,
                 job.description,
+                i64::from(job.retained_move),
             ],
         )?;
 
@@ -391,7 +396,7 @@ impl JobStoreRepository {
 
     pub fn load_job(&self, job_id: &JobId) -> Result<Option<PersistedJob>, JobStoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT state, created_at, updated_at, description
+            "SELECT state, created_at, updated_at, description, retained_move
              FROM persisted_jobs WHERE id = ?1",
         )?;
 
@@ -403,6 +408,7 @@ impl JobStoreRepository {
                 created_at: row.get(1)?,
                 updated_at: row.get(2)?,
                 description: row.get(3)?,
+                retained_move: row.get::<_, i64>(4)? != 0,
                 tasks: Vec::new(),
             })
         });
@@ -418,9 +424,10 @@ impl JobStoreRepository {
     }
 
     pub fn load_all_incomplete_jobs(&self) -> Result<Vec<PersistedJob>, JobStoreError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, state, created_at, updated_at, description FROM persisted_jobs")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, state, created_at, updated_at, description, retained_move
+             FROM persisted_jobs",
+        )?;
 
         let job_rows = stmt.query_map([], |row| {
             let id: i64 = row.get(0)?;
@@ -431,6 +438,7 @@ impl JobStoreRepository {
                 created_at: row.get(2)?,
                 updated_at: row.get(3)?,
                 description: row.get(4)?,
+                retained_move: row.get::<_, i64>(5)? != 0,
                 tasks: Vec::new(),
             })
         })?;
@@ -1089,6 +1097,7 @@ pub(super) mod tests {
             created_at: "2026-03-20T10:00:00Z".to_string(),
             updated_at: "2026-03-20T10:01:00Z".to_string(),
             description: "Copy 10 files from local to NAS".to_string(),
+            retained_move: false,
             tasks: vec![
                 PersistedTask {
                     id: TaskId(1),
@@ -1409,6 +1418,45 @@ pub(super) mod tests {
             loaded.tasks[0].dst_display_path.as_deref(),
             Some("/dst/a.jpg")
         );
+    }
+
+    #[test]
+    fn retained_move_round_trips_and_legacy_rows_default_to_false() {
+        let repo = JobStoreRepository::open_in_memory().unwrap();
+        let mut job = make_test_job();
+        job.retained_move = true;
+        repo.save_job(&job).unwrap();
+        assert!(repo.load_job(&job.id).unwrap().unwrap().retained_move);
+
+        // A writer predating the column inserts without it; the default keeps
+        // the job an ordinary operation on both load paths.
+        let legacy_id = JobId(2);
+        repo.conn
+            .execute(
+                "INSERT INTO persisted_jobs (id, state, created_at, updated_at, description)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    legacy_id.0 as i64,
+                    job_state_to_str(&JobState::Running),
+                    "2026-03-20T10:00:00Z",
+                    "2026-03-20T10:01:00Z",
+                    "legacy job",
+                ],
+            )
+            .unwrap();
+        assert!(!repo.load_job(&legacy_id).unwrap().unwrap().retained_move);
+        let incomplete = repo.load_all_incomplete_jobs().unwrap();
+        assert_eq!(incomplete.len(), 2);
+        let retained = incomplete
+            .iter()
+            .find(|loaded| loaded.id == job.id)
+            .expect("retained job");
+        assert!(retained.retained_move);
+        let legacy = incomplete
+            .iter()
+            .find(|loaded| loaded.id == legacy_id)
+            .expect("legacy job");
+        assert!(!legacy.retained_move);
     }
 
     #[test]
