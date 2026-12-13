@@ -314,26 +314,11 @@ pub(crate) mod retention {
             else {
                 return false;
             };
-            let mut after: Option<String> = None;
-            loop {
-                let page = match self.store.move_recoveries(after.as_deref(), 64) {
-                    Ok(page) => page,
-                    Err(_) => return false,
-                };
-                if page.is_empty() {
-                    break;
-                }
-                if page
-                    .iter()
-                    .any(|row| row.volume == volume && row.recovery_parent == index)
-                {
-                    return false;
-                }
-                let exhausted = page.len() < 64;
-                after = page.last().map(|row| row.recovery_id.clone());
-                if exhausted {
-                    break;
-                }
+            match self.store.move_recovery_referenced(volume, index) {
+                // A failed lookup must preserve the directory, like a row
+                // that still refers to it.
+                Err(_) | Ok(true) => return false,
+                Ok(false) => {}
             }
             let leaf = self.leaf.clone();
             let expected = self.directory.clone();

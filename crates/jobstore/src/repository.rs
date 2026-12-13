@@ -280,6 +280,23 @@ impl JobStoreRepository {
         rows.next()?.map(MoveRecovery::from_row).transpose()
     }
 
+    /// Whether any journal row still refers to `(volume, recovery_parent)`.
+    /// Unsigned identities are preserved in SQLite's signed integers exactly
+    /// like [`Self::insert_move_recovery`]. Callers treat lookup failure as
+    /// referenced: preservation is the safe default.
+    pub fn move_recovery_referenced(
+        &self,
+        volume: u64,
+        recovery_parent: u64,
+    ) -> Result<bool, JobStoreError> {
+        self.require_recovery_store()?;
+        let mut query = self.conn.prepare(
+            "SELECT 1 FROM move_recoveries WHERE volume = ?1 AND recovery_parent = ?2 LIMIT 1",
+        )?;
+        let mut rows = query.query(rusqlite::params![volume as i64, recovery_parent as i64])?;
+        Ok(rows.next()?.is_some())
+    }
+
     /// Resume strictly after the last returned recovery ID, or start with None.
     pub fn move_recoveries(
         &self,
@@ -1194,6 +1211,41 @@ pub(super) mod tests {
                 == [b]
         );
         assert!(repo.move_recoveries(Some("b"), 1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn recovery_reference_query_reports_keyed_matches() {
+        let root = tempfile::tempdir().unwrap();
+        // Without a durable journal the keyed lookup fails closed, like paging.
+        assert!(JobStoreRepository::open_in_memory()
+            .unwrap()
+            .move_recovery_referenced(1, 3)
+            .is_err());
+        let db = root.path().join("jobs.sqlite3");
+        let repo = JobStoreRepository::open(&db).unwrap();
+        assert!(!repo.move_recovery_referenced(1, 3).unwrap());
+        let a = recovery(root.path(), "a");
+        repo.insert_move_recovery(&a).unwrap();
+        assert!(repo.move_recovery_referenced(1, 3).unwrap());
+        // The same parent index on another volume is a different directory,
+        // and so is another parent index on the same volume.
+        assert!(!repo.move_recovery_referenced(2, 3).unwrap());
+        assert!(!repo.move_recovery_referenced(1, 2).unwrap());
+        // Unsigned identity bits round-trip through the signed columns.
+        let mut wide = recovery(root.path(), "wide");
+        wide.volume = u64::MAX;
+        repo.insert_move_recovery(&wide).unwrap();
+        assert!(repo.move_recovery_referenced(u64::MAX, 3).unwrap());
+        assert!(!repo.move_recovery_referenced(u64::MAX, 2).unwrap());
+        // A second row under the same parent keeps the reference after `a`.
+        let b = recovery(root.path(), "b");
+        repo.insert_move_recovery(&b).unwrap();
+        repo.remove_move_recovery(&a).unwrap();
+        assert!(repo.move_recovery_referenced(1, 3).unwrap());
+        repo.remove_move_recovery(&b).unwrap();
+        repo.remove_move_recovery(&wide).unwrap();
+        assert!(!repo.move_recovery_referenced(1, 3).unwrap());
+        assert!(!repo.move_recovery_referenced(u64::MAX, 3).unwrap());
     }
 
     #[test]

@@ -16,6 +16,9 @@ CREATE TABLE IF NOT EXISTS move_recoveries (
     source INTEGER NOT NULL
 ) WITHOUT ROWID;
 
+CREATE INDEX IF NOT EXISTS idx_move_recoveries_volume_parent
+    ON move_recoveries(volume, recovery_parent);
+
 CREATE TABLE IF NOT EXISTS persisted_jobs (
     id          INTEGER PRIMARY KEY,
     state       TEXT NOT NULL,

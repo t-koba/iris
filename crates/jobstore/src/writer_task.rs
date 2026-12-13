@@ -202,6 +202,17 @@ impl JobStore {
         self.with_reader(move |reader| reader.move_recoveries(after.as_deref(), limit))
     }
 
+    /// Whether any durable intent still refers to `(volume, recovery_parent)`.
+    /// Lookup failure must be treated as referenced: preservation is the safe
+    /// default.
+    pub fn move_recovery_referenced(
+        &self,
+        volume: u64,
+        recovery_parent: u64,
+    ) -> Result<bool, JobStoreError> {
+        self.with_reader(move |reader| reader.move_recovery_referenced(volume, recovery_parent))
+    }
+
     pub fn save_job(&self, job: &PersistedJob) -> Result<(), JobStoreError> {
         self.writer.save_job(job.clone())
     }
@@ -907,6 +918,7 @@ mod tests {
         let intent = crate::repository::tests::recovery(&std::env::temp_dir(), "a");
         assert!(store.insert_move_recovery(&intent).is_err());
         assert!(store.move_recoveries(None, 1).is_err());
+        assert!(store.move_recovery_referenced(1, 3).is_err());
         assert!(store.remove_move_recovery(&intent, ()).is_err());
     }
 
