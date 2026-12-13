@@ -230,6 +230,15 @@ pub fn store_generated(
 /// same-size rewrite must not pass); a source replaced during decoding must
 /// never be certified with the replacement's metadata. Only the serialized
 /// `Thumb::MTime` chunk truncates to seconds, per the standard.
+///
+/// The rendition is fitted to its size class before publishing: renditions
+/// larger than the class bound are downscaled preserving aspect so the
+/// stored entry's max dimension equals the bound (never upscaled). An entry
+/// is published only when the fitted rendition fills the class
+/// (`fitted_max >= bound`), or when the source itself is naturally smaller
+/// than the class and the fitted rendition is at least the source's natural
+/// size; undersized renditions from larger sources stay private, and
+/// oversized renditions are stored fitted, never oversized.
 pub(crate) fn store_generated_in(
     base: &Path,
     source: &Path,
@@ -279,18 +288,58 @@ pub(crate) fn store_generated_in(
         Ok(image) => image,
         Err(_) => return false,
     };
-    let pixels = decoded.to_rgba8();
-    let (width, height) = pixels.dimensions();
-    if width == 0 || height == 0 {
+    let decoded_pixels = decoded.to_rgba8();
+    let (rendition_width, rendition_height) = decoded_pixels.dimensions();
+    if rendition_width == 0 || rendition_height == 0 {
         return false;
     }
-    // Publish only class-appropriate renditions: at least the requested
-    // size (never something our own loader would reject) and at least
-    // usable class resolution, so a 32px request cannot leave an
-    // undersized entry for other applications in the `normal` class.
-    let rendition_max = width.max(height);
     let bound = class_bound(size_class_dir(max_dimension));
-    if rendition_max < max_dimension.max(bound * 3 / 4) {
+    // Fit the rendition to the size class: downscale oversized renditions
+    // preserving aspect so the stored entry's max dimension equals the
+    // bound. Smaller renditions are kept as is; never upscale.
+    let (pixels, width, height) = if rendition_width.max(rendition_height) > bound {
+        let (fitted_width, fitted_height) = if rendition_width >= rendition_height {
+            let height = (u64::from(rendition_height) * u64::from(bound)
+                / u64::from(rendition_width))
+            .max(1)
+            .min(u64::from(bound)) as u32;
+            (bound, height)
+        } else {
+            let width = (u64::from(rendition_width) * u64::from(bound)
+                / u64::from(rendition_height))
+            .max(1)
+            .min(u64::from(bound)) as u32;
+            (width, bound)
+        };
+        (
+            image::imageops::resize(
+                &decoded_pixels,
+                fitted_width,
+                fitted_height,
+                image::imageops::FilterType::Lanczos3,
+            ),
+            fitted_width,
+            fitted_height,
+        )
+    } else {
+        (decoded_pixels, rendition_width, rendition_height)
+    };
+    let fitted_max = width.max(height);
+    // The source's natural pixel size (header only): a source that is
+    // naturally smaller than the class cannot do better than its own size.
+    let source_max: Option<u32> = image::ImageReader::open(source)
+        .ok()
+        .and_then(|reader| reader.with_guessed_format().ok())
+        .and_then(|reader| reader.into_dimensions().ok())
+        .map(|(width, height)| width.max(height));
+    // Publish only fitted-to-class entries: the fitted rendition must fill
+    // the class, unless the source is naturally smaller than the class and
+    // the rendition already reaches the source's natural size (generation
+    // never upscales, so EXIF-thumb renditions smaller than the source stay
+    // private). Unreadable source dimensions publish only when fitted.
+    if !(fitted_max >= bound
+        || source_max.is_some_and(|natural| natural < bound && fitted_max >= natural))
+    {
         return false;
     }
     // Never downgrade a *valid* existing entry: a larger entry that is
@@ -298,7 +347,7 @@ pub(crate) fn store_generated_in(
     // corrupt) is replaceable and must not block refresh forever.
     if let Ok(existing) = std::fs::read(&cache_path) {
         if let Some((ew, eh)) = png_dimensions(&existing) {
-            if ew.max(eh) > rendition_max
+            if ew.max(eh) > fitted_max
                 && existing_entry_valid(&existing, &uri, mtime_secs, metadata.len())
             {
                 return false;
@@ -542,6 +591,15 @@ mod tests {
             duration_secs: None,
             page_count: None,
         }
+    }
+
+    /// Writes a real image source with known pixel dimensions so the
+    /// header-based natural-size publish rule can be exercised.
+    fn write_image_source(dir: &Path, name: &str, width: u32, height: u32) -> PathBuf {
+        let path = dir.join(name);
+        let image = image::RgbaImage::from_pixel(width, height, image::Rgba([10, 120, 200, 255]));
+        image.save(&path).unwrap();
+        path
     }
 
     #[test]
@@ -798,9 +856,9 @@ mod tests {
     #[test]
     fn store_then_load_roundtrip() {
         let temp = tempfile::tempdir().unwrap();
-        let source = write_source(temp.path(), "photo.jpg", b"image-bytes-fresh");
+        let source = write_image_source(temp.path(), "photo.png", 800, 600);
         let base = temp.path().join("cache");
-        let generated = jpeg_thumbnail(240, 120);
+        let generated = jpeg_thumbnail(256, 128);
         let (mtime, size) = expected_revision(&source);
 
         assert!(store_generated_in(
@@ -824,13 +882,13 @@ mod tests {
             &std::fs::metadata(&source).unwrap().len().to_string()
         );
         let decoded = image::load_from_memory(&stored).unwrap();
-        assert_eq!((decoded.width(), decoded.height()), (240, 120));
+        assert_eq!((decoded.width(), decoded.height()), (256, 128));
     }
 
     #[test]
     fn store_replaces_stale_entry() {
         let temp = tempfile::tempdir().unwrap();
-        let source = write_source(temp.path(), "photo.jpg", b"image-bytes");
+        let source = write_image_source(temp.path(), "photo.png", 800, 600);
         let base = temp.path().join("cache");
         let path = shared_thumbnail_path_in(&base, &source, 200).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -845,7 +903,7 @@ mod tests {
             &base,
             &source,
             200,
-            &jpeg_thumbnail(240, 120),
+            &jpeg_thumbnail(256, 128),
             mtime,
             size
         ));
@@ -879,16 +937,17 @@ mod tests {
     #[test]
     fn small_rendition_is_not_published_to_the_shared_class() {
         let temp = tempfile::tempdir().unwrap();
-        let source = write_source(temp.path(), "photo.jpg", b"image-bytes");
+        let source = write_image_source(temp.path(), "photo.png", 800, 800);
         let base = temp.path().join("cache");
         let (mtime, size) = expected_revision(&source);
-        // 32px rendition for a `normal`-class request: publishing it would
-        // clobber the full-size entry other applications expect.
+        // 96px rendition from a large source for a `normal`-class request:
+        // it passes the old `bound * 3 / 4` threshold but must not be
+        // published as a valid `normal` (128) entry.
         assert!(!store_generated_in(
             &base,
             &source,
             64,
-            &jpeg_thumbnail(32, 32),
+            &jpeg_thumbnail(96, 96),
             mtime,
             size
         ));
@@ -931,17 +990,18 @@ mod tests {
     #[test]
     fn publish_never_downgrades_an_existing_entry() {
         let temp = tempfile::tempdir().unwrap();
-        let source = write_source(temp.path(), "photo.jpg", b"image-bytes");
+        let source = write_image_source(temp.path(), "photo.png", 800, 800);
         let base = temp.path().join("cache");
         let path = shared_thumbnail_path_in(&base, &source, 200).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let (mtime, size) = expected_revision(&source);
         let uri = source_uri(&source).unwrap();
-        // A valid-for-current-revision 256px entry: its metadata matches
-        // the live source exactly, only the rendition is larger.
+        // A valid-for-current-revision oversized entry: its metadata matches
+        // the live source exactly, only the rendition is larger than the
+        // class bound.
         let existing = build_png(
-            256,
-            256,
+            320,
+            320,
             &[
                 (THUMB_URI_KEY, uri.as_str()),
                 (THUMB_MTIME_KEY, &current_mtime_secs(&source).to_string()),
@@ -949,12 +1009,13 @@ mod tests {
             ],
         );
         std::fs::write(&path, &existing).unwrap();
-        // 200px-class rendition is smaller than the stored 256px entry.
+        // A 512px rendition is larger pre-fit but fits to 256px, smaller than
+        // the stored 320px entry: the downgrade guard compares fitted sizes.
         assert!(!store_generated_in(
             &base,
             &source,
             200,
-            &jpeg_thumbnail(200, 100),
+            &jpeg_thumbnail(512, 512),
             mtime,
             size
         ));
@@ -963,7 +1024,7 @@ mod tests {
     #[test]
     fn stale_larger_entry_is_replaceable() {
         let temp = tempfile::tempdir().unwrap();
-        let source = write_source(temp.path(), "photo.jpg", b"image-bytes");
+        let source = write_image_source(temp.path(), "photo.png", 800, 600);
         let base = temp.path().join("cache");
         let path = shared_thumbnail_path_in(&base, &source, 200).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -975,7 +1036,7 @@ mod tests {
             &base,
             &source,
             200,
-            &jpeg_thumbnail(240, 120),
+            &jpeg_thumbnail(256, 128),
             mtime,
             size
         ));
@@ -985,7 +1046,7 @@ mod tests {
     #[test]
     fn corrupt_larger_entry_is_replaceable() {
         let temp = tempfile::tempdir().unwrap();
-        let source = write_source(temp.path(), "photo.jpg", b"image-bytes");
+        let source = write_image_source(temp.path(), "photo.png", 800, 600);
         let base = temp.path().join("cache");
         let path = shared_thumbnail_path_in(&base, &source, 200).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1021,10 +1082,62 @@ mod tests {
             &base,
             &source,
             200,
-            &jpeg_thumbnail(240, 120),
+            &jpeg_thumbnail(256, 128),
             mtime,
             size
         ));
         load_verified_in(&base, &source, 200).unwrap();
+    }
+
+    #[test]
+    fn oversized_rendition_is_published_fitted_to_the_class() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = write_image_source(temp.path(), "photo.png", 1600, 1200);
+        let base = temp.path().join("cache");
+        let (mtime, size) = expected_revision(&source);
+
+        // 1200px rendition for a 1200px request (`xx-large`, bound 1024):
+        // stored fitted, never oversized.
+        assert!(store_generated_in(
+            &base,
+            &source,
+            1200,
+            &jpeg_thumbnail(1200, 1200),
+            mtime,
+            size
+        ));
+        let path = shared_thumbnail_path_in(&base, &source, 1200).unwrap();
+        assert_eq!(
+            path.parent().unwrap(),
+            base.join("thumbnails").join("xx-large")
+        );
+        assert!(path.exists());
+        let stored = std::fs::read(&path).unwrap();
+        let decoded = image::load_from_memory(&stored).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (1024, 1024));
+    }
+
+    #[test]
+    fn naturally_small_source_is_published_at_its_own_size() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = write_image_source(temp.path(), "small.png", 100, 100);
+        let base = temp.path().join("cache");
+        let (mtime, size) = expected_revision(&source);
+
+        // The source cannot do better than 100px in the `normal` (128) class.
+        assert!(store_generated_in(
+            &base,
+            &source,
+            100,
+            &jpeg_thumbnail(100, 100),
+            mtime,
+            size
+        ));
+        let path = shared_thumbnail_path_in(&base, &source, 100).unwrap();
+        assert!(path.exists());
+        let stored = std::fs::read(&path).unwrap();
+        let decoded = image::load_from_memory(&stored).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (100, 100));
+        load_verified_in(&base, &source, 100).unwrap();
     }
 }
