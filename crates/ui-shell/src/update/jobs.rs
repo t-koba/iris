@@ -1275,7 +1275,7 @@ fn retained_replacement_persisted_supersedes_only_after_successful_persist() {
 /// `iris-transfer::executor::tests::proposal_parts`, so reverting any guard to
 /// reject-all-pending fails them. They only run on Windows (CI windows-minimal);
 /// elsewhere they compile out.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 async fn retained_retry_consent_proposal_parts() -> (
     tempfile::TempDir,
     tempfile::TempDir,
@@ -1359,7 +1359,7 @@ async fn retained_retry_consent_proposal_parts() -> (
 }
 
 /// A live failed retained pending operation, as left by a failed retained Move.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 fn retained_retry_consent_failed_pending(
     job_id: &JobId,
     item: crate::state::PendingFileItem,
@@ -1378,7 +1378,7 @@ fn retained_retry_consent_failed_pending(
 }
 
 /// The failed Jobs entry for a superseded job, as left by a failed retained Move.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 fn retained_retry_consent_seed_failed_job(state: &mut AppState, job_id: &JobId) {
     use crate::state::JobDisplayInfo;
     use iris_core_domain::types::progress::ProgressInfo;
@@ -1681,19 +1681,19 @@ async fn retained_retry_consent_cancel_keeps_failed_pending_and_releases_proposa
 /// fixture: the guard is acquired before the free-letter probe and held in the
 /// drive struct until unmap on drop, so two tests can never pick (or unmap)
 /// the same letter concurrently.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 static SUBST_FIXTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// A second drive faked with `subst` for the cross-drive retained entry guard:
 /// backend identity is derived per drive letter, so one drive letter can never
 /// satisfy the distinct-backend gate. The mapping is removed on drop.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 struct RetainedRetryConsentSubstDrive {
     letter: char,
     _guard: std::sync::MutexGuard<'static, ()>,
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 impl RetainedRetryConsentSubstDrive {
     fn map(target: &std::path::Path) -> Self {
         let guard = SUBST_FIXTURE_LOCK
@@ -1736,7 +1736,7 @@ impl RetainedRetryConsentSubstDrive {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 impl Drop for RetainedRetryConsentSubstDrive {
     fn drop(&mut self) {
         let spec = format!("{}:", self.letter);
@@ -1750,7 +1750,7 @@ impl Drop for RetainedRetryConsentSubstDrive {
 /// existing regular source file with an absent destination on a subst-mapped
 /// second drive, so `retained_move_applies` accepts it and only the guard under
 /// test can reject the start.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 fn eligible_retained_fixture() -> (
     tempfile::TempDir,
     RetainedRetryConsentSubstDrive,
