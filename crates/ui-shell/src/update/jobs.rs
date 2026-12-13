@@ -1677,18 +1677,35 @@ async fn retained_retry_consent_cancel_keeps_failed_pending_and_releases_proposa
     );
 }
 
+/// Serializes the parallel retained try-start guard tests sharing the `subst`
+/// fixture: the guard is acquired before the free-letter probe and held in the
+/// drive struct until unmap on drop, so two tests can never pick (or unmap)
+/// the same letter concurrently.
+#[cfg(windows)]
+static SUBST_FIXTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A second drive faked with `subst` for the cross-drive retained entry guard:
 /// backend identity is derived per drive letter, so one drive letter can never
 /// satisfy the distinct-backend gate. The mapping is removed on drop.
 #[cfg(windows)]
 struct RetainedRetryConsentSubstDrive {
     letter: char,
+    _guard: std::sync::MutexGuard<'static, ()>,
 }
 
 #[cfg(windows)]
 impl RetainedRetryConsentSubstDrive {
     fn map(target: &std::path::Path) -> Self {
-        for letter in ['T', 'U', 'V', 'W', 'X', 'Y', 'Z'] {
+        let guard = SUBST_FIXTURE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // First free data letter, upper block first to avoid low-letter churn;
+        // every `D..=Z` letter is probed via existence (`C` is skipped as the
+        // system drive and never appears in the candidate list).
+        for letter in [
+            'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L',
+            'M', 'N', 'O', 'P', 'Q', 'R',
+        ] {
             if std::path::Path::new(&format!("{letter}:\\")).exists() {
                 continue;
             }
@@ -1704,13 +1721,16 @@ impl RetainedRetryConsentSubstDrive {
                 .expect("run subst for retained-retry try-start");
             assert!(
                 status.success(),
-                "subst must map a second drive for retained-retry try-start"
+                "subst must map drive {letter}: for retained-retry try-start"
             );
             assert!(
                 std::path::Path::new(&format!("{letter}:\\")).exists(),
-                "the subst drive is visible for retained-retry try-start"
+                "the subst drive {letter}: is visible for retained-retry try-start"
             );
-            return Self { letter };
+            return Self {
+                letter,
+                _guard: guard,
+            };
         }
         panic!("no free drive letter for retained-retry try-start");
     }
