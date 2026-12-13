@@ -75,7 +75,7 @@ pub struct SmbConnectionActorState {
 
 struct QueuedCommand {
     command: ActorCommand,
-    deadline: Instant,
+    deadline: Arc<Mutex<Instant>>,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -133,14 +133,14 @@ enum PendingRequest {
         response_tx: oneshot::Sender<ResponseResult>,
         signing_key: Option<SmbSigningKey>,
         async_id: Option<u64>,
-        deadline: Instant,
+        deadline: Arc<Mutex<Instant>>,
     },
     Compound {
         command: Smb2Command,
         index: usize,
         shared: Arc<Mutex<PendingCompound>>,
         async_id: Option<u64>,
-        deadline: Instant,
+        deadline: Arc<Mutex<Instant>>,
     },
 }
 
@@ -157,7 +157,7 @@ struct OutboundRequest {
     response_state_update: ResponseStateUpdate,
     response_tx: oneshot::Sender<ResponseResult>,
     response_signing: Option<PendingSigningKey>,
-    deadline: Instant,
+    deadline: Arc<Mutex<Instant>>,
 }
 
 struct PendingSigningKey {
@@ -165,10 +165,31 @@ struct PendingSigningKey {
     dialect: crate::packet::negotiate::Smb2Dialect,
 }
 
+fn shared_deadline_value(deadline: &Arc<Mutex<Instant>>) -> Instant {
+    *deadline
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// MS-SMB2 3.2.5.1.5: on a validated interim response the client SHOULD
+/// extend the Request Expiration Timer. The shared deadline is re-read by
+/// both the actor expiry sweep and the caller's wait loop.
+fn extend_deadline(deadline: &Arc<Mutex<Instant>>, request_timeout: Duration) {
+    let extended = Instant::now() + request_timeout;
+    let mut current = deadline
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if extended > *current {
+        *current = extended;
+    }
+}
+
 impl PendingRequest {
     fn deadline(&self) -> Instant {
         match self {
-            Self::Single { deadline, .. } | Self::Compound { deadline, .. } => *deadline,
+            Self::Single { deadline, .. } | Self::Compound { deadline, .. } => {
+                shared_deadline_value(deadline)
+            }
         }
     }
 }
@@ -339,13 +360,15 @@ impl SmbConnectionActor {
         &self,
         command: impl FnOnce(oneshot::Sender<Result<T, SmbConnectionError>>) -> ActorCommand,
     ) -> Result<T, SmbConnectionError> {
-        let deadline = Instant::now() + self.config.request_timeout;
+        let deadline = Arc::new(Mutex::new(Instant::now() + self.config.request_timeout));
         let (reply_tx, reply_rx) = oneshot::channel();
         let mut reply = ReplyWaiter {
             receiver: reply_rx,
             wake: self.wake.clone(),
         };
-        timeout_at(deadline, async {
+        // Admission and queueing are bounded by the initial deadline. Only a
+        // validated interim response extends the shared deadline.
+        timeout_at(shared_deadline_value(&deadline), async {
             if *self.shutdown.borrow() {
                 return Err(SmbConnectionError::RequestQueueClosed);
             }
@@ -358,21 +381,33 @@ impl SmbConnectionActor {
             self.sender
                 .send(QueuedCommand {
                     command: command(reply_tx),
-                    deadline,
+                    deadline: Arc::clone(&deadline),
                     _permit: permit,
                 })
                 .await
-                .map_err(|_| SmbConnectionError::RequestQueueClosed)?;
-            (&mut reply.receiver).await.map_err(|_| {
-                if Instant::now() >= deadline {
-                    self.config.timeout_error()
-                } else {
-                    SmbConnectionError::ResponseCanceled
-                }
-            })?
+                .map_err(|_| SmbConnectionError::RequestQueueClosed)
         })
         .await
-        .unwrap_or_else(|_| Err(self.config.timeout_error()))
+        .unwrap_or_else(|_| Err(self.config.timeout_error()))?;
+        loop {
+            let current_deadline = shared_deadline_value(&deadline);
+            match timeout_at(current_deadline, &mut reply.receiver).await {
+                Ok(Ok(result)) => return result,
+                Ok(Err(_)) => {
+                    return Err(if Instant::now() >= shared_deadline_value(&deadline) {
+                        self.config.timeout_error()
+                    } else {
+                        SmbConnectionError::ResponseCanceled
+                    });
+                }
+                Err(_) => {
+                    if shared_deadline_value(&deadline) > Instant::now() {
+                        continue;
+                    }
+                    return Err(self.config.timeout_error());
+                }
+            }
+        }
     }
 
     pub async fn request_compound(
@@ -516,7 +551,7 @@ async fn run_actor<T>(
     let termination_error = tokio::select! {
         biased;
         _ = async { if !*shutdown.borrow_and_update() { let _ = shutdown.changed().await; } } => None,
-        error = run_actor_loop(&mut writer, &mut receiver, &mut packet_rx, &wake, &mut state, &mut pending) => error,
+        error = run_actor_loop(&mut writer, &mut receiver, &mut packet_rx, &wake, &mut state, &mut pending, config.request_timeout) => error,
         _ = read_packets => None,
     };
     close_pending(&mut pending, config, termination_error.as_ref());
@@ -529,6 +564,7 @@ async fn run_actor_loop<T>(
     wake: &Notify,
     state: &mut ActorState,
     pending: &mut HashMap<u64, PendingRequest>,
+    request_timeout: Duration,
 ) -> Option<SmbConnectionError>
 where
     T: AsyncWrite + Unpin,
@@ -542,13 +578,15 @@ where
         if pending.values().any(|request| request.deadline() <= now) {
             return None;
         }
-        deferred.retain(|queued| queued.deadline > now && !queued.command.is_closed());
+        deferred.retain(|queued| {
+            shared_deadline_value(&queued.deadline) > now && !queued.command.is_closed()
+        });
         if let Some(queued) =
             deferred.pop_front_if(|h| command_credit_charge(&h.command) <= state.available_credits)
         {
             // Partial writes cannot be retried safely: stop the generation on timeout.
             let sent = timeout_at(
-                queued.deadline,
+                shared_deadline_value(&queued.deadline),
                 handle_command(queued.command, queued.deadline, transport, state, pending),
             )
             .await;
@@ -562,7 +600,7 @@ where
         }
         let deadline = deferred
             .iter()
-            .map(|h| h.deadline)
+            .map(|h| shared_deadline_value(&h.deadline))
             .chain(pending.values().map(PendingRequest::deadline))
             .min();
         tokio::select! {
@@ -572,7 +610,7 @@ where
             packet = packets.recv(), if !pending.is_empty() || !deferred.is_empty() => {
                 match packet {
                     Some(Ok(packet)) => {
-                        if let Err(error) = dispatch_response(packet, state, pending) {
+                        if let Err(error) = dispatch_response(packet, state, pending, request_timeout) {
                             return Some(error);
                         }
                     }
@@ -603,7 +641,7 @@ fn command_credit_charge(command: &ActorCommand) -> u16 {
 
 async fn handle_command<T>(
     command: ActorCommand,
-    deadline: Instant,
+    deadline: Arc<Mutex<Instant>>,
     transport: &mut DirectTcpTransport<T>,
     state: &mut ActorState,
     pending: &mut HashMap<u64, PendingRequest>,
@@ -752,7 +790,7 @@ async fn send_compound_request<T>(
     pending: &mut HashMap<u64, PendingRequest>,
     requests: Vec<SmbCompoundRequest>,
     response_tx: oneshot::Sender<CompoundResponseResult>,
-    deadline: Instant,
+    deadline: Arc<Mutex<Instant>>,
 ) -> Result<(), SmbConnectionError>
 where
     T: AsyncWrite + Unpin,
@@ -808,7 +846,7 @@ where
                         index,
                         shared: Arc::clone(&shared),
                         async_id: None,
-                        deadline,
+                        deadline: Arc::clone(&deadline),
                     },
                 );
             }
@@ -913,6 +951,7 @@ fn dispatch_response(
     response_packet: Vec<u8>,
     state: &mut ActorState,
     pending: &mut HashMap<u64, PendingRequest>,
+    request_timeout: Duration,
 ) -> Result<(), SmbConnectionError> {
     let response_packet = match &state.encryption {
         Some(encryption) if is_smb3_transform(&response_packet) => {
@@ -960,6 +999,7 @@ fn dispatch_response(
                         async_id,
                     ) {
                         Ok(interim_async_id) => {
+                            extend_deadline(&deadline, request_timeout);
                             granted_credits = granted_credits
                                 .saturating_add(response.header.credit_request_response);
                             pending.insert(
@@ -1047,6 +1087,7 @@ fn dispatch_response(
                         async_id,
                     ) {
                         Ok(interim_async_id) => {
+                            extend_deadline(&deadline, request_timeout);
                             granted_credits = granted_credits
                                 .saturating_add(response.header.credit_request_response);
                             pending.insert(
@@ -2538,6 +2579,89 @@ mod tests {
         // available = before - 1 + 4 + 6.
         assert_eq!(after, before.saturating_sub(1).saturating_add(10));
         server_task.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn actor_extends_request_deadline_on_validated_interim() {
+        const ASYNC_ID: u64 = 0x1a2b_3c4d_5e6f_7071;
+        let (client, server) = duplex(4096);
+        // The final arrives after the original 800ms deadline but within the
+        // extension granted by the interim at ~400ms (new deadline ~1200ms).
+        let actor = SmbConnectionActor::spawn_with_timeout(client, Duration::from_millis(800));
+        let server_task = tokio::spawn(async move {
+            let mut transport = DirectTcpTransport::new(server);
+            let request = transport.recv_packet().await.expect("request");
+            let header = Smb2Header::decode(&request).expect("header");
+            let message_id = header.message_id;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let mut interim = Smb2Header::new(header.command, message_id);
+            interim.status_or_channel_sequence = SmbNtStatus::PENDING.0;
+            interim.flags |= SMB2_FLAGS_ASYNC_COMMAND | SMB2_FLAGS_SERVER_TO_REDIR;
+            interim.set_async_id(ASYNC_ID);
+            transport
+                .send_packet(&response_packet(interim, &async_interim_error_body()))
+                .await
+                .expect("interim");
+            // ~1000ms from send: past the original deadline, inside the extension.
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let mut done = Smb2Header::new(header.command, message_id);
+            done.flags |= SMB2_FLAGS_ASYNC_COMMAND | SMB2_FLAGS_SERVER_TO_REDIR;
+            done.set_async_id(ASYNC_ID);
+            transport
+                .send_packet(&response_packet(done, b"late-ok"))
+                .await
+                .expect("final");
+        });
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            actor.request(Smb2Command::Write, b"payload".to_vec()),
+        )
+        .await
+        .expect("test timeout")
+        .expect("final within extended deadline must succeed");
+        assert!(response.status().is_success());
+        assert_eq!(response.body, b"late-ok");
+        server_task.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn actor_extended_request_still_times_out_without_final() {
+        const ASYNC_ID: u64 = 0x2b3c_4d5e_6f70_7181;
+        let (client, server) = duplex(4096);
+        let actor = SmbConnectionActor::spawn_with_timeout(client, Duration::from_millis(300));
+        let server_task = tokio::spawn(async move {
+            let mut transport = DirectTcpTransport::new(server);
+            let request = transport.recv_packet().await.expect("request");
+            let header = Smb2Header::decode(&request).expect("header");
+            let mut interim = Smb2Header::new(header.command, header.message_id);
+            interim.status_or_channel_sequence = SmbNtStatus::PENDING.0;
+            interim.flags |= SMB2_FLAGS_ASYNC_COMMAND | SMB2_FLAGS_SERVER_TO_REDIR;
+            interim.set_async_id(ASYNC_ID);
+            transport
+                .send_packet(&response_packet(interim, &async_interim_error_body()))
+                .await
+                .expect("interim");
+            // Never send the final response.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let started = Instant::now();
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            actor.request(Smb2Command::Write, b"payload".to_vec()),
+        )
+        .await
+        .expect("test timeout")
+        .expect_err("extended request without a final must still time out");
+        assert!(
+            matches!(error, SmbConnectionError::RequestTimedOut { .. }),
+            "expected RequestTimedOut, got {error:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "extended deadline must stay bounded"
+        );
+        server_task.abort();
+        let _ = server_task.await;
     }
 
     #[tokio::test]
