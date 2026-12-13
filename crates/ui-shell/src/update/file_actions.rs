@@ -1344,13 +1344,10 @@ fn handle_retained_move_confirm(
         return iced::Task::none();
     }
     state.active_dialog = None;
-    // Fresh consent confirmed: the replacement owns the lifecycle now, so the
-    // superseded retained job can no longer be resumed as an ordinary transfer.
-    if let Some(old) = supersedes {
-        if old != job_id {
-            super::jobs::supersede_retained_job(state, &old);
-        }
-    }
+    // Fresh consent confirmed: the replacement owns the lifecycle now. The
+    // superseded retained job is left untouched here; it is superseded only
+    // after the replacement is durably stored (see the blocking persist task
+    // below and the `RetainedReplacementPersisted` handler).
     let description = crate::i18n::tr_with("file-operation-move-items", &[("count", 1.into())]);
     state.jobs.push(JobDisplayInfo {
         id: job_id.clone(),
@@ -1380,27 +1377,57 @@ fn handle_retained_move_confirm(
     pending.remember_resolution = Some(ConflictResolution::Fail);
     pending.retained_move = true;
     state.pending_operation = Some(pending);
+    // Durable ordering: the superseded retained job is canceled strictly after
+    // the replacement is persisted, inside the same blocking task. Canceling
+    // first would lose both jobs on a crash or persist failure in between. A
+    // crash between persist-success and cancel is safe by design: both jobs
+    // remain in the store, both retained-flagged fail closed in the driver,
+    // and fresh consent's destination-absent gate prevents double moves.
     iced::Task::perform(
         async move {
-            let persisted_job_id = job_id.clone();
+            let task_job_id = job_id.clone();
+            let task_supersedes = supersedes.clone();
             let result = tokio::task::spawn_blocking(move || {
-                app_runtime().persist_pending_job(
-                    &persisted_job_id,
+                let outcome = app_runtime().persist_pending_job(
+                    &task_job_id,
                     &description,
                     &persisted_items,
                     true,
                     true,
-                )
+                );
+                let persisted_ok = outcome.is_ok();
+                if let Err(error) = outcome {
+                    tracing::warn!(
+                        "failed to persist transfer job; it cannot resume after restart: {error}"
+                    );
+                }
+                if persisted_ok {
+                    if let Some(old) = task_supersedes.as_ref() {
+                        if *old != task_job_id {
+                            app_runtime().cancel_job(old);
+                        }
+                    }
+                }
+                (task_job_id, task_supersedes, persisted_ok)
             })
             .await;
-            if let Ok(Err(error)) | Err(error) = result.map_err(|error| error.to_string()) {
-                tracing::warn!(
-                    "failed to persist transfer job; it cannot resume after restart: {error}"
-                );
+            match result {
+                Ok(output) => output,
+                Err(error) => {
+                    tracing::warn!(
+                        "failed to persist transfer job; it cannot resume after restart: {error}"
+                    );
+                    (job_id, supersedes, false)
+                }
             }
-            job_id
         },
-        |job_id| Message::Job(JobMessage::Persisted(job_id)),
+        |(job_id, supersedes, persisted_ok)| {
+            Message::Job(JobMessage::RetainedReplacementPersisted {
+                job_id,
+                supersedes,
+                persisted_ok,
+            })
+        },
     )
 }
 

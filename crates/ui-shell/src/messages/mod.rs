@@ -138,6 +138,14 @@ pub enum JobMessage {
     ),
     /// The job was written to the job store and its transfers may start.
     Persisted(JobId),
+    /// A confirmed retained replacement finished its store write. The old
+    /// retained job is superseded only when `persisted_ok` is true, so a crash
+    /// or persist failure before the replacement is stored cannot lose both.
+    RetainedReplacementPersisted {
+        job_id: JobId,
+        supersedes: Option<JobId>,
+        persisted_ok: bool,
+    },
     Pause(JobId),
     Resume(JobId),
     Cancel(JobId),

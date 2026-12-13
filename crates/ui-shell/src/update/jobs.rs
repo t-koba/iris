@@ -160,21 +160,26 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
             return reset_move_scroll();
         }
         JobMessage::Persisted(job_id) => {
-            if let Some(pending) = &mut state.pending_operation {
-                if pending.job_id == job_id {
-                    pending.persisted = true;
-                    return process_pending_operation(state);
+            return apply_persisted_job(state, &job_id);
+        }
+        JobMessage::RetainedReplacementPersisted {
+            job_id,
+            supersedes,
+            persisted_ok,
+        } => {
+            // The durable cancel already ran in the confirm path's blocking
+            // persist task; only the UI-side remainder runs here, and only
+            // when the replacement is actually stored. A failed persist keeps
+            // the old job retryable and still starts the replacement's pending
+            // operation, exactly as a plain persist failure does.
+            if persisted_ok {
+                if let Some(old) = supersedes.as_ref() {
+                    if *old != job_id {
+                        supersede_retained_job(state, old);
+                    }
                 }
             }
-            // Canceled before it was stored: storing it recorded it as queued, so record the
-            // cancellation again or it would be offered for resuming after a restart.
-            if state
-                .jobs
-                .iter()
-                .any(|job| job.id == job_id && job.state == JobState::Canceled)
-            {
-                app_runtime().cancel_job(&job_id);
-            }
+            return apply_persisted_job(state, &job_id);
         }
         JobMessage::Pause(job_id) => {
             app_runtime().pause_job(&job_id);
@@ -269,6 +274,28 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
         }
     }
 
+    Task::none()
+}
+
+/// Marks a stored job's pending operation persisted and starts its transfers.
+/// A cancellation that landed before the store write is re-recorded, or the
+/// queued store entry would be offered for resuming after a restart.
+fn apply_persisted_job(state: &mut AppState, job_id: &JobId) -> Task<Message> {
+    if let Some(pending) = &mut state.pending_operation {
+        if pending.job_id == *job_id {
+            pending.persisted = true;
+            return process_pending_operation(state);
+        }
+    }
+    // Canceled before it was stored: storing it recorded it as queued, so record the
+    // cancellation again or it would be offered for resuming after a restart.
+    if state
+        .jobs
+        .iter()
+        .any(|job| job.id == *job_id && job.state == JobState::Canceled)
+    {
+        app_runtime().cancel_job(job_id);
+    }
     Task::none()
 }
 
@@ -419,14 +446,16 @@ fn notify_operation_busy(state: &mut AppState) {
     );
 }
 
-/// Supersedes a retained job once fresh consent confirms its replacement:
-/// dismiss its decisions, cancel the persisted job and mark the Jobs entry
-/// canceled so a restart cannot resurrect it as an ordinary transfer. Only
-/// the confirm path calls this; Retry itself never cancels.
+/// UI-side remainder of superseding a retained job once its replacement is
+/// durably stored: dismiss its decisions and mark the Jobs entry canceled so a
+/// restart cannot resurrect it as an ordinary transfer. The persisted-job
+/// cancellation itself runs earlier, inside the confirm path's blocking persist
+/// task strictly after the replacement is stored, so a crash before the store
+/// write cannot lose both jobs. Only the retained-replacement persist handler
+/// calls this; Retry itself never cancels.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn supersede_retained_job(state: &mut AppState, old_job_id: &JobId) {
     dismiss_job_decisions(state, old_job_id);
-    app_runtime().cancel_job(old_job_id);
     if let Some(job) = state.jobs.iter_mut().find(|job| job.id == *old_job_id) {
         job.state = JobState::Canceled;
         reset_job_speed(job);
@@ -1036,13 +1065,15 @@ fn retained_retry_in_session_busy_while_preparing_preserves_pending() {
 }
 
 #[test]
-fn supersede_retained_job_cancels_old_job_and_dismisses_decisions() {
+fn supersede_retained_job_marks_old_job_canceled_and_dismisses_decisions() {
     use crate::state::JobDisplayInfo;
     use iris_core_domain::types::progress::ProgressInfo;
     use iris_core_domain::types::transfer::JobState;
 
     let mut state = AppState::default();
     let job_id = JobId(9_800_500);
+    let mut speed_samples = std::collections::VecDeque::new();
+    speed_samples.push_back((std::time::Instant::now(), 1024));
     state.jobs.push(JobDisplayInfo {
         id: job_id.clone(),
         description: String::new(),
@@ -1053,8 +1084,8 @@ fn supersede_retained_job_cancels_old_job_and_dismisses_decisions() {
             files_completed: 0,
             files_total: Some(1),
         },
-        speed_samples: std::collections::VecDeque::new(),
-        speed_bps: None,
+        speed_samples,
+        speed_bps: Some(1.0),
     });
     state.add_notification(
         NotificationSeverity::Error,
@@ -1063,15 +1094,21 @@ fn supersede_retained_job_cancels_old_job_and_dismisses_decisions() {
         vec![NotificationAction::Retry(job_id.clone())],
     );
 
+    // UI-side remainder only: the durable cancellation runs in the confirm
+    // path's blocking persist task strictly after the replacement is stored,
+    // which unit tests cannot observe, so only the Jobs entry, its speed and
+    // the dismissed decisions are asserted here.
     supersede_retained_job(&mut state, &job_id);
 
-    assert_eq!(
-        state
-            .jobs
-            .iter()
-            .find(|job| job.id == job_id)
-            .map(|job| job.state.clone()),
-        Some(JobState::Canceled)
+    let entry = state
+        .jobs
+        .iter()
+        .find(|job| job.id == job_id)
+        .expect("superseded job entry");
+    assert_eq!(entry.state, JobState::Canceled);
+    assert!(
+        entry.speed_samples.is_empty() && entry.speed_bps.is_none(),
+        "the superseded entry stops reporting speed"
     );
     assert!(
         !state.notifications.iter().any(|notice| notice
@@ -1080,4 +1117,154 @@ fn supersede_retained_job_cancels_old_job_and_dismisses_decisions() {
             .any(|action| action.job_id() == Some(&job_id))),
         "the superseded decision is dismissed"
     );
+}
+
+#[test]
+fn retained_replacement_persisted_supersedes_only_after_successful_persist() {
+    use crate::state::{JobDisplayInfo, PendingFileItem, PendingFileOperation, PendingUndoAction};
+    use crate::test_support::local_entry;
+    use iris_core_domain::types::progress::ProgressInfo;
+    use iris_core_domain::types::transfer::JobState;
+
+    fn seed() -> (AppState, JobId, JobId) {
+        let mut state = AppState::default();
+        let old_id = JobId(9_800_600);
+        let new_id = JobId(9_800_601);
+        let item = PendingFileItem {
+            source: local_entry("/src/retained.txt", false).object_ref,
+            destination_path: "/dst/retained.txt".to_owned(),
+            installed_path: None,
+            undoable: true,
+        };
+        let mut pending = PendingFileOperation::new(
+            new_id.clone(),
+            vec![item],
+            true,
+            Some(PendingUndoAction::RecordTransfer),
+            1,
+        );
+        pending.retained_move = true;
+        state.pending_operation = Some(pending);
+        for (id, job_state) in [
+            (old_id.clone(), JobState::Failed),
+            (new_id.clone(), JobState::Running),
+        ] {
+            state.jobs.push(JobDisplayInfo {
+                id,
+                description: String::new(),
+                state: job_state,
+                progress: ProgressInfo {
+                    bytes_completed: 0,
+                    bytes_total: None,
+                    files_completed: 0,
+                    files_total: Some(1),
+                },
+                speed_samples: std::collections::VecDeque::new(),
+                speed_bps: None,
+            });
+        }
+        state.add_notification(
+            NotificationSeverity::Error,
+            "failed".to_string(),
+            "failed".to_string(),
+            vec![NotificationAction::Retry(old_id.clone())],
+        );
+        (state, new_id, old_id)
+    }
+
+    fn job_state_of(state: &AppState, job_id: &JobId) -> Option<JobState> {
+        state
+            .jobs
+            .iter()
+            .find(|job| job.id == *job_id)
+            .map(|job| job.state.clone())
+    }
+
+    fn has_decision_for(state: &AppState, job_id: &JobId) -> bool {
+        state.notifications.iter().any(|notice| {
+            notice
+                .actions
+                .iter()
+                .any(|action| action.job_id() == Some(job_id))
+        })
+    }
+
+    // Successful persist: the old job is superseded and the replacement's
+    // pending operation is processed exactly as the plain Persisted arm does.
+    let (mut state, new_id, old_id) = seed();
+    let _ = handle(
+        &mut state,
+        JobMessage::RetainedReplacementPersisted {
+            job_id: new_id.clone(),
+            supersedes: Some(old_id.clone()),
+            persisted_ok: true,
+        },
+    );
+    assert_eq!(job_state_of(&state, &old_id), Some(JobState::Canceled));
+    assert!(
+        !has_decision_for(&state, &old_id),
+        "the superseded decision is dismissed"
+    );
+    let pending = state
+        .pending_operation
+        .as_ref()
+        .expect("replacement pending operation");
+    assert!(pending.persisted, "the replacement is marked persisted");
+    assert!(
+        pending.conflict_check_pending,
+        "the replacement's pending operation is processed as the Persisted arm does"
+    );
+    app_runtime().cancel_job(&new_id);
+    app_runtime().cancel_job(&old_id);
+
+    // Failed persist: the old job stays retryable, while the replacement's
+    // pending operation is still processed as a plain persist failure does.
+    let (mut state, new_id, old_id) = seed();
+    let _ = handle(
+        &mut state,
+        JobMessage::RetainedReplacementPersisted {
+            job_id: new_id.clone(),
+            supersedes: Some(old_id.clone()),
+            persisted_ok: false,
+        },
+    );
+    assert_eq!(
+        job_state_of(&state, &old_id),
+        Some(JobState::Failed),
+        "a failed persist must not supersede the old job"
+    );
+    assert!(
+        has_decision_for(&state, &old_id),
+        "the old job stays retryable after a failed persist"
+    );
+    assert!(
+        state
+            .pending_operation
+            .as_ref()
+            .is_some_and(|pending| pending.persisted),
+        "the replacement still continues after a failed persist"
+    );
+    app_runtime().cancel_job(&new_id);
+    app_runtime().cancel_job(&old_id);
+
+    // No superseded job: only the replacement's pending operation is processed.
+    let (mut state, new_id, old_id) = seed();
+    let _ = handle(
+        &mut state,
+        JobMessage::RetainedReplacementPersisted {
+            job_id: new_id.clone(),
+            supersedes: None,
+            persisted_ok: true,
+        },
+    );
+    assert_eq!(job_state_of(&state, &old_id), Some(JobState::Failed));
+    assert!(
+        state
+            .pending_operation
+            .as_ref()
+            .is_some_and(|pending| pending.persisted),
+        "the replacement is marked persisted without a superseded job"
+    );
+    app_runtime().cancel_job(&new_id);
+    app_runtime().cancel_job(&old_id);
 }
