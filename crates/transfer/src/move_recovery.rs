@@ -1204,17 +1204,23 @@ pub(crate) mod retention {
             let id = pending.intent.recovery_id.clone();
             pending.retain().unwrap();
             let selected = store.move_recovery(&id).unwrap().unwrap();
+            let (_, retained) = selected.paths().unwrap();
             // A second row still referencing the same sibling pins it:
             // the first discard resolves its own row but leaves the folder.
+            // Its retained leaf differs (retained_path is unique) but lives
+            // in the same sibling directory.
             let peer = MoveRecovery {
                 recovery_id: format!("{id}-peer"),
+                retained_path: iris_platform_integration::staging::encode_path(
+                    &retained.parent().unwrap().join("peer.bin"),
+                ),
+                source: selected.source + 1,
                 ..selected.clone()
             };
             store.insert_move_recovery(&peer).unwrap();
             assert!(discard_selected(&store, &selected));
             assert!(store.move_recovery(&id).unwrap().is_none());
             assert!(store.move_recovery(&peer.recovery_id).unwrap().is_some());
-            let (_, retained) = selected.paths().unwrap();
             assert!(!retained.try_exists().unwrap());
             assert!(root.join(r"nested\saved").is_dir());
             store.remove_move_recovery(&peer, ()).unwrap();

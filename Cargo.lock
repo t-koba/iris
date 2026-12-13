@@ -3635,6 +3635,7 @@ dependencies = [
  "iris-backends",
  "iris-core-domain",
  "iris-jobstore",
+ "iris-platform-integration",
  "serde_json",
  "sha2",
  "tempfile",
