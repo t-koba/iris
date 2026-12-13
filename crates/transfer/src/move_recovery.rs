@@ -142,7 +142,11 @@ pub(crate) mod retention {
         let proof = hold(selected, &original, selected.original_parent).ok_or(Refused::Pin)?;
         store
             .remove_move_recovery(selected, proof)
-            .map_err(|_| Refused::Journal)
+            .map_err(|_| Refused::Journal)?;
+        // Finished ownership: after Restore the sibling is empty, so remove
+        // it when nothing else references it. Best-effort only.
+        cleanup_empty_sibling(store, selected);
+        Ok(())
     }
 
     /// Blocking, explicit restore only. Neither success nor refusal resolves
@@ -195,13 +199,69 @@ pub(crate) mod retention {
                 }
                 store
                     .remove_move_recovery(selected, proof)
-                    .map_err(|_| Refused::Journal)
+                    .map_err(|_| Refused::Journal)?;
+                // Finished ownership: the retained leaf is gone, so remove
+                // the now-empty sibling when nothing else references it.
+                // Best-effort only; resolution already succeeded.
+                cleanup_empty_sibling(store, selected);
+                Ok(())
             }
-            Ok(RecoveryDiscard::Absent) => store
-                .remove_move_recovery(selected, ())
-                .map_err(|_| Refused::Journal),
+            Ok(RecoveryDiscard::Absent) => {
+                store
+                    .remove_move_recovery(selected, ())
+                    .map_err(|_| Refused::Journal)?;
+                cleanup_empty_sibling(store, selected);
+                Ok(())
+            }
             Err(_) => Err(Refused::Pin),
         }
+    }
+
+    /// Best-effort removal of the now-empty Iris-created recovery sibling
+    /// after its journal row is gone. Call only after successful row
+    /// removal; never fails resolution. Any doubt preserves the sibling
+    /// untouched: another row still referencing it (or a failed lookup,
+    /// which counts as referenced), an unparseable or relocated ancestry,
+    /// a replaced parent or sibling identity, a non-empty directory, or
+    /// any I/O error. The sibling is opened by identity from the live
+    /// retained parent handle and deleted by handle only.
+    fn cleanup_empty_sibling(store: &JobStore, selected: &MoveRecovery) {
+        use iris_backends::localfs::move_pin::windows::{pin_directory, stable_id_string};
+        match store.move_recovery_referenced(selected.volume, selected.recovery_parent) {
+            Err(_) | Ok(true) => return,
+            Ok(false) => {}
+        }
+        let (original, retained) = match selected.paths() {
+            Ok(paths) => paths,
+            Err(_) => return,
+        };
+        if validate_recovery_locations(&original, &retained, &selected.recovery_id).is_err() {
+            return;
+        }
+        let sibling = match retained.parent() {
+            Some(sibling) => sibling,
+            None => return,
+        };
+        let leaf = match sibling.file_name() {
+            Some(leaf) => leaf,
+            None => return,
+        };
+        let sibling_parent = match sibling.parent() {
+            Some(parent) => parent,
+            None => return,
+        };
+        let parent = match pin_directory(sibling_parent) {
+            Ok(parent) => parent,
+            Err(_) => return,
+        };
+        // The sibling's parent must still be the recorded original parent;
+        // a replaced ancestry is preserved, never adopted.
+        match stable_id_string(&parent) {
+            Ok(live) if live == windows_file_id(selected.volume, selected.original_parent).0 => {}
+            _ => return,
+        }
+        let expected = windows_file_id(selected.volume, selected.recovery_parent);
+        let _ = RecoverySibling::discard_if_empty(&parent, Path::new(leaf), &expected);
     }
 
     // No clone, external release or cleanup: dropping at any point closes
@@ -1084,7 +1144,9 @@ pub(crate) mod retention {
             assert!(discard_selected(&store, &selected));
             assert!(!retained.try_exists().unwrap());
             assert_eq!(fs::read(&destination).unwrap(), b"original");
-            assert!(root.join(r"nested\saved").is_dir());
+            // Finished ownership: the resolved row takes its now-empty
+            // sibling with it.
+            assert!(!root.join(r"nested\saved").try_exists().unwrap());
             assert!(store.move_recovery(&id).unwrap().is_none());
         }
 
@@ -1106,8 +1168,56 @@ pub(crate) mod retention {
             assert!(discard_selected(&store, &selected));
             assert!(!retained.try_exists().unwrap());
             assert_eq!(fs::read(&destination).unwrap(), b"original");
-            assert!(root.join(r"nested\saved").is_dir());
+            assert!(!root.join(r"nested\saved").try_exists().unwrap());
             assert!(store.move_recovery(&id).unwrap().is_none());
+        }
+
+        #[tokio::test]
+        async fn localfs_pinned_move_discard_preserves_nonempty_sibling() {
+            let (temp, saved) = setup().await;
+            let root = temp.path();
+            let db = root.join("jobs.sqlite");
+            let store = Arc::new(JobStore::open(&db).unwrap());
+            let pending = pin(&store, root, &saved).await;
+            let id = pending.intent.recovery_id.clone();
+            pending.retain().unwrap();
+            let selected = store.move_recovery(&id).unwrap().unwrap();
+            let (_, retained) = selected.paths().unwrap();
+            let sibling = retained.parent().unwrap().to_owned();
+            fs::write(sibling.join("extra"), b"unrelated").unwrap();
+            assert!(discard_selected(&store, &selected));
+            // The row and the retained leaf are gone, but a sibling that
+            // still contains files is left for the user.
+            assert!(!retained.try_exists().unwrap());
+            assert!(store.move_recovery(&id).unwrap().is_none());
+            assert_eq!(fs::read(sibling.join("extra")).unwrap(), b"unrelated");
+            assert!(sibling.is_dir());
+        }
+
+        #[tokio::test]
+        async fn localfs_pinned_move_discard_preserves_sibling_with_second_row() {
+            let (temp, saved) = setup().await;
+            let root = temp.path();
+            let db = root.join("jobs.sqlite");
+            let store = Arc::new(JobStore::open(&db).unwrap());
+            let pending = pin(&store, root, &saved).await;
+            let id = pending.intent.recovery_id.clone();
+            pending.retain().unwrap();
+            let selected = store.move_recovery(&id).unwrap().unwrap();
+            // A second row still referencing the same sibling pins it:
+            // the first discard resolves its own row but leaves the folder.
+            let peer = MoveRecovery {
+                recovery_id: format!("{id}-peer"),
+                ..selected.clone()
+            };
+            store.insert_move_recovery(&peer).unwrap();
+            assert!(discard_selected(&store, &selected));
+            assert!(store.move_recovery(&id).unwrap().is_none());
+            assert!(store.move_recovery(&peer.recovery_id).unwrap().is_some());
+            let (_, retained) = selected.paths().unwrap();
+            assert!(!retained.try_exists().unwrap());
+            assert!(root.join(r"nested\saved").is_dir());
+            store.remove_move_recovery(&peer, ()).unwrap();
         }
 
         #[tokio::test]

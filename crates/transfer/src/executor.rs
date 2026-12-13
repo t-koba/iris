@@ -3953,6 +3953,54 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[tokio::test]
+    async fn retained_proposal_discard_lifecycle_removes_empty_sibling_after_restart() {
+        let (source_root, dest_root, source, unpinned, held, store, payload) =
+            proposal_parts(None).await;
+        let proposal = RetainedMoveProposal::propose(source, &unpinned, store.clone(), held)
+            .await
+            .unwrap();
+        let (_, _, sibling) = proposal.review();
+        let sibling = sibling.to_owned();
+        assert!(!sibling.try_exists().unwrap());
+        let control = TransferControl::new();
+        let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+        // The real lifecycle: confirm performs the Move, installing the
+        // destination and journaling one row for it.
+        let result = proposal.confirm(&control, &tx).await.unwrap();
+        assert!(result.removed_pinned_source);
+        let rows = store.move_recoveries(None, 2).unwrap();
+        let [intent] = rows.as_slice() else {
+            panic!("expected one durable intent");
+        };
+        let intent = intent.clone();
+        drop(store);
+        // Simulated restart: the Jobs check route verifies the retained copy.
+        let db = source_root.path().join("jobs.sqlite");
+        let store = JobStore::open(&db).unwrap();
+        let selected = store.move_recovery(&intent.recovery_id).unwrap().unwrap();
+        assert_eq!(
+            crate::move_recovery::check_selected(&store, &selected),
+            Some(crate::move_recovery::VerifiedLocation::Retained)
+        );
+        // The same confirmed-discard call the Jobs bridge makes.
+        assert!(crate::move_recovery::discard_selected(&store, &selected));
+        drop(store);
+        let store = JobStore::open(&db).unwrap();
+        assert!(store.move_recovery(&intent.recovery_id).unwrap().is_none());
+        let (_, retained) = intent.paths().unwrap();
+        assert!(!retained.try_exists().unwrap());
+        // Finished ownership: the resolved row takes its now-empty sibling.
+        assert!(!sibling.try_exists().unwrap());
+        assert_eq!(
+            fs::read(dest_root.path().join("parent/moved.bin"))
+                .await
+                .unwrap(),
+            payload
+        );
+    }
+
+    #[cfg(windows)]
     #[derive(Clone, Copy, PartialEq)]
     enum RetentionCase {
         InvalidDirectory,
@@ -4181,10 +4229,9 @@ mod tests {
         }
         assert!(store.move_recoveries(None, 1).unwrap().is_empty());
         if case == Restore {
-            assert!(std::fs::read_dir(source_root.path().join("saved"))
-                .unwrap()
-                .next()
-                .is_none());
+            // Restore followed by Clear resolves the record, so the
+            // now-empty sibling is removed with it.
+            assert!(!source_root.path().join("saved").try_exists().unwrap());
         } else if matches!(case, InvalidDirectory | MovedDirectory) {
             // Reservation preparation refused before the attempt started, so
             // no cleanup ran; the provisioned sibling is preserved untouched.
