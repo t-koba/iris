@@ -344,6 +344,7 @@ fn retry_retained_fresh_consent(
     state: &mut AppState,
     items: Vec<crate::state::PendingFileItem>,
     undo_action: Option<PendingUndoAction>,
+    supersedes: Option<JobId>,
 ) -> Task<Message> {
     if items.is_empty() {
         state.add_notification(
@@ -360,7 +361,7 @@ fn retry_retained_fresh_consent(
     #[cfg(windows)]
     {
         if let Some(task) =
-            super::file_ops::try_start_retained_move(state, &items, true, &undo_action)
+            super::file_ops::try_start_retained_move(state, &items, true, &undo_action, supersedes)
         {
             return task;
         }
@@ -368,6 +369,7 @@ fn retry_retained_fresh_consent(
     #[cfg(not(windows))]
     {
         let _ = undo_action;
+        let _ = supersedes;
     }
     state.add_notification(
         NotificationSeverity::Error,
@@ -381,9 +383,65 @@ fn retry_retained_fresh_consent(
     Task::none()
 }
 
-/// Retained Retry for a failed job from this session: abandon the old persisted
-/// job (so a restart cannot resurrect it as ordinary) and ask for fresh consent.
+/// A retained Retry must not disturb the retryable old job when the fresh
+/// prompt cannot start: another operation owns the lifecycle (a different
+/// pending job), a retained prompt is already preparing, or a retained dialog
+/// is already open.
+fn retained_retry_busy(state: &AppState, job_id: &JobId) -> bool {
+    if state
+        .pending_operation
+        .as_ref()
+        .is_some_and(|pending| pending.job_id != *job_id)
+    {
+        return true;
+    }
+    // Mirrors the retained guard in
+    // `update/file_ops/pending_ops.rs::start_pending_file_operation_with_undo_action`:
+    // one retained prompt owns the next job identity until it resolves.
+    #[cfg(windows)]
+    if state.retained_move_preparing.is_some()
+        || matches!(
+            &state.active_dialog,
+            Some(crate::state::DialogState::RetainedMoveConfirm { .. })
+        )
+    {
+        return true;
+    }
+    false
+}
+
+fn notify_operation_busy(state: &mut AppState) {
+    state.add_notification(
+        NotificationSeverity::Warning,
+        tr("notification-operation-busy-title"),
+        tr("notification-operation-busy-message"),
+        vec![],
+    );
+}
+
+/// Supersedes a retained job once fresh consent confirms its replacement:
+/// dismiss its decisions, cancel the persisted job and mark the Jobs entry
+/// canceled so a restart cannot resurrect it as an ordinary transfer. Only
+/// the confirm path calls this; Retry itself never cancels.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn supersede_retained_job(state: &mut AppState, old_job_id: &JobId) {
+    dismiss_job_decisions(state, old_job_id);
+    app_runtime().cancel_job(old_job_id);
+    if let Some(job) = state.jobs.iter_mut().find(|job| job.id == *old_job_id) {
+        job.state = JobState::Canceled;
+        reset_job_speed(job);
+    }
+}
+
+/// Retained Retry for a failed job from this session: ask for fresh consent
+/// for the failed items. The old job stays retryable until consent confirms
+/// and supersedes it; only the live pending operation is cleared so the new
+/// prompt can start.
 fn retry_retained_in_session(state: &mut AppState, job_id: &JobId) -> Task<Message> {
+    if retained_retry_busy(state, job_id) {
+        notify_operation_busy(state);
+        return Task::none();
+    }
     let (items, undo_action) = match state
         .pending_operation
         .as_ref()
@@ -400,12 +458,6 @@ fn retry_retained_in_session(state: &mut AppState, job_id: &JobId) -> Task<Messa
         }
         None => return Task::none(),
     };
-    dismiss_job_decisions(state, job_id);
-    app_runtime().cancel_job(job_id);
-    if let Some(job) = state.jobs.iter_mut().find(|job| job.id == *job_id) {
-        job.state = JobState::Canceled;
-        reset_job_speed(job);
-    }
     if state
         .pending_operation
         .as_ref()
@@ -414,11 +466,12 @@ fn retry_retained_in_session(state: &mut AppState, job_id: &JobId) -> Task<Messa
         state.pending_operation = None;
         state.active_dialog = None;
     }
-    retry_retained_fresh_consent(state, items, undo_action)
+    retry_retained_fresh_consent(state, items, undo_action, Some(job_id.clone()))
 }
 
-/// Retained Retry for a job from an earlier session: abandon the old persisted
-/// job and ask for fresh consent for the remaining items.
+/// Retained Retry for a job from an earlier session: ask for fresh consent
+/// for the remaining items. The old persisted job stays retryable until
+/// consent confirms and supersedes it.
 fn retry_retained_restored(
     state: &mut AppState,
     job_id: &JobId,
@@ -426,6 +479,10 @@ fn retry_retained_restored(
     current_index: usize,
     skipped: std::collections::BTreeSet<usize>,
 ) -> Task<Message> {
+    if retained_retry_busy(state, job_id) {
+        notify_operation_busy(state);
+        return Task::none();
+    }
     let remaining = items
         .into_iter()
         .enumerate()
@@ -433,15 +490,9 @@ fn retry_retained_restored(
         .map(|(_, item)| item)
         .collect::<Vec<_>>();
     let undo_action = Some(PendingUndoAction::RecordTransfer);
-    dismiss_job_decisions(state, job_id);
-    app_runtime().cancel_job(job_id);
-    if let Some(job) = state.jobs.iter_mut().find(|job| job.id == *job_id) {
-        job.state = JobState::Canceled;
-        reset_job_speed(job);
-    }
     // Earlier-session Retry never owns the live pending operation; a different
     // job may be running, and the fresh prompt refuses to start over it.
-    retry_retained_fresh_consent(state, remaining, undo_action)
+    retry_retained_fresh_consent(state, remaining, undo_action, Some(job_id.clone()))
 }
 
 #[test]
@@ -711,13 +762,15 @@ fn retained_retry_in_session_clears_pending_and_notifies_unavailable() {
         state.pending_operation.is_none(),
         "retained Retry must not start an ordinary transfer"
     );
+    // Deferred supersede: Retry clears the live operation for the fresh prompt
+    // but never cancels the old job; it stays Failed and retryable.
     assert_eq!(
         state
             .jobs
             .iter()
             .find(|job| job.id == job_id)
             .map(|job| job.state.clone()),
-        Some(JobState::Canceled)
+        Some(JobState::Failed)
     );
 
     assert!(
@@ -728,11 +781,11 @@ fn retained_retry_in_session_clears_pending_and_notifies_unavailable() {
         "retained Retry without a live proposal notifies instead of writing"
     );
     assert!(
-        !state.notifications.iter().any(|notice| notice
+        state.notifications.iter().any(|notice| notice
             .actions
             .iter()
             .any(|action| action.job_id() == Some(&job_id))),
-        "the Retry decision is dismissed"
+        "the Retry decision stays until fresh consent confirms"
     );
 }
 
@@ -786,13 +839,15 @@ fn retained_retry_restored_routes_to_unavailable_on_linux() {
         state.pending_operation.is_none(),
         "retained restored Retry must not resume the ordinary transfer path"
     );
+    // Deferred supersede: the old job is not canceled at Retry time; it stays
+    // Failed and retryable (cancel_job is runtime-side and unobservable here).
     assert_eq!(
         state
             .jobs
             .iter()
             .find(|job| job.id == job_id)
             .map(|job| job.state.clone()),
-        Some(JobState::Canceled)
+        Some(JobState::Failed)
     );
 
     assert!(
@@ -802,6 +857,227 @@ fn retained_retry_restored_routes_to_unavailable_on_linux() {
             .any(|notice| notice.title == tr("retained-move-unavailable-title")),
         "Linux retained Retry notifies unavailable without writes"
     );
-    // Cleanup the seeded persisted job so other tests observe a canceled job only.
+    // Cleanup the seeded persisted job; Retry left it untouched.
     app_runtime().cancel_job(&job_id);
+}
+
+#[test]
+fn retained_retry_restored_busy_with_running_operation_preserves_job() {
+    use crate::state::{JobDisplayInfo, PendingFileItem};
+    use iris_core_domain::types::progress::ProgressInfo;
+    use iris_core_domain::types::transfer::JobState;
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.txt");
+    let destination = temp.path().join("destination.txt");
+    std::fs::write(&source, b"retained payload").unwrap();
+    let job_id = JobId(9_800_300);
+    let running_id = JobId(9_800_301);
+    let item = PendingFileItem {
+        source: crate::test_support::local_entry(source.to_str().unwrap(), false).object_ref,
+        destination_path: destination.to_str().unwrap().to_owned(),
+        installed_path: None,
+        undoable: true,
+    };
+    // Seed the earlier-session persisted job as retained.
+    app_runtime()
+        .persist_pending_job(
+            &job_id,
+            "retained move",
+            std::slice::from_ref(&item),
+            true,
+            true,
+        )
+        .unwrap();
+
+    let mut state = AppState::default();
+    // Another operation owns the lifecycle.
+    let mut running = crate::state::PendingFileOperation::new(
+        running_id.clone(),
+        vec![item],
+        false,
+        Some(crate::state::PendingUndoAction::RecordTransfer),
+        1,
+    );
+    running.persisted = true;
+    state.pending_operation = Some(running);
+    state.jobs.push(JobDisplayInfo {
+        id: job_id.clone(),
+        description: String::new(),
+        state: JobState::Failed,
+        progress: ProgressInfo {
+            bytes_completed: 0,
+            bytes_total: None,
+            files_completed: 0,
+            files_total: Some(1),
+        },
+        speed_samples: std::collections::VecDeque::new(),
+        speed_bps: None,
+    });
+    state.add_notification(
+        NotificationSeverity::Error,
+        "failed".to_string(),
+        "failed".to_string(),
+        vec![NotificationAction::Retry(job_id.clone())],
+    );
+
+    let _ = handle(&mut state, JobMessage::Retry(job_id.clone()));
+
+    assert!(
+        state
+            .notifications
+            .iter()
+            .any(|notice| notice.title == tr("notification-operation-busy-title")),
+        "busy retained Retry warns instead of starting consent"
+    );
+    assert!(
+        !state
+            .notifications
+            .iter()
+            .any(|notice| notice.title == tr("retained-move-unavailable-title")),
+        "busy Retry returns before fresh consent"
+    );
+    // Everything untouched: the running operation, the old job state and its
+    // Retry decision.
+    assert!(
+        state
+            .pending_operation
+            .as_ref()
+            .is_some_and(|pending| pending.job_id == running_id),
+        "the running operation is preserved"
+    );
+    assert_eq!(
+        state
+            .jobs
+            .iter()
+            .find(|job| job.id == job_id)
+            .map(|job| job.state.clone()),
+        Some(JobState::Failed)
+    );
+    assert!(
+        state.notifications.iter().any(|notice| notice
+            .actions
+            .iter()
+            .any(|action| action.job_id() == Some(&job_id))),
+        "the Retry decision is preserved while busy"
+    );
+    // Cleanup the seeded persisted job; Retry left it untouched.
+    app_runtime().cancel_job(&job_id);
+}
+
+#[cfg(windows)]
+#[test]
+fn retained_retry_in_session_busy_while_preparing_preserves_pending() {
+    use crate::state::{JobDisplayInfo, PendingFileItem, PendingFileOperation, PendingUndoAction};
+    use crate::test_support::local_entry;
+    use iris_core_domain::types::progress::ProgressInfo;
+    use iris_core_domain::types::transfer::JobState;
+
+    let mut state = AppState::default();
+    let job_id = JobId(9_800_400);
+    let item = PendingFileItem {
+        source: local_entry("/src/retained.txt", false).object_ref,
+        destination_path: "/dst/retained.txt".to_owned(),
+        installed_path: None,
+        undoable: true,
+    };
+    let mut pending = PendingFileOperation::new(
+        job_id.clone(),
+        vec![item],
+        true,
+        Some(PendingUndoAction::RecordTransfer),
+        1,
+    );
+    pending.retained_move = true;
+    pending.persisted = true;
+    pending.failed = vec![0];
+    state.pending_operation = Some(pending);
+    state.jobs.push(JobDisplayInfo {
+        id: job_id.clone(),
+        description: String::new(),
+        state: JobState::Failed,
+        progress: ProgressInfo {
+            bytes_completed: 0,
+            bytes_total: None,
+            files_completed: 0,
+            files_total: Some(1),
+        },
+        speed_samples: std::collections::VecDeque::new(),
+        speed_bps: None,
+    });
+    // A retained prompt is already preparing: the fresh prompt cannot start.
+    state.retained_move_preparing = Some(JobId(9_800_401));
+
+    let _ = handle(&mut state, JobMessage::Retry(job_id.clone()));
+
+    assert!(
+        state
+            .notifications
+            .iter()
+            .any(|notice| notice.title == tr("notification-operation-busy-title")),
+        "busy retained Retry warns instead of clearing the operation"
+    );
+    assert!(
+        state
+            .pending_operation
+            .as_ref()
+            .is_some_and(|pending| pending.job_id == job_id),
+        "the live operation is preserved while busy"
+    );
+    assert_eq!(
+        state
+            .jobs
+            .iter()
+            .find(|job| job.id == job_id)
+            .map(|job| job.state.clone()),
+        Some(JobState::Failed)
+    );
+    state.retained_move_preparing = None;
+}
+
+#[test]
+fn supersede_retained_job_cancels_old_job_and_dismisses_decisions() {
+    use crate::state::JobDisplayInfo;
+    use iris_core_domain::types::progress::ProgressInfo;
+    use iris_core_domain::types::transfer::JobState;
+
+    let mut state = AppState::default();
+    let job_id = JobId(9_800_500);
+    state.jobs.push(JobDisplayInfo {
+        id: job_id.clone(),
+        description: String::new(),
+        state: JobState::Failed,
+        progress: ProgressInfo {
+            bytes_completed: 0,
+            bytes_total: None,
+            files_completed: 0,
+            files_total: Some(1),
+        },
+        speed_samples: std::collections::VecDeque::new(),
+        speed_bps: None,
+    });
+    state.add_notification(
+        NotificationSeverity::Error,
+        "failed".to_string(),
+        "failed".to_string(),
+        vec![NotificationAction::Retry(job_id.clone())],
+    );
+
+    supersede_retained_job(&mut state, &job_id);
+
+    assert_eq!(
+        state
+            .jobs
+            .iter()
+            .find(|job| job.id == job_id)
+            .map(|job| job.state.clone()),
+        Some(JobState::Canceled)
+    );
+    assert!(
+        !state.notifications.iter().any(|notice| notice
+            .actions
+            .iter()
+            .any(|action| action.job_id() == Some(&job_id))),
+        "the superseded decision is dismissed"
+    );
 }

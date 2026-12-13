@@ -49,7 +49,7 @@ pub fn start_pending_file_operation_with_undo_action(
         return Task::none();
     }
     #[cfg(windows)]
-    if let Some(task) = try_start_retained_move(state, &items, is_move, &undo_action) {
+    if let Some(task) = try_start_retained_move(state, &items, is_move, &undo_action, None) {
         return task;
     }
     start_pending_file_operation_normal(state, items, is_move, undo_action)
@@ -662,6 +662,7 @@ pub(crate) fn try_start_retained_move(
     items: &[PendingFileItem],
     is_move: bool,
     undo_action: &Option<PendingUndoAction>,
+    supersedes: Option<JobId>,
 ) -> Option<Task<Message>> {
     // Resume, replay and ordinary Undo never use a fresh RecordTransfer Move.
     if !matches!(undo_action, Some(PendingUndoAction::RecordTransfer)) {
@@ -687,11 +688,12 @@ pub(crate) fn try_start_retained_move(
     state.retained_move_preparing = Some(job_id.clone());
     Some(Task::perform(
         crate::runtime::prepare_retained_proposal(job_id.clone(), item.clone()),
-        |(job_id, item, result)| {
+        move |(job_id, item, result)| {
             Message::RetainedMoveReady(
                 job_id,
                 item,
                 result.map(|review| (review.source, review.destination, review.recovery)),
+                supersedes.clone(),
             )
         },
     ))

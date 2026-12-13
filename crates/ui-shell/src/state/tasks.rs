@@ -87,6 +87,9 @@ pub enum DialogState {
         destination: String,
         recovery: String,
         item: PendingFileItem,
+        /// Earlier retained job this prompt replaces. The old job stays
+        /// retryable until consent confirms; confirming supersedes it.
+        supersedes: Option<JobId>,
     },
 }
 

@@ -1241,8 +1241,8 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             }
         }
         #[cfg(windows)]
-        Message::RetainedMoveReady(job_id, item, result) => {
-            return handle_retained_move_ready(state, job_id, item, result);
+        Message::RetainedMoveReady(job_id, item, result, supersedes) => {
+            return handle_retained_move_ready(state, job_id, item, result, supersedes);
         }
         #[cfg(windows)]
         Message::ConfirmRetainedMove(job_id) => {
@@ -1260,6 +1260,7 @@ fn handle_retained_move_ready(
     job_id: iris_core_domain::types::transfer::JobId,
     item: crate::state::PendingFileItem,
     result: Result<(String, String, String), String>,
+    supersedes: Option<iris_core_domain::types::transfer::JobId>,
 ) -> iced::Task<crate::messages::Message> {
     use crate::state::DialogState;
 
@@ -1289,6 +1290,7 @@ fn handle_retained_move_ready(
                 destination,
                 recovery,
                 item,
+                supersedes,
             });
             iced::Task::none()
         }
@@ -1320,12 +1322,13 @@ fn handle_retained_move_confirm(
     use iris_core_domain::types::options::ConflictResolution;
     use iris_core_domain::types::transfer::JobState;
 
-    let item = match &state.active_dialog {
+    let (item, supersedes) = match &state.active_dialog {
         Some(DialogState::RetainedMoveConfirm {
             job_id: dialog_job,
             item,
+            supersedes,
             ..
-        }) if dialog_job == &job_id => item.clone(),
+        }) if dialog_job == &job_id => (item.clone(), supersedes.clone()),
         _ => return iced::Task::none(),
     };
     if state.pending_operation.is_some() {
@@ -1341,6 +1344,13 @@ fn handle_retained_move_confirm(
         return iced::Task::none();
     }
     state.active_dialog = None;
+    // Fresh consent confirmed: the replacement owns the lifecycle now, so the
+    // superseded retained job can no longer be resumed as an ordinary transfer.
+    if let Some(old) = supersedes {
+        if old != job_id {
+            super::jobs::supersede_retained_job(state, &old);
+        }
+    }
     let description = crate::i18n::tr_with("file-operation-move-items", &[("count", 1.into())]);
     state.jobs.push(JobDisplayInfo {
         id: job_id.clone(),
