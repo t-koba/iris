@@ -186,10 +186,10 @@ fn open_source_nonblocking(source: &Path) -> Option<std::fs::File> {
 /// [`shared_thumbnail_path_in`]).
 ///
 /// No-hydration policy: on Windows, online-only Cloud Files placeholders
-/// (recall attributes without pinned) miss without opening the source, so
-/// browse-time lookup never hydrates (downloads) them. Explicit opens still
-/// hydrate through the backend adapter read path; this lookup only skips
-/// background thumbnail reuse.
+/// (recall-on-data-access set; pinned intent does not clear it) miss without
+/// opening the source, so browse-time lookup never hydrates (downloads)
+/// them. Explicit opens still hydrate through the backend adapter read
+/// path; this lookup only skips background thumbnail reuse.
 pub(crate) fn load_verified_in(base: &Path, source: &Path, max_dimension: u32) -> Option<Vec<u8>> {
     // Windows Cloud Files: opening a recall-on-open placeholder hydrates it,
     // so classify from stat-only attributes first and miss before any open.

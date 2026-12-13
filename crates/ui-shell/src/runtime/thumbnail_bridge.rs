@@ -47,21 +47,30 @@ impl ThumbnailGenerationError {
 /// Recall-on-data-access: placeholder content is not fully local; a data
 /// read would hydrate (download) the file.
 const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
-/// Recall-on-open: placeholder that hydrates when opened for reading.
-const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
-/// Pinned: the user pinned the file to stay available locally, so opening
-/// it carries no hydration risk.
+/// Pinned: user intent to keep the file available locally. It is NOT proof
+/// hydration completed (a newly pinned file may still be downloading), so it
+/// never clears the recall-on-data-access signal below. Test-only: the
+/// classifier deliberately does not consult this bit.
+#[cfg(test)]
 const FILE_ATTRIBUTE_PINNED: u32 = 0x0008_0000;
 
 /// Whether Win32 `file_attributes` describe an online-only Cloud Files
 /// placeholder (OneDrive-like sync root) whose thumbnailing would hydrate.
 ///
 /// Pure classifier over fabricated bits so it compiles and is tested on all
-/// platforms: true when a recall bit is set and pinned is clear.
+/// platforms: true exactly when recall-on-data-access is set. Two deliberate
+/// exclusions, per the file-attribute constants documentation:
+/// - Recall-on-open (0x0004_0000) only appears in directory-enumeration
+///   information classes; outside them the same bit aliases
+///   FILE_ATTRIBUTE_EA, so a stat-based check can neither see recall-on-open
+///   placeholders nor distinguish them from extended-attribute files. It is
+///   therefore not part of this mask. Recall-on-data-access is the default
+///   mode for mainstream sync providers and is stat-visible.
+/// - Pinned (0x0008_0000) is user intent to keep the file local, not proof
+///   hydration finished, so it does not clear a recall signal.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn cloud_placeholder_hydration_risk(file_attributes: u32) -> bool {
-    file_attributes & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN) != 0
-        && file_attributes & FILE_ATTRIBUTE_PINNED == 0
+    file_attributes & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0
 }
 
 /// Whether `path` is an online-only Cloud Files placeholder (Windows only).
@@ -1218,20 +1227,14 @@ mod tests {
         assert!(cloud_placeholder_hydration_risk(
             FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
         ));
-        // Recall-on-open alone is a hydration risk.
+        // 0x0004_0000 is recall-on-open ONLY in directory-enumeration
+        // classes; in stat attributes the same bit is FILE_ATTRIBUTE_EA, so
+        // it must not classify as a placeholder here.
+        assert!(!cloud_placeholder_hydration_risk(0x0004_0000));
+        // Pinned is intent, not proof hydration finished: a pinned file
+        // still carrying recall-on-data-access can still hydrate on read.
         assert!(cloud_placeholder_hydration_risk(
-            FILE_ATTRIBUTE_RECALL_ON_OPEN
-        ));
-        // Either recall bit without pin is still a risk.
-        assert!(cloud_placeholder_hydration_risk(
-            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN
-        ));
-        // Pinned (fully local) files never hydrate, even with recall bits.
-        assert!(!cloud_placeholder_hydration_risk(
             FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_PINNED
-        ));
-        assert!(!cloud_placeholder_hydration_risk(
-            FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_PINNED
         ));
         // Pinned alone is not a risk.
         assert!(!cloud_placeholder_hydration_risk(FILE_ATTRIBUTE_PINNED));
