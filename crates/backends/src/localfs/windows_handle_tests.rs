@@ -2683,7 +2683,7 @@ fn recovery_discard_seam_race_is_an_error_not_absent() {
     // core must fail closed instead.
     assert!(
         matches!(result, Err(_)),
-        "seam race must be an error, never Absent: {result:?}"
+        "seam race must be an error, never Absent or Discarded"
     );
     // The seam ran: the sibling directory moved with its child intact.
     assert!(!seam_sibling.try_exists().unwrap());
