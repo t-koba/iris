@@ -1166,9 +1166,9 @@ pub mod windows {
     /// Outcome of an identity-bound discard of a retained Move original.
     /// `Discarded` carries the marked proof: it doubles as the journal guard
     /// during row removal, and the file disappears when the proof handles
-    /// close. `Absent` means the leaf is missing under a parent chain that
-    /// was verified immediately before, with the parent identity re-verified
-    /// inside the capture; it never covers a missing or replaced parent.
+    /// close. `Absent` means the leaf open reported I/O `NotFound` after the
+    /// parent chain was verified in the same walk; it never covers a missing
+    /// or replaced parent, whose walk failure is always an error.
     pub enum RecoveryDiscard {
         Discarded(RecoveryFileProof),
         Absent,
@@ -1176,12 +1176,12 @@ pub mod windows {
 
     /// Delete the retained original by identity without touching the
     /// destination. The leaf spelling is validated exactly like
-    /// [`hold_recovery_file`]. The parent chain (including its identity) is
-    /// verified first with every error propagated unchanged, so a missing or
-    /// replaced parent is always an error and never `Absent`; only a leaf
-    /// that is missing under that just-verified parent — observed as an
-    /// I/O `NotFound` from the capture's leaf open, with the parent identity
-    /// re-verified inside the capture — reports `Absent`. A substituted file
+    /// [`hold_recovery_file`]. The parent chain (including its identity) and
+    /// the leaf open share a single walk via the staged capture core: `Absent`
+    /// means the leaf open itself reported I/O `NotFound` after the parent
+    /// chain was verified in that same walk. Any parent-walk failure —
+    /// including a parent or ancestor removed between two walks in the old
+    /// two-phase shape — is an error and never `Absent`. A substituted file
     /// at the same leaf stays an error and is never reported as absent.
     pub fn discard_recovery_file(
         parent: &Path,
@@ -1189,30 +1189,36 @@ pub mod windows {
         parent_id: &StableId,
         file_id: &StableId,
     ) -> Result<RecoveryDiscard, BackendError> {
+        discard_recovery_file_with_seam(parent, leaf, parent_id, file_id, None)
+    }
+
+    /// Test seam over [`discard_recovery_file`]. `seam`, when present, runs
+    /// synchronously after ancestors + root are retained but before any
+    /// descendant opens, while ancestor share reservations are held.
+    /// Production uses `None`.
+    pub(crate) fn discard_recovery_file_with_seam(
+        parent: &Path,
+        leaf: &Path,
+        parent_id: &StableId,
+        file_id: &StableId,
+        seam: Option<&dyn Fn()>,
+    ) -> Result<RecoveryDiscard, BackendError> {
         // Validate the original spelling before Path components normalize it.
         if leaf.to_str().is_none() {
             return Err(map_pin_error(io::Error::other("invalid recovery leaf")));
         }
         crate::common::WindowsRenameTarget::new(leaf.as_os_str()).map_err(map_pin_error)?;
-        // Verify the parent chain and its identity before touching the leaf.
-        // Every failure here — including a missing parent — propagates as an
-        // error; the verification handles are released immediately since the
-        // capture below re-verifies the parent identity itself.
-        drop(retain_parent(
-            parent,
-            leaf,
-            &PinPurpose::Recovery(file_id),
-            Some(parent_id),
-            None,
-        )?);
-        match pin_ntfs_regular_file_capture_with_seam(
+        // Single walk: the staged core distinguishes leaf-absence from any
+        // parent-walk failure, so no preliminary `retain_parent` phase runs
+        // here and nothing is verified twice.
+        match pin_ntfs_regular_file_capture_staged(
             parent,
             leaf,
             PinPurpose::Recovery(file_id),
             Some(parent_id),
-            None,
+            seam,
         ) {
-            Ok((ancestors, chain, file, _)) => {
+            CaptureOutcome::Pinned(ancestors, chain, file, _) => {
                 mark_for_deletion(&file).map_err(map_pin_error)?;
                 Ok(RecoveryDiscard::Discarded(RecoveryFileProof {
                     _file: file,
@@ -1220,14 +1226,8 @@ pub mod windows {
                     _ancestors: ancestors,
                 }))
             }
-            Err(BackendError::Internal(error))
-                if error
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|cause| cause.kind() == io::ErrorKind::NotFound) =>
-            {
-                Ok(RecoveryDiscard::Absent)
-            }
-            Err(error) => Err(error),
+            CaptureOutcome::LeafAbsent => Ok(RecoveryDiscard::Absent),
+            CaptureOutcome::Failed(error) => Err(error),
         }
     }
 
@@ -1659,18 +1659,32 @@ pub mod windows {
         })
     }
 
-    /// Test seam for the retained-ancestry pin. `seam`, when present, runs
-    /// synchronously after ancestors + root are retained but before any
-    /// descendant opens, while ancestor share reservations are held.
-    /// Production uses `None`; synthetic ancestor-rename tests attempt the
-    /// parent rename/replacement and prove the vulnerable window is closed.
-    fn pin_ntfs_regular_file_capture_with_seam(
+    /// Staged outcome distinguishing leaf-absence from parent-walk failure
+    /// within ONE parent walk. `Pinned` carries the retained handles and the
+    /// captured identity; `LeafAbsent` means only the leaf open reported I/O
+    /// `NotFound` after the parent chain was verified in that same walk;
+    /// `Failed` covers every other failure, including ANY `retain_parent`
+    /// error (never `LeafAbsent`).
+    enum CaptureOutcome {
+        Pinned(Vec<File>, Vec<File>, File, StableId),
+        LeafAbsent,
+        Failed(BackendError),
+    }
+
+    /// Single-walk core for [`pin_ntfs_regular_file_capture_with_seam`].
+    /// Stages, in order: `retain_parent` (`Err` => `Failed`, any variant);
+    /// `pin_file` (`NotFound` => `LeafAbsent`, else `Failed`); the validated
+    /// closure (plain-file, NTFS, stable-id/volume, single-link,
+    /// unnamed-stream/purpose-expected and containment checks, exactly as
+    /// before; `Err` => `Failed`); success => `Pinned`. The `seam` passes
+    /// through to `retain_parent` unchanged.
+    fn pin_ntfs_regular_file_capture_staged(
         root: &Path,
         relative: &Path,
         purpose: PinPurpose<'_>,
         expected_root_id: Option<&StableId>,
         seam: Option<&dyn Fn()>,
-    ) -> Result<(Vec<File>, Vec<File>, File, StableId), BackendError> {
+    ) -> CaptureOutcome {
         let ParentWalk {
             ancestors,
             chain,
@@ -1678,14 +1692,18 @@ pub mod windows {
             root_volume,
             prev_dir_final,
             mut current,
-        } = retain_parent(root, relative, &purpose, expected_root_id, seam)?;
+        } = match retain_parent(root, relative, &purpose, expected_root_id, seam) {
+            Ok(walk) => walk,
+            Err(error) => return CaptureOutcome::Failed(error),
+        };
         let file_name = Path::new(relative.file_name().expect("validated relative file name"));
         current.push(file_name);
         let file_handle = match pin_file(&current) {
             Ok(handle) => handle,
-            Err(error) => {
-                return Err(map_pin_error(error));
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return CaptureOutcome::LeafAbsent;
             }
+            Err(error) => return CaptureOutcome::Failed(map_pin_error(error)),
         };
         let validated = (|| -> io::Result<String> {
             require_plain_regular_file(&file_handle)?;
@@ -1752,10 +1770,33 @@ pub mod windows {
             Ok(id) => StableId(id),
             Err(error) => {
                 drop(file_handle);
-                return Err(map_pin_error(error));
+                return CaptureOutcome::Failed(map_pin_error(error));
             }
         };
-        Ok((ancestors, chain, file_handle, actual_id))
+        CaptureOutcome::Pinned(ancestors, chain, file_handle, actual_id)
+    }
+
+    /// Test seam for the retained-ancestry pin. `seam`, when present, runs
+    /// synchronously after ancestors + root are retained but before any
+    /// descendant opens, while ancestor share reservations are held.
+    /// Production uses `None`; synthetic ancestor-rename tests attempt the
+    /// parent rename/replacement and prove the vulnerable window is closed.
+    fn pin_ntfs_regular_file_capture_with_seam(
+        root: &Path,
+        relative: &Path,
+        purpose: PinPurpose<'_>,
+        expected_root_id: Option<&StableId>,
+        seam: Option<&dyn Fn()>,
+    ) -> Result<(Vec<File>, Vec<File>, File, StableId), BackendError> {
+        match pin_ntfs_regular_file_capture_staged(root, relative, purpose, expected_root_id, seam)
+        {
+            CaptureOutcome::Pinned(ancestors, chain, file, id) => Ok((ancestors, chain, file, id)),
+            CaptureOutcome::LeafAbsent => Err(map_pin_error(io::Error::new(
+                io::ErrorKind::NotFound,
+                "move source file not found",
+            ))),
+            CaptureOutcome::Failed(error) => Err(error),
+        }
     }
     pub fn create_pin(
         key: ObjectKey,
@@ -1853,6 +1894,19 @@ pub mod windows {
         _leaf: &Path,
         _parent_id: &StableId,
         _file_id: &StableId,
+    ) -> Result<RecoveryDiscard, BackendError> {
+        Err(BackendError::Unsupported {
+            operation: "discard recovery file",
+        })
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn discard_recovery_file_with_seam(
+        _parent: &Path,
+        _leaf: &Path,
+        _parent_id: &StableId,
+        _file_id: &StableId,
+        _seam: Option<&dyn Fn()>,
     ) -> Result<RecoveryDiscard, BackendError> {
         Err(BackendError::Unsupported {
             operation: "discard recovery file",

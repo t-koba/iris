@@ -2629,3 +2629,69 @@ fn recovery_discard_preserves_a_substituted_file() {
     assert_eq!(fs::read(&retained).unwrap(), b"substitute");
     assert_eq!(fs::read(&other).unwrap(), b"other");
 }
+
+#[test]
+fn recovery_discard_seam_race_is_an_error_not_absent() {
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    // The parent holds the retained leaf plus an unrelated sibling directory.
+    // The seam renames that sibling (proving the seam ran inside the single
+    // walk after ancestors + root were retained) and substitutes the leaf
+    // identity after the parent chain was verified in that same walk.
+    let sibling = temp.path().join("sibling");
+    fs::create_dir(&sibling).unwrap();
+    fs::write(sibling.join("keep.txt"), b"keep").unwrap();
+    let leaf = "retained.bin";
+    let retained = temp.path().join(leaf);
+    fs::write(&retained, b"retained").unwrap();
+    let other = temp.path().join("other.bin");
+    fs::write(&other, b"other").unwrap();
+    let parent_id = super::stable_id::get_stable_id(temp.path()).unwrap();
+    let file_id = super::stable_id::get_stable_id(&retained).unwrap();
+    let parent = prod::pin_directory(temp.path()).unwrap();
+    let physical = prod::final_path_by_handle(&parent).unwrap();
+
+    let seam_sibling = sibling.clone();
+    let seam_sibling_moved = temp.path().join("sibling-moved");
+    let seam_sibling_moved_check = seam_sibling_moved.clone();
+    let seam_keep_moved = seam_sibling_moved.join("keep.txt");
+    let seam_retained = retained.clone();
+    let seam_moved = temp.path().join("retained-moved.bin");
+    let seam_moved_check = seam_moved.clone();
+    let seam = || {
+        // Unrelated children are never retained, so this rename must succeed
+        // while the parent itself stays retained. It proves the seam ran
+        // after ancestors + root were verified in the single walk.
+        fs::rename(&seam_sibling, &seam_sibling_moved).unwrap();
+        // Move the original aside so its survival is observable, then plant a
+        // substitute identity at the recorded leaf path. The staged core must
+        // fail closed on the identity mismatch (Err), never report the leaf
+        // as absent.
+        fs::rename(&seam_retained, &seam_moved).unwrap();
+        fs::write(&seam_retained, b"substitute").unwrap();
+    };
+
+    let result = prod::discard_recovery_file_with_seam(
+        Path::new(&physical),
+        Path::new(leaf),
+        &parent_id,
+        &file_id,
+        Some(&seam as &dyn Fn()),
+    );
+    // A parent-walk vs leaf-absence confusion would surface as `Absent` and
+    // drop the journal without ever verifying the capture; the single-walk
+    // core must fail closed instead.
+    assert!(
+        matches!(result, Err(_)),
+        "seam race must be an error, never Absent: {result:?}"
+    );
+    // The seam ran: the sibling directory moved with its child intact.
+    assert!(!seam_sibling.try_exists().unwrap());
+    assert!(seam_sibling_moved_check.is_dir());
+    assert_eq!(fs::read(&seam_keep_moved).unwrap(), b"keep");
+    // The moved original survives untouched; the substitute is preserved.
+    assert_eq!(fs::read(&seam_moved_check).unwrap(), b"retained");
+    assert_eq!(fs::read(&retained).unwrap(), b"substitute");
+    assert_eq!(fs::read(&other).unwrap(), b"other");
+    assert!(temp.path().is_dir());
+}
