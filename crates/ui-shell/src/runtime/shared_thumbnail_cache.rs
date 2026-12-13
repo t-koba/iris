@@ -886,9 +886,23 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, &png).unwrap();
 
-        // A blocking `File::open` on a writer-less FIFO never returns; this
-        // test completing at all proves the loader opens non-blocking.
-        assert!(load_verified_in(&base, &fifo, 200).is_none());
+        // Bound this regression: a blocking `File::open` on a writer-less
+        // FIFO never returns, which would hang the whole test process.
+        // Running the loader on a helper thread with a `recv_timeout`
+        // deadline turns the regression into a prompt failure instead; a
+        // blocked helper thread dies with the test process at exit.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread_base = base.clone();
+        let thread_fifo = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(load_verified_in(&thread_base, &thread_fifo, 200));
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(result) => assert!(result.is_none()),
+            Err(_) => {
+                panic!("load_verified_in blocked on a writerless FIFO (blocking open regression)")
+            }
+        }
     }
 
     #[test]
