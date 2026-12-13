@@ -60,7 +60,19 @@ of photos, RAW images, video, and PDFs.
   matches. Otherwise Iris may no longer be able to verify it.
   Refresh to reload records. If clearing was uncertain, Iris waits for pending writes before
   listing records; if the record remains, Check again before retrying. Hiding Jobs does not
-  cancel either confirmed action; reopen Jobs for the result. Local copy-delete moves remain disabled.
+  cancel either confirmed action; reopen Jobs for the result. On Windows, moving one regular file
+  between two local connections does not use an ordinary copy-delete move. Iris first asks you to
+  confirm, showing the source, destination, and the private recovery folder that will hold the
+  retained original next to the destination. If you confirm, Iris copies the file to the destination
+  without overwriting, verifies it, and only then keeps the original in that folder and records the
+  move above; cancelling the prompt, or a failure before verification, leaves the original where it
+  is. In Move records, Discard recovery copy… is a separate confirmed action that permanently
+  deletes the retained copy and removes the record (the destination is untouched). Until you discard
+  it, Restore can bring the original back. Retrying a retained Move asks for confirmation again, and
+  Iris never falls back to an ordinary copy-delete move for it. This flow covers a single regular
+  file to an NTFS destination that does not yet exist; folders, symbolic links, several files at
+  once, and destinations on other backends keep the ordinary rules above. Ordinary local copy-delete
+  moves remain disabled; the retained flow above is the exception for the one-file case.
 - **Other:** command palette, configurable shortcuts, English/Japanese UI, and light/dark themes.
 - **Select by pattern:** Open the command palette (Ctrl+P or ⌘P), choose **Select by pattern**, type a pattern such as `IMG_????.jpg`, and press Enter. Iris matches whole names of loaded, visible items, case-sensitively. `?` matches one Unicode scalar and `*` zero or more, including line breaks. Everything else is literal. Matches replace the selection without changing the filter, sort or folder. Esc, invalid input or no matches leave the selection unchanged.
 
