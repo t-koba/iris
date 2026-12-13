@@ -63,7 +63,8 @@ of photos, RAW images, video, and PDFs.
   cancel either confirmed action; reopen Jobs for the result. On Windows, moving one regular file
   between two local connections does not use an ordinary copy-delete move. Iris first asks you to
   confirm, showing the source, destination, and the private recovery folder that will hold the
-  retained original next to the destination. If you confirm, Iris copies the file to the destination
+  retained original next to the source, so the retained copy uses space on the source volume
+  rather than the destination volume. If you confirm, Iris copies the file to the destination
   without overwriting, verifies it, and only then keeps the original in that folder and records the
   move above; cancelling the prompt, or a failure before verification, leaves the original where it
   is. In Move records, Discard recovery copy… is a separate confirmed action that permanently
