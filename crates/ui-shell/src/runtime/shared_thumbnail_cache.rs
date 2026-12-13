@@ -967,10 +967,20 @@ mod tests {
                 (THUMB_SIZE_KEY, &size.to_string()),
             ],
         );
-        // Keep signature + IHDR + text chunks, drop IDAT/IEND payload tail
-        // beyond the first IDAT header: truncating mid-file guarantees the
-        // decoder rejects it while IHDR/text parsing still succeeds.
-        corrupt.truncate(120);
+        // Truncate relative to the IDAT chunk so every text chunk survives:
+        // metadata parsing still returns the matching fields while decoding
+        // fails — exactly the regression shape the decode guard protects.
+        let idat = corrupt
+            .windows(4)
+            .position(|window| window == b"IDAT")
+            .expect("built PNG has an IDAT chunk");
+        // Cut exactly at the IDAT chunk boundary (its length field starts
+        // 4 bytes before the type): the chunk walker ends cleanly after
+        // the text chunks, while no pixel data remains to decode.
+        corrupt.truncate(idat - 4);
+        let chunks = read_png_text_chunks(&corrupt).unwrap();
+        assert_eq!(chunks.get(THUMB_URI_KEY).unwrap(), &uri);
+        assert!(image::load_from_memory(&corrupt).is_err());
         std::fs::write(&path, &corrupt).unwrap();
         assert!(store_generated_in(
             &base,
