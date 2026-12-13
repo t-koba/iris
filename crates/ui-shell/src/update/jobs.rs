@@ -184,6 +184,18 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
             }
             if let Some(old) = supersedes.as_ref() {
                 if *old != job_id {
+                    // Ownership: restore only while the replacement still
+                    // owns the live pending slot (mirrors apply_persisted_job).
+                    // If it was canceled or replaced meanwhile, this late
+                    // failure must not overwrite the newer operation.
+                    let still_owns = state
+                        .pending_operation
+                        .as_ref()
+                        .is_some_and(|pending| pending.job_id == job_id);
+                    if !still_owns {
+                        let _ = state.retained_retry_backup.take();
+                        return Task::none();
+                    }
                     if let Some(saved) = state.retained_retry_backup.take() {
                         if saved.job_id == *old {
                             state.pending_operation = Some(*saved);
@@ -2182,4 +2194,76 @@ fn retained_retry_consent_try_start_rejects_different_pending() {
         "fresh consent never starts while a prompt is preparing"
     );
     state.retained_move_preparing = None;
+    #[test]
+    fn retained_replacement_late_failure_does_not_overwrite_newer_operation() {
+        use crate::state::{
+            JobDisplayInfo, PendingFileItem, PendingFileOperation, PendingUndoAction,
+        };
+        use crate::test_support::local_entry;
+        use iris_core_domain::types::progress::ProgressInfo;
+        use iris_core_domain::types::transfer::JobState;
+
+        let mut state = AppState::default();
+        let old_id = JobId(9_800_640);
+        let new_id = JobId(9_800_641);
+        let other_id = JobId(9_800_642);
+        let item = PendingFileItem {
+            source: local_entry("/src/retained.txt", false).object_ref,
+            destination_path: "/dst/retained.txt".to_owned(),
+            installed_path: None,
+            undoable: true,
+        };
+        let mut old_pending = PendingFileOperation::new(
+            old_id.clone(),
+            vec![item.clone()],
+            true,
+            Some(PendingUndoAction::RecordTransfer),
+            1,
+        );
+        old_pending.retained_move = true;
+        old_pending.failed = vec![0];
+        state.retained_retry_backup = Some(Box::new(old_pending));
+        // The replacement was canceled while its persist was pending, and a
+        // different operation now owns the live slot.
+        let other = PendingFileOperation::new(other_id.clone(), vec![item], false, None, 1);
+        state.pending_operation = Some(other);
+        for (id, job_state) in [
+            (old_id.clone(), JobState::Failed),
+            (new_id.clone(), JobState::Canceled),
+            (other_id.clone(), JobState::Running),
+        ] {
+            state.jobs.push(JobDisplayInfo {
+                id,
+                description: String::new(),
+                state: job_state,
+                progress: ProgressInfo {
+                    bytes_completed: 0,
+                    bytes_total: None,
+                    files_completed: 0,
+                    files_total: Some(1),
+                },
+                speed_samples: std::collections::VecDeque::new(),
+                speed_bps: None,
+            });
+        }
+
+        let _ = handle(
+            &mut state,
+            JobMessage::RetainedReplacementPersisted {
+                job_id: new_id.clone(),
+                supersedes: Some(old_id.clone()),
+                persisted_ok: false,
+            },
+        );
+
+        // The newer operation is untouched, the backup is dropped, and the
+        // canceled replacement is not resurrected as Failed.
+        assert_eq!(
+            state.pending_operation.as_ref().map(|p| p.job_id.clone()),
+            Some(other_id.clone())
+        );
+        assert!(state.retained_retry_backup.is_none());
+        let replacement = state.jobs.iter().find(|job| job.id == new_id).unwrap();
+        assert_eq!(replacement.state, JobState::Canceled);
+    }
 }

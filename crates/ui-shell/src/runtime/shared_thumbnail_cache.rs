@@ -51,6 +51,16 @@ pub fn size_class_dir(max_dimension: u32) -> &'static str {
     }
 }
 
+/// Bounding-box edge of a size class directory.
+fn class_bound(dir: &str) -> u32 {
+    match dir {
+        "normal" => 128,
+        "large" => 256,
+        "x-large" => 512,
+        _ => 1024,
+    }
+}
+
 /// Width/height from the PNG IHDR chunk, when `bytes` is a PNG.
 fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     // Signature (8) + length (4) + "IHDR" (4) precede the dimension fields.
@@ -272,16 +282,23 @@ pub(crate) fn store_generated_in(
     if width == 0 || height == 0 {
         return false;
     }
-    // Never publish a rendition our own loader would reject for this
-    // request, and never downgrade an existing entry: a 192px rendition
-    // must not replace a valid 256px entry in the same class.
+    // Publish only class-appropriate renditions: at least the requested
+    // size (never something our own loader would reject) and at least
+    // usable class resolution, so a 32px request cannot leave an
+    // undersized entry for other applications in the `normal` class.
     let rendition_max = width.max(height);
-    if rendition_max < max_dimension {
+    let bound = class_bound(size_class_dir(max_dimension));
+    if rendition_max < max_dimension.max(bound * 3 / 4) {
         return false;
     }
+    // Never downgrade a *valid* existing entry: a larger entry that is
+    // invalid for the current source revision (stale URI/mtime/size, or
+    // corrupt) is replaceable and must not block refresh forever.
     if let Ok(existing) = std::fs::read(&cache_path) {
         if let Some((ew, eh)) = png_dimensions(&existing) {
-            if ew.max(eh) > rendition_max {
+            if ew.max(eh) > rendition_max
+                && existing_entry_valid(&existing, &uri, mtime_secs, metadata.len())
+            {
                 return false;
             }
         }
@@ -333,6 +350,23 @@ pub(crate) fn store_generated_in(
             .set_permissions(std::fs::Permissions::from_mode(0o600));
     }
     temp.persist(&cache_path).is_ok()
+}
+
+/// Whether `bytes` is a PNG whose Thumb metadata matches the given
+/// current source revision (same checks as the loader).
+fn existing_entry_valid(bytes: &[u8], uri: &str, mtime_secs: u64, size: u64) -> bool {
+    let Some(chunks) = read_png_text_chunks(bytes) else {
+        return false;
+    };
+    chunks.get(THUMB_URI_KEY).is_some_and(|value| value == uri)
+        && chunks
+            .get(THUMB_MTIME_KEY)
+            .is_some_and(|value| value.parse::<u64>().is_ok_and(|mtime| mtime == mtime_secs))
+        && chunks.get(THUMB_SIZE_KEY).is_none_or(|value| {
+            value
+                .parse::<u64>()
+                .is_ok_and(|existing_size| existing_size == size)
+        })
 }
 
 fn source_mtime_secs(metadata: &std::fs::Metadata) -> Option<u64> {
@@ -861,9 +895,20 @@ mod tests {
         let base = temp.path().join("cache");
         let path = shared_thumbnail_path_in(&base, &source, 200).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let existing = build_png(256, 256, &[(THUMB_URI_KEY, "file:///other")]);
-        std::fs::write(&path, &existing).unwrap();
         let (mtime, size) = expected_revision(&source);
+        let uri = source_uri(&source).unwrap();
+        // A valid-for-current-revision 256px entry: its metadata matches
+        // the live source exactly, only the rendition is larger.
+        let existing = build_png(
+            256,
+            256,
+            &[
+                (THUMB_URI_KEY, uri.as_str()),
+                (THUMB_MTIME_KEY, &current_mtime_secs(&source).to_string()),
+                (THUMB_SIZE_KEY, &size.to_string()),
+            ],
+        );
+        std::fs::write(&path, &existing).unwrap();
         // 200px-class rendition is smaller than the stored 256px entry.
         assert!(!store_generated_in(
             &base,
@@ -874,5 +919,27 @@ mod tests {
             size
         ));
         assert_eq!(std::fs::read(&path).unwrap(), existing);
+    }
+    #[test]
+    fn stale_larger_entry_is_replaceable() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = write_source(temp.path(), "photo.jpg", b"image-bytes");
+        let base = temp.path().join("cache");
+        let path = shared_thumbnail_path_in(&base, &source, 200).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Larger, but for another revision (wrong URI): must not block.
+        let stale = build_png(512, 512, &[(THUMB_URI_KEY, "file:///other")]);
+        std::fs::write(&path, &stale).unwrap();
+        let (mtime, size) = expected_revision(&source);
+        assert!(store_generated_in(
+            &base,
+            &source,
+            200,
+            &jpeg_thumbnail(240, 120),
+            mtime,
+            size
+        ));
+        let loaded = load_verified_in(&base, &source, 200).unwrap();
+        assert_ne!(loaded, stale);
     }
 }
