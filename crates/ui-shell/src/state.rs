@@ -163,6 +163,16 @@ impl std::fmt::Debug for MoveRecord {
     }
 }
 
+/// In-memory backup of a superseded live failed operation, tagged with the
+/// replacement job that stashed it. The tag keeps a stale delayed
+/// `RetainedReplacementPersisted` callback from consuming a newer retry's
+/// backup.
+#[derive(Clone, Debug)]
+pub struct RetainedRetryBackup {
+    pub replacement_job_id: iris_core_domain::types::transfer::JobId,
+    pub saved: Box<PendingFileOperation>,
+}
+
 pub struct AppState {
     panes: [PaneTabs; 2],
     pub active_pane: usize,
@@ -257,11 +267,14 @@ pub struct AppState {
     pub retained_move_preparing: Option<iris_core_domain::types::transfer::JobId>,
     /// In-memory backup of the superseded live failed operation, stashed by the
     /// retained-retry confirm path before it installs the replacement pending
-    /// operation. Restored only when the replacement persist fails
-    /// (`RetainedReplacementPersisted` with `persisted_ok == false` and a
-    /// matching `supersedes`); cleared on a successful persist and overwritten
-    /// by the next superseding confirm. Unconditional so Linux restores work.
-    pub retained_retry_backup: Option<Box<PendingFileOperation>>,
+    /// operation, tagged with the replacement job that stashed it. Restored
+    /// only when the owning replacement persist fails
+    /// (`RetainedReplacementPersisted` with `persisted_ok == false`, a
+    /// matching `supersedes` and a matching tag); cleared on the owning
+    /// successful persist and overwritten by the next superseding confirm.
+    /// A foreign (stale) callback leaves the backup untouched. Unconditional
+    /// so Linux restores work.
+    pub retained_retry_backup: Option<RetainedRetryBackup>,
     pub undo_journal: UndoJournal,
 
     pub notifications: Vec<Notification>,

@@ -1326,7 +1326,9 @@ fn handle_retained_move_confirm(
     job_id: iris_core_domain::types::transfer::JobId,
 ) -> iced::Task<crate::messages::Message> {
     use crate::messages::{JobMessage, Message};
-    use crate::state::{DialogState, JobDisplayInfo, PendingFileOperation, PendingUndoAction};
+    use crate::state::{
+        DialogState, JobDisplayInfo, PendingFileOperation, PendingUndoAction, RetainedRetryBackup,
+    };
     use iris_core_domain::types::options::ConflictResolution;
     use iris_core_domain::types::transfer::JobState;
 
@@ -1402,7 +1404,10 @@ fn handle_retained_move_confirm(
             .is_some_and(|current| current.job_id == *old)
         {
             if let Some(current) = state.pending_operation.as_ref() {
-                state.retained_retry_backup = Some(Box::new(current.clone()));
+                state.retained_retry_backup = Some(RetainedRetryBackup {
+                    replacement_job_id: job_id.clone(),
+                    saved: Box::new(current.clone()),
+                });
             }
         }
     }
