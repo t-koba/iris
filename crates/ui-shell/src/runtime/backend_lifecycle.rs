@@ -30,7 +30,7 @@ impl AppRuntime {
     }
 
     #[cfg(test)]
-    pub(super) fn initialize_in(data_dir: &Path) -> Arc<Self> {
+    pub(crate) fn initialize_in(data_dir: &Path) -> Arc<Self> {
         Self::initialize_at(Some(data_dir))
     }
 

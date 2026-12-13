@@ -762,6 +762,9 @@ jobs:
       - name: Windows retained retry consent regressions
         run: "cargo test -p iris-ui-shell --lib --no-default-features --features minimal --locked retained_retry_consent_ -- --show-output"
 
+      - name: Windows retained Jobs discard regressions
+        run: "cargo test -p iris-ui-shell --lib --no-default-features --features minimal --locked retained_discard_jobs_lifecycle_ -- --show-output"
+
       - name: Windows LocalFS stable-ID rename regression
         run: "cargo test -p iris-backends --lib --locked localfs::stable_id::tests::stable_id_survives_rename_and_distinguishes_files -- --exact --show-output"
 
