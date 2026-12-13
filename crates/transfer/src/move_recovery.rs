@@ -1,4 +1,6 @@
 //! Journaled local move retention prototype and explicit recovery.
+#[cfg(windows)]
+use iris_backends::localfs::move_pin::windows::{discard_recovery_file, RecoveryDiscard};
 use iris_backends::localfs::{
     move_pin::{validate_recovery_locations, windows::hold_recovery_file, RecoveryFileProof},
     stable_id::windows_file_id,
@@ -93,6 +95,13 @@ pub fn clear_selected(store: &JobStore, selected: &MoveRecovery) -> bool {
     retention::acknowledge(store, selected).is_ok()
 }
 
+/// Blocking, identity-bound discard of the retained original. True means the
+/// journal row is gone; neither outcome touches the destination.
+#[cfg(windows)]
+pub fn discard_selected(store: &JobStore, selected: &MoveRecovery) -> bool {
+    retention::discard(store, selected).is_ok()
+}
+
 // Not wired into method selection or disposition. No path mutation fallback
 // exists on other platforms.
 #[cfg(windows)]
@@ -158,6 +167,41 @@ pub(crate) mod retention {
             return Err(Refused::Journal);
         }
         held.rename_no_replace().map_err(|_| Refused::Rename)
+    }
+
+    /// Blocking, identity-bound discard of the retained original by the
+    /// selected row. A `Discarded` proof guards row removal; when marking
+    /// succeeds but removal fails the row stays, and the retry observes
+    /// `Absent` before removing it, so uncertain completion stays
+    /// checkable and retryable. The destination is never opened, renamed
+    /// or removed.
+    pub(crate) fn discard(store: &JobStore, selected: &MoveRecovery) -> Result<(), Refused> {
+        if !selected_on_disk(store, selected) {
+            return Err(Refused::Journal);
+        }
+        let (original, retained) = selected.paths().map_err(|_| Refused::Journal)?;
+        validate_recovery_locations(&original, &retained, &selected.recovery_id)
+            .map_err(|_| Refused::Pin)?;
+        let parent = retained.parent().ok_or(Refused::Pin)?.to_owned();
+        match discard_recovery_file(
+            &parent,
+            Path::new(&selected.recovery_id),
+            &windows_file_id(selected.volume, selected.recovery_parent),
+            &windows_file_id(selected.volume, selected.source),
+        ) {
+            Ok(RecoveryDiscard::Discarded(proof)) => {
+                if !selected_on_disk(store, selected) {
+                    return Err(Refused::Journal);
+                }
+                store
+                    .remove_move_recovery(selected, proof)
+                    .map_err(|_| Refused::Journal)
+            }
+            Ok(RecoveryDiscard::Absent) => store
+                .remove_move_recovery(selected, ())
+                .map_err(|_| Refused::Journal),
+            Err(_) => Err(Refused::Pin),
+        }
     }
 
     // No clone, external release or cleanup: dropping at any point closes
@@ -1027,6 +1071,77 @@ pub(crate) mod retention {
             assert!(locate(&store, &id).unwrap().is_none());
             assert_eq!(fs::read(original).unwrap(), b"replacement");
             assert_eq!(fs::read(retained).unwrap(), b"original");
+        }
+
+        #[tokio::test]
+        async fn localfs_pinned_move_discard_after_restart() {
+            let (temp, saved) = setup().await;
+            let root = temp.path();
+            let db = root.join("jobs.sqlite");
+            let store = Arc::new(JobStore::open(&db).unwrap());
+            let pending = pin(&store, root, &saved).await;
+            let id = pending.intent.recovery_id.clone();
+            pending.retain().unwrap();
+            let selected = store.move_recovery(&id).unwrap().unwrap();
+            let (original, retained) = selected.paths().unwrap();
+            assert!(!original.try_exists().unwrap());
+            assert_eq!(fs::read(&retained).unwrap(), b"original");
+            // Stand-in for the Move copy: discard must never touch it.
+            let destination = root.join("destination.bin");
+            fs::write(&destination, b"original").unwrap();
+            drop(store);
+            let store = JobStore::open(&db).unwrap();
+            let selected = store.move_recovery(&id).unwrap().unwrap();
+            assert_eq!(
+                check_selected(&store, &selected),
+                Some(VerifiedLocation::Retained)
+            );
+            assert!(discard_selected(&store, &selected));
+            assert!(!retained.try_exists().unwrap());
+            assert_eq!(fs::read(&destination).unwrap(), b"original");
+            assert!(root.join(r"nested\saved").is_dir());
+            assert!(store.move_recovery(&id).unwrap().is_none());
+        }
+
+        #[tokio::test]
+        async fn localfs_pinned_move_discard_absent_after_manual_deletion() {
+            let (temp, saved) = setup().await;
+            let root = temp.path();
+            let db = root.join("jobs.sqlite");
+            let store = Arc::new(JobStore::open(&db).unwrap());
+            let pending = pin(&store, root, &saved).await;
+            let id = pending.intent.recovery_id.clone();
+            pending.retain().unwrap();
+            let selected = store.move_recovery(&id).unwrap().unwrap();
+            let (_, retained) = selected.paths().unwrap();
+            fs::remove_file(&retained).unwrap();
+            // Stand-in for the Move copy: discard must never touch it.
+            let destination = root.join("destination.bin");
+            fs::write(&destination, b"original").unwrap();
+            assert!(discard_selected(&store, &selected));
+            assert!(!retained.try_exists().unwrap());
+            assert_eq!(fs::read(&destination).unwrap(), b"original");
+            assert!(root.join(r"nested\saved").is_dir());
+            assert!(store.move_recovery(&id).unwrap().is_none());
+        }
+
+        #[tokio::test]
+        async fn localfs_pinned_move_discard_preserves_substituted_file() {
+            let (temp, saved) = setup().await;
+            let root = temp.path();
+            let db = root.join("jobs.sqlite");
+            let store = Arc::new(JobStore::open(&db).unwrap());
+            let pending = pin(&store, root, &saved).await;
+            let id = pending.intent.recovery_id.clone();
+            pending.retain().unwrap();
+            let selected = store.move_recovery(&id).unwrap().unwrap();
+            let (_, retained) = selected.paths().unwrap();
+            assert_eq!(fs::read(&retained).unwrap(), b"original");
+            fs::remove_file(&retained).unwrap();
+            fs::write(&retained, b"substitute").unwrap();
+            assert!(!discard_selected(&store, &selected));
+            assert_eq!(fs::read(&retained).unwrap(), b"substitute");
+            assert!(store.move_recovery(&id).unwrap().as_ref() == Some(&selected));
         }
     }
 }
