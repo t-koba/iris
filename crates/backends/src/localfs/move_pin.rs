@@ -1163,6 +1163,59 @@ pub mod windows {
         })
     }
 
+    /// Outcome of an identity-bound discard of a retained Move original.
+    /// `Discarded` carries the marked proof: it doubles as the journal guard
+    /// during row removal, and the file disappears when the proof handles
+    /// close. `Absent` means the leaf is already gone under its verified
+    /// parent.
+    pub enum RecoveryDiscard {
+        Discarded(RecoveryFileProof),
+        Absent,
+    }
+
+    /// Delete the retained original by identity without touching the
+    /// destination. The leaf spelling is validated exactly like
+    /// [`hold_recovery_file`]; the parent chain and the file identity are
+    /// captured the same way, so a substituted file at the same leaf stays
+    /// an error and is never reported as absent.
+    pub fn discard_recovery_file(
+        parent: &Path,
+        leaf: &Path,
+        parent_id: &StableId,
+        file_id: &StableId,
+    ) -> Result<RecoveryDiscard, BackendError> {
+        // Validate the original spelling before Path components normalize it.
+        if leaf.to_str().is_none() {
+            return Err(map_pin_error(io::Error::other("invalid recovery leaf")));
+        }
+        crate::common::WindowsRenameTarget::new(leaf.as_os_str()).map_err(map_pin_error)?;
+        match pin_ntfs_regular_file_capture_with_seam(
+            parent,
+            leaf,
+            PinPurpose::Recovery(file_id),
+            Some(parent_id),
+            None,
+        ) {
+            Ok((ancestors, chain, file, _)) => {
+                mark_for_deletion(&file).map_err(map_pin_error)?;
+                Ok(RecoveryDiscard::Discarded(RecoveryFileProof {
+                    _file: file,
+                    _chain: chain,
+                    _ancestors: ancestors,
+                }))
+            }
+            Err(BackendError::NotFound { .. }) => Ok(RecoveryDiscard::Absent),
+            Err(BackendError::Internal(error))
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|cause| cause.kind() == io::ErrorKind::NotFound) =>
+            {
+                Ok(RecoveryDiscard::Absent)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Keeps both sides pinned across the caller's final journal check.
     pub struct RecoveryRestore {
         proof: RecoveryFileProof,
@@ -1769,6 +1822,22 @@ pub mod windows {
     ) -> Result<RecoveryFileProof, BackendError> {
         Err(BackendError::Unsupported {
             operation: "hold recovery file",
+        })
+    }
+
+    pub enum RecoveryDiscard {
+        Discarded(RecoveryFileProof),
+        Absent,
+    }
+
+    pub fn discard_recovery_file(
+        _parent: &Path,
+        _leaf: &Path,
+        _parent_id: &StableId,
+        _file_id: &StableId,
+    ) -> Result<RecoveryDiscard, BackendError> {
+        Err(BackendError::Unsupported {
+            operation: "discard recovery file",
         })
     }
 

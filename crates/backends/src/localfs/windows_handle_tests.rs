@@ -2513,3 +2513,71 @@ fn recovery_sibling_discard_preserves_a_nonempty_directory() {
         b"keep".to_vec()
     );
 }
+
+#[test]
+fn recovery_discard_removes_the_pinned_file_but_keeps_the_sibling() {
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let leaf = "retained.bin";
+    let retained = temp.path().join(leaf);
+    fs::write(&retained, b"retained").unwrap();
+    let other = temp.path().join("other.bin");
+    fs::write(&other, b"other").unwrap();
+    let parent_id = super::stable_id::get_stable_id(temp.path()).unwrap();
+    let file_id = super::stable_id::get_stable_id(&retained).unwrap();
+    let parent = prod::pin_directory(temp.path()).unwrap();
+    let physical = prod::final_path_by_handle(&parent).unwrap();
+    let discarded =
+        prod::discard_recovery_file(Path::new(&physical), Path::new(leaf), &parent_id, &file_id)
+            .unwrap();
+    let proof = match discarded {
+        prod::RecoveryDiscard::Discarded(proof) => proof,
+        prod::RecoveryDiscard::Absent => panic!("expected the retained file to be discarded"),
+    };
+    drop(proof);
+    assert!(!retained.try_exists().unwrap());
+    assert_eq!(fs::read(&other).unwrap(), b"other");
+    assert!(temp.path().is_dir());
+}
+
+#[test]
+fn recovery_discard_reports_absent_for_a_missing_leaf() {
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let leaf = "missing.bin";
+    let missing = temp.path().join(leaf);
+    fs::write(&missing, b"retained").unwrap();
+    let parent_id = super::stable_id::get_stable_id(temp.path()).unwrap();
+    let file_id = super::stable_id::get_stable_id(&missing).unwrap();
+    fs::remove_file(&missing).unwrap();
+    let parent = prod::pin_directory(temp.path()).unwrap();
+    let physical = prod::final_path_by_handle(&parent).unwrap();
+    let discarded =
+        prod::discard_recovery_file(Path::new(&physical), Path::new(leaf), &parent_id, &file_id)
+            .unwrap();
+    assert!(matches!(discarded, prod::RecoveryDiscard::Absent));
+    assert!(!missing.try_exists().unwrap());
+    assert!(temp.path().is_dir());
+}
+
+#[test]
+fn recovery_discard_preserves_a_substituted_file() {
+    let temp = tempfile::tempdir().unwrap();
+    require_temp_volume_is_ntfs(&temp);
+    let leaf = "retained.bin";
+    let retained = temp.path().join(leaf);
+    fs::write(&retained, b"retained").unwrap();
+    let other = temp.path().join("other.bin");
+    fs::write(&other, b"other").unwrap();
+    let parent_id = super::stable_id::get_stable_id(temp.path()).unwrap();
+    let file_id = super::stable_id::get_stable_id(&retained).unwrap();
+    fs::remove_file(&retained).unwrap();
+    fs::write(&retained, b"substitute").unwrap();
+    let parent = prod::pin_directory(temp.path()).unwrap();
+    let physical = prod::final_path_by_handle(&parent).unwrap();
+    let result =
+        prod::discard_recovery_file(Path::new(&physical), Path::new(leaf), &parent_id, &file_id);
+    assert!(result.is_err());
+    assert_eq!(fs::read(&retained).unwrap(), b"substitute");
+    assert_eq!(fs::read(&other).unwrap(), b"other");
+}
