@@ -51,16 +51,6 @@ pub fn size_class_dir(max_dimension: u32) -> &'static str {
     }
 }
 
-/// Bounding-box edge of a size class directory.
-fn class_bound(dir: &str) -> u32 {
-    match dir {
-        "normal" => 128,
-        "large" => 256,
-        "x-large" => 512,
-        _ => 1024,
-    }
-}
-
 /// Width/height from the PNG IHDR chunk, when `bytes` is a PNG.
 fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     // Signature (8) + length (4) + "IHDR" (4) precede the dimension fields.
@@ -204,7 +194,7 @@ pub fn store_generated(
     source: &Path,
     max_dimension: u32,
     generated: &ThumbnailResult,
-    expected_mtime_secs: u64,
+    expected_mtime: SystemTime,
     expected_size: u64,
 ) -> bool {
     match cache_base_dir() {
@@ -213,7 +203,7 @@ pub fn store_generated(
             source,
             max_dimension,
             generated,
-            expected_mtime_secs,
+            expected_mtime,
             expected_size,
         ),
         None => false,
@@ -222,16 +212,18 @@ pub fn store_generated(
 
 /// [`store_generated`] with an explicit base directory.
 ///
-/// `expected_mtime_secs`/`expected_size` describe the source revision that
-/// was actually decoded, captured before generation. The live stat must
-/// still match exactly at publish time; a source replaced during decoding
-/// must never be certified with the replacement's metadata.
+/// `expected_mtime`/`expected_size` describe the source revision that was
+/// actually decoded, captured before generation. The live stat must still
+/// match exactly at publish time (full timestamp precision — a same-second,
+/// same-size rewrite must not pass); a source replaced during decoding must
+/// never be certified with the replacement's metadata. Only the serialized
+/// `Thumb::MTime` chunk truncates to seconds, per the standard.
 pub(crate) fn store_generated_in(
     base: &Path,
     source: &Path,
     max_dimension: u32,
     generated: &ThumbnailResult,
-    expected_mtime_secs: u64,
+    expected_mtime: SystemTime,
     expected_size: u64,
 ) -> bool {
     if generated.width == 0 || generated.height == 0 || generated.data.is_empty() {
@@ -245,7 +237,7 @@ pub(crate) fn store_generated_in(
         Some(secs) => secs,
         None => return false,
     };
-    if mtime_secs != expected_mtime_secs || metadata.len() != expected_size {
+    if metadata.modified().ok() != Some(expected_mtime) || metadata.len() != expected_size {
         return false;
     }
     let (uri, cache_path) =
@@ -280,13 +272,19 @@ pub(crate) fn store_generated_in(
     if width == 0 || height == 0 {
         return false;
     }
-    // Only publish renditions at usable class resolution. A small request
-    // (e.g. 32px in the `normal` class) must not clobber the full-size entry
-    // other applications rely on; naturally tiny sources simply never
-    // publish.
-    let bound = class_bound(size_class_dir(max_dimension));
-    if width.max(height) < bound * 3 / 4 {
+    // Never publish a rendition our own loader would reject for this
+    // request, and never downgrade an existing entry: a 192px rendition
+    // must not replace a valid 256px entry in the same class.
+    let rendition_max = width.max(height);
+    if rendition_max < max_dimension {
         return false;
+    }
+    if let Ok(existing) = std::fs::read(&cache_path) {
+        if let Some((ew, eh)) = png_dimensions(&existing) {
+            if ew.max(eh) > rendition_max {
+                return false;
+            }
+        }
     }
     let mut png_bytes = Vec::new();
     {
@@ -460,9 +458,9 @@ mod tests {
         source_mtime_secs(&std::fs::metadata(path).unwrap()).unwrap()
     }
 
-    fn expected_revision(path: &Path) -> (u64, u64) {
+    fn expected_revision(path: &Path) -> (SystemTime, u64) {
         (
-            current_mtime_secs(path),
+            std::fs::metadata(path).unwrap().modified().unwrap(),
             std::fs::metadata(path).unwrap().len(),
         )
     }
@@ -764,7 +762,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(
             &path,
-            build_png(256, 256, &[(THUMB_URI_KEY, "file:///stale")]),
+            build_png(64, 64, &[(THUMB_URI_KEY, "file:///stale")]),
         )
         .unwrap();
 
@@ -841,16 +839,40 @@ mod tests {
             mtime,
             size + 1
         ));
+        // Same-size rewrite within the same second: sub-second mtime
+        // difference must still refuse (seconds truncation is only for
+        // the serialized Thumb::MTime chunk).
         assert!(!store_generated_in(
             &base,
             &source,
             200,
             &jpeg_thumbnail(240, 120),
-            mtime + 1,
+            mtime + std::time::Duration::from_millis(1),
             size
         ));
         assert!(!shared_thumbnail_path_in(&base, &source, 200)
             .unwrap()
             .exists());
+    }
+    #[test]
+    fn publish_never_downgrades_an_existing_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = write_source(temp.path(), "photo.jpg", b"image-bytes");
+        let base = temp.path().join("cache");
+        let path = shared_thumbnail_path_in(&base, &source, 200).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let existing = build_png(256, 256, &[(THUMB_URI_KEY, "file:///other")]);
+        std::fs::write(&path, &existing).unwrap();
+        let (mtime, size) = expected_revision(&source);
+        // 200px-class rendition is smaller than the stored 256px entry.
+        assert!(!store_generated_in(
+            &base,
+            &source,
+            200,
+            &jpeg_thumbnail(200, 100),
+            mtime,
+            size
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), existing);
     }
 }

@@ -202,15 +202,13 @@ impl AppRuntime {
             // if the source changed underneath decoding, the store refuses.
             if let Some(metadata) = persistent {
                 if let (Some(mtime), Some(size)) = (metadata.mtime, metadata.size) {
-                    if let Ok(secs) = mtime.duration_since(std::time::SystemTime::UNIX_EPOCH) {
-                        super::shared_thumbnail_cache::store_generated(
-                            path,
-                            hint.max_dimension,
-                            &generated,
-                            secs.as_secs(),
-                            size,
-                        );
-                    }
+                    super::shared_thumbnail_cache::store_generated(
+                        path,
+                        hint.max_dimension,
+                        &generated,
+                        mtime,
+                        size,
+                    );
                 }
             }
         }
