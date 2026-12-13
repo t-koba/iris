@@ -146,11 +146,12 @@ pub(crate) fn shared_thumbnail_path_in(
 
 /// Reads and validates the shared-cache entry for `source`.
 ///
-/// The source is statted first: missing, unreadable, or non-file sources miss
-/// without touching the cache. A hit requires the exact class directory for
-/// `max_dimension`, a well-formed PNG, `Thumb::URI` equal to the canonical
-/// source URI, `Thumb::MTime` equal to the source mtime in whole seconds, and
-/// `Thumb::Size` equal to the source size when the chunk is present.
+/// Read access is established by opening the source first: missing,
+/// unreadable, or non-file sources miss without touching the cache. A hit
+/// requires the exact class directory for `max_dimension`, a well-formed PNG,
+/// `Thumb::URI` equal to the canonical source URI, `Thumb::MTime` equal to
+/// the source mtime in whole seconds, and `Thumb::Size` equal to the source
+/// size when the chunk is present.
 pub fn load_verified(source: &Path, max_dimension: u32) -> Option<Vec<u8>> {
     load_verified_in(&cache_base_dir()?, source, max_dimension)
 }
@@ -158,7 +159,8 @@ pub fn load_verified(source: &Path, max_dimension: u32) -> Option<Vec<u8>> {
 /// [`load_verified`] with an explicit base directory (see
 /// [`shared_thumbnail_path_in`]).
 pub(crate) fn load_verified_in(base: &Path, source: &Path, max_dimension: u32) -> Option<Vec<u8>> {
-    let metadata = std::fs::metadata(source).ok()?;
+    let file = std::fs::File::open(source).ok()?;
+    let metadata = file.metadata().ok()?;
     if !metadata.is_file() {
         return None;
     }
@@ -736,6 +738,39 @@ mod tests {
         let base = temp.path().join("cache");
 
         assert!(load_verified_in(&base, &source, 200).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_source_misses_despite_valid_entry() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let source = write_source(temp.path(), "photo.jpg", b"image-bytes");
+        let base = temp.path().join("cache");
+        let uri = source_uri(&source).unwrap();
+        let png = build_png(
+            256,
+            256,
+            &[
+                (THUMB_URI_KEY, &uri),
+                (THUMB_MTIME_KEY, &current_mtime_secs(&source).to_string()),
+                (THUMB_SIZE_KEY, "11"),
+            ],
+        );
+        let path = shared_thumbnail_path_in(&base, &source, 200).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &png).unwrap();
+
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&source).is_ok() {
+            // Running with elevated privileges (e.g. root): open succeeds
+            // despite the permission bits, so the regression cannot trigger.
+            std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o644)).unwrap();
+            return;
+        }
+        assert!(load_verified_in(&base, &source, 200).is_none());
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
 
     #[test]
