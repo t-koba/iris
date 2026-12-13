@@ -571,6 +571,8 @@ fn move_inspector(inspection: &MoveInspection) -> Element<'_, Message> {
                 if matches!(check, MoveCheck::Checked(Some(VerifiedLocation::Retained))) {
                     actions = actions.push(selected("move-records-restore", Ask(Restore)));
                     actions = actions.push(selected("move-records-discard", Ask(DiscardRetained)));
+                } else if matches!(check, MoveCheck::Checked(None)) {
+                    actions = actions.push(selected("move-records-discard", Ask(DiscardRetained)));
                 } else if matches!(check, MoveCheck::Checked(Some(VerifiedLocation::Original))) {
                     actions = actions.push(selected("move-records-clear", Ask(ClearRecord)));
                 }

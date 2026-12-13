@@ -103,14 +103,23 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
                     let after = record.selected.recovery_id.clone();
                     return load_move(state, Some(after));
                 }
-                Ask(op) if matches!(check, MoveCheck::Checked(Some(at)) if *at == op.location()) => {
+                Ask(op)
+                    if matches!(check, MoveCheck::Checked(Some(at)) if *at == op.location())
+                        || (op == DiscardRetained && matches!(check, MoveCheck::Checked(None))) =>
+                {
                     *check = MoveCheck::Confirming(op)
                 }
                 CancelPrompt => {
                     let MoveCheck::Confirming(op) = check else {
                         return Task::none();
                     };
-                    *check = MoveCheck::Checked(Some(op.location()))
+                    // DiscardRetained may originate from Checked(None); never
+                    // claim Retained without a fresh check.
+                    *check = if *op == DiscardRetained {
+                        MoveCheck::Checked(None)
+                    } else {
+                        MoveCheck::Checked(Some(op.location()))
+                    }
                 }
                 Confirm(op) if matches!(check, MoveCheck::Confirming(active) if *active == op) => {
                     *check = MoveCheck::Running(op);
@@ -361,11 +370,30 @@ fn move_inspection_binds_checks_and_operations_to_one_selection_and_attempt() {
     reject(&mut state, hidden_prompt, Confirm(ClearRecord));
     send(&mut state, Check);
     reject(&mut state, previous, Checked(Some(Retained)));
+    let checking = token(&state);
+    reject(&mut state, checking, Ask(DiscardRetained));
     send(&mut state, Checked(None));
     let unverified = token(&state);
     reject(&mut state, unverified.clone(), Ask(Restore));
     reject(&mut state, unverified.clone(), Ask(ClearRecord));
-    reject(&mut state, unverified, Ask(DiscardRetained));
+    // Discard stays offered when nothing verifies: the recovery copy may
+    // already be gone, and discard re-verifies before removing the record.
+    send(&mut state, Ask(DiscardRetained));
+    assert!(matches!(
+        state.move_inspection,
+        MoveInspection::Record {
+            check: MoveCheck::Confirming(DiscardRetained),
+            ..
+        }
+    ));
+    send(&mut state, CancelPrompt);
+    assert!(matches!(
+        state.move_inspection,
+        MoveInspection::Record {
+            check: MoveCheck::Checked(None),
+            ..
+        }
+    ));
     send(&mut state, Check);
     send(&mut state, Checked(Some(Retained)));
     let retained = token(&state);
