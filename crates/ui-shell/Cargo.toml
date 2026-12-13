@@ -97,6 +97,12 @@ harness = false
 flate2 = { workspace = true }
 embed-resource = "3.0.12"
 
+[target.'cfg(unix)'.dependencies]
+# Non-blocking source open for the shared thumbnail loader: O_NONBLOCK keeps
+# opening a FIFO (no writer) from stalling a thumbnail worker. Pinned to the
+# version already in the root Cargo.lock so offline resolution keeps working.
+libc = "=0.2.191"
+
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 # macOS keeps the system allocator (see main.rs).
 mimalloc = { version = "0.1", default-features = false }

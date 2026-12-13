@@ -3256,6 +3256,7 @@ dependencies = [
  "iris-subscription-manager",
  "iris-thumb-preview",
  "iris-transfer",
+ "libc",
  "md-5",
  "mimalloc",
  "mime_guess",

@@ -156,10 +156,36 @@ pub fn load_verified(source: &Path, max_dimension: u32) -> Option<Vec<u8>> {
     load_verified_in(&cache_base_dir()?, source, max_dimension)
 }
 
+/// Opens `source` for reading without ever blocking on a FIFO.
+///
+/// A plain `File::open` on a FIFO with no writer blocks until a writer
+/// appears, so a FIFO selected for thumbnailing (or swapped in for a regular
+/// file after any stat check) would stall a thumbnail worker forever. On Unix
+/// the source is opened with `O_NONBLOCK`, which makes a writer-less FIFO
+/// open return immediately; the caller then misses on the handle `is_file`
+/// check below. Revision metadata still comes from the open handle, so there
+/// is no check-then-open race.
+#[cfg(unix)]
+fn open_source_nonblocking(source: &Path) -> Option<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(source)
+        .ok()
+}
+
+/// Non-Unix fallback: plain open plus the same handle `is_file` check.
+#[cfg(not(unix))]
+fn open_source_nonblocking(source: &Path) -> Option<std::fs::File> {
+    std::fs::File::open(source).ok()
+}
+
 /// [`load_verified`] with an explicit base directory (see
 /// [`shared_thumbnail_path_in`]).
 pub(crate) fn load_verified_in(base: &Path, source: &Path, max_dimension: u32) -> Option<Vec<u8>> {
-    let file = std::fs::File::open(source).ok()?;
+    let file = open_source_nonblocking(source)?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() {
         return None;
@@ -829,6 +855,40 @@ mod tests {
         }
         assert!(load_verified_in(&base, &source, 200).is_none());
         std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_source_misses_without_blocking_on_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let fifo = temp.path().join("pipe.jpg");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let base = temp.path().join("cache");
+        let uri = source_uri(&fifo).unwrap();
+        let fifo_metadata = std::fs::metadata(&fifo).unwrap();
+        assert!(!fifo_metadata.is_file());
+        let mtime = source_mtime_secs(&fifo_metadata).unwrap().to_string();
+        let size = fifo_metadata.len().to_string();
+        let png = build_png(
+            256,
+            256,
+            &[
+                (THUMB_URI_KEY, &uri),
+                (THUMB_MTIME_KEY, &mtime),
+                (THUMB_SIZE_KEY, &size),
+            ],
+        );
+        let path = shared_thumbnail_path_in(&base, &fifo, 200).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &png).unwrap();
+
+        // A blocking `File::open` on a writer-less FIFO never returns; this
+        // test completing at all proves the loader opens non-blocking.
+        assert!(load_verified_in(&base, &fifo, 200).is_none());
     }
 
     #[test]
