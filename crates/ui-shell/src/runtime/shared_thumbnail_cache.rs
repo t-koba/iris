@@ -51,6 +51,27 @@ pub fn size_class_dir(max_dimension: u32) -> &'static str {
     }
 }
 
+/// Bounding-box edge of a size class directory.
+fn class_bound(dir: &str) -> u32 {
+    match dir {
+        "normal" => 128,
+        "large" => 256,
+        "x-large" => 512,
+        _ => 1024,
+    }
+}
+
+/// Width/height from the PNG IHDR chunk, when `bytes` is a PNG.
+fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    // Signature (8) + length (4) + "IHDR" (4) precede the dimension fields.
+    if bytes.len() < 24 || &bytes[..8] != PNG_SIGNATURE || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+    Some((width, height))
+}
+
 /// Lowercase hex MD5 of `bytes` (RFC 1321 implementation via the `md-5` crate).
 pub fn md5_hex(bytes: &[u8]) -> String {
     use md5::{Digest, Md5};
@@ -145,6 +166,13 @@ pub(crate) fn load_verified_in(base: &Path, source: &Path, max_dimension: u32) -
     let size = metadata.len();
     let expected_uri = source_uri(source)?;
     let bytes = std::fs::read(shared_thumbnail_path_in(base, source, max_dimension)?).ok()?;
+    // An entry smaller than the request must not satisfy it: another
+    // application (or an earlier small Iris request) may have stored an
+    // undersized rendition in this class directory.
+    let (width, height) = png_dimensions(&bytes)?;
+    if width.max(height) < max_dimension {
+        return None;
+    }
     let chunks = read_png_text_chunks(&bytes)?;
     let uri_matches = chunks
         .get(THUMB_URI_KEY)
@@ -169,21 +197,42 @@ pub(crate) fn load_verified_in(base: &Path, source: &Path, max_dimension: u32) -
 /// (created `0700`) with `0600` permissions and atomically renamed over any
 /// previous entry. Returns `false` — without failing the caller — when the
 /// source has no known mtime, the rendition cannot be decoded, or any I/O
-/// step fails. Encrypted-cache sources must never reach this function; the
+/// step fails, or the source revision changed since `expected_*` was
+/// captured. Encrypted-cache sources must never reach this function; the
 /// bridge only calls it for plain local files.
-pub fn store_generated(source: &Path, max_dimension: u32, generated: &ThumbnailResult) -> bool {
+pub fn store_generated(
+    source: &Path,
+    max_dimension: u32,
+    generated: &ThumbnailResult,
+    expected_mtime_secs: u64,
+    expected_size: u64,
+) -> bool {
     match cache_base_dir() {
-        Some(base) => store_generated_in(&base, source, max_dimension, generated),
+        Some(base) => store_generated_in(
+            &base,
+            source,
+            max_dimension,
+            generated,
+            expected_mtime_secs,
+            expected_size,
+        ),
         None => false,
     }
 }
 
 /// [`store_generated`] with an explicit base directory.
+///
+/// `expected_mtime_secs`/`expected_size` describe the source revision that
+/// was actually decoded, captured before generation. The live stat must
+/// still match exactly at publish time; a source replaced during decoding
+/// must never be certified with the replacement's metadata.
 pub(crate) fn store_generated_in(
     base: &Path,
     source: &Path,
     max_dimension: u32,
     generated: &ThumbnailResult,
+    expected_mtime_secs: u64,
+    expected_size: u64,
 ) -> bool {
     if generated.width == 0 || generated.height == 0 || generated.data.is_empty() {
         return false;
@@ -196,6 +245,9 @@ pub(crate) fn store_generated_in(
         Some(secs) => secs,
         None => return false,
     };
+    if mtime_secs != expected_mtime_secs || metadata.len() != expected_size {
+        return false;
+    }
     let (uri, cache_path) =
         match source_uri(source).zip(shared_thumbnail_path_in(base, source, max_dimension)) {
             Some(pair) => pair,
@@ -226,6 +278,14 @@ pub(crate) fn store_generated_in(
     let pixels = decoded.to_rgba8();
     let (width, height) = pixels.dimensions();
     if width == 0 || height == 0 {
+        return false;
+    }
+    // Only publish renditions at usable class resolution. A small request
+    // (e.g. 32px in the `normal` class) must not clobber the full-size entry
+    // other applications rely on; naturally tiny sources simply never
+    // publish.
+    let bound = class_bound(size_class_dir(max_dimension));
+    if width.max(height) < bound * 3 / 4 {
         return false;
     }
     let mut png_bytes = Vec::new();
@@ -400,12 +460,19 @@ mod tests {
         source_mtime_secs(&std::fs::metadata(path).unwrap()).unwrap()
     }
 
+    fn expected_revision(path: &Path) -> (u64, u64) {
+        (
+            current_mtime_secs(path),
+            std::fs::metadata(path).unwrap().len(),
+        )
+    }
+
     /// Builds a minimal PNG carrying the given text chunks via the same
     /// `png` crate the store path uses.
-    fn build_png(text_chunks: &[(&str, &str)]) -> Vec<u8> {
+    fn build_png(width: u32, height: u32, text_chunks: &[(&str, &str)]) -> Vec<u8> {
         let mut bytes = Vec::new();
         {
-            let mut encoder = png::Encoder::new(&mut bytes, 2, 1);
+            let mut encoder = png::Encoder::new(&mut bytes, width, height);
             encoder.set_color(png::ColorType::Rgba);
             encoder.set_depth(png::BitDepth::Eight);
             for (keyword, text) in text_chunks {
@@ -415,7 +482,7 @@ mod tests {
             }
             let mut writer = encoder.write_header().unwrap();
             writer
-                .write_image_data(&[255, 0, 0, 255, 0, 0, 255, 255])
+                .write_image_data(&vec![200u8; (width * height * 4) as usize])
                 .unwrap();
         }
         bytes
@@ -512,11 +579,15 @@ mod tests {
         let source = write_source(temp.path(), "photo.jpg", b"image-bytes");
         let base = temp.path().join("cache");
         let uri = source_uri(&source).unwrap();
-        let png = build_png(&[
-            (THUMB_URI_KEY, &uri),
-            (THUMB_MTIME_KEY, &current_mtime_secs(&source).to_string()),
-            (THUMB_SIZE_KEY, "11"),
-        ]);
+        let png = build_png(
+            256,
+            256,
+            &[
+                (THUMB_URI_KEY, &uri),
+                (THUMB_MTIME_KEY, &current_mtime_secs(&source).to_string()),
+                (THUMB_SIZE_KEY, "11"),
+            ],
+        );
         let path = shared_thumbnail_path_in(&base, &source, 200).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, &png).unwrap();
@@ -530,10 +601,14 @@ mod tests {
         let source = write_source(temp.path(), "photo.jpg", b"image-bytes");
         let base = temp.path().join("cache");
         let uri = source_uri(&source).unwrap();
-        let png = build_png(&[
-            (THUMB_URI_KEY, &uri),
-            (THUMB_MTIME_KEY, &current_mtime_secs(&source).to_string()),
-        ]);
+        let png = build_png(
+            256,
+            256,
+            &[
+                (THUMB_URI_KEY, &uri),
+                (THUMB_MTIME_KEY, &current_mtime_secs(&source).to_string()),
+            ],
+        );
         let path = shared_thumbnail_path_in(&base, &source, 200).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, &png).unwrap();
@@ -547,10 +622,14 @@ mod tests {
         let source = write_source(temp.path(), "photo.jpg", b"image-bytes");
         let other = write_source(temp.path(), "other.jpg", b"other-bytes");
         let base = temp.path().join("cache");
-        let png = build_png(&[
-            (THUMB_URI_KEY, &source_uri(&other).unwrap()),
-            (THUMB_MTIME_KEY, &current_mtime_secs(&source).to_string()),
-        ]);
+        let png = build_png(
+            256,
+            256,
+            &[
+                (THUMB_URI_KEY, &source_uri(&other).unwrap()),
+                (THUMB_MTIME_KEY, &current_mtime_secs(&source).to_string()),
+            ],
+        );
         let path = shared_thumbnail_path_in(&base, &source, 200).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, &png).unwrap();
@@ -564,10 +643,14 @@ mod tests {
         let source = write_source(temp.path(), "photo.jpg", b"image-bytes");
         let base = temp.path().join("cache");
         let stale = current_mtime_secs(&source) + 3600;
-        let png = build_png(&[
-            (THUMB_URI_KEY, &source_uri(&source).unwrap()),
-            (THUMB_MTIME_KEY, &stale.to_string()),
-        ]);
+        let png = build_png(
+            256,
+            256,
+            &[
+                (THUMB_URI_KEY, &source_uri(&source).unwrap()),
+                (THUMB_MTIME_KEY, &stale.to_string()),
+            ],
+        );
         let path = shared_thumbnail_path_in(&base, &source, 200).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, &png).unwrap();
@@ -580,11 +663,15 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let source = write_source(temp.path(), "photo.jpg", b"image-bytes");
         let base = temp.path().join("cache");
-        let png = build_png(&[
-            (THUMB_URI_KEY, &source_uri(&source).unwrap()),
-            (THUMB_MTIME_KEY, &current_mtime_secs(&source).to_string()),
-            (THUMB_SIZE_KEY, "999999"),
-        ]);
+        let png = build_png(
+            256,
+            256,
+            &[
+                (THUMB_URI_KEY, &source_uri(&source).unwrap()),
+                (THUMB_MTIME_KEY, &current_mtime_secs(&source).to_string()),
+                (THUMB_SIZE_KEY, "999999"),
+            ],
+        );
         let path = shared_thumbnail_path_in(&base, &source, 200).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, &png).unwrap();
@@ -597,7 +684,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let source = write_source(temp.path(), "photo.jpg", b"image-bytes");
         let base = temp.path().join("cache");
-        let png = build_png(&[(THUMB_URI_KEY, &source_uri(&source).unwrap())]);
+        let png = build_png(256, 256, &[(THUMB_URI_KEY, &source_uri(&source).unwrap())]);
         let path = shared_thumbnail_path_in(&base, &source, 200).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, &png).unwrap();
@@ -641,9 +728,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let source = write_source(temp.path(), "photo.jpg", b"image-bytes-fresh");
         let base = temp.path().join("cache");
-        let generated = jpeg_thumbnail(64, 32);
+        let generated = jpeg_thumbnail(240, 120);
+        let (mtime, size) = expected_revision(&source);
 
-        assert!(store_generated_in(&base, &source, 200, &generated));
+        assert!(store_generated_in(
+            &base, &source, 200, &generated, mtime, size
+        ));
         let loaded = load_verified_in(&base, &source, 200).unwrap();
         let stored = std::fs::read(shared_thumbnail_path_in(&base, &source, 200).unwrap()).unwrap();
         assert_eq!(loaded, stored);
@@ -662,7 +752,7 @@ mod tests {
             &std::fs::metadata(&source).unwrap().len().to_string()
         );
         let decoded = image::load_from_memory(&stored).unwrap();
-        assert_eq!((decoded.width(), decoded.height()), (64, 32));
+        assert_eq!((decoded.width(), decoded.height()), (240, 120));
     }
 
     #[test]
@@ -672,14 +762,95 @@ mod tests {
         let base = temp.path().join("cache");
         let path = shared_thumbnail_path_in(&base, &source, 200).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, build_png(&[(THUMB_URI_KEY, "file:///stale")])).unwrap();
+        std::fs::write(
+            &path,
+            build_png(256, 256, &[(THUMB_URI_KEY, "file:///stale")]),
+        )
+        .unwrap();
 
+        let (mtime, size) = expected_revision(&source);
         assert!(store_generated_in(
             &base,
             &source,
             200,
-            &jpeg_thumbnail(16, 16)
+            &jpeg_thumbnail(240, 120),
+            mtime,
+            size
         ));
         load_verified_in(&base, &source, 200).unwrap();
+    }
+    #[test]
+    fn undersized_entry_does_not_satisfy_a_larger_request() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = write_source(temp.path(), "photo.jpg", b"image-bytes");
+        let base = temp.path().join("cache");
+        let path = shared_thumbnail_path_in(&base, &source, 200).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let uri = source_uri(&source).unwrap();
+        // Metadata is fully valid, but the rendition is only 32px.
+        let png = build_png(
+            32,
+            32,
+            &[
+                (THUMB_URI_KEY, uri.as_str()),
+                (THUMB_MTIME_KEY, &current_mtime_secs(&source).to_string()),
+                (
+                    THUMB_SIZE_KEY,
+                    &std::fs::metadata(&source).unwrap().len().to_string(),
+                ),
+            ],
+        );
+        std::fs::write(&path, png).unwrap();
+        assert!(load_verified_in(&base, &source, 200).is_none());
+    }
+
+    #[test]
+    fn small_rendition_is_not_published_to_the_shared_class() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = write_source(temp.path(), "photo.jpg", b"image-bytes");
+        let base = temp.path().join("cache");
+        let (mtime, size) = expected_revision(&source);
+        // 32px rendition for a `normal`-class request: publishing it would
+        // clobber the full-size entry other applications expect.
+        assert!(!store_generated_in(
+            &base,
+            &source,
+            64,
+            &jpeg_thumbnail(32, 32),
+            mtime,
+            size
+        ));
+        assert!(!shared_thumbnail_path_in(&base, &source, 64)
+            .unwrap()
+            .exists());
+    }
+
+    #[test]
+    fn changed_source_revision_is_not_certified() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = write_source(temp.path(), "photo.jpg", b"image-bytes");
+        let base = temp.path().join("cache");
+        let (mtime, size) = expected_revision(&source);
+        // The revision captured before decoding no longer matches the file
+        // (source replaced while decoding): nothing may be published.
+        assert!(!store_generated_in(
+            &base,
+            &source,
+            200,
+            &jpeg_thumbnail(240, 120),
+            mtime,
+            size + 1
+        ));
+        assert!(!store_generated_in(
+            &base,
+            &source,
+            200,
+            &jpeg_thumbnail(240, 120),
+            mtime + 1,
+            size
+        ));
+        assert!(!shared_thumbnail_path_in(&base, &source, 200)
+            .unwrap()
+            .exists());
     }
 }
