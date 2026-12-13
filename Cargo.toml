@@ -124,6 +124,7 @@ sha2 = { version = "0.11", features = ["zeroize"] }
 ring = "0.17"
 hmac = "0.13"
 md-5 = "0.11"
+png = "0.18"
 
 # Stream utilities
 futures-util = "0.3"

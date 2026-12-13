@@ -138,6 +138,16 @@ impl AppRuntime {
             return Ok(cached);
         }
 
+        // Freedesktop shared cache (Linux, plain local files only): session,
+        // then private disk, then shared, then generate. Encrypted-cache
+        // sources stay in the session cache and never touch the shared one.
+        #[cfg(target_os = "linux")]
+        if resolved.kind == VolumeKind::Local && persistent.is_some() {
+            if let Some(shared) = Self::load_shared_thumbnail(path, hint) {
+                return Ok(shared);
+            }
+        }
+
         let generated = if resolved.kind == VolumeKind::Local && path.exists() {
             let path = path.to_path_buf();
             let hint = hint.clone();
@@ -185,6 +195,10 @@ impl AppRuntime {
         } else if let Some(metadata) = persistent {
             self.store_persistent_thumbnail(object, hint, &generated, metadata)
                 .map_err(ThumbnailGenerationError::Failed)?;
+        }
+        #[cfg(target_os = "linux")]
+        if resolved.kind == VolumeKind::Local && persistent.is_some() {
+            super::shared_thumbnail_cache::store_generated(path, hint.max_dimension, &generated);
         }
 
         Ok(generated)
@@ -406,6 +420,17 @@ impl AppRuntime {
             bytes,
             Some(thumbnail_entry.format),
         ))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn load_shared_thumbnail(path: &Path, hint: &ThumbnailHint) -> Option<ThumbnailResult> {
+        let bytes = super::shared_thumbnail_cache::load_verified(path, hint.max_dimension)?;
+        // Probe against the shared entry path so the format fallback sees the
+        // real `.png` extension rather than the source's.
+        let cache_path =
+            super::shared_thumbnail_cache::shared_thumbnail_path(path, hint.max_dimension)
+                .unwrap_or_else(|| path.to_path_buf());
+        thumbnail_result_from_cached_bytes(&cache_path, bytes, Some(ImageFormat::Png))
     }
 
     fn load_session_thumbnail(

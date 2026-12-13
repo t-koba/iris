@@ -61,7 +61,9 @@ tracing-subscriber = { workspace = true }
 dirs-next = "2"
 open = { workspace = true }
 image = { workspace = true }
+md-5 = { workspace = true }
 mime_guess = { workspace = true }
+png = { workspace = true }
 chrono = { workspace = true }
 sha2 = { workspace = true }
 serde = { workspace = true }

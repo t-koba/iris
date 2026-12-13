@@ -12,6 +12,8 @@ mod path_routing;
 mod remote_paths;
 mod remote_shortcuts;
 mod retained_move;
+#[cfg(target_os = "linux")]
+pub(crate) mod shared_thumbnail_cache;
 mod thumbnail_bridge;
 mod transfer_driver;
 mod transfer_verify;
