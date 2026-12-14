@@ -145,7 +145,7 @@ class ParitySourceCompareTests(unittest.TestCase):
                 for name, (digest, size) in m.pinned_corpus_fixtures().items()}
         correct = section()['correctness']
         correct['fixtures'] = [dict(pin, output=output()) for pin in pins.values()]
-        records = [dict(timing(op, samples_ns=[1, 2, 3]), fresh_process_for=op,
+        records = [dict(timing(op, samples_ns=list(range(1, 16))), fresh_process_for=op,
                         input=pins[name]) for op, name in m.CORPUS_INPUTS.items()]
 
         def stream():
@@ -185,7 +185,7 @@ class ParitySourceCompareTests(unittest.TestCase):
                 parse(bad)
 
     def test_hevc_controls_match_corpus_but_pool_separately(self):
-        block = section(filename='hevc.mp4', samples_ns=[1, 3, 2])
+        block = section(filename='hevc.mp4', samples_ns=[1] + [2] * 13 + [3])
         digest, size = m.pinned_corpus_fixtures()['hevc.mp4']
         pin = dict(filename='hevc.mp4', sha256=digest, size_bytes=size)
         out = dict(width=256, height=144, format='jpeg', source='PartialDecode')
@@ -209,7 +209,7 @@ class ParitySourceCompareTests(unittest.TestCase):
             with mock.patch.object(m, 'run', side_effect=[(corpus + extra, ''),
                                                          (text(section()), '')] * 2):
                 return m.measure_round(number, m.ROUND_ORDER[number - 1], sides, shas,
-                                       sides, 'corpus', 'fixture', 2, 3, probe=True)
+                                       sides, 'corpus', 'fixture', 2, 15, probe=True)
 
         rounds = [measure(control, n) for n in range(1, m.ROUNDS + 1)]
         report = {}
@@ -243,7 +243,7 @@ class ParitySourceCompareTests(unittest.TestCase):
         for probe in (False, True):
             with mock.patch.dict(os.environ, {m.FAULT_ENV: '1'}), mock.patch.object(m, 'smoke') as run:
                 m.measure_round(1, m.ROUND_ORDER[0], sides, sides, sides, 'corpus', 'fixture',
-                                2, 3, probe=probe)
+                                2, 15, probe=probe)
             self.assertEqual([m.FAULT_ENV in call.args[3] for call in run.call_args_list],
                              [probe, False] * 2)
 
@@ -303,8 +303,8 @@ class ParitySourceCompareTests(unittest.TestCase):
     def test_paired_records_reports_balanced_round_deltas(self):
         baseline_medians = [100] * m.ROUNDS
         candidate_medians = [105, 95] * (m.ROUNDS // 2)
-        baseline_samples = [value for median in baseline_medians for value in [median - 1, median, median + 1]]
-        candidate_samples = [value for median in candidate_medians for value in [median - 1, median, median + 1]]
+        baseline_samples = [value for median in baseline_medians for value in [median - 1] + [median] * 13 + [median + 1]]
+        candidate_samples = [value for median in candidate_medians for value in [median - 1] + [median] * 13 + [median + 1]]
         baseline = section(100, samples_ns=baseline_samples)
         candidate = section(100, samples_ns=candidate_samples)
         pair = m.paired_records(baseline, candidate, 'J2K')[0]
@@ -331,13 +331,13 @@ class ParitySourceCompareTests(unittest.TestCase):
         self.assertEqual(m.parse_records(good, {m.J2K_OPERATION}, 'synthetic')
                          ['timings'][0]['timing']['sample_count'], m.SAMPLES_PER_SIDE)
 
-    def test_round_plan_alternates_sides_with_three_samples_per_block(self):
+    def test_round_plan_alternates_sides_with_fifteen_samples_per_block(self):
         self.assertEqual(m.ROUND_ORDER, (('baseline', 'candidate'),
                                              ('candidate', 'baseline')) * 8)
         self.assertEqual(m.WARMUPS_PER_BLOCK, 2)
-        self.assertEqual(m.BLOCK_SAMPLES, 3)
+        self.assertEqual(m.BLOCK_SAMPLES, 15)
         self.assertEqual(m.ROUNDS, 16)
-        self.assertEqual(m.SAMPLES_PER_SIDE, 48)
+        self.assertEqual(m.SAMPLES_PER_SIDE, 240)
         self.assertEqual(m.BLOCK_SAMPLES * len(m.ROUND_ORDER), m.SAMPLES_PER_SIDE)
         self.assertEqual(m.measurement_rounds(), [
             dict(round=number, order=list(order))
@@ -357,7 +357,7 @@ class ParitySourceCompareTests(unittest.TestCase):
                                     argument=str(argument), env=env, label=label,
                                     pdfium_library=pdfium_library)) as smoke:
             collected = m.measure_round(2, m.ROUND_ORDER[1], checkouts, shas, libraries,
-                                        Path('/corpus'), Path('/fixture'), 2, 3)
+                                        Path('/corpus'), Path('/fixture'), 2, 15)
         self.assertEqual(list(collected), ['candidate', 'baseline'])
         labels = [call.args[4] for call in smoke.call_args_list]
         self.assertEqual(labels, [
@@ -365,7 +365,7 @@ class ParitySourceCompareTests(unittest.TestCase):
             'round 2 baseline corpus smoke', 'round 2 baseline J2K smoke',
         ])
         for call in smoke.call_args_list:
-            self.assertEqual(call.args[3]['IRIS_PREVIEW_LATENCY_SAMPLES'], '3')
+            self.assertEqual(call.args[3]['IRIS_PREVIEW_LATENCY_SAMPLES'], '15')
             self.assertEqual(call.args[3]['IRIS_PREVIEW_LATENCY_WARMUPS'], '2')
             side = 'candidate' if 'candidate' in call.args[4] else 'baseline'
             self.assertEqual(call.args[3]['GITHUB_SHA'], shas[side])
@@ -377,7 +377,7 @@ class ParitySourceCompareTests(unittest.TestCase):
         self.assertEqual(collected['baseline']['j2k']['example'], m.HARNESS)
 
     def test_pool_round_sections_keeps_chronology_and_recomputes_statistics(self):
-        blocks = [[index * 10 + offset for offset in (1, 2, 3)] for index in range(m.ROUNDS)]
+        blocks = [[index * 10 + offset for offset in range(1, 16)] for index in range(m.ROUNDS)]
         rounds = [dict(baseline=dict(corpus=section(samples_ns=block)))
                   for block in blocks]
         pooled = m.pool_round_sections(rounds, 'baseline', 'corpus',
@@ -388,7 +388,7 @@ class ParitySourceCompareTests(unittest.TestCase):
         self.assertEqual(timing['sample_count'], m.SAMPLES_PER_SIDE)
         self.assertEqual(timing['rounds'], m.ROUNDS)
         self.assertEqual(timing['round_medians_ns'],
-                         [sorted(block)[1] for block in blocks])
+                         [sorted(block)[7] for block in blocks])
         self.assertEqual(timing['round_medians_ns'],
                          m.round_block_medians(samples, 'test'))
         for key, value in m.timing_statistics(samples, 'test').items():
@@ -409,7 +409,7 @@ class ParitySourceCompareTests(unittest.TestCase):
 
     def test_pool_round_sections_records_sixteen_block_medians(self):
         medians = [100 + index * 7 for index in range(m.ROUNDS)]
-        blocks = [[median - 1, median, median + 1] for median in medians]
+        blocks = [[median - 1] + [median] * 13 + [median + 1] for median in medians]
         rounds = [dict(baseline=dict(corpus=section(samples_ns=block)))
                   for block in blocks]
         pooled = m.pool_round_sections(rounds, 'baseline', 'corpus',
@@ -417,7 +417,7 @@ class ParitySourceCompareTests(unittest.TestCase):
         timing = pooled['timings'][0]['timing']
         self.assertEqual(timing['round_medians_ns'], medians)
         baseline = pooled
-        candidate_blocks = [[median + 10 - 1, median + 10, median + 10 + 1]
+        candidate_blocks = [[median + 10 - 1] + [median + 10] * 13 + [median + 10 + 1]
                             for median in medians]
         candidate_rounds = [dict(baseline=dict(corpus=section(samples_ns=block)))
                             for block in candidate_blocks]
@@ -511,7 +511,7 @@ class ParitySourceCompareTests(unittest.TestCase):
             toolchain = m.pinned_toolchain(candidate)
             self.assertEqual(toolchain, '1.99.0')
             for sha in ('a' * 40, 'b' * 40):
-                env = m.cargo_env(sha, 2, 3, toolchain=toolchain)
+                env = m.cargo_env(sha, 2, 15, toolchain=toolchain)
                 self.assertEqual(env['RUSTUP_TOOLCHAIN'], '1.99.0')
             (candidate / 'rust-toolchain.toml').write_text('[toolchain]\n')
             with self.assertRaises(ValueError):

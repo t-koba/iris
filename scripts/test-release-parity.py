@@ -149,7 +149,7 @@ def timing(operation, platform, revision, median, run_id=RUN_ID, warmups=2, samp
 
 def deltas_for_round_medians(medians, base):
     """Convert absolute round medians into per-sample deltas around base."""
-    samples = [value for median in medians for value in [median, median, median]]
+    samples = [value for median in medians for value in [median] * m.BLOCK_SAMPLES]
     assert len(samples) == m.SAMPLES_PER_SIDE
     return [value - base for value in samples]
 
@@ -641,7 +641,7 @@ class ReleaseParityTests(unittest.TestCase):
         """A consistent ~10% slowdown fails even with a noisy round or two."""
         candidate_medians = [110] * 14 + [108] * 2
         candidate_samples = [value for median in candidate_medians
-                             for value in [median, median, median]]
+                             for value in [median] * m.BLOCK_SAMPLES]
         candidate_deltas = [value - 110 for value in candidate_samples]
         report = make_report("linux", baseline_median=100, candidate_median=110,
                              baseline_deltas=[0] * m.SAMPLES_PER_SIDE,
@@ -667,7 +667,7 @@ class ReleaseParityTests(unittest.TestCase):
         candidate_medians = [130, 70] * 7 + [130, 130]
         baseline_deltas = [0] * m.SAMPLES_PER_SIDE
         candidate_samples = [value for median in candidate_medians
-                             for value in [median, median, median]]
+                             for value in [median] * m.BLOCK_SAMPLES]
         candidate_deltas = [value - 100 for value in candidate_samples]
         report = make_report("linux", baseline_median=100, candidate_median=100,
                              baseline_deltas=baseline_deltas,
@@ -772,7 +772,7 @@ class ReleaseParityTests(unittest.TestCase):
         candidate_medians = [103] * 15 + [157]
         baseline_deltas = [0] * m.SAMPLES_PER_SIDE
         candidate_samples = [value for median in candidate_medians
-                             for value in [median, median, median]]
+                             for value in [median] * m.BLOCK_SAMPLES]
         candidate_deltas = [value - 103 for value in candidate_samples]
         report = make_report("linux", baseline_median=100, candidate_median=103,
                              baseline_deltas=baseline_deltas,
@@ -820,7 +820,7 @@ class ReleaseParityTests(unittest.TestCase):
         candidate_medians = [100] * 15 + [108]
         baseline_deltas = [0] * m.SAMPLES_PER_SIDE
         candidate_samples = [value for median in candidate_medians
-                             for value in [median, median, median]]
+                             for value in [median] * m.BLOCK_SAMPLES]
         candidate_deltas = [value - 100 for value in candidate_samples]
         report = make_report("linux", baseline_median=100, candidate_median=100,
                              baseline_deltas=baseline_deltas,
@@ -855,12 +855,12 @@ class ReleaseParityTests(unittest.TestCase):
         path.write_text(json.dumps(changed), encoding="utf-8")
         self.assert_rejected(policy=path)
 
-    def test_samples_help_text_says_48(self):
-        """The paired budget is 48 samples per side, not 21."""
+    def test_samples_help_text_says_240(self):
+        """The paired budget is 240 samples per side, not 48."""
         source = (ROOT / "scripts" / "parity_source_compare.py").read_text(
             encoding="utf-8")
-        self.assertIn("fixed at 48 by the paired budget", source)
-        self.assertNotIn("fixed at 21 by the paired budget", source)
+        self.assertIn("fixed at 240 by the paired budget", source)
+        self.assertNotIn("fixed at 48 by the paired budget", source)
 
 
     def test_rejects_false_correctness_on_both_sides(self):

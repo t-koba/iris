@@ -3,12 +3,12 @@
 
 Builds detached worktrees for two exact source revisions and runs the pinned
 corpus smoke and the shared JPEG 2000 smoke alternately in sixteen rounds
-((B/C, C/B) repeated eight times). Each side contributes three chronological
-samples per block, pooled into 48 samples per operation. Opposite-order round
+((B/C, C/B) repeated eight times). Each side contributes fifteen chronological
+samples per block, pooled into 240 samples per operation. Opposite-order round
 pairs cancel a shared timing-drift component only when its increments across
 the two reversed-order rounds are approximately equal (as with a locally linear
 profile under symmetric timing); they do not remove arbitrary monotone or curved
-drift. Each timing record keeps its 48 chronological samples for audit and
+drift. Each timing record keeps its 240 chronological samples for audit and
 pooled median reporting plus sixteen block medians (round_medians_ns), one per
 round; paired records carry round-by-round candidate-minus-baseline deltas
 (round_deltas_ns) and eight order-balanced sums (balanced_delta_sums_ns
@@ -106,10 +106,10 @@ def require(ok, message):
         raise ValueError(message)
 
 
-# 16 interleaved rounds x 3 samples = 48 samples per side; every adjacent pair has opposite order.
+# 16 interleaved rounds x 15 samples = 240 samples per side; every adjacent pair has opposite order.
 WARMUPS_PER_BLOCK = 2
 ROUNDS = 16
-BLOCK_SAMPLES = 3
+BLOCK_SAMPLES = 15
 SAMPLES_PER_SIDE = ROUNDS * BLOCK_SAMPLES
 ROUND_ORDER = (
     ("baseline", "candidate"),
@@ -321,7 +321,7 @@ def timing_statistics(samples, label):
 
 
 def round_block_medians(samples, label):
-    """Return the sixteen block medians for 48 pooled chronological samples."""
+    """Return the sixteen block medians for 240 pooled chronological samples."""
     require(type(samples) is list and len(samples) == SAMPLES_PER_SIDE
             and all(type(sample) is int and sample >= 0 for sample in samples),
             f'{label}: invalid chronological samples for block medians')
@@ -590,7 +590,7 @@ def paired_records(baseline, candidate, label):
         baseline_medians = first['timing'].get('round_medians_ns')
         candidate_medians = second['timing'].get('round_medians_ns')
         if baseline_medians is None and candidate_medians is None:
-            # Raw per-round consistency check: a single 3-sample block has no
+            # Raw per-round consistency check: a single 15-sample block has no
             # pooled round medians yet; the return value is discarded.
             pairs.append(dict(operation=operation, input=first['input'],
                               output_dimensions=[first['output'].get('width'),
@@ -909,7 +909,7 @@ def compare(args):
             'baseline and candidate must be full SHA values')
     require(args.warmups == WARMUPS_PER_BLOCK and args.samples == SAMPLES_PER_SIDE
             and ROUNDS * BLOCK_SAMPLES == SAMPLES_PER_SIDE,
-            'iteration budget must be 16 rounds of 3 samples with 2 warmups per block')
+            'iteration budget must be 16 rounds of 15 samples with 2 warmups per block')
     with tempfile.TemporaryDirectory(prefix='iris-parity-source-') as scratch, ExitStack() as stack:
         scratch = Path(scratch)
         baseline = stack.enter_context(worktree(repo, args.baseline, scratch, 'baseline'))
@@ -967,7 +967,7 @@ def compare(args):
             measurement_rounds=measurement_rounds(),
             cargo_net_offline=os.environ.get('CARGO_NET_OFFLINE'),
             limits='Same-runner, alternating (B/C, C/B) x8 crate-level source diagnostic; '
-                   '3 samples per block pooled to 48 per side with 16 block medians; '
+                   '15 samples per block pooled to 240 per side with 16 block medians; '
                    'no UI latency, release-gate, platform or feature-parity claim.',
         )
         if args.linux_opt3_faults:
@@ -993,7 +993,7 @@ def main():
     parser.add_argument('--warmups', type=int, default=WARMUPS_PER_BLOCK,
                         help='warmups per block; fixed at 2 by the paired budget')
     parser.add_argument('--samples', type=int, default=SAMPLES_PER_SIDE,
-                        help='total samples per side; fixed at 48 by the paired budget')
+                        help='total samples per side; fixed at 240 by the paired budget')
     parser.add_argument('--pdfium-library', type=Path, default=None,
                         help='verified PDFium library staged into both worktrees')
     args = parser.parse_args()

@@ -5,7 +5,7 @@ Consumes three bounded reports from scripts/parity_source_compare.py, one per
 platform, and verifies source/revision/harness binding, strict identity with
 required default preview features, the declared (B/C, C/B) x8 round
 alternation, per-section correctness success with J2K timing output linkage,
-and recomputed statistics from 48 chronological samples per side with sixteen
+and recomputed statistics from 240 chronological samples per side with sixteen
 block medians. Reports carrying a non-passed status/verdict/result or an
 unknown/unavailable runtime marker stay unknown and never satisfy the gate. The gate averages eight
 order-balanced estimates (each opposite-order pair contributes (d0+d1)/2) and
@@ -466,9 +466,12 @@ def check_pairs(pairs, maps, section_name, policy, label):
             require(type(blocks) is list and len(blocks) == policy["rounds"]
                     and all(type(value) is int and value >= 0 for value in blocks),
                     f"{label}: {side} {operation} invalid round medians")
+            require(policy["samples"] % policy["rounds"] == 0,
+                    f"{label}: {side} {operation} invalid paired sample budget")
+            block = policy["samples"] // policy["rounds"]
             for index in range(policy["rounds"]):
-                chunk = values[index * BLOCK_SAMPLES:(index + 1) * BLOCK_SAMPLES]
-                require(len(chunk) == BLOCK_SAMPLES,
+                chunk = values[index * block:(index + 1) * block]
+                require(len(chunk) == block,
                         f"{label}: {side} {operation} invalid round block size")
                 require(blocks[index] == percentile(sorted(chunk), 50),
                         f"{label}: {side} {operation} round median mismatch")
