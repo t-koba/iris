@@ -404,11 +404,14 @@ where
 /// (`AppRuntime::extract_video_duration` and `AppRuntime::extract_pdf_page_count`).
 ///
 /// Each override is consulted at the exact production call site it stands in
-/// for, and every helper below forwards to the production implementation while
-/// no overrides are installed, so release behavior is unchanged:
-/// - the support gates are forced open, because minimal-feature builds (as in
-///   the Windows-minimal CI job) have no video/PDF decoders and the entry
-///   points would otherwise return before reaching the guard;
+/// for, applies only to the guard test's own synthetic paths, and every helper
+/// below forwards to the production implementation for any other path (or while
+/// no overrides are installed), so release behavior is unchanged and parallel
+/// tests never observe a verdict meant for the guard test:
+/// - the support gates are forced open only for a guarded path, because
+///   minimal-feature builds (as in the Windows-minimal CI job) have no
+///   video/PDF decoders and the entry points would otherwise return before
+///   reaching the guard;
 /// - the classifier verdict is answered inside
 ///   `local_source_is_cloud_placeholder` itself, so naming a different
 ///   classifier at an entry-point call site ignores the installed verdict;
@@ -421,6 +424,7 @@ where
 /// attributes, so a broken classifier cannot hide behind a hardcoded stub.
 #[cfg(test)]
 struct TestLocalMediaProbeOverrides {
+    paths: Vec<PathBuf>,
     placeholder_verdict: bool,
     video_started: Arc<std::sync::atomic::AtomicBool>,
     video_result: Option<u64>,
@@ -465,29 +469,48 @@ fn test_local_media_probe_overrides() -> Option<Arc<TestLocalMediaProbeOverrides
         .clone()
 }
 
-/// Support gate for the local video-duration probe: forced open while test
-/// overrides are installed, otherwise the production capability check.
-fn local_video_duration_probe_supported() -> bool {
+/// Installed overrides, but only when they name `path`. Any other path falls
+/// through to the production implementation, so parallel tests probing their
+/// own files never observe the guard test's verdicts or stand-in results.
+#[cfg(test)]
+fn test_local_media_probe_overrides_for(path: &Path) -> Option<Arc<TestLocalMediaProbeOverrides>> {
+    test_local_media_probe_overrides().filter(|overrides| {
+        overrides
+            .paths
+            .iter()
+            .any(|guarded| guarded.as_path() == path)
+    })
+}
+
+/// Support gate for the local video-duration probe: forced open only for a
+/// guarded path while test overrides are installed, otherwise the production
+/// capability check.
+fn local_video_duration_probe_supported_for(path: &Path) -> bool {
     #[cfg(test)]
-    if test_local_media_probe_overrides().is_some() {
+    if test_local_media_probe_overrides_for(path).is_some() {
         return true;
     }
+    #[cfg(not(test))]
+    let _ = path;
     iris_thumb_preview::video::supports_video_thumbnails()
 }
 
-/// Support gate for the local PDF page-count probe: forced open while test
-/// overrides are installed, otherwise the production capability check.
-fn local_pdf_page_count_probe_supported() -> bool {
+/// Support gate for the local PDF page-count probe: forced open only for a
+/// guarded path while test overrides are installed, otherwise the production
+/// capability check.
+fn local_pdf_page_count_probe_supported_for(path: &Path) -> bool {
     #[cfg(test)]
-    if test_local_media_probe_overrides().is_some() {
+    if test_local_media_probe_overrides_for(path).is_some() {
         return true;
     }
+    #[cfg(not(test))]
+    let _ = path;
     iris_thumb_preview::pdf::supports_pdf_thumbnails()
 }
 
 fn local_source_is_cloud_placeholder(path: &Path) -> bool {
     #[cfg(test)]
-    if let Some(overrides) = test_local_media_probe_overrides() {
+    if let Some(overrides) = test_local_media_probe_overrides_for(path) {
         return overrides.placeholder_verdict;
     }
     #[cfg(windows)]
@@ -703,11 +726,14 @@ impl AppRuntime {
         object: &ObjectRef,
         cancel_token: &CancellationToken,
     ) -> Option<u64> {
-        if cancel_token.is_cancelled() || !local_video_duration_probe_supported() {
+        if cancel_token.is_cancelled() {
             return None;
         }
         object.ensure_operable().ok()?;
         let path = Path::new(&object.display_path);
+        if !local_video_duration_probe_supported_for(path) {
+            return None;
+        }
         let resolved = self.resolve_backend(path);
         if resolved.backend_id != object.key.backend_id {
             return None;
@@ -723,7 +749,7 @@ impl AppRuntime {
                         return None;
                     }
                     #[cfg(test)]
-                    if let Some(overrides) = test_local_media_probe_overrides() {
+                    if let Some(overrides) = test_local_media_probe_overrides_for(&path) {
                         overrides
                             .video_started
                             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -763,11 +789,14 @@ impl AppRuntime {
         object: &ObjectRef,
         cancel_token: &CancellationToken,
     ) -> Option<u32> {
-        if cancel_token.is_cancelled() || !local_pdf_page_count_probe_supported() {
+        if cancel_token.is_cancelled() {
             return None;
         }
         object.ensure_operable().ok()?;
         let path = Path::new(&object.display_path);
+        if !local_pdf_page_count_probe_supported_for(path) {
+            return None;
+        }
         let resolved = self.resolve_backend(path);
         if resolved.backend_id != object.key.backend_id {
             return None;
@@ -783,7 +812,7 @@ impl AppRuntime {
                         None
                     } else {
                         #[cfg(test)]
-                        if let Some(overrides) = test_local_media_probe_overrides() {
+                        if let Some(overrides) = test_local_media_probe_overrides_for(&path) {
                             overrides
                                 .pdf_started
                                 .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1246,6 +1275,10 @@ mod tests {
             let pdf_started = Arc::new(AtomicBool::new(false));
             let _probe_overrides =
                 install_test_local_media_probe_overrides(Arc::new(TestLocalMediaProbeOverrides {
+                    paths: vec![
+                        PathBuf::from(&video_object.display_path),
+                        PathBuf::from(&pdf_object.display_path),
+                    ],
                     placeholder_verdict: verdict,
                     video_started: Arc::clone(&video_started),
                     video_result: Some(42),
