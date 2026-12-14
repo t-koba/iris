@@ -241,6 +241,33 @@ fn stat_has_hydration_risk(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Runs an automatic local media probe only when its source is not a recognized
+/// Cloud Files placeholder. The classifier is injectable so the suppression
+/// path can be tested without a provider or Windows host.
+fn run_local_preview_probe<T>(
+    path: &Path,
+    is_placeholder: impl FnOnce(&Path) -> bool,
+    probe: impl FnOnce() -> T,
+) -> Option<T> {
+    if is_placeholder(path) {
+        None
+    } else {
+        Some(probe())
+    }
+}
+
+fn local_source_is_cloud_placeholder(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        source_is_cloud_placeholder(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 impl AppRuntime {
     pub fn set_direct_thumbnail_limits(&self, limits: DirectThumbnailLimits) {
         *self
@@ -443,14 +470,14 @@ impl AppRuntime {
             return None;
         }
         if resolved.kind == VolumeKind::Local {
-            let path = path.to_path_buf();
-            let token = cancel_token.clone();
-            return tokio::task::spawn_blocking(move || {
-                iris_thumb_preview::video::extract_video_duration(&path, &token)
-            })
-            .await
-            .ok()
-            .flatten();
+            let probe = run_local_preview_probe(path, local_source_is_cloud_placeholder, || {
+                let path = path.to_path_buf();
+                let token = cancel_token.clone();
+                tokio::task::spawn_blocking(move || {
+                    iris_thumb_preview::video::extract_video_duration(&path, &token)
+                })
+            })?;
+            return probe.await.ok().flatten();
         }
         if !resolved.adapter.capabilities().can_range_read {
             return None;
@@ -488,13 +515,14 @@ impl AppRuntime {
             return None;
         }
         if resolved.kind == VolumeKind::Local {
-            let path = path.to_path_buf();
+            let probe = run_local_preview_probe(path, local_source_is_cloud_placeholder, || {
+                let path = path.to_path_buf();
+                tokio::task::spawn_blocking(move || iris_thumb_preview::pdf::pdf_page_count(&path))
+            })?;
             return tokio::select! {
                 biased;
                 _ = cancel_token.cancelled() => None,
-                result = tokio::task::spawn_blocking(move || iris_thumb_preview::pdf::pdf_page_count(&path)) => {
-                    result.ok().flatten()
-                }
+                result = probe => result.ok().flatten(),
             };
         }
         if cfg!(target_os = "macos") || !resolved.adapter.capabilities().can_range_read {
@@ -884,6 +912,32 @@ fn domain_thumbnail_format_from_extension(extension: &str) -> Option<ImageFormat
 mod tests {
     use super::*;
     use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn recognized_cloud_placeholder_skips_automatic_local_metadata_probes() {
+        let path = Path::new(r"C:\cloud\online-only.mp4");
+        let mut video_probe_started = false;
+        let video = run_local_preview_probe(
+            path,
+            |_| true,
+            || {
+                video_probe_started = true;
+            },
+        );
+        assert!(video.is_none());
+        assert!(!video_probe_started, "video probe must not start");
+
+        let mut pdf_probe_started = false;
+        let pdf = run_local_preview_probe(
+            path,
+            |_| true,
+            || {
+                pdf_probe_started = true;
+            },
+        );
+        assert!(pdf.is_none());
+        assert!(!pdf_probe_started, "PDF probe must not start");
+    }
 
     #[cfg(not(target_os = "macos"))]
     #[derive(Default)]
