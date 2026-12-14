@@ -833,6 +833,34 @@ def require_ffmpeg_binding(record, install_dir, expected, ffmpeg_runtime):
             for module in modules]
 
 
+def _decode_preview_timeout_chunk(value):
+    """Decode one captured TimeoutExpired stream to text."""
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if isinstance(value, str):
+        return value
+    try:
+        return str(value)
+    except Exception:
+        return ""
+
+
+def _preview_timeout_tail(stdout, stderr):
+    """Build the bounded tail from TimeoutExpired stdout/stderr.
+
+    Uses the same composition as non-zero exits
+    (``f"{stdout}\n{stderr}"[-PREVIEW_TAIL_CHARS:]``). Returns None when
+    both payloads are empty so no tail field is recorded.
+    """
+    out = _decode_preview_timeout_chunk(stdout)
+    err = _decode_preview_timeout_chunk(stderr)
+    if not out and not err:
+        return None
+    return f"{out}\n{err}"[-PREVIEW_TAIL_CHARS:]
+
+
 def run_installed_preview(args, record=None):
     """Verify the installed payload, then smoke its previews with the validated helper.
 
@@ -912,7 +940,19 @@ def run_installed_preview(args, record=None):
                     [str(helper.resolve()), str(corpus.resolve())], cwd=str(corpus.resolve()),
                     env=env, capture_output=True, text=True, encoding="utf-8",
                     errors="replace", check=False, timeout=args.smoke_timeout_seconds)
-            except (OSError, subprocess.TimeoutExpired) as exc:
+            except subprocess.TimeoutExpired as exc:
+                timeout_stdout = getattr(exc, "stdout", None)
+                if timeout_stdout is None:
+                    timeout_stdout = getattr(exc, "output", None)
+                tail = _preview_timeout_tail(timeout_stdout, getattr(exc, "stderr", None))
+                if record is None:
+                    if tail is not None:
+                        raise ValueError(f"preview smoke timed out: {tail}") from exc
+                    raise ValueError("preview smoke timed out") from exc
+                message = "preview smoke timed out"
+                _fail("preview_smoke", message, tail)
+                raise ValueError(message) from exc
+            except OSError as exc:
                 raise ValueError("validated preview helper could not run") from exc
         if len(completed.stdout) + len(completed.stderr) > MAX_PREVIEW_OUTPUT_CHARS:
             tail = f"{completed.stdout}\n{completed.stderr}"[-PREVIEW_TAIL_CHARS:]

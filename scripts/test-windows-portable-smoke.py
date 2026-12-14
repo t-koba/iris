@@ -730,8 +730,109 @@ class InstalledPreview(unittest.TestCase):
         self.assertEqual(record["status"], "fail")
         self.assertEqual(record["phases"]["payload_verification"], {"status": "pass"})
         self.assertEqual(record["phases"]["preview_smoke"]["status"], "fail")
-        self.assertIn("could not run", record["phases"]["preview_smoke"]["error"])
+        self.assertIn("timed out", record["phases"]["preview_smoke"]["error"].lower())
         self.assertEqual(record["phases"]["runtime_binding"], {"status": "not_run"})
+        self.assertNotIn("preview_output_tail", record)
+
+    def test_helper_timeout_preserves_progress_tail(self):
+        filler = "x" * 1500
+        suffix = "TIMEOUT-PROGRESS-END-9f3a7c2e"
+        stdout = "rendering landscape.jpg\n" + filler + suffix
+        stderr = "helper stderr " + "y" * 800 + suffix
+
+        def timeout_spawn(argv, *, cwd, env, capture_output, text, encoding,
+                          errors, check, timeout):
+            self.assertEqual(argv, [str(self.helper.resolve()), str(self.corpus.resolve())])
+            self.assertEqual(cwd, str(self.corpus.resolve()))
+            self.assertEqual(timeout, 300)
+            raise subprocess.TimeoutExpired(argv, timeout, output=stdout, stderr=stderr)
+
+        self.fake = timeout_spawn
+        record = self.invoke()
+        self.assertEqual(record["status"], "fail")
+        self.assertEqual(record["phases"]["payload_verification"], {"status": "pass"})
+        self.assertEqual(record["phases"]["preview_smoke"]["status"], "fail")
+        self.assertIn("timed out", record["phases"]["preview_smoke"]["error"].lower())
+        self.assertEqual(record["phases"]["runtime_binding"], {"status": "not_run"})
+        tail = record.get("preview_output_tail")
+        self.assertIsNotNone(tail)
+        self.assertLessEqual(len(tail), SMOKE.PREVIEW_TAIL_CHARS)
+        self.assertEqual(tail, f"{stdout}\n{stderr}"[-SMOKE.PREVIEW_TAIL_CHARS:])
+        self.assertTrue(tail.endswith(suffix))
+        # The short summary must not embed the bounded tail.
+        self.assertNotIn(suffix, record["phases"]["preview_smoke"]["error"])
+        self.assertNotIn(suffix, record["error"])
+
+    def test_helper_timeout_bytes_payloads_are_decoded(self):
+        suffix = "TIMEOUT-BYTES-END-4b1d8f0a"
+        stdout = ("rendering bunny.mp4\n" + "x" * 1500 + suffix).encode("utf-8")
+        stderr = ("helper stderr " + "y" * 800 + suffix).encode("utf-8") + b"\xff\xfe"
+
+        def timeout_spawn(argv, *, cwd, env, capture_output, text, encoding,
+                          errors, check, timeout):
+            raise subprocess.TimeoutExpired(argv, timeout, output=stdout, stderr=stderr)
+
+        self.fake = timeout_spawn
+        record = self.invoke()
+        self.assertEqual(record["status"], "fail")
+        self.assertEqual(record["phases"]["preview_smoke"]["status"], "fail")
+        self.assertIn("timed out", record["phases"]["preview_smoke"]["error"].lower())
+        expected = (f"{stdout.decode('utf-8', errors='replace')}\n"
+                    f"{stderr.decode('utf-8', errors='replace')}")[-SMOKE.PREVIEW_TAIL_CHARS:]
+        self.assertEqual(record.get("preview_output_tail"), expected)
+        self.assertTrue(record["preview_output_tail"].endswith("\ufffd\ufffd"))
+        self.assertLessEqual(len(record["preview_output_tail"]), SMOKE.PREVIEW_TAIL_CHARS)
+
+    def test_helper_timeout_empty_payloads_degrade_gracefully(self):
+        for output, stderr in ((None, None), ("", ""), (None, ""), ("", None), (b"", b"")):
+            with self.subTest(output=output, stderr=stderr):
+                def timeout_spawn(argv, *, cwd, env, capture_output, text, encoding,
+                                  errors, check, timeout, _output=output, _stderr=stderr):
+                    raise subprocess.TimeoutExpired(argv, timeout, output=_output, stderr=_stderr)
+
+                self.fake = timeout_spawn
+                record = self.invoke()
+                self.assertEqual(record["status"], "fail")
+                self.assertEqual(record["phases"]["payload_verification"], {"status": "pass"})
+                self.assertEqual(record["phases"]["preview_smoke"]["status"], "fail")
+                self.assertIn("timed out", record["phases"]["preview_smoke"]["error"].lower())
+                self.assertEqual(record["phases"]["runtime_binding"], {"status": "not_run"})
+                self.assertNotIn("preview_output_tail", record)
+
+    def test_helper_timeout_legacy_path_raises_with_bounded_tail(self):
+        suffix = "TIMEOUT-LEGACY-END-7c2e9a1b"
+        stdout = "rendering sample.jpg\n" + "x" * 1500 + suffix
+        stderr = "helper stderr " + suffix
+
+        def timeout_spawn(argv, *, cwd, env, capture_output, text, encoding,
+                          errors, check, timeout):
+            raise subprocess.TimeoutExpired(argv, timeout, output=stdout, stderr=stderr)
+
+        args = {"command": "installed-preview", "inventory": self.inventory,
+                "result": self.result, "output": self.report, "install_dir": self.install,
+                "setup": self.setup, "helper": self.helper, "corpus": self.corpus,
+                "smoke_timeout_seconds": 300}
+        namespace = type("Args", (), args)()
+        with (patch.object(SMOKE, "windows_version", return_value=self.windows),
+              patch.object(SMOKE, "windows_system_dirs", return_value=[self.system32]),
+              patch.object(SMOKE, "stage_rustc_tools", side_effect=self.stage_tools),
+              patch.object(SMOKE.subprocess, "run", side_effect=timeout_spawn),
+              patch.dict(os.environ, {"IRIS_PREVIEW_LATENCY_WARMUPS": "2",
+                                      "IRIS_PREVIEW_LATENCY_SAMPLES": "21"})):
+            with self.assertRaisesRegex(ValueError, "timed out"):
+                SMOKE.run_installed_preview(namespace, None)
+        try:
+            with (patch.object(SMOKE, "windows_version", return_value=self.windows),
+                  patch.object(SMOKE, "windows_system_dirs", return_value=[self.system32]),
+                  patch.object(SMOKE, "stage_rustc_tools", side_effect=self.stage_tools),
+                  patch.object(SMOKE.subprocess, "run", side_effect=timeout_spawn),
+                  patch.dict(os.environ, {"IRIS_PREVIEW_LATENCY_WARMUPS": "2",
+                                          "IRIS_PREVIEW_LATENCY_SAMPLES": "21"})):
+                SMOKE.run_installed_preview(namespace, None)
+        except ValueError as exc:
+            self.assertIn("timed out", str(exc).lower())
+            self.assertIn(suffix, str(exc))
+            self.assertLessEqual(len(str(exc)), len("preview smoke timed out: ") + SMOKE.PREVIEW_TAIL_CHARS)
 
     def test_payload_failure_leaves_later_stages_not_run(self):
         (self.install / "avcodec-62.dll").write_bytes(b"tampered ffmpeg bytes")
