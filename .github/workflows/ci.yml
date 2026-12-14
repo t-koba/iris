@@ -1170,6 +1170,92 @@ jobs:
       source_sha: ${{ github.sha }}
       linux_opt_level_3_diagnostic: true
 
+  parity-aa-diagnostic:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    continue-on-error: true
+    env:
+      IRIS_FFMPEG_JOBS: ${{ vars.IRIS_FFMPEG_JOBS || 2 }}
+      IRIS_FFMPEG_BUILD_SECONDS: ${{ vars.IRIS_FFMPEG_BUILD_SECONDS || 3600 }}
+      IRIS_FFMPEG_FETCH_SECONDS: ${{ vars.IRIS_FFMPEG_FETCH_SECONDS || 300 }}
+      IRIS_FFMPEG_FETCH_RETRIES: ${{ vars.IRIS_FFMPEG_FETCH_RETRIES || 1 }}
+      IRIS_FFMPEG_FETCH_RETRY_DELAY_SECONDS: ${{ vars.IRIS_FFMPEG_FETCH_RETRY_DELAY_SECONDS || 2 }}
+      IRIS_FFMPEG_COMMAND_SECONDS: ${{ vars.IRIS_FFMPEG_COMMAND_SECONDS || 60 }}
+      IRIS_FFMPEG_COMMAND_BYTES: ${{ vars.IRIS_FFMPEG_COMMAND_BYTES || 32768 }}
+      IRIS_FFMPEG_MAX_NATIVE_FILES: ${{ vars.IRIS_FFMPEG_MAX_NATIVE_FILES || 256 }}
+      IRIS_FFMPEG_MAX_REPORT_BYTES: ${{ vars.IRIS_FFMPEG_MAX_REPORT_BYTES || 266240 }}
+      IRIS_PREVIEW_CORPUS_MAX_BYTES: ${{ vars.IRIS_PREVIEW_CORPUS_MAX_BYTES || 40000000 }}
+      IRIS_PREVIEW_CORPUS_TIMEOUT_SECONDS: ${{ vars.IRIS_PREVIEW_CORPUS_TIMEOUT_SECONDS || 60 }}
+      IRIS_PREVIEW_CORPUS_RETRIES: ${{ vars.IRIS_PREVIEW_CORPUS_RETRIES || 4 }}
+      IRIS_PREVIEW_CORPUS_RETRY_DELAY_SECONDS: ${{ vars.IRIS_PREVIEW_CORPUS_RETRY_DELAY_SECONDS || 2 }}
+      IRIS_PREVIEW_CORPUS_MAX_RETRY_DELAY_SECONDS: ${{ vars.IRIS_PREVIEW_CORPUS_MAX_RETRY_DELAY_SECONDS || 30 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch pinned baseline commit for paired parity
+        shell: bash
+        run: |
+          git fetch origin refs/heads/main
+          git cat-file -e 8e55c491f27b3cb9ca7c7245610812d3e7dcb5cc^{commit}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.99.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: parity-macos-cargo
+          cache-targets: false
+      - name: Install system dependencies
+        run: brew install pkg-config gnupg nasm cmake
+      - name: Fetch locked Rust inputs before offline parity runs
+        run: cargo fetch --locked
+      - name: Validate pinned macOS runtime contracts
+        run: python3 scripts/test-macos-ffmpeg.py
+      - name: Build pinned FFmpeg runtime for macOS parity smoke
+        shell: bash
+        run: |
+          prefix="$RUNNER_TEMP/iris-ffmpeg-pinned"
+          python3 scripts/macos-ffmpeg.py prepare "$prefix"
+          {
+            echo "FFMPEG_DIR=$prefix"
+            echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig"
+            echo "PKG_CONFIG_LIBDIR=$prefix/lib/pkgconfig"
+            echo "DYLD_LIBRARY_PATH=$prefix/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+          } >> "$GITHUB_ENV"
+          # GITHUB_ENV only reaches later steps; export here for this assertion.
+          export PKG_CONFIG_PATH="$prefix/lib/pkgconfig"
+          export PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig"
+          test "$(pkg-config --variable=prefix libavcodec)" = "$prefix"
+      - name: Fetch preview corpus bytes
+        run: python3 scripts/fetch-preview-corpus.py --output "$RUNNER_TEMP/iris-preview-corpus"
+      - name: Apply product build profile to macOS parity smoke
+        shell: bash
+        run: |
+          echo "CARGO_PROFILE_RELEASE_OPT_LEVEL=$(python3 scripts/product_build_profile.py --platform macos)" >> "$GITHUB_ENV"
+      - name: Produce macOS A/A same-build control (diagnostic only)
+        continue-on-error: true
+        shell: bash
+        run: python3 scripts/parity_source_compare.py --aa-control --repo . --baseline $GITHUB_SHA --candidate $GITHUB_SHA --corpus "$RUNNER_TEMP/iris-preview-corpus" --output audit/parity/aa-macos.json
+      - name: Summarize macOS A/A noise floor (diagnostic only)
+        continue-on-error: true
+        shell: bash
+        run: |
+          echo "diagnostic: macOS A/A noise-floor summary (never gate evidence)"
+          python3 -c "import importlib.util, json, pathlib; spec=importlib.util.spec_from_file_location('release_parity', 'scripts/release-parity.py'); m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m); report=json.loads(pathlib.Path('audit/parity/aa-macos.json').read_text()); policy=m.load_policy(pathlib.Path('scripts/release-parity.json')); [print(f\"diagnostic {row['operation']}: effect_ns={row['effect_ns']:.3f} sd_ns={row['sd_ns']:.3f} upper_bound_ns={row['upper_bound_ns']:.3f} margin_ns={row['margin_ns']:.3f} within_margin={row['within_margin']}\") for row in m.aa_control_summary(report, policy)]"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: aa-parity-macos
+          path: audit/parity/aa-macos.json
+          if-no-files-found: error
+
   windows-release-export-rehearsal:
     if: github.event_name == 'workflow_dispatch'
     permissions:
