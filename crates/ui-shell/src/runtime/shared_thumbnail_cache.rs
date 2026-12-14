@@ -185,14 +185,13 @@ fn open_source_nonblocking(source: &Path) -> Option<std::fs::File> {
 /// [`load_verified`] with an explicit base directory (see
 /// [`shared_thumbnail_path_in`]).
 ///
-/// No-hydration policy: on Windows, online-only Cloud Files placeholders
-/// (recall-on-data-access set; pinned intent does not clear it) miss without
-/// opening the source, so browse-time lookup never hydrates (downloads)
-/// them. Explicit opens still hydrate through the backend adapter read
-/// path; this lookup only skips background thumbnail reuse.
+/// No-hydration policy: on Windows, Cloud Files placeholders with a
+/// recall-on-open or recall-on-data-access flag in enumeration data miss
+/// without opening the source. Stat-visible recall-on-data-access remains a
+/// fallback; pinned intent does not clear either recall signal. Explicit opens
+/// still use the backend adapter read path.
 pub(crate) fn load_verified_in(base: &Path, source: &Path, max_dimension: u32) -> Option<Vec<u8>> {
-    // Windows Cloud Files: opening a recall-on-open placeholder hydrates it,
-    // so classify from stat-only attributes first and miss before any open.
+    // Skip recognized Cloud Files placeholders before opening source bytes.
     #[cfg(windows)]
     if super::thumbnail_bridge::source_is_cloud_placeholder(source) {
         return None;
