@@ -1516,4 +1516,131 @@ mod tests {
         unpremultiply_rgba(&mut pixels);
         assert_eq!(pixels, [128, 64, 32, 128, 20, 30, 40, 255]);
     }
+    /// Bounded JPEG 2000 decoder parity matrix (issue wi_8b9d4cb rev2).
+    ///
+    /// Provenance: the previous decoder was `jpeg2k 0.10.1` with the
+    /// `openjpeg-sys 1.0.12` C-OpenJPEG backend (removed in commit `7d0b311`
+    /// "Replace OpenJPEG C decoder with pure-Rust openjp2 backend"). The
+    /// production route under test is `decode_bytes` -> TLM/SOT guard ->
+    /// `openjpeg2-pure-rs 0.1.1` (workspace alias `openjp2`) -> scaling in
+    /// `openjp2_to_dynamic`. Fixtures are encoded in-test by the dev-only
+    /// `jpeg2k 0.11.0` -> `openjp2 0.7.2` backend with default (lossless
+    /// reversible 5-3, `num_resolutions(2)` for the 4x3 size) parameters.
+    ///
+    /// Limitation (read before extending any parity claim): the ENCODER here
+    /// is single-source, so fixture generation is circular by construction;
+    /// no golden outputs from the retired C decoder survive in-tree to compare
+    /// against. What IS independently verified: the same fixture bytes decode
+    /// to byte-identical pixels under (a) ffmpeg's native `jpeg2000` decoder
+    /// (`ffmpeg -hide_banner -h decoder=jpeg2000`, exact on all six cases via
+    /// `-pix_fmt gray/rgb24/rgba/gray16le/rgb48le/ya8`) and (b) ImageMagick
+    /// `magick identify/convert` (JP2 2.5.3 delegate: correct size/depth on
+    /// all six, exact gray8 pixels). Both checks were run offline in the
+    /// sandbox at the time of writing; they are not re-run by this test.
+    /// This test pins the production decoder's OUTPUT hashes so any future
+    /// decoder change fails loudly. It establishes parity only for this
+    /// bounded matrix, never general JPEG 2000 parity.
+    ///
+    /// Coverage matrix (4x3, lossless, exact round-trip, 16-bit hashes assume
+    /// little-endian `as_bytes` as on all CI targets):
+    /// gray8->Luma8, rgb8->Rgb8, rgba8->Rgba8, gray16->Luma16,
+    /// rgb16->Rgb16, luma+alpha8->LumaA8.
+    #[test]
+    fn bounded_jpeg2000_parity_matrix_pins_decoder_outputs() {
+        use sha2::{Digest, Sha256};
+        fn sha256_hex(bytes: &[u8]) -> String {
+            Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        }
+        let cases: Vec<(&str, DynamicImage, &str, &str)> = vec![
+            (
+                "gray8",
+                DynamicImage::ImageLuma8(image::GrayImage::from_fn(4, 3, |x, y| {
+                    image::Luma([(x * 64 + y * 16) as u8])
+                })),
+                "Luma8",
+                "051389022aad54e6d27763679880b9f97b7671dcd7376b5fc6d870b3c7f61404",
+            ),
+            (
+                "rgb8",
+                DynamicImage::ImageRgb8(image::RgbImage::from_fn(4, 3, |x, y| {
+                    image::Rgb([(x * 64) as u8, (y * 80) as u8, 128])
+                })),
+                "Rgb8",
+                "f716eecd4a4bf6945cba3a09ccd1bcb98127466ba302039c909ee4dcc186b88d",
+            ),
+            (
+                "rgba8",
+                DynamicImage::ImageRgba8(image::RgbaImage::from_fn(4, 3, |x, y| {
+                    image::Rgba([(x * 64) as u8, (y * 80) as u8, 128, (x * 32 + 127) as u8])
+                })),
+                "Rgba8",
+                "94ede6a50100f5b6432bbaeb59ed0695f753fcfd7acac3ec7cd3574866ca988c",
+            ),
+            (
+                "gray16",
+                DynamicImage::ImageLuma16(image::ImageBuffer::from_fn(4, 3, |x, y| {
+                    image::Luma([((x * 1000 + y * 5000) % 65536) as u16])
+                })),
+                "Luma16",
+                "433e1f890ae54d3ad86c8a375ba4c9044b6cb7f140d2945bb5d4aa14adb86f24",
+            ),
+            (
+                "rgb16",
+                DynamicImage::ImageRgb16(image::ImageBuffer::from_fn(4, 3, |x, y| {
+                    image::Rgb([
+                        ((x * 1000) % 65536) as u16,
+                        ((y * 8000) % 65536) as u16,
+                        32768,
+                    ])
+                })),
+                "Rgb16",
+                "50925aa66b9c9316ebd5c1ead3f1ff7ea2a7dc0ccc8f32fe3d3db2ddc9b3fa3e",
+            ),
+            (
+                "lumaA8",
+                DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_fn(4, 3, |x, y| {
+                    image::LumaA([(x * 64) as u8, (200 - y * 10) as u8])
+                })),
+                "LumaA8",
+                "ca1936bb92d0fc0f448630acd8994d6ed94230753d3544b803e9ba4d8b092f0e",
+            ),
+        ];
+        for (name, original) in cases.iter().map(|(n, img, _, _)| (n, img)) {
+            let bytes = jpeg2k::Image::from_dynamic_image(original)
+                .encode_jp2(
+                    jpeg2k::EncodeParameters::new()
+                        .num_resolutions(2)
+                        .comment("iris bounded J2K parity v1"),
+                )
+                .unwrap_or_else(|error| panic!("encode {name} fixture: {error:?}"));
+            // Sanity: the matrix exercises the JP2 container route.
+            assert!(
+                bytes.starts_with(&[0, 0, 0, 12, b'j', b'P', b' ', b' ']),
+                "{name} fixture is not a JP2 file"
+            );
+            let decoded =
+                decode_bytes(&bytes).unwrap_or_else(|| panic!("{name} fixture failed to decode"));
+            assert_eq!((decoded.width(), decoded.height()), (4, 3), "{name} dims");
+            let variant = match &decoded {
+                DynamicImage::ImageLuma8(_) => "Luma8",
+                DynamicImage::ImageLumaA8(_) => "LumaA8",
+                DynamicImage::ImageRgb8(_) => "Rgb8",
+                DynamicImage::ImageRgba8(_) => "Rgba8",
+                DynamicImage::ImageLuma16(_) => "Luma16",
+                DynamicImage::ImageLumaA16(_) => "LumaA16",
+                DynamicImage::ImageRgb16(_) => "Rgb16",
+                DynamicImage::ImageRgba16(_) => "Rgba16",
+                _ => "OTHER",
+            };
+            let expected_variant = cases.iter().find(|(n, _, _, _)| n == name).unwrap().2;
+            assert_eq!(variant, expected_variant, "{name} color conversion");
+            // Lossless 5-3: production output must equal the source pixels.
+            assert_eq!(decoded.as_bytes(), original.as_bytes(), "{name} pixels");
+            let pinned = cases.iter().find(|(n, _, _, _)| n == name).unwrap().3;
+            assert_eq!(sha256_hex(decoded.as_bytes()), pinned, "{name} output hash");
+        }
+    }
 }
