@@ -69,6 +69,110 @@ pub(crate) fn cloud_placeholder_enumeration_hydration_risk(file_attributes: u32)
     file_attributes & (FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0
 }
 
+/// Cloud Files placeholder-state flags reported by
+/// `CfGetPlaceholderStateFromAttributeTag` (CldApi, Windows 10 1709+). Values
+/// mirror `CF_PLACEHOLDER_STATE_*` in `windows-sys` 0.61.2
+/// (`Win32_Storage_CloudFilters`): a bitmask where `INVALID` is all bits set.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const CF_PLACEHOLDER_STATE_NO_STATES: u32 = 0;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const CF_PLACEHOLDER_STATE_PARTIAL: u32 = 16;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK: u32 = 32;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const CF_PLACEHOLDER_STATE_INVALID: u32 = u32::MAX;
+
+/// Classifies a `CF_PLACEHOLDER_STATE` value as an *additional*
+/// hydration-risk signal. Only the partial-content flags add risk; every other
+/// value (including `NO_STATES` and `INVALID`) contributes nothing, so the
+/// existing recall-bit classification is never relaxed. `INVALID` is excluded
+/// first because it has every bit set, including the partial-content bits.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn cloud_placeholder_state_hydration_risk(placeholder_state: u32) -> bool {
+    placeholder_state != CF_PLACEHOLDER_STATE_INVALID
+        && placeholder_state
+            & (CF_PLACEHOLDER_STATE_PARTIAL | CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK)
+            != 0
+}
+
+/// Fail-closed composition of the enumeration recall-bit signal with the Cloud
+/// Files placeholder-state signal: the state can only add hydration-risk
+/// classifications, never remove ones the recall bits produce. A missing state
+/// (`None`, e.g. CldApi unavailable) leaves the recall-bit outcome unchanged.
+/// This observation is pre-open only; it does not prevent the file from
+/// hydrating between this check and a later open.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn cloud_placeholder_enumeration_hydration_risk_with_state(
+    file_attributes: u32,
+    placeholder_state: Option<u32>,
+) -> bool {
+    cloud_placeholder_enumeration_hydration_risk(file_attributes)
+        || placeholder_state.is_some_and(cloud_placeholder_state_hydration_risk)
+}
+
+/// `CfGetPlaceholderStateFromAttributeTag` (CldApi.dll, `system` ABI),
+/// resolved dynamically so hosts without CldApi keep recall-bit behavior.
+#[cfg(windows)]
+type CfPlaceholderStateFromAttributeTagFn = unsafe extern "system" fn(u32, u32) -> u32;
+
+#[cfg(windows)]
+extern "system" {
+    fn GetModuleHandleW(module_name: *const u16) -> isize;
+    fn LoadLibraryW(file_name: *const u16) -> isize;
+    fn GetProcAddress(module: isize, proc_name: *const u8) -> *const core::ffi::c_void;
+}
+
+#[cfg(windows)]
+fn resolve_cf_placeholder_state_fn() -> Option<CfPlaceholderStateFromAttributeTagFn> {
+    const CLDAPI_DLL: [u16; 11] = [
+        b'c' as u16,
+        b'l' as u16,
+        b'd' as u16,
+        b'a' as u16,
+        b'p' as u16,
+        b'i' as u16,
+        b'.' as u16,
+        b'd' as u16,
+        b'l' as u16,
+        b'l' as u16,
+        0,
+    ];
+    const PROC_NAME: &[u8] = b"CfGetPlaceholderStateFromAttributeTag\0";
+    // SAFETY: both loader calls receive valid NUL-terminated strings; a null
+    // module handle means CldApi is unavailable and maps to `None`.
+    let module = unsafe { GetModuleHandleW(CLDAPI_DLL.as_ptr()) };
+    let module = if module != 0 {
+        module
+    } else {
+        unsafe { LoadLibraryW(CLDAPI_DLL.as_ptr()) }
+    };
+    if module == 0 {
+        return None;
+    }
+    // SAFETY: `PROC_NAME` is NUL-terminated; a null result means the export is
+    // missing. A non-null address is cast to the documented signature.
+    let address = unsafe { GetProcAddress(module, PROC_NAME.as_ptr()) };
+    if address.is_null() {
+        return None;
+    }
+    Some(address as CfPlaceholderStateFromAttributeTagFn)
+}
+
+/// Queries `CfGetPlaceholderStateFromAttributeTag` for `(attributes, tag)`
+/// without linking CldApi at load time. Returns `None` when CldApi (or its
+/// export) is unavailable; otherwise the raw `CF_PLACEHOLDER_STATE` for
+/// `cloud_placeholder_state_hydration_risk` to classify.
+#[cfg(windows)]
+fn cf_placeholder_state_from_attributes(file_attributes: u32, reparse_tag: u32) -> Option<u32> {
+    static RESOLVED: std::sync::OnceLock<Option<CfPlaceholderStateFromAttributeTagFn>> =
+        std::sync::OnceLock::new();
+    let function = (*RESOLVED.get_or_init(resolve_cf_placeholder_state_fn))?;
+    // SAFETY: `function` is the CldApi export resolved by name with the
+    // documented `(u32, u32) -> u32` signature; the call passes only values and
+    // receives a state enum, touching no caller memory.
+    Some(unsafe { function(file_attributes, reparse_tag) })
+}
+
 /// Win32 symbolic-link reparse tag, returned in `WIN32_FIND_DATAW::dwReserved0`.
 #[cfg(windows)]
 const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
@@ -207,7 +311,15 @@ fn source_is_cloud_placeholder_with(
             // original path to proceed to a content open without the guard.
             return followed_link || stat_hydration_risk(&target);
         };
-        if cloud_placeholder_enumeration_hydration_risk(attributes) {
+        // The placeholder state is fail-closed: it can only add risk, so a
+        // partially-on-disk file with clean recall bits still classifies as a
+        // hydration risk, while NO_STATES/INVALID/unavailable leave the
+        // recall-bit outcome unchanged. This check observes pre-open metadata
+        // only; it does not prevent hydration racing a later open.
+        if cloud_placeholder_enumeration_hydration_risk_with_state(
+            attributes,
+            cf_placeholder_state_from_attributes(attributes, reparse_tag),
+        ) {
             return true;
         }
         if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 || reparse_tag != IO_REPARSE_TAG_SYMLINK {
@@ -1620,6 +1732,77 @@ mod tests {
         ));
         assert!(!cloud_placeholder_enumeration_hydration_risk(
             0x0000_0001 | 0x0000_0020
+        ));
+    }
+
+    #[test]
+    fn thumbnail_cloud_placeholder_state_hydration_risk_mapping() {
+        // Only the partial-content flags add risk.
+        assert!(!cloud_placeholder_state_hydration_risk(
+            CF_PLACEHOLDER_STATE_NO_STATES
+        ));
+        assert!(cloud_placeholder_state_hydration_risk(
+            CF_PLACEHOLDER_STATE_PARTIAL
+        ));
+        assert!(cloud_placeholder_state_hydration_risk(
+            CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK
+        ));
+        assert!(cloud_placeholder_state_hydration_risk(
+            CF_PLACEHOLDER_STATE_PARTIAL | CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK
+        ));
+        // INVALID has every bit set (including the partial-content bits) yet
+        // must never add risk on its own.
+        assert!(!cloud_placeholder_state_hydration_risk(
+            CF_PLACEHOLDER_STATE_INVALID
+        ));
+        // Other state flags alone add no risk.
+        assert!(!cloud_placeholder_state_hydration_risk(1)); // PLACEHOLDER
+        assert!(!cloud_placeholder_state_hydration_risk(2)); // SYNC_ROOT
+        assert!(!cloud_placeholder_state_hydration_risk(4)); // ESSENTIAL_PROP_PRESENT
+        assert!(!cloud_placeholder_state_hydration_risk(8)); // IN_SYNC
+        assert!(!cloud_placeholder_state_hydration_risk(8 | 1));
+    }
+
+    #[test]
+    fn thumbnail_cloud_placeholder_enumeration_state_composition() {
+        // Partial states classify as hydration risk even with clean recall bits.
+        assert!(cloud_placeholder_enumeration_hydration_risk_with_state(
+            0,
+            Some(CF_PLACEHOLDER_STATE_PARTIAL),
+        ));
+        assert!(cloud_placeholder_enumeration_hydration_risk_with_state(
+            0,
+            Some(CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK),
+        ));
+        // NO_STATES preserves the recall-bit outcome both ways.
+        assert!(!cloud_placeholder_enumeration_hydration_risk_with_state(
+            0,
+            Some(CF_PLACEHOLDER_STATE_NO_STATES),
+        ));
+        assert!(cloud_placeholder_enumeration_hydration_risk_with_state(
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            Some(CF_PLACEHOLDER_STATE_NO_STATES),
+        ));
+        assert!(cloud_placeholder_enumeration_hydration_risk_with_state(
+            FILE_ATTRIBUTE_RECALL_ON_OPEN,
+            Some(CF_PLACEHOLDER_STATE_NO_STATES),
+        ));
+        // INVALID never relaxes a recall-bit risk classification.
+        assert!(cloud_placeholder_enumeration_hydration_risk_with_state(
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            Some(CF_PLACEHOLDER_STATE_INVALID),
+        ));
+        assert!(!cloud_placeholder_enumeration_hydration_risk_with_state(
+            0,
+            Some(CF_PLACEHOLDER_STATE_INVALID),
+        ));
+        // An unavailable CldApi leaves existing behavior unchanged.
+        assert!(!cloud_placeholder_enumeration_hydration_risk_with_state(
+            0, None,
+        ));
+        assert!(cloud_placeholder_enumeration_hydration_risk_with_state(
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            None,
         ));
     }
 }
