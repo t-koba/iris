@@ -60,6 +60,7 @@ jobs:
           components: rustfmt, clippy
       - name: Install build tools (not system FFmpeg)
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*
           sudo apt-get update
           sudo apt-get install -y build-essential clang nasm pkg-config patchelf zsh dpkg-dev curl gnupg zlib1g-dev libbz2-dev liblzma-dev
       - name: Check lightweight runtime contracts

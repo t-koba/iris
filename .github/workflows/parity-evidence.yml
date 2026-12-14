@@ -62,6 +62,7 @@ jobs:
         run: python3 scripts/test-parity-source-compare.py CanonicalPdfiumRuntimeTests ParitySourceCompareTests.test_linux_pdfium_path_matches_map_file_names_not_the_gate_value
       - name: Install product build tools (no system FFmpeg)
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*
           sudo apt-get update
           sudo apt-get install -y zsh pkg-config clang dpkg-dev build-essential nasm patchelf curl gnupg zlib1g-dev libbz2-dev liblzma-dev
       - name: Fetch locked Rust inputs before offline parity runs

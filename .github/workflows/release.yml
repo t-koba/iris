@@ -347,6 +347,7 @@ jobs:
           shared-key: release-linux-cargo
       - name: Install system dependencies
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*
           sudo apt-get update
           sudo apt-get install -y zsh pkg-config clang dpkg-dev build-essential nasm patchelf curl gnupg zlib1g-dev libbz2-dev liblzma-dev xvfb xauth xdotool x11-utils libgl1-mesa-dri mesa-vulkan-drivers libxkbcommon-x11-0
       - name: Fetch locked Rust inputs before offline packaging
