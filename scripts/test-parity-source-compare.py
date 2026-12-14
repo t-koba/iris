@@ -1123,5 +1123,58 @@ class BuildScriptContractTests(unittest.TestCase):
                     self.assertEqual(outputs, ['release|Some("1")', 'release|Some("2")'])
 
 
+class AaControlTests(unittest.TestCase):
+    """Same-build noise-floor control: identical revisions, diagnostic label."""
+
+    def namespace(self, temporary, baseline, candidate, aa_control):
+        return mock.Mock(
+            linux_opt3_faults=False, repo=Path(temporary) / 'repo',
+            corpus=Path(temporary) / 'corpus', output=Path(temporary) / 'out.json',
+            baseline=baseline, candidate=candidate, warmups=m.WARMUPS_PER_BLOCK,
+            samples=m.SAMPLES_PER_SIDE, pdfium_library=None, aa_control=aa_control)
+
+    def test_aa_control_requires_identical_revisions(self):
+        with tempfile.TemporaryDirectory(prefix='iris-parity-aa-') as temporary:
+            (Path(temporary) / 'repo').mkdir()
+            (Path(temporary) / 'corpus').mkdir()
+            args = self.namespace(temporary, 'a' * 40, 'b' * 40, True)
+            with self.assertRaisesRegex(ValueError, 'same revision'):
+                m.compare(args)
+
+    def test_aa_control_passes_validation_with_identical_revisions(self):
+        with tempfile.TemporaryDirectory(prefix='iris-parity-aa-') as temporary:
+            (Path(temporary) / 'repo').mkdir()
+            (Path(temporary) / 'corpus').mkdir()
+            args = self.namespace(temporary, 'a' * 40, 'a' * 40, True)
+            with mock.patch.object(m, 'worktree',
+                                   side_effect=RuntimeError('reached worktree')):
+                with self.assertRaisesRegex(RuntimeError, 'reached worktree'):
+                    m.compare(args)
+
+    def test_aa_control_marks_reports_diagnostic_only(self):
+        base = dict(schema='iris.parity_source_compare.v1', limits='base limits.')
+        untouched = m.mark_aa_control(base, False)
+        self.assertEqual(untouched, base)
+        self.assertNotIn('diagnostic_control', untouched)
+        self.assertNotIn('gate_eligible', untouched)
+        marked = m.mark_aa_control(base, True)
+        self.assertEqual(marked['diagnostic_control'], 'aa-same-build')
+        self.assertIs(marked['gate_eligible'], False)
+        self.assertTrue(marked['limits'].startswith('base limits.'))
+        self.assertIn('never release-gate evidence', marked['limits'])
+        self.assertNotIn('diagnostic_control', base)
+        with self.assertRaises(ValueError):
+            m.mark_aa_control([], True)
+
+    def test_aa_control_mode_leaves_normal_budget_checks_unchanged(self):
+        with tempfile.TemporaryDirectory(prefix='iris-parity-aa-') as temporary:
+            (Path(temporary) / 'repo').mkdir()
+            (Path(temporary) / 'corpus').mkdir()
+            args = self.namespace(temporary, 'a' * 40, 'a' * 40, False)
+            args.warmups = 0
+            with self.assertRaisesRegex(ValueError, 'iteration budget'):
+                m.compare(args)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -19,7 +19,9 @@ correctness/output validation. Standard corpus blocks run in fresh processes
 per operation; the Linux fault probe keeps its sequential workload. This script writes a bounded JSON report, never
 uploads bytes, changes release policy or asserts parity. Baseline dependencies
 may need network; run with CARGO_NET_OFFLINE=true only when both dependency sets
-are already cached.
+are already cached. With --aa-control, baseline and candidate must be the same
+revision; the report is then labeled as a same-build noise-floor control for
+diagnostic comparison only and can never satisfy the release gate.
 """
 
 import argparse
@@ -84,6 +86,7 @@ SHA_PATTERN = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 CORPUS_MANIFEST = Path("tests/preview-corpus/fixtures.json")
 PARITY_CLAIM = "none; report-only diagnostic, release hold unchanged"
+AA_CONTROL_MARKER = "aa-same-build"
 FFMPEG_POLICY = Path("packaging/linux/ffmpeg.json")
 PINNED_FFMPEG_LICENSE = "LGPL version 2.1 or later"
 # Windows uses the pinned vcpkg port, whose MSVC/platform flags necessarily differ
@@ -660,6 +663,25 @@ def identity_schema_matches(baseline_section, candidate_section):
     return True
 
 
+def mark_aa_control(report, enabled):
+    """Label a same-revision control report diagnostic; normal reports are untouched.
+
+    An A/A control runs the identical measurement with baseline and candidate
+    pinned to the same revision. The marker keeps such a report from ever
+    satisfying the release gate; the verifier rejects marked reports fail-closed.
+    """
+    require(type(report) is dict, 'invalid report for control marking')
+    if not enabled:
+        return report
+    marked = dict(report)
+    marked['diagnostic_control'] = AA_CONTROL_MARKER
+    marked['gate_eligible'] = False
+    marked['limits'] = (report.get('limits', '')
+                        + ' A/A same-revision control: baseline and candidate are the same build; '
+                          'diagnostic noise-floor only, never release-gate evidence.')
+    return marked
+
+
 def pairing_plan(baseline, candidate):
     """Split paired medians from legacy-schema comparisons.
 
@@ -910,6 +932,9 @@ def compare(args):
     require(args.warmups == WARMUPS_PER_BLOCK and args.samples == SAMPLES_PER_SIDE
             and ROUNDS * BLOCK_SAMPLES == SAMPLES_PER_SIDE,
             'iteration budget must be 16 rounds of 15 samples with 2 warmups per block')
+    if args.aa_control:
+        require(args.baseline == args.candidate,
+                'A/A control requires baseline and candidate to be the same revision')
     with tempfile.TemporaryDirectory(prefix='iris-parity-source-') as scratch, ExitStack() as stack:
         scratch = Path(scratch)
         baseline = stack.enter_context(worktree(repo, args.baseline, scratch, 'baseline'))
@@ -970,6 +995,7 @@ def compare(args):
                    '15 samples per block pooled to 240 per side with 16 block medians; '
                    'no UI latency, release-gate, platform or feature-parity claim.',
         )
+        report = mark_aa_control(report, args.aa_control)
         if args.linux_opt3_faults:
             for name in HEVC_CONTROLS:
                 control = {side: pool_round_sections(rounds, side, name, {HEVC_OPERATION},
@@ -985,6 +1011,9 @@ def compare(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--linux-opt3-faults', action='store_true')
+    parser.add_argument('--aa-control', action='store_true',
+                        help='same-build noise-floor control: requires --baseline == --candidate; '
+                             'labels the report diagnostic so it can never satisfy the release gate')
     parser.add_argument('--repo', type=Path, default=ROOT)
     parser.add_argument('--baseline', default=BASELINE_SHA)
     parser.add_argument('--candidate', required=True)

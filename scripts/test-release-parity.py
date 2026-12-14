@@ -808,6 +808,75 @@ class ReleaseParityTests(unittest.TestCase):
         result = self.gate()
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_rejects_aa_control_report_as_gate_evidence(self):
+        """A same-build A/A control report is diagnostic and never gate evidence."""
+        report = make_report("linux")
+        report["diagnostic_control"] = m.AA_CONTROL_MARKER
+        report["gate_eligible"] = False
+        self.save("linux", report)
+        result = self.assert_rejected()
+        self.assertIn("diagnostic control", result.stderr)
+
+    def test_aa_positive_control_detects_known_slowdown(self):
+        """A known +5% candidate delay fails the gate; identical series pass the bound."""
+        policy = json.loads(POLICY.read_text(encoding="utf-8"))
+        delayed = make_report("linux", baseline_median=100000, candidate_median=105000)
+        pair = delayed["paired_latency"][0]
+        self.assertEqual(pair["round_deltas_ns"], [5000] * m.ROUNDS)
+        effect, upper, deviation = m.equivalence_upper_bound_ns(
+            pair["balanced_delta_sums_ns"], policy["t_critical_df7"])
+        self.assertAlmostEqual(effect, 5000.0)
+        self.assertAlmostEqual(upper, 5000.0)
+        self.assertAlmostEqual(deviation, 0.0)
+        self.assertGreater(upper, policy["min_relative_effect"] * 100000)
+        self.save("linux", delayed)
+        result = self.assert_rejected()
+        self.assertIn("paired parity estimate", result.stderr)
+        identical = make_report("linux", baseline_median=100000, candidate_median=100000)
+        same = identical["paired_latency"][0]
+        effect, upper, _ = m.equivalence_upper_bound_ns(
+            same["balanced_delta_sums_ns"], policy["t_critical_df7"])
+        self.assertAlmostEqual(effect, 0.0)
+        self.assertAlmostEqual(upper, 0.0)
+        self.save("linux", identical)
+        result = self.gate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_aa_summary_computes_bounds_without_gating(self):
+        """The diagnostic summary reports bounds for A/A controls without raising."""
+        policy = json.loads(POLICY.read_text(encoding="utf-8"))
+        report = make_report("linux", baseline_median=100000, candidate_median=100000)
+        report["diagnostic_control"] = m.AA_CONTROL_MARKER
+        report["gate_eligible"] = False
+        summary = m.aa_control_summary(report, policy)
+        self.assertEqual(len(summary), len(report["paired_latency"]) + 1)
+        for entry in summary:
+            self.assertTrue(entry["within_margin"])
+            self.assertAlmostEqual(entry["effect_ns"], 0.0)
+            self.assertAlmostEqual(entry["upper_bound_ns"], 0.0)
+            self.assertAlmostEqual(entry["margin_ns"],
+                                   policy["min_relative_effect"] * entry["baseline_median_ns"])
+        with self.assertRaises(ValueError):
+            m.aa_control_summary(make_report("linux"), policy)
+
+    def test_aa_summary_reports_inconclusive_without_gating(self):
+        """A near-margin high-variance A/A profile is reported, not raised or passed."""
+        policy = json.loads(POLICY.read_text(encoding="utf-8"))
+        noisy = make_report("linux", baseline_median=100, candidate_median=100,
+                            candidate_deltas=deltas_for_round_medians([100] * 15 + [108], 100))
+        pair = noisy["paired_latency"][0]
+        self.assertEqual(pair["balanced_delta_sums_ns"], [0] * 7 + [8])
+        self.save("linux", noisy)
+        result = self.assert_rejected()
+        self.assertIn("exceeds margin", result.stderr)
+        noisy["diagnostic_control"] = m.AA_CONTROL_MARKER
+        noisy["gate_eligible"] = False
+        summary = m.aa_control_summary(noisy, policy)
+        self.assertTrue(summary)
+        for entry in summary:
+            self.assertFalse(entry["within_margin"])
+            self.assertGreater(entry["upper_bound_ns"], entry["margin_ns"])
+
     def test_rejects_inconclusive_high_variance_near_margin(self):
         """A near-margin mean with a wide bound is inconclusive and rejects.
 

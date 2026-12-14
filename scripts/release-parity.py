@@ -35,7 +35,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from parity_source_compare import (  # noqa: E402
-    BASELINE_SHA, BLOCK_SAMPLES, BUILD_SCRIPT, CORPUS_HARNESS, EXAMPLES,
+    AA_CONTROL_MARKER, BASELINE_SHA, BLOCK_SAMPLES, BUILD_SCRIPT, CORPUS_HARNESS, EXAMPLES,
     FIXTURE, FIXTURE_SHA256, FIXTURE_SIZE, HEVC_CONTROLS, digest,
     HARNESS, IDENTITY_SCHEMA, J2K_OPERATION, PARITY_CLAIM, PREVIEW_OPERATIONS, ROUNDS,
     SAMPLES_PER_SIDE, WARMUPS_PER_BLOCK, WINDOWS_FFMPEG_FORBIDDEN_FLAGS,
@@ -187,6 +187,49 @@ def equivalence_upper_bound_ns(balanced, t_critical):
     deviation = math.sqrt(variance)
     upper = mean + t_critical * (deviation / math.sqrt(count))
     return mean, upper, deviation
+
+
+def aa_control_summary(report, policy):
+    """Diagnostic-only noise-floor summary for a same-build A/A control report.
+
+    Recomputes the gate's equivalence statistics (equivalence_upper_bound_ns over
+    the order-balanced sums with the policy t multiplier) per paired operation and
+    reports effect/sd/upper-bound against the policy margin. Exceeding the margin
+    is reported, never raised: an A/A control is a diagnostic, not gate evidence.
+    Malformed diagnostic input still fails closed.
+    """
+    require(type(report) is dict, 'invalid A/A control report')
+    require(report.get('diagnostic_control') == AA_CONTROL_MARKER,
+            'report is not an A/A same-build control')
+    require(type(policy) is dict, 'invalid A/A policy')
+    multiplier = policy.get('t_critical_df7')
+    require(type(multiplier) is float and multiplier > 0, 'invalid policy t multiplier')
+    relative = policy.get('min_relative_effect')
+    require(type(relative) is float and relative > 0, 'invalid policy relative margin')
+    pairs = report.get('paired_latency')
+    require(type(pairs) is list and pairs
+            and all(type(pair) is dict for pair in pairs),
+            'invalid A/A paired latency')
+    j2k = report.get('paired_j2k')
+    require(type(j2k) is dict, 'invalid A/A paired J2K')
+    summary = []
+    for pair in pairs + [j2k]:
+        operation = pair.get('operation')
+        balanced = pair.get('balanced_delta_sums_ns')
+        baseline = pair.get('baseline_median_ns')
+        require(type(operation) is str and operation, 'invalid A/A operation')
+        require(type(balanced) is list and len(balanced) >= 2
+                and all(type(value) is int for value in balanced),
+                f'invalid A/A balanced sums for {operation}')
+        require(type(baseline) is int and baseline > 0,
+                f'invalid A/A baseline median for {operation}')
+        effect, upper, deviation = equivalence_upper_bound_ns(balanced, multiplier)
+        margin = relative * baseline
+        summary.append(dict(operation=operation, baseline_median_ns=baseline,
+                            effect_ns=effect, sd_ns=deviation,
+                            upper_bound_ns=upper, margin_ns=margin,
+                            within_margin=upper <= margin))
+    return summary
 
 
 def load_policy(path):
@@ -510,6 +553,10 @@ def validate_report(report, path, platform, expected, harness_digests, build_scr
     reject_unknown_verdicts(report, label)
     require(report.get("schema") == REPORT_SCHEMA, f"{label}: unexpected schema")
     require(report.get("parity_claim") == PARITY_CLAIM, f"{label}: unexpected parity_claim")
+    require(report.get("diagnostic_control") is None,
+            f"{label}: diagnostic control report is not gate evidence")
+    require(report.get("gate_eligible", True) is True,
+            f"{label}: report marked not gate eligible")
     require(report.get("measurement_rounds") == measurement_rounds(),
             f"{label}: measurement round alternation mismatch")
     revision = report.get("source_revision")
