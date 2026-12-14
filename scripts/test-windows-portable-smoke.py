@@ -228,9 +228,16 @@ class Portable(unittest.TestCase):
 PRODUCT_PREVIEW = {
     "Iris.exe": b"synthetic exe",
     "pdfium.dll": b"synthetic pdfium",
-    "avcodec-62.dll": b"synthetic ffmpeg",
+    "avcodec-62.dll": b"synthetic ffmpeg avcodec",
+    "avformat-61.dll": b"synthetic ffmpeg avformat",
+    "avutil-58.dll": b"synthetic ffmpeg avutil",
     "FFMPEG-NOTICE.md": b"synthetic notice",
 }
+# The version record below attests majors 62/61/58, which name exactly these
+# versioned inventory entries; the binding requires the whole closure.
+FFMPEG_CLOSURE = ("avcodec-62.dll", "avformat-61.dll", "avutil-58.dll")
+FFMPEG_RUNTIME = {"codec_version": 62, "format_version": 61, "util_version": 58,
+                  "configuration": "synthetic", "license": "LGPL version 2.1 or later"}
 PREVIEW_FIXTURES = ("landscape.jpg", "sample.jpg", "one-page.pdf", "bunny.mp4",
                     "canon-eos-r.cr3", "hevc.mp4")
 
@@ -279,11 +286,9 @@ class InstalledPreview(unittest.TestCase):
         if pdfium is None:
             pdfium = str(self.install / "pdfium.dll")
         if ffmpeg is None:
-            ffmpeg = [{"name": "avcodec-62.dll", "path": str(self.install / "avcodec-62.dll")}]
+            ffmpeg = [{"name": name, "path": str(self.install / name)} for name in FFMPEG_CLOSURE]
         if identity is None:
-            identity = {"ffmpeg_runtime": {
-                "codec_version": 62, "format_version": 61, "util_version": 58,
-                "configuration": "synthetic", "license": "LGPL version 2.1 or later"}}
+            identity = {"ffmpeg_runtime": dict(FFMPEG_RUNTIME)}
         lines = ["PREVIEW_CORRECTNESS " + json.dumps({
             "record": "iris.preview_correctness.v1", "passed": passed,
             "fixtures": [{"filename": name,
@@ -353,8 +358,8 @@ class InstalledPreview(unittest.TestCase):
                        "sha256": digest(PRODUCT_PREVIEW["avcodec-62.dll"])},
                       record["installed_dlls"])
         self.assertEqual(record["ffmpeg_modules"],
-                         [{"name": "avcodec-62.dll",
-                           "path": str((self.install / "avcodec-62.dll").resolve())}])
+                         [{"name": name, "path": str((self.install / name).resolve())}
+                          for name in FFMPEG_CLOSURE])
         self.assertEqual([row["filename"] for row in record["corpus"]["fixtures"]],
                          list(PREVIEW_FIXTURES))
         self.report.write_text(json.dumps(record), encoding="utf-8")
@@ -436,10 +441,10 @@ class InstalledPreview(unittest.TestCase):
     def test_binding_rehash_rejects_bytes_swapped_after_payload_verification(self):
         expected, _ = SMOKE._load_inventory(self.inventory)
         (self.install / "avcodec-62.dll").write_bytes(b"swapped after verification")
-        record = {"modules": [{"name": "avcodec-62.dll",
-                               "path": str(self.install / "avcodec-62.dll")}]}
+        record = {"modules": [{"name": name, "path": str(self.install / name)}
+                              for name in FFMPEG_CLOSURE]}
         with self.assertRaisesRegex(ValueError, "differs from inventory"):
-            SMOKE.require_ffmpeg_binding(record, self.install, expected)
+            SMOKE.require_ffmpeg_binding(record, self.install, expected, dict(FFMPEG_RUNTIME))
 
     def test_unknown_ffmpeg_module_is_rejected(self):
         # An in-tree file outside the inventory never passes payload
@@ -449,7 +454,53 @@ class InstalledPreview(unittest.TestCase):
         expected, _ = SMOKE._load_inventory(self.inventory)
         record = {"modules": [{"name": "avcodec-99.dll", "path": str(extra)}]}
         with self.assertRaisesRegex(ValueError, "not a product file"):
-            SMOKE.require_ffmpeg_binding(record, self.install, expected)
+            SMOKE.require_ffmpeg_binding(record, self.install, expected, dict(FFMPEG_RUNTIME))
+
+    def test_incomplete_ffmpeg_attribution_is_rejected(self):
+        # A lone avcodec module while the inventory ships the full closure
+        # must fail: the binding requires every expected module, not just one.
+        self.fake = self.fake_spawn(self.helper_stdout(
+            ffmpeg=[{"name": "avcodec-62.dll",
+                     "path": str(self.install / "avcodec-62.dll")}]))
+        record = self.invoke()
+        self.assertEqual(record["status"], "fail")
+        self.assertIn("missing from runtime attribution", record["error"])
+
+    def test_duplicate_ffmpeg_record_is_rejected(self):
+        self.fake = self.fake_spawn(self.helper_stdout(ffmpeg_records=2))
+        record = self.invoke()
+        self.assertEqual(record["status"], "fail")
+        self.assertIn("exactly one PREVIEW_FFMPEG_RUNTIME", record["error"])
+
+    def test_ffmpeg_enumeration_error_record_is_rejected(self):
+        # The helper fails closed by emitting no record on enumeration error;
+        # an explicit error-shaped record without a module list is rejected too.
+        for stdout, error in (
+            (self.helper_stdout(ffmpeg_records=0), "exactly one PREVIEW_FFMPEG_RUNTIME"),
+            (self.helper_stdout(ffmpeg={"error": "ffmpeg_enumeration_failed"}), "module list"),
+        ):
+            with self.subTest(error=error):
+                self.fake = self.fake_spawn(stdout)
+                record = self.invoke()
+                self.assertEqual(record["status"], "fail")
+                self.assertIn(error, record["error"])
+
+    def test_ffmpeg_closure_must_match_attested_runtime(self):
+        # The version record attests avutil major 99, but the inventory ships
+        # avutil-58.dll: the closure does not match the attested runtime.
+        runtime = dict(FFMPEG_RUNTIME, util_version=99)
+        self.fake = self.fake_spawn(self.helper_stdout(identity={"ffmpeg_runtime": runtime}))
+        record = self.invoke()
+        self.assertEqual(record["status"], "fail")
+        self.assertIn("does not match the attested runtime", record["error"])
+
+    def test_non_ffmpeg_reported_module_is_rejected(self):
+        expected, _ = SMOKE._load_inventory(self.inventory)
+        record = {"modules": [{"name": name, "path": str(self.install / name)}
+                              for name in FFMPEG_CLOSURE]
+                  + [{"name": "pdfium.dll", "path": str(self.install / "pdfium.dll")}]}
+        with self.assertRaisesRegex(ValueError, "not an FFmpeg library"):
+            SMOKE.require_ffmpeg_binding(record, self.install, expected, dict(FFMPEG_RUNTIME))
 
     def test_stale_ffmpeg_evidence_cannot_pass_final_setup(self):
         record = self.invoke()

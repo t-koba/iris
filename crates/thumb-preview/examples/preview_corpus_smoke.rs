@@ -474,10 +474,15 @@ const FFMPEG_MODULE_STEMS: [&str; 7] = [
 /// The modules come from a snapshot of the process loader, never from PATH or
 /// the install inventory, so a fallback or shadowed DLL reports its own path.
 /// Silent (no record) outside Windows with the `video` feature: only that
-/// configuration can enumerate its loaded modules.
+/// configuration can enumerate its loaded modules. Fail closed on Windows:
+/// no record on enumeration failure or an empty module list, so the
+/// installed smoke's exactly-one-record gate rejects the evidence instead of
+/// binding a partial module list.
 #[cfg(all(windows, feature = "video"))]
 fn print_ffmpeg_runtime() {
-    let modules = loaded_ffmpeg_modules();
+    let Some(modules) = loaded_ffmpeg_modules() else {
+        return;
+    };
     if modules.is_empty() {
         return;
     }
@@ -497,6 +502,7 @@ extern "system" {
     fn Module32FirstW(snapshot: *mut std::ffi::c_void, entry: *mut ModuleEntry32W) -> i32;
     fn Module32NextW(snapshot: *mut std::ffi::c_void, entry: *mut ModuleEntry32W) -> i32;
     fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    fn GetLastError() -> u32;
 }
 
 #[cfg(all(windows, feature = "video"))]
@@ -519,23 +525,44 @@ struct ModuleEntry32W {
 /// Enumerates the loader's module snapshot and keeps the approved FFmpeg
 /// stems; `GetModuleHandleW` cannot probe them because the versioned file
 /// names (for example `avcodec-62.dll`) are not known to this helper.
+///
+/// Fail-closed: any snapshot or walk error, any entry whose name cannot be
+/// decoded (so the stem filter cannot rule it out), and any stem-matched
+/// entry with an undecodable, unterminated or empty path aborts the whole
+/// enumeration (`None`). The gate then emits no record, and the installed
+/// smoke's exactly-one-record gate rejects the evidence instead of binding
+/// a partial module list.
 #[cfg(all(windows, feature = "video"))]
-fn loaded_ffmpeg_modules() -> Vec<serde_json::Value> {
+fn loaded_ffmpeg_modules() -> Option<Vec<serde_json::Value>> {
     use std::os::windows::ffi::OsStringExt;
 
     const TH32CS_SNAPMODULE: u32 = 0x0000_0008;
     const TH32CS_SNAPMODULE32: u32 = 0x0000_0010;
+    // ERROR_NO_MORE_ITEMS: the only clean end of a Toolhelp32 module walk.
+    const NO_MORE_ITEMS: u32 = 18;
 
-    fn entry_strings(entry: &ModuleEntry32W) -> Option<(String, String)> {
-        let name_end = entry.sz_module.iter().position(|unit| *unit == 0)?;
-        let path_end = entry.sz_exe_path.iter().position(|unit| *unit == 0)?;
-        let name = std::ffi::OsString::from_wide(&entry.sz_module[..name_end])
+    fn entry_name(entry: &ModuleEntry32W) -> Option<String> {
+        let end = entry.sz_module.iter().position(|unit| *unit == 0)?;
+        let name = std::ffi::OsString::from_wide(&entry.sz_module[..end])
             .into_string()
             .ok()?;
-        let path = std::ffi::OsString::from_wide(&entry.sz_exe_path[..path_end])
+        (!name.is_empty()).then_some(name)
+    }
+
+    fn entry_path(entry: &ModuleEntry32W) -> Option<String> {
+        let end = entry.sz_exe_path.iter().position(|unit| *unit == 0)?;
+        let path = std::ffi::OsString::from_wide(&entry.sz_exe_path[..end])
             .into_string()
             .ok()?;
-        (!name.is_empty() && !path.is_empty()).then_some((name, path))
+        (!path.is_empty()).then_some(path)
+    }
+
+    fn is_ffmpeg_module(name: &str) -> bool {
+        let lower = name.to_lowercase();
+        lower.ends_with(".dll")
+            && FFMPEG_MODULE_STEMS
+                .iter()
+                .any(|stem| lower.starts_with(stem))
     }
 
     let mut modules = Vec::new();
@@ -543,7 +570,7 @@ fn loaded_ffmpeg_modules() -> Vec<serde_json::Value> {
         // SAFETY: snapshot of the current process; the handle is closed below.
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, 0);
         if (snapshot as isize) == -1 {
-            return modules;
+            return None;
         }
         let mut entry = ModuleEntry32W {
             dw_size: std::mem::size_of::<ModuleEntry32W>() as u32,
@@ -558,26 +585,43 @@ fn loaded_ffmpeg_modules() -> Vec<serde_json::Value> {
             sz_exe_path: [0; 260],
         };
         // SAFETY: `entry.dw_size` is initialized; the snapshot stays open.
-        let mut more = Module32FirstW(snapshot, &mut entry);
-        while more != 0 {
-            if let Some((name, path)) = entry_strings(&entry) {
-                let lower = name.to_lowercase();
-                if lower.ends_with(".dll")
-                    && FFMPEG_MODULE_STEMS
-                        .iter()
-                        .any(|stem| lower.starts_with(stem))
-                {
-                    modules.push(serde_json::json!({ "name": name, "path": path }));
-                }
+        if Module32FirstW(snapshot, &mut entry) == 0 {
+            // SAFETY: handle returned by `CreateToolhelp32Snapshot` above.
+            CloseHandle(snapshot);
+            return None;
+        }
+        loop {
+            // The stem filter needs the name, so an undecodable name may
+            // hide an FFmpeg module and fails the enumeration instead of
+            // silently skipping the entry.
+            let Some(name) = entry_name(&entry) else {
+                // SAFETY: handle returned by `CreateToolhelp32Snapshot` above.
+                CloseHandle(snapshot);
+                return None;
+            };
+            if is_ffmpeg_module(&name) {
+                let Some(path) = entry_path(&entry) else {
+                    // SAFETY: handle returned by `CreateToolhelp32Snapshot` above.
+                    CloseHandle(snapshot);
+                    return None;
+                };
+                modules.push(serde_json::json!({ "name": name, "path": path }));
             }
             // SAFETY: same initialized entry and open snapshot.
-            more = Module32NextW(snapshot, &mut entry);
+            if Module32NextW(snapshot, &mut entry) == 0 {
+                // SAFETY: GetLastError only reads the calling thread's error state.
+                let clean_end = GetLastError() == NO_MORE_ITEMS;
+                // SAFETY: handle returned by `CreateToolhelp32Snapshot` above.
+                CloseHandle(snapshot);
+                if !clean_end {
+                    return None;
+                }
+                break;
+            }
         }
-        // SAFETY: handle returned by `CreateToolhelp32Snapshot` above.
-        CloseHandle(snapshot);
     }
     modules.sort_by(|left, right| left["name"].as_str().cmp(&right["name"].as_str()));
-    modules
+    Some(modules)
 }
 
 fn pdf_runtime() -> serde_json::Value {

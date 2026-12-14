@@ -56,6 +56,16 @@ MAX_PREVIEW_OUTPUT_CHARS = 200_000
 MAX_PREVIEW_REPORT_BYTES = 1 << 16
 MAX_TOOL_DLLS = 64
 MAX_FFMPEG_MODULES = 16
+# Filename stems of the approved FFmpeg shared-library closure. Mirrors
+# FFMPEG_MODULE_STEMS in crates/thumb-preview/examples/preview_corpus_smoke.rs:
+# the helper attributes only these stems, and the binding requires all of them.
+FFMPEG_MODULE_STEMS = ("avcodec-", "avdevice-", "avfilter-", "avformat-",
+                       "avutil-", "swresample-", "swscale-")
+# Version-record fields attesting a loaded library, each with the inventory
+# stem its major version names (for example codec_version 62 names
+# avcodec-62.dll).
+FFMPEG_VERSIONED_LIBRARIES = (("codec_version", "avcodec-"), ("format_version", "avformat-"),
+                              ("util_version", "avutil-"))
 MAX_RUNTIME_PATH_CHARS = 4096
 MAX_RUSTC_SYSROOT_CHARS = 4096
 RUSTC_TIMEOUT_SECONDS = 60
@@ -723,13 +733,42 @@ def parse_preview_records(stdout, required_library):
     return records[0], runtimes[0], ffmpeg_records[0]
 
 
-def require_ffmpeg_binding(record, install_dir, expected):
+def expected_ffmpeg_closure(expected, ffmpeg_runtime):
+    """Return the complete FFmpeg DLL closure the attribution must report.
+
+    The expected set is every FFmpeg-stem DLL in the verified product
+    inventory, cross-checked against the version record: each library the
+    version record attests (avcodec/avformat/avutil) must resolve to the
+    versioned inventory entry its loaded major version names (for example
+    codec_version 62 names avcodec-62.dll). A subset report — such as a lone
+    avcodec module while the inventory also ships avformat — is therefore a
+    missing expected module, never a passing binding.
+    """
+    if not isinstance(ffmpeg_runtime, dict):
+        raise ValueError("installed FFmpeg runtime identity missing from preview evidence")
+    closure = {key: name for key, (name, _, _) in expected.items()
+               if name.lower().endswith(".dll")
+               and any(name.lower().startswith(stem) for stem in FFMPEG_MODULE_STEMS)}
+    if not closure:
+        raise ValueError("installed FFmpeg DLL closure missing")
+    for field, stem in FFMPEG_VERSIONED_LIBRARIES:
+        version = ffmpeg_runtime.get(field)
+        if isinstance(version, bool) or not isinstance(version, int) or version <= 0:
+            raise ValueError("installed FFmpeg runtime identity missing from preview evidence")
+        if f"{stem}{version}.dll" not in closure:
+            raise ValueError("installed FFmpeg closure does not match the attested runtime")
+    return closure
+
+
+def require_ffmpeg_binding(record, install_dir, expected, ffmpeg_runtime):
     """Bind every actually loaded FFmpeg DLL to the verified install tree.
 
     Fail closed: each reported module path must resolve inside the installed
-    tree to the inventory entry with the same file name, and the bytes on disk
-    must hash to the inventoried digest. A missing, outside-tree, renamed or
-    byte-different module rejects the runtime binding.
+    tree to the inventory entry with the same file name, the bytes on disk
+    must hash to the inventoried digest, and the reported set must equal the
+    complete expected closure from the inventory and version record — no
+    missing, no extra. A missing, outside-tree, renamed, byte-different or
+    omitted expected module rejects the runtime binding.
     """
     modules = record.get("modules")
     if not isinstance(modules, list) or not 0 < len(modules) <= MAX_FFMPEG_MODULES:
@@ -751,6 +790,9 @@ def require_ffmpeg_binding(record, install_dir, expected):
         if key in seen:
             raise ValueError(f"duplicate installed FFmpeg module: {name}")
         seen.add(key)
+        if not (key.endswith(".dll")
+                and any(key.startswith(stem) for stem in FFMPEG_MODULE_STEMS)):
+            raise ValueError(f"installed FFmpeg module is not an FFmpeg library: {name}")
         try:
             resolved = Path(path).resolve(strict=True)
         except OSError as exc:
@@ -766,6 +808,10 @@ def require_ffmpeg_binding(record, install_dir, expected):
         digest, size = _hash_file(resolved, f"installed FFmpeg module {name}", MAX_FILE_BYTES)
         if size != want_bytes or digest != want_sha256:
             raise ValueError(f"installed FFmpeg module differs from inventory: {name}")
+    closure = expected_ffmpeg_closure(expected, ffmpeg_runtime)
+    missing = sorted(name for key, name in closure.items() if key not in seen)
+    if missing:
+        raise ValueError(f"installed FFmpeg module missing from runtime attribution: {missing[0]}")
     return [{"name": module["name"], "path": str(Path(module["path"]).resolve(strict=True))}
             for module in modules]
 
@@ -826,7 +872,6 @@ def run_installed_preview(args):
         tail = f"{completed.stdout}\n{completed.stderr}"[-2000:]
         raise ValueError(f"preview smoke failed with exit code {completed.returncode}: {tail}")
     correctness, runtime, ffmpeg_binding = parse_preview_records(completed.stdout, required_library)
-    ffmpeg_modules = require_ffmpeg_binding(ffmpeg_binding, args.install_dir, expected)
     identity = correctness.get("identity")
     if not isinstance(identity, dict):
         raise ValueError("PREVIEW_CORRECTNESS record has no runtime identity")
@@ -835,6 +880,7 @@ def run_installed_preview(args):
             or any(key not in ffmpeg_runtime for key in
                    ("codec_version", "format_version", "util_version", "configuration", "license"))):
         raise ValueError("installed FFmpeg runtime identity missing from preview evidence")
+    ffmpeg_modules = require_ffmpeg_binding(ffmpeg_binding, args.install_dir, expected, ffmpeg_runtime)
     fixtures = correctness.get("fixtures")
     if not isinstance(fixtures, list) or len(fixtures) != len(CORPUS_FIXTURES):
         raise ValueError("preview correctness fixtures do not cover the pinned corpus")
