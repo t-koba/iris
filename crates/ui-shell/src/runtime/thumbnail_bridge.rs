@@ -90,6 +90,7 @@ pub(crate) const CF_PLACEHOLDER_STATE_INVALID: u32 = u32::MAX;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn cloud_placeholder_state_hydration_risk(placeholder_state: u32) -> bool {
     placeholder_state != CF_PLACEHOLDER_STATE_INVALID
+        && placeholder_state != CF_PLACEHOLDER_STATE_NO_STATES
         && placeholder_state
             & (CF_PLACEHOLDER_STATE_PARTIAL | CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK)
             != 0
