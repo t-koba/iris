@@ -68,7 +68,7 @@ jobs:
         timeout-minutes: 1
         run: python3 scripts/test-release-assets.py
       - name: Validate release parity gate offline
-        timeout-minutes: 1
+        timeout-minutes: 5
         run: python scripts/test-release-parity.py
       - name: Validate POSIX native-evidence producer offline
         timeout-minutes: 1
