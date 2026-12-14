@@ -9,13 +9,17 @@ and recomputed statistics from 24 chronological samples per side with eight
 block medians. Reports carrying a non-passed status/verdict/result or an
 unknown/unavailable runtime marker stay unknown and never satisfy the gate. The gate averages four
 order-balanced estimates (each opposite-order pair contributes (d0+d1)/2) and
-applies a magnitude-aware t threshold. That schedule cancels a shared
-timing-drift component when its increments across the two reversed-order
-rounds are approximately equal (as with a locally linear profile under
-symmetric timing), not arbitrary monotone or curved drift; curvature can leave
-a systematic residual above the configured 2% floor.
-The floor is a policy threshold, not a measured bound on runner noise, and a
-failure means only that the configured estimate and t criteria were met, not
+requires an equivalence upper bound at or below the configured margin: the
+mean estimate plus t_critical_df3 times its standard error over the 4
+estimates must not exceed min_relative_effect times the baseline median. An
+upper bound above the margin -- including a wide bound from high variance or
+any insufficient rounds/data -- rejects and never passes. That schedule
+cancels a shared timing-drift component when its increments across the two
+reversed-order rounds are approximately equal (as with a locally linear
+profile under symmetric timing), not arbitrary monotone or curved drift;
+curvature can leave a systematic residual above the configured 2% margin.
+The margin is a policy threshold, not a measured bound on runner noise, and a
+failure means only that equivalence was not demonstrated, not
 that the candidate caused a slowdown. The pooled median delta is reported for
 audit, not gated. This verifier makes no parity claim of its own, runs no builds
 and writes nothing.
@@ -91,6 +95,34 @@ def t_critical_df3(alpha, family_size):
         else:
             low = mid
     return high
+
+
+def equivalence_upper_bound_ns(balanced, t_critical):
+    """One-sided upper bound on the order-balanced mean paired effect.
+
+    ``balanced`` holds the four recomputed order-balanced sums
+    ``[d0+d1, d2+d3, d4+d5, d6+d7]`` in nanoseconds; each opposite-order pair
+    contributes one estimate ``value / 2.0``. The bound is the mean estimate
+    plus ``t_critical`` times its standard error over the 4 estimates
+    (``sd / sqrt(4)`` with ``n - 1 == 3`` degrees of freedom). A zero-variance
+    profile carries no sampling uncertainty, so the bound equals the mean.
+    Callers compare the bound against the configured absolute margin
+    (``min_relative_effect * baseline_median_ns``); a bound above the margin
+    is inconclusive and must reject, never pass.
+    """
+    require(type(balanced) is list and len(balanced) == 4
+            and all(type(value) is int for value in balanced),
+            "invalid balanced sums for equivalence bound")
+    require(type(t_critical) is float and t_critical > 0,
+            "invalid equivalence t multiplier")
+    estimates = [value / 2.0 for value in balanced]
+    mean = sum(estimates) / 4.0
+    if all(estimate == mean for estimate in estimates):
+        return mean, mean, 0.0
+    variance = sum((estimate - mean) ** 2 for estimate in estimates) / 3.0
+    deviation = math.sqrt(variance)
+    upper = mean + t_critical * (deviation / 2.0)
+    return mean, upper, deviation
 
 
 def load_policy(path):
@@ -392,25 +424,13 @@ def check_pairs(pairs, maps, section_name, policy, label):
         require(type(balanced) is list and len(balanced) == 4
                 and all(type(value) is int for value in balanced),
                 f"{label}: {section_name} {operation} invalid balanced sums")
-        effect = sum(balanced) / 8.0
-        if effect <= 0:
-            continue
-        floor = policy["min_relative_effect"] * baseline
-        if effect <= floor:
-            continue
-        estimates = [value / 2.0 for value in balanced]
-        mean = effect
-        if all(estimate == mean for estimate in estimates):
-            raise ValueError(
-                f"{label}: {section_name} {operation} paired parity estimate meets the "
-                f"effect floor with zero variance across 4 estimates: effect {effect:.3f}ns")
-        variance = sum((estimate - mean) ** 2 for estimate in estimates) / 3.0
-        deviation = math.sqrt(variance)
-        statistic = effect / (deviation / 2.0)
-        require(statistic < t_critical,
-                f"{label}: {section_name} {operation} paired parity estimate meets the "
-                f"effect and t thresholds: effect {effect:.3f}ns "
-                f"t {statistic:.3f} >= {t_critical:.3f}")
+        effect, upper, deviation = equivalence_upper_bound_ns(balanced, t_critical)
+        margin = policy["min_relative_effect"] * baseline
+        require(upper <= margin,
+                f"{label}: {section_name} {operation} paired parity estimate fails equivalence: "
+                f"upper bound {upper:.3f}ns exceeds margin {margin:.3f}ns "
+                f"(effect {effect:.3f}ns, sd {deviation:.3f}ns, "
+                f"t_critical {t_critical:.3f})")
 
 
 def validate_report(report, path, platform, expected, harness_digests, build_script_digest,
