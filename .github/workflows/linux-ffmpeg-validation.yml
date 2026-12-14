@@ -81,7 +81,8 @@ jobs:
       - name: Validate Linux audit against release policy (expected PDFium denial)
         # Report only: the release-only PDFium attestation is absent here, so the
         # driver records that exact denial as expected instead of passing.
-        run: python3 scripts/release-policy-report.py audit/linux-native-closure.json --output audit/release-policy-linux.json --expect-blocker "Linux PDFium: verified provenance-check attestation required"
+        run: |
+          python3 scripts/release-policy-report.py audit/linux-native-closure.json --output audit/release-policy-linux.json --expect-blocker "Linux PDFium: verified provenance-check attestation required"
       - name: Locked offline Rust checks and smoke build
         run: |
           cargo fmt --all -- --check
