@@ -2,9 +2,12 @@
 """Offline release gate for same-source paired parity evidence.
 
 Consumes three bounded reports from scripts/parity_source_compare.py, one per
-platform, and verifies source/revision/harness binding, strict identity, the
-declared (B/C, C/B) x4 round alternation, and recomputed statistics from 24
-chronological samples per side with eight block medians. The gate averages four
+platform, and verifies source/revision/harness binding, strict identity with
+required default preview features, the declared (B/C, C/B) x4 round
+alternation, per-section correctness success with J2K timing output linkage,
+and recomputed statistics from 24 chronological samples per side with eight
+block medians. Reports carrying a non-passed status/verdict/result or an
+unknown/unavailable runtime marker stay unknown and never satisfy the gate. The gate averages four
 order-balanced estimates (each opposite-order pair contributes (d0+d1)/2) and
 applies a magnitude-aware t threshold. That schedule cancels a shared
 timing-drift component when its increments across the two reversed-order
@@ -48,10 +51,12 @@ PLATFORM_IDENTITY = {
 }
 POLICY_KEYS = {
     "schema", "baseline_sha", "required_platforms", "platform_identity",
-    "required_operations", "warmups", "samples", "rounds", "alpha",
-    "significance_family_size", "t_critical_df3", "min_relative_effect",
+    "required_operations", "required_features", "warmups", "samples", "rounds",
+    "alpha", "significance_family_size", "t_critical_df3", "min_relative_effect",
     "policy_rationale", "max_report_bytes",
 }
+FORBIDDEN_VERDICT_KEYS = frozenset({"status", "verdict", "result"})
+UNKNOWN_TOKENS = frozenset({"unknown", "unavailable"})
 SHA_PATTERN = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 MAX_POLICY_BYTES = 65536
 
@@ -115,6 +120,11 @@ def load_policy(path):
             and all(type(item) is str for item in operations)
             and set(operations) == set(PREVIEW_OPERATIONS),
             "invalid policy required_operations")
+    features = policy["required_features"]
+    require(type(features) is dict and set(features) == {"video", "pdf", "raw_full"}
+            and all(type(value) is bool and value is True
+                    for value in features.values()),
+            "invalid policy required_features")
     exact_int(policy["warmups"], WARMUPS_PER_BLOCK, "warmups")
     exact_int(policy["samples"], SAMPLES_PER_SIDE, "samples")
     exact_int(policy["rounds"], ROUNDS, "rounds")
@@ -171,8 +181,47 @@ def timing_map(section, label):
     return result
 
 
+def is_unknown_token(value):
+    return type(value) is str and value.strip().casefold() in UNKNOWN_TOKENS
+
+
+def reject_unknown_verdicts(node, label):
+    """Fail closed on report-only verdicts and unknown runtime markers.
+
+    The producer never emits status/verdict/result keys and never reports an
+    unknown runtime. A report carrying such a key (unless explicitly passed)
+    or an unknown/unavailable marker stays unknown and must not satisfy the
+    release gate.
+    """
+    if type(node) is dict:
+        for key, value in node.items():
+            if key in FORBIDDEN_VERDICT_KEYS and value != "passed":
+                raise ValueError(f"{label}: {key} is not passed")
+            if is_unknown_token(value):
+                raise ValueError(f"{label}: unknown runtime marker under {key!r}")
+            reject_unknown_verdicts(value, label)
+    elif type(node) is list:
+        for value in node:
+            reject_unknown_verdicts(value, label)
+    elif is_unknown_token(node):
+        raise ValueError(f"{label}: unknown runtime marker")
+
+
+def check_known_runtime(identity, side, name, label):
+    for key in ("rustc", "target_arch", "runner_name", "runner_arch", "cpu_model"):
+        value = identity.get(key)
+        require(type(value) is str and value.strip()
+                and not is_unknown_token(value),
+                f"{label}: {side} {name} unknown runtime {key}")
+    parallelism = identity.get("available_parallelism")
+    require(type(parallelism) is int and not isinstance(parallelism, bool)
+            and parallelism > 0,
+            f"{label}: {side} {name} unknown available_parallelism")
+
+
 def check_identities(report, policy, platform, expected, label, run_ids, product_profile):
     spec = policy["platform_identity"][platform]
+    required_features = policy["required_features"]
     for side, revision in (("baseline", policy["baseline_sha"]),
                            ("candidate", expected)):
         for name in ("corpus", "j2k"):
@@ -189,6 +238,8 @@ def check_identities(report, policy, platform, expected, label, run_ids, product
                 require(type(identity) is dict, f"{label}: invalid {side} {name} identity")
                 require(identity.get("identity_schema") == IDENTITY_SCHEMA,
                         f"{label}: {side} {name} identity schema mismatch")
+                require(identity.get("features") == required_features,
+                        f"{label}: {side} {name} default features are not enabled")
                 profile, level = identity.get("build_profile"), identity.get("release_opt_level")
                 require(profile in ("debug", "release"),
                         f"{label}: {side} {name} invalid build profile")
@@ -204,6 +255,7 @@ def check_identities(report, policy, platform, expected, label, run_ids, product
                 require(identity.get("target_os") == spec["target_os"]
                         and identity.get("runner_os") == spec["runner_os"],
                         f"{label}: {side} {name} platform identity mismatch")
+                check_known_runtime(identity, side, name, label)
                 run_id = identity.get("workflow_run_id")
                 require(type(run_id) is str and run_id.strip(),
                         f"{label}: {side} {name} missing workflow_run_id")
@@ -364,6 +416,7 @@ def check_pairs(pairs, maps, section_name, policy, label):
 def validate_report(report, path, platform, expected, harness_digests, build_script_digest,
                    policy, run_ids, pinned, product_profile):
     label = f"{platform} report {path}"
+    reject_unknown_verdicts(report, label)
     require(report.get("schema") == REPORT_SCHEMA, f"{label}: unexpected schema")
     require(report.get("parity_claim") == PARITY_CLAIM, f"{label}: unexpected parity_claim")
     require(report.get("measurement_rounds") == measurement_rounds(),

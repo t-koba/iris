@@ -767,6 +767,97 @@ class ReleaseParityTests(unittest.TestCase):
                 result = self.assert_rejected()
                 self.assertIn("correctness.passed must be true", result.stderr)
 
+    def test_rejects_single_sided_correctness_failure(self):
+        """A failed extraction on one side cannot pass even if the other passes."""
+        report = copy.deepcopy(self.reports["linux"])
+        report["candidate"]["corpus"]["correctness"]["passed"] = False
+        self.save("linux", resummarize(report))
+        result = self.assert_rejected()
+        self.assertIn("correctness.passed must be true", result.stderr)
+
+    def test_rejects_disabled_default_features_on_both_sides(self):
+        """Agreed non-default features cannot satisfy default-feature coverage."""
+        for value in (dict(video=False, pdf=True, raw_full=True),
+                      dict(video=True, pdf=False, raw_full=True),
+                      dict(video=True, pdf=True, raw_full=False),
+                      dict(video=False, pdf=False, raw_full=False)):
+            with self.subTest(value=value):
+                report = copy.deepcopy(self.reports["linux"])
+                for side in ("baseline", "candidate"):
+                    for name in ("corpus", "j2k"):
+                        for record in [report[side][name]["correctness"],
+                                       *report[side][name]["timings"]]:
+                            record["identity"]["features"] = dict(value)
+                self.save("linux", resummarize(report))
+                result = self.assert_rejected()
+                self.assertIn("default features are not enabled", result.stderr)
+
+    def test_rejects_tampered_required_features_policy(self):
+        """A policy with changed required_features is rejected."""
+        raw = json.loads(POLICY.read_text(encoding="utf-8"))
+        for value in (dict(video=False, pdf=True, raw_full=True),
+                      dict(video=True, pdf=True, raw_full=True, extra=True),
+                      {"video": True, "pdf": True}, "features", None, True):
+            with self.subTest(value=value):
+                changed = copy.deepcopy(raw)
+                changed["required_features"] = value
+                path = self.work / "policy.json"
+                path.write_text(json.dumps(changed), encoding="utf-8")
+                self.assert_rejected(policy=path)
+        changed = copy.deepcopy(raw)
+        del changed["required_features"]
+        path = self.work / "policy.json"
+        path.write_text(json.dumps(changed), encoding="utf-8")
+        self.assert_rejected(policy=path)
+
+    def test_rejects_unknown_status_verdict_and_result_fields(self):
+        """Report-only unknown verdicts never satisfy the release gate."""
+        original = copy.deepcopy(self.reports["linux"])
+        for key in ("status", "verdict", "result"):
+            for value in ("unknown", "unavailable", "UNKNOWN", "pending", None, 0):
+                with self.subTest(key=key, value=value):
+                    report = copy.deepcopy(original)
+                    report[key] = value
+                    self.save("linux", report)
+                    result = self.assert_rejected()
+                    self.assertIn(key, result.stderr)
+        report = copy.deepcopy(original)
+        report["status"] = "passed"
+        self.save("linux", report)
+        result = self.gate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.save("linux", original)
+
+    def test_rejects_unknown_runtime_markers(self):
+        """Unknown runtime identity stays unknown and blocks release."""
+        for key, bad in (("cpu_model", "unknown"), ("cpu_model", "Unavailable"),
+                         ("cpu_model", "  UNKNOWN  "), ("cpu_model", None),
+                         ("cpu_model", ""), ("rustc", "unknown"),
+                         ("runner_name", "unavailable"),
+                         ("available_parallelism", None),
+                         ("available_parallelism", 0),
+                         ("available_parallelism", "unknown")):
+            with self.subTest(key=key, bad=bad):
+                report = copy.deepcopy(self.reports["linux"])
+                for side in ("baseline", "candidate"):
+                    for name in ("corpus", "j2k"):
+                        for record in [report[side][name]["correctness"],
+                                       *report[side][name]["timings"]]:
+                            record["identity"][key] = bad
+                self.save("linux", resummarize(report))
+                result = self.assert_rejected()
+                self.assertTrue("unknown" in result.stderr
+                                or key in result.stderr, result.stderr)
+
+    def test_rejects_j2k_timing_output_mismatch_on_both_sides(self):
+        """Agreed J2K timing output must equal the validated correctness output."""
+        report = copy.deepcopy(self.reports["linux"])
+        for side in ("baseline", "candidate"):
+            report[side]["j2k"]["timings"][0]["output"]["width"] = 999
+        self.save("linux", resummarize(report))
+        result = self.assert_rejected()
+        self.assertIn("J2K child", result.stderr)
+
     def test_rejects_empty_corpus_fixture_coverage_on_both_sides(self):
         report = copy.deepcopy(self.reports["linux"])
         for side in ("baseline", "candidate"):
@@ -1019,6 +1110,8 @@ class ReleaseParityTests(unittest.TestCase):
                              ("significance_family_size", 14),
                              ("t_critical_df3", 5.0),
                              ("policy_rationale", ""),
+                             ("required_features",
+                              {"video": False, "pdf": True, "raw_full": True}),
                              ("baseline_sha", OTHER_SHA), ("samples", 23)):
             with self.subTest(field=field):
                 changed = copy.deepcopy(raw)

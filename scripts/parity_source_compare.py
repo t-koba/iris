@@ -436,6 +436,17 @@ def validate_exported_section(section, operations, label):
                 pixels = item['output'].get('decoded_rgb_sha256')
                 require(type(pixels) is str and SHA256_PATTERN.fullmatch(pixels),
                         f'{label}: missing PDF child pixel digest')
+    elif expected_operations == {J2K_OPERATION}:
+        require('hevc_page_faults' not in section, f'{label}: diagnostic J2K')
+        require(len(fixtures) == 1 and len(timings) == 1,
+                f'{label}: J2K section must hold one fixture and one timing')
+        require(timings[0].get('uses_ffmpeg') is False,
+                f'{label}: J2K uses_ffmpeg mismatch')
+        compare_output(fixtures[0]['output'], timings[0]['output'],
+                       f'{label}: J2K child')
+        pixels = timings[0]['output'].get('decoded_rgb_sha256')
+        require(type(pixels) is str and SHA256_PATTERN.fullmatch(pixels) is not None,
+                f'{label}: missing J2K child pixel digest')
 
 
 def identity_pair(baseline, candidate):

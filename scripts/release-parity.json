@@ -27,6 +27,11 @@
     "video::extract_hevc_thumbnail",
     "pdf::extract_pdf_thumbnail"
   ],
+  "required_features": {
+    "video": true,
+    "pdf": true,
+    "raw_full": true
+  },
   "warmups": 2,
   "samples": 24,
   "rounds": 8,
