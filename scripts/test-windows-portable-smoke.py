@@ -233,10 +233,13 @@ PRODUCT_PREVIEW = {
     "avutil-58.dll": b"synthetic ffmpeg avutil",
     "FFMPEG-NOTICE.md": b"synthetic notice",
 }
-# The version record below attests majors 62/61/58, which name exactly these
-# versioned inventory entries; the binding requires the whole closure.
+# The version record below attests packed ffmpeg-next lib versions whose majors
+# 62/61/58 name exactly these versioned inventory entries; the binding requires
+# the whole closure. Packed encoding is AV_VERSION_INT (major in the high 16
+# bits): 4070503 is 62.28.103 (pinned FFmpeg 8.1.3 avcodec), 3999492 is
+# 61.7.4, and 3808612 is 58.29.100.
 FFMPEG_CLOSURE = ("avcodec-62.dll", "avformat-61.dll", "avutil-58.dll")
-FFMPEG_RUNTIME = {"codec_version": 62, "format_version": 61, "util_version": 58,
+FFMPEG_RUNTIME = {"codec_version": 4070503, "format_version": 3999492, "util_version": 3808612,
                   "configuration": "synthetic", "license": "LGPL version 2.1 or later"}
 PREVIEW_FIXTURES = ("landscape.jpg", "sample.jpg", "one-page.pdf", "bunny.mp4",
                     "canon-eos-r.cr3", "hevc.mp4")
@@ -350,7 +353,7 @@ class InstalledPreview(unittest.TestCase):
         self.assertEqual(record["smoke_timeout_seconds"], 300)
         self.assertEqual(set(record["phases"]), set(SMOKE.PREVIEW_PHASES))
         self.assertTrue(all(phase == {"status": "pass"} for phase in record["phases"].values()))
-        self.assertEqual(record["ffmpeg_runtime"]["codec_version"], 62)
+        self.assertEqual(record["ffmpeg_runtime"]["codec_version"], 4070503)
         self.assertEqual(record["pdfium_runtime"]["required"], True)
         self.assertEqual(Path(record["pdfium_runtime"]["path"]).resolve(),
                          (self.install / "pdfium.dll").resolve())
@@ -486,13 +489,56 @@ class InstalledPreview(unittest.TestCase):
                 self.assertIn(error, record["error"])
 
     def test_ffmpeg_closure_must_match_attested_runtime(self):
-        # The version record attests avutil major 99, but the inventory ships
-        # avutil-58.dll: the closure does not match the attested runtime.
-        runtime = dict(FFMPEG_RUNTIME, util_version=99)
+        # The version record attests packed avutil 99.1.0, but the inventory
+        # ships avutil-58.dll: the closure does not match the attested runtime.
+        runtime = dict(FFMPEG_RUNTIME, util_version=(99 << 16) | (1 << 8) | 0)
         self.fake = self.fake_spawn(self.helper_stdout(identity={"ffmpeg_runtime": runtime}))
         record = self.invoke()
         self.assertEqual(record["status"], "fail")
         self.assertIn("does not match the attested runtime", record["error"])
+
+    def test_packed_ffmpeg_versions_resolve_to_major_dlls(self):
+        # Regression: the helper records raw packed lib versions
+        # (AV_VERSION_INT, major in the high 16 bits), not bare majors.
+        # Packed 62.28.103 / 61.7.4 / 58.29.100 must name the
+        # avcodec-62/avformat-61/avutil-58.dll inventory entries.
+        expected, _ = SMOKE._load_inventory(self.inventory)
+        closure = SMOKE.expected_ffmpeg_closure(expected, dict(FFMPEG_RUNTIME))
+        self.assertEqual(sorted(closure.values()), sorted(FFMPEG_CLOSURE))
+        for field, major in (("codec_version", 62), ("format_version", 61),
+                             ("util_version", 58)):
+            packed = FFMPEG_RUNTIME[field]
+            self.assertEqual(packed >> 16, major)
+        record = self.invoke()
+        self.assertEqual(record["status"], "pass")
+        self.assertEqual(record["ffmpeg_runtime"]["codec_version"] >> 16, 62)
+        self.assertEqual(record["ffmpeg_runtime"]["format_version"] >> 16, 61)
+        self.assertEqual(record["ffmpeg_runtime"]["util_version"] >> 16, 58)
+
+    def test_bare_major_ffmpeg_versions_are_rejected(self):
+        # Bare majors (62/61/58) are not a real encoding: as packed values
+        # their major is 0, so the closure must reject them fail-closed.
+        for field, bare in (("codec_version", 62), ("format_version", 61),
+                            ("util_version", 58)):
+            with self.subTest(field=field):
+                expected, _ = SMOKE._load_inventory(self.inventory)
+                with self.assertRaisesRegex(ValueError, "does not match the attested runtime"):
+                    SMOKE.expected_ffmpeg_closure(expected, dict(FFMPEG_RUNTIME, **{field: bare}))
+                runtime = dict(FFMPEG_RUNTIME, **{field: bare})
+                self.fake = self.fake_spawn(self.helper_stdout(identity={"ffmpeg_runtime": runtime}))
+                record = self.invoke()
+                self.assertEqual(record["status"], "fail")
+                self.assertIn("does not match the attested runtime", record["error"])
+        self.fake = self.fake_spawn(self.helper_stdout())
+
+    def test_out_of_range_ffmpeg_versions_are_rejected(self):
+        expected, _ = SMOKE._load_inventory(self.inventory)
+        for bad in (0, -1, 1 << 32, True, "4070503", None):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(
+                        ValueError, "missing from preview evidence|does not match"):
+                    SMOKE.expected_ffmpeg_closure(
+                        expected, dict(FFMPEG_RUNTIME, codec_version=bad))
 
     def test_non_ffmpeg_reported_module_is_rejected(self):
         expected, _ = SMOKE._load_inventory(self.inventory)

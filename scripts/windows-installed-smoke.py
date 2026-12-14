@@ -62,8 +62,11 @@ MAX_FFMPEG_MODULES = 16
 FFMPEG_MODULE_STEMS = ("avcodec-", "avdevice-", "avfilter-", "avformat-",
                        "avutil-", "swresample-", "swscale-")
 # Version-record fields attesting a loaded library, each with the inventory
-# stem its major version names (for example codec_version 62 names
-# avcodec-62.dll).
+# stem its packed major version names. The helper records the raw
+# ffmpeg-next packed lib versions (AV_VERSION_INT: major in the high 16 bits),
+# so the script derives the major with packed >> 16 (for example packed
+# 4070503 is 62.28.103 and names avcodec-62.dll). The record stays raw truth;
+# the script extracts the major for the filename check.
 FFMPEG_VERSIONED_LIBRARIES = (("codec_version", "avcodec-"), ("format_version", "avformat-"),
                               ("util_version", "avutil-"))
 MAX_RUNTIME_PATH_CHARS = 4096
@@ -738,11 +741,14 @@ def expected_ffmpeg_closure(expected, ffmpeg_runtime):
 
     The expected set is every FFmpeg-stem DLL in the verified product
     inventory, cross-checked against the version record: each library the
-    version record attests (avcodec/avformat/avutil) must resolve to the
-    versioned inventory entry its loaded major version names (for example
-    codec_version 62 names avcodec-62.dll). A subset report — such as a lone
+    version record attests (avcodec/avformat/avutil) reports its raw
+    ffmpeg-next packed lib version (AV_VERSION_INT, major in the high 16
+    bits), which must resolve to the versioned inventory entry its loaded
+    major version names (for example packed codec_version 4070503 is
+    62.28.103 and names avcodec-62.dll). A subset report — such as a lone
     avcodec module while the inventory also ships avformat — is therefore a
-    missing expected module, never a passing binding.
+    missing expected module, never a passing binding. The record stays raw
+    truth; the script extracts the major here.
     """
     if not isinstance(ffmpeg_runtime, dict):
         raise ValueError("installed FFmpeg runtime identity missing from preview evidence")
@@ -753,9 +759,12 @@ def expected_ffmpeg_closure(expected, ffmpeg_runtime):
         raise ValueError("installed FFmpeg DLL closure missing")
     for field, stem in FFMPEG_VERSIONED_LIBRARIES:
         version = ffmpeg_runtime.get(field)
-        if isinstance(version, bool) or not isinstance(version, int) or version <= 0:
+        if isinstance(version, bool) or not isinstance(version, int) or not 0 < version <= 0xFFFFFFFF:
             raise ValueError("installed FFmpeg runtime identity missing from preview evidence")
-        if f"{stem}{version}.dll" not in closure:
+        major = version >> 16
+        if major <= 0:
+            raise ValueError("installed FFmpeg closure does not match the attested runtime")
+        if f"{stem}{major}.dll" not in closure:
             raise ValueError("installed FFmpeg closure does not match the attested runtime")
     return closure
 
