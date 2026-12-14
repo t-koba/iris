@@ -723,6 +723,18 @@ const H264: &str = "bunny.mp4";
 const PDF: &str = "one-page.pdf";
 const HEVC: &str = "hevc.mp4";
 const TIMED: [&str; 5] = [JPEG, CR3, H264, PDF, HEVC];
+/// Same-operation paired sampler: one helper per side serves every timed
+/// operation over stdin/stdout. Requests for the SAME operation are
+/// interleaved B/C then C/B across 16 rounds x 15 matched pairs (240
+/// samples/side/operation plus 2 warmups). Both helpers stay alive for the
+/// whole collection; nothing is rebuilt or respawned per block.
+const SAMPLER_MODE: &str = "--paired-sampler";
+const SAMPLER_J2K_OPERATION: &str = "image_generic::extract_image_thumbnail_from_bytes";
+const SAMPLER_J2K_FILENAME: &str = "paired-j2k.jp2";
+const SAMPLER_J2K_MAX_DIMENSION: u32 = 128;
+const SAMPLER_J2K_SIZE: u64 = 393;
+const SAMPLER_J2K_SHA256: &str = "e44d3480025d87433287c64775c0486cc2e6f7369c6df5b8a249d89f6d2a2caa";
+const SLOWDOWN_ENV: &str = "IRIS_PAIRED_SLOWDOWN_NS";
 
 fn check_fixture(
     filename: &str,
@@ -901,28 +913,6 @@ impl Corpus<'_> {
         )
     }
 
-    fn isolated(&self, filename: &str) -> Result<(), Box<dyn Error>> {
-        let pin = verify_pinned_fixture(self.dir, filename)?;
-        let thumb = check_fixture(filename, &self.dir.join(filename), &self.hint)?;
-        let pixels = if filename == PDF {
-            print_pdfium_runtime();
-            Some(pdf_pixels(&thumb)?)
-        } else {
-            None
-        };
-        print_ffmpeg_runtime();
-        let mut report = self.report(
-            filename,
-            &pin,
-            &thumb,
-            &runtime_identity()?,
-            pixels.as_ref(),
-        )?;
-        report["fresh_process_for"] = report["operation"].clone();
-        println!("PREVIEW_LATENCY {report}");
-        Ok(())
-    }
-
     #[cfg(target_os = "linux")]
     fn hevc_control(&self, pin: &(String, u64), scope: &str) -> Result<(), Box<dyn Error>> {
         let thumb = check_fixture(HEVC, &self.dir.join(HEVC), &self.hint)?;
@@ -939,6 +929,236 @@ impl Corpus<'_> {
         println!("PREVIEW_LATENCY {report}");
         Ok(())
     }
+}
+
+fn sampler_slowdown_ns() -> Result<u64, Box<dyn Error>> {
+    match std::env::var_os(SLOWDOWN_ENV) {
+        None => Ok(0),
+        Some(value) => {
+            let text = value.to_str().ok_or("invalid paired slowdown value")?;
+            if text.trim().is_empty() {
+                return Ok(0);
+            }
+            text.trim()
+                .parse::<u64>()
+                .map_err(|_| -> Box<dyn Error> { "invalid paired slowdown value".into() })
+        }
+    }
+}
+
+fn sampler_j2k_thumb(
+    bytes: &[u8],
+    hint: &ThumbnailHint,
+) -> Result<ThumbnailResult, Box<dyn Error>> {
+    let thumb = image_generic::extract_image_thumbnail_from_bytes(bytes, hint)
+        .ok_or("paired sampler: J2K preview extraction failed")?;
+    if thumb.format != ImageFormat::Jpeg {
+        return Err("paired sampler: J2K output format is not JPEG".into());
+    }
+    if (thumb.width, thumb.height) != (SAMPLER_J2K_MAX_DIMENSION, SAMPLER_J2K_MAX_DIMENSION) {
+        return Err("paired sampler: J2K output dimensions changed".into());
+    }
+    if thumb.data.is_empty() {
+        return Err("paired sampler: J2K output is empty".into());
+    }
+    let decoded = image::load_from_memory_with_format(&thumb.data, image::ImageFormat::Jpeg)
+        .map_err(|err| format!("paired sampler: invalid J2K JPEG: {err}"))?
+        .to_rgb8();
+    let first = decoded.get_pixel(0, 0);
+    if !decoded.pixels().any(|pixel| pixel != first) {
+        return Err("paired sampler: J2K blank output".into());
+    }
+    Ok(thumb)
+}
+
+/// Report-only same-operation paired sampler.
+///
+/// Verifies every pinned input once, emits corpus and J2K correctness plus
+/// the loaded PDFium attribution, then serves one timed extraction per
+/// stdin request until `QUIT`. Each request names a single operation; the
+/// caller interleaves the SAME operation across the two side processes in
+/// reversed B/C then C/B order. Per-sample outputs are validated against the
+/// correctness baseline (dimensions always, decoded RGB for PDF/J2K);
+/// validation stays outside the measured interval while the optional
+/// `IRIS_PAIRED_SLOWDOWN_NS` sleep stays inside it as a deterministic
+/// positive control.
+fn run_paired_sampler(dir: &Path, j2k_path: &Path) -> Result<(), Box<dyn Error>> {
+    use std::io::{BufRead, Write};
+    if !video::supports_video_thumbnails() {
+        return Err("video thumbnails are not supported in this build".into());
+    }
+    if !pdf::supports_pdf_thumbnails() {
+        return Err("PDF thumbnails are not supported in this build".into());
+    }
+    if !(raw::supports_raw_extension("raf") && raw::supports_raw_extension("x3f")) {
+        return Err("full RAW support is not available in this build".into());
+    }
+    let slowdown = sampler_slowdown_ns()?;
+    let hint = ThumbnailHint {
+        max_dimension: MAX_DIMENSION,
+        preferred_formats: vec![ImageFormat::Jpeg],
+    };
+    let j2k_hint = ThumbnailHint {
+        max_dimension: SAMPLER_J2K_MAX_DIMENSION,
+        preferred_formats: vec![ImageFormat::Jpeg],
+    };
+    let filenames = [JPEG, SMALL, CR3, H264, PDF, HEVC];
+    let pins = filenames
+        .iter()
+        .map(|name| verify_pinned_fixture(dir, name))
+        .collect::<Result<Vec<_>, _>>()?;
+    let j2k_bytes = fs::read(j2k_path)?;
+    if j2k_bytes.len() as u64 != SAMPLER_J2K_SIZE {
+        return Err("paired sampler: J2K size does not match its pin".into());
+    }
+    if digest_hex(&Sha256::digest(&j2k_bytes)) != SAMPLER_J2K_SHA256 {
+        return Err("paired sampler: J2K SHA-256 does not match its pin".into());
+    }
+    let check_one = |name: &str| check_fixture(name, &dir.join(name), &hint);
+    let jpeg_thumb = check_one(JPEG)?;
+    let small_thumb = check_one(SMALL)?;
+    let cr3_thumb = check_one(CR3)?;
+    let video_thumb = check_one(H264)?;
+    let hevc_thumb = check_one(HEVC)?;
+    let pdf_thumb = check_one(PDF)?;
+    let j2k_thumb = sampler_j2k_thumb(&j2k_bytes, &j2k_hint)?;
+    let pdf_pixels = pdf_pixels(&pdf_thumb)?;
+    let j2k_pixels = image::load_from_memory_with_format(&j2k_thumb.data, image::ImageFormat::Jpeg)
+        .map_err(|err| format!("paired sampler: invalid J2K JPEG: {err}"))?
+        .to_rgb8();
+    let identity = runtime_identity()?;
+    let outputs = [
+        &jpeg_thumb,
+        &small_thumb,
+        &cr3_thumb,
+        &video_thumb,
+        &pdf_thumb,
+        &hevc_thumb,
+    ];
+    let fixtures: Vec<_> = filenames
+        .iter()
+        .zip(&pins)
+        .zip(outputs)
+        .map(|((filename, pin), thumb)| {
+            let mut fixture = correctness_fixture(filename, pin, thumb);
+            fixture["output"]["bytes"] = thumb.data.len().into();
+            if *filename == PDF {
+                fixture["output"]["decoded_rgb_sha256"] =
+                    digest_hex(&Sha256::digest(pdf_pixels.as_raw())).into();
+            }
+            fixture
+        })
+        .collect();
+    println!(
+        "SAMPLER_CORPUS_CORRECTNESS {}",
+        serde_json::json!({
+            "record": "iris.preview_correctness.v1", "passed": true,
+            "fixtures": fixtures, "identity": identity,
+            "scope": "JPEG resize/passthrough, CR3 embedded preview, H.264 and H.265/HEVC decode, PDF page count/render; decoded JPEG dimensions and nonuniform photo/RAW/PDF pixels checked; HEVC decoder path and dimensions checked without asserting first-frame uniformity; not sensor demosaic or UI parity",
+        })
+    );
+    println!(
+        "SAMPLER_J2K_CORRECTNESS {}",
+        serde_json::json!({
+            "record": "iris.preview_correctness.v1", "passed": true,
+            "fixtures": [{
+                "filename": SAMPLER_J2K_FILENAME,
+                "sha256": SAMPLER_J2K_SHA256,
+                "size_bytes": SAMPLER_J2K_SIZE,
+                "output": {
+                    "width": j2k_thumb.width, "height": j2k_thumb.height,
+                    "format": "jpeg", "source": format!("{:?}", j2k_thumb.source),
+                    "bytes": j2k_thumb.data.len(),
+                    "decoded_rgb_sha256": digest_hex(&Sha256::digest(j2k_pixels.as_raw())),
+                },
+            }],
+            "identity": identity,
+        })
+    );
+    print_pdfium_runtime();
+    println!("SAMPLER_READY");
+    std::io::stdout().flush()?;
+    let expected_dimensions = |operation: &str| -> Result<(u32, u32), Box<dyn Error>> {
+        match operation {
+            "image_generic::extract_image_thumbnail" => Ok((256, 192)),
+            "raw::extract_raw_thumbnail" => Ok((cr3_thumb.width, cr3_thumb.height)),
+            "video::extract_video_thumbnail" | "video::extract_hevc_thumbnail" => Ok((256, 144)),
+            "pdf::extract_pdf_thumbnail" => Ok((pdf_thumb.width, pdf_thumb.height)),
+            x if x == SAMPLER_J2K_OPERATION => Ok((j2k_thumb.width, j2k_thumb.height)),
+            _ => Err(format!("paired sampler: unknown operation {operation}").into()),
+        }
+    };
+    let stdin = std::io::stdin();
+    for line in stdin.lock().lines() {
+        let operation = line?.trim().to_owned();
+        if operation.is_empty() {
+            continue;
+        }
+        if operation == "QUIT" {
+            break;
+        }
+        let (width, height) = expected_dimensions(&operation)?;
+        let start = Instant::now();
+        let thumb: Option<ThumbnailResult> = match operation.as_str() {
+            "image_generic::extract_image_thumbnail" => {
+                image_generic::extract_image_thumbnail(&dir.join(JPEG), &hint)
+            }
+            "raw::extract_raw_thumbnail" => {
+                raw::extract_raw_thumbnail(&dir.join(CR3), MAX_DIMENSION, &CancellationToken::new())
+            }
+            "video::extract_video_thumbnail" => {
+                video::extract_video_thumbnail(&dir.join(H264), MAX_DIMENSION)
+            }
+            "video::extract_hevc_thumbnail" => {
+                video::extract_video_thumbnail(&dir.join(HEVC), MAX_DIMENSION)
+            }
+            "pdf::extract_pdf_thumbnail" => {
+                pdf::extract_pdf_thumbnail(&dir.join(PDF), MAX_DIMENSION)
+            }
+            x if x == SAMPLER_J2K_OPERATION => {
+                image_generic::extract_image_thumbnail_from_bytes(&j2k_bytes, &j2k_hint)
+            }
+            _ => return Err(format!("paired sampler: unknown operation {operation}").into()),
+        };
+        let thumb = thumb.ok_or_else(|| -> Box<dyn Error> {
+            format!("paired sampler: {operation} preview failed").into()
+        })?;
+        if slowdown > 0 {
+            std::thread::sleep(std::time::Duration::from_nanos(slowdown));
+        }
+        let elapsed_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if thumb.format != ImageFormat::Jpeg {
+            return Err(format!("paired sampler: {operation} output format changed").into());
+        }
+        if (thumb.width, thumb.height) != (width, height) {
+            return Err(format!("paired sampler: {operation} output dimensions changed").into());
+        }
+        if thumb.data.is_empty() {
+            return Err(format!("paired sampler: {operation} output is empty").into());
+        }
+        if operation == "pdf::extract_pdf_thumbnail" {
+            let decoded =
+                image::load_from_memory_with_format(&thumb.data, image::ImageFormat::Jpeg)
+                    .map_err(|err| format!("paired sampler: invalid repeated PDF JPEG: {err}"))?
+                    .to_rgb8();
+            if decoded != pdf_pixels {
+                return Err("paired sampler: one-page.pdf repeated rendered pixels changed".into());
+            }
+        }
+        if operation == SAMPLER_J2K_OPERATION {
+            let decoded =
+                image::load_from_memory_with_format(&thumb.data, image::ImageFormat::Jpeg)
+                    .map_err(|err| format!("paired sampler: invalid repeated J2K JPEG: {err}"))?
+                    .to_rgb8();
+            if decoded != j2k_pixels {
+                return Err("paired sampler: J2K repeated rendered pixels changed".into());
+            }
+        }
+        std::hint::black_box(thumb);
+        println!("SAMPLE {operation} {elapsed_ns}");
+        std::io::stdout().flush()?;
+    }
+    Ok(())
 }
 
 fn child(dir: &Path, mode: &str) -> Result<(), Box<dyn Error>> {
@@ -989,12 +1209,24 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else {
         mode
     };
-    let paired = match mode {
-        None => false,
-        Some("--paired") => true,
-        Some(name) if TIMED.contains(&name) => return corpus.isolated(name),
-        _ => return Err("unknown corpus mode".into()),
-    };
+    if mode == Some(SAMPLER_MODE) {
+        #[cfg(target_os = "linux")]
+        if faults::ENABLED {
+            return Err("paired sampler does not run with the fault probe".into());
+        }
+        let j2k_arg = std::env::args_os()
+            .nth(3)
+            .ok_or("paired sampler expects a J2K fixture path")?;
+        return run_paired_sampler(dir, Path::new(&j2k_arg));
+    }
+    #[cfg(target_os = "linux")]
+    if mode.is_some() {
+        return Err("unknown corpus mode".into());
+    }
+    #[cfg(not(target_os = "linux"))]
+    if mode.is_some() {
+        return Err("unknown corpus mode".into());
+    }
     if !pdf::supports_pdf_thumbnails() {
         return Err("PDF thumbnails are not supported in this build".into());
     }
@@ -1030,10 +1262,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let hevc_thumb = check_one(HEVC)?;
     let pdf_thumb = check_one(PDF)?;
-    if !paired {
-        print_pdfium_runtime();
-        print_ffmpeg_runtime();
-    }
+    print_pdfium_runtime();
+    print_ffmpeg_runtime();
     let pdf_pixels = pdf_pixels(&pdf_thumb)?;
     let identity = runtime_identity()?;
     let outputs = [
@@ -1065,27 +1295,24 @@ fn main() -> Result<(), Box<dyn Error>> {
             "scope": "JPEG resize/passthrough, CR3 embedded preview, H.264 and H.265/HEVC decode, PDF page count/render; decoded JPEG dimensions and nonuniform photo/RAW/PDF pixels checked; HEVC decoder path and dimensions checked without asserting first-frame uniformity; not sensor demosaic or UI parity",
         })
     );
-    if paired {
-        for filename in TIMED {
-            child(dir, filename)?;
+    // Keep the sequential smoke and prefix diagnostic in one allocator history.
+    // This sequential path serves the Linux fault-probe diagnostic only; the
+    // report-only paired timing uses the persistent same-operation sampler
+    // above (no per-block processes).
+    let mut reports = Vec::with_capacity(TIMED.len());
+    for ((filename, pin), thumb) in filenames.iter().zip(&pins).zip(outputs) {
+        if *filename != SMALL {
+            reports.push(corpus.report(
+                filename,
+                pin,
+                thumb,
+                &identity,
+                (*filename == PDF).then_some(&pdf_pixels),
+            )?);
         }
-    } else {
-        // Keep the sequential smoke and prefix diagnostic in one allocator history.
-        let mut reports = Vec::with_capacity(TIMED.len());
-        for ((filename, pin), thumb) in filenames.iter().zip(&pins).zip(outputs) {
-            if *filename != SMALL {
-                reports.push(corpus.report(
-                    filename,
-                    pin,
-                    thumb,
-                    &identity,
-                    (*filename == PDF).then_some(&pdf_pixels),
-                )?);
-            }
-        }
-        for report in reports {
-            println!("PREVIEW_LATENCY {report}");
-        }
+    }
+    for report in reports {
+        println!("PREVIEW_LATENCY {report}");
     }
     #[cfg(target_os = "linux")]
     if faults::ENABLED {
@@ -1183,6 +1410,30 @@ mod tests {
                     "timing error must name the fixture: {err}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn sampler_slowdown_parses_bounded_nanos_and_rejects_malformed() {
+        // SAFETY: single-threaded test mutates process env for this helper only.
+        unsafe {
+            std::env::remove_var(SLOWDOWN_ENV);
+        }
+        assert_eq!(sampler_slowdown_ns().unwrap(), 0);
+        unsafe {
+            std::env::set_var(SLOWDOWN_ENV, "3000000");
+        }
+        assert_eq!(sampler_slowdown_ns().unwrap(), 3_000_000);
+        unsafe {
+            std::env::set_var(SLOWDOWN_ENV, "  ");
+        }
+        assert_eq!(sampler_slowdown_ns().unwrap(), 0);
+        unsafe {
+            std::env::set_var(SLOWDOWN_ENV, "not-a-number");
+        }
+        assert!(sampler_slowdown_ns().is_err());
+        unsafe {
+            std::env::remove_var(SLOWDOWN_ENV);
         }
     }
 }

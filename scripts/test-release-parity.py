@@ -171,9 +171,8 @@ def section(platform, revision, operations, median, run_id=RUN_ID, warmups=2, sa
         timings=[timing(op, platform, revision, median, run_id, warmups, samples,
                         pins[CORPUS_INPUTS.get(op, m.FIXTURE)], deltas) for op in operations],
     )
-    if corpus:
-        for item in result['timings']:
-            item['fresh_process_for'] = item['operation']
+    for item in result['timings']:
+        item['paired_sampler_for'] = item['operation']
     # macOS renders PDFs through CoreGraphics; the smoke emits no PDFium line.
     if platform != "macos":
         name = pdfium_filename(platform)
@@ -877,6 +876,64 @@ class ReleaseParityTests(unittest.TestCase):
             self.assertFalse(entry["within_margin"])
             self.assertGreater(entry["upper_bound_ns"], entry["margin_ns"])
 
+    def test_rejects_positive_control_as_gate_evidence(self):
+        """A positive-control report is diagnostic-only, never gate evidence."""
+        report = make_report("linux", baseline_median=100000,
+                             candidate_median=105000)
+        report["diagnostic_control"] = m.POSITIVE_CONTROL_MARKER
+        report["gate_eligible"] = False
+        self.save("linux", report)
+        result = self.assert_rejected()
+        self.assertIn("diagnostic control", result.stderr)
+        with self.assertRaises(ValueError):
+            m.aa_control_summary(report, json.loads(POLICY.read_text()))
+
+    def test_positive_control_summary_detects_injected_slowdown(self):
+        """Positive control with a known slowdown passes the detection check."""
+        policy = json.loads(POLICY.read_text(encoding="utf-8"))
+        report = make_report("linux", baseline_median=100000,
+                             candidate_median=100000 + 3000000)
+        report["diagnostic_control"] = m.POSITIVE_CONTROL_MARKER
+        report["gate_eligible"] = False
+        summary = m.positive_control_summary(report, policy)
+        self.assertEqual(len(summary), len(report["paired_latency"]) + 1)
+        for entry in summary:
+            self.assertTrue(entry["detected"])
+            self.assertFalse(entry["within_margin"])
+            self.assertGreater(entry["effect_ns"], 0)
+            self.assertGreater(entry["upper_bound_ns"], entry["margin_ns"])
+        # The same report must never satisfy the gate.
+        self.save("linux", report)
+        result = self.assert_rejected()
+        self.assertIn("diagnostic control", result.stderr)
+
+    def test_positive_control_summary_rejects_undetected_slowdown(self):
+        """A positive-control marker without a slowdown fails closed."""
+        policy = json.loads(POLICY.read_text(encoding="utf-8"))
+        report = make_report("linux", baseline_median=100000,
+                             candidate_median=100000)
+        report["diagnostic_control"] = m.POSITIVE_CONTROL_MARKER
+        report["gate_eligible"] = False
+        with self.assertRaisesRegex(ValueError, "not detected"):
+            m.positive_control_summary(report, policy)
+        with self.assertRaises(ValueError):
+            m.positive_control_summary(make_report("linux"), policy)
+
+    def test_release_policy_thresholds_unchanged(self):
+        """Gate thresholds, margins and operation family stay pinned."""
+        policy = json.loads(POLICY.read_text(encoding="utf-8"))
+        self.assertEqual(policy["alpha"], 0.05)
+        self.assertEqual(policy["significance_family_size"], 18)
+        self.assertEqual(policy["min_relative_effect"], 0.02)
+        self.assertEqual(policy["warmups"], 2)
+        self.assertEqual(policy["samples"], 240)
+        self.assertEqual(policy["rounds"], 16)
+        self.assertEqual(set(policy["required_operations"]),
+                         set(m.PREVIEW_OPERATIONS))
+        self.assertEqual(policy["required_features"],
+                         dict(video=True, pdf=True, raw_full=True))
+        self.assertAlmostEqual(policy["t_critical_df7"], 3.94668386632081)
+
     def test_rejects_inconclusive_high_variance_near_margin(self):
         """A near-margin mean with a wide bound is inconclusive and rejects.
 
@@ -1131,10 +1188,12 @@ class ReleaseParityTests(unittest.TestCase):
                 report = copy.deepcopy(self.reports['linux'])
                 if mutation == 'legacy':
                     for side in ('baseline', 'candidate'):
-                        for item in report[side]['corpus']['timings']:
-                            del item['fresh_process_for']
+                        for name in ('corpus', 'j2k'):
+                            for item in report[side][name]['timings']:
+                                del item['paired_sampler_for']
+                                item['fresh_process_for'] = item['operation']
                 elif mutation == 'mixed':
-                    report['candidate']['corpus']['timings'][0]['fresh_process_for'] = m.J2K_OPERATION
+                    report['candidate']['corpus']['timings'][0]['paired_sampler_for'] = m.J2K_OPERATION
                 elif mutation == 'control':
                     report['isolated_hevc'] = {}
                 else:

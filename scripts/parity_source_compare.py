@@ -1,27 +1,35 @@
 #!/usr/bin/env python3
-"""Report-only paired-source preview diagnostic; no parity claim or release-gate change.
+"""Paired-source measurement producer; no product-wide parity claim or threshold change.
 
-Builds detached worktrees for two exact source revisions and runs the pinned
-corpus smoke and the shared JPEG 2000 smoke alternately in sixteen rounds
-((B/C, C/B) repeated eight times). Each side contributes fifteen chronological
-samples per block, pooled into 240 samples per operation. Opposite-order round
-pairs cancel a shared timing-drift component only when its increments across
-the two reversed-order rounds are approximately equal (as with a locally linear
-profile under symmetric timing); they do not remove arbitrary monotone or curved
-drift. Each timing record keeps its 240 chronological samples for audit and
-pooled median reporting plus sixteen block medians (round_medians_ns), one per
-round; paired records carry round-by-round candidate-minus-baseline deltas
+Builds detached worktrees for two exact source revisions, builds the pinned
+same-operation sampler helper once per side, keeps both helpers alive, and
+interleaves short requests for the SAME operation in reversed B/C then C/B
+order across sixteen rounds x fifteen matched pairs per operation (240 samples
+per side per operation plus two warmups). Opposite-order round pairs cancel a
+shared timing-drift component only when its increments across the two
+reversed-order rounds are approximately equal (as with a locally linear
+profile under symmetric timing); they do not remove arbitrary monotone or
+curved drift. Each timing record keeps its 240 chronological samples for audit
+and pooled median reporting plus sixteen block medians (round_medians_ns), one
+per round; paired records carry round-by-round candidate-minus-baseline deltas
 (round_deltas_ns) and eight order-balanced sums (balanced_delta_sums_ns
-= [d0+d1, d2+d3, d4+d5, d6+d7, d8+d9, d10+d11, d12+d13, d14+d15]). The verifier averages the eight estimates and
-applies the configured magnitude/t criteria; curvature can leave a systematic
-residual and cause a false slowdown report. Every round repeats full
-correctness/output validation. Standard corpus blocks run in fresh processes
-per operation; the Linux fault probe keeps its sequential workload. This script writes a bounded JSON report, never
-uploads bytes, changes release policy or asserts parity. Baseline dependencies
-may need network; run with CARGO_NET_OFFLINE=true only when both dependency sets
-are already cached. With --aa-control, baseline and candidate must be the same
-revision; the report is then labeled as a same-build noise-floor control for
-diagnostic comparison only and can never satisfy the release gate.
+= [d0+d1, d2+d3, d4+d5, d6+d7, d8+d9, d10+d11, d12+d13, d14+d15]). The verifier
+averages the eight estimates and applies the configured magnitude/t criteria;
+curvature can leave a systematic residual and cause a false slowdown report.
+Correctness/input/output/build identity is validated once per helper at
+startup and every sample is output-validated inside the helper; no per-block
+processes are spawned. The Linux fault probe keeps its sequential workload.
+This script writes a bounded JSON report for the existing release-parity verifier;
+it does not upload corpus bytes, change policy thresholds, or itself assert parity.
+Baseline dependencies may need network; run with
+CARGO_NET_OFFLINE=true only when both dependency sets are already cached.
+With --aa-control, baseline and candidate must be the same revision; the report
+is then labeled as a same-build noise-floor control for diagnostic comparison
+only and can never satisfy the release gate. With --aa-positive-control (or
+--aa-control with --positive-output), the candidate helper injects a
+deterministic IRIS_PAIRED_SLOWDOWN_NS sleep inside the measured interval; the
+positive-control report is diagnostic-only, never gate evidence, and must show
+the injected slowdown via the existing equivalence analysis.
 """
 
 import argparse
@@ -87,6 +95,16 @@ SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 CORPUS_MANIFEST = Path("tests/preview-corpus/fixtures.json")
 PARITY_CLAIM = "none; report-only diagnostic, release hold unchanged"
 AA_CONTROL_MARKER = "aa-same-build"
+POSITIVE_CONTROL_MARKER = "aa-positive-control"
+POSITIVE_SLOWDOWN_NS = 3000000
+SLOWDOWN_ENV = "IRIS_PAIRED_SLOWDOWN_NS"
+SAMPLER_MODE = "--paired-sampler"
+SAMPLER_READY = "SAMPLER_READY"
+SAMPLER_CORPUS_MARKER = "SAMPLER_CORPUS_CORRECTNESS "
+SAMPLER_J2K_MARKER = "SAMPLER_J2K_CORRECTNESS "
+SAMPLER_SAMPLE_MARKER = "SAMPLE "
+SAMPLER_QUIT = "QUIT"
+SAMPLER_OPERATIONS = tuple(list(CORPUS_INPUTS) + [J2K_OPERATION])
 FFMPEG_POLICY = Path("packaging/linux/ffmpeg.json")
 PINNED_FFMPEG_LICENSE = "LGPL version 2.1 or later"
 # Windows uses the pinned vcpkg port, whose MSVC/platform flags necessarily differ
@@ -434,14 +452,16 @@ def validate_exported_section(section, operations, label):
 
     if expected_operations == PREVIEW_OPERATIONS:
         require('hevc_page_faults' not in section, f'{label}: diagnostic corpus')
-        require(observed == list(CORPUS_INPUTS), f'{label}: unexpected child order')
+        require(observed == list(CORPUS_INPUTS), f'{label}: unexpected sampler order')
         outputs = {item['filename']: item['output'] for item in fixtures}
         for item in timings:
             operation = item['operation']
             filename = CORPUS_INPUTS[operation]
-            require(item.get('fresh_process_for') == operation
+            require('fresh_process_for' not in item,
+                    f'{label}: stale per-block process marker for {operation}')
+            require(item.get('paired_sampler_for') == operation
                     and item['input']['filename'] == filename,
-                    f'{label}: missing or mismatched fresh process for {operation}')
+                    f'{label}: missing or mismatched paired sampler for {operation}')
             compare_output(outputs[filename], item['output'], f'{label}: {operation} child')
             if filename == 'one-page.pdf':
                 pixels = item['output'].get('decoded_rgb_sha256')
@@ -451,6 +471,10 @@ def validate_exported_section(section, operations, label):
         require('hevc_page_faults' not in section, f'{label}: diagnostic J2K')
         require(len(fixtures) == 1 and len(timings) == 1,
                 f'{label}: J2K section must hold one fixture and one timing')
+        require('fresh_process_for' not in timings[0],
+                f'{label}: stale per-block process marker for J2K')
+        require(timings[0].get('paired_sampler_for') == J2K_OPERATION,
+                f'{label}: missing or mismatched paired sampler for J2K')
         require(timings[0].get('uses_ffmpeg') is False,
                 f'{label}: J2K uses_ffmpeg mismatch')
         compare_output(fixtures[0]['output'], timings[0]['output'],
@@ -682,6 +706,384 @@ def mark_aa_control(report, enabled):
     return marked
 
 
+def mark_positive_control(report, enabled):
+    """Label a same-revision positive-control report diagnostic; never gate evidence.
+
+    The candidate helper injects a deterministic slowdown inside the measured
+    interval. The marker keeps such a report from ever satisfying the release
+    gate; the verifier rejects marked reports fail-closed. Detection is
+    verified separately via the existing equivalence analysis.
+    """
+    require(type(report) is dict, 'invalid report for control marking')
+    if not enabled:
+        return report
+    marked = dict(report)
+    marked['diagnostic_control'] = POSITIVE_CONTROL_MARKER
+    marked['gate_eligible'] = False
+    marked['limits'] = (report.get('limits', '')
+                        + ' Positive control: candidate injects a deterministic '
+                          f'{POSITIVE_SLOWDOWN_NS}ns sleep inside the measured interval; '
+                          'diagnostic only, never release-gate evidence.')
+    return marked
+
+
+def sampler_build_command():
+    """Cargo build for the persistent same-operation sampler helper."""
+    return ['cargo', 'build', '--release', '--locked', '-p', 'iris-thumb-preview',
+            '--example', 'preview_corpus_smoke']
+
+
+def sampler_binary_path(checkout):
+    name = ('preview_corpus_smoke.exe' if sys.platform == 'win32'
+            else 'preview_corpus_smoke')
+    return Path(checkout) / 'target' / 'release' / 'examples' / name
+
+
+def build_sampler_helper(checkout, toolchain, label):
+    """Build the sampler helper once; both helpers stay alive for collection."""
+    env = os.environ.copy()
+    env.pop(FAULT_ENV, None)
+    env.pop(SLOWDOWN_ENV, None)
+    if toolchain is not None:
+        env['RUSTUP_TOOLCHAIN'] = toolchain
+    run(sampler_build_command(), checkout, env, label)
+    binary = sampler_binary_path(checkout)
+    require(binary.is_file(), f'{label}: sampler helper binary is missing')
+    return binary
+
+
+def read_sampler_line(process, label):
+    line = process.stdout.readline()
+    require(type(line) is str and line.strip(),
+            f'{label}: sampler terminated early')
+    require(len(line.encode()) <= MAX_COMMAND_BYTES,
+            f'{label}: sampler line exceeds budget')
+    return line.strip()
+
+
+def parse_sampler_json(payload, label):
+    try:
+        record = json.loads(payload)
+    except json.JSONDecodeError as error:
+        raise ValueError(f'{label}: invalid sampler JSON') from error
+    require(type(record) is dict, f'{label}: invalid sampler record')
+    return record
+
+
+def validate_sampler_startup(corpus_correctness, j2k_correctness, pdfium_runtime,
+                             sha, pdfium_library, label):
+    require(corpus_correctness.get('record') == 'iris.preview_correctness.v1'
+            and corpus_correctness.get('passed') is True,
+            f'{label}: invalid sampler corpus correctness')
+    require(j2k_correctness.get('record') == 'iris.preview_correctness.v1'
+            and j2k_correctness.get('passed') is True,
+            f'{label}: invalid sampler J2K correctness')
+    identity = corpus_correctness.get('identity')
+    require(type(identity) is dict
+            and identity.get('identity_schema') == IDENTITY_SCHEMA,
+            f'{label}: invalid sampler identity')
+    require(j2k_correctness.get('identity') == identity,
+            f'{label}: sampler identity mismatch')
+    require(identity.get('source_revision') == sha,
+            f'{label}: sampler source revision mismatch')
+    pins = pinned_corpus_fixtures()
+    fixtures = corpus_correctness.get('fixtures')
+    require(type(fixtures) is list and fixtures,
+            f'{label}: sampler corpus fixtures missing')
+    seen = {}
+    for fixture in fixtures:
+        require(type(fixture) is dict, f'{label}: invalid sampler fixture')
+        filename = fixture.get('filename')
+        require(type(filename) is str and filename not in seen,
+                f'{label}: invalid sampler fixture filename')
+        seen[filename] = fixture
+    require(set(seen) == set(pins),
+            f'{label}: sampler fixture coverage mismatch')
+    for filename, (sha256, size) in pins.items():
+        fixture = seen[filename]
+        require(fixture.get('sha256') == sha256
+                and fixture.get('size_bytes') == size,
+                f'{label}: sampler fixture pin mismatch for {filename}')
+        require(type(fixture.get('output')) is dict,
+                f'{label}: sampler fixture output missing for {filename}')
+    j2k_fixtures = j2k_correctness.get('fixtures')
+    require(type(j2k_fixtures) is list and len(j2k_fixtures) == 1,
+            f'{label}: sampler J2K fixtures missing')
+    j2k_fixture = j2k_fixtures[0]
+    require(j2k_fixture.get('filename') == FIXTURE
+            and j2k_fixture.get('sha256') == FIXTURE_SHA256
+            and j2k_fixture.get('size_bytes') == FIXTURE_SIZE,
+            f'{label}: sampler J2K pin mismatch')
+    if pdfium_library is not None:
+        require(pdfium_runtime is not None,
+                f'{label}: sampler emitted no PDFium runtime record')
+    else:
+        require(pdfium_runtime is None,
+                f'{label}: unexpected sampler PDFium runtime record')
+    return identity
+
+
+def start_sampler(checkout, binary, corpus, fixture, sha, pdfium_library,
+                  slowdown_ns, toolchain, label):
+    """Spawn one persistent helper and validate its startup records."""
+    env = cargo_env(sha, WARMUPS_PER_BLOCK, SAMPLES_PER_SIDE,
+                    pdfium_library, toolchain)
+    env.pop(FAULT_ENV, None)
+    if slowdown_ns:
+        require(type(slowdown_ns) is int and slowdown_ns > 0,
+                f'{label}: invalid slowdown')
+        env[SLOWDOWN_ENV] = str(slowdown_ns)
+    else:
+        env.pop(SLOWDOWN_ENV, None)
+    process = subprocess.Popen(
+        [str(binary), str(corpus), SAMPLER_MODE, str(fixture)],
+        cwd=str(checkout), env=env,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, bufsize=1)
+    try:
+        line = read_sampler_line(process, label)
+        require(line.startswith(SAMPLER_CORPUS_MARKER),
+                f'{label}: expected sampler corpus correctness')
+        corpus_correctness = parse_sampler_json(
+            line[len(SAMPLER_CORPUS_MARKER):], label)
+        line = read_sampler_line(process, label)
+        require(line.startswith(SAMPLER_J2K_MARKER),
+                f'{label}: expected sampler J2K correctness')
+        j2k_correctness = parse_sampler_json(
+            line[len(SAMPLER_J2K_MARKER):], label)
+        line = read_sampler_line(process, label)
+        pdfium_runtime = None
+        if line.startswith('PREVIEW_PDFIUM_RUNTIME '):
+            pdfium_runtime = parse_sampler_json(
+                line[len('PREVIEW_PDFIUM_RUNTIME '):], label)
+            line = read_sampler_line(process, label)
+        require(line == SAMPLER_READY,
+                f'{label}: expected sampler ready')
+        if pdfium_library is not None:
+            pdfium_runtime = canonical_pdfium_runtime(
+                pdfium_runtime, pdfium_library, label)
+        identity = validate_sampler_startup(
+            corpus_correctness, j2k_correctness, pdfium_runtime,
+            sha, pdfium_library, label)
+        return process, dict(
+            corpus_correctness=corpus_correctness,
+            j2k_correctness=j2k_correctness,
+            pdfium_runtime=pdfium_runtime,
+            identity=identity)
+    except BaseException as error:
+        try:
+            terminate_sampler(process, f'{label} startup cleanup')
+        except Exception as cleanup_error:
+            if hasattr(error, 'add_note'):
+                error.add_note(f'sampler startup cleanup failed: {cleanup_error}')
+        raise
+
+
+def sampler_request(process, operation, label):
+    require(operation in SAMPLER_OPERATIONS,
+            f'{label}: unknown sampler operation')
+    try:
+        process.stdin.write(operation + '\n')
+        process.stdin.flush()
+    except (BrokenPipeError, OSError) as error:
+        raise ValueError(f'{label}: sampler request failed') from error
+    line = read_sampler_line(process, label)
+    require(line.startswith(SAMPLER_SAMPLE_MARKER),
+            f'{label}: expected sampler sample')
+    parts = line[len(SAMPLER_SAMPLE_MARKER):].split()
+    require(len(parts) == 2 and parts[0] == operation,
+            f'{label}: sampler operation mismatch')
+    require(re.fullmatch(r'[0-9]+', parts[1]) is not None,
+            f'{label}: invalid sampler elapsed')
+    elapsed = int(parts[1])
+    require(elapsed >= 0, f'{label}: invalid sampler elapsed')
+    return elapsed
+
+
+def close_sampler_streams(process):
+    for stream in (process.stdin, process.stdout, process.stderr):
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+
+def terminate_sampler(process, label):
+    try:
+        if process.poll() is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired as error:
+            raise ValueError(f'{label}: sampler could not be reaped') from error
+    finally:
+        close_sampler_streams(process)
+
+
+def stop_sampler(process, label):
+    try:
+        if process.poll() is None:
+            try:
+                process.stdin.write(SAMPLER_QUIT + '\n')
+                process.stdin.flush()
+            except (BrokenPipeError, OSError):
+                pass
+        try:
+            process.stdin.close()
+        except (BrokenPipeError, OSError):
+            pass
+        try:
+            code = process.wait(timeout=COMMAND_SECONDS)
+        except subprocess.TimeoutExpired as error:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired as reap_error:
+                raise ValueError(f'{label}: timed-out sampler could not be reaped') from reap_error
+            raise ValueError(f'{label}: sampler did not stop within {COMMAND_SECONDS}s') from error
+        require(code == 0, f'{label}: sampler exited with {code}')
+    finally:
+        close_sampler_streams(process)
+
+
+def collect_sampler_pairs(baseline_process, candidate_process, label):
+    """Interleave SAME-operation requests B/C then C/B across 16x15 pairs.
+
+    Warmups (2 per side per operation) are discarded. Every round requests
+    each operation fifteen times from each side in the round's declared order,
+    so each side contributes 240 chronological samples per operation.
+    """
+    pairs = {operation: dict(baseline=[], candidate=[])
+             for operation in SAMPLER_OPERATIONS}
+    processes = dict(baseline=baseline_process, candidate=candidate_process)
+    for operation in SAMPLER_OPERATIONS:
+        for order in ROUND_ORDER[:WARMUPS_PER_BLOCK]:
+            for side in order:
+                sampler_request(processes[side], operation,
+                                f'{label} {side} warmup {operation}')
+    for number, order in enumerate(ROUND_ORDER, 1):
+        require(set(order) == {'baseline', 'candidate'},
+                f'{label}: invalid sampler round order')
+        if number > 1:
+            require(list(order) != list(ROUND_ORDER[number - 2]),
+                    f'{label}: sampler rounds must alternate order')
+        for operation in SAMPLER_OPERATIONS:
+            for _ in range(BLOCK_SAMPLES):
+                for side in order:
+                    elapsed = sampler_request(
+                        processes[side], operation,
+                        f'{label} round {number} {side} {operation}')
+                    pairs[operation][side].append(elapsed)
+    for operation in SAMPLER_OPERATIONS:
+        for side in ('baseline', 'candidate'):
+            require(len(pairs[operation][side]) == SAMPLES_PER_SIDE,
+                    f'{label}: {operation} {side} sample count mismatch')
+    return pairs
+
+
+def sampler_timing_record(operation, filename, input_pin, output, identity,
+                          samples, label):
+    require(len(samples) == SAMPLES_PER_SIDE,
+            f'{label}: {operation} pooled sample count mismatch')
+    medians = round_block_medians(samples, f'{label}: {operation}')
+    stats = timing_statistics(samples, f'{label}: {operation}')
+    timing = dict(unit='nanoseconds', warmup_iterations=WARMUPS_PER_BLOCK,
+                  sample_count=SAMPLES_PER_SIDE, samples_ns=list(samples),
+                  rounds=ROUNDS, round_medians_ns=list(medians), **stats)
+    record = dict(record='iris.preview_latency.v1', operation=operation,
+                  uses_ffmpeg=operation.startswith('video::'),
+                  input=dict(input_pin), output=dict(output),
+                  identity=identity, timing=timing,
+                  paired_sampler_for=operation,
+                  measurement_scope=('crate-level local-byte extraction, '
+                                     'not UI/end-to-end latency')
+                  if operation == J2K_OPERATION else
+                  ('crate-level local-file extraction, not UI/end-to-end latency; '
+                   'CR3 measures embedded-preview extraction, not sensor demosaic'),
+                  comparison=('diagnostic only; pairing requires matching input, '
+                              'output dimensions and build/runner/source identity'))
+    if operation == 'pdf::extract_pdf_thumbnail':
+        record['pdf_runtime'] = dict(
+            renderer='CoreGraphics' if identity.get('target_os') == 'macos'
+            else 'PDFium',
+            runtime=('macOS system framework'
+                     if identity.get('target_os') == 'macos'
+                     else 'dynamically loaded PDFium; this diagnostic does not '
+                          'establish provenance or attestation'))
+        record['repeated_output_validation'] = (
+            'decoded RGB equality to correctness baseline on every sample; '
+            'validation excluded from timing')
+        record['comparison'] = (
+            'renderer-specific diagnostic only; not an FFmpeg effect or '
+            'cross-platform comparison')
+    if operation == J2K_OPERATION:
+        record['repeated_output_validation'] = (
+            'decoded RGB equality to correctness baseline on every sample; '
+            'validation excluded from timing')
+    return record
+
+
+def build_sampler_sections(startup_baseline, startup_candidate, pairs, label):
+    """Build corpus/J2K sections from persistent-helper samples.
+
+    Startup correctness supplies inputs/outputs/identity; per-sample outputs
+    were validated inside the helpers. Timing records carry the
+    same-operation sampler marker and recomputed statistics.
+    """
+    require(set(pairs) == set(SAMPLER_OPERATIONS),
+            f'{label}: sampler operation set mismatch')
+    pins = pinned_corpus_fixtures()
+    sections = {}
+    for side, startup in (('baseline', startup_baseline),
+                          ('candidate', startup_candidate)):
+        corpus_correctness = startup['corpus_correctness']
+        j2k_correctness = startup['j2k_correctness']
+        identity = startup['identity']
+        require(corpus_correctness['identity'] == identity
+                and j2k_correctness['identity'] == identity,
+                f'{label}: {side} sampler identity mismatch')
+        outputs = {item['filename']: item['output']
+                   for item in corpus_correctness['fixtures']}
+        require(set(outputs) == set(pins),
+                f'{label}: {side} sampler fixture mismatch')
+        timings = []
+        for operation in CORPUS_INPUTS:
+            filename = CORPUS_INPUTS[operation]
+            sha256, size = pins[filename]
+            output = outputs[filename]
+            require(type(output) is dict and output.get('width')
+                    and output.get('height'),
+                    f'{label}: {side} sampler output missing for {operation}')
+            timings.append(sampler_timing_record(
+                operation, filename,
+                dict(filename=filename, sha256=sha256, size_bytes=size),
+                output, identity, pairs[operation][side],
+                f'{label}: {side} {operation}'))
+        corpus = dict(correctness=corpus_correctness, timings=timings,
+                      pdfium_runtime=startup['pdfium_runtime'])
+        j2k_output = j2k_correctness['fixtures'][0]['output']
+        j2k_timing = sampler_timing_record(
+            J2K_OPERATION, FIXTURE,
+            dict(filename=FIXTURE, sha256=FIXTURE_SHA256,
+                 size_bytes=FIXTURE_SIZE),
+            j2k_output, identity, pairs[J2K_OPERATION][side],
+            f'{label}: {side} {J2K_OPERATION}')
+        j2k = dict(correctness=j2k_correctness, timings=[j2k_timing],
+                   pdfium_runtime=None)
+        validate_exported_section(corpus, PREVIEW_OPERATIONS,
+                                  f'{label}: {side} sampler corpus')
+        validate_exported_section(j2k, {J2K_OPERATION},
+                                  f'{label}: {side} sampler J2K')
+        sections[side] = dict(corpus=corpus, j2k=j2k)
+    return sections
+
+
 def pairing_plan(baseline, candidate):
     """Split paired medians from legacy-schema comparisons.
 
@@ -833,10 +1235,13 @@ def hevc_control(text, corpus, sha, name, label):
 
 
 def smoke(checkout, example, argument, env, label, pdfium_library=None):
+    # The report-only paired timing uses the persistent same-operation sampler
+    # (no per-block processes). This sequential smoke serves the Linux
+    # fault-probe diagnostic only.
     command = cargo_example_command(example, argument)
     probe = FAULT_ENV in env
-    if example == CORPUS_HARNESS and not probe:
-        command.append('--paired')
+    require(probe or example == HARNESS,
+            f'{label}: sequential smoke is probe/J2K only')
     text, _ = run(command, checkout, env, label)
     text, *controls = re.split(r'^PREVIEW_HEVC_CONTROL', text, flags=re.MULTILINE)
     names = HEVC_CONTROLS if probe else ()
@@ -921,20 +1326,95 @@ def pool_round_sections(rounds, side, name, operations, label):
     return section
 
 
+def verify_positive_detection(paired_corpus, paired_j2k, label):
+    """Fail closed unless the injected slowdown is visible on every operation."""
+    require(type(paired_corpus) is list and paired_corpus,
+            f'{label}: missing positive-control paired latency')
+    require(type(paired_j2k) is dict, f'{label}: missing positive-control J2K')
+    for pair in paired_corpus + [paired_j2k]:
+        operation = pair.get('operation')
+        delta = pair.get('candidate_minus_baseline_ns')
+        require(type(operation) is str and operation,
+                f'{label}: invalid positive-control operation')
+        require(type(delta) is int and delta > 0,
+                f'{label}: {operation} positive-control slowdown was not detected')
+
+
+def collect_with_binaries(checkouts, binaries, shas, libraries, corpus, fixture,
+                          toolchain, slowdown_candidate_ns, label):
+    """One bounded collection with both prebuilt helpers alive."""
+    slowdowns = dict(baseline=0, candidate=slowdown_candidate_ns)
+    processes, startups = {}, {}
+    failure = None
+    try:
+        for side in ('baseline', 'candidate'):
+            processes[side], startups[side] = start_sampler(
+                checkouts[side], binaries[side], corpus, fixture, shas[side],
+                libraries[side], slowdowns[side], toolchain, f'{side} sampler')
+        pairs = collect_sampler_pairs(
+            processes['baseline'], processes['candidate'], label)
+    except BaseException as error:
+        failure = error
+    stop_errors = []
+    for side, process in processes.items():
+        try:
+            stop_sampler(process, f'{side} sampler')
+        except BaseException as error:
+            stop_errors.append((side, error))
+    if failure is not None:
+        for side, error in stop_errors:
+            if hasattr(failure, 'add_note'):
+                failure.add_note(f'{side} sampler stop failed: {error}')
+        raise failure.with_traceback(failure.__traceback__)
+    if stop_errors:
+        side, error = stop_errors[0]
+        raise ValueError(f'{side} sampler stop failed: {error}') from error
+    sections = build_sampler_sections(
+        startups['baseline'], startups['candidate'], pairs, label)
+    reports = {side: dict(worktree=str(checkouts[side].resolve()),
+                           corpus=sections[side]['corpus'],
+                           j2k=sections[side]['j2k'])
+               for side in checkouts}
+    return reports
+
+
+def build_sampler_report(checkouts, shas, libraries, corpus, fixture, toolchain,
+                         slowdown_candidate_ns, label):
+    """Build each helper once, then one bounded collection with both alive."""
+    binaries = {side: build_sampler_helper(checkout, toolchain, f'{side} sampler build')
+                for side, checkout in checkouts.items()}
+    return collect_with_binaries(checkouts, binaries, shas, libraries, corpus,
+                                 fixture, toolchain, slowdown_candidate_ns,
+                                 label)
+
+
 def compare(args):
     if args.linux_opt3_faults:
         require(sys.platform == 'linux' and os.environ.get('CARGO_PROFILE_RELEASE_OPT_LEVEL') == '3',
                 'HEVC fault probe requires the Linux opt-level 3 diagnostic')
+    positive_output = getattr(args, 'positive_output', None)
+    aa_positive = getattr(args, 'aa_positive_control', False)
+    if args.linux_opt3_faults:
+        require(not args.aa_control and not aa_positive and positive_output is None,
+                'fault probe does not run with A/A controls')
     repo, corpus, output = args.repo.resolve(), args.corpus.resolve(), args.output.resolve()
+    if positive_output is not None:
+        positive_output = positive_output.resolve()
+        require(args.aa_control and not aa_positive,
+                'positive output requires --aa-control without --aa-positive-control')
+        require(positive_output != output,
+                'positive output must differ from the A/A output path')
     require(repo.is_dir() and corpus.is_dir(), 'repo and corpus directories are required')
     require(SHA_PATTERN.fullmatch(args.baseline) and SHA_PATTERN.fullmatch(args.candidate),
             'baseline and candidate must be full SHA values')
     require(args.warmups == WARMUPS_PER_BLOCK and args.samples == SAMPLES_PER_SIDE
             and ROUNDS * BLOCK_SAMPLES == SAMPLES_PER_SIDE,
             'iteration budget must be 16 rounds of 15 samples with 2 warmups per block')
-    if args.aa_control:
+    if args.aa_control or aa_positive:
         require(args.baseline == args.candidate,
-                'A/A control requires baseline and candidate to be the same revision')
+                'A/A controls require baseline and candidate to be the same revision')
+        require(not args.linux_opt3_faults,
+                'A/A controls do not run with the fault probe')
     with tempfile.TemporaryDirectory(prefix='iris-parity-source-') as scratch, ExitStack() as stack:
         scratch = Path(scratch)
         baseline = stack.enter_context(worktree(repo, args.baseline, scratch, 'baseline'))
@@ -962,50 +1442,109 @@ def compare(args):
                    if args.pdfium_library is not None else None)
             for name, checkout in checkouts.items()
         }
-        rounds = [
-            measure_round(number, order, checkouts, shas, libraries, corpus, fixture,
-                          args.warmups, BLOCK_SAMPLES, toolchain, args.linux_opt3_faults)
-            for number, order in enumerate(ROUND_ORDER, 1)
-        ]
-        reports = {
-            name: dict(
-                worktree=str(checkout.resolve()),
-                corpus=pool_round_sections(rounds, name, 'corpus', PREVIEW_OPERATIONS,
-                                           f'{name} corpus'),
-                j2k=pool_round_sections(rounds, name, 'j2k', {J2K_OPERATION},
-                                        f'{name} J2K'),
+        def assemble(reports, diagnostic=None):
+            paired_corpus, paired_j2k, unpaired = pairing_plan(
+                reports['baseline'], reports['candidate'])
+            body = dict(
+                schema='iris.parity_source_compare.v1', parity_claim=PARITY_CLAIM,
+                source_revision=dict(baseline=args.baseline, candidate=args.candidate),
+                cargo_lock_sha256=dict(baseline=digest(baseline / 'Cargo.lock'),
+                                       candidate=digest(candidate / 'Cargo.lock')),
+                harness_sha256=harness_sha,
+                corpus_harness_sha256=digest(sources[CORPUS_HARNESS]),
+                build_script_sha256=build_script_sha,
+                fixture_pin=dict(filename=FIXTURE, sha256=FIXTURE_SHA256,
+                                 size_bytes=FIXTURE_SIZE),
+                baseline=reports['baseline'], candidate=reports['candidate'],
+                paired_latency=paired_corpus, paired_j2k=paired_j2k,
+                unpaired=unpaired,
+                measurement_rounds=measurement_rounds(),
+                cargo_net_offline=os.environ.get('CARGO_NET_OFFLINE'),
+                limits=(
+                    'Linux opt-level 3 HEVC fault probe: sequential per-process diagnostic; '
+                    'no parity or release-gate evidence.'
+                    if args.linux_opt3_faults else
+                    'Same-runner same-operation paired sampler: helpers built once '
+                    'and kept alive, SAME operation interleaved B/C then C/B across '
+                    '16 rounds x 15 matched pairs (240 samples/side/operation, '
+                    '2 warmups, 16 block medians); '
+                    'no UI latency, platform or feature-parity claim.'),
             )
-            for name, checkout in checkouts.items()
-        }
-        paired_corpus, paired_j2k, unpaired = pairing_plan(reports['baseline'],
-                                                            reports['candidate'])
-        report = dict(
-            schema='iris.parity_source_compare.v1', parity_claim=PARITY_CLAIM,
-            source_revision=dict(baseline=args.baseline, candidate=args.candidate),
-            cargo_lock_sha256=dict(baseline=digest(baseline / 'Cargo.lock'),
-                                   candidate=digest(candidate / 'Cargo.lock')),
-            harness_sha256=harness_sha, corpus_harness_sha256=digest(sources[CORPUS_HARNESS]),
-            build_script_sha256=build_script_sha,
-            fixture_pin=dict(filename=FIXTURE, sha256=FIXTURE_SHA256, size_bytes=FIXTURE_SIZE),
-            baseline=reports['baseline'], candidate=reports['candidate'],
-            paired_latency=paired_corpus, paired_j2k=paired_j2k, unpaired=unpaired,
-            measurement_rounds=measurement_rounds(),
-            cargo_net_offline=os.environ.get('CARGO_NET_OFFLINE'),
-            limits='Same-runner, alternating (B/C, C/B) x8 crate-level source diagnostic; '
-                   '15 samples per block pooled to 240 per side with 16 block medians; '
-                   'no UI latency, release-gate, platform or feature-parity claim.',
-        )
-        report = mark_aa_control(report, args.aa_control)
+            if diagnostic == 'aa':
+                body = mark_aa_control(body, True)
+            elif diagnostic == 'positive':
+                body = mark_positive_control(body, True)
+                verify_positive_detection(
+                    body['paired_latency'], body['paired_j2k'],
+                    'positive control')
+            return body
+
         if args.linux_opt3_faults:
+            rounds = [
+                measure_round(number, order, checkouts, shas, libraries, corpus,
+                              fixture, args.warmups, BLOCK_SAMPLES, toolchain,
+                              True)
+                for number, order in enumerate(ROUND_ORDER, 1)
+            ]
+            reports = {
+                name: dict(
+                    worktree=str(checkout.resolve()),
+                    corpus=pool_round_sections(rounds, name, 'corpus',
+                                               PREVIEW_OPERATIONS,
+                                               f'{name} corpus'),
+                    j2k=pool_round_sections(rounds, name, 'j2k', {J2K_OPERATION},
+                                            f'{name} J2K'),
+                )
+                for name, checkout in checkouts.items()
+            }
+            report = assemble(reports)
             for name in HEVC_CONTROLS:
-                control = {side: pool_round_sections(rounds, side, name, {HEVC_OPERATION},
-                                                     f'{side} {name}') for side in reports}
-                control['paired_latency'] = paired_records(control['baseline'], control['candidate'],
-                                                           name)
+                control = {side: pool_round_sections(rounds, side, name,
+                                                     {HEVC_OPERATION},
+                                                     f'{side} {name}')
+                           for side in reports}
+                control['paired_latency'] = paired_records(
+                    control['baseline'], control['candidate'], name)
                 report[name] = control
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(report_bytes(report), encoding='utf-8')
+            return output
+
+        if aa_positive:
+            reports = build_sampler_report(
+                checkouts, shas, libraries, corpus, fixture, toolchain,
+                POSITIVE_SLOWDOWN_NS, 'positive sampler')
+            report = assemble(reports, diagnostic='positive')
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(report_bytes(report), encoding='utf-8')
+            return output
+
+        if positive_output is not None:
+            binaries = {side: build_sampler_helper(checkout, toolchain,
+                                                   f'{side} sampler build')
+                        for side, checkout in checkouts.items()}
+            reports = collect_with_binaries(
+                checkouts, binaries, shas, libraries, corpus, fixture,
+                toolchain, 0, 'paired sampler')
+            report = assemble(reports, diagnostic='aa')
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(report_bytes(report), encoding='utf-8')
+            positive_reports = collect_with_binaries(
+                checkouts, binaries, shas, libraries, corpus, fixture,
+                toolchain, POSITIVE_SLOWDOWN_NS, 'positive sampler')
+            positive_report = assemble(positive_reports, diagnostic='positive')
+            positive_output.parent.mkdir(parents=True, exist_ok=True)
+            positive_output.write_text(report_bytes(positive_report),
+                                       encoding='utf-8')
+            return output
+        reports = build_sampler_report(
+            checkouts, shas, libraries, corpus, fixture, toolchain, 0,
+            'paired sampler')
+        report = assemble(
+            reports, diagnostic='aa' if args.aa_control else None)
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(report_bytes(report), encoding='utf-8')
-    return output
+        return output
 
 
 def main():
@@ -1014,6 +1553,11 @@ def main():
     parser.add_argument('--aa-control', action='store_true',
                         help='same-build noise-floor control: requires --baseline == --candidate; '
                              'labels the report diagnostic so it can never satisfy the release gate')
+    parser.add_argument('--aa-positive-control', action='store_true',
+                        help='same-build positive control: candidate injects a deterministic '
+                             'slowdown inside the measured interval; diagnostic-only, never gate evidence')
+    parser.add_argument('--positive-output', type=Path, default=None,
+                        help='with --aa-control, also write the positive-control report in one invocation')
     parser.add_argument('--repo', type=Path, default=ROOT)
     parser.add_argument('--baseline', default=BASELINE_SHA)
     parser.add_argument('--candidate', required=True)

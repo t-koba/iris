@@ -1240,20 +1240,28 @@ jobs:
         shell: bash
         run: |
           echo "CARGO_PROFILE_RELEASE_OPT_LEVEL=$(python3 scripts/product_build_profile.py --platform macos)" >> "$GITHUB_ENV"
-      - name: Produce macOS A/A same-build control (diagnostic only)
+      - name: Produce macOS A/A and positive controls (diagnostic only)
         continue-on-error: true
         shell: bash
-        run: python3 scripts/parity_source_compare.py --aa-control --repo . --baseline $GITHUB_SHA --candidate $GITHUB_SHA --corpus "$RUNNER_TEMP/iris-preview-corpus" --output audit/parity/aa-macos.json
+        run: python3 scripts/parity_source_compare.py --aa-control --repo . --baseline $GITHUB_SHA --candidate $GITHUB_SHA --corpus "$RUNNER_TEMP/iris-preview-corpus" --output audit/parity/aa-macos.json --positive-output audit/parity/aa-positive-macos.json
       - name: Summarize macOS A/A noise floor (diagnostic only)
         continue-on-error: true
         shell: bash
         run: |
           echo "diagnostic: macOS A/A noise-floor summary (never gate evidence)"
           python3 -c "import importlib.util, json, pathlib; spec=importlib.util.spec_from_file_location('release_parity', 'scripts/release-parity.py'); m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m); report=json.loads(pathlib.Path('audit/parity/aa-macos.json').read_text()); policy=m.load_policy(pathlib.Path('scripts/release-parity.json')); [print(f\"diagnostic {row['operation']}: effect_ns={row['effect_ns']:.3f} sd_ns={row['sd_ns']:.3f} upper_bound_ns={row['upper_bound_ns']:.3f} margin_ns={row['margin_ns']:.3f} within_margin={row['within_margin']}\") for row in m.aa_control_summary(report, policy)]"
+      - name: Summarize macOS positive control (diagnostic only)
+        continue-on-error: true
+        shell: bash
+        run: |
+          echo "diagnostic: macOS positive-control summary (never gate evidence)"
+          python3 -c "import importlib.util, json, pathlib; spec=importlib.util.spec_from_file_location('release_parity', 'scripts/release-parity.py'); m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m); report=json.loads(pathlib.Path('audit/parity/aa-positive-macos.json').read_text()); policy=m.load_policy(pathlib.Path('scripts/release-parity.json')); [print(f\"positive-control {row['operation']}: effect_ns={row['effect_ns']:.3f} sd_ns={row['sd_ns']:.3f} upper_bound_ns={row['upper_bound_ns']:.3f} margin_ns={row['margin_ns']:.3f} detected={row['detected']}\") for row in m.positive_control_summary(report, policy)]"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: aa-parity-macos
-          path: audit/parity/aa-macos.json
+          path: |
+            audit/parity/aa-macos.json
+            audit/parity/aa-positive-macos.json
           if-no-files-found: error
 
   windows-release-export-rehearsal:

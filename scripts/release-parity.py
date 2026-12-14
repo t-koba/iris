@@ -36,6 +36,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from parity_source_compare import (  # noqa: E402
     AA_CONTROL_MARKER, BASELINE_SHA, BLOCK_SAMPLES, BUILD_SCRIPT, CORPUS_HARNESS, EXAMPLES,
+    POSITIVE_CONTROL_MARKER, POSITIVE_SLOWDOWN_NS,
     FIXTURE, FIXTURE_SHA256, FIXTURE_SIZE, HEVC_CONTROLS, digest,
     HARNESS, IDENTITY_SCHEMA, J2K_OPERATION, PARITY_CLAIM, PREVIEW_OPERATIONS, ROUNDS,
     SAMPLES_PER_SIDE, WARMUPS_PER_BLOCK, WINDOWS_FFMPEG_FORBIDDEN_FLAGS,
@@ -229,6 +230,62 @@ def aa_control_summary(report, policy):
                             effect_ns=effect, sd_ns=deviation,
                             upper_bound_ns=upper, margin_ns=margin,
                             within_margin=upper <= margin))
+    return summary
+
+
+def positive_control_summary(report, policy):
+    """Diagnostic-only positive-control summary; verifies the injected slowdown.
+
+    Requires the positive-control marker (never gate evidence) and recomputes
+    the gate's equivalence statistics with the unchanged policy thresholds.
+    Every paired operation must show a positive effect with its upper bound
+    above the policy margin; otherwise the control failed to detect the known
+    slowdown and this raises fail-closed. Malformed input also fails closed.
+    """
+    require(type(report) is dict, 'invalid positive-control report')
+    require(report.get('diagnostic_control') == POSITIVE_CONTROL_MARKER,
+            'report is not a positive control')
+    require(report.get('gate_eligible') is False,
+            'positive-control report must not be gate eligible')
+    require(type(policy) is dict, 'invalid positive-control policy')
+    multiplier = policy.get('t_critical_df7')
+    require(type(multiplier) is float and multiplier > 0,
+            'invalid policy t multiplier')
+    relative = policy.get('min_relative_effect')
+    require(type(relative) is float and relative > 0,
+            'invalid policy relative margin')
+    pairs = report.get('paired_latency')
+    require(type(pairs) is list and pairs
+            and all(type(pair) is dict for pair in pairs),
+            'invalid positive-control paired latency')
+    j2k = report.get('paired_j2k')
+    require(type(j2k) is dict, 'invalid positive-control paired J2K')
+    summary = []
+    for pair in pairs + [j2k]:
+        operation = pair.get('operation')
+        balanced = pair.get('balanced_delta_sums_ns')
+        baseline = pair.get('baseline_median_ns')
+        delta = pair.get('candidate_minus_baseline_ns')
+        require(type(operation) is str and operation,
+                'invalid positive-control operation')
+        require(type(balanced) is list and len(balanced) >= 2
+                and all(type(value) is int for value in balanced),
+                f'invalid positive-control balanced sums for {operation}')
+        require(type(baseline) is int and baseline > 0,
+                f'invalid positive-control baseline median for {operation}')
+        require(type(delta) is int and delta > 0,
+                f'positive control not detected for {operation}')
+        effect, upper, deviation = equivalence_upper_bound_ns(
+            balanced, multiplier)
+        margin = relative * baseline
+        require(upper > margin,
+                f'positive control not detected for {operation}: '
+                f'upper bound {upper:.3f}ns does not exceed margin {margin:.3f}ns')
+        summary.append(dict(operation=operation, baseline_median_ns=baseline,
+                            effect_ns=effect, sd_ns=deviation,
+                            upper_bound_ns=upper, margin_ns=margin,
+                            within_margin=upper <= margin,
+                            detected=upper > margin))
     return summary
 
 

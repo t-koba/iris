@@ -140,33 +140,44 @@ class ParitySourceCompareTests(unittest.TestCase):
             self.assertEqual((faithful / "sample.txt").read_bytes(),
                              b"line one\nline two\n")
 
-    def test_paired_corpus_requires_each_child_in_order(self):
+    def test_sampler_requires_same_operation_order_and_marker(self):
+        # Same-operation sampler: order follows CORPUS_INPUTS, every timing
+        # carries paired_sampler_for and no stale fresh-process marker.
         pins = {name: dict(filename=name, sha256=digest, size_bytes=size)
                 for name, (digest, size) in m.pinned_corpus_fixtures().items()}
         correct = section()['correctness']
         correct['fixtures'] = [dict(pin, output=output()) for pin in pins.values()]
-        records = [dict(timing(op, samples_ns=list(range(1, 16))), fresh_process_for=op,
+        records = [dict(timing(op, samples_ns=list(range(1, 16))),
+                        paired_sampler_for=op,
                         input=pins[name]) for op, name in m.CORPUS_INPUTS.items()]
-
-        def stream():
-            return 'PREVIEW_CORRECTNESS ' + json.dumps(correct) + '\n' + ''.join(
-                'PREVIEW_LATENCY ' + json.dumps(item) + '\n' for item in records)
-
-        with mock.patch.object(m, 'run', return_value=(stream(), '')) as run:
-            m.smoke(None, m.CORPUS_HARNESS, 'dir', {}, 'test')
-            self.assertEqual(run.call_args.args[0][-2:], ['dir', '--paired'])
-        records.reverse()
-        with self.assertRaisesRegex(ValueError, 'child order'):
-            m.parse_records(stream(), m.PREVIEW_OPERATIONS, 'test')
-        records.reverse()
+        runtime = identity()
         for item in records:
-            op = item.pop('fresh_process_for')
-            with self.assertRaisesRegex(ValueError, 'fresh process'):
-                m.parse_records(stream(), m.PREVIEW_OPERATIONS, 'test')
-            item['fresh_process_for'] = op
-        records[-1]['fresh_process_for'] = records[0]['operation']
-        with self.assertRaisesRegex(ValueError, 'fresh process'):
-            m.parse_records(stream(), m.PREVIEW_OPERATIONS, 'test')
+            item['identity'] = copy.deepcopy(runtime)
+        correct['identity'] = copy.deepcopy(runtime)
+
+        def stream(items):
+            return 'PREVIEW_CORRECTNESS ' + json.dumps(correct) + '\n' + ''.join(
+                'PREVIEW_LATENCY ' + json.dumps(item) + '\n' for item in items)
+
+        parsed = m.parse_records(stream(records), m.PREVIEW_OPERATIONS, 'test')
+        self.assertEqual([item['operation'] for item in parsed['timings']],
+                         list(m.CORPUS_INPUTS))
+        reversed_records = list(reversed(records))
+        with self.assertRaisesRegex(ValueError, 'sampler order'):
+            m.parse_records(stream(reversed_records), m.PREVIEW_OPERATIONS,
+                            'test')
+        for item in records:
+            op = item.pop('paired_sampler_for')
+            with self.assertRaisesRegex(ValueError, 'paired sampler'):
+                m.parse_records(stream(records), m.PREVIEW_OPERATIONS, 'test')
+            item['paired_sampler_for'] = op
+        records[0]['fresh_process_for'] = records[0]['operation']
+        with self.assertRaisesRegex(ValueError, 'stale per-block'):
+            m.parse_records(stream(records), m.PREVIEW_OPERATIONS, 'test')
+        # Sequential probe/J2K smoke never uses the paired path.
+        with mock.patch.object(m, 'run', return_value=('', '')):
+            with self.assertRaises(ValueError):
+                m.smoke(None, m.CORPUS_HARNESS, 'dir', {}, 'test')
 
     def test_hevc_faults_are_required_only_in_opt3_corpus(self):
         stream = text(section()).splitlines()[0] + '\n' + ''.join(
@@ -1005,6 +1016,9 @@ class CanonicalPdfiumRuntimeTests(unittest.TestCase):
                     m.canonical_pdfium_runtime(runtime, library, 'synthetic corpus smoke')
 
     def test_corpus_smoke_canonicalizes_runtime_and_fails_closed(self):
+        # Sequential probe smoke (fault-probe diagnostic) canonicalizes the
+        # loaded PDFium module; the persistent sampler validates the same way
+        # at startup via start_sampler.
         name = m.pdfium_library_name()
         with tempfile.TemporaryDirectory(prefix='iris-pdfium-smoke-') as temporary:
             staged = Path(temporary) / name
@@ -1012,22 +1026,25 @@ class CanonicalPdfiumRuntimeTests(unittest.TestCase):
             observed = pdfium_runtime(
                 path='  ' + str(Path(temporary) / 'nested' / '..' / name))
             (Path(temporary) / 'nested').mkdir()
-            with mock.patch.object(m, 'run', return_value=('', '')), \
+            probe_env = {m.FAULT_ENV: '1'}
+            with mock.patch.object(m, 'HEVC_CONTROLS', ()), \
+                 mock.patch.object(m, 'run', return_value=('', '')), \
                  mock.patch.object(m, 'parse_records',
                                    return_value=dict(pdfium_runtime=observed,
                                                      correctness=None, timings=[])):
-                parsed = m.smoke(Path(temporary), m.CORPUS_HARNESS, '/corpus', {},
-                                 'synthetic corpus smoke', staged)
+                parsed = m.smoke(Path(temporary), m.CORPUS_HARNESS, '/corpus',
+                                 probe_env, 'synthetic corpus smoke', staged)
             self.assertEqual(parsed['pdfium_runtime'],
                              pdfium_runtime(path=str(staged.resolve())))
             for runtime in (None, pdfium_runtime(path=str(staged), required=False)):
-                with mock.patch.object(m, 'run', return_value=('', '')), \
+                with mock.patch.object(m, 'HEVC_CONTROLS', ()), \
+                     mock.patch.object(m, 'run', return_value=('', '')), \
                      mock.patch.object(m, 'parse_records',
                                        return_value=dict(pdfium_runtime=runtime,
                                                          correctness=None, timings=[])):
                     with self.assertRaises(ValueError):
-                        m.smoke(Path(temporary), m.CORPUS_HARNESS, '/corpus', {},
-                                'synthetic corpus smoke', staged)
+                        m.smoke(Path(temporary), m.CORPUS_HARNESS, '/corpus',
+                                probe_env, 'synthetic corpus smoke', staged)
 
 
 class BuildScriptContractTests(unittest.TestCase):
@@ -1126,12 +1143,16 @@ class BuildScriptContractTests(unittest.TestCase):
 class AaControlTests(unittest.TestCase):
     """Same-build noise-floor control: identical revisions, diagnostic label."""
 
-    def namespace(self, temporary, baseline, candidate, aa_control):
+    def namespace(self, temporary, baseline, candidate, aa_control,
+                  aa_positive_control=False, positive_output=None,
+                  linux_opt3_faults=False):
         return mock.Mock(
-            linux_opt3_faults=False, repo=Path(temporary) / 'repo',
+            linux_opt3_faults=linux_opt3_faults, repo=Path(temporary) / 'repo',
             corpus=Path(temporary) / 'corpus', output=Path(temporary) / 'out.json',
             baseline=baseline, candidate=candidate, warmups=m.WARMUPS_PER_BLOCK,
-            samples=m.SAMPLES_PER_SIDE, pdfium_library=None, aa_control=aa_control)
+            samples=m.SAMPLES_PER_SIDE, pdfium_library=None, aa_control=aa_control,
+            aa_positive_control=aa_positive_control,
+            positive_output=positive_output)
 
     def test_aa_control_requires_identical_revisions(self):
         with tempfile.TemporaryDirectory(prefix='iris-parity-aa-') as temporary:
@@ -1174,6 +1195,243 @@ class AaControlTests(unittest.TestCase):
             args.warmups = 0
             with self.assertRaisesRegex(ValueError, 'iteration budget'):
                 m.compare(args)
+
+    def test_positive_control_requires_identical_revisions(self):
+        with tempfile.TemporaryDirectory(prefix='iris-parity-positive-') as temporary:
+            (Path(temporary) / 'repo').mkdir()
+            (Path(temporary) / 'corpus').mkdir()
+            args = self.namespace(temporary, 'a' * 40, 'b' * 40, False,
+                                  aa_positive_control=True)
+            with self.assertRaisesRegex(ValueError, 'same revision'):
+                m.compare(args)
+
+    def test_positive_control_marks_diagnostic_only(self):
+        base = dict(schema='iris.parity_source_compare.v1', limits='base limits.')
+        untouched = m.mark_positive_control(base, False)
+        self.assertEqual(untouched, base)
+        marked = m.mark_positive_control(base, True)
+        self.assertEqual(marked['diagnostic_control'], 'aa-positive-control')
+        self.assertIs(marked['gate_eligible'], False)
+        self.assertIn('never release-gate evidence', marked['limits'])
+        self.assertIn(str(m.POSITIVE_SLOWDOWN_NS), marked['limits'])
+        with self.assertRaises(ValueError):
+            m.mark_positive_control([], True)
+
+    def test_positive_control_detection_requires_slowdown_on_every_operation(self):
+        good = [dict(operation=op, candidate_minus_baseline_ns=100,
+                     baseline_median_ns=100000,
+                     balanced_delta_sums_ns=[200] * 8) for op in m.CORPUS_INPUTS]
+        good_j2k = dict(operation=m.J2K_OPERATION,
+                        candidate_minus_baseline_ns=100,
+                        baseline_median_ns=100000,
+                        balanced_delta_sums_ns=[200] * 8)
+        m.verify_positive_detection(good, good_j2k, 'positive')
+        bad = copy.deepcopy(good)
+        bad[0]['candidate_minus_baseline_ns'] = 0
+        with self.assertRaisesRegex(ValueError, 'not detected'):
+            m.verify_positive_detection(bad, good_j2k, 'positive')
+
+
+class SameOperationSamplerTests(unittest.TestCase):
+    """Persistent helper, reversed B/C then C/B, 16x15 matched pairs."""
+
+    class FakeProcess:
+        def __init__(self):
+            self.requests = []
+            self.counter = 0
+            self.stopped = False
+
+            class Stdin:
+                def __init__(self, parent):
+                    self.parent = parent
+                def write(self, data):
+                    self.parent.requests.append(data.strip())
+                def flush(self):
+                    pass
+                def close(self):
+                    pass
+            class Stdout:
+                def __init__(self, parent):
+                    self.parent = parent
+                def readline(self):
+                    if not self.parent.requests:
+                        return ''
+                    operation = self.parent.requests[-1]
+                    if operation == m.SAMPLER_QUIT:
+                        return ''
+                    self.parent.counter += 1
+                    return f'SAMPLE {operation} {1000 + self.parent.counter}\n'
+                def close(self):
+                    pass
+            class Stderr:
+                def close(self):
+                    pass
+            self.stdin = Stdin(self)
+            self.stdout = Stdout(self)
+            self.stderr = Stderr()
+        def poll(self):
+            return 0 if self.stopped else None
+        def wait(self, timeout=None):
+            self.stopped = True
+            return 0
+        def kill(self):
+            self.stopped = True
+
+    def test_sampler_stop_and_startup_failure_reap_helpers(self):
+        process = self.FakeProcess()
+        m.stop_sampler(process, 'test sampler')
+        self.assertTrue(process.stopped)
+        self.assertIn(m.SAMPLER_QUIT, process.requests)
+
+        process = self.FakeProcess()
+        m.terminate_sampler(process, 'test startup cleanup')
+        self.assertTrue(process.stopped)
+
+    def test_sampler_cleanup_stops_both_helpers_and_preserves_sample_failure(self):
+        baseline, candidate = self.FakeProcess(), self.FakeProcess()
+        processes = {'baseline': baseline, 'candidate': candidate}
+        stopped = []
+
+        def start(checkout, binary, corpus, fixture, sha, library, slowdown,
+                  toolchain, label):
+            side = label.split()[0]
+            return processes[side], {}
+
+        def stop(process, label):
+            stopped.append(label)
+            if process is baseline:
+                raise ValueError('baseline stop failed')
+
+        with mock.patch.object(m, 'start_sampler', side_effect=start), \
+                mock.patch.object(m, 'collect_sampler_pairs',
+                                  side_effect=RuntimeError('sample failed')), \
+                mock.patch.object(m, 'stop_sampler', side_effect=stop):
+            with self.assertRaisesRegex(RuntimeError, 'sample failed'):
+                m.collect_with_binaries(
+                    dict(baseline='b', candidate='c'),
+                    dict(baseline='baseline-bin', candidate='candidate-bin'),
+                    dict(baseline='baseline-sha', candidate='candidate-sha'),
+                    dict(baseline=None, candidate=None),
+                    'corpus', 'fixture', None, 0, 'test')
+        self.assertEqual(stopped, ['baseline sampler', 'candidate sampler'])
+
+    def test_sampler_operations_cover_all_timed_operations(self):
+        self.assertEqual(set(m.SAMPLER_OPERATIONS),
+                         set(m.CORPUS_INPUTS) | {m.J2K_OPERATION})
+        self.assertEqual(len(m.SAMPLER_OPERATIONS), len(m.CORPUS_INPUTS) + 1)
+        self.assertEqual(m.WARMUPS_PER_BLOCK, 2)
+        self.assertEqual(m.ROUNDS, 16)
+        self.assertEqual(m.BLOCK_SAMPLES, 15)
+        self.assertEqual(m.SAMPLES_PER_SIDE, 240)
+
+    def test_collect_sampler_pairs_interleaves_reversed_order(self):
+        baseline, candidate = self.FakeProcess(), self.FakeProcess()
+        calls = []
+        real_request = m.sampler_request
+
+        def recording_request(process, operation, label):
+            side = 'baseline' if process is baseline else 'candidate'
+            calls.append((label, side, operation))
+            return real_request(process, operation, label)
+
+        with mock.patch.object(m, 'sampler_request',
+                               side_effect=recording_request):
+            pairs = m.collect_sampler_pairs(baseline, candidate, 'test')
+        for operation in m.SAMPLER_OPERATIONS:
+            self.assertEqual(len(pairs[operation]['baseline']), 240)
+            self.assertEqual(len(pairs[operation]['candidate']), 240)
+        # Warmups: two matched requests per side with reversed order, before
+        # any measured round.
+        warmup_calls = [(side, operation) for label, side, operation in calls
+                        if 'warmup' in label]
+        self.assertEqual(len(warmup_calls), 2 * len(m.SAMPLER_OPERATIONS) * 2)
+        for index, operation in enumerate(m.SAMPLER_OPERATIONS):
+            start = index * 4
+            self.assertEqual(warmup_calls[start:start + 4],
+                             [('baseline', operation), ('candidate', operation),
+                              ('candidate', operation), ('baseline', operation)])
+        # Measured requests: 16 rounds x 15 pairs x 6 operations x 2 sides.
+        measured = [(label, side, operation) for label, side, operation in calls
+                    if 'round' in label]
+        self.assertEqual(len(measured), 16 * 15 * len(m.SAMPLER_OPERATIONS) * 2)
+        # Every measured pair requests the SAME operation on both sides, and
+        # rounds alternate B/C then C/B.
+        index = 0
+        for number, order in enumerate(m.ROUND_ORDER, 1):
+            for operation in m.SAMPLER_OPERATIONS:
+                for _ in range(m.BLOCK_SAMPLES):
+                    for expected_side in order:
+                        label, side, observed = measured[index]
+                        self.assertEqual(side, expected_side)
+                        self.assertEqual(observed, operation)
+                        self.assertIn(f'round {number} {expected_side}',
+                                      label)
+                        index += 1
+        self.assertEqual(index, len(measured))
+        self.assertEqual(list(m.ROUND_ORDER[0]), ['baseline', 'candidate'])
+        self.assertEqual(list(m.ROUND_ORDER[1]), ['candidate', 'baseline'])
+        for first, second in zip(m.ROUND_ORDER, m.ROUND_ORDER[1:]):
+            self.assertNotEqual(list(first), list(second))
+
+    def test_sampler_request_rejects_operation_mismatch(self):
+        process = self.FakeProcess()
+        elapsed = m.sampler_request(process, m.J2K_OPERATION, 'test')
+        self.assertGreaterEqual(elapsed, 0)
+        with self.assertRaises(ValueError):
+            m.sampler_request(process, 'unknown::operation', 'test')
+
+    def test_sampler_sections_carry_marker_and_recomputed_statistics(self):
+        pins = m.pinned_corpus_fixtures()
+        ident = identity()
+        corpus_fixtures = [dict(filename=name,
+                                 sha256=digest, size_bytes=size,
+                                 output=output())
+                           for name, (digest, size) in pins.items()]
+        corpus_correctness = dict(
+            record='iris.preview_correctness.v1', passed=True,
+            fixtures=corpus_fixtures, identity=copy.deepcopy(ident))
+        j2k_correctness = dict(
+            record='iris.preview_correctness.v1', passed=True,
+            fixtures=[dict(filename=m.FIXTURE, sha256=m.FIXTURE_SHA256,
+                            size_bytes=m.FIXTURE_SIZE, output=output())],
+            identity=copy.deepcopy(ident))
+        startup = dict(corpus_correctness=corpus_correctness,
+                       j2k_correctness=j2k_correctness,
+                       pdfium_runtime=None, identity=copy.deepcopy(ident))
+        pairs = {operation: dict(
+            baseline=[100 + (index % 3) for index in range(m.SAMPLES_PER_SIDE)],
+            candidate=[110 + (index % 3) for index in range(m.SAMPLES_PER_SIDE)])
+                 for operation in m.SAMPLER_OPERATIONS}
+        sections = m.build_sampler_sections(startup, startup, pairs, 'test')
+        for side in ('baseline', 'candidate'):
+            corpus = sections[side]['corpus']
+            self.assertEqual([item['operation'] for item in corpus['timings']],
+                             list(m.CORPUS_INPUTS))
+            for item in corpus['timings']:
+                self.assertEqual(item['paired_sampler_for'], item['operation'])
+                self.assertNotIn('fresh_process_for', item)
+                self.assertEqual(item['timing']['sample_count'], 240)
+                self.assertEqual(item['timing']['rounds'], 16)
+                self.assertEqual(item['timing']['round_medians_ns'],
+                                 m.round_block_medians(
+                                     item['timing']['samples_ns'], 'test'))
+            j2k = sections[side]['j2k']
+            self.assertEqual(j2k['timings'][0]['paired_sampler_for'],
+                             m.J2K_OPERATION)
+
+    def test_sampler_builds_once_and_helpers_stay_alive(self):
+        # One build per side; collection reuses the same two processes for all
+        # 16 rounds (no per-block rebuild or respawn). The stale per-block
+        # marker is rejected by validation, never produced.
+        source = (ROOT / 'scripts' / 'parity_source_compare.py').read_text(
+            encoding='utf-8')
+        self.assertIn('def build_sampler_helper(', source)
+        self.assertIn('def start_sampler(', source)
+        self.assertIn('def collect_sampler_pairs(', source)
+        self.assertIn('def stop_sampler(', source)
+        self.assertNotIn("'--paired'", source)
+        self.assertIn('paired_sampler_for', source)
+        self.assertIn('stale per-block', source)
 
 
 if __name__ == '__main__':
