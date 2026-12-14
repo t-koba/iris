@@ -84,6 +84,9 @@ jobs:
       - name: Release policy gate regression
         if: matrix.os == 'ubuntu-latest'
         run: python3 scripts/test-release-policy.py
+      - name: Release policy report driver regression
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 scripts/test-release-policy-report.py
       - name: macOS signing credential provisioning regression
         if: matrix.os == 'ubuntu-latest'
         run: python3 scripts/test-macos-signing-provision.py

@@ -1519,6 +1519,10 @@ permissions:
             "attestation_verified", "native-closure",
         ))
     ),
+    "CI runs the release-policy report driver behavioral tests": (
+        ci.count("run: python3 scripts/test-release-policy-report.py") == 1
+        and "test-release-policy-report.py" not in macos + linux
+    ),
     "Product-CI audit lines have no bypass or bound overrides": (
         audit_commands(macos) == [macos_baseline_audit, macos_product_audit]
         and audit_commands(linux) == [linux_audit]
