@@ -69,23 +69,102 @@ pub(crate) fn cloud_placeholder_enumeration_hydration_risk(file_attributes: u32)
     file_attributes & (FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0
 }
 
-/// Whether `path` is an online-only Cloud Files placeholder (Windows only).
-///
-/// FindFirstFileW returns enumeration attributes, including recall-on-open,
-/// without opening file contents. Stat metadata remains a fallback and can
-/// independently detect recall-on-data-access. Errors retain the existing
-/// behavior rather than blocking normal thumbnails.
+/// Win32 symbolic-link reparse tag, returned in `WIN32_FIND_DATAW::dwReserved0`.
 #[cfg(windows)]
-pub(crate) fn source_is_cloud_placeholder(path: &Path) -> bool {
+const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+/// Windows permits at most 63 reparse points in one path (Microsoft Learn:
+/// <https://learn.microsoft.com/en-us/windows/win32/fileio/symbolic-link-programming-considerations>).
+#[cfg(windows)]
+const MAX_WINDOWS_REPARSE_POINTS: usize = 63;
+
+/// Build an extended-length absolute path without resolving any filesystem links.
+/// Lexical normalization is required because `\\?\` paths do not normalize `.`
+/// or `..`; this only adjusts path syntax and does not open the target.
+#[cfg(windows)]
+fn extended_find_path(path: &Path) -> std::ffi::OsString {
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+    use std::path::Component;
+
+    let mut path_wide = path.as_os_str().encode_wide().collect::<Vec<_>>();
+    let extended_unc = "\\\\?\\UNC\\".encode_utf16().collect::<Vec<_>>();
+    let is_extended_unc = path_wide.starts_with(&extended_unc);
+    let is_extended_drive = path_wide.len() >= 7
+        && path_wide.starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16])
+        && ((b'A' as u16..=b'Z' as u16).contains(&path_wide[4])
+            || (b'a' as u16..=b'z' as u16).contains(&path_wide[4]))
+        && path_wide[5] == b':' as u16
+        && path_wide[6] == b'\\' as u16;
+    if is_extended_unc {
+        let mut ordinary_unc = [b'\\' as u16, b'\\' as u16].to_vec();
+        ordinary_unc.extend_from_slice(&path_wide[extended_unc.len()..]);
+        path_wide = ordinary_unc;
+    } else if is_extended_drive {
+        path_wide.drain(..4);
+    }
+    let ordinary_path = PathBuf::from(std::ffi::OsString::from_wide(&path_wide));
+    let absolute = if ordinary_path.is_absolute() {
+        ordinary_path
+    } else {
+        std::env::current_dir()
+            .map(|directory| directory.join(&ordinary_path))
+            .unwrap_or(ordinary_path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                normalized.push(component.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normalized
+                    .components()
+                    .next_back()
+                    .is_some_and(|component| matches!(component, Component::Normal(_)))
+                {
+                    normalized.pop();
+                }
+            }
+        }
+    }
+
+    let mut wide = normalized.as_os_str().encode_wide().collect::<Vec<_>>();
+    for unit in &mut wide {
+        if *unit == b'/' as u16 {
+            *unit = b'\\' as u16;
+        }
+    }
+    let starts_with = |prefix: &[u16]| wide.starts_with(prefix);
+    if starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16])
+        || starts_with(&[b'\\' as u16, b'\\' as u16, b'.' as u16, b'\\' as u16])
+    {
+        return std::ffi::OsString::from_wide(&wide);
+    }
+
+    let extended_prefix = "\\\\?\\".encode_utf16().collect::<Vec<_>>();
+    if starts_with(&[b'\\' as u16, b'\\' as u16]) {
+        let unc_prefix = "\\\\?\\UNC\\".encode_utf16().collect::<Vec<_>>();
+        let mut extended = unc_prefix;
+        extended.extend_from_slice(&wide[2..]);
+        std::ffi::OsString::from_wide(&extended)
+    } else if wide.len() >= 3 && wide[1] == b':' as u16 && wide[2] == b'\\' as u16 {
+        let mut extended = extended_prefix;
+        extended.extend_from_slice(&wide);
+        std::ffi::OsString::from_wide(&extended)
+    } else {
+        std::ffi::OsString::from_wide(&wide)
+    }
+}
+
+#[cfg(windows)]
+fn windows_enumeration_metadata(path: &Path) -> Option<(u32, u32)> {
     use std::os::windows::ffi::OsStrExt as _;
-    use std::os::windows::fs::MetadataExt as _;
     use windows_sys::Win32::{
         Foundation::INVALID_HANDLE_VALUE,
         Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW},
     };
 
-    let path_wide = path
-        .as_os_str()
+    let path_wide = extended_find_path(path)
         .encode_wide()
         .chain(Some(0))
         .collect::<Vec<_>>();
@@ -93,18 +172,73 @@ pub(crate) fn source_is_cloud_placeholder(path: &Path) -> bool {
     // duration of the call. FindFirstFileW only queries name/attributes.
     let mut data = WIN32_FIND_DATAW::default();
     let handle = unsafe { FindFirstFileW(path_wide.as_ptr(), &mut data) };
-    let enumeration_risk = if handle == INVALID_HANDLE_VALUE {
-        false
-    } else {
-        // SAFETY: a successful FindFirstFileW handle is closed exactly once.
-        unsafe { FindClose(handle) };
-        cloud_placeholder_enumeration_hydration_risk(data.dwFileAttributes)
-    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: a successful FindFirstFileW handle is closed exactly once.
+    unsafe { FindClose(handle) };
+    Some((data.dwFileAttributes, data.dwReserved0))
+}
 
-    enumeration_risk
-        || std::fs::metadata(path)
-            .map(|metadata| cloud_placeholder_stat_hydration_risk(metadata.file_attributes()))
-            .unwrap_or(false)
+/// Whether `path` is an online-only Cloud Files placeholder (Windows only).
+///
+/// FindFirstFileW returns enumeration attributes, including recall-on-open,
+/// without opening file contents. When the final path component is a symbolic
+/// link, read its reparse target and inspect that target instead; `read_link`
+/// reads link metadata without opening the target's contents. Extended-length
+/// paths prevent MAX_PATH from silently switching this guard to the fallback.
+/// Stat metadata remains a fallback for ordinary paths and can independently
+/// detect recall-on-data-access. Unresolvable symbolic links conservatively
+/// skip thumbnailing because their target cannot be proven safe to open.
+#[cfg(windows)]
+pub(crate) fn source_is_cloud_placeholder(path: &Path) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    let mut target = path.to_path_buf();
+    let mut followed_link = false;
+    for hop in 0..=MAX_WINDOWS_REPARSE_POINTS {
+        let Some((attributes, reparse_tag)) = windows_enumeration_metadata(&target) else {
+            // If a symbolic-link target cannot be enumerated, do not allow its
+            // original path to proceed to a content open without the guard.
+            return followed_link || stat_has_hydration_risk(&target);
+        };
+        if cloud_placeholder_enumeration_hydration_risk(attributes) {
+            return true;
+        }
+        if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 || reparse_tag != IO_REPARSE_TAG_SYMLINK {
+            return stat_has_hydration_risk(&target);
+        }
+        if hop == MAX_WINDOWS_REPARSE_POINTS {
+            // Do not manually follow more links than Windows itself permits.
+            return true;
+        }
+
+        let Ok(link_target) = std::fs::read_link(&target) else {
+            // A known but unreadable link cannot be safely classified.
+            return true;
+        };
+        target = if link_target.is_absolute() {
+            link_target
+        } else {
+            target
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(link_target)
+        };
+        followed_link = true;
+    }
+
+    // A path that exceeds Windows' reparse limit is not safe to open either.
+    true
+}
+
+#[cfg(windows)]
+fn stat_has_hydration_risk(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+
+    std::fs::metadata(path)
+        .map(|metadata| cloud_placeholder_stat_hydration_risk(metadata.file_attributes()))
+        .unwrap_or(false)
 }
 
 impl AppRuntime {
@@ -221,7 +355,7 @@ impl AppRuntime {
         #[cfg(windows)]
         if resolved.kind == VolumeKind::Local && source_is_cloud_placeholder(path) {
             return Err(ThumbnailGenerationError::Unsupported(
-                "online-only cloud placeholder",
+                "cloud placeholder or unresolved symbolic link",
             ));
         }
 
@@ -1235,6 +1369,43 @@ mod tests {
                 256,
                 &test_cached_object(Some(10), Some(second_mtime))
             )
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cloud_placeholder_guard_checks_symbolic_link_target() {
+        use std::os::windows::fs::symlink_file;
+
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("photo.jpg");
+        std::fs::write(&target, b"thumbnail source").unwrap();
+        let link = directory.path().join("alias.jpg");
+        if let Err(error) = symlink_file(Path::new("photo.jpg"), &link) {
+            if error.kind() == io::ErrorKind::PermissionDenied {
+                eprintln!("skipping symbolic-link path check: {error}");
+                return;
+            }
+            panic!("could not create test symbolic link: {error}");
+        }
+
+        assert!(!source_is_cloud_placeholder(&link));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn extended_find_path_handles_drive_unc_and_dot_segments() {
+        assert_eq!(
+            extended_find_path(Path::new(r"C:\Users\..\photo.jpg")),
+            std::ffi::OsString::from(r"\\?\C:\photo.jpg"),
+        );
+        assert_eq!(
+            extended_find_path(Path::new(r"\\server\share\folder\photo.jpg")),
+            std::ffi::OsString::from(r"\\?\UNC\server\share\folder\photo.jpg"),
+        );
+        assert_eq!(
+            extended_find_path(Path::new(r"\\?\C:\Users\..\photo.jpg")),
+            std::ffi::OsString::from(r"\\?\C:\photo.jpg"),
         );
     }
 
