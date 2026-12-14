@@ -999,6 +999,20 @@ impl AppRuntime {
     /// only stops awaiting its result. A join error (panicked or otherwise
     /// lost blocking task) maps to a cache miss, so the request falls through
     /// to generation exactly as a miss did before.
+    /// Single `spawn_blocking` offload for shared-cache lookups (test seam).
+    ///
+    /// Production [`Self::load_shared_thumbnail_blocking`] passes the real
+    /// lookup as `op`; tests pass a gate-blocking probe through this same
+    /// function, so replacing the `spawn_blocking` below with an inline call
+    /// blocks async workers and fails the burst test. A join error maps to a
+    /// cache miss, exactly as a miss did before.
+    #[cfg(target_os = "linux")]
+    async fn load_shared_thumbnail_blocking_with(
+        op: impl FnOnce() -> Option<ThumbnailResult> + Send + 'static,
+    ) -> Option<ThumbnailResult> {
+        tokio::task::spawn_blocking(op).await.unwrap_or(None)
+    }
+
     #[cfg(target_os = "linux")]
     async fn load_shared_thumbnail_blocking(
         path: &Path,
@@ -1006,9 +1020,8 @@ impl AppRuntime {
     ) -> Option<ThumbnailResult> {
         let path = path.to_path_buf();
         let hint = hint.clone();
-        tokio::task::spawn_blocking(move || Self::load_shared_thumbnail(&path, &hint))
+        Self::load_shared_thumbnail_blocking_with(move || Self::load_shared_thumbnail(&path, &hint))
             .await
-            .unwrap_or(None)
     }
 
     /// Shared-cache publish on the Tokio blocking pool (best effort).
@@ -1020,6 +1033,21 @@ impl AppRuntime {
     /// as every publish failure was ignored before; a blocking task that
     /// outlives an abort still only writes the revision-guarded entry it
     /// already validated against `mtime`/`size`.
+    /// Single `spawn_blocking` offload for shared-cache publishes (test seam).
+    ///
+    /// Production [`Self::store_shared_thumbnail_blocking`] passes the real
+    /// publish as `op`; tests pass a gate-blocking probe through this same
+    /// function, so replacing the `spawn_blocking` below with an inline call
+    /// blocks async workers and fails the burst test. The `Option` carries the
+    /// join result (`None` on join error); production ignores it because every
+    /// publish failure was already best-effort.
+    #[cfg(target_os = "linux")]
+    async fn store_shared_thumbnail_blocking_with<R: Send + 'static>(
+        op: impl FnOnce() -> R + Send + 'static,
+    ) -> Option<R> {
+        tokio::task::spawn_blocking(op).await.ok()
+    }
+
     #[cfg(target_os = "linux")]
     async fn store_shared_thumbnail_blocking(
         path: &Path,
@@ -1030,7 +1058,7 @@ impl AppRuntime {
     ) {
         let path = path.to_path_buf();
         let generated = generated.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        let _ = Self::store_shared_thumbnail_blocking_with(move || {
             super::shared_thumbnail_cache::store_generated(
                 &path,
                 max_dimension,
@@ -1050,6 +1078,27 @@ impl AppRuntime {
         let cache_path =
             super::shared_thumbnail_cache::shared_thumbnail_path(path, hint.max_dimension)
                 .unwrap_or_else(|| path.to_path_buf());
+        thumbnail_result_from_cached_bytes(&cache_path, bytes, Some(ImageFormat::Png))
+    }
+
+    /// [`Self::load_shared_thumbnail`] with an explicit cache base directory.
+    ///
+    /// Same decode as production; the only difference is the `_in` lookup so
+    /// tests need not mutate the process-wide `XDG_CACHE_HOME`. Used through
+    /// [`Self::load_shared_thumbnail_blocking_with`] for fidelity assertions.
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn load_shared_thumbnail_in(
+        base: &Path,
+        source: &Path,
+        max_dimension: u32,
+    ) -> Option<ThumbnailResult> {
+        let bytes = super::shared_thumbnail_cache::load_verified_in(base, source, max_dimension)?;
+        // Probe against the shared entry path so the format fallback sees the
+        // real `.png` extension rather than the source's.
+        let cache_path =
+            super::shared_thumbnail_cache::shared_thumbnail_path_in(base, source, max_dimension)
+                .unwrap_or_else(|| source.to_path_buf());
         thumbnail_result_from_cached_bytes(&cache_path, bytes, Some(ImageFormat::Png))
     }
 
@@ -2089,18 +2138,24 @@ mod tests {
     /// synchronous cache I/O off async workers without changing cache
     /// contents or miss semantics.
     ///
-    /// There is no delayed-filesystem seam in `shared_thumbnail_cache` (only
-    /// the explicit-base-dir `_in` seam, which exists so tests need not mutate
-    /// the process-wide `XDG_CACHE_HOME`), so this test asserts the wrapper
-    /// contract instead of injecting latency into production: the production
-    /// miss paths stay miss-equivalent through the wrappers, and the exact
-    /// synchronous functions the wrappers move (`store_generated_in` /
-    /// `load_verified_in`) preserve contents and run on blocking-pool threads
-    /// while an unrelated async probe completes first under burst.
+    /// Seam: production `load/store_shared_thumbnail_blocking` delegate to
+    /// `load/store_shared_thumbnail_blocking_with`, the single
+    /// `spawn_blocking` site per direction. This test calls that same
+    /// `_with` path with gate-blocking probe operations (explicit-base `_in`
+    /// cache calls for fidelity, synthetic sentinels for the burst), so
+    /// replacing either `spawn_blocking` with an inline call blocks the
+    /// `current_thread` async worker and fails fast via the bounded waits.
     #[cfg(target_os = "linux")]
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn shared_thumbnail_blocking_wrappers_preserve_contents_and_leave_async_workers() {
-        use crate::runtime::shared_thumbnail_cache::{load_verified_in, store_generated_in};
+        use crate::runtime::shared_thumbnail_cache::store_generated_in;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Condvar, Mutex};
+
+        const GATE_WAIT: Duration = Duration::from_secs(5);
+        const BOUND: Duration = Duration::from_secs(15);
+        const LOAD_BURST: usize = 4;
+        const STORE_BURST: usize = 4;
 
         let hint = ThumbnailHint {
             max_dimension: 128,
@@ -2157,77 +2212,164 @@ mod tests {
             page_count: None,
         };
 
-        // Store through the blocking pool, mirroring the production publish
-        // wrapper; the fitted 128-wide entry must be accepted.
+        // Store fidelity through the production offload path: the same
+        // `_with` function production publishes through, with the real
+        // explicit-base publish as the operation.
         let stored = {
             let (base, source, generated) = (base.clone(), source.clone(), generated.clone());
-            let max_dimension = hint.max_dimension;
-            tokio::task::spawn_blocking(move || {
-                store_generated_in(&base, &source, max_dimension, &generated, mtime, size)
+            AppRuntime::store_shared_thumbnail_blocking_with(move || {
+                store_generated_in(&base, &source, hint.max_dimension, &generated, mtime, size)
             })
             .await
-            .expect("blocking pool joins")
         };
-        assert!(stored);
-
-        // Load through the blocking pool, mirroring the production lookup
-        // wrapper: it must run on a different (blocking-pool) thread than the
-        // async worker and return exactly the inline result.
-        let async_thread = std::thread::current().id();
-        let (blocking_thread, loaded) = {
-            let (base, source) = (base.clone(), source.clone());
-            let max_dimension = hint.max_dimension;
-            tokio::task::spawn_blocking(move || {
-                (
-                    std::thread::current().id(),
-                    load_verified_in(&base, &source, max_dimension),
-                )
-            })
-            .await
-            .expect("blocking pool joins")
-        };
-        assert_ne!(
-            async_thread, blocking_thread,
-            "cache I/O must run on a blocking-pool thread, not the async worker"
-        );
-        let loaded = loaded.expect("stored rendition loads back");
         assert_eq!(
-            loaded,
-            load_verified_in(&base, &source, hint.max_dimension).unwrap(),
-            "blocking-pool load matches the inline load byte-for-byte"
+            stored,
+            Some(true),
+            "wrapper offload must publish the fitted entry"
         );
 
-        // Burst: many concurrent blocking-pool cache loads (each simulating a
-        // slow mount inside the pool) plus one unrelated async probe. The
-        // probe is polled first and must win while cache I/O is still in
-        // flight, proving async workers are not occupied by the burst.
-        let mut burst = Vec::new();
-        for _ in 0..32 {
+        // Load fidelity through the production offload path: the same
+        // `_with` function production lookups through, with the real
+        // explicit-base lookup+decode as the operation. It must run on a
+        // blocking-pool thread and match the inline decode field-for-field.
+        let async_thread = std::thread::current().id();
+        let loaded = {
             let (base, source) = (base.clone(), source.clone());
             let max_dimension = hint.max_dimension;
-            burst.push(tokio::task::spawn_blocking(move || {
-                std::thread::sleep(Duration::from_millis(100));
-                load_verified_in(&base, &source, max_dimension).map(|bytes| bytes.len())
+            AppRuntime::load_shared_thumbnail_blocking_with(move || {
+                assert_ne!(
+                    std::thread::current().id(),
+                    async_thread,
+                    "cache I/O must run on a blocking-pool thread, not the async worker"
+                );
+                AppRuntime::load_shared_thumbnail_in(&base, &source, max_dimension)
+            })
+            .await
+        };
+        let loaded = loaded.expect("stored rendition loads back through the wrapper");
+        let inline = AppRuntime::load_shared_thumbnail_in(&base, &source, hint.max_dimension)
+            .expect("stored rendition loads back inline");
+        assert_eq!(
+            loaded.data, inline.data,
+            "wrapper load matches inline bytes"
+        );
+        assert_eq!(loaded.format, inline.format);
+        assert_eq!((loaded.width, loaded.height), (inline.width, inline.height));
+        assert_eq!(loaded.source, inline.source);
+
+        // Deterministic burst through the SAME `_with` offload production
+        // calls: gated probe operations block inside the blocking pool while
+        // an unrelated async probe must still complete. No sleeps, no
+        // `select!` race: the probe runs strictly before the gate opens, and
+        // every wait is bounded so an inline-call mutation fails fast instead
+        // of hanging CI.
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let op_threads = Arc::new(Mutex::new(Vec::new()));
+        let total = LOAD_BURST + STORE_BURST;
+        let mut load_handles = Vec::new();
+        let mut store_handles = Vec::new();
+        for _ in 0..LOAD_BURST {
+            let gate = Arc::clone(&gate);
+            let entered = Arc::clone(&entered);
+            let op_threads = Arc::clone(&op_threads);
+            let sentinel = generated.clone();
+            load_handles.push(tokio::spawn(async move {
+                AppRuntime::load_shared_thumbnail_blocking_with(move || {
+                    op_threads.lock().unwrap().push(std::thread::current().id());
+                    entered.fetch_add(1, Ordering::SeqCst);
+                    let (lock, cvar) = &*gate;
+                    let (guard, timed_out) = cvar
+                        .wait_timeout_while(lock.lock().unwrap(), GATE_WAIT, |open| !*open)
+                        .unwrap();
+                    if !*guard || timed_out.timed_out() {
+                        return None;
+                    }
+                    Some(sentinel)
+                })
+                .await
             }));
         }
-        let joined = tokio::spawn(async move {
-            let mut total = 0usize;
-            for task in burst {
-                total += task
-                    .await
-                    .expect("blocking pool joins")
-                    .expect("burst load hits");
+        for _ in 0..STORE_BURST {
+            let gate = Arc::clone(&gate);
+            let entered = Arc::clone(&entered);
+            let op_threads = Arc::clone(&op_threads);
+            store_handles.push(tokio::spawn(async move {
+                AppRuntime::store_shared_thumbnail_blocking_with(move || {
+                    op_threads.lock().unwrap().push(std::thread::current().id());
+                    entered.fetch_add(1, Ordering::SeqCst);
+                    let (lock, cvar) = &*gate;
+                    let (guard, timed_out) = cvar
+                        .wait_timeout_while(lock.lock().unwrap(), GATE_WAIT, |open| !*open)
+                        .unwrap();
+                    *guard && !timed_out.timed_out()
+                })
+                .await
+            }));
+        }
+
+        // All burst operations must reach the gate while the async worker
+        // stays free to observe them; the bound only fails a stuck pool.
+        tokio::time::timeout(BOUND, async {
+            while entered.load(Ordering::SeqCst) < total {
+                tokio::task::yield_now().await;
             }
-            total
-        });
-        let probe = async {
+        })
+        .await
+        .expect("burst operations must reach the blocking-pool gate");
+        assert_eq!(
+            op_threads.lock().unwrap().len(),
+            total,
+            "every burst operation must be parked in the blocking pool"
+        );
+
+        // The async worker is free: this probe completes while the entire
+        // burst is still gated. An inline-call mutation parks the single
+        // `current_thread` worker inside the first operation instead, so the
+        // gate never opens and the bounded operation waits fail the test.
+        let probe_result = tokio::time::timeout(BOUND, async {
             tokio::task::yield_now().await;
             42u32
-        };
-        tokio::select! {
-            biased;
-            probe_result = probe => assert_eq!(probe_result, 42),
-            _ = joined => panic!("burst finished before the async probe ran"),
+        })
+        .await
+        .expect("async workers must stay free while the burst is gated");
+        assert_eq!(probe_result, 42);
+
+        // Release the burst and verify results plus offload threads.
+        {
+            let (lock, cvar) = &*gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
         }
+        let mut seen_loads = 0usize;
+        for handle in load_handles {
+            let loaded = tokio::time::timeout(BOUND, handle)
+                .await
+                .expect("burst load joins")
+                .expect("burst task joins")
+                .expect("gated load must return the sentinel");
+            assert_eq!(
+                loaded.data, generated.data,
+                "burst load result must survive the offload"
+            );
+            seen_loads += 1;
+        }
+        let mut seen_stores = 0usize;
+        for handle in store_handles {
+            let stored = tokio::time::timeout(BOUND, handle)
+                .await
+                .expect("burst store joins")
+                .expect("burst task joins");
+            assert_eq!(stored, Some(true), "gated store must report release");
+            seen_stores += 1;
+        }
+        assert_eq!(seen_loads, LOAD_BURST);
+        assert_eq!(seen_stores, STORE_BURST);
+        let threads = op_threads.lock().unwrap();
+        assert_eq!(threads.len(), total);
+        assert!(
+            threads.iter().all(|thread| *thread != async_thread),
+            "burst cache work must run on blocking-pool threads, not the async worker"
+        );
     }
 }
