@@ -1677,6 +1677,23 @@ fn open_local_directory(path: &Path) -> Result<cap_std::fs::Dir, String> {
         .map_err(|error| format!("failed to open directory {}: {error}", path.display()))
 }
 
+/// Resolve a recursive download's top-level destination as a single no-follow
+/// child of its selected local parent, just like every descendant directory.
+fn open_local_download_root(path: &Path) -> Result<cap_std::fs::Dir, String> {
+    let name = path.file_name().and_then(OsStr::to_str).ok_or_else(|| {
+        format!(
+            "download destination has no usable final component: {}",
+            path.display()
+        )
+    })?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent_dir = open_local_directory(parent)?;
+    open_cap_child_dir(&parent_dir, name)
+}
+
 /// Create (if missing) and open a single validated child directory relative
 /// to its held parent. The no-follow open is atomic with respect to the path
 /// lookup, so a concurrent symlink replacement cannot redirect descent.
@@ -1863,7 +1880,7 @@ fn download_directory_tree<'a>(
     local_root: &'a Path,
 ) -> BoxFuture<'a, Result<(), String>> {
     Box::pin(async move {
-        let root_dir = open_local_directory(local_root)?;
+        let root_dir = open_local_download_root(local_root)?;
         let mut stack = vec![(remote_root.to_string(), root_dir)];
 
         while let Some((remote_dir, local_dir)) = stack.pop() {
@@ -3986,6 +4003,48 @@ mod tests {
             control.close().await.unwrap();
             session.close_session().unwrap();
         }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn download_directory_tree_rejects_top_level_local_symlink_before_writing() {
+        let server = MemorySftpServer::default();
+        server
+            .files
+            .lock()
+            .await
+            .insert("/tree/payload".into(), b"remote payload".to_vec());
+        let (session, server) = memory_sftp_with_server(server).await;
+        let control = memory_control_session(&server).await;
+        let temp = tempfile::tempdir().unwrap();
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let sentinel = outside.join("sentinel");
+        std::fs::write(&sentinel, b"keep me").unwrap();
+        let destination = temp.path().join("destination");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &destination).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&outside, &destination).unwrap();
+
+        let error =
+            download_directory_tree(&control, Arc::clone(&session), 1, "/tree", &destination)
+                .await
+                .expect_err("top-level symlink must be rejected without following it");
+        assert!(
+            error.contains("without following symlinks")
+                || error.contains("failed to create directory"),
+            "expected the top-level link to be refused before remote traversal: {error}"
+        );
+        assert_eq!(tokio::fs::read(&sentinel).await.unwrap(), b"keep me");
+        assert!(!outside.join("payload").exists());
+        assert!(std::fs::symlink_metadata(&destination)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        control.close().await.unwrap();
+        session.close_session().unwrap();
     }
 
     #[cfg(unix)]
