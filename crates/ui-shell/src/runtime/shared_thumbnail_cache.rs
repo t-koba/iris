@@ -182,6 +182,37 @@ fn open_source_nonblocking(source: &Path) -> Option<std::fs::File> {
     std::fs::File::open(source).ok()
 }
 
+/// Natural pixel size of `source` (header only), verified against the expected revision.
+///
+/// Opens via [`open_source_nonblocking`] so a writerless FIFO swapped in for
+/// the source after the entry stat never blocks the publisher; such sources
+/// miss via the handle `is_file`/revision check below. The open handle's
+/// metadata must still describe the revision that was decoded
+/// (`expected_mtime`/`expected_size`), otherwise `None` is returned. Returns
+/// the `max(width, height)` header dimensions, or `None` when they are
+/// unreadable; callers publish unreadable sources only when the fitted
+/// rendition already fills the class.
+fn natural_source_max(
+    source: &Path,
+    expected_mtime: SystemTime,
+    expected_size: u64,
+) -> Option<u32> {
+    let file = open_source_nonblocking(source)?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    if metadata.modified().ok() != Some(expected_mtime) || metadata.len() != expected_size {
+        return None;
+    }
+    image::ImageReader::new(std::io::BufReader::new(file))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
+        .map(|(width, height)| width.max(height))
+}
+
 /// [`load_verified`] with an explicit base directory (see
 /// [`shared_thumbnail_path_in`]).
 ///
@@ -362,22 +393,20 @@ pub(crate) fn store_generated_in(
         (decoded_pixels, rendition_width, rendition_height)
     };
     let fitted_max = width.max(height);
-    // The source's natural pixel size (header only): a source that is
-    // naturally smaller than the class cannot do better than its own size.
-    let source_max: Option<u32> = image::ImageReader::open(source)
-        .ok()
-        .and_then(|reader| reader.with_guessed_format().ok())
-        .and_then(|reader| reader.into_dimensions().ok())
-        .map(|(width, height)| width.max(height));
     // Publish only fitted-to-class entries: the fitted rendition must fill
     // the class, unless the source is naturally smaller than the class and
     // the rendition already reaches the source's natural size (generation
     // never upscales, so EXIF-thumb renditions smaller than the source stay
-    // private). Unreadable source dimensions publish only when fitted.
-    if !(fitted_max >= bound
-        || source_max.is_some_and(|natural| natural < bound && fitted_max >= natural))
-    {
-        return false;
+    // private). Unreadable source dimensions publish only when fitted. The
+    // natural-size probe is lazy and nonblocking: it is skipped entirely when
+    // the rendition already fills the class, and otherwise opens via
+    // `open_source_nonblocking` so a FIFO swapped in after the entry stat
+    // misses instead of blocking the publisher forever.
+    if fitted_max < bound {
+        let source_max = natural_source_max(source, expected_mtime, expected_size);
+        if !source_max.is_some_and(|natural| natural < bound && fitted_max >= natural) {
+            return false;
+        }
     }
     // Never downgrade a *valid* existing entry: a larger entry that is
     // invalid for the current source revision (stale URI/mtime/size, or
@@ -1224,5 +1253,63 @@ mod tests {
         let decoded = image::load_from_memory(&stored).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (100, 100));
         load_verified_in(&base, &source, 100).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn natural_source_max_misses_writerless_fifo_without_blocking() {
+        let temp = tempfile::tempdir().unwrap();
+        let fifo = temp.path().join("pipe.png");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let metadata = std::fs::metadata(&fifo).unwrap();
+        assert!(!metadata.is_file());
+        let expected_mtime = metadata.modified().unwrap();
+        let expected_size = metadata.len();
+
+        // Bound this regression the same way as
+        // `fifo_source_misses_without_blocking_on_open`: a blocking open on a
+        // writerless FIFO never returns, which would hang the whole test
+        // process. Running the probe on a helper thread with a
+        // `recv_timeout` deadline turns the regression into a prompt failure
+        // instead; a blocked helper thread dies with the test process at exit.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(natural_source_max(&fifo, expected_mtime, expected_size));
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(result) => assert!(result.is_none()),
+            Err(_) => {
+                panic!("natural_source_max blocked on a writerless FIFO (blocking open regression)")
+            }
+        }
+    }
+
+    #[test]
+    fn natural_source_max_returns_natural_size_for_regular_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = write_image_source(temp.path(), "photo.png", 320, 200);
+        let (mtime, size) = expected_revision(&source);
+
+        assert_eq!(natural_source_max(&source, mtime, size), Some(320));
+    }
+
+    #[test]
+    fn natural_source_max_rejects_changed_revision() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = write_image_source(temp.path(), "photo.png", 320, 200);
+        let (mtime, size) = expected_revision(&source);
+
+        // Size changed since the decoded revision: not the same file.
+        assert!(natural_source_max(&source, mtime, size + 1).is_none());
+        // Same-size rewrite at a different instant: sub-second mtime
+        // differences still refuse.
+        assert!(
+            natural_source_max(&source, mtime + std::time::Duration::from_millis(1), size,)
+                .is_none()
+        );
     }
 }
