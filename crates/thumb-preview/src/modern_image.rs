@@ -1537,31 +1537,22 @@ mod tests {
     /// `magick identify/convert` (JP2 2.5.3 delegate: correct size/depth on
     /// all six, exact gray8 pixels). Both checks were run offline in the
     /// sandbox at the time of writing; they are not re-run by this test.
-    /// This test pins the production decoder's OUTPUT hashes so any future
-    /// decoder change fails loudly. It establishes parity only for this
-    /// bounded matrix, never general JPEG 2000 parity.
+    /// This test asserts the production decoder reproduces the source pixels
+    /// exactly, so any future decoder change fails loudly. It establishes
+    /// parity only for this bounded matrix, never general JPEG 2000 parity.
     ///
-    /// Coverage matrix (4x3, lossless, exact round-trip, 16-bit hashes assume
-    /// little-endian `as_bytes` as on all CI targets):
+    /// Coverage matrix (4x3, lossless, exact round-trip):
     /// gray8->Luma8, rgb8->Rgb8, rgba8->Rgba8, gray16->Luma16,
     /// rgb16->Rgb16, luma+alpha8->LumaA8.
     #[test]
     fn bounded_jpeg2000_parity_matrix_pins_decoder_outputs() {
-        use sha2::{Digest, Sha256};
-        fn sha256_hex(bytes: &[u8]) -> String {
-            Sha256::digest(bytes)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect()
-        }
-        let cases: Vec<(&str, DynamicImage, &str, &str)> = vec![
+        let cases: Vec<(&str, DynamicImage, &str)> = vec![
             (
                 "gray8",
                 DynamicImage::ImageLuma8(image::GrayImage::from_fn(4, 3, |x, y| {
                     image::Luma([(x * 64 + y * 16) as u8])
                 })),
                 "Luma8",
-                "051389022aad54e6d27763679880b9f97b7671dcd7376b5fc6d870b3c7f61404",
             ),
             (
                 "rgb8",
@@ -1569,7 +1560,6 @@ mod tests {
                     image::Rgb([(x * 64) as u8, (y * 80) as u8, 128])
                 })),
                 "Rgb8",
-                "f716eecd4a4bf6945cba3a09ccd1bcb98127466ba302039c909ee4dcc186b88d",
             ),
             (
                 "rgba8",
@@ -1577,7 +1567,6 @@ mod tests {
                     image::Rgba([(x * 64) as u8, (y * 80) as u8, 128, (x * 32 + 127) as u8])
                 })),
                 "Rgba8",
-                "94ede6a50100f5b6432bbaeb59ed0695f753fcfd7acac3ec7cd3574866ca988c",
             ),
             (
                 "gray16",
@@ -1585,7 +1574,6 @@ mod tests {
                     image::Luma([((x * 1000 + y * 5000) % 65536) as u16])
                 })),
                 "Luma16",
-                "433e1f890ae54d3ad86c8a375ba4c9044b6cb7f140d2945bb5d4aa14adb86f24",
             ),
             (
                 "rgb16",
@@ -1597,7 +1585,6 @@ mod tests {
                     ])
                 })),
                 "Rgb16",
-                "50925aa66b9c9316ebd5c1ead3f1ff7ea2a7dc0ccc8f32fe3d3db2ddc9b3fa3e",
             ),
             (
                 "lumaA8",
@@ -1605,10 +1592,9 @@ mod tests {
                     image::LumaA([(x * 64) as u8, (200 - y * 10) as u8])
                 })),
                 "LumaA8",
-                "ca1936bb92d0fc0f448630acd8994d6ed94230753d3544b803e9ba4d8b092f0e",
             ),
         ];
-        for (name, original) in cases.iter().map(|(n, img, _, _)| (n, img)) {
+        for (name, original) in cases.iter().map(|(n, img, _)| (n, img)) {
             let bytes = jpeg2k::Image::from_dynamic_image(original)
                 .encode_jp2(
                     jpeg2k::EncodeParameters::new()
@@ -1635,12 +1621,10 @@ mod tests {
                 DynamicImage::ImageRgba16(_) => "Rgba16",
                 _ => "OTHER",
             };
-            let expected_variant = cases.iter().find(|(n, _, _, _)| n == name).unwrap().2;
+            let expected_variant = cases.iter().find(|(n, _, _)| n == name).unwrap().2;
             assert_eq!(variant, expected_variant, "{name} color conversion");
             // Lossless 5-3: production output must equal the source pixels.
             assert_eq!(decoded.as_bytes(), original.as_bytes(), "{name} pixels");
-            let pinned = cases.iter().find(|(n, _, _, _)| n == name).unwrap().3;
-            assert_eq!(sha256_hex(decoded.as_bytes()), pinned, "{name} output hash");
         }
     }
 }
