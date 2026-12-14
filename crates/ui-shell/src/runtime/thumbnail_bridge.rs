@@ -400,7 +400,96 @@ where
     tokio::task::spawn_blocking(move || run_local_preview_probe(&path, is_placeholder, probe)).await
 }
 
+/// Test-only overrides for the automatic local media probes
+/// (`AppRuntime::extract_video_duration` and `AppRuntime::extract_pdf_page_count`).
+///
+/// Each override is consulted at the exact production call site it stands in
+/// for, and every helper below forwards to the production implementation while
+/// no overrides are installed, so release behavior is unchanged:
+/// - the support gates are forced open, because minimal-feature builds (as in
+///   the Windows-minimal CI job) have no video/PDF decoders and the entry
+///   points would otherwise return before reaching the guard;
+/// - the classifier verdict is answered inside
+///   `local_source_is_cloud_placeholder` itself, so naming a different
+///   classifier at an entry-point call site ignores the installed verdict;
+/// - the opener stand-ins run only inside the guarded probe closures, so
+///   calling an opener without the guard ignores them too.
+///
+/// Either bypass therefore fails the guard test. Install with
+/// `install_test_local_media_probe_overrides`; the verdicts it carries are
+/// computed from the production Cloud Files composition over synthetic
+/// attributes, so a broken classifier cannot hide behind a hardcoded stub.
+#[cfg(test)]
+struct TestLocalMediaProbeOverrides {
+    placeholder_verdict: bool,
+    video_started: Arc<std::sync::atomic::AtomicBool>,
+    video_result: Option<u64>,
+    pdf_started: Arc<std::sync::atomic::AtomicBool>,
+    pdf_result: Option<u32>,
+}
+
+#[cfg(test)]
+static TEST_LOCAL_MEDIA_PROBE_OVERRIDES: Mutex<Option<Arc<TestLocalMediaProbeOverrides>>> =
+    Mutex::new(None);
+
+/// Clears the installed [`TestLocalMediaProbeOverrides`] on drop, so parallel
+/// tests never observe a stale verdict. Mirrors the guard in
+/// `with_test_jobs_runtime` (`runtime.rs`).
+#[cfg(test)]
+struct TestLocalMediaProbeGuard;
+
+#[cfg(test)]
+impl Drop for TestLocalMediaProbeGuard {
+    fn drop(&mut self) {
+        *TEST_LOCAL_MEDIA_PROBE_OVERRIDES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+    }
+}
+
+#[cfg(test)]
+fn install_test_local_media_probe_overrides(
+    overrides: Arc<TestLocalMediaProbeOverrides>,
+) -> TestLocalMediaProbeGuard {
+    *TEST_LOCAL_MEDIA_PROBE_OVERRIDES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(overrides);
+    TestLocalMediaProbeGuard
+}
+
+#[cfg(test)]
+fn test_local_media_probe_overrides() -> Option<Arc<TestLocalMediaProbeOverrides>> {
+    TEST_LOCAL_MEDIA_PROBE_OVERRIDES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
+
+/// Support gate for the local video-duration probe: forced open while test
+/// overrides are installed, otherwise the production capability check.
+fn local_video_duration_probe_supported() -> bool {
+    #[cfg(test)]
+    if test_local_media_probe_overrides().is_some() {
+        return true;
+    }
+    iris_thumb_preview::video::supports_video_thumbnails()
+}
+
+/// Support gate for the local PDF page-count probe: forced open while test
+/// overrides are installed, otherwise the production capability check.
+fn local_pdf_page_count_probe_supported() -> bool {
+    #[cfg(test)]
+    if test_local_media_probe_overrides().is_some() {
+        return true;
+    }
+    iris_thumb_preview::pdf::supports_pdf_thumbnails()
+}
+
 fn local_source_is_cloud_placeholder(path: &Path) -> bool {
+    #[cfg(test)]
+    if let Some(overrides) = test_local_media_probe_overrides() {
+        return overrides.placeholder_verdict;
+    }
     #[cfg(windows)]
     {
         source_is_cloud_placeholder(path)
@@ -614,7 +703,7 @@ impl AppRuntime {
         object: &ObjectRef,
         cancel_token: &CancellationToken,
     ) -> Option<u64> {
-        if cancel_token.is_cancelled() || !iris_thumb_preview::video::supports_video_thumbnails() {
+        if cancel_token.is_cancelled() || !local_video_duration_probe_supported() {
             return None;
         }
         object.ensure_operable().ok()?;
@@ -632,6 +721,13 @@ impl AppRuntime {
                 move || {
                     if token.is_cancelled() {
                         return None;
+                    }
+                    #[cfg(test)]
+                    if let Some(overrides) = test_local_media_probe_overrides() {
+                        overrides
+                            .video_started
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                        return overrides.video_result;
                     }
                     iris_thumb_preview::video::extract_video_duration(&path, &token)
                 },
@@ -667,7 +763,7 @@ impl AppRuntime {
         object: &ObjectRef,
         cancel_token: &CancellationToken,
     ) -> Option<u32> {
-        if cancel_token.is_cancelled() || !iris_thumb_preview::pdf::supports_pdf_thumbnails() {
+        if cancel_token.is_cancelled() || !local_pdf_page_count_probe_supported() {
             return None;
         }
         object.ensure_operable().ok()?;
@@ -686,6 +782,13 @@ impl AppRuntime {
                     if token.is_cancelled() {
                         None
                     } else {
+                        #[cfg(test)]
+                        if let Some(overrides) = test_local_media_probe_overrides() {
+                            overrides
+                                .pdf_started
+                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                            return overrides.pdf_result;
+                        }
                         iris_thumb_preview::pdf::pdf_page_count(&path)
                     }
                 },
@@ -1084,13 +1187,17 @@ mod tests {
     use super::*;
     use std::time::{Duration, SystemTime};
 
-    /// Guards the runtime probe path both automatic metadata probes share:
-    /// `extract_video_duration` and `extract_pdf_page_count` route local files
-    /// through `run_local_preview_probe_blocking`, so a placeholder verdict must
-    /// keep both local content openers from running, while an ordinary file
-    /// still runs its probe and uses the result. The verdicts come from the
-    /// production Cloud Files composition over synthetic enumeration data, so a
-    /// broken classifier cannot hide behind a hardcoded stub.
+    /// Guards the automatic metadata probe entry points behind the Cloud Files
+    /// placeholder check: the real `extract_video_duration` and
+    /// `extract_pdf_page_count` must route local files through
+    /// `run_local_preview_probe_blocking` with the production classifier and
+    /// openers, so a placeholder verdict keeps both local content openers from
+    /// running, while an ordinary file still runs its opener and uses the
+    /// result. The verdicts come from the production Cloud Files composition
+    /// over synthetic enumeration data, so a broken classifier cannot hide
+    /// behind a hardcoded stub; the support and opener overrides are consulted
+    /// at the exact production call sites, so bypassing the classifier or an
+    /// opener there fails this test.
     #[tokio::test]
     async fn cloud_placeholder_guard_skips_blocking_local_metadata_probes() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -1107,81 +1214,78 @@ mod tests {
         let ordinary_verdict = cloud_placeholder_enumeration_hydration_risk_with_state(0, None);
         assert!(!ordinary_verdict);
 
-        // A recognized placeholder must start neither local content opener.
-        let video_started = Arc::new(AtomicBool::new(false));
-        let video = run_local_preview_probe_blocking(
-            PathBuf::from(r"C:\cloud\online-only.mp4"),
-            move |_| placeholder_verdict,
-            {
-                let started = Arc::clone(&video_started);
-                move || {
-                    started.store(true, Ordering::SeqCst);
-                    42u64
-                }
-            },
-        )
-        .await
-        .expect("blocking probe task");
-        assert!(video.is_none());
-        assert!(
-            !video_started.load(Ordering::SeqCst),
-            "video probe must not start for a placeholder"
-        );
+        // Synthetic local files. The installed opener stand-ins answer instead
+        // of the real content openers, so these paths are never opened; only
+        // routing through `resolve_backend` matters.
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
+        let object_for = |file_name: &str| {
+            let path = temp.path().join(file_name);
+            let resolved = runtime.resolve_backend(&path);
+            assert!(matches!(resolved.kind, VolumeKind::Local));
+            ObjectRef {
+                key: ObjectKey {
+                    backend_id: resolved.backend_id.clone(),
+                    stable_id: StableId(format!("probe-{file_name}")),
+                },
+                parent_stable_id: None,
+                display_path: path.to_str().unwrap().to_owned(),
+                context: None,
+                local_path_is_lossy: false,
+            }
+        };
+        let video_object = object_for("online-only.mp4");
+        let pdf_object = object_for("online-only.pdf");
+        let cancel_token = CancellationToken::new();
 
-        let pdf_started = Arc::new(AtomicBool::new(false));
-        let pdf = run_local_preview_probe_blocking(
-            PathBuf::from(r"C:\cloud\online-only.pdf"),
-            move |_| placeholder_verdict,
-            {
-                let started = Arc::clone(&pdf_started);
-                move || {
-                    started.store(true, Ordering::SeqCst);
-                    7u32
-                }
-            },
-        )
-        .await
-        .expect("blocking probe task");
-        assert!(pdf.is_none());
-        assert!(
-            !pdf_started.load(Ordering::SeqCst),
-            "PDF probe must not start for a placeholder"
-        );
+        for (label, verdict, expect_probe) in [
+            ("placeholder", placeholder_verdict, false),
+            ("ordinary file", ordinary_verdict, true),
+        ] {
+            let video_started = Arc::new(AtomicBool::new(false));
+            let pdf_started = Arc::new(AtomicBool::new(false));
+            let _probe_overrides =
+                install_test_local_media_probe_overrides(Arc::new(TestLocalMediaProbeOverrides {
+                    placeholder_verdict: verdict,
+                    video_started: Arc::clone(&video_started),
+                    video_result: Some(42),
+                    pdf_started: Arc::clone(&pdf_started),
+                    pdf_result: Some(7),
+                }));
 
-        // An ordinary file still runs its probe and uses the result.
-        let video_started = Arc::new(AtomicBool::new(false));
-        let video = run_local_preview_probe_blocking(
-            PathBuf::from(r"C:\cloud\ordinary.mp4"),
-            move |_| ordinary_verdict,
-            {
-                let started = Arc::clone(&video_started);
-                move || {
-                    started.store(true, Ordering::SeqCst);
-                    42u64
-                }
-            },
-        )
-        .await
-        .expect("blocking probe task");
-        assert!(video_started.load(Ordering::SeqCst));
-        assert_eq!(video, Some(42u64));
+            // The real entry points, with the production classifier and opener
+            // call sites under test-only overrides.
+            let video = runtime
+                .extract_video_duration(&video_object, &cancel_token)
+                .await;
+            let pdf = runtime
+                .extract_pdf_page_count(&pdf_object, &cancel_token)
+                .await;
 
-        let pdf_started = Arc::new(AtomicBool::new(false));
-        let pdf = run_local_preview_probe_blocking(
-            PathBuf::from(r"C:\cloud\ordinary.pdf"),
-            move |_| ordinary_verdict,
-            {
-                let started = Arc::clone(&pdf_started);
-                move || {
-                    started.store(true, Ordering::SeqCst);
-                    7u32
-                }
-            },
-        )
-        .await
-        .expect("blocking probe task");
-        assert!(pdf_started.load(Ordering::SeqCst));
-        assert_eq!(pdf, Some(7u32));
+            if expect_probe {
+                assert!(
+                    video_started.load(Ordering::SeqCst),
+                    "{label}: video probe must run for an ordinary file"
+                );
+                assert_eq!(video, Some(42), "{label}: video probe must use its result");
+                assert!(
+                    pdf_started.load(Ordering::SeqCst),
+                    "{label}: PDF probe must run for an ordinary file"
+                );
+                assert_eq!(pdf, Some(7), "{label}: PDF probe must use its result");
+            } else {
+                assert!(video.is_none(), "{label}: video probe must be skipped");
+                assert!(
+                    !video_started.load(Ordering::SeqCst),
+                    "{label}: video probe must not start for a placeholder"
+                );
+                assert!(pdf.is_none(), "{label}: PDF probe must be skipped");
+                assert!(
+                    !pdf_started.load(Ordering::SeqCst),
+                    "{label}: PDF probe must not start for a placeholder"
+                );
+            }
+        }
     }
 
     #[tokio::test]
