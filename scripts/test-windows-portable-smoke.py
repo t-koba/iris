@@ -6,8 +6,10 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -221,6 +223,225 @@ class Portable(unittest.TestCase):
             self.report.unlink()
             with self.assertRaisesRegex(ValueError, "portable startup evidence missing"):
                 SMOKE.check_portable(self.zip, self.report)
+
+
+PRODUCT_PREVIEW = {
+    "Iris.exe": b"synthetic exe",
+    "pdfium.dll": b"synthetic pdfium",
+    "avcodec-62.dll": b"synthetic ffmpeg",
+    "FFMPEG-NOTICE.md": b"synthetic notice",
+}
+PREVIEW_FIXTURES = ("landscape.jpg", "sample.jpg", "one-page.pdf", "bunny.mp4",
+                    "canon-eos-r.cr3", "hevc.mp4")
+
+
+class InstalledPreview(unittest.TestCase):
+    @contextlib.contextmanager
+    def fixture_root(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            self.install = root / "install"
+            self.install.mkdir()
+            for name, data in PRODUCT_PREVIEW.items():
+                (self.install / name).write_bytes(data)
+            self.inventory = root / "product-inventory.json"
+            self.inventory.write_text(json.dumps({"files": [
+                {"name": name, "bytes": len(data), "sha256": digest(data)}
+                for name, data in PRODUCT_PREVIEW.items()]}), encoding="utf-8")
+            self.setup = root / "Iris-windows-setup.exe"
+            self.setup.write_bytes(b"exact setup bytes")
+            self.result = root / "release-package-result.json"
+            self.result.write_text(json.dumps({
+                "status": "pass", "entries": list(PRODUCT_PREVIEW),
+                "installer_sha256": digest(self.setup.read_bytes()),
+                "installer_bytes": self.setup.stat().st_size}), encoding="utf-8")
+            helper_dir = root / "preview-assets"
+            helper_dir.mkdir()
+            self.helper = helper_dir / "preview_corpus_smoke.exe"
+            self.helper.write_bytes(b"validated helper")
+            self.corpus = helper_dir / "corpus"
+            self.corpus.mkdir()
+            for fixture in PREVIEW_FIXTURES:
+                (self.corpus / fixture).write_bytes(b"pinned " + fixture.encode())
+            self.report = root / "windows-installer-preview.json"
+            self.windows = {"version": "10.0", "build": 26100}
+            self.captured = {}
+            (root / "System32").mkdir()
+            self.system32 = root / "System32"
+            self.fake = self.fake_spawn(self.helper_stdout())
+            yield root
+
+    def setUp(self):
+        self.enterContext(self.fixture_root())
+
+    def helper_stdout(self, pdfium=None, passed=True, latency=5, runtimes=1, identity=None):
+        if pdfium is None:
+            pdfium = str(self.install / "pdfium.dll")
+        if identity is None:
+            identity = {"ffmpeg_runtime": {
+                "codec_version": 62, "format_version": 61, "util_version": 58,
+                "configuration": "synthetic", "license": "LGPL version 2.1 or later"}}
+        lines = ["PREVIEW_CORRECTNESS " + json.dumps({
+            "record": "iris.preview_correctness.v1", "passed": passed,
+            "fixtures": [{"filename": name,
+                          "sha256": digest(b"pinned " + name.encode()),
+                          "size_bytes": len(b"pinned " + name.encode())}
+                         for name in PREVIEW_FIXTURES],
+            "identity": identity})]
+        lines += ["PREVIEW_LATENCY " + json.dumps({"record": "iris.preview_latency.v1"})] * latency
+        lines += ["PREVIEW_PDFIUM_RUNTIME " + json.dumps({"path": pdfium, "required": True})] * runtimes
+        return "\n".join(lines) + "\n"
+
+    def fake_spawn(self, stdout):
+        def spawn(argv, *, cwd, env, capture_output, text, encoding, errors, check, timeout):
+            self.assertEqual(argv, [str(self.helper.resolve()), str(self.corpus.resolve())])
+            self.assertEqual(cwd, str(self.corpus.resolve()))
+            self.assertEqual(timeout, 300)
+            self.captured["env"] = env
+            return subprocess.CompletedProcess(argv, 0, stdout, "")
+        return spawn
+
+    def stage_tools(self, destination):
+        destination = Path(destination)
+        destination.mkdir(parents=True, exist_ok=True)
+        (destination / "rustc.exe").write_bytes(b"compiler")
+        (destination / "std.dll").write_bytes(b"compiler dll")
+
+    def invoke(self, **changes):
+        args = {"command": "installed-preview", "inventory": self.inventory,
+                "result": self.result, "output": self.report, "install_dir": self.install,
+                "setup": self.setup, "helper": self.helper, "corpus": self.corpus,
+                "smoke_timeout_seconds": 300}
+        args.update(changes)
+        namespace = type("Args", (), args)()
+        with (patch.object(SMOKE, "windows_version", return_value=self.windows),
+              patch.object(SMOKE, "windows_system_dirs", return_value=[self.system32]),
+              patch.object(SMOKE, "stage_rustc_tools", side_effect=self.stage_tools),
+              patch.object(SMOKE.subprocess, "run", side_effect=self.fake),
+              patch.dict(os.environ, {"IRIS_PREVIEW_LATENCY_WARMUPS": "2",
+                                      "IRIS_PREVIEW_LATENCY_SAMPLES": "21",
+                                      "IRIS_PDFIUM_REQUIRE_LIBRARY": "stale",
+                                      "PATH": "stale-validation-stage",
+                                      "GH_TOKEN": "stale"})):
+            return SMOKE.installed_preview_record(namespace)
+
+    def check(self, setup=None, report=None):
+        return SMOKE.check_installed_preview(setup or self.setup, report or self.report)
+
+    def test_success_binds_setup_inventory_and_installed_runtime(self):
+        record = self.invoke()
+        self.assertEqual(record["status"], "pass")
+        self.assertNotIn("error", record)
+        self.assertEqual(record["windows"], self.windows)
+        self.assertEqual(record["installer_sha256"], digest(self.setup.read_bytes()))
+        self.assertEqual(record["installer_bytes"], self.setup.stat().st_size)
+        self.assertEqual(record["inventory_sha256"], digest(self.inventory.read_bytes()))
+        self.assertEqual(record["helper_sha256"], digest(self.helper.read_bytes()))
+        self.assertEqual(record["helper_bytes"], self.helper.stat().st_size)
+        self.assertEqual(record["smoke_timeout_seconds"], 300)
+        self.assertEqual(set(record["phases"]), set(SMOKE.PREVIEW_PHASES))
+        self.assertTrue(all(phase == {"status": "pass"} for phase in record["phases"].values()))
+        self.assertEqual(record["ffmpeg_runtime"]["codec_version"], 62)
+        self.assertEqual(record["pdfium_runtime"]["required"], True)
+        self.assertEqual(Path(record["pdfium_runtime"]["path"]).resolve(),
+                         (self.install / "pdfium.dll").resolve())
+        self.assertIn({"name": "avcodec-62.dll",
+                       "sha256": digest(PRODUCT_PREVIEW["avcodec-62.dll"])},
+                      record["installed_dlls"])
+        self.assertEqual([row["filename"] for row in record["corpus"]["fixtures"]],
+                         list(PREVIEW_FIXTURES))
+        self.report.write_text(json.dumps(record), encoding="utf-8")
+        self.check()
+        self.setup.write_bytes(b"tampered setup bytes")
+        with self.assertRaisesRegex(ValueError, "does not match installed preview evidence"):
+            self.check()
+
+    def test_native_search_is_confined_to_installed_tree_and_system_dirs(self):
+        record = self.invoke()
+        self.assertEqual(record["status"], "pass")
+        env = self.captured["env"]
+        self.assertNotIn("GH_TOKEN", env)
+        self.assertNotIn("GITHUB_TOKEN", env)
+        path_entries = env["PATH"].split(os.pathsep)
+        self.assertEqual(len(path_entries), 3)
+        self.assertEqual(path_entries[0], str(self.install.resolve()))
+        self.assertIn("iris-preview-tools-", path_entries[1])
+        self.assertEqual(path_entries[2], str(self.system32))
+        self.assertNotIn("stale-validation-stage", env["PATH"])
+        self.assertEqual(env[SMOKE.RUNTIME_ENV],
+                         str((self.install / "pdfium.dll").resolve()))
+
+    def test_helper_inside_installed_tree_is_rejected(self):
+        inside = self.install / "preview_corpus_smoke.exe"
+        inside.write_bytes(b"validated helper")
+        record = self.invoke(helper=inside)
+        self.assertEqual(record["status"], "fail")
+        self.assertIn("outside the installed tree", record["error"])
+
+    def test_helper_directory_must_not_shadow_installed_dlls(self):
+        (self.helper.parent / "pdfium.dll").write_bytes(b"shadow")
+        record = self.invoke()
+        self.assertEqual(record["status"], "fail")
+        self.assertIn("shadows installed product DLL", record["error"])
+
+    def test_foreign_pdfium_runtime_is_rejected(self):
+        shadow = self.system32 / "pdfium.dll"
+        shadow.write_bytes(b"system fallback")
+        self.fake = self.fake_spawn(self.helper_stdout(pdfium=str(shadow)))
+        record = self.invoke()
+        self.assertEqual(record["status"], "fail")
+        self.assertIn("not the staged candidate", record["error"])
+
+    def test_missing_ffmpeg_identity_is_rejected(self):
+        self.fake = self.fake_spawn(self.helper_stdout(identity={"ffmpeg_runtime": None}))
+        record = self.invoke()
+        self.assertEqual(record["status"], "fail")
+        self.assertIn("FFmpeg runtime identity", record["error"])
+
+    def test_record_counts_are_enforced(self):
+        for stdout, error in (
+            (self.helper_stdout(latency=4), "PREVIEW_LATENCY records"),
+            (self.helper_stdout(passed=False), "did not pass"),
+            (self.helper_stdout(runtimes=0), "PREVIEW_PDFIUM_RUNTIME"),
+        ):
+            with self.subTest(error=error):
+                self.fake = self.fake_spawn(stdout)
+                record = self.invoke()
+                self.assertEqual(record["status"], "fail")
+                self.assertIn(error, record["error"])
+
+    def test_helper_name_and_corpus_pins_are_enforced(self):
+        renamed = self.helper.parent / "other.exe"
+        self.helper.rename(renamed)
+        record = self.invoke(helper=renamed)
+        self.assertEqual(record["status"], "fail")
+        self.assertIn("is not preview_corpus_smoke.exe", record["error"])
+        self.helper.write_bytes(b"validated helper")
+        (self.corpus / "bunny.mp4").unlink()
+        record = self.invoke()
+        self.assertEqual(record["status"], "fail")
+        self.assertIn("fixture missing", record["error"])
+
+    def test_failed_preview_evidence_cannot_pass_final_setup(self):
+        record = self.invoke()
+        record["status"] = "fail"
+        self.report.write_text(json.dumps(record), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "unsuccessful installed preview evidence"):
+            self.check()
+        self.report.unlink()
+        with self.assertRaisesRegex(ValueError, "installed preview evidence missing"):
+            self.check()
+
+    def test_cli_rejects_unbounded_smoke_timeout(self):
+        argv = ["installed-preview", "--install-dir", str(self.install),
+                "--inventory", str(self.inventory), "--result", str(self.result),
+                "--setup", str(self.setup), "--helper", str(self.helper),
+                "--corpus", str(self.corpus), "--output", str(self.report),
+                "--smoke-timeout-seconds", "0"]
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as exited:
+                SMOKE.main(argv)
+        self.assertEqual(exited.exception.code, 2)
 
 
 def job(workflow, name):

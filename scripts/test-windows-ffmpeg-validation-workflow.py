@@ -69,11 +69,11 @@ class WorkflowContracts(unittest.TestCase):
     def test_real_workflow_validates(self):
         checks = self.mod.validate(self.text)
         self.assertEqual(checks["reusable_only"], True)
-        self.assertEqual(checks["upload_count"], 3)
-        self.assertEqual(checks["upload_literal_count"], 3)
+        self.assertEqual(checks["upload_count"], 4)
+        self.assertEqual(checks["upload_literal_count"], 4)
         self.assertEqual(checks["evidence_upload_count"], 1)
-        self.assertEqual(checks["export_upload_count"], 2)
-        self.assertTrue(checks["native_evidence_bounded"])
+        self.assertEqual(checks["export_upload_count"], 3)
+        self.assertTrue(checks["helper_export_bounded"])
         self.assertTrue(checks["native_evidence_json_only"])
         self.assertTrue(checks["export_input_declared"])
         self.assertTrue(checks["candidate_input_declared"])
@@ -159,6 +159,7 @@ class WorkflowContracts(unittest.TestCase):
             ref_of(PINNED_CHECKOUT), ref_of(PINNED_CHECKOUT),
             ref_of(PINNED_MSVC), REVIEWED_LOCAL_ACTION, ref_of(PINNED_TOOLCHAIN),
             ref_of(PINNED_UPLOAD), ref_of(PINNED_UPLOAD), ref_of(PINNED_UPLOAD),
+            ref_of(PINNED_UPLOAD),
         ])
         for ref in PINNED_ACTION_REFS:
             self.assertIn(ref, self.text)
@@ -176,7 +177,7 @@ class WorkflowContracts(unittest.TestCase):
                     self.mod.validate(mutated)
 
         # Replacing an existing pinned step with its former mutable spelling
-        # must fail closed too, including for the three upload steps.
+        # must fail closed too, including for the four upload steps.
         replacements = (
             (f"      - uses: {PINNED_CHECKOUT}\n", "      - uses: actions/checkout@v4\n"),
             (f"        uses: {PINNED_CHECKOUT}\n", "        uses: actions/checkout@v4\n"),
@@ -315,12 +316,34 @@ class FailClosedContracts(unittest.TestCase):
 
     def test_rejects_ungated_release_asset_export(self):
         gate = "        if: ${{ inputs.export_release_assets }}\n"
-        self.assertEqual(self.text.count(gate), 3)
+        self.assertEqual(self.text.count(gate), 5)
         position = self.text.index("          name: windows-release-assets\n")
         position = self.text.index(gate, position)
         mutated = self.text[:position] + self.text[position + len(gate):]
         with self.assertRaises(ValueError):
             self.mod.validate(mutated)
+
+    def test_rejects_ungated_preview_helper_export(self):
+        gate = "        if: ${{ inputs.export_release_assets }}\n"
+        name = "          name: windows-preview-smoke-assets\n"
+        self.assertEqual(self.text.count(name), 1)
+        end = self.text.index(name)
+        start = self.text.rindex(gate, 0, end)
+        mutated = self.text[:start] + self.text[start + len(gate):]
+        with self.assertRaisesRegex(ValueError, "gated"):
+            self.mod.validate(mutated)
+
+    def test_rejects_renamed_or_repointed_preview_helper_export(self):
+        for old, new, error in (
+            ("          name: windows-preview-smoke-assets\n",
+             "          name: windows-preview-helper\n", "windows-preview-smoke-assets"),
+            ("          path: ${{ runner.temp }}/iris-preview-smoke-assets\n",
+             "          path: ${{ runner.temp }}/iris-release-package\n", "one root"),
+        ):
+            with self.subTest(new=new.strip()):
+                self.assertEqual(self.text.count(old), 1)
+                with self.assertRaisesRegex(ValueError, error):
+                    self.mod.validate(self.text.replace(old, new, 1))
 
     def test_rejects_missing_cleanup(self):
         mutated = self.text.replace("          rm -rf build/validation/ffmpeg-src", "          true")
@@ -1170,9 +1193,9 @@ class ProductRehearsalContracts(unittest.TestCase):
         self.assertTrue(checks["product_rehearsal"])
         self.assertTrue(checks["product_evidence_upload"])
         self.assertTrue(checks["no_extracted_zip_smoke"])
-        self.assertEqual(checks["upload_count"], 3)
+        self.assertEqual(checks["upload_count"], 4)
         self.assertEqual(checks["evidence_upload_count"], 1)
-        self.assertEqual(checks["export_upload_count"], 2)
+        self.assertEqual(checks["export_upload_count"], 3)
         self.assertTrue(checks["evidence_json_only"])
 
 class TagOnlySigningContracts(unittest.TestCase):

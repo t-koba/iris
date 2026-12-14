@@ -202,7 +202,7 @@ def validate_release_wiring(release_yml, package_ps1, release_audit, release_pol
             "release audit must not carry a Windows minimal build/graph path")
     require(release_policy["required_variants"]["windows"] == "product",
             "release policy must require the product Windows variant")
-    require(validation_workflow.count("        if: ${{ inputs.export_release_assets }}\n") == 3,
+    require(validation_workflow.count("        if: ${{ inputs.export_release_assets }}\n") == 5,
             "validation workflow must gate the windows-release-assets upload")
     # The Windows native closure is produced by the validating workflow and
     # consumed by the release job; an absent checked-in manifest is never a
@@ -223,10 +223,10 @@ def validate_release_wiring(release_yml, package_ps1, release_audit, release_pol
             "Windows evidence must not relax the complete native license closure")
     workflow = load("wvwfv", "scripts/windows-ffmpeg-validation-workflow.py")
     checks = workflow.validate(validation_workflow)
-    require(checks["export_input_declared"] and checks["export_upload_count"] == 2
+    require(checks["export_input_declared"] and checks["export_upload_count"] == 3
             and checks["native_evidence_bounded"] and checks["native_evidence_json_only"]
-            and checks["evidence_upload_count"] == 1,
-            "validation workflow must gate both bounded Windows exports")
+            and checks["helper_export_bounded"] and checks["evidence_upload_count"] == 1,
+            "validation workflow must gate all three bounded Windows exports")
     require("python3 scripts/test-windows-ffmpeg-validation-config.py" in ci_yml,
             "validation config contract must be wired into CI")
     return True

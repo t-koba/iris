@@ -444,6 +444,19 @@ EXPORT_ASSET_BASENAMES = (
     "product-inventory.json",
 )
 EXPORT_ARTIFACT_ROOT = "${{ runner.temp }}/iris-release-package"
+# The validated preview helper and the pinned corpus cross to the release
+# installed path as a third gated export. It is a validation artifact, never
+# release payload: one staged root, no product inventory or packaging input.
+HELPER_ARTIFACT_NAME = "windows-preview-smoke-assets"
+HELPER_ARTIFACT_ROOT = "${{ runner.temp }}/iris-preview-smoke-assets"
+HELPER_EXPORT_MARKERS = (
+    "- name: Stage validated preview smoke assets",
+    "- name: Upload validated preview smoke assets",
+    "iris-preview-smoke-assets",
+    "preview_corpus_smoke.exe",
+    "iris-preview-corpus",
+    "preview corpus fixture missing",
+)
 # Resolve action references syntactically, not by line position: block,
 # spaced, quoted and flow-mapping spellings all yield the same reference.
 ACTION_REF_RE = re.compile(r"['\"]?uses['\"]?\s*:\s*['\"]?([^\s,'\"}#]+)")
@@ -950,8 +963,8 @@ def validate(text):
     literal_uploads = sum(decode_yaml_escapes(line).count(UPLOAD_ACTION_PREFIX)
                           for line in code_lines)
     checks["upload_literal_count"] = literal_uploads
-    require(literal_uploads == 3,
-            "workflow must name exactly three upload-artifact actions")
+    require(literal_uploads == 4,
+            "workflow must name exactly four upload-artifact actions")
 
     # Every action step must be known. This catches new or renamed actions,
     # including upload actions written with unusual but valid YAML spelling.
@@ -972,14 +985,15 @@ def validate(text):
     require(ok, reason)
     checks["read_only_permissions"] = True
 
-    # Exactly three uploads: one ungated bounded JSON report, one gated
-    # release-asset export and one gated reviewed native-evidence export.
-    # Classify by each step's own `if:` condition so no extra native upload
-    # can slip through and the default path stays JSON-evidence-only.
+    # Exactly four uploads: one ungated bounded JSON report, one gated
+    # release-asset export, one gated reviewed native-evidence export and one
+    # gated preview-helper export. Classify by each step's own `if:`
+    # condition so no extra native upload can slip through and the default
+    # path stays JSON-evidence-only.
     steps, _ = upload_paths(text)
     records = upload_step_records(text)
     checks["upload_count"] = steps
-    require(steps == 3, "workflow must have exactly three upload-artifact steps")
+    require(steps == 4, "workflow must have exactly four upload-artifact steps")
     require(len(records) == steps,
             "every upload-artifact step must be classified by the upload guard")
     evidence_uploads = [r for r in records if not r["gated"]]
@@ -988,8 +1002,8 @@ def validate(text):
     checks["export_upload_count"] = len(export_uploads)
     require(checks["evidence_upload_count"] == 1,
             "workflow must have exactly one ungated evidence upload")
-    require(checks["export_upload_count"] == 2,
-            "workflow must have exactly two gated release exports")
+    require(checks["export_upload_count"] == 3,
+            "workflow must have exactly three gated release exports")
     evidence_paths = [p for r in evidence_uploads for p in r["paths"]]
     checks["evidence_json_only"] = bool(evidence_paths) and all(
         p.endswith(".json") for p in evidence_paths)
@@ -1005,8 +1019,11 @@ def validate(text):
     asset_exports = [r for r in export_uploads if r["name"] == EXPORT_ARTIFACT_NAME]
     native_exports = [r for r in export_uploads
                       if r["name"] == NATIVE_EVIDENCE_ARTIFACT_NAME]
-    require(len(asset_exports) == 1 and len(native_exports) == 1,
-            "gated exports must be windows-release-assets and windows-native-evidence")
+    helper_exports = [r for r in export_uploads
+                      if r["name"] == HELPER_ARTIFACT_NAME]
+    require(len(asset_exports) == 1 and len(native_exports) == 1 and len(helper_exports) == 1,
+            "gated exports must be windows-release-assets, windows-native-evidence "
+            "and windows-preview-smoke-assets")
     export = asset_exports[0]
     require(export["name"] == EXPORT_ARTIFACT_NAME,
             "gated export must upload the windows-release-assets artifact")
@@ -1059,6 +1076,18 @@ def validate(text):
             "gated native evidence artifact-relative paths must match the consumer")
     checks["native_evidence_bounded"] = True
 
+    helper = helper_exports[0]
+    require(helper["flags"].get("if-no-files-found") == "error",
+            "gated preview helper export must fail when a validated asset is missing")
+    retention = helper["flags"].get("retention-days", "")
+    require(retention.isdigit() and 0 < int(retention) <= 7,
+            "gated preview helper retention must be bounded to at most seven days")
+    require("compression-level" in helper["flags"],
+            "gated preview helper export must declare a compression level")
+    require(helper["paths"] == [HELPER_ARTIFACT_ROOT],
+            f"gated preview helper must stage one root for the release consumer, got: {helper['paths']}")
+    checks["helper_export_bounded"] = True
+
     # The product rehearsal is an offline assembly over the already-validated
     # stage. Every new behaviour must be executable, ordered after the smoke,
     # and joined to the single JSON evidence upload.
@@ -1066,7 +1095,7 @@ def validate(text):
                   PRODUCT_NOTICE_MARKERS, PRODUCT_ZIP_MARKERS,
                   RELEASE_PACKAGE_MARKERS,
                   PRODUCT_EVIDENCE_MARKERS, PRODUCT_CLEANUP_MARKERS,
-                  SOURCE_BUNDLE_MARKERS):
+                  SOURCE_BUNDLE_MARKERS, HELPER_EXPORT_MARKERS):
         for marker in group:
             require(marker in code,
                     f"product rehearsal marker missing from executable workflow lines: {marker}")

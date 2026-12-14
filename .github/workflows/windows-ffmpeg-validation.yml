@@ -884,6 +884,36 @@ jobs:
           retention-days: 7
           compression-level: 9
 
+      - name: Stage validated preview smoke assets
+        if: ${{ inputs.export_release_assets }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $assets = Join-Path $env:RUNNER_TEMP "iris-preview-smoke-assets"
+          if (Test-Path -LiteralPath $assets) { throw "preview smoke asset stage is not clean" }
+          New-Item -ItemType Directory -Path $assets | Out-Null
+          $helper = Join-Path $env:IRIS_VALIDATION_STAGE "preview_corpus_smoke.exe"
+          if (!(Test-Path -LiteralPath $helper -PathType Leaf)) { throw "validated preview helper missing" }
+          Copy-Item -LiteralPath $helper -Destination (Join-Path $assets "preview_corpus_smoke.exe") -Force
+          $corpus = Join-Path $env:RUNNER_TEMP "iris-preview-corpus"
+          if (!(Test-Path -LiteralPath $corpus -PathType Container)) { throw "validated preview corpus missing" }
+          Copy-Item -Recurse -LiteralPath $corpus -Destination (Join-Path $assets "corpus") -Force
+          foreach ($fixture in @("landscape.jpg", "sample.jpg", "one-page.pdf", "bunny.mp4", "canon-eos-r.cr3", "hevc.mp4")) {
+            if (!(Test-Path -LiteralPath (Join-Path $assets "corpus" $fixture) -PathType Leaf)) {
+              throw "preview corpus fixture missing"
+            }
+          }
+
+      - name: Upload validated preview smoke assets
+        if: ${{ inputs.export_release_assets }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-preview-smoke-assets
+          if-no-files-found: error
+          path: ${{ runner.temp }}/iris-preview-smoke-assets
+          retention-days: 7
+          compression-level: 9
+
       - name: Assemble bounded evidence manifest
         if: ${{ !cancelled() }}
         shell: bash

@@ -348,7 +348,7 @@ class ReleaseWiringContracts(unittest.TestCase):
 
     def test_ungated_validation_export_fails_closed(self):
         gate = "        if: ${{ inputs.export_release_assets }}\n"
-        self.assertEqual(self.validation.count(gate), 3)
+        self.assertEqual(self.validation.count(gate), 5)
         position = self.validation.index("          name: windows-release-assets\n")
         position = self.validation.index(gate, position)
         mutated = self.validation[:position] + self.validation[position + len(gate):]
@@ -393,6 +393,16 @@ class ReleaseWiringContracts(unittest.TestCase):
     def test_gated_native_evidence_export_required(self):
         gate = "        if: ${{ inputs.export_release_assets }}\n"
         position = self.validation.index("          name: windows-native-evidence\n")
+        position = self.validation.rindex(gate, 0, position)
+        mutated = self.validation[:position] + self.validation[position + len(gate):]
+        with self.assertRaises(ValueError):
+            self.validate(validation=mutated)
+
+    def test_gated_preview_helper_export_required(self):
+        gate = "        if: ${{ inputs.export_release_assets }}\n"
+        name = "          name: windows-preview-smoke-assets\n"
+        self.assertEqual(self.validation.count(name), 1)
+        position = self.validation.index(name)
         position = self.validation.rindex(gate, 0, position)
         mutated = self.validation[:position] + self.validation[position + len(gate):]
         with self.assertRaises(ValueError):

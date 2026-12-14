@@ -3,14 +3,18 @@
 
 Both paths check the exported package result and product inventory before
 launching Iris.exe against a synthetic fixture. Only setup may contain
-Inno Setup's generated uninstaller files.
+Inno Setup's generated uninstaller files. The installed-preview path instead
+runs the validated preview helper against the verified installed tree with
+native search confined to that tree and the Windows system directories.
 """
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -40,6 +44,38 @@ ZIP_NAME = "Iris-windows.zip"
 WINDOWS_DEVICES = re.compile(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9]|LPT[0-9])", re.I)
 IRIS_NAME = "Iris.exe"
 STARTUP_PHASES = ("fixture_preparation", "startup", "child_reap", "fixture_cleanup")
+PREVIEW_PHASES = ("payload_verification", "preview_smoke", "runtime_binding")
+HELPER_NAME = "preview_corpus_smoke.exe"
+RUNTIME_ENV = "IRIS_PDFIUM_REQUIRE_LIBRARY"
+PREVIEW_SMOKE_TIMEOUT_SECONDS = 300
+PREVIEW_SMOKE_TIMEOUT_LIMIT = 600
+PREVIEW_LATENCY_WARMUPS_ENV = "IRIS_PREVIEW_LATENCY_WARMUPS"
+PREVIEW_LATENCY_SAMPLES_ENV = "IRIS_PREVIEW_LATENCY_SAMPLES"
+LATENCY_RECORDS = 5
+MAX_PREVIEW_OUTPUT_CHARS = 200_000
+MAX_PREVIEW_REPORT_BYTES = 1 << 16
+MAX_TOOL_DLLS = 64
+MAX_RUSTC_SYSROOT_CHARS = 4096
+RUSTC_TIMEOUT_SECONDS = 60
+# Fixtures the validated helper renders. They are pinned by
+# tests/preview-corpus/fixtures.json and re-verified by the helper itself
+# before any thumbnail is extracted.
+CORPUS_FIXTURES = ("landscape.jpg", "sample.jpg", "one-page.pdf", "bunny.mp4",
+                   "canon-eos-r.cr3", "hevc.mp4")
+
+
+def _load_require_runtime():
+    """Load the shared PDFium loader-attribution gate from the sibling script."""
+    spec = importlib.util.spec_from_file_location(
+        "iris_pdfium_smoke", Path(__file__).resolve().parent / "pdfium_smoke.py")
+    if spec is None or spec.loader is None:
+        raise ValueError("PDFium runtime gate module is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.require_runtime
+
+
+require_runtime = _load_require_runtime()
 
 
 def _require_regular(path, label):
@@ -538,6 +574,305 @@ def portable_startup_record(args):
     return _finish_startup_record(record)
 
 
+def _preview_phases():
+    return {name: {"status": "not_run"} for name in PREVIEW_PHASES}
+
+
+def _preview_passed(phases):
+    return (isinstance(phases, dict) and set(phases) == set(PREVIEW_PHASES)
+            and all(phases[name] == {"status": "pass"} for name in PREVIEW_PHASES))
+
+
+def windows_system_dirs():
+    """Pin the preview smoke PATH to Windows-provided directories only."""
+    root_text = os.environ.get("SystemRoot") or os.environ.get("WINDIR", "")
+    if not root_text or not os.path.isabs(root_text):
+        raise ValueError("SystemRoot must be an absolute Windows path")
+    root = Path(root_text).resolve()
+    candidates = (root / "System32", root,
+                  root / "System32" / "WindowsPowerShell" / "v1.0")
+    directories = []
+    for candidate in candidates:
+        resolved = candidate.resolve()
+        if resolved != root and root not in resolved.parents:
+            raise ValueError("smoke PATH directory escapes SystemRoot")
+        if not resolved.is_dir():
+            raise ValueError(f"Windows system directory missing: {resolved}")
+        directories.append(resolved)
+    return directories
+
+
+def _confined_preview_env(base, *, install_dir, tool_dir, system_dirs, required_library):
+    """Confine native search to the installed tree and the system directories.
+
+    Every inherited PATH spelling, the attestation tokens and any ambient
+    PDFium requirement are stripped; the helper executable directory, the
+    installed tree, the staged compiler tools and the system directories are
+    then the only loader inputs. Validation-stage directories cannot survive
+    this reconstruction because nothing but the listed roots is carried over.
+    """
+    dropped = {"PATH", "GH_TOKEN", "GITHUB_TOKEN", RUNTIME_ENV.upper()}
+    env = {key: value for key, value in base.items() if key.upper() not in dropped}
+    env["PATH"] = os.pathsep.join(
+        [str(install_dir), str(tool_dir)] + [str(entry) for entry in system_dirs])
+    env[RUNTIME_ENV] = str(required_library)
+    return env
+
+
+def _require_outside_tree(path, install_dir, label):
+    resolved = Path(path).resolve()
+    install_root = Path(install_dir).resolve()
+    if resolved == install_root or install_root in resolved.parents:
+        raise ValueError(f"{label} must live outside the installed tree")
+
+
+def _require_no_dll_shadow(directory, expected, label):
+    """Fail when a validation artifact directory could mask an installed DLL."""
+    installed = set(expected)
+    dlls = sorted(path for path in Path(directory).iterdir()
+                  if path.is_file() and path.suffix.lower() == ".dll")
+    if len(dlls) > MAX_TOOL_DLLS:
+        raise ValueError(f"{label} DLL closure exceeds bounds")
+    for dll in dlls:
+        if dll.name.lower() in installed:
+            raise ValueError(f"{label} shadows installed product DLL: {dll.name}")
+        if dll.name.lower().startswith("pdfium"):
+            raise ValueError(f"{label} must not carry a PDFium DLL: {dll.name}")
+
+
+def _probe_rustc_sysroot():
+    """Read the real compiler sysroot before the smoke PATH is narrowed."""
+    try:
+        result = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True,
+                                text=True, encoding="utf-8", errors="replace",
+                                check=False, timeout=RUSTC_TIMEOUT_SECONDS)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError("rustc sysroot probe could not run") from exc
+    if result.returncode != 0:
+        raise ValueError("rustc sysroot probe failed")
+    sysroot = result.stdout.strip()
+    if not 0 < len(sysroot) <= MAX_RUSTC_SYSROOT_CHARS:
+        raise ValueError("rustc sysroot is empty or unbounded")
+    if not Path(sysroot).is_dir():
+        raise ValueError("rustc sysroot directory missing")
+    return Path(sysroot)
+
+
+def stage_rustc_tools(destination):
+    """Stage the real compiler beside the helper so the smoke needs no toolchain on PATH."""
+    sysroot = _probe_rustc_sysroot()
+    rustc_bin = sysroot / "bin"
+    rustc_exe = rustc_bin / "rustc.exe"
+    if not rustc_exe.is_file():
+        raise ValueError("rustc executable missing")
+    destination = Path(destination)
+    destination.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(rustc_exe, destination / "rustc.exe")
+    for dll in sorted(rustc_bin.glob("*.dll")):
+        if dll.is_file():
+            shutil.copy2(dll, destination / dll.name)
+
+
+def parse_preview_records(stdout, required_library):
+    """Require one correctness, five latency and the installed runtime records."""
+    records = []
+    runtimes = []
+    latency = 0
+    for line in stdout.splitlines():
+        if line.startswith("PREVIEW_CORRECTNESS "):
+            payload, kind = line[len("PREVIEW_CORRECTNESS "):], "PREVIEW_CORRECTNESS"
+        elif line.startswith("PREVIEW_LATENCY "):
+            payload, kind = line[len("PREVIEW_LATENCY "):], "PREVIEW_LATENCY"
+        elif line.startswith("PREVIEW_PDFIUM_RUNTIME "):
+            payload, kind = line[len("PREVIEW_PDFIUM_RUNTIME "):], "PREVIEW_PDFIUM_RUNTIME"
+        else:
+            continue
+        try:
+            record = json.loads(payload)
+        except ValueError as exc:
+            raise ValueError(f"invalid {kind} record JSON") from exc
+        if not isinstance(record, dict):
+            raise ValueError(f"invalid {kind} record shape")
+        if kind == "PREVIEW_CORRECTNESS":
+            records.append(record)
+        elif kind == "PREVIEW_PDFIUM_RUNTIME":
+            runtimes.append(record)
+        else:
+            latency += 1
+    if len(records) != 1:
+        raise ValueError(f"expected exactly one PREVIEW_CORRECTNESS record, got {len(records)}")
+    if records[0].get("passed") is not True:
+        raise ValueError("PREVIEW_CORRECTNESS record did not pass")
+    if latency != LATENCY_RECORDS:
+        raise ValueError(f"expected {LATENCY_RECORDS} PREVIEW_LATENCY records, got {latency}")
+    if len(runtimes) != 1:
+        raise ValueError(f"expected exactly one PREVIEW_PDFIUM_RUNTIME record, got {len(runtimes)}")
+    try:
+        require_runtime(runtimes[0], Path(required_library))
+    except ValueError as exc:
+        raise ValueError(str(exc)) from exc
+    return records[0], runtimes[0]
+
+
+def run_installed_preview(args):
+    """Verify the installed payload, then smoke its previews with the validated helper."""
+    expected, _ = _load_inventory(args.inventory)
+    result, _ = _read_json(args.result, "release result", MAX_RESULT_BYTES)
+    installer_bytes = result.get("installer_bytes")
+    if type(installer_bytes) is not int:
+        raise ValueError("release result has no installer byte count")
+    helper = Path(args.helper)
+    if helper.name.lower() != HELPER_NAME:
+        raise ValueError(f"preview helper is not {HELPER_NAME}")
+    if not helper.is_file():
+        raise ValueError("validated preview helper missing")
+    _require_outside_tree(helper, args.install_dir, "validated preview helper")
+    corpus = Path(args.corpus)
+    if not corpus.is_dir():
+        raise ValueError("validated preview corpus missing")
+    _require_outside_tree(corpus, args.install_dir, "validated preview corpus")
+    for fixture in CORPUS_FIXTURES:
+        if not (corpus / fixture).is_file():
+            raise ValueError(f"preview corpus fixture missing: {fixture}")
+    for env_name in (PREVIEW_LATENCY_WARMUPS_ENV, PREVIEW_LATENCY_SAMPLES_ENV):
+        if not os.environ.get(env_name):
+            raise ValueError(f"preview smoke requires {env_name}")
+    if not 0 < args.smoke_timeout_seconds <= PREVIEW_SMOKE_TIMEOUT_LIMIT:
+        raise ValueError("preview smoke timeout out of bounds")
+    _require_no_dll_shadow(helper.parent, expected, "preview helper directory")
+    payload = verify_install(args.install_dir, args.inventory, args.result, args.setup)
+    product_dlls = sorted(
+        ({"name": name, "sha256": sha256}
+         for key, (name, sha256, _) in expected.items()
+         if name.lower().endswith(".dll")),
+        key=lambda row: row["name"])
+    if not any(row["name"].lower().startswith("av") for row in product_dlls):
+        raise ValueError("installed FFmpeg DLL closure missing")
+    required_library = Path(args.install_dir).resolve() / "pdfium.dll"
+    system_dirs = windows_system_dirs()
+    with tempfile.TemporaryDirectory(prefix="iris-preview-tools-") as tools:
+        tool_dir = Path(tools)
+        stage_rustc_tools(tool_dir)
+        _require_no_dll_shadow(tool_dir, expected, "preview compiler tools")
+        env = _confined_preview_env(os.environ, install_dir=Path(args.install_dir).resolve(),
+                                    tool_dir=tool_dir, system_dirs=system_dirs,
+                                    required_library=required_library)
+        try:
+            completed = subprocess.run(
+                [str(helper.resolve()), str(corpus.resolve())], cwd=str(corpus.resolve()),
+                env=env, capture_output=True, text=True, encoding="utf-8",
+                errors="replace", check=False, timeout=args.smoke_timeout_seconds)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ValueError("validated preview helper could not run") from exc
+    if len(completed.stdout) + len(completed.stderr) > MAX_PREVIEW_OUTPUT_CHARS:
+        raise ValueError("preview smoke output exceeds the evidence bound")
+    if completed.returncode != 0:
+        tail = f"{completed.stdout}\n{completed.stderr}"[-2000:]
+        raise ValueError(f"preview smoke failed with exit code {completed.returncode}: {tail}")
+    correctness, runtime = parse_preview_records(completed.stdout, required_library)
+    identity = correctness.get("identity")
+    if not isinstance(identity, dict):
+        raise ValueError("PREVIEW_CORRECTNESS record has no runtime identity")
+    ffmpeg_runtime = identity.get("ffmpeg_runtime")
+    if (not isinstance(ffmpeg_runtime, dict)
+            or any(key not in ffmpeg_runtime for key in
+                   ("codec_version", "format_version", "util_version", "configuration", "license"))):
+        raise ValueError("installed FFmpeg runtime identity missing from preview evidence")
+    fixtures = correctness.get("fixtures")
+    if not isinstance(fixtures, list) or len(fixtures) != len(CORPUS_FIXTURES):
+        raise ValueError("preview correctness fixtures do not cover the pinned corpus")
+    helper_sha256, helper_bytes = _hash_file(helper, "validated preview helper", MAX_SETUP_BYTES)
+    return {
+        "payload": payload,
+        "installer_bytes": installer_bytes,
+        "helper_sha256": helper_sha256,
+        "helper_bytes": helper_bytes,
+        "correctness": correctness,
+        "pdfium_runtime": runtime,
+        "ffmpeg_runtime": ffmpeg_runtime,
+        "product_dlls": product_dlls,
+    }
+
+
+def _new_preview_record(args, **fields):
+    return {"status": "fail", "smoke_timeout_seconds": args.smoke_timeout_seconds,
+            "phases": _preview_phases(), **fields}
+
+
+def _finish_preview_record(record):
+    record["status"] = "fail"
+    phases = record["phases"]
+    errors = [phase["error"] for phase in phases.values() if phase["status"] == "fail"]
+    if "error" in record:
+        errors.append(record["error"])
+    if errors:
+        record["error"] = "; ".join(errors)
+    elif _preview_passed(phases):
+        record["status"] = "pass"
+    else:
+        record["error"] = "installed preview smoke did not complete all phases"
+    return record
+
+
+def installed_preview_record(args):
+    record = _new_preview_record(args)
+    try:
+        record["windows"] = windows_version()
+        outcome = run_installed_preview(args)
+    except OSError:
+        record["error"] = "could not read installed preview inputs or run the validated helper"
+        return _finish_preview_record(record)
+    except ValueError as exc:
+        record["error"] = str(exc)[:512]
+        return _finish_preview_record(record)
+    try:
+        payload = outcome["payload"]
+        if payload["status"] != "pass":
+            raise ValueError("installed payload verification failed: " + payload["error"])
+        record["phases"]["payload_verification"] = {"status": "pass"}
+        record["installer_sha256"] = payload["installer_sha256"]
+        record["installer_bytes"] = outcome["installer_bytes"]
+        record["inventory_sha256"] = payload["inventory_sha256"]
+        record["helper_sha256"] = outcome["helper_sha256"]
+        record["helper_bytes"] = outcome["helper_bytes"]
+        record["corpus"] = {"fixtures": outcome["correctness"]["fixtures"]}
+        record["ffmpeg_runtime"] = outcome["ffmpeg_runtime"]
+        record["pdfium_runtime"] = outcome["pdfium_runtime"]
+        record["installed_dlls"] = outcome["product_dlls"]
+        record["phases"]["preview_smoke"] = {"status": "pass"}
+        record["phases"]["runtime_binding"] = {"status": "pass"}
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        record["error"] = str(exc)[:512]
+    return _finish_preview_record(record)
+
+
+def check_installed_preview(setup_path, evidence_path):
+    """Require successful installed preview evidence for the exact Setup.exe about to ship."""
+    if setup_path.name.lower() != SETUP_NAME:
+        raise ValueError("installed package is not Iris-windows-setup.exe")
+    report, _ = _read_json(evidence_path, "installed preview evidence", MAX_PREVIEW_REPORT_BYTES)
+    windows = report.get("windows")
+    timeout = report.get("smoke_timeout_seconds")
+    inventory = report.get("inventory_sha256")
+    helper = report.get("helper_sha256")
+    if (report.get("status") != "pass" or "error" in report
+            or not _preview_passed(report.get("phases"))
+            or not isinstance(windows, dict) or not isinstance(windows.get("version"), str)
+            or not re.fullmatch(r"[0-9]+\.[0-9]+", windows["version"])
+            or type(windows.get("build")) is not int or windows["build"] <= 0
+            or type(timeout) is not int or not 0 < timeout <= PREVIEW_SMOKE_TIMEOUT_LIMIT
+            or not isinstance(inventory, str) or not SHA256_RE.fullmatch(inventory)
+            or not isinstance(helper, str) or not SHA256_RE.fullmatch(helper)
+            or not isinstance(report.get("ffmpeg_runtime"), dict)
+            or report.get("pdfium_runtime", {}).get("required") is not True):
+        raise ValueError("invalid or unsuccessful installed preview evidence")
+    sha256, size = _hash_file(setup_path, "final Setup.exe", MAX_SETUP_BYTES)
+    if (report.get("installer_sha256") != sha256
+            or type(report.get("installer_bytes")) is not int
+            or report["installer_bytes"] != size):
+        raise ValueError("final Iris-windows-setup.exe does not match installed preview evidence")
+
+
 def check_portable(zip_path, report_path):
     """Require successful startup evidence for the exact ZIP about to ship."""
     if zip_path.name != ZIP_NAME:
@@ -567,16 +902,29 @@ def main(argv=None):
     startup = commands.add_parser("startup", help="verify the payload and observe its GUI on Windows")
     portable = commands.add_parser("portable-startup", help="verify, extract and launch the portable ZIP on Windows")
     check = commands.add_parser("portable-check", help="bind retained startup evidence to the final ZIP")
+    preview = commands.add_parser(
+        "installed-preview",
+        help="verify the installed payload and smoke its previews with the validated helper")
+    preview_check = commands.add_parser(
+        "installed-preview-check", help="bind retained installed preview evidence to the final Setup.exe")
     for command in (portable, check):
         command.add_argument("--zip", required=True, type=Path)
     check.add_argument("--evidence", required=True, type=Path)
-    for command in (verify, startup, portable):
+    preview_check.add_argument("--setup", required=True, type=Path)
+    preview_check.add_argument("--evidence", required=True, type=Path)
+    for command in (verify, startup, portable, preview):
         command.add_argument("--inventory", required=True, type=Path)
         command.add_argument("--result", required=True, type=Path)
-        command.add_argument("--output", required=command is portable, type=Path)
-    for command in (verify, startup):
+        command.add_argument("--output", required=command in (portable, preview), type=Path)
+    for command in (verify, startup, preview):
         command.add_argument("--install-dir", required=True, type=Path)
         command.add_argument("--setup", required=True, type=Path)
+    preview.add_argument("--helper", required=True, type=Path,
+                         help="validated preview_corpus_smoke executable outside the installed tree")
+    preview.add_argument("--corpus", required=True, type=Path,
+                         help="pinned preview corpus directory outside the installed tree")
+    preview.add_argument("--smoke-timeout-seconds", type=int,
+                         default=PREVIEW_SMOKE_TIMEOUT_SECONDS)
     startup.add_argument("--payload-output", type=Path, help="also record the installed payload verification")
     for command in (startup, portable):
         command.add_argument("--timeout-seconds", type=int, default=45)
@@ -590,10 +938,23 @@ def main(argv=None):
         except ValueError as exc:
             parser.exit(1, f"{exc}\n")
         return 0
+    if args.command == "installed-preview-check":
+        try:
+            check_installed_preview(args.setup, args.evidence)
+        except OSError:
+            parser.exit(1, "could not read final Setup.exe or installed preview evidence\n")
+        except ValueError as exc:
+            parser.exit(1, f"{exc}\n")
+        return 0
     is_startup = args.command != "verify"
-    if is_startup and not 0 < args.visible_seconds < args.timeout_seconds <= 120:
+    if args.command == "installed-preview":
+        if not 0 < args.smoke_timeout_seconds <= PREVIEW_SMOKE_TIMEOUT_LIMIT:
+            parser.error("require 0 < smoke timeout seconds <= 600")
+    elif is_startup and not 0 < args.visible_seconds < args.timeout_seconds <= 120:
         parser.error("require 0 < visible seconds < timeout seconds <= 120")
-    produce = {"verify": payload_record, "startup": startup_record, "portable-startup": portable_startup_record}
+    produce = {"verify": payload_record, "startup": startup_record,
+               "portable-startup": portable_startup_record,
+               "installed-preview": installed_preview_record}
     record = produce[args.command](args)
     try:
         text = write_record(args.output, record, compact=is_startup)
@@ -601,7 +962,12 @@ def main(argv=None):
         print("could not write Windows smoke evidence", file=sys.stderr)
         return 1
     if record["status"] != "pass":
-        phase = "GUI startup" if is_startup else "installed payload verification"
+        if args.command == "installed-preview":
+            phase = "installed preview smoke"
+        elif is_startup:
+            phase = "GUI startup"
+        else:
+            phase = "installed payload verification"
         print(f"{phase} failed: {record['error']}", file=sys.stderr)
         return 1
     print(text, end="")

@@ -473,6 +473,8 @@ jobs:
     needs: [release-preflight, windows-product-assets]
     env:
       IRIS_RELEASE_VERSION: ${{ needs.release-preflight.outputs.version }}
+      IRIS_PREVIEW_LATENCY_WARMUPS: "2"
+      IRIS_PREVIEW_LATENCY_SAMPLES: "21"
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -492,6 +494,11 @@ jobs:
         with:
           name: windows-native-evidence
           path: verified/windows-native-evidence
+      - name: Download validated preview smoke assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-preview-smoke-assets
+          path: verified/windows-preview
       - name: Verify exported Windows release assets
         shell: pwsh
         run: |
@@ -610,6 +617,15 @@ jobs:
               --payload-output audit/windows-installer-smoke.json `
               --output audit/windows-installer-startup.json
             if ($LASTEXITCODE -ne 0) { throw "Windows installer startup smoke failed" }
+            python scripts/windows-installed-smoke.py installed-preview `
+              --install-dir "$installDir" `
+              --inventory "verified/windows/product-inventory.json" `
+              --result $resultPath `
+              --setup "$setup" `
+              --helper "verified/windows-preview/preview_corpus_smoke.exe" `
+              --corpus "verified/windows-preview/corpus" `
+              --output audit/windows-installer-preview.json
+            if ($LASTEXITCODE -ne 0) { throw "Windows installed preview smoke failed" }
           } finally {
             try {
               if (Test-Path -LiteralPath $installDir) {
@@ -690,6 +706,7 @@ jobs:
             audit/windows.json
             audit/windows-installer-smoke.json
             audit/windows-installer-startup.json
+            audit/windows-installer-preview.json
             ${{ needs.release-preflight.outputs.signing_mode == 'signed' && 'audit/windows-installer-trust.json' || '' }}
 
   rehearse-windows-portable:
@@ -817,6 +834,10 @@ jobs:
         run: >-
           python3 -X utf8 scripts/windows-installed-smoke.py portable-check
           --zip dist/release/Iris-windows.zip --evidence audit/windows-portable/windows-portable-startup.json
+      - name: Verify final Windows installed preview evidence
+        run: >-
+          python3 -X utf8 scripts/windows-installed-smoke.py installed-preview-check
+          --setup dist/release/Iris-windows-setup.exe --evidence audit/windows/windows-installer-preview.json
       - name: Verify final Windows installer trust evidence
         if: needs.release-preflight.outputs.signing_mode == 'signed'
         run: |

@@ -20,6 +20,7 @@ parity = (root / ".github/workflows/parity-evidence.yml").read_text(encoding="ut
 vcpkg_bootstrap = (root / "scripts/bootstrap-pinned-vcpkg.ps1").read_text(encoding="utf-8")
 vcpkg_tool_pins = json.loads((root / "scripts/vcpkg-tool-pins.json").read_text(encoding="utf-8"))
 release = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
+installed_smoke = (root / "scripts/windows-installed-smoke.py").read_text(encoding="utf-8")
 release_macos_job = release.split("  package-macos:\n", 1)[1].split("\n  rehearse-macos-installer:\n", 1)[0]
 release_macos_smoke = release.split("  rehearse-macos-installer:\n", 1)[1].split("\n  package-linux:\n", 1)[0]
 fuzz_long = (root / ".github/workflows/fuzz-long.yml").read_text(encoding="utf-8")
@@ -1004,6 +1005,57 @@ def windows_release_export_rehearsal_contract(workflow=ci):
     )
 
 
+def windows_installed_preview_contract():
+    """Release runs the validated installed-tree preview smoke before uninstall."""
+    package = ci_job_block("package-windows", release)
+    smoke = ci_step_block("Smoke-test Windows installer", "package-windows", release)
+    download = ci_step_block("Download validated preview smoke assets", "package-windows", release)
+    retain = ci_step_block("Retain windows audit evidence", "package-windows", release)
+    gate = ci_step_block("Verify final Windows installed preview evidence", "verify-release", release)
+    if not (package and smoke and download and retain and gate):
+        return False
+    try:
+        install = smoke.index("Start-Process -FilePath $setup -Wait")
+        startup = smoke.index("windows-installed-smoke.py startup")
+        preview = smoke.index("windows-installed-smoke.py installed-preview")
+        uninstall = smoke.index("Start-Process -FilePath $uninstaller.FullName -Wait")
+    except ValueError:
+        return False
+    if not install < startup < preview < uninstall:
+        return False
+    if "cargo build" in package:
+        return False
+    if not all(needle in download for needle in (
+        "name: windows-preview-smoke-assets\n",
+        "path: verified/windows-preview\n",
+    )):
+        return False
+    if not all(needle in smoke for needle in (
+        '--helper "verified/windows-preview/preview_corpus_smoke.exe"',
+        '--corpus "verified/windows-preview/corpus"',
+        "--output audit/windows-installer-preview.json",
+        'throw "Windows installed preview smoke failed"',
+    )):
+        return False
+    if "audit/windows-installer-preview.json" not in retain:
+        return False
+    if not all(needle in gate for needle in (
+        "windows-installed-smoke.py installed-preview-check",
+        "--setup dist/release/Iris-windows-setup.exe",
+        "--evidence audit/windows/windows-installer-preview.json",
+    )):
+        return False
+    return all(needle in installed_smoke for needle in (
+        'PREVIEW_PHASES = ("payload_verification", "preview_smoke", "runtime_binding")',
+        "[str(install_dir), str(tool_dir)]",
+        '"GITHUB_TOKEN", RUNTIME_ENV.upper()',
+        "must live outside the installed tree",
+        "require_runtime(runtimes[0]",
+        'record["installer_sha256"] = payload["installer_sha256"]',
+        'record["inventory_sha256"] = payload["inventory_sha256"]',
+    ))
+
+
 def windows_release_export_mutation_regression():
     """Prove the export rehearsal guard rejects each unsafe mutation."""
     caller = ci_job_block("windows-release-export-rehearsal")
@@ -1634,6 +1686,25 @@ permissions:
         windows_release_export_rehearsal_contract(),
     "Windows export rehearsal guard rejects trigger, export, evidence and publish mutations":
         windows_release_export_mutation_regression(),
+    "Windows installed preview smoke runs after inventory and startup but before uninstall": (
+        windows_installed_preview_contract()
+        and "windows-installed-smoke.py installed-preview"
+        in ci_step_block("Smoke-test Windows installer", "package-windows", release)
+    ),
+    "Windows installed preview helper comes from validation artifacts without a new cargo build": (
+        "name: windows-preview-smoke-assets\n" in release
+        and "cargo build" not in ci_job_block("package-windows", release)
+    ),
+    "Windows installed preview confines native search to the installed tree and system dirs": (
+        "[str(install_dir), str(tool_dir)]" in installed_smoke
+        and "must live outside the installed tree" in installed_smoke
+        and "require_runtime(runtimes[0]" in installed_smoke
+    ),
+    "Windows installed preview report binds the exact Setup.exe and verified inventory": (
+        "audit/windows-installer-preview.json" in release
+        and 'record["installer_sha256"] = payload["installer_sha256"]' in installed_smoke
+        and "installed-preview-check" in ci_job_block("verify-release", release)
+    ),
     "Windows installer prerequisite failure still aborts the release smoke without bundling a redistributable": (
         'if ($install.ExitCode -ne 0) { throw "Installer failed: $($install.ExitCode)" }' in release
         and "python scripts/windows-installed-smoke.py startup" in release

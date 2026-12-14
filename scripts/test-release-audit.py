@@ -1921,10 +1921,31 @@ class Workflow(unittest.TestCase):
         final_cleanup = cleanup.split("} finally {", 1)[1]
         self.assertLess(final_cleanup.index("Remove-Item -LiteralPath $installDir"),
                         final_cleanup.index("Temporary install target remains after cleanup"))
+        preview = smoke.split("python scripts/windows-installed-smoke.py installed-preview", 1)
+        self.assertEqual(len(preview), 2)
+        order = (smoke.index("python scripts/windows-installed-smoke.py startup"),
+                 smoke.index("python scripts/windows-installed-smoke.py installed-preview"),
+                 smoke.index("} finally {"))
+        self.assertEqual(order, tuple(sorted(order)))
+        for token in ('--install-dir "$installDir"', '--inventory "verified/windows/product-inventory.json"',
+                      '--result $resultPath', '--setup "$setup"',
+                      '--helper "verified/windows-preview/preview_corpus_smoke.exe"',
+                      '--corpus "verified/windows-preview/corpus"',
+                      "--output audit/windows-installer-preview.json"):
+            self.assertIn(token, preview[1])
+        self.assertIn('if ($LASTEXITCODE -ne 0) { throw "Windows installed preview smoke failed" }',
+                      preview[1])
+        self.assertNotIn("cargo build", job)
+        download = job.split("      - name: Download validated preview smoke assets\n", 1)[1].split(
+            "      - name:", 1)[0]
+        self.assertIn("uses: actions/download-artifact@", download)
+        self.assertIn("name: windows-preview-smoke-assets\n          path: verified/windows-preview",
+                      download)
         retained = job.split("      - name: Retain windows audit evidence\n", 1)[1]
         self.assertIn("if: ${{ !cancelled() }}", retained)
         self.assertIn("name: audit-windows", retained)
         self.assertIn("            audit/windows-installer-startup.json\n", retained)
+        self.assertIn("            audit/windows-installer-preview.json\n", retained)
         # The ZIP, required notice and checksum gates stay in the same job.
         self.assertIn("ZIP entries differ from the verified product inventory", job)
         self.assertIn('@("Iris.exe", "pdfium.dll", "FFMPEG-NOTICE.md")', job)
