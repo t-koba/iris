@@ -275,6 +275,17 @@ fn run_local_preview_probe<T>(
     }
 }
 
+async fn run_local_preview_probe_blocking<T>(
+    path: PathBuf,
+    is_placeholder: impl FnOnce(&Path) -> bool + Send + 'static,
+    probe: impl FnOnce() -> T + Send + 'static,
+) -> Result<Option<T>, tokio::task::JoinError>
+where
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(move || run_local_preview_probe(&path, is_placeholder, probe)).await
+}
+
 fn local_source_is_cloud_placeholder(path: &Path) -> bool {
     #[cfg(windows)]
     {
@@ -395,34 +406,42 @@ impl AppRuntime {
             }
         }
 
-        // Windows Cloud Files: never hydrate online-only placeholders for
-        // browse-time thumbnails. Explicit opens still hydrate through the
-        // backend adapter read path; this miss only skips background decode.
-        #[cfg(windows)]
-        if resolved.kind == VolumeKind::Local
-            && !local_source_may_be_opened(path, source_is_cloud_placeholder)
-        {
-            return Err(ThumbnailGenerationError::Unsupported(
-                "cloud placeholder or unresolved symbolic link",
-            ));
-        }
-
-        let generated = if resolved.kind == VolumeKind::Local && path.exists() {
+        // Keep synchronous local filesystem checks and decodes off async workers.
+        // Windows Cloud Files placeholders are rejected before even the local
+        // existence check, so a recall-on-open path is never opened by browse.
+        let local_generated = if resolved.kind == VolumeKind::Local {
             let path = path.to_path_buf();
             let hint = hint.clone();
             let content_type = content_type.map(str::to_owned);
             let cancel_token = cancel_token.clone();
-            tokio::task::spawn_blocking(move || {
+            let generated = tokio::task::spawn_blocking(move || {
+                #[cfg(windows)]
+                if !local_source_may_be_opened(&path, source_is_cloud_placeholder) {
+                    return Err(ThumbnailGenerationError::Unsupported(
+                        "cloud placeholder or unresolved symbolic link",
+                    ));
+                }
+                if !path.exists() {
+                    return Ok(None);
+                }
                 ThumbnailPipeline::generate_from_path(
                     &path,
                     &hint,
                     content_type.as_deref(),
                     &cancel_token,
                 )
+                .map(Some)
+                .map_err(ThumbnailGenerationError::from_backend_error)
             })
             .await
-            .map_err(|error| ThumbnailGenerationError::Failed(error.to_string()))?
-            .map_err(ThumbnailGenerationError::from_backend_error)?
+            .map_err(|error| ThumbnailGenerationError::Failed(error.to_string()))??;
+            Some(generated)
+        } else {
+            None
+        };
+
+        let generated = if let Some(Some(generated)) = local_generated {
+            generated
         } else {
             let object_ref = self
                 .source_object_ref(object, &resolved)
@@ -491,14 +510,22 @@ impl AppRuntime {
             return None;
         }
         if resolved.kind == VolumeKind::Local {
-            let probe = run_local_preview_probe(path, local_source_is_cloud_placeholder, || {
-                let path = path.to_path_buf();
-                let token = cancel_token.clone();
-                tokio::task::spawn_blocking(move || {
+            let path = path.to_path_buf();
+            let token = cancel_token.clone();
+            return run_local_preview_probe_blocking(
+                path.clone(),
+                local_source_is_cloud_placeholder,
+                move || {
+                    if token.is_cancelled() {
+                        return None;
+                    }
                     iris_thumb_preview::video::extract_video_duration(&path, &token)
-                })
-            })?;
-            return probe.await.ok().flatten();
+                },
+            )
+            .await
+            .ok()
+            .flatten()
+            .flatten();
         }
         if !resolved.adapter.capabilities().can_range_read {
             return None;
@@ -536,14 +563,23 @@ impl AppRuntime {
             return None;
         }
         if resolved.kind == VolumeKind::Local {
-            let probe = run_local_preview_probe(path, local_source_is_cloud_placeholder, || {
-                let path = path.to_path_buf();
-                tokio::task::spawn_blocking(move || iris_thumb_preview::pdf::pdf_page_count(&path))
-            })?;
+            let path = path.to_path_buf();
+            let token = cancel_token.clone();
+            let probe = run_local_preview_probe_blocking(
+                path.clone(),
+                local_source_is_cloud_placeholder,
+                move || {
+                    if token.is_cancelled() {
+                        None
+                    } else {
+                        iris_thumb_preview::pdf::pdf_page_count(&path)
+                    }
+                },
+            );
             return tokio::select! {
                 biased;
                 _ = cancel_token.cancelled() => None,
-                result = probe => result.ok().flatten(),
+                result = probe => result.ok().flatten().flatten(),
             };
         }
         if cfg!(target_os = "macos") || !resolved.adapter.capabilities().can_range_read {
@@ -958,6 +994,25 @@ mod tests {
         );
         assert!(pdf.is_none());
         assert!(!pdf_probe_started, "PDF probe must not start");
+    }
+
+    #[tokio::test]
+    async fn local_preview_classifier_runs_on_blocking_pool() {
+        let runtime_thread = std::thread::current().id();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = PathBuf::from("unused-placeholder-test-path");
+        let result = run_local_preview_probe_blocking(
+            path,
+            move |_| {
+                tx.send(std::thread::current().id()).unwrap();
+                true
+            },
+            || panic!("recognized placeholders must not start probes"),
+        )
+        .await
+        .expect("blocking classifier task");
+        assert!(result.is_none());
+        assert_ne!(rx.recv().unwrap(), runtime_thread);
     }
 
     #[cfg(not(target_os = "macos"))]
