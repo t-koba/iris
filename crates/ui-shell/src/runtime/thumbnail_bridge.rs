@@ -140,22 +140,24 @@ fn resolve_cf_placeholder_state_fn() -> Option<CfPlaceholderStateFromAttributeTa
     const PROC_NAME: &[u8] = b"CfGetPlaceholderStateFromAttributeTag\0";
     // SAFETY: both loader calls receive valid NUL-terminated strings; a null
     // module handle means CldApi is unavailable and maps to `None`.
-    let module = unsafe { GetModuleHandleW(CLDAPI_DLL.as_ptr()) };
-    let module = if module != 0 {
-        module
-    } else {
-        unsafe { LoadLibraryW(CLDAPI_DLL.as_ptr()) }
-    };
-    if module == 0 {
-        return None;
-    }
-    // SAFETY: `PROC_NAME` is NUL-terminated; a null result means the export is
+    // `PROC_NAME` is NUL-terminated; a null result means the export is
     // missing. A non-null address is cast to the documented signature.
-    let address = unsafe { GetProcAddress(module, PROC_NAME.as_ptr()) };
+    let address = unsafe {
+        let module = GetModuleHandleW(CLDAPI_DLL.as_ptr());
+        let module = if module != 0 {
+            module
+        } else {
+            LoadLibraryW(CLDAPI_DLL.as_ptr())
+        };
+        if module == 0 {
+            return None;
+        }
+        GetProcAddress(module, PROC_NAME.as_ptr())
+    };
     if address.is_null() {
         return None;
     }
-    Some(address as CfPlaceholderStateFromAttributeTagFn)
+    Some(address as usize as CfPlaceholderStateFromAttributeTagFn)
 }
 
 /// Queries `CfGetPlaceholderStateFromAttributeTag` for `(attributes, tag)`
