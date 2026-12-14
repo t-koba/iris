@@ -231,14 +231,23 @@ PRODUCT_PREVIEW = {
     "avcodec-62.dll": b"synthetic ffmpeg avcodec",
     "avformat-61.dll": b"synthetic ffmpeg avformat",
     "avutil-58.dll": b"synthetic ffmpeg avutil",
+    "avdevice-62.dll": b"synthetic ffmpeg avdevice staged but unloaded",
+    "avfilter-11.dll": b"synthetic ffmpeg avfilter staged but unloaded",
+    "swscale-9.dll": b"synthetic ffmpeg swscale staged but unloaded",
+    "swresample-6.dll": b"synthetic ffmpeg swresample staged but unloaded",
     "FFMPEG-NOTICE.md": b"synthetic notice",
 }
 # The version record below attests packed ffmpeg-next lib versions whose majors
-# 62/61/58 name exactly these versioned inventory entries; the binding requires
-# the whole closure. Packed encoding is AV_VERSION_INT (major in the high 16
-# bits): 4070503 is 62.28.103 (pinned FFmpeg 8.1.3 avcodec), 3999492 is
-# 61.7.4, and 3808612 is 58.29.100.
+# 62/61/58 name exactly the required versioned inventory entries; the binding
+# requires only that required subset. The inventory additionally stages
+# avdevice/avfilter/swscale/swresample siblings that a legitimate preview
+# never loads (ffmpeg-next enables only codec/format/software-scaling), so
+# they are neither required nor forbidden. Packed encoding is AV_VERSION_INT
+# (major in the high 16 bits): 4070503 is 62.28.103 (pinned FFmpeg 8.1.3
+# avcodec), 3999492 is 61.7.4, and 3808612 is 58.29.100.
 FFMPEG_CLOSURE = ("avcodec-62.dll", "avformat-61.dll", "avutil-58.dll")
+FFMPEG_STAGED_UNLOADED = ("avdevice-62.dll", "avfilter-11.dll", "swscale-9.dll",
+                          "swresample-6.dll")
 FFMPEG_RUNTIME = {"codec_version": 4070503, "format_version": 3999492, "util_version": 3808612,
                   "configuration": "synthetic", "license": "LGPL version 2.1 or later"}
 PREVIEW_FIXTURES = ("landscape.jpg", "sample.jpg", "one-page.pdf", "bunny.mp4",
@@ -460,14 +469,66 @@ class InstalledPreview(unittest.TestCase):
             SMOKE.require_ffmpeg_binding(record, self.install, expected, dict(FFMPEG_RUNTIME))
 
     def test_incomplete_ffmpeg_attribution_is_rejected(self):
-        # A lone avcodec module while the inventory ships the full closure
-        # must fail: the binding requires every expected module, not just one.
+        # A lone avcodec module without the attested avformat/avutil must
+        # fail: the binding requires every version-attested module, not just one.
         self.fake = self.fake_spawn(self.helper_stdout(
             ffmpeg=[{"name": "avcodec-62.dll",
                      "path": str(self.install / "avcodec-62.dll")}]))
         record = self.invoke()
         self.assertEqual(record["status"], "fail")
         self.assertIn("missing from runtime attribution", record["error"])
+
+    def test_shipped_but_unloaded_stems_are_neither_required_nor_forbidden(self):
+        # The inventory stages avdevice/avfilter/swscale/swresample siblings
+        # that a legitimate preview never loads: the default attribution
+        # reports only the version-attested required subset and must pass.
+        expected, _ = SMOKE._load_inventory(self.inventory)
+        for name in FFMPEG_STAGED_UNLOADED:
+            self.assertIn(name.lower(), expected)
+        closure = SMOKE.expected_ffmpeg_closure(expected, dict(FFMPEG_RUNTIME))
+        self.assertEqual(sorted(closure.values()), sorted(FFMPEG_CLOSURE))
+        record = self.invoke()
+        self.assertEqual(record["status"], "pass")
+        self.assertEqual([module["name"] for module in record["ffmpeg_modules"]],
+                         list(FFMPEG_CLOSURE))
+        # Reporting an inventoried staged sibling alongside the required set
+        # is allowed (loaded, but still inventoried and byte-identical).
+        reported = ([{"name": name, "path": str(self.install / name)}
+                     for name in FFMPEG_CLOSURE]
+                    + [{"name": FFMPEG_STAGED_UNLOADED[0],
+                        "path": str(self.install / FFMPEG_STAGED_UNLOADED[0])}])
+        bound = SMOKE.require_ffmpeg_binding(
+            {"modules": reported}, self.install, expected, dict(FFMPEG_RUNTIME))
+        self.assertEqual([module["name"] for module in bound],
+                         list(FFMPEG_CLOSURE) + [FFMPEG_STAGED_UNLOADED[0]])
+
+    def test_missing_avformat_attribution_is_rejected(self):
+        # Required avformat missing from the report (avcodec+avutil only)
+        # must fail even though the inventory stages the full closure.
+        self.fake = self.fake_spawn(self.helper_stdout(
+            ffmpeg=[{"name": name, "path": str(self.install / name)}
+                    for name in ("avcodec-62.dll", "avutil-58.dll")]))
+        record = self.invoke()
+        self.assertEqual(record["status"], "fail")
+        self.assertIn("missing from runtime attribution", record["error"])
+        expected, _ = SMOKE._load_inventory(self.inventory)
+        with self.assertRaisesRegex(ValueError, "missing from runtime attribution"):
+            SMOKE.require_ffmpeg_binding(
+                {"modules": [{"name": name, "path": str(self.install / name)}
+                             for name in ("avcodec-62.dll", "avutil-58.dll")]},
+                self.install, expected, dict(FFMPEG_RUNTIME))
+
+    def test_foreign_avdevice_module_is_rejected(self):
+        # A reported avdevice build outside the inventory is foreign even
+        # though its stem is approved: the binding stays fail-closed.
+        extra = self.install / "avdevice-99.dll"
+        extra.write_bytes(b"foreign avdevice build")
+        expected, _ = SMOKE._load_inventory(self.inventory)
+        record = {"modules": ([{"name": name, "path": str(self.install / name)}
+                               for name in FFMPEG_CLOSURE]
+                              + [{"name": "avdevice-99.dll", "path": str(extra)}])}
+        with self.assertRaisesRegex(ValueError, "not a product file"):
+            SMOKE.require_ffmpeg_binding(record, self.install, expected, dict(FFMPEG_RUNTIME))
 
     def test_duplicate_ffmpeg_record_is_rejected(self):
         self.fake = self.fake_spawn(self.helper_stdout(ffmpeg_records=2))

@@ -56,9 +56,12 @@ MAX_PREVIEW_OUTPUT_CHARS = 200_000
 MAX_PREVIEW_REPORT_BYTES = 1 << 16
 MAX_TOOL_DLLS = 64
 MAX_FFMPEG_MODULES = 16
-# Filename stems of the approved FFmpeg shared-library closure. Mirrors
+# Filename stems of the FFmpeg shared libraries the helper may attribute. Mirrors
 # FFMPEG_MODULE_STEMS in crates/thumb-preview/examples/preview_corpus_smoke.rs:
-# the helper attributes only these stems, and the binding requires all of them.
+# the helper attributes only these stems and the binding accepts only these
+# stems, but it requires only the version-attested subset (avcodec/avformat/
+# avutil): staged siblings such as avdevice/avfilter may legitimately stay
+# unloaded because ffmpeg-next enables only codec/format/software-scaling.
 FFMPEG_MODULE_STEMS = ("avcodec-", "avdevice-", "avfilter-", "avformat-",
                        "avutil-", "swresample-", "swscale-")
 # Version-record fields attesting a loaded library, each with the inventory
@@ -737,26 +740,23 @@ def parse_preview_records(stdout, required_library):
 
 
 def expected_ffmpeg_closure(expected, ffmpeg_runtime):
-    """Return the complete FFmpeg DLL closure the attribution must report.
+    """Return the version-attested FFmpeg DLLs the attribution must include.
 
-    The expected set is every FFmpeg-stem DLL in the verified product
-    inventory, cross-checked against the version record: each library the
-    version record attests (avcodec/avformat/avutil) reports its raw
-    ffmpeg-next packed lib version (AV_VERSION_INT, major in the high 16
-    bits), which must resolve to the versioned inventory entry its loaded
-    major version names (for example packed codec_version 4070503 is
-    62.28.103 and names avcodec-62.dll). A subset report — such as a lone
-    avcodec module while the inventory also ships avformat — is therefore a
-    missing expected module, never a passing binding. The record stays raw
-    truth; the script extracts the major here.
+    The required set is exactly the libraries the version record attests
+    (avcodec/avformat/avutil): each reports its raw ffmpeg-next packed lib
+    version (AV_VERSION_INT, major in the high 16 bits), which must resolve
+    to the versioned inventory entry its loaded major version names (for
+    example packed codec_version 4070503 is 62.28.103 and names
+    avcodec-62.dll). Inventory membership alone never requires a report: a
+    subset report missing a required library — such as a lone avcodec module
+    without the attested avformat — is a missing required module, never a
+    passing binding, while staged-but-unloaded siblings such as
+    avdevice/avfilter are neither required nor forbidden. The record stays
+    raw truth; the script extracts the major here.
     """
     if not isinstance(ffmpeg_runtime, dict):
         raise ValueError("installed FFmpeg runtime identity missing from preview evidence")
-    closure = {key: name for key, (name, _, _) in expected.items()
-               if name.lower().endswith(".dll")
-               and any(name.lower().startswith(stem) for stem in FFMPEG_MODULE_STEMS)}
-    if not closure:
-        raise ValueError("installed FFmpeg DLL closure missing")
+    required = {}
     for field, stem in FFMPEG_VERSIONED_LIBRARIES:
         version = ffmpeg_runtime.get(field)
         if isinstance(version, bool) or not isinstance(version, int) or not 0 < version <= 0xFFFFFFFF:
@@ -764,9 +764,14 @@ def expected_ffmpeg_closure(expected, ffmpeg_runtime):
         major = version >> 16
         if major <= 0:
             raise ValueError("installed FFmpeg closure does not match the attested runtime")
-        if f"{stem}{major}.dll" not in closure:
+        key = f"{stem}{major}.dll"
+        item = expected.get(key)
+        if item is None or item[0] != key:
             raise ValueError("installed FFmpeg closure does not match the attested runtime")
-    return closure
+        required[key] = item[0]
+    if not required:
+        raise ValueError("installed FFmpeg DLL closure missing")
+    return required
 
 
 def require_ffmpeg_binding(record, install_dir, expected, ffmpeg_runtime):
@@ -774,10 +779,12 @@ def require_ffmpeg_binding(record, install_dir, expected, ffmpeg_runtime):
 
     Fail closed: each reported module path must resolve inside the installed
     tree to the inventory entry with the same file name, the bytes on disk
-    must hash to the inventoried digest, and the reported set must equal the
-    complete expected closure from the inventory and version record — no
-    missing, no extra. A missing, outside-tree, renamed, byte-different or
-    omitted expected module rejects the runtime binding.
+    must hash to the inventoried digest, and the reported set must include
+    the version-attested required closure — no missing required module.
+    Shipped-but-unloaded stems (avdevice/avfilter/swscale-if-unloaded) are
+    neither required nor forbidden; a foreign (non-inventoried) module still
+    rejects the binding. A missing required, outside-tree, renamed,
+    byte-different or non-inventoried module rejects the runtime binding.
     """
     modules = record.get("modules")
     if not isinstance(modules, list) or not 0 < len(modules) <= MAX_FFMPEG_MODULES:
