@@ -191,29 +191,34 @@ fn windows_enumeration_metadata(path: &Path) -> Option<(u32, u32)> {
 /// detect recall-on-data-access. Unresolvable symbolic links conservatively
 /// skip thumbnailing because their target cannot be proven safe to open.
 #[cfg(windows)]
-pub(crate) fn source_is_cloud_placeholder(path: &Path) -> bool {
+fn source_is_cloud_placeholder_with(
+    path: &Path,
+    mut enumeration_metadata: impl FnMut(&Path) -> Option<(u32, u32)>,
+    mut read_link: impl FnMut(&Path) -> io::Result<PathBuf>,
+    mut stat_hydration_risk: impl FnMut(&Path) -> bool,
+) -> bool {
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
     let mut target = path.to_path_buf();
     let mut followed_link = false;
     for hop in 0..=MAX_WINDOWS_REPARSE_POINTS {
-        let Some((attributes, reparse_tag)) = windows_enumeration_metadata(&target) else {
+        let Some((attributes, reparse_tag)) = enumeration_metadata(&target) else {
             // If a symbolic-link target cannot be enumerated, do not allow its
             // original path to proceed to a content open without the guard.
-            return followed_link || stat_has_hydration_risk(&target);
+            return followed_link || stat_hydration_risk(&target);
         };
         if cloud_placeholder_enumeration_hydration_risk(attributes) {
             return true;
         }
         if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 || reparse_tag != IO_REPARSE_TAG_SYMLINK {
-            return stat_has_hydration_risk(&target);
+            return stat_hydration_risk(&target);
         }
         if hop == MAX_WINDOWS_REPARSE_POINTS {
             // Do not manually follow more links than Windows itself permits.
             return true;
         }
 
-        let Ok(link_target) = std::fs::read_link(&target) else {
+        let Ok(link_target) = read_link(&target) else {
             // A known but unreadable link cannot be safely classified.
             return true;
         };
@@ -233,12 +238,26 @@ pub(crate) fn source_is_cloud_placeholder(path: &Path) -> bool {
 }
 
 #[cfg(windows)]
+pub(crate) fn source_is_cloud_placeholder(path: &Path) -> bool {
+    source_is_cloud_placeholder_with(
+        path,
+        windows_enumeration_metadata,
+        std::fs::read_link,
+        stat_has_hydration_risk,
+    )
+}
+
+#[cfg(windows)]
 fn stat_has_hydration_risk(path: &Path) -> bool {
     use std::os::windows::fs::MetadataExt as _;
 
     std::fs::metadata(path)
         .map(|metadata| cloud_placeholder_stat_hydration_risk(metadata.file_attributes()))
         .unwrap_or(false)
+}
+
+fn local_source_may_be_opened(path: &Path, is_placeholder: impl FnOnce(&Path) -> bool) -> bool {
+    !is_placeholder(path)
 }
 
 /// Runs an automatic local media probe only when its source is not a recognized
@@ -249,10 +268,10 @@ fn run_local_preview_probe<T>(
     is_placeholder: impl FnOnce(&Path) -> bool,
     probe: impl FnOnce() -> T,
 ) -> Option<T> {
-    if is_placeholder(path) {
-        None
-    } else {
+    if local_source_may_be_opened(path, is_placeholder) {
         Some(probe())
+    } else {
+        None
     }
 }
 
@@ -380,7 +399,9 @@ impl AppRuntime {
         // browse-time thumbnails. Explicit opens still hydrate through the
         // backend adapter read path; this miss only skips background decode.
         #[cfg(windows)]
-        if resolved.kind == VolumeKind::Local && source_is_cloud_placeholder(path) {
+        if resolved.kind == VolumeKind::Local
+            && !local_source_may_be_opened(path, source_is_cloud_placeholder)
+        {
             return Err(ThumbnailGenerationError::Unsupported(
                 "cloud placeholder or unresolved symbolic link",
             ));
@@ -1423,6 +1444,54 @@ mod tests {
                 256,
                 &test_cached_object(Some(10), Some(second_mtime))
             )
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cloud_placeholder_guard_blocks_thumbnail_for_synthetic_target_signal() {
+        use std::os::windows::fs::symlink_file;
+
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("placeholder.jpg");
+        std::fs::write(&target, b"no content open in this test").unwrap();
+        let link = directory.path().join("alias.jpg");
+        if let Err(error) = symlink_file(Path::new("placeholder.jpg"), &link) {
+            if error.kind() == io::ErrorKind::PermissionDenied {
+                eprintln!("skipping symbolic-link path check: {error}");
+                return;
+            }
+            panic!("could not create test symbolic link: {error}");
+        }
+
+        let is_placeholder = |path: &Path| {
+            source_is_cloud_placeholder_with(
+                path,
+                |candidate| {
+                    if candidate == link {
+                        Some((
+                            windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
+                            IO_REPARSE_TAG_SYMLINK,
+                        ))
+                    } else if candidate == target {
+                        Some((FILE_ATTRIBUTE_RECALL_ON_OPEN, 0))
+                    } else {
+                        None
+                    }
+                },
+                std::fs::read_link,
+                |_| false,
+            )
+        };
+
+        let target_signal_detected = is_placeholder(&link);
+        assert!(
+            target_signal_detected,
+            "target enumeration reports recall-on-open"
+        );
+        assert!(
+            !local_source_may_be_opened(&link, |_| target_signal_detected),
+            "the thumbnail source guard must reject the synthetic placeholder"
         );
     }
 
