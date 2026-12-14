@@ -13,7 +13,7 @@ AUDIT_ROOTS = ("crates", "prototype/windows-ffmpeg/preview-smoke/src")
 # Reviewed low-level boundaries only: filesystem/handle operations (including
 # the LocalFS NTFS move-pin Win32 queries/disposition boundary, the
 # thumbnail bridge's FindFirstFileW enumeration query, and its dynamically
-# resolved CldApi placeholder-state query — fail-closed, no load-time link),
+# resolved CldApi placeholder-state query — fail-closed, already-allowed file; +1 (seq989) for the preview smoke helper's Toolhelp32 loaded-module snapshot in crates/thumb-preview/examples/preview_corpus_smoke.rs, consumed fail-closed by windows-installed-smoke runtime_binding),
 # preview ABIs,
 # the block ABI facade, and the macOS menu bridge. The video boundary keeps
 # AVFrame.format raw; the PDF parity smoke uses GetModuleHandleW/GetModuleFileNameW;
@@ -37,7 +37,7 @@ ALLOWED_FILES = frozenset(
 )
 # Includes unsafe attributes such as #[unsafe(no_mangle)]. This is the current
 # reviewed source-token baseline; growth needs explicit review.
-MAX_UNSAFE_TOKENS = 130
+MAX_UNSAFE_TOKENS = 131
 UNSAFE_TOKEN = re.compile(r"(?<!r#)\bunsafe\b")
 UNSAFE_CODE_ALLOW = re.compile(
     r"#\s*!?\s*\[\s*(?:cfg_attr\s*\([^]]*?\b)?"
