@@ -11,7 +11,8 @@ from pathlib import Path
 AUDIT_ROOTS = ("crates", "prototype/windows-ffmpeg/preview-smoke/src")
 
 # Reviewed low-level boundaries only: filesystem/handle operations (including
-# the LocalFS NTFS move-pin Win32 queries/disposition boundary), preview ABIs,
+# the LocalFS NTFS move-pin Win32 queries/disposition boundary and the
+# thumbnail bridge's FindFirstFileW enumeration query), preview ABIs,
 # the block ABI facade, and the macOS menu bridge. The video boundary keeps
 # AVFrame.format raw; the PDF parity smoke uses GetModuleHandleW/GetModuleFileNameW;
 # block-compat owns the Metal block lifetime ABI. Adding a file requires review.
@@ -29,11 +30,12 @@ ALLOWED_FILES = frozenset(
         "crates/thumb-preview/examples/preview_corpus_smoke.rs",
         "crates/block-compat/src/lib.rs",
         "crates/ui-shell/src/macos_menu.rs",
+        "crates/ui-shell/src/runtime/thumbnail_bridge.rs",
     }
 )
 # Includes unsafe attributes such as #[unsafe(no_mangle)]. This is the current
 # reviewed source-token baseline; growth needs explicit review.
-MAX_UNSAFE_TOKENS = 125
+MAX_UNSAFE_TOKENS = 127
 UNSAFE_TOKEN = re.compile(r"(?<!r#)\bunsafe\b")
 UNSAFE_CODE_ALLOW = re.compile(
     r"#\s*!?\s*\[\s*(?:cfg_attr\s*\([^]]*?\b)?"
