@@ -36,6 +36,19 @@ fn load_move(state: &mut AppState, after: Option<String>) -> Task<Message> {
     )
 }
 
+/// Runtime the move-record Check/Confirm Tasks run against. Production always
+/// resolves the process-global runtime; tests can bind an isolated store with
+/// `crate::runtime::with_test_jobs_runtime` for the synchronous `handle`
+/// dispatch. The runtime is resolved once per dispatch and captured in the
+/// returned `Task`, so polling needs no override.
+fn jobs_runtime() -> Arc<crate::runtime::AppRuntime> {
+    #[cfg(test)]
+    if let Some(runtime) = crate::runtime::test_jobs_runtime() {
+        return runtime;
+    }
+    app_runtime().clone()
+}
+
 pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
     match message {
         JobMessage::InspectMoves | JobMessage::CloseMoves => {
@@ -126,10 +139,11 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
                     *check = MoveCheck::Running(op);
                     *token = next.clone();
                     let record = record.clone();
+                    let runtime = jobs_runtime();
                     return Task::perform(
                         async move {
                             tokio::task::spawn_blocking(move || {
-                                app_runtime().execute_move_recovery(op, &record.selected)
+                                runtime.execute_move_recovery(op, &record.selected)
                             })
                             .await
                             .unwrap_or(false)
@@ -141,10 +155,11 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
                     *check = MoveCheck::Checking;
                     *token = next.clone();
                     let record = record.clone();
+                    let runtime = jobs_runtime();
                     return Task::perform(
                         async move {
                             tokio::task::spawn_blocking(move || {
-                                app_runtime().check_move(&record.selected)
+                                runtime.check_move(&record.selected)
                             })
                             .await
                             .unwrap_or(None)
@@ -2605,26 +2620,28 @@ async fn retained_discard_jobs_lifecycle_parts() -> (
 /// Windows-only Jobs-UI discard path: a user discards a retained original
 /// through the real Move-records message flow — `InspectMoves`/`MoveLoaded`
 /// then `SelectedMove` with `Check`/`Checked`/`Ask`/`Confirm`/`Finished` —
-///
 /// instead of the backend `check_selected`/`discard_selected` functions
 /// directly (those stay covered by
 /// `retained_proposal_discard_lifecycle_removes_empty_sibling_after_restart`
 /// in the transfer crate, which this test complements without duplicating).
-/// Every state transition below goes through `handle`; the reply payloads fed
-/// back into `handle` come from the same `AppRuntime` bridge calls the dropped
-/// `Task`s would have run (`move_record_after`, `check_move`,
-/// `execute_move_recovery`) on a fresh runtime over the same store dir.
+/// Every state transition below goes through `handle`: the listing reply is
+/// the reopened runtime's own `move_record_after` bridge call, while the Check
+/// and Confirm replies are the messages their returned `Task`s emit when
+/// polled to completion, so the test fails if `handle` returns `Task::none`,
+/// addresses the wrong record, or maps a completion to the wrong message.
 #[cfg(windows)]
 #[tokio::test]
 async fn retained_discard_jobs_lifecycle_discard_through_records() {
     use crate::messages::JobMessage::*;
     use crate::messages::MoveAction::*;
     use crate::messages::MoveOperation::DiscardRetained;
+    use iced::futures::StreamExt;
     use iris_transfer::move_recovery::VerifiedLocation::Retained;
 
     let (source_root, destination_root, sibling, payload) =
         retained_discard_jobs_lifecycle_parts().await;
     // Reopen: a fresh runtime over the same store dir sees the journaled row.
+    // The Check/Confirm dispatches below bind their Tasks to it.
     let runtime = crate::runtime::AppRuntime::initialize_in(source_root.path());
     let mut state = AppState::default();
     let _ = sidebar::handle(&mut state, SidebarMessage::ToggleJobs);
@@ -2659,9 +2676,12 @@ async fn retained_discard_jobs_lifecycle_discard_through_records() {
         "the listed record starts unchecked"
     );
 
-    // A user runs Check: the bridge verifies the retained copy.
+    // A user runs Check: the returned Task verifies the retained copy through
+    // the bridge against the reopened runtime.
     let request = listed_token(&state);
-    let _ = handle(&mut state, SelectedMove(request, Check));
+    let check_task = crate::runtime::with_test_jobs_runtime(&runtime, || {
+        handle(&mut state, SelectedMove(request, Check))
+    });
     assert!(
         matches!(
             state.move_inspection,
@@ -2672,14 +2692,35 @@ async fn retained_discard_jobs_lifecycle_discard_through_records() {
         ),
         "check starts verifying the selected record"
     );
-    let verified = runtime.check_move(&selected);
+    let Some(mut check_stream) = iced_runtime::task::into_stream(check_task) else {
+        panic!("Check must return a runnable Task, not Task::none");
+    };
+    let mut check_messages = Vec::new();
+    while let Some(action) = check_stream.next().await {
+        if let iced_runtime::Action::Output(message) = action {
+            check_messages.push(message);
+        }
+    }
+    assert_eq!(
+        check_messages.len(),
+        1,
+        "the Check Task emits exactly its completion"
+    );
+    let Some(crate::messages::Message::Job(SelectedMove(check_token, Checked(verified)))) =
+        check_messages.pop()
+    else {
+        panic!("the Check Task must complete with SelectedMove(_, Checked(_))");
+    };
+    assert!(
+        Arc::ptr_eq(&check_token, &listed_token(&state)),
+        "the Check completion addresses the dispatched attempt"
+    );
     assert_eq!(
         verified,
         Some(Retained),
         "the retained copy verifies through the Jobs bridge"
     );
-    let request = listed_token(&state);
-    let _ = handle(&mut state, SelectedMove(request, Checked(verified)));
+    let _ = handle(&mut state, SelectedMove(check_token, Checked(verified)));
     assert!(
         matches!(
             state.move_inspection,
@@ -2691,7 +2732,8 @@ async fn retained_discard_jobs_lifecycle_discard_through_records() {
         "the checked record offers the retained recovery"
     );
 
-    // A user confirms the discard prompt: the bridge removes the row.
+    // A user confirms the discard prompt: the returned Task removes the row
+    // through the bridge against the reopened runtime.
     let request = listed_token(&state);
     let _ = handle(&mut state, SelectedMove(request, Ask(DiscardRetained)));
     assert!(
@@ -2705,7 +2747,9 @@ async fn retained_discard_jobs_lifecycle_discard_through_records() {
         "asking to discard prompts for confirmation"
     );
     let request = listed_token(&state);
-    let _ = handle(&mut state, SelectedMove(request, Confirm(DiscardRetained)));
+    let confirm_task = crate::runtime::with_test_jobs_runtime(&runtime, || {
+        handle(&mut state, SelectedMove(request, Confirm(DiscardRetained)))
+    });
     assert!(
         matches!(
             state.move_inspection,
@@ -2716,15 +2760,40 @@ async fn retained_discard_jobs_lifecycle_discard_through_records() {
         ),
         "confirming the discard runs it"
     );
-    let discarded = runtime.execute_move_recovery(DiscardRetained, &selected);
+    let Some(mut confirm_stream) = iced_runtime::task::into_stream(confirm_task) else {
+        panic!("Confirm must return a runnable Task, not Task::none");
+    };
+    let mut confirm_messages = Vec::new();
+    while let Some(action) = confirm_stream.next().await {
+        if let iced_runtime::Action::Output(message) = action {
+            confirm_messages.push(message);
+        }
+    }
+    assert_eq!(
+        confirm_messages.len(),
+        1,
+        "the Confirm Task emits exactly its completion"
+    );
+    let Some(crate::messages::Message::Job(SelectedMove(confirm_token, Finished(op, discarded)))) =
+        confirm_messages.pop()
+    else {
+        panic!("the Confirm Task must complete with SelectedMove(_, Finished(..))");
+    };
+    assert_eq!(
+        op, DiscardRetained,
+        "the Confirm Task completes the discard it was dispatched for"
+    );
     assert!(
         discarded,
         "discarding through the Jobs bridge removes the row"
     );
-    let request = listed_token(&state);
+    assert!(
+        Arc::ptr_eq(&confirm_token, &listed_token(&state)),
+        "the Confirm completion addresses the dispatched attempt"
+    );
     let _ = handle(
         &mut state,
-        SelectedMove(request, Finished(DiscardRetained, discarded)),
+        SelectedMove(confirm_token, Finished(op, discarded)),
     );
     assert!(
         matches!(

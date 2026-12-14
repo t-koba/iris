@@ -423,6 +423,44 @@ pub fn shutdown() {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_JOBS_RUNTIME: std::cell::RefCell<Option<Arc<AppRuntime>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with the Jobs-UI move-record Tasks bound to `runtime`.
+///
+/// `update::jobs::handle` resolves its Check/Confirm runtime once per dispatch
+/// and captures the `Arc` in the returned `Task`, so polling the task after
+/// this returns keeps working. Thread-local and held only across a
+/// synchronous `handle` call (never across `.await`), so the override stays
+/// invisible to tests on other threads and cannot leak across Tokio worker
+/// threads.
+///
+/// Windows-only like its sole caller: the Jobs-UI discard lifecycle that
+/// needs an isolated move-record store only runs there.
+#[cfg(all(test, windows))]
+pub(crate) fn with_test_jobs_runtime<R>(runtime: &Arc<AppRuntime>, f: impl FnOnce() -> R) -> R {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_JOBS_RUNTIME.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    TEST_JOBS_RUNTIME.with(|slot| *slot.borrow_mut() = Some(runtime.clone()));
+    let _guard = Guard;
+    f()
+}
+
+/// Runtime a Jobs-UI move-record Task dispatch should run against: the
+/// test-bound isolated runtime when one is installed, otherwise the
+/// process-global runtime.
+#[cfg(test)]
+pub(crate) fn test_jobs_runtime() -> Option<Arc<AppRuntime>> {
+    TEST_JOBS_RUNTIME.with(|slot| slot.borrow().clone())
+}
+
 impl AppRuntime {
     fn shutdown(&self) {
         self.drive_overwrites.shutdown();
