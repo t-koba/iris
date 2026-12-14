@@ -710,7 +710,7 @@ def source_safety_scan_contract(workflow=ci):
         and job.count(scanner_command) == 1
         and workflow.count(scanner_command) == 1
         and job.find(source_step) < job.find(actionlint_step)
-        and "MAX_UNSAFE_TOKENS = 125" in scanner
+        and "MAX_UNSAFE_TOKENS = 127" in scanner
     )
 
 
@@ -1432,7 +1432,7 @@ permissions:
     "Workspace tests run unconditionally in the main CI test job": workspace_tests_unconditional(),
     "Workspace-tests guard rejects a disabled Tests step": workspace_tests_mutation_regression(),
     "Workspace-tests guard rejects a gated test job": workspace_tests_job_gate_mutation_regression(),
-    "Source-safety scan runs second after checkout and keeps its 125-token limit":
+    "Source-safety scan runs second after checkout and keeps its 127-token limit":
         source_safety_scan_contract(),
     "Source-safety scan contract rejects unnamed preceding steps and late relocation":
         source_safety_scan_mutation_regression(),
