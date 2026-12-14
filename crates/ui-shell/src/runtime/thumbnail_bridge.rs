@@ -1082,30 +1082,104 @@ mod tests {
     use super::*;
     use std::time::{Duration, SystemTime};
 
-    #[test]
-    fn recognized_cloud_placeholder_skips_automatic_local_metadata_probes() {
-        let path = Path::new(r"C:\cloud\online-only.mp4");
-        let mut video_probe_started = false;
-        let video = run_local_preview_probe(
-            path,
-            |_| true,
-            || {
-                video_probe_started = true;
-            },
-        );
-        assert!(video.is_none());
-        assert!(!video_probe_started, "video probe must not start");
+    /// Guards the runtime probe path both automatic metadata probes share:
+    /// `extract_video_duration` and `extract_pdf_page_count` route local files
+    /// through `run_local_preview_probe_blocking`, so a placeholder verdict must
+    /// keep both local content openers from running, while an ordinary file
+    /// still runs its probe and uses the result. The verdicts come from the
+    /// production Cloud Files composition over synthetic enumeration data, so a
+    /// broken classifier cannot hide behind a hardcoded stub.
+    #[tokio::test]
+    async fn cloud_placeholder_guard_skips_blocking_local_metadata_probes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
 
-        let mut pdf_probe_started = false;
-        let pdf = run_local_preview_probe(
-            path,
-            |_| true,
-            || {
-                pdf_probe_started = true;
-            },
+        // Synthetic directory-enumeration attributes: a set
+        // recall-on-data-access bit means the content is not fully local
+        // (placeholder), while clean attributes with no placeholder state mean
+        // an ordinary file.
+        let placeholder_verdict = cloud_placeholder_enumeration_hydration_risk_with_state(
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            None,
         );
+        assert!(placeholder_verdict);
+        let ordinary_verdict = cloud_placeholder_enumeration_hydration_risk_with_state(0, None);
+        assert!(!ordinary_verdict);
+
+        // A recognized placeholder must start neither local content opener.
+        let video_started = Arc::new(AtomicBool::new(false));
+        let video = run_local_preview_probe_blocking(
+            PathBuf::from(r"C:\cloud\online-only.mp4"),
+            move |_| placeholder_verdict,
+            {
+                let started = Arc::clone(&video_started);
+                move || {
+                    started.store(true, Ordering::SeqCst);
+                    42u64
+                }
+            },
+        )
+        .await
+        .expect("blocking probe task");
+        assert!(video.is_none());
+        assert!(
+            !video_started.load(Ordering::SeqCst),
+            "video probe must not start for a placeholder"
+        );
+
+        let pdf_started = Arc::new(AtomicBool::new(false));
+        let pdf = run_local_preview_probe_blocking(
+            PathBuf::from(r"C:\cloud\online-only.pdf"),
+            move |_| placeholder_verdict,
+            {
+                let started = Arc::clone(&pdf_started);
+                move || {
+                    started.store(true, Ordering::SeqCst);
+                    7u32
+                }
+            },
+        )
+        .await
+        .expect("blocking probe task");
         assert!(pdf.is_none());
-        assert!(!pdf_probe_started, "PDF probe must not start");
+        assert!(
+            !pdf_started.load(Ordering::SeqCst),
+            "PDF probe must not start for a placeholder"
+        );
+
+        // An ordinary file still runs its probe and uses the result.
+        let video_started = Arc::new(AtomicBool::new(false));
+        let video = run_local_preview_probe_blocking(
+            PathBuf::from(r"C:\cloud\ordinary.mp4"),
+            move |_| ordinary_verdict,
+            {
+                let started = Arc::clone(&video_started);
+                move || {
+                    started.store(true, Ordering::SeqCst);
+                    42u64
+                }
+            },
+        )
+        .await
+        .expect("blocking probe task");
+        assert!(video_started.load(Ordering::SeqCst));
+        assert_eq!(video, Some(42u64));
+
+        let pdf_started = Arc::new(AtomicBool::new(false));
+        let pdf = run_local_preview_probe_blocking(
+            PathBuf::from(r"C:\cloud\ordinary.pdf"),
+            move |_| ordinary_verdict,
+            {
+                let started = Arc::clone(&pdf_started);
+                move || {
+                    started.store(true, Ordering::SeqCst);
+                    7u32
+                }
+            },
+        )
+        .await
+        .expect("blocking probe task");
+        assert!(pdf_started.load(Ordering::SeqCst));
+        assert_eq!(pdf, Some(7u32));
     }
 
     #[tokio::test]
