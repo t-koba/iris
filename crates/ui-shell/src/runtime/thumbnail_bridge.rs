@@ -242,7 +242,7 @@ pub(crate) fn source_is_cloud_placeholder(path: &Path) -> bool {
     source_is_cloud_placeholder_with(
         path,
         windows_enumeration_metadata,
-        std::fs::read_link,
+        |candidate: &Path| std::fs::read_link(candidate),
         stat_has_hydration_risk,
     )
 }
@@ -1534,7 +1534,7 @@ mod tests {
                         None
                     }
                 },
-                std::fs::read_link,
+                |candidate: &Path| std::fs::read_link(candidate),
                 |_| false,
             )
         };
