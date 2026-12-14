@@ -175,33 +175,6 @@ extern "system" {
 }
 
 #[cfg(windows)]
-fn cldapi_system_dll_path() -> Option<Vec<u16>> {
-    const INITIAL_CAPACITY: u32 = 260;
-    let mut buffer = vec![0u16; INITIAL_CAPACITY as usize];
-    // SAFETY: `buffer` offers `buffer.len()` writable `u16` slots and the
-    // length is passed as the capacity; a zero return means the directory is
-    // unavailable and maps to `None`.
-    let written = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
-    if written == 0 {
-        return None;
-    }
-    let mut len = written as usize;
-    if len >= buffer.len() {
-        // The buffer was too small; `written` is the required length without
-        // the NUL, so retry once with room for it.
-        let required = len.checked_add(1)?;
-        buffer.resize(required, 0);
-        // SAFETY: as above, with the grown buffer.
-        let written = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
-        if written == 0 || (written as usize) >= buffer.len() {
-            return None;
-        }
-        len = written as usize;
-    }
-    cldapi_system_dll_path_from_system_dir(&buffer[..len])
-}
-
-#[cfg(windows)]
 fn resolve_cf_placeholder_state_fn() -> Option<CfPlaceholderStateFromAttributeTagFn> {
     const PROC_NAME: &[u8] = b"CfGetPlaceholderStateFromAttributeTag\0";
     // The CldApi library is resolved only via its absolute System32 path:
@@ -209,17 +182,30 @@ fn resolve_cf_placeholder_state_fn() -> Option<CfPlaceholderStateFromAttributeTa
     // application-directory or ambient-search-path `cldapi.dll` can never be
     // substituted. Any failure (directory, load, export) maps to `None` and
     // the caller keeps the recall-bit-only behavior.
-    let path = cldapi_system_dll_path()?;
-    // SAFETY: `path` is a valid NUL-terminated absolute System32 path; a null
-    // module handle means CldApi is unavailable and maps to `None`.
-    // `PROC_NAME` is NUL-terminated; a null result means the export is
-    // missing.
-    // SAFETY: a non-null export address is transmuted to the documented
-    // signature; null module/export above already returned `None`.
-    // The module handle is intentionally never freed: the transmuted export
-    // is cached in a `OnceLock`/static for the process lifetime, so
-    // unloading it would leave a dangling function pointer.
+    // The existing resolver boundary contains the only unsafe block for all
+    // CldApi calls: `buffer` supplies the writable capacity to
+    // GetSystemDirectoryW, `path` is a NUL-terminated absolute System32 path,
+    // and `PROC_NAME` is a NUL-terminated export name. A null return from any
+    // system-directory/load/export lookup maps to `None` and preserves the
+    // recall-bit fallback. The module handle is intentionally never freed:
+    // the cached function pointer remains valid for the process lifetime.
     let function = unsafe {
+        const INITIAL_CAPACITY: usize = 260;
+        let mut buffer = vec![0u16; INITIAL_CAPACITY];
+        let mut len = GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) as usize;
+        if len == 0 {
+            return None;
+        }
+        if len >= buffer.len() {
+            // GetSystemDirectoryW returns the required length without NUL
+            // when the supplied buffer is too small; retry once with room.
+            buffer.resize(len.checked_add(1)?, 0);
+            len = GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) as usize;
+            if len == 0 || len >= buffer.len() {
+                return None;
+            }
+        }
+        let path = cldapi_system_dll_path_from_system_dir(&buffer[..len])?;
         let module = LoadLibraryExW(path.as_ptr(), 0, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if module == 0 {
             return None;
