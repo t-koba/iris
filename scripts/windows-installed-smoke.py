@@ -53,6 +53,7 @@ PREVIEW_LATENCY_WARMUPS_ENV = "IRIS_PREVIEW_LATENCY_WARMUPS"
 PREVIEW_LATENCY_SAMPLES_ENV = "IRIS_PREVIEW_LATENCY_SAMPLES"
 LATENCY_RECORDS = 5
 MAX_PREVIEW_OUTPUT_CHARS = 200_000
+PREVIEW_TAIL_CHARS = 2000
 MAX_PREVIEW_REPORT_BYTES = 1 << 16
 MAX_TOOL_DLLS = 64
 MAX_FFMPEG_MODULES = 16
@@ -832,75 +833,146 @@ def require_ffmpeg_binding(record, install_dir, expected, ffmpeg_runtime):
             for module in modules]
 
 
-def run_installed_preview(args):
-    """Verify the installed payload, then smoke its previews with the validated helper."""
-    expected, _ = _load_inventory(args.inventory)
-    result, _ = _read_json(args.result, "release result", MAX_RESULT_BYTES)
-    installer_bytes = result.get("installer_bytes")
-    if type(installer_bytes) is not int:
-        raise ValueError("release result has no installer byte count")
-    helper = Path(args.helper)
-    if helper.name.lower() != HELPER_NAME:
-        raise ValueError(f"preview helper is not {HELPER_NAME}")
-    if not helper.is_file():
-        raise ValueError("validated preview helper missing")
-    _require_outside_tree(helper, args.install_dir, "validated preview helper")
-    corpus = Path(args.corpus)
-    if not corpus.is_dir():
-        raise ValueError("validated preview corpus missing")
-    _require_outside_tree(corpus, args.install_dir, "validated preview corpus")
-    for fixture in CORPUS_FIXTURES:
-        if not (corpus / fixture).is_file():
-            raise ValueError(f"preview corpus fixture missing: {fixture}")
-    for env_name in (PREVIEW_LATENCY_WARMUPS_ENV, PREVIEW_LATENCY_SAMPLES_ENV):
-        if not os.environ.get(env_name):
-            raise ValueError(f"preview smoke requires {env_name}")
-    if not 0 < args.smoke_timeout_seconds <= PREVIEW_SMOKE_TIMEOUT_LIMIT:
-        raise ValueError("preview smoke timeout out of bounds")
-    _require_no_dll_shadow(helper.parent, expected, "preview helper directory")
-    payload = verify_install(args.install_dir, args.inventory, args.result, args.setup)
-    product_dlls = sorted(
-        ({"name": name, "sha256": sha256}
-         for key, (name, sha256, _) in expected.items()
-         if name.lower().endswith(".dll")),
-        key=lambda row: row["name"])
-    if not any(row["name"].lower().startswith("av") for row in product_dlls):
-        raise ValueError("installed FFmpeg DLL closure missing")
-    required_library = Path(args.install_dir).resolve() / "pdfium.dll"
-    system_dirs = windows_system_dirs()
-    with tempfile.TemporaryDirectory(prefix="iris-preview-tools-") as tools:
-        tool_dir = Path(tools)
-        stage_rustc_tools(tool_dir)
-        _require_no_dll_shadow(tool_dir, expected, "preview compiler tools")
-        env = _confined_preview_env(os.environ, install_dir=Path(args.install_dir).resolve(),
-                                    tool_dir=tool_dir, system_dirs=system_dirs,
-                                    required_library=required_library)
-        try:
-            completed = subprocess.run(
-                [str(helper.resolve()), str(corpus.resolve())], cwd=str(corpus.resolve()),
-                env=env, capture_output=True, text=True, encoding="utf-8",
-                errors="replace", check=False, timeout=args.smoke_timeout_seconds)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise ValueError("validated preview helper could not run") from exc
-    if len(completed.stdout) + len(completed.stderr) > MAX_PREVIEW_OUTPUT_CHARS:
-        raise ValueError("preview smoke output exceeds the evidence bound")
-    if completed.returncode != 0:
-        tail = f"{completed.stdout}\n{completed.stderr}"[-2000:]
-        raise ValueError(f"preview smoke failed with exit code {completed.returncode}: {tail}")
-    correctness, runtime, ffmpeg_binding = parse_preview_records(completed.stdout, required_library)
-    identity = correctness.get("identity")
-    if not isinstance(identity, dict):
-        raise ValueError("PREVIEW_CORRECTNESS record has no runtime identity")
-    ffmpeg_runtime = identity.get("ffmpeg_runtime")
-    if (not isinstance(ffmpeg_runtime, dict)
-            or any(key not in ffmpeg_runtime for key in
-                   ("codec_version", "format_version", "util_version", "configuration", "license"))):
-        raise ValueError("installed FFmpeg runtime identity missing from preview evidence")
-    ffmpeg_modules = require_ffmpeg_binding(ffmpeg_binding, args.install_dir, expected, ffmpeg_runtime)
-    fixtures = correctness.get("fixtures")
-    if not isinstance(fixtures, list) or len(fixtures) != len(CORPUS_FIXTURES):
-        raise ValueError("preview correctness fixtures do not cover the pinned corpus")
-    helper_sha256, helper_bytes = _hash_file(helper, "validated preview helper", MAX_SETUP_BYTES)
+def run_installed_preview(args, record=None):
+    """Verify the installed payload, then smoke its previews with the validated helper.
+
+    When ``record`` is given, each audit phase is marked as it completes or
+    fails so a later error never erases an already-finished stage. The bounded
+    helper-output tail is stored separately in
+    ``record["preview_output_tail"]`` (at most ``PREVIEW_TAIL_CHARS`` chars)
+    and never folded into the short error summary.
+    """
+    phases = record["phases"] if record is not None else None
+
+    def _pass(name):
+        if phases is not None:
+            phases[name] = {"status": "pass"}
+
+    def _fail(name, message, tail=None):
+        if phases is not None:
+            phases[name] = {"status": "fail", "error": message}
+            if tail is not None:
+                record["preview_output_tail"] = tail
+
+    # Stage 1: payload verification (including its input gates).
+    try:
+        expected, _ = _load_inventory(args.inventory)
+        result, _ = _read_json(args.result, "release result", MAX_RESULT_BYTES)
+        installer_bytes = result.get("installer_bytes")
+        if type(installer_bytes) is not int:
+            raise ValueError("release result has no installer byte count")
+        helper = Path(args.helper)
+        if helper.name.lower() != HELPER_NAME:
+            raise ValueError(f"preview helper is not {HELPER_NAME}")
+        if not helper.is_file():
+            raise ValueError("validated preview helper missing")
+        _require_outside_tree(helper, args.install_dir, "validated preview helper")
+        corpus = Path(args.corpus)
+        if not corpus.is_dir():
+            raise ValueError("validated preview corpus missing")
+        _require_outside_tree(corpus, args.install_dir, "validated preview corpus")
+        for fixture in CORPUS_FIXTURES:
+            if not (corpus / fixture).is_file():
+                raise ValueError(f"preview corpus fixture missing: {fixture}")
+        for env_name in (PREVIEW_LATENCY_WARMUPS_ENV, PREVIEW_LATENCY_SAMPLES_ENV):
+            if not os.environ.get(env_name):
+                raise ValueError(f"preview smoke requires {env_name}")
+        if not 0 < args.smoke_timeout_seconds <= PREVIEW_SMOKE_TIMEOUT_LIMIT:
+            raise ValueError("preview smoke timeout out of bounds")
+        _require_no_dll_shadow(helper.parent, expected, "preview helper directory")
+        payload = verify_install(args.install_dir, args.inventory, args.result, args.setup)
+    except OSError:
+        _fail("payload_verification",
+              "could not read installed preview inputs or run the validated helper")
+        raise
+    except ValueError as exc:
+        _fail("payload_verification", str(exc))
+        raise
+    _pass("payload_verification")
+    # Stage 2: preview smoke (helper setup, confined run, output bound, exit code).
+    try:
+        product_dlls = sorted(
+            ({"name": name, "sha256": sha256}
+             for key, (name, sha256, _) in expected.items()
+             if name.lower().endswith(".dll")),
+            key=lambda row: row["name"])
+        if not any(row["name"].lower().startswith("av") for row in product_dlls):
+            raise ValueError("installed FFmpeg DLL closure missing")
+        required_library = Path(args.install_dir).resolve() / "pdfium.dll"
+        system_dirs = windows_system_dirs()
+        with tempfile.TemporaryDirectory(prefix="iris-preview-tools-") as tools:
+            tool_dir = Path(tools)
+            stage_rustc_tools(tool_dir)
+            _require_no_dll_shadow(tool_dir, expected, "preview compiler tools")
+            env = _confined_preview_env(os.environ, install_dir=Path(args.install_dir).resolve(),
+                                        tool_dir=tool_dir, system_dirs=system_dirs,
+                                        required_library=required_library)
+            try:
+                completed = subprocess.run(
+                    [str(helper.resolve()), str(corpus.resolve())], cwd=str(corpus.resolve()),
+                    env=env, capture_output=True, text=True, encoding="utf-8",
+                    errors="replace", check=False, timeout=args.smoke_timeout_seconds)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise ValueError("validated preview helper could not run") from exc
+        if len(completed.stdout) + len(completed.stderr) > MAX_PREVIEW_OUTPUT_CHARS:
+            tail = f"{completed.stdout}\n{completed.stderr}"[-PREVIEW_TAIL_CHARS:]
+            _fail("preview_smoke", "preview smoke output exceeds the evidence bound", tail)
+            raise ValueError("preview smoke output exceeds the evidence bound")
+        if completed.returncode != 0:
+            tail = f"{completed.stdout}\n{completed.stderr}"[-PREVIEW_TAIL_CHARS:]
+            if record is None:
+                raise ValueError(
+                    f"preview smoke failed with exit code {completed.returncode}: {tail}")
+            message = f"preview smoke failed with exit code {completed.returncode}"
+            _fail("preview_smoke", message, tail)
+            raise ValueError(message)
+    except OSError:
+        if phases is not None and phases["preview_smoke"]["status"] == "not_run":
+            _fail("preview_smoke",
+                  "could not read installed preview inputs or run the validated helper")
+        raise
+    except ValueError as exc:
+        if phases is not None and phases["preview_smoke"]["status"] == "not_run":
+            _fail("preview_smoke", str(exc))
+        raise
+    _pass("preview_smoke")
+    # Stage 3: runtime binding (record parsing plus FFmpeg/inventory binding).
+    try:
+        correctness, runtime, ffmpeg_binding = parse_preview_records(completed.stdout, required_library)
+        identity = correctness.get("identity")
+        if not isinstance(identity, dict):
+            raise ValueError("PREVIEW_CORRECTNESS record has no runtime identity")
+        ffmpeg_runtime = identity.get("ffmpeg_runtime")
+        if (not isinstance(ffmpeg_runtime, dict)
+                or any(key not in ffmpeg_runtime for key in
+                       ("codec_version", "format_version", "util_version", "configuration", "license"))):
+            raise ValueError("installed FFmpeg runtime identity missing from preview evidence")
+        ffmpeg_modules = require_ffmpeg_binding(ffmpeg_binding, args.install_dir, expected, ffmpeg_runtime)
+        fixtures = correctness.get("fixtures")
+        if not isinstance(fixtures, list) or len(fixtures) != len(CORPUS_FIXTURES):
+            raise ValueError("preview correctness fixtures do not cover the pinned corpus")
+        helper_sha256, helper_bytes = _hash_file(helper, "validated preview helper", MAX_SETUP_BYTES)
+    except OSError as exc:
+        if phases is not None and phases["runtime_binding"]["status"] == "not_run":
+            _fail("runtime_binding", str(exc))
+            if "preview_output_tail" not in record:
+                try:
+                    record["preview_output_tail"] = (
+                        f"{completed.stdout}\n{completed.stderr}"[-PREVIEW_TAIL_CHARS:])
+                except (NameError, AttributeError, TypeError, ValueError):
+                    pass
+        raise
+    except (ValueError, KeyError, TypeError) as exc:
+        if phases is not None and phases["runtime_binding"]["status"] == "not_run":
+            _fail("runtime_binding", str(exc))
+            if "preview_output_tail" not in record:
+                try:
+                    record["preview_output_tail"] = (
+                        f"{completed.stdout}\n{completed.stderr}"[-PREVIEW_TAIL_CHARS:])
+                except (NameError, AttributeError, TypeError, ValueError):
+                    pass
+        raise
+    _pass("runtime_binding")
     return {
         "payload": payload,
         "installer_bytes": installer_bytes,
@@ -938,18 +1010,25 @@ def installed_preview_record(args):
     record = _new_preview_record(args)
     try:
         record["windows"] = windows_version()
-        outcome = run_installed_preview(args)
     except OSError:
         record["error"] = "could not read installed preview inputs or run the validated helper"
         return _finish_preview_record(record)
-    except ValueError as exc:
-        record["error"] = str(exc)[:512]
+    try:
+        outcome = run_installed_preview(args, record)
+    except OSError:
+        if not any(phase.get("status") == "fail" for phase in record["phases"].values()):
+            record["error"] = "could not read installed preview inputs or run the validated helper"
+        return _finish_preview_record(record)
+    except ValueError:
+        if not any(phase.get("status") == "fail" for phase in record["phases"].values()):
+            # Defensive: run_installed_preview always marks the failing phase
+            # before re-raising, so reaching here means an unexpected gap.
+            record["error"] = "installed preview smoke did not complete all phases"
         return _finish_preview_record(record)
     try:
         payload = outcome["payload"]
         if payload["status"] != "pass":
             raise ValueError("installed payload verification failed: " + payload["error"])
-        record["phases"]["payload_verification"] = {"status": "pass"}
         record["installer_sha256"] = payload["installer_sha256"]
         record["installer_bytes"] = outcome["installer_bytes"]
         record["inventory_sha256"] = payload["inventory_sha256"]
@@ -960,10 +1039,11 @@ def installed_preview_record(args):
         record["ffmpeg_modules"] = outcome["ffmpeg_modules"]
         record["pdfium_runtime"] = outcome["pdfium_runtime"]
         record["installed_dlls"] = outcome["product_dlls"]
-        record["phases"]["preview_smoke"] = {"status": "pass"}
-        record["phases"]["runtime_binding"] = {"status": "pass"}
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        record["error"] = str(exc)[:512]
+        if record["phases"]["runtime_binding"]["status"] == "pass":
+            record["phases"]["runtime_binding"] = {"status": "fail", "error": str(exc)}
+        else:
+            record["error"] = str(exc)
     return _finish_preview_record(record)
 
 

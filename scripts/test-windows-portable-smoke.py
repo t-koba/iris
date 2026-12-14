@@ -664,6 +664,96 @@ class InstalledPreview(unittest.TestCase):
                 SMOKE.main(argv)
         self.assertEqual(exited.exception.code, 2)
 
+    def test_helper_failure_preserves_payload_and_diagnostic_tail(self):
+        filler = "x" * 1500
+        suffix = "DIAG-END-9f3a7c2e"
+        stdout = self.helper_stdout() + filler + suffix
+        stderr = "helper stderr " + "y" * 800 + suffix
+
+        def failing_spawn(argv, *, cwd, env, capture_output, text, encoding,
+                          errors, check, timeout):
+            self.assertEqual(argv, [str(self.helper.resolve()), str(self.corpus.resolve())])
+            self.assertEqual(cwd, str(self.corpus.resolve()))
+            self.assertEqual(timeout, 300)
+            self.captured["env"] = env
+            return subprocess.CompletedProcess(argv, 1, stdout, stderr)
+
+        self.fake = failing_spawn
+        record = self.invoke()
+        self.assertEqual(record["status"], "fail")
+        self.assertEqual(record["phases"]["payload_verification"], {"status": "pass"})
+        self.assertEqual(record["phases"]["preview_smoke"]["status"], "fail")
+        self.assertIn("exit code 1", record["phases"]["preview_smoke"]["error"])
+        self.assertEqual(record["phases"]["runtime_binding"], {"status": "not_run"})
+        self.assertIn("exit code 1", record["error"])
+        tail = record.get("preview_output_tail")
+        self.assertIsNotNone(tail)
+        self.assertLessEqual(len(tail), SMOKE.PREVIEW_TAIL_CHARS)
+        self.assertEqual(tail, f"{stdout}\n{stderr}"[-SMOKE.PREVIEW_TAIL_CHARS:])
+        self.assertTrue(tail.endswith(suffix))
+        # The short summary must not embed the bounded tail.
+        self.assertNotIn(suffix, record["error"])
+        self.assertNotIn(suffix, record["phases"]["preview_smoke"]["error"])
+        # The failure record is still written through the CLI with a non-zero exit.
+        self.fake = failing_spawn
+        argv = ["installed-preview", "--install-dir", str(self.install),
+                "--inventory", str(self.inventory), "--result", str(self.result),
+                "--setup", str(self.setup), "--helper", str(self.helper),
+                "--corpus", str(self.corpus), "--output", str(self.report),
+                "--smoke-timeout-seconds", "300"]
+        with (patch.object(SMOKE, "windows_version", return_value=self.windows),
+              patch.object(SMOKE, "windows_system_dirs", return_value=[self.system32]),
+              patch.object(SMOKE, "stage_rustc_tools", side_effect=self.stage_tools),
+              patch.object(SMOKE.subprocess, "run", side_effect=self.fake),
+              patch.dict(os.environ, {"IRIS_PREVIEW_LATENCY_WARMUPS": "2",
+                                      "IRIS_PREVIEW_LATENCY_SAMPLES": "21"}),
+              contextlib.redirect_stdout(io.StringIO()),
+              contextlib.redirect_stderr(io.StringIO())):
+            code = SMOKE.main(argv)
+        self.assertEqual(code, 1)
+        written = json.loads(self.report.read_text(encoding="utf-8"))
+        self.assertEqual(written["status"], "fail")
+        self.assertEqual(written["phases"]["payload_verification"], {"status": "pass"})
+        self.assertEqual(written["phases"]["preview_smoke"]["status"], "fail")
+        self.assertEqual(written["phases"]["runtime_binding"], {"status": "not_run"})
+        self.assertTrue(written["preview_output_tail"].endswith(suffix))
+        with self.assertRaisesRegex(ValueError, "unsuccessful installed preview evidence"):
+            self.check(report=self.report)
+
+    def test_helper_timeout_marks_preview_smoke_fail(self):
+        def timeout_spawn(argv, *, cwd, env, capture_output, text, encoding,
+                          errors, check, timeout):
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+        self.fake = timeout_spawn
+        record = self.invoke()
+        self.assertEqual(record["status"], "fail")
+        self.assertEqual(record["phases"]["payload_verification"], {"status": "pass"})
+        self.assertEqual(record["phases"]["preview_smoke"]["status"], "fail")
+        self.assertIn("could not run", record["phases"]["preview_smoke"]["error"])
+        self.assertEqual(record["phases"]["runtime_binding"], {"status": "not_run"})
+
+    def test_payload_failure_leaves_later_stages_not_run(self):
+        (self.install / "avcodec-62.dll").write_bytes(b"tampered ffmpeg bytes")
+        record = self.invoke()
+        self.assertEqual(record["status"], "fail")
+        self.assertEqual(record["phases"]["payload_verification"]["status"], "fail")
+        self.assertIn("installed product file differs", record["phases"]["payload_verification"]["error"])
+        self.assertEqual(record["phases"]["preview_smoke"], {"status": "not_run"})
+        self.assertEqual(record["phases"]["runtime_binding"], {"status": "not_run"})
+        self.assertIn("installed product file differs", record["error"])
+        self.assertNotIn("preview_output_tail", record)
+
+    def test_success_phases_unchanged(self):
+        record = self.invoke()
+        self.assertEqual(record["status"], "pass")
+        self.assertNotIn("error", record)
+        self.assertEqual(record["phases"],
+                         {name: {"status": "pass"} for name in SMOKE.PREVIEW_PHASES})
+        self.assertNotIn("preview_output_tail", record)
+        self.report.write_text(json.dumps(record), encoding="utf-8")
+        self.check()
+
 
 def job(workflow, name):
     return re.split(r"\n  [\w-]+:\n", workflow.split(f"\n  {name}:\n", 1)[1], maxsplit=1)[0]
