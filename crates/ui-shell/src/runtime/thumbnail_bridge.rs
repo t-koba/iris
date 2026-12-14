@@ -627,7 +627,7 @@ impl AppRuntime {
         // sources stay in the session cache and never touch the shared one.
         #[cfg(target_os = "linux")]
         if resolved.kind == VolumeKind::Local && persistent.is_some() {
-            if let Some(shared) = Self::load_shared_thumbnail(path, hint) {
+            if let Some(shared) = Self::load_shared_thumbnail_blocking(path, hint).await {
                 return Ok(shared);
             }
         }
@@ -706,13 +706,14 @@ impl AppRuntime {
             // if the source changed underneath decoding, the store refuses.
             if let Some(metadata) = persistent {
                 if let (Some(mtime), Some(size)) = (metadata.mtime, metadata.size) {
-                    super::shared_thumbnail_cache::store_generated(
+                    Self::store_shared_thumbnail_blocking(
                         path,
                         hint.max_dimension,
                         &generated,
                         mtime,
                         size,
-                    );
+                    )
+                    .await;
                 }
             }
         }
@@ -974,6 +975,66 @@ impl AppRuntime {
             bytes,
             Some(thumbnail_entry.format),
         ))
+    }
+
+    /// Shared-cache lookup on the Tokio blocking pool.
+    ///
+    /// The synchronous lookup opens/stats the source, reads the cache file,
+    /// and inspects/decodes image bytes (regular-file I/O, PNG chunk parsing,
+    /// and image decode fallback), none of which yield to the async runtime.
+    /// Running it here instead of inline keeps thumbnail bursts from occupying
+    /// async workers serving unrelated work. `spawn_blocking` is pooled and
+    /// bounded by the runtime, so no custom thread pool is created.
+    ///
+    /// Cancellation: a `spawn_blocking` task cannot be aborted mid-run. That
+    /// matches the previous inline behavior, where cancellation was only
+    /// observed at the explicit checkpoints around this lookup (the
+    /// `cancelled()` select before it and the `is_cancelled()` check after
+    /// generation): the blocking read still runs to completion while an abort
+    /// only stops awaiting its result. A join error (panicked or otherwise
+    /// lost blocking task) maps to a cache miss, so the request falls through
+    /// to generation exactly as a miss did before.
+    #[cfg(target_os = "linux")]
+    async fn load_shared_thumbnail_blocking(
+        path: &Path,
+        hint: &ThumbnailHint,
+    ) -> Option<ThumbnailResult> {
+        let path = path.to_path_buf();
+        let hint = hint.clone();
+        tokio::task::spawn_blocking(move || Self::load_shared_thumbnail(&path, &hint))
+            .await
+            .unwrap_or(None)
+    }
+
+    /// Shared-cache publish on the Tokio blocking pool (best effort).
+    ///
+    /// Same blocking-pool rationale as
+    /// [`Self::load_shared_thumbnail_blocking`]: the publish path re-stats
+    /// the source, decodes and re-encodes the rendition, and writes/renames
+    /// the cache file. The result (including a join error) is ignored, just
+    /// as every publish failure was ignored before; a blocking task that
+    /// outlives an abort still only writes the revision-guarded entry it
+    /// already validated against `mtime`/`size`.
+    #[cfg(target_os = "linux")]
+    async fn store_shared_thumbnail_blocking(
+        path: &Path,
+        max_dimension: u32,
+        generated: &ThumbnailResult,
+        mtime: SystemTime,
+        size: u64,
+    ) {
+        let path = path.to_path_buf();
+        let generated = generated.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            super::shared_thumbnail_cache::store_generated(
+                &path,
+                max_dimension,
+                &generated,
+                mtime,
+                size,
+            )
+        })
+        .await;
     }
 
     #[cfg(target_os = "linux")]
@@ -2017,5 +2078,151 @@ mod tests {
             FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
             None,
         ));
+    }
+
+    /// Shared-cache blocking offload: the Linux lookup/publish wrappers keep
+    /// synchronous cache I/O off async workers without changing cache
+    /// contents or miss semantics.
+    ///
+    /// There is no delayed-filesystem seam in `shared_thumbnail_cache` (only
+    /// the explicit-base-dir `_in` seam, which exists so tests need not mutate
+    /// the process-wide `XDG_CACHE_HOME`), so this test asserts the wrapper
+    /// contract instead of injecting latency into production: the production
+    /// miss paths stay miss-equivalent through the wrappers, and the exact
+    /// synchronous functions the wrappers move (`store_generated_in` /
+    /// `load_verified_in`) preserve contents and run on blocking-pool threads
+    /// while an unrelated async probe completes first under burst.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn shared_thumbnail_blocking_wrappers_preserve_contents_and_leave_async_workers() {
+        use crate::runtime::shared_thumbnail_cache::{load_verified_in, store_generated_in};
+
+        let hint = ThumbnailHint {
+            max_dimension: 128,
+            preferred_formats: vec![ImageFormat::Png],
+        };
+
+        // Missing source: the production lookup wrapper preserves the sync
+        // miss (falls through to generation) and the production publish
+        // wrapper is a side-effect-free no-op; neither touches the cache.
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("definitely-missing-source.png");
+        assert!(AppRuntime::load_shared_thumbnail_blocking(&missing, &hint)
+            .await
+            .is_none());
+        let missing_generated = ThumbnailResult {
+            data: vec![7u8; 16],
+            format: ImageFormat::Jpeg,
+            width: 64,
+            height: 48,
+            source: ThumbnailSource::FullDecode,
+            duration_secs: None,
+            page_count: None,
+        };
+        let missing_metadata = std::fs::metadata(&missing);
+        assert!(missing_metadata.is_err());
+        AppRuntime::store_shared_thumbnail_blocking(
+            &missing,
+            hint.max_dimension,
+            &missing_generated,
+            SystemTime::now(),
+            16,
+        )
+        .await;
+
+        // Real fixture through the explicit-base seam (no env mutation): a
+        // 320x240 source with a JPEG rendition stored for class `normal`.
+        let source = temp.path().join("photo.png");
+        let rgba = image::RgbaImage::from_pixel(320, 240, image::Rgba([10, 120, 200, 255]));
+        rgba.save(&source).unwrap();
+        let base = temp.path().join("cache");
+        let metadata = std::fs::metadata(&source).unwrap();
+        let (mtime, size) = (metadata.modified().unwrap(), metadata.len());
+        let mut data = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut data, 70)
+            .encode_image(&rgba)
+            .unwrap();
+        let generated = ThumbnailResult {
+            data,
+            format: ImageFormat::Jpeg,
+            width: 320,
+            height: 240,
+            source: ThumbnailSource::FullDecode,
+            duration_secs: None,
+            page_count: None,
+        };
+
+        // Store through the blocking pool, mirroring the production publish
+        // wrapper; the fitted 128-wide entry must be accepted.
+        let stored = {
+            let (base, source, generated) = (base.clone(), source.clone(), generated.clone());
+            let max_dimension = hint.max_dimension;
+            tokio::task::spawn_blocking(move || {
+                store_generated_in(&base, &source, max_dimension, &generated, mtime, size)
+            })
+            .await
+            .expect("blocking pool joins")
+        };
+        assert!(stored);
+
+        // Load through the blocking pool, mirroring the production lookup
+        // wrapper: it must run on a different (blocking-pool) thread than the
+        // async worker and return exactly the inline result.
+        let async_thread = std::thread::current().id();
+        let (blocking_thread, loaded) = {
+            let (base, source) = (base.clone(), source.clone());
+            let max_dimension = hint.max_dimension;
+            tokio::task::spawn_blocking(move || {
+                (
+                    std::thread::current().id(),
+                    load_verified_in(&base, &source, max_dimension),
+                )
+            })
+            .await
+            .expect("blocking pool joins")
+        };
+        assert_ne!(
+            async_thread, blocking_thread,
+            "cache I/O must run on a blocking-pool thread, not the async worker"
+        );
+        let loaded = loaded.expect("stored rendition loads back");
+        assert_eq!(
+            loaded,
+            load_verified_in(&base, &source, hint.max_dimension).unwrap(),
+            "blocking-pool load matches the inline load byte-for-byte"
+        );
+
+        // Burst: many concurrent blocking-pool cache loads (each simulating a
+        // slow mount inside the pool) plus one unrelated async probe. The
+        // probe is polled first and must win while cache I/O is still in
+        // flight, proving async workers are not occupied by the burst.
+        let mut burst = Vec::new();
+        for _ in 0..32 {
+            let (base, source) = (base.clone(), source.clone());
+            let max_dimension = hint.max_dimension;
+            burst.push(tokio::task::spawn_blocking(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                load_verified_in(&base, &source, max_dimension).map(|bytes| bytes.len())
+            }));
+        }
+        let joined = tokio::spawn(async move {
+            let mut total = 0usize;
+            for task in burst {
+                total += task
+                    .await
+                    .expect("blocking pool joins")
+                    .expect("burst load hits");
+            }
+            total
+        });
+        let probe = async {
+            tokio::task::yield_now().await;
+            42u32
+        };
+        tokio::select! {
+            biased;
+            probe_result = probe => assert_eq!(probe_result, 42),
+            _ = joined => panic!("burst finished before the async probe ran"),
+        }
     }
 }
