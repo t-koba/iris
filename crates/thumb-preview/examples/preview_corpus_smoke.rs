@@ -453,6 +453,133 @@ fn loaded_pdfium_path() -> Option<String> {
     None
 }
 
+/// FFmpeg DLL filename stems attributed by the installed-preview gate.
+///
+/// These are the shared libraries of the approved FFmpeg source pin that the
+/// Windows preview path may load. Only these stems are attributed; anything
+/// else the loader resolved is irrelevant to the preview evidence.
+#[cfg(all(windows, feature = "video"))]
+const FFMPEG_MODULE_STEMS: [&str; 7] = [
+    "avcodec-",
+    "avdevice-",
+    "avfilter-",
+    "avformat-",
+    "avutil-",
+    "swresample-",
+    "swscale-",
+];
+
+/// Attribute the actually loaded FFmpeg DLLs for the installed-preview gate.
+///
+/// The modules come from a snapshot of the process loader, never from PATH or
+/// the install inventory, so a fallback or shadowed DLL reports its own path.
+/// Silent (no record) outside Windows with the `video` feature: only that
+/// configuration can enumerate its loaded modules.
+#[cfg(all(windows, feature = "video"))]
+fn print_ffmpeg_runtime() {
+    let modules = loaded_ffmpeg_modules();
+    if modules.is_empty() {
+        return;
+    }
+    println!(
+        "PREVIEW_FFMPEG_RUNTIME {}",
+        serde_json::json!({ "modules": modules })
+    );
+}
+
+#[cfg(not(all(windows, feature = "video")))]
+fn print_ffmpeg_runtime() {}
+
+#[cfg(all(windows, feature = "video"))]
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> *mut std::ffi::c_void;
+    fn Module32FirstW(snapshot: *mut std::ffi::c_void, entry: *mut ModuleEntry32W) -> i32;
+    fn Module32NextW(snapshot: *mut std::ffi::c_void, entry: *mut ModuleEntry32W) -> i32;
+    fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+}
+
+#[cfg(all(windows, feature = "video"))]
+#[repr(C)]
+struct ModuleEntry32W {
+    dw_size: u32,
+    th32_module_id: u32,
+    th32_process_id: u32,
+    glblcnt_usage: u32,
+    proccnt_usage: u32,
+    mod_base_addr: *mut u8,
+    mod_base_size: u32,
+    h_module: *mut std::ffi::c_void,
+    sz_module: [u16; 256],
+    sz_exe_path: [u16; 260],
+}
+
+/// Names and paths of the FFmpeg DLLs actually loaded by this process.
+///
+/// Enumerates the loader's module snapshot and keeps the approved FFmpeg
+/// stems; `GetModuleHandleW` cannot probe them because the versioned file
+/// names (for example `avcodec-62.dll`) are not known to this helper.
+#[cfg(all(windows, feature = "video"))]
+fn loaded_ffmpeg_modules() -> Vec<serde_json::Value> {
+    use std::os::windows::ffi::OsStringExt;
+
+    const TH32CS_SNAPMODULE: u32 = 0x0000_0008;
+    const TH32CS_SNAPMODULE32: u32 = 0x0000_0010;
+
+    fn entry_strings(entry: &ModuleEntry32W) -> Option<(String, String)> {
+        let name_end = entry.sz_module.iter().position(|unit| *unit == 0)?;
+        let path_end = entry.sz_exe_path.iter().position(|unit| *unit == 0)?;
+        let name = std::ffi::OsString::from_wide(&entry.sz_module[..name_end])
+            .into_string()
+            .ok()?;
+        let path = std::ffi::OsString::from_wide(&entry.sz_exe_path[..path_end])
+            .into_string()
+            .ok()?;
+        (!name.is_empty() && !path.is_empty()).then_some((name, path))
+    }
+
+    let mut modules = Vec::new();
+    unsafe {
+        // SAFETY: snapshot of the current process; the handle is closed below.
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, 0);
+        if (snapshot as isize) == -1 {
+            return modules;
+        }
+        let mut entry = ModuleEntry32W {
+            dw_size: std::mem::size_of::<ModuleEntry32W>() as u32,
+            th32_module_id: 0,
+            th32_process_id: 0,
+            glblcnt_usage: 0,
+            proccnt_usage: 0,
+            mod_base_addr: std::ptr::null_mut(),
+            mod_base_size: 0,
+            h_module: std::ptr::null_mut(),
+            sz_module: [0; 256],
+            sz_exe_path: [0; 260],
+        };
+        // SAFETY: `entry.dw_size` is initialized; the snapshot stays open.
+        let mut more = Module32FirstW(snapshot, &mut entry);
+        while more != 0 {
+            if let Some((name, path)) = entry_strings(&entry) {
+                let lower = name.to_lowercase();
+                if lower.ends_with(".dll")
+                    && FFMPEG_MODULE_STEMS
+                        .iter()
+                        .any(|stem| lower.starts_with(stem))
+                {
+                    modules.push(serde_json::json!({ "name": name, "path": path }));
+                }
+            }
+            // SAFETY: same initialized entry and open snapshot.
+            more = Module32NextW(snapshot, &mut entry);
+        }
+        // SAFETY: handle returned by `CreateToolhelp32Snapshot` above.
+        CloseHandle(snapshot);
+    }
+    modules.sort_by(|left, right| left["name"].as_str().cmp(&right["name"].as_str()));
+    modules
+}
+
 fn pdf_runtime() -> serde_json::Value {
     if cfg!(target_os = "macos") {
         serde_json::json!({"renderer": "CoreGraphics", "runtime": "macOS system framework"})
@@ -708,6 +835,7 @@ impl Corpus<'_> {
         } else {
             None
         };
+        print_ffmpeg_runtime();
         let mut report = self.report(
             filename,
             &pin,
@@ -823,6 +951,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let pdf_thumb = check_one(PDF)?;
     if !paired {
         print_pdfium_runtime();
+        print_ffmpeg_runtime();
     }
     let pdf_pixels = pdf_pixels(&pdf_thumb)?;
     let identity = runtime_identity()?;

@@ -55,6 +55,8 @@ LATENCY_RECORDS = 5
 MAX_PREVIEW_OUTPUT_CHARS = 200_000
 MAX_PREVIEW_REPORT_BYTES = 1 << 16
 MAX_TOOL_DLLS = 64
+MAX_FFMPEG_MODULES = 16
+MAX_RUNTIME_PATH_CHARS = 4096
 MAX_RUSTC_SYSROOT_CHARS = 4096
 RUSTC_TIMEOUT_SECONDS = 60
 # Fixtures the validated helper renders. They are pinned by
@@ -677,6 +679,7 @@ def parse_preview_records(stdout, required_library):
     """Require one correctness, five latency and the installed runtime records."""
     records = []
     runtimes = []
+    ffmpeg_records = []
     latency = 0
     for line in stdout.splitlines():
         if line.startswith("PREVIEW_CORRECTNESS "):
@@ -685,6 +688,8 @@ def parse_preview_records(stdout, required_library):
             payload, kind = line[len("PREVIEW_LATENCY "):], "PREVIEW_LATENCY"
         elif line.startswith("PREVIEW_PDFIUM_RUNTIME "):
             payload, kind = line[len("PREVIEW_PDFIUM_RUNTIME "):], "PREVIEW_PDFIUM_RUNTIME"
+        elif line.startswith("PREVIEW_FFMPEG_RUNTIME "):
+            payload, kind = line[len("PREVIEW_FFMPEG_RUNTIME "):], "PREVIEW_FFMPEG_RUNTIME"
         else:
             continue
         try:
@@ -697,6 +702,8 @@ def parse_preview_records(stdout, required_library):
             records.append(record)
         elif kind == "PREVIEW_PDFIUM_RUNTIME":
             runtimes.append(record)
+        elif kind == "PREVIEW_FFMPEG_RUNTIME":
+            ffmpeg_records.append(record)
         else:
             latency += 1
     if len(records) != 1:
@@ -707,11 +714,60 @@ def parse_preview_records(stdout, required_library):
         raise ValueError(f"expected {LATENCY_RECORDS} PREVIEW_LATENCY records, got {latency}")
     if len(runtimes) != 1:
         raise ValueError(f"expected exactly one PREVIEW_PDFIUM_RUNTIME record, got {len(runtimes)}")
+    if len(ffmpeg_records) != 1:
+        raise ValueError(f"expected exactly one PREVIEW_FFMPEG_RUNTIME record, got {len(ffmpeg_records)}")
     try:
         require_runtime(runtimes[0], Path(required_library))
     except ValueError as exc:
         raise ValueError(str(exc)) from exc
-    return records[0], runtimes[0]
+    return records[0], runtimes[0], ffmpeg_records[0]
+
+
+def require_ffmpeg_binding(record, install_dir, expected):
+    """Bind every actually loaded FFmpeg DLL to the verified install tree.
+
+    Fail closed: each reported module path must resolve inside the installed
+    tree to the inventory entry with the same file name, and the bytes on disk
+    must hash to the inventoried digest. A missing, outside-tree, renamed or
+    byte-different module rejects the runtime binding.
+    """
+    modules = record.get("modules")
+    if not isinstance(modules, list) or not 0 < len(modules) <= MAX_FFMPEG_MODULES:
+        raise ValueError("PREVIEW_FFMPEG_RUNTIME record has no bounded FFmpeg module list")
+    install_root = Path(install_dir).resolve()
+    seen = set()
+    for module in modules:
+        if not isinstance(module, dict):
+            raise ValueError("installed FFmpeg module entry is not an object")
+        name = module.get("name")
+        path = module.get("path")
+        if not _valid_name(name):
+            raise ValueError("installed FFmpeg module name is not a product file name")
+        if not isinstance(path, str) or not 0 < len(path) <= MAX_RUNTIME_PATH_CHARS:
+            raise ValueError("installed FFmpeg module path is not bounded")
+        if not Path(path).is_absolute():
+            raise ValueError("installed FFmpeg module path is not absolute")
+        key = name.lower()
+        if key in seen:
+            raise ValueError(f"duplicate installed FFmpeg module: {name}")
+        seen.add(key)
+        try:
+            resolved = Path(path).resolve(strict=True)
+        except OSError as exc:
+            raise ValueError("installed FFmpeg module is not the verified file") from exc
+        if resolved != install_root and install_root not in resolved.parents:
+            raise ValueError("installed FFmpeg module is outside the verified install tree")
+        item = expected.get(key)
+        if item is None:
+            raise ValueError(f"installed FFmpeg module is not a product file: {name}")
+        want_name, want_sha256, want_bytes = item
+        if name != want_name:
+            raise ValueError(f"installed FFmpeg module differs in case: {name}")
+        digest, size = _hash_file(resolved, f"installed FFmpeg module {name}", MAX_FILE_BYTES)
+        if size != want_bytes or digest != want_sha256:
+            raise ValueError(f"installed FFmpeg module differs from inventory: {name}")
+    return [{"name": module["name"], "path": str(Path(module["path"]).resolve(strict=True))}
+            for module in modules]
 
 
 def run_installed_preview(args):
@@ -769,7 +825,8 @@ def run_installed_preview(args):
     if completed.returncode != 0:
         tail = f"{completed.stdout}\n{completed.stderr}"[-2000:]
         raise ValueError(f"preview smoke failed with exit code {completed.returncode}: {tail}")
-    correctness, runtime = parse_preview_records(completed.stdout, required_library)
+    correctness, runtime, ffmpeg_binding = parse_preview_records(completed.stdout, required_library)
+    ffmpeg_modules = require_ffmpeg_binding(ffmpeg_binding, args.install_dir, expected)
     identity = correctness.get("identity")
     if not isinstance(identity, dict):
         raise ValueError("PREVIEW_CORRECTNESS record has no runtime identity")
@@ -790,6 +847,7 @@ def run_installed_preview(args):
         "correctness": correctness,
         "pdfium_runtime": runtime,
         "ffmpeg_runtime": ffmpeg_runtime,
+        "ffmpeg_modules": ffmpeg_modules,
         "product_dlls": product_dlls,
     }
 
@@ -837,6 +895,7 @@ def installed_preview_record(args):
         record["helper_bytes"] = outcome["helper_bytes"]
         record["corpus"] = {"fixtures": outcome["correctness"]["fixtures"]}
         record["ffmpeg_runtime"] = outcome["ffmpeg_runtime"]
+        record["ffmpeg_modules"] = outcome["ffmpeg_modules"]
         record["pdfium_runtime"] = outcome["pdfium_runtime"]
         record["installed_dlls"] = outcome["product_dlls"]
         record["phases"]["preview_smoke"] = {"status": "pass"}
@@ -864,6 +923,10 @@ def check_installed_preview(setup_path, evidence_path):
             or not isinstance(inventory, str) or not SHA256_RE.fullmatch(inventory)
             or not isinstance(helper, str) or not SHA256_RE.fullmatch(helper)
             or not isinstance(report.get("ffmpeg_runtime"), dict)
+            or not isinstance(report.get("ffmpeg_modules"), list)
+            or not report.get("ffmpeg_modules")
+            or any(not isinstance(module, dict) or not isinstance(module.get("name"), str)
+                   or not isinstance(module.get("path"), str) for module in report["ffmpeg_modules"])
             or report.get("pdfium_runtime", {}).get("required") is not True):
         raise ValueError("invalid or unsuccessful installed preview evidence")
     sha256, size = _hash_file(setup_path, "final Setup.exe", MAX_SETUP_BYTES)

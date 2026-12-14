@@ -274,9 +274,12 @@ class InstalledPreview(unittest.TestCase):
     def setUp(self):
         self.enterContext(self.fixture_root())
 
-    def helper_stdout(self, pdfium=None, passed=True, latency=5, runtimes=1, identity=None):
+    def helper_stdout(self, pdfium=None, passed=True, latency=5, runtimes=1, identity=None,
+                        ffmpeg=None, ffmpeg_records=1):
         if pdfium is None:
             pdfium = str(self.install / "pdfium.dll")
+        if ffmpeg is None:
+            ffmpeg = [{"name": "avcodec-62.dll", "path": str(self.install / "avcodec-62.dll")}]
         if identity is None:
             identity = {"ffmpeg_runtime": {
                 "codec_version": 62, "format_version": 61, "util_version": 58,
@@ -290,6 +293,7 @@ class InstalledPreview(unittest.TestCase):
             "identity": identity})]
         lines += ["PREVIEW_LATENCY " + json.dumps({"record": "iris.preview_latency.v1"})] * latency
         lines += ["PREVIEW_PDFIUM_RUNTIME " + json.dumps({"path": pdfium, "required": True})] * runtimes
+        lines += ["PREVIEW_FFMPEG_RUNTIME " + json.dumps({"modules": ffmpeg})] * ffmpeg_records
         return "\n".join(lines) + "\n"
 
     def fake_spawn(self, stdout):
@@ -348,6 +352,9 @@ class InstalledPreview(unittest.TestCase):
         self.assertIn({"name": "avcodec-62.dll",
                        "sha256": digest(PRODUCT_PREVIEW["avcodec-62.dll"])},
                       record["installed_dlls"])
+        self.assertEqual(record["ffmpeg_modules"],
+                         [{"name": "avcodec-62.dll",
+                           "path": str((self.install / "avcodec-62.dll").resolve())}])
         self.assertEqual([row["filename"] for row in record["corpus"]["fixtures"]],
                          list(PREVIEW_FIXTURES))
         self.report.write_text(json.dumps(record), encoding="utf-8")
@@ -397,6 +404,62 @@ class InstalledPreview(unittest.TestCase):
         record = self.invoke()
         self.assertEqual(record["status"], "fail")
         self.assertIn("FFmpeg runtime identity", record["error"])
+
+    def test_missing_ffmpeg_attribution_is_rejected(self):
+        for stdout, error in (
+            (self.helper_stdout(ffmpeg_records=0), "PREVIEW_FFMPEG_RUNTIME"),
+            (self.helper_stdout(ffmpeg_records=2), "PREVIEW_FFMPEG_RUNTIME"),
+            (self.helper_stdout(ffmpeg=[]), "module list"),
+            (self.helper_stdout(ffmpeg="not-a-list"), "module list"),
+        ):
+            with self.subTest(error=error):
+                self.fake = self.fake_spawn(stdout)
+                record = self.invoke()
+                self.assertEqual(record["status"], "fail")
+                self.assertIn(error, record["error"])
+
+    def test_foreign_ffmpeg_module_is_rejected(self):
+        shadow = self.system32 / "avcodec-62.dll"
+        shadow.write_bytes(b"system fallback")
+        self.fake = self.fake_spawn(self.helper_stdout(
+            ffmpeg=[{"name": "avcodec-62.dll", "path": str(shadow)}]))
+        record = self.invoke()
+        self.assertEqual(record["status"], "fail")
+        self.assertIn("outside the verified install tree", record["error"])
+
+    def test_tampered_ffmpeg_module_is_rejected(self):
+        (self.install / "avcodec-62.dll").write_bytes(b"tampered ffmpeg bytes")
+        record = self.invoke()
+        self.assertEqual(record["status"], "fail")
+        self.assertIn("installed product file differs", record["error"])
+
+    def test_binding_rehash_rejects_bytes_swapped_after_payload_verification(self):
+        expected, _ = SMOKE._load_inventory(self.inventory)
+        (self.install / "avcodec-62.dll").write_bytes(b"swapped after verification")
+        record = {"modules": [{"name": "avcodec-62.dll",
+                               "path": str(self.install / "avcodec-62.dll")}]}
+        with self.assertRaisesRegex(ValueError, "differs from inventory"):
+            SMOKE.require_ffmpeg_binding(record, self.install, expected)
+
+    def test_unknown_ffmpeg_module_is_rejected(self):
+        # An in-tree file outside the inventory never passes payload
+        # verification, so the binding gate is exercised directly here.
+        extra = self.install / "avcodec-99.dll"
+        extra.write_bytes(b"unlisted ffmpeg build")
+        expected, _ = SMOKE._load_inventory(self.inventory)
+        record = {"modules": [{"name": "avcodec-99.dll", "path": str(extra)}]}
+        with self.assertRaisesRegex(ValueError, "not a product file"):
+            SMOKE.require_ffmpeg_binding(record, self.install, expected)
+
+    def test_stale_ffmpeg_evidence_cannot_pass_final_setup(self):
+        record = self.invoke()
+        self.report.write_text(json.dumps(record), encoding="utf-8")
+        self.check()
+        report = json.loads(self.report.read_text(encoding="utf-8"))
+        report["ffmpeg_modules"] = []
+        self.report.write_text(json.dumps(report), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "unsuccessful installed preview evidence"):
+            self.check()
 
     def test_record_counts_are_enforced(self):
         for stdout, error in (
