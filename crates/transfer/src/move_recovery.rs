@@ -1209,12 +1209,22 @@ pub(crate) mod retention {
             // the first discard resolves its own row but leaves the folder.
             // Its retained leaf differs (retained_path is unique) but lives
             // in the same sibling directory.
+            // NTFS identities are near-sequential, so source + 1 can
+            // collide with a parent identity, which paths() rejects.
+            let mut peer_source = selected.source.wrapping_add(1);
+            while peer_source == 0
+                || peer_source == selected.source
+                || peer_source == selected.original_parent
+                || peer_source == selected.recovery_parent
+            {
+                peer_source = peer_source.wrapping_add(1);
+            }
             let peer = MoveRecovery {
                 recovery_id: format!("{id}-peer"),
                 retained_path: iris_platform_integration::staging::encode_path(
                     &retained.parent().unwrap().join("peer.bin"),
                 ),
-                source: selected.source + 1,
+                source: peer_source,
                 ..selected.clone()
             };
             store.insert_move_recovery(&peer).unwrap();
