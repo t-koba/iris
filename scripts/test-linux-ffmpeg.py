@@ -821,6 +821,7 @@ exit "${PDFIUM_TEST_GH_EXIT:-0}"
         self.assertIn("name: linux-runtime-audit", upload)
         self.assertEqual(upload.split("path:", 1)[1].strip(), """|
             audit/*.json
+            audit/release-policy-linux.json
             audit/native-evidence/linux.json
             audit/native-evidence/linux-review.json""")
         self.assertIn("--locked --offline", workflow)
