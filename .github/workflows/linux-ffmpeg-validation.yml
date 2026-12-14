@@ -78,6 +78,10 @@ jobs:
         # Evidence is generated from the pristine stage before smoke binaries are
         # copied in; this input check is fail-closed, not a release approval.
         run: python3 scripts/release-audit.py linux --output audit/linux-native-closure.json --native-evidence audit/native-evidence/linux.json --require-native-evidence
+      - name: Validate Linux audit against release policy (expected PDFium denial)
+        # Report only: the release-only PDFium attestation is absent here, so the
+        # driver records that exact denial as expected instead of passing.
+        run: python3 scripts/release-policy-report.py audit/linux-native-closure.json --output audit/release-policy-linux.json --expect-blocker "Linux PDFium: verified provenance-check attestation required"
       - name: Locked offline Rust checks and smoke build
         run: |
           cargo fmt --all -- --check
@@ -160,5 +164,6 @@ jobs:
           if-no-files-found: error
           path: |
             audit/*.json
+            audit/release-policy-linux.json
             audit/native-evidence/linux.json
             audit/native-evidence/linux-review.json

@@ -121,6 +121,9 @@ jobs:
           python3 scripts/macos-app-zip-smoke.py startup --zip dist/macos/Iris-macos.zip --mode unsigned --output audit/macos-app-zip-startup.json
           (cd dist/macos && shasum -a 256 Iris-macos.pkg > Iris-macos.pkg.sha256)
           python3 scripts/macos-installer-smoke.py --pkg dist/macos/Iris-macos.pkg --output audit/macos-installer-smoke.json
+      - name: Validate macos product audit against release policy
+        if: ${{ !cancelled() && steps.candidate_contracts.outcome == 'success' }}
+        run: python3 scripts/release-policy-report.py audit/macos-product.json --output audit/release-policy-macos.json
       - name: Validate pinned candidate
         # Collect the candidate JSON even if either audit failed, provided the
         # candidate contracts passed and the job was not cancelled.
@@ -150,6 +153,7 @@ jobs:
           path: |
             audit/macos.json
             audit/macos-product.json
+            audit/release-policy-macos.json
             audit/macos-candidate.json
             audit/native-evidence/macos-product.json
             audit/native-evidence/macos-product-review.json

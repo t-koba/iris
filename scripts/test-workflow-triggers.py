@@ -302,6 +302,19 @@ linux_audit = (
     "python3 scripts/release-audit.py linux --output audit/linux-native-closure.json "
     "--native-evidence audit/native-evidence/linux.json --require-native-evidence"
 )
+macos_policy_report = (
+    "python3 scripts/release-policy-report.py audit/macos-product.json "
+    "--output audit/release-policy-macos.json"
+)
+linux_policy_report = (
+    "python3 scripts/release-policy-report.py audit/linux-native-closure.json "
+    "--output audit/release-policy-linux.json "
+    '--expect-blocker "Linux PDFium: verified provenance-check attestation required"'
+)
+macos_policy_step = workflow_step(macos, "Validate macos product audit against release policy")
+linux_policy_step = workflow_step(
+    linux, "Validate Linux audit against release policy (expected PDFium denial)")
+driver_source = (root / "scripts/release-policy-report.py").read_text(encoding="utf-8")
 build_step = "Build verified FFmpeg and package default product locally"
 evidence_step = "Generate reviewed native evidence from pristine Linux package stage"
 audit_step = "Audit full staged Linux native closure (report only)"
@@ -321,6 +334,7 @@ linux_upload = """        with:
           if-no-files-found: error
           path: |
             audit/*.json
+            audit/release-policy-linux.json
             audit/native-evidence/linux.json
             audit/native-evidence/linux-review.json
 """
@@ -1321,6 +1335,7 @@ permissions:
           path: |
             audit/macos.json
             audit/macos-product.json
+            audit/release-policy-macos.json
             audit/macos-candidate.json
             audit/native-evidence/macos-product.json
             audit/native-evidence/macos-product-review.json
@@ -1474,6 +1489,35 @@ permissions:
     ),
     "Product-CI retains both native-evidence sidecars and review reports": (
         linux_upload in linux and linux.count("uses: actions/upload-artifact@") == 1
+    ),
+    "Product-CI macOS audit runs the release-policy driver on the exact staged report": (
+        has_run_line(macos_policy_step, macos_policy_report)
+        and macos.count(macos_policy_report) == 1
+        and "--expect-blocker" not in macos_policy_step
+        and "continue-on-error" not in macos_policy_step
+        and "audit/release-policy-macos.json" in macos
+        and macos.index(macos_product_audit) < macos.index(macos_policy_report)
+        < macos.index("      - name: Validate pinned candidate\n")
+    ),
+    "Product-CI Linux audit records the expected PDFium denial instead of passing": (
+        has_run_line(linux_policy_step, linux_policy_report)
+        and linux.count(linux_policy_report) == 1
+        and "continue-on-error" not in linux_policy_step
+        and "|| true" not in linux_policy_step
+        and linux.index(linux_audit) < linux.index(linux_policy_report)
+        < linux.index("      - name: Locked offline Rust checks and smoke build\n")
+        and "audit/release-policy-linux.json" in linux
+    ),
+    "Single-report driver reuses the tag-gate policy check without new packages": (
+        "release_policy.validate(" in driver_source
+        and "release_policy.load_policy(" in driver_source
+        and "release_policy.workspace_packages()" in driver_source
+        and "IRIS_RELEASE_AUDIT_MAX_REPORT_BYTES" in driver_source
+        and "IRIS_RELEASE_POLICY_MAX_BYTES" in driver_source
+        and not any(token in driver_source for token in (
+            "forbidden_ffmpeg_flags", "ffmpeg_components", "allowed_licenses",
+            "attestation_verified", "native-closure",
+        ))
     ),
     "Product-CI audit lines have no bypass or bound overrides": (
         audit_commands(macos) == [macos_baseline_audit, macos_product_audit]
