@@ -116,42 +116,111 @@ pub(crate) fn cloud_placeholder_enumeration_hydration_risk_with_state(
 #[cfg(windows)]
 type CfPlaceholderStateFromAttributeTagFn = unsafe extern "system" fn(u32, u32) -> u32;
 
+/// File name of the Windows Cloud Files API library, joined onto the
+/// System32 directory by [`cldapi_system_dll_path_from_system_dir`]. Kept
+/// separate so the join (the Linux-testable half of the hardened resolution)
+/// can be unit-tested without touching the loader.
+#[cfg_attr(not(windows), allow(dead_code))]
+const CLDAPI_DLL_FILE_NAME: &[u16] = &[
+    b'c' as u16,
+    b'l' as u16,
+    b'd' as u16,
+    b'a' as u16,
+    b'p' as u16,
+    b'i' as u16,
+    b'.' as u16,
+    b'd' as u16,
+    b'l' as u16,
+    b'l' as u16,
+];
+
+/// Joins a System32 directory prefix (wide characters, without NUL) with the
+/// CldApi file name into a NUL-terminated absolute path for the loader.
+/// Returns `None` when the directory is empty (or only a NUL), so every
+/// resolution failure maps to the recall-bit-only fallback. A trailing
+/// separator on the directory is honored without doubling it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn cldapi_system_dll_path_from_system_dir(system_dir: &[u16]) -> Option<Vec<u16>> {
+    let end = system_dir
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(system_dir.len());
+    if end == 0 {
+        return None;
+    }
+    let dir = &system_dir[..end];
+    let needs_separator = match dir.last() {
+        Some(&unit) => unit != b'\\' as u16 && unit != b'/' as u16,
+        None => true,
+    };
+    let capacity = dir.len() + usize::from(needs_separator) + CLDAPI_DLL_FILE_NAME.len() + 1;
+    let mut path = Vec::with_capacity(capacity);
+    path.extend_from_slice(dir);
+    if needs_separator {
+        path.push(b'\\' as u16);
+    }
+    path.extend_from_slice(CLDAPI_DLL_FILE_NAME);
+    path.push(0);
+    Some(path)
+}
+
+#[cfg(windows)]
+const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
+
 #[cfg(windows)]
 extern "system" {
-    fn GetModuleHandleW(module_name: *const u16) -> isize;
-    fn LoadLibraryW(file_name: *const u16) -> isize;
+    fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    fn LoadLibraryExW(file_name: *const u16, file: isize, flags: u32) -> isize;
     fn GetProcAddress(module: isize, proc_name: *const u8) -> *const core::ffi::c_void;
 }
 
 #[cfg(windows)]
+fn cldapi_system_dll_path() -> Option<Vec<u16>> {
+    const INITIAL_CAPACITY: u32 = 260;
+    let mut buffer = vec![0u16; INITIAL_CAPACITY as usize];
+    // SAFETY: `buffer` offers `buffer.len()` writable `u16` slots and the
+    // length is passed as the capacity; a zero return means the directory is
+    // unavailable and maps to `None`.
+    let written = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+    if written == 0 {
+        return None;
+    }
+    let mut len = written as usize;
+    if len >= buffer.len() {
+        // The buffer was too small; `written` is the required length without
+        // the NUL, so retry once with room for it.
+        let required = len.checked_add(1)?;
+        buffer.resize(required, 0);
+        // SAFETY: as above, with the grown buffer.
+        let written = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+        if written == 0 || (written as usize) >= buffer.len() {
+            return None;
+        }
+        len = written as usize;
+    }
+    cldapi_system_dll_path_from_system_dir(&buffer[..len])
+}
+
+#[cfg(windows)]
 fn resolve_cf_placeholder_state_fn() -> Option<CfPlaceholderStateFromAttributeTagFn> {
-    const CLDAPI_DLL: [u16; 11] = [
-        b'c' as u16,
-        b'l' as u16,
-        b'd' as u16,
-        b'a' as u16,
-        b'p' as u16,
-        b'i' as u16,
-        b'.' as u16,
-        b'd' as u16,
-        b'l' as u16,
-        b'l' as u16,
-        0,
-    ];
     const PROC_NAME: &[u8] = b"CfGetPlaceholderStateFromAttributeTag\0";
-    // SAFETY: both loader calls receive valid NUL-terminated strings; a null
+    // The CldApi library is resolved only via its absolute System32 path:
+    // no basename lookup and no pre-loaded-module shortcut, so an
+    // application-directory or ambient-search-path `cldapi.dll` can never be
+    // substituted. Any failure (directory, load, export) maps to `None` and
+    // the caller keeps the recall-bit-only behavior.
+    let path = cldapi_system_dll_path()?;
+    // SAFETY: `path` is a valid NUL-terminated absolute System32 path; a null
     // module handle means CldApi is unavailable and maps to `None`.
     // `PROC_NAME` is NUL-terminated; a null result means the export is
     // missing.
     // SAFETY: a non-null export address is transmuted to the documented
     // signature; null module/export above already returned `None`.
+    // The module handle is intentionally never freed: the transmuted export
+    // is cached in a `OnceLock`/static for the process lifetime, so
+    // unloading it would leave a dangling function pointer.
     let function = unsafe {
-        let module = GetModuleHandleW(CLDAPI_DLL.as_ptr());
-        let module = if module != 0 {
-            module
-        } else {
-            LoadLibraryW(CLDAPI_DLL.as_ptr())
-        };
+        let module = LoadLibraryExW(path.as_ptr(), 0, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if module == 0 {
             return None;
         }
@@ -2128,6 +2197,46 @@ mod tests {
         // An unavailable CldApi leaves existing behavior unchanged.
         assert!(!cloud_placeholder_enumeration_hydration_risk_with_state(
             0, None,
+        ));
+        assert!(cloud_placeholder_enumeration_hydration_risk_with_state(
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            None,
+        ));
+    }
+
+    #[test]
+    fn cldapi_system_path_construction_never_falls_back_to_basename() {
+        // Linux-testable half of the hardened CldApi resolution: the loader
+        // only ever receives an absolute System32 path, and any failure maps
+        // to `None` so the classifier keeps recall-bit behavior. The
+        // `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` half runs only
+        // on Windows and is provable only there (presence/absence of the
+        // system API and its export).
+        assert!(cldapi_system_dll_path_from_system_dir(&[]).is_none());
+        assert!(cldapi_system_dll_path_from_system_dir(&[0]).is_none());
+
+        let system: Vec<u16> = "C:\\Windows\\System32".encode_utf16().collect();
+        let path = cldapi_system_dll_path_from_system_dir(&system).expect("system path joins");
+        assert_eq!(path.last(), Some(&0));
+        let without_nul = &path[..path.len() - 1];
+        let tail: Vec<u16> = "cldapi.dll".encode_utf16().collect();
+        assert!(without_nul.starts_with(&system));
+        assert_eq!(without_nul[system.len()], b'\\' as u16);
+        assert!(without_nul.ends_with(&tail));
+        assert!(without_nul.len() > tail.len());
+
+        let mut trailing = system.clone();
+        trailing.push(b'\\' as u16);
+        let joined = cldapi_system_dll_path_from_system_dir(&trailing).expect("trailing sep joins");
+        let joined = &joined[..joined.len() - 1];
+        assert!(joined.ends_with(&tail));
+        assert!(!joined
+            .windows(2)
+            .any(|pair| pair == [b'\\' as u16, b'\\' as u16]));
+
+        // Resolution failure preserves the recall-bit outcome exactly.
+        assert!(!cloud_placeholder_enumeration_hydration_risk_with_state(
+            0, None
         ));
         assert!(cloud_placeholder_enumeration_hydration_risk_with_state(
             FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
