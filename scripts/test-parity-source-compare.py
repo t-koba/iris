@@ -272,7 +272,7 @@ class ParitySourceCompareTests(unittest.TestCase):
         self.assertEqual(pairs[0]['candidate_median_ns'], 130)
         self.assertEqual(pairs[0]['candidate_minus_baseline_ns'], 30)
         self.assertEqual(pairs[0]['round_deltas_ns'], [30] * m.ROUNDS)
-        self.assertEqual(pairs[0]['balanced_delta_sums_ns'], [60] * 4)
+        self.assertEqual(pairs[0]['balanced_delta_sums_ns'], [60] * (m.ROUNDS // 2))
         self.assertEqual(pairs[0]['output_dimensions'], [128, 128])
 
         for mutate in (
@@ -302,14 +302,14 @@ class ParitySourceCompareTests(unittest.TestCase):
 
     def test_paired_records_reports_balanced_round_deltas(self):
         baseline_medians = [100] * m.ROUNDS
-        candidate_medians = [105, 95, 105, 95, 105, 95, 105, 95]
+        candidate_medians = [105, 95] * (m.ROUNDS // 2)
         baseline_samples = [value for median in baseline_medians for value in [median - 1, median, median + 1]]
         candidate_samples = [value for median in candidate_medians for value in [median - 1, median, median + 1]]
         baseline = section(100, samples_ns=baseline_samples)
         candidate = section(100, samples_ns=candidate_samples)
         pair = m.paired_records(baseline, candidate, 'J2K')[0]
-        self.assertEqual(pair['round_deltas_ns'], [5, -5, 5, -5, 5, -5, 5, -5])
-        self.assertEqual(pair['balanced_delta_sums_ns'], [0, 0, 0, 0])
+        self.assertEqual(pair['round_deltas_ns'], [5, -5] * (m.ROUNDS // 2))
+        self.assertEqual(pair['balanced_delta_sums_ns'], [0] * (m.ROUNDS // 2))
         # Pooled medians can diverge from the order-balanced mean; the pooled delta
         # is reported only and must not decide the gate on its own.
         self.assertEqual(pair['candidate_minus_baseline_ns'],
@@ -332,15 +332,12 @@ class ParitySourceCompareTests(unittest.TestCase):
                          ['timings'][0]['timing']['sample_count'], m.SAMPLES_PER_SIDE)
 
     def test_round_plan_alternates_sides_with_three_samples_per_block(self):
-        self.assertEqual(m.ROUND_ORDER,
-                         (('baseline', 'candidate'), ('candidate', 'baseline'),
-                          ('baseline', 'candidate'), ('candidate', 'baseline'),
-                          ('baseline', 'candidate'), ('candidate', 'baseline'),
-                          ('baseline', 'candidate'), ('candidate', 'baseline')))
+        self.assertEqual(m.ROUND_ORDER, (('baseline', 'candidate'),
+                                             ('candidate', 'baseline')) * 8)
         self.assertEqual(m.WARMUPS_PER_BLOCK, 2)
         self.assertEqual(m.BLOCK_SAMPLES, 3)
-        self.assertEqual(m.ROUNDS, 8)
-        self.assertEqual(m.SAMPLES_PER_SIDE, 24)
+        self.assertEqual(m.ROUNDS, 16)
+        self.assertEqual(m.SAMPLES_PER_SIDE, 48)
         self.assertEqual(m.BLOCK_SAMPLES * len(m.ROUND_ORDER), m.SAMPLES_PER_SIDE)
         self.assertEqual(m.measurement_rounds(), [
             dict(round=number, order=list(order))
@@ -410,7 +407,7 @@ class ParitySourceCompareTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             m.pool_round_sections(changed, 'baseline', 'corpus', {m.J2K_OPERATION}, 'test')
 
-    def test_pool_round_sections_records_eight_block_medians(self):
+    def test_pool_round_sections_records_sixteen_block_medians(self):
         medians = [100 + index * 7 for index in range(m.ROUNDS)]
         blocks = [[median - 1, median, median + 1] for median in medians]
         rounds = [dict(baseline=dict(corpus=section(samples_ns=block)))
@@ -428,7 +425,7 @@ class ParitySourceCompareTests(unittest.TestCase):
                                           {m.J2K_OPERATION}, 'test')
         pair = m.paired_records(baseline, candidate, 'J2K')[0]
         self.assertEqual(pair['round_deltas_ns'], [10] * m.ROUNDS)
-        self.assertEqual(pair['balanced_delta_sums_ns'], [20] * 4)
+        self.assertEqual(pair['balanced_delta_sums_ns'], [20] * (m.ROUNDS // 2))
 
     def test_paired_records_rejects_tampered_round_medians_and_deltas(self):
         baseline, candidate = section(100), section(110)
@@ -443,7 +440,7 @@ class ParitySourceCompareTests(unittest.TestCase):
         tampered_pair['balanced_delta_sums_ns'] = [
             tampered_pair['round_deltas_ns'][index]
             + tampered_pair['round_deltas_ns'][index + 1]
-            for index in (0, 2, 4, 6)]
+            for index in range(0, m.ROUNDS, 2)]
         # Producer pairs are recomputed by the verifier; a stale pooled delta
         # alone never decides the gate but tampered deltas fail closed.
         self.assertNotEqual(tampered_pair['round_deltas_ns'], pair['round_deltas_ns'])

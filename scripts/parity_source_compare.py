@@ -2,17 +2,17 @@
 """Report-only paired-source preview diagnostic; no parity claim or release-gate change.
 
 Builds detached worktrees for two exact source revisions and runs the pinned
-corpus smoke and the shared JPEG 2000 smoke alternately in eight rounds
-((B/C, C/B) repeated four times). Each side contributes three chronological
-samples per block, pooled into 24 samples per operation. Opposite-order round
+corpus smoke and the shared JPEG 2000 smoke alternately in sixteen rounds
+((B/C, C/B) repeated eight times). Each side contributes three chronological
+samples per block, pooled into 48 samples per operation. Opposite-order round
 pairs cancel a shared timing-drift component only when its increments across
 the two reversed-order rounds are approximately equal (as with a locally linear
 profile under symmetric timing); they do not remove arbitrary monotone or curved
-drift. Each timing record keeps its 24 chronological samples for audit and
-pooled median reporting plus eight block medians (round_medians_ns), one per
+drift. Each timing record keeps its 48 chronological samples for audit and
+pooled median reporting plus sixteen block medians (round_medians_ns), one per
 round; paired records carry round-by-round candidate-minus-baseline deltas
-(round_deltas_ns) and four order-balanced sums (balanced_delta_sums_ns
-= [d0+d1, d2+d3, d4+d5, d6+d7]). The verifier averages the four estimates and
+(round_deltas_ns) and eight order-balanced sums (balanced_delta_sums_ns
+= [d0+d1, d2+d3, d4+d5, d6+d7, d8+d9, d10+d11, d12+d13, d14+d15]). The verifier averages the eight estimates and
 applies the configured magnitude/t criteria; curvature can leave a systematic
 residual and cause a false slowdown report. Every round repeats full
 correctness/output validation. Standard corpus blocks run in fresh processes
@@ -106,12 +106,20 @@ def require(ok, message):
         raise ValueError(message)
 
 
-# 8 interleaved rounds x 3 samples = 24 samples per side; every adjacent pair has opposite order.
+# 16 interleaved rounds x 3 samples = 48 samples per side; every adjacent pair has opposite order.
 WARMUPS_PER_BLOCK = 2
-ROUNDS = 8
+ROUNDS = 16
 BLOCK_SAMPLES = 3
-SAMPLES_PER_SIDE = 24
+SAMPLES_PER_SIDE = ROUNDS * BLOCK_SAMPLES
 ROUND_ORDER = (
+    ("baseline", "candidate"),
+    ("candidate", "baseline"),
+    ("baseline", "candidate"),
+    ("candidate", "baseline"),
+    ("baseline", "candidate"),
+    ("candidate", "baseline"),
+    ("baseline", "candidate"),
+    ("candidate", "baseline"),
     ("baseline", "candidate"),
     ("candidate", "baseline"),
     ("baseline", "candidate"),
@@ -313,7 +321,7 @@ def timing_statistics(samples, label):
 
 
 def round_block_medians(samples, label):
-    """Return the eight block medians for 24 pooled chronological samples."""
+    """Return the sixteen block medians for 48 pooled chronological samples."""
     require(type(samples) is list and len(samples) == SAMPLES_PER_SIDE
             and all(type(sample) is int and sample >= 0 for sample in samples),
             f'{label}: invalid chronological samples for block medians')
@@ -609,7 +617,7 @@ def paired_records(baseline, candidate, label):
         round_deltas = [candidate - baseline
                         for baseline, candidate in zip(baseline_medians, candidate_medians)]
         balanced = [round_deltas[index] + round_deltas[index + 1]
-                    for index in (0, 2, 4, 6)]
+                    for index in range(0, ROUNDS, 2)]
         pairs.append(dict(operation=operation, input=first['input'],
                           output_dimensions=[first['output'].get('width'), first['output'].get('height')],
                           baseline_median_ns=b, candidate_median_ns=c,
@@ -901,7 +909,7 @@ def compare(args):
             'baseline and candidate must be full SHA values')
     require(args.warmups == WARMUPS_PER_BLOCK and args.samples == SAMPLES_PER_SIDE
             and ROUNDS * BLOCK_SAMPLES == SAMPLES_PER_SIDE,
-            'iteration budget must be 8 rounds of 3 samples with 2 warmups per block')
+            'iteration budget must be 16 rounds of 3 samples with 2 warmups per block')
     with tempfile.TemporaryDirectory(prefix='iris-parity-source-') as scratch, ExitStack() as stack:
         scratch = Path(scratch)
         baseline = stack.enter_context(worktree(repo, args.baseline, scratch, 'baseline'))
@@ -958,8 +966,8 @@ def compare(args):
             paired_latency=paired_corpus, paired_j2k=paired_j2k, unpaired=unpaired,
             measurement_rounds=measurement_rounds(),
             cargo_net_offline=os.environ.get('CARGO_NET_OFFLINE'),
-            limits='Same-runner, alternating (B/C, C/B) x4 crate-level source diagnostic; '
-                   '3 samples per block pooled to 24 per side with 8 block medians; '
+            limits='Same-runner, alternating (B/C, C/B) x8 crate-level source diagnostic; '
+                   '3 samples per block pooled to 48 per side with 16 block medians; '
                    'no UI latency, release-gate, platform or feature-parity claim.',
         )
         if args.linux_opt3_faults:
@@ -985,7 +993,7 @@ def main():
     parser.add_argument('--warmups', type=int, default=WARMUPS_PER_BLOCK,
                         help='warmups per block; fixed at 2 by the paired budget')
     parser.add_argument('--samples', type=int, default=SAMPLES_PER_SIDE,
-                        help='total samples per side; fixed at 24 by the paired budget')
+                        help='total samples per side; fixed at 48 by the paired budget')
     parser.add_argument('--pdfium-library', type=Path, default=None,
                         help='verified PDFium library staged into both worktrees')
     args = parser.parse_args()

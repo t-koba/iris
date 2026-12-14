@@ -3,14 +3,14 @@
 
 Consumes three bounded reports from scripts/parity_source_compare.py, one per
 platform, and verifies source/revision/harness binding, strict identity with
-required default preview features, the declared (B/C, C/B) x4 round
+required default preview features, the declared (B/C, C/B) x8 round
 alternation, per-section correctness success with J2K timing output linkage,
-and recomputed statistics from 24 chronological samples per side with eight
+and recomputed statistics from 48 chronological samples per side with sixteen
 block medians. Reports carrying a non-passed status/verdict/result or an
-unknown/unavailable runtime marker stay unknown and never satisfy the gate. The gate averages four
+unknown/unavailable runtime marker stay unknown and never satisfy the gate. The gate averages eight
 order-balanced estimates (each opposite-order pair contributes (d0+d1)/2) and
 requires an equivalence upper bound at or below the configured margin: the
-mean estimate plus t_critical_df3 times its standard error over the 4
+mean estimate plus t_critical_df7 times its standard error over the 8
 estimates must not exceed min_relative_effect times the baseline median. An
 upper bound above the margin -- including a wide bound from high variance or
 any insufficient rounds/data -- rejects and never passes. That schedule
@@ -56,7 +56,7 @@ PLATFORM_IDENTITY = {
 POLICY_KEYS = {
     "schema", "baseline_sha", "required_platforms", "platform_identity",
     "required_operations", "required_features", "warmups", "samples", "rounds",
-    "alpha", "significance_family_size", "t_critical_df3", "min_relative_effect",
+    "alpha", "significance_family_size", "t_critical_df7", "min_relative_effect",
     "policy_rationale", "max_report_bytes",
 }
 FORBIDDEN_VERDICT_KEYS = frozenset({"status", "verdict", "result"})
@@ -69,28 +69,91 @@ def exact_int(value, expected, label):
     require(type(value) is int and value == expected, f"invalid policy {label}")
 
 
-def student_t_survival_df3(value):
-    """One-sided P[T3 >= value] for Student t with 3 degrees of freedom."""
+def betacf(a, b, x):
+    """Continued fraction for the incomplete beta function (Numerical Recipes)."""
+    require(type(a) in (int, float) and type(b) in (int, float)
+            and type(x) in (int, float)
+            and a > 0 and b > 0 and 0 <= x <= 1, "invalid beta inputs")
+    if isinstance(a, bool) or isinstance(b, bool) or isinstance(x, bool):
+        raise ValueError("invalid beta inputs")
+    max_iter, eps, tiny = 200, 3e-14, 1e-300
+    qab, qap, qam = a + b, a + 1.0, a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < tiny:
+        d = tiny
+    d = 1.0 / d
+    result = d
+    for step in range(1, max_iter + 1):
+        two_step = 2 * step
+        aa = step * (b - step) * x / ((qam + two_step) * (a + two_step))
+        d = 1.0 + aa * d
+        if abs(d) < tiny:
+            d = tiny
+        c = 1.0 + aa / c
+        if abs(c) < tiny:
+            c = tiny
+        d = 1.0 / d
+        result *= d * c
+        aa = -(a + step) * (qab + step) * x / ((a + two_step) * (qap + two_step))
+        d = 1.0 + aa * d
+        if abs(d) < tiny:
+            d = tiny
+        c = 1.0 + aa / c
+        if abs(c) < tiny:
+            c = tiny
+        d = 1.0 / d
+        delta = c * d
+        result *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return result
+
+
+def regularized_incomplete_beta(a, b, x):
+    """Regularized incomplete beta I_x(a, b) via the continued fraction."""
+    require(type(a) in (int, float) and type(b) in (int, float)
+            and type(x) in (int, float)
+            and a > 0 and b > 0 and 0 <= x <= 1, "invalid beta inputs")
+    if isinstance(a, bool) or isinstance(b, bool) or isinstance(x, bool):
+        raise ValueError("invalid beta inputs")
+    if x == 0.0 or x == 1.0:
+        return x
+    if x < (a + 1.0) / (a + b + 2.0):
+        front = math.exp(math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
+                         + a * math.log(x) + b * math.log(1.0 - x))
+        return front * betacf(a, b, x) / a
+    front = math.exp(math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
+                     + a * math.log(x) + b * math.log(1.0 - x))
+    return 1.0 - front * betacf(b, a, 1.0 - x) / b
+
+
+def student_t_survival(value, df):
+    """One-sided P[T_df >= value] for Student t with df degrees of freedom."""
     require(type(value) in (int, float) and value >= 0, "invalid t value")
     if isinstance(value, bool):
         raise ValueError("invalid t value")
-    root3 = math.sqrt(3.0)
-    return 0.5 - (math.atan(value / root3) + value * root3 / (value * value + 3.0)) / math.pi
+    require(type(df) is int and df > 0, "invalid t degrees of freedom")
+    if value == 0:
+        return 0.5
+    x = df / (df + value * value)
+    return 0.5 * regularized_incomplete_beta(df / 2.0, 0.5, x)
 
 
-def t_critical_df3(alpha, family_size):
+def t_critical(alpha, family_size, df):
     """Smallest t with survival <= alpha/family_size, found by bisection."""
     require(type(alpha) is float and 0 < alpha < 1
             and type(family_size) is int and family_size > 0,
             "invalid t policy inputs")
+    require(type(df) is int and df > 0, "invalid t degrees of freedom")
     target = alpha / family_size
     low, high = 0.0, 1.0
-    while student_t_survival_df3(high) > target:
+    while student_t_survival(high, df) > target:
         high *= 2.0
         require(high < 1e6, "t critical search did not converge")
     for _ in range(100):
         mid = (low + high) / 2.0
-        if student_t_survival_df3(mid) <= target:
+        if student_t_survival(mid, df) <= target:
             high = mid
         else:
             low = mid
@@ -100,28 +163,29 @@ def t_critical_df3(alpha, family_size):
 def equivalence_upper_bound_ns(balanced, t_critical):
     """One-sided upper bound on the order-balanced mean paired effect.
 
-    ``balanced`` holds the four recomputed order-balanced sums
-    ``[d0+d1, d2+d3, d4+d5, d6+d7]`` in nanoseconds; each opposite-order pair
+    ``balanced`` holds the recomputed order-balanced sums
+    ``[d0+d1, d2+d3, ...]`` in nanoseconds; each opposite-order pair
     contributes one estimate ``value / 2.0``. The bound is the mean estimate
-    plus ``t_critical`` times its standard error over the 4 estimates
-    (``sd / sqrt(4)`` with ``n - 1 == 3`` degrees of freedom). A zero-variance
+    plus ``t_critical`` times its standard error over the ``n`` estimates
+    (``sd / sqrt(n)`` with ``n - 1`` degrees of freedom). A zero-variance
     profile carries no sampling uncertainty, so the bound equals the mean.
     Callers compare the bound against the configured absolute margin
     (``min_relative_effect * baseline_median_ns``); a bound above the margin
     is inconclusive and must reject, never pass.
     """
-    require(type(balanced) is list and len(balanced) == 4
+    require(type(balanced) is list and len(balanced) >= 2
             and all(type(value) is int for value in balanced),
             "invalid balanced sums for equivalence bound")
     require(type(t_critical) is float and t_critical > 0,
             "invalid equivalence t multiplier")
+    count = len(balanced)
     estimates = [value / 2.0 for value in balanced]
-    mean = sum(estimates) / 4.0
+    mean = sum(estimates) / count
     if all(estimate == mean for estimate in estimates):
         return mean, mean, 0.0
-    variance = sum((estimate - mean) ** 2 for estimate in estimates) / 3.0
+    variance = sum((estimate - mean) ** 2 for estimate in estimates) / (count - 1)
     deviation = math.sqrt(variance)
-    upper = mean + t_critical * (deviation / 2.0)
+    upper = mean + t_critical * (deviation / math.sqrt(count))
     return mean, upper, deviation
 
 
@@ -164,12 +228,15 @@ def load_policy(path):
     require(type(policy["alpha"]) is float and policy["alpha"] == 0.05,
             "invalid policy alpha")
     exact_int(policy["significance_family_size"], 18, "significance_family_size")
-    require(type(policy["t_critical_df3"]) is float and policy["t_critical_df3"] > 0,
-            "invalid policy t_critical_df3")
-    expected_critical = t_critical_df3(policy["alpha"],
-                                       policy["significance_family_size"])
-    require(abs(policy["t_critical_df3"] - expected_critical) < 1e-9,
-            "invalid policy t_critical_df3")
+    require(policy["rounds"] % 2 == 0 and policy["rounds"] // 2 >= 2,
+            "invalid policy rounds")
+    rounds_df = policy["rounds"] // 2 - 1
+    require(type(policy["t_critical_df7"]) is float and policy["t_critical_df7"] > 0,
+            "invalid policy t_critical_df7")
+    expected_critical = t_critical(policy["alpha"],
+                                   policy["significance_family_size"], rounds_df)
+    require(abs(policy["t_critical_df7"] - expected_critical) < 1e-9,
+            "invalid policy t_critical_df7")
     require(type(policy["min_relative_effect"]) is float
             and policy["min_relative_effect"] == 0.02,
             "invalid policy min_relative_effect")
@@ -358,7 +425,7 @@ def check_pinned_ffmpeg_runtime(report, platform, label, pinned):
 def check_pairs(pairs, maps, section_name, policy, label):
     require(type(pairs) is list and pairs and all(type(pair) is dict for pair in pairs),
             f"{label}: missing {section_name} pairs")
-    t_critical = policy["t_critical_df3"]
+    t_critical = policy["t_critical_df7"]
     for pair in pairs:
         operation = pair.get("operation")
         require(type(operation) is str
@@ -417,11 +484,12 @@ def check_pairs(pairs, maps, section_name, policy, label):
         require(pair.get("round_deltas_ns") == expected_deltas,
                 f"{label}: {section_name} {operation} round deltas mismatch")
         expected_balanced = [expected_deltas[index] + expected_deltas[index + 1]
-                             for index in (0, 2, 4, 6)]
+                             for index in range(0, len(expected_deltas), 2)]
         require(pair.get("balanced_delta_sums_ns") == expected_balanced,
                 f"{label}: {section_name} {operation} balanced sums mismatch")
         balanced = pair.get("balanced_delta_sums_ns")
-        require(type(balanced) is list and len(balanced) == 4
+        require(type(balanced) is list and len(balanced) == policy["rounds"] // 2
+                and balanced == expected_balanced
                 and all(type(value) is int for value in balanced),
                 f"{label}: {section_name} {operation} invalid balanced sums")
         effect, upper, deviation = equivalence_upper_bound_ns(balanced, t_critical)

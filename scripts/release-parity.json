@@ -33,12 +33,12 @@
     "raw_full": true
   },
   "warmups": 2,
-  "samples": 24,
-  "rounds": 8,
+  "samples": 48,
+  "rounds": 16,
   "alpha": 0.05,
   "significance_family_size": 18,
-  "t_critical_df3": 7.184868893978111,
+  "t_critical_df7": 3.94668386632081,
   "min_relative_effect": 0.02,
-  "policy_rationale": "The gate averages four order-balanced estimates, each (d0+d1)/2 from an opposite-order round pair (n=4, df=3), and requires equivalence: the one-sided upper bound mean + t_critical_df3 * (sd/2) must not exceed min_relative_effect (2% of the baseline median). t_critical_df3 is the Bonferroni-calibrated df=3 multiplier with P[T3 >= t] <= 0.05/18, reused from the previous significance form as the equivalence uncertainty multiplier. Opposite ordering cancels a shared timing-drift component only when its increments across the two reversed-order rounds are approximately equal (as with a locally linear profile under symmetric timing); arbitrary monotone or curved drift can leave a systematic residual above the margin and cause a rejection without any candidate effect. The 2% margin is a configured equivalence threshold, not a measured bound on runner noise or a calibrated false-positive rate. A failure means only that equivalence was not demonstrated (the upper bound exceeded the margin); it does not prove the candidate caused a slowdown. Real-runner decision reliability is unknown without paired controls. The pooled median delta is recorded for audit, not gated.",
+  "policy_rationale": "The gate averages eight order-balanced estimates, each (d0+d1)/2 from an opposite-order round pair (n=8, df=7), and requires equivalence: the one-sided upper bound mean + t_critical_df7 * (sd/sqrt(8)) must not exceed min_relative_effect (2% of the baseline median). t_critical_df7 is the Bonferroni-calibrated df=7 multiplier with P[T7 >= t] <= 0.05/18, reused from the previous significance form as the equivalence uncertainty multiplier. Opposite ordering cancels a shared timing-drift component only when its increments across the two reversed-order rounds are approximately equal (as with a locally linear profile under symmetric timing); arbitrary monotone or curved drift can leave a systematic residual above the margin and cause a rejection without any candidate effect. The 2% margin is a configured equivalence threshold, not a measured bound on runner noise or a calibrated false-positive rate. A failure means only that equivalence was not demonstrated (the upper bound exceeded the margin); it does not prove the candidate caused a slowdown. Real-runner decision reliability is unknown without paired controls. The pooled median delta is recorded for audit, not gated.",
   "max_report_bytes": 266240
 }

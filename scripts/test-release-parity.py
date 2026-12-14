@@ -621,23 +621,25 @@ class ReleaseParityTests(unittest.TestCase):
 
     def test_cancels_shared_constant_slope_drift(self):
         """Opposite-order pairs cancel a shared constant-slope timing profile."""
-        baseline_medians = [100, 115, 120, 135, 140, 155, 160, 175]
-        candidate_medians = [105, 110, 125, 130, 145, 150, 165, 170]
+        baseline_medians = [100, 115, 120, 135, 140, 155, 160, 175,
+                            180, 195, 200, 215, 220, 235, 240, 255]
+        candidate_medians = [105, 110, 125, 130, 145, 150, 165, 170,
+                             185, 190, 205, 210, 225, 230, 245, 250]
         baseline_deltas = deltas_for_round_medians(baseline_medians, 100)
         candidate_deltas = deltas_for_round_medians(candidate_medians, 100)
         report = make_report("linux", baseline_median=100, candidate_median=100,
                              baseline_deltas=baseline_deltas,
                              candidate_deltas=candidate_deltas)
         pair = report["paired_latency"][0]
-        self.assertEqual(pair["round_deltas_ns"], [5, -5, 5, -5, 5, -5, 5, -5])
-        self.assertEqual(pair["balanced_delta_sums_ns"], [0, 0, 0, 0])
+        self.assertEqual(pair["round_deltas_ns"], [5, -5] * (m.ROUNDS // 2))
+        self.assertEqual(pair["balanced_delta_sums_ns"], [0] * (m.ROUNDS // 2))
         self.save("linux", report)
         result = self.gate()
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_rejects_consistent_ten_percent_regression_with_noisy_rounds(self):
         """A consistent ~10% slowdown fails even with a noisy round or two."""
-        candidate_medians = [110, 110, 110, 110, 110, 110, 108, 108]
+        candidate_medians = [110] * 14 + [108] * 2
         candidate_samples = [value for median in candidate_medians
                              for value in [median, median, median]]
         candidate_deltas = [value - 110 for value in candidate_samples]
@@ -645,8 +647,9 @@ class ReleaseParityTests(unittest.TestCase):
                              baseline_deltas=[0] * m.SAMPLES_PER_SIDE,
                              candidate_deltas=candidate_deltas)
         pair = report["paired_latency"][0]
-        self.assertEqual(pair["round_deltas_ns"], [10, 10, 10, 10, 10, 10, 8, 8])
-        self.assertEqual(pair["balanced_delta_sums_ns"], [20, 20, 20, 16])
+        self.assertEqual(pair["round_deltas_ns"], [10] * 14 + [8] * 2)
+        self.assertEqual(pair["balanced_delta_sums_ns"],
+                         [20] * (m.ROUNDS // 2 - 1) + [16])
         self.save("linux", report)
         result = self.assert_rejected()
         self.assertIn("paired parity estimate", result.stderr)
@@ -655,13 +658,13 @@ class ReleaseParityTests(unittest.TestCase):
         """Equivalence needs the upper bound inside the margin, not a small mean.
 
         Replaces test_pooled_median_alone_does_not_gate: the old zero-null
-        significance form accepted this profile (mean 7.5ns with t = 1.0 below
+        significance form accepted this profile (mean 3.75ns with t = 1.0 below
         the cutoff) even though one balanced estimate is 30ns. The equivalence
-        bound (mean 7.5ns + t_critical * 7.5ns se = 61.387ns) exceeds the 2ns
+        bound (mean 3.75ns + t_critical * 3.75ns se = 18.550ns) exceeds the 2ns
         margin, so the gate must reject as inconclusive/not-demonstrated.
         """
         baseline_medians = [100] * m.ROUNDS
-        candidate_medians = [130, 70, 130, 70, 130, 70, 130, 130]
+        candidate_medians = [130, 70] * 7 + [130, 130]
         baseline_deltas = [0] * m.SAMPLES_PER_SIDE
         candidate_samples = [value for median in candidate_medians
                              for value in [median, median, median]]
@@ -671,11 +674,12 @@ class ReleaseParityTests(unittest.TestCase):
                              candidate_deltas=candidate_deltas)
         pair = report["paired_latency"][0]
         self.assertEqual(pair["candidate_minus_baseline_ns"], 30)
-        self.assertEqual(pair["balanced_delta_sums_ns"], [0, 0, 0, 60])
+        self.assertEqual(pair["balanced_delta_sums_ns"], [0] * 7 + [60])
         effect, upper, _ = m.equivalence_upper_bound_ns(
             pair["balanced_delta_sums_ns"],
-            json.loads(POLICY.read_text(encoding="utf-8"))["t_critical_df3"])
-        self.assertAlmostEqual(effect, 7.5)
+            json.loads(POLICY.read_text(encoding="utf-8"))["t_critical_df7"])
+        self.assertAlmostEqual(effect, 3.75)
+        self.assertAlmostEqual(upper, 3.75 + 3.94668386632081 * 3.75, places=3)
         self.assertGreater(upper, 2.0)
         self.save("linux", report)
         result = self.assert_rejected()
@@ -686,8 +690,10 @@ class ReleaseParityTests(unittest.TestCase):
 
     def test_accepts_curved_drift_residual_below_the_effect_floor(self):
         """This particular curved profile leaves only a 5ns residual below the floor."""
-        baseline_medians = [1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000]
-        candidate_medians = [1498, 1512, 3478, 3532, 5458, 5552, 7438, 7572]
+        baseline_medians = [1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000,
+                            9000, 10000, 11000, 12000, 13000, 14000, 15000, 16000]
+        candidate_medians = [1498, 1512, 3478, 3532, 5458, 5552, 7438, 7572,
+                             9418, 9592, 11398, 11612, 13378, 13632, 15358, 15652]
         baseline_deltas = deltas_for_round_medians(baseline_medians, 1000)
         candidate_deltas = deltas_for_round_medians(candidate_medians, 1000)
         report = make_report("linux", baseline_median=1000, candidate_median=1000,
@@ -695,8 +701,9 @@ class ReleaseParityTests(unittest.TestCase):
                              candidate_deltas=candidate_deltas)
         pair = report["paired_latency"][0]
         self.assertEqual(pair["round_deltas_ns"],
-                         [498, -488, 478, -468, 458, -448, 438, -428])
-        self.assertEqual(pair["balanced_delta_sums_ns"], [10, 10, 10, 10])
+                         [498, -488, 478, -468, 458, -448, 438, -428,
+                          418, -408, 398, -388, 378, -368, 358, -348])
+        self.assertEqual(pair["balanced_delta_sums_ns"], [10] * (m.ROUNDS // 2))
         self.save("linux", report)
         result = self.gate()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -705,8 +712,10 @@ class ReleaseParityTests(unittest.TestCase):
         """Curved shared drift can exceed the margin with no assigned treatment effect."""
         # B/C,C/B rounds from a monotone shared timing profile. Opposite order
         # leaves the same curvature residual in every pair: (400-50)/2 = 175ns.
-        baseline_medians = [1000, 1550, 1600, 2150, 2200, 2750, 2800, 3350]
-        candidate_medians = [1400, 1500, 2000, 2100, 2600, 2700, 3200, 3300]
+        baseline_medians = [1000, 1550, 1600, 2150, 2200, 2750, 2800, 3350,
+                            3400, 3950, 4000, 4550, 4600, 5150, 5200, 5750]
+        candidate_medians = [1400, 1500, 2000, 2100, 2600, 2700, 3200, 3300,
+                             3800, 3900, 4400, 4500, 5000, 5100, 5600, 5700]
         baseline_deltas = deltas_for_round_medians(baseline_medians, 1000)
         candidate_deltas = deltas_for_round_medians(candidate_medians, 1000)
         report = make_report("linux", baseline_median=1000, candidate_median=1000,
@@ -714,17 +723,17 @@ class ReleaseParityTests(unittest.TestCase):
                              candidate_deltas=candidate_deltas)
         pair = report["paired_latency"][0]
         self.assertEqual(pair["round_deltas_ns"],
-                         [400, -50, 400, -50, 400, -50, 400, -50])
-        self.assertEqual(pair["balanced_delta_sums_ns"], [350, 350, 350, 350])
-        # Pooled baseline median of this drifting profile is 2150ns, so the
-        # absolute margin is 0.02 * 2150 = 43ns; the zero-variance bound (175ns)
+                         [400, -50] * (m.ROUNDS // 2))
+        self.assertEqual(pair["balanced_delta_sums_ns"], [350] * (m.ROUNDS // 2))
+        # Pooled baseline median of this drifting profile is 3350ns, so the
+        # absolute margin is 0.02 * 3350 = 67ns; the zero-variance bound (175ns)
         # exceeds it.
         self.save("linux", report)
         result = self.assert_rejected()
         self.assertIn("paired parity estimate", result.stderr)
         self.assertIn("effect 175.000ns", result.stderr)
         self.assertIn("upper bound 175.000ns", result.stderr)
-        self.assertIn("margin 43.000ns", result.stderr)
+        self.assertIn("margin 67.000ns", result.stderr)
 
     def test_accepts_sub_two_percent_zero_variance_shift(self):
         """Uniform 100->101ns (1ns, 1%) has zero variance and passes inside the margin."""
@@ -733,7 +742,7 @@ class ReleaseParityTests(unittest.TestCase):
                              candidate_deltas=[0] * m.SAMPLES_PER_SIDE)
         pair = report["paired_latency"][0]
         self.assertEqual(pair["round_deltas_ns"], [1] * m.ROUNDS)
-        self.assertEqual(pair["balanced_delta_sums_ns"], [2] * 4)
+        self.assertEqual(pair["balanced_delta_sums_ns"], [2] * (m.ROUNDS // 2))
         self.save("linux", report)
         result = self.gate()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -745,22 +754,22 @@ class ReleaseParityTests(unittest.TestCase):
                              candidate_deltas=[0] * m.SAMPLES_PER_SIDE)
         pair = report["paired_latency"][0]
         self.assertEqual(pair["round_deltas_ns"], [10] * m.ROUNDS)
-        self.assertEqual(pair["balanced_delta_sums_ns"], [20] * 4)
+        self.assertEqual(pair["balanced_delta_sums_ns"], [20] * (m.ROUNDS // 2))
         self.save("linux", report)
         result = self.assert_rejected()
         self.assertIn("paired parity estimate", result.stderr)
 
     def test_rejects_auditor_fixture_every_round_above_margin(self):
-        """Auditor seq987: baseline 100ns every round; candidate 103ns x6, 130ns x2.
+        """Auditor seq987: baseline 100ns every round; candidate 103ns x15, 157ns x1.
 
-        Every paired round exceeds the 2% margin (deltas 3ns x6, 30ns x2) and
-        the balanced mean is +9.75ns, yet the old zero-null t form accepted it
-        (t = 1.444 < 7.185 because variance lowered t). The equivalence upper
-        bound (9.75ns + t_critical * 6.75ns se = 58.248ns) exceeds the 2ns
+        Every paired round exceeds the 2% margin (deltas 3ns x15, 57ns x1) and
+        the balanced mean is +6.375ns, yet the old zero-null t form accepted it
+        (t = 1.889 < 3.947 because variance lowered t). The equivalence upper
+        bound (6.375ns + t_critical * 3.375ns se = 19.695ns) exceeds the 2ns
         margin, so the CLI gate must reject via the real report validation path.
         """
         baseline_medians = [100] * m.ROUNDS
-        candidate_medians = [103] * 6 + [130] * 2
+        candidate_medians = [103] * 15 + [157]
         baseline_deltas = [0] * m.SAMPLES_PER_SIDE
         candidate_samples = [value for median in candidate_medians
                              for value in [median, median, median]]
@@ -769,13 +778,13 @@ class ReleaseParityTests(unittest.TestCase):
                              baseline_deltas=baseline_deltas,
                              candidate_deltas=candidate_deltas)
         pair = report["paired_latency"][0]
-        self.assertEqual(pair["round_deltas_ns"], [3] * 6 + [30] * 2)
-        self.assertEqual(pair["balanced_delta_sums_ns"], [6, 6, 6, 60])
+        self.assertEqual(pair["round_deltas_ns"], [3] * 15 + [57])
+        self.assertEqual(pair["balanced_delta_sums_ns"], [6] * 7 + [60])
         effect, upper, _ = m.equivalence_upper_bound_ns(
             pair["balanced_delta_sums_ns"],
-            json.loads(POLICY.read_text(encoding="utf-8"))["t_critical_df3"])
-        self.assertAlmostEqual(effect, 9.75)
-        self.assertAlmostEqual(upper, 9.75 + 7.184868893978111 * 6.75, places=3)
+            json.loads(POLICY.read_text(encoding="utf-8"))["t_critical_df7"])
+        self.assertAlmostEqual(effect, 6.375)
+        self.assertAlmostEqual(upper, 6.375 + 3.94668386632081 * 3.375, places=3)
         self.save("linux", report)
         result = self.assert_rejected()
         self.assertIn("paired parity estimate", result.stderr)
@@ -789,10 +798,10 @@ class ReleaseParityTests(unittest.TestCase):
                              candidate_deltas=[0] * m.SAMPLES_PER_SIDE)
         pair = report["paired_latency"][0]
         self.assertEqual(pair["round_deltas_ns"], [0] * m.ROUNDS)
-        self.assertEqual(pair["balanced_delta_sums_ns"], [0] * 4)
+        self.assertEqual(pair["balanced_delta_sums_ns"], [0] * (m.ROUNDS // 2))
         effect, upper, _ = m.equivalence_upper_bound_ns(
             pair["balanced_delta_sums_ns"],
-            json.loads(POLICY.read_text(encoding="utf-8"))["t_critical_df3"])
+            json.loads(POLICY.read_text(encoding="utf-8"))["t_critical_df7"])
         self.assertAlmostEqual(effect, 0.0)
         self.assertAlmostEqual(upper, 0.0)
         self.save("linux", report)
@@ -802,13 +811,13 @@ class ReleaseParityTests(unittest.TestCase):
     def test_rejects_inconclusive_high_variance_near_margin(self):
         """A near-margin mean with a wide bound is inconclusive and rejects.
 
-        Balanced sums [0, 0, 0, 8] give mean 1ns (inside the 2ns margin) but
-        sd 2ns, so the upper bound (1ns + t_critical * 1ns se = 8.185ns)
+        Balanced sums [0]*7 + [8] give mean 0.5ns (inside the 2ns margin) but
+        sd 1.414ns, so the upper bound (0.5ns + t_critical * 0.5ns se = 2.473ns)
         exceeds the margin. The old form passed this via the mean <= floor
         shortcut without consulting variance; equivalence must reject.
         """
         baseline_medians = [100] * m.ROUNDS
-        candidate_medians = [100] * 7 + [108]
+        candidate_medians = [100] * 15 + [108]
         baseline_deltas = [0] * m.SAMPLES_PER_SIDE
         candidate_samples = [value for median in candidate_medians
                              for value in [median, median, median]]
@@ -817,13 +826,13 @@ class ReleaseParityTests(unittest.TestCase):
                              baseline_deltas=baseline_deltas,
                              candidate_deltas=candidate_deltas)
         pair = report["paired_latency"][0]
-        self.assertEqual(pair["round_deltas_ns"], [0] * 7 + [8])
-        self.assertEqual(pair["balanced_delta_sums_ns"], [0, 0, 0, 8])
+        self.assertEqual(pair["round_deltas_ns"], [0] * 15 + [8])
+        self.assertEqual(pair["balanced_delta_sums_ns"], [0] * 7 + [8])
         effect, upper, _ = m.equivalence_upper_bound_ns(
             pair["balanced_delta_sums_ns"],
-            json.loads(POLICY.read_text(encoding="utf-8"))["t_critical_df3"])
-        self.assertAlmostEqual(effect, 1.0)
-        self.assertAlmostEqual(upper, 1.0 + 7.184868893978111 * 1.0, places=3)
+            json.loads(POLICY.read_text(encoding="utf-8"))["t_critical_df7"])
+        self.assertAlmostEqual(effect, 0.5)
+        self.assertAlmostEqual(upper, 0.5 + 3.94668386632081 * 0.5, places=3)
         self.save("linux", report)
         result = self.assert_rejected()
         self.assertIn("paired parity estimate", result.stderr)
@@ -846,11 +855,11 @@ class ReleaseParityTests(unittest.TestCase):
         path.write_text(json.dumps(changed), encoding="utf-8")
         self.assert_rejected(policy=path)
 
-    def test_samples_help_text_says_24(self):
-        """The paired budget is 24 samples per side, not 21."""
+    def test_samples_help_text_says_48(self):
+        """The paired budget is 48 samples per side, not 21."""
         source = (ROOT / "scripts" / "parity_source_compare.py").read_text(
             encoding="utf-8")
-        self.assertIn("fixed at 24 by the paired budget", source)
+        self.assertIn("fixed at 48 by the paired budget", source)
         self.assertNotIn("fixed at 21 by the paired budget", source)
 
 
@@ -1096,20 +1105,25 @@ class ReleaseParityTests(unittest.TestCase):
         result = self.assert_rejected()
         self.assertIn("identity mismatch", result.stderr)
 
-    def test_t_critical_value_matches_exact_df3_tail(self):
-        critical = m.t_critical_df3(0.05, 18)
-        self.assertAlmostEqual(critical, 7.184868893978111, places=9)
-        self.assertLessEqual(m.student_t_survival_df3(critical), 0.05 / 18)
-        self.assertGreater(m.student_t_survival_df3(critical - 1e-6), 0.05 / 18)
-        # Closed form: S(t) = 1/2 - (atan(t/sqrt(3)) + t*sqrt(3)/(t*t+3))/pi.
-        import math
-        expected = 0.5 - (math.atan(critical / math.sqrt(3.0))
-                          + critical * math.sqrt(3.0) / (critical * critical + 3.0)) / math.pi
-        self.assertAlmostEqual(m.student_t_survival_df3(critical), expected, places=12)
+    def test_t_critical_value_matches_exact_tails(self):
+        critical3 = m.t_critical(0.05, 18, 3)
+        self.assertAlmostEqual(critical3, 7.184868893978111, places=9)
+        self.assertLessEqual(m.student_t_survival(critical3, 3), 0.05 / 18)
+        self.assertGreater(m.student_t_survival(critical3 - 1e-6, 3), 0.05 / 18)
+        critical7 = m.t_critical(0.05, 18, 7)
+        self.assertAlmostEqual(critical7, 3.94668386632081, places=9)
+        self.assertLessEqual(m.student_t_survival(critical7, 7), 0.05 / 18)
+        self.assertGreater(m.student_t_survival(critical7 - 1e-6, 7), 0.05 / 18)
+        # Incomplete-beta tail cross-check: t_{0.95,7} is 1.8946 within 1e-3.
+        self.assertAlmostEqual(m.student_t_survival(1.8946, 7), 0.05, places=3)
         with self.assertRaises(ValueError):
-            m.student_t_survival_df3(-1.0)
+            m.student_t_survival(-1.0, 7)
         with self.assertRaises(ValueError):
-            m.t_critical_df3(0.05, 0)
+            m.student_t_survival(1.0, 0)
+        with self.assertRaises(ValueError):
+            m.t_critical(0.05, 0, 7)
+        with self.assertRaises(ValueError):
+            m.t_critical(0.05, 18, 0)
 
     def test_rejects_wrong_round_count_missing_samples_and_tampered_statistics(self):
         original = copy.deepcopy(self.reports["linux"])
@@ -1206,7 +1220,7 @@ class ReleaseParityTests(unittest.TestCase):
         raw = json.loads(POLICY.read_text(encoding="utf-8"))
         for field, value in (("rounds", 2), ("alpha", 0.1),
                              ("significance_family_size", 14),
-                             ("t_critical_df3", 5.0),
+                             ("t_critical_df7", 5.0),
                              ("policy_rationale", ""),
                              ("required_features",
                               {"video": False, "pdf": True, "raw_full": True}),
