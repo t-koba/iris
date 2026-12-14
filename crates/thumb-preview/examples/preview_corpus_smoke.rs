@@ -38,25 +38,29 @@ fn check(
     result: Option<ThumbnailResult>,
     start: Instant,
     require_nonuniform_pixels: bool,
-) -> ThumbnailResult {
-    let thumb = result.unwrap_or_else(|| panic!("{name}: preview extraction failed"));
-    assert_eq!(thumb.format, ImageFormat::Jpeg, "{name}: output format");
+) -> Result<ThumbnailResult, Box<dyn Error>> {
+    let thumb = result.ok_or_else(|| format!("{name}: preview extraction failed"))?;
+    if thumb.format != ImageFormat::Jpeg {
+        return Err(format!("{name}: output format is not JPEG").into());
+    }
     let decoded = image::load_from_memory_with_format(&thumb.data, image::ImageFormat::Jpeg)
-        .unwrap_or_else(|err| panic!("{name}: invalid JPEG: {err}"));
-    assert_eq!(
-        (decoded.width(), decoded.height()),
-        (thumb.width, thumb.height)
-    );
-    assert!(thumb.width > 0 && thumb.height > 0, "{name}: empty output");
-    assert!(thumb.width <= MAX_DIMENSION && thumb.height <= MAX_DIMENSION);
+        .map_err(|err| format!("{name}: invalid JPEG: {err}"))?;
+    if (decoded.width(), decoded.height()) != (thumb.width, thumb.height) {
+        return Err(format!("{name}: decoded dimensions do not match header").into());
+    }
+    if thumb.width == 0 || thumb.height == 0 {
+        return Err(format!("{name}: empty output").into());
+    }
+    if thumb.width > MAX_DIMENSION || thumb.height > MAX_DIMENSION {
+        return Err(format!("{name}: output exceeds blur bound").into());
+    }
     // Reject blank output as well as header-only or dimension-only successes.
     if require_nonuniform_pixels {
         let pixels = decoded.to_rgb8();
         let first = pixels.get_pixel(0, 0);
-        assert!(
-            pixels.pixels().any(|pixel| pixel != first),
-            "{name}: blank output"
-        );
+        if !pixels.pixels().any(|pixel| pixel != first) {
+            return Err(format!("{name}: blank output").into());
+        }
     }
     println!(
         "{name}: {}x{}, {} bytes, {:?}, single-run correctness diagnostic {:?}",
@@ -66,7 +70,7 @@ fn check(
         thumb.source,
         start.elapsed()
     );
-    thumb
+    Ok(thumb)
 }
 
 fn compiled_build_settings() -> Result<(&'static str, Option<&'static str>), Box<dyn Error>> {
@@ -239,8 +243,11 @@ fn percentile(sorted: &[u64], percent: usize) -> u64 {
 }
 
 /// Return (min, median, p90, MAD, max) without reordering the caller's samples.
-fn sample_statistics(samples: &[u64]) -> (u64, u64, u64, u64, u64) {
-    assert!(!samples.is_empty(), "latency samples must not be empty");
+type SampleStats = (u64, u64, u64, u64, u64);
+fn sample_statistics(samples: &[u64]) -> Result<SampleStats, Box<dyn Error>> {
+    if samples.is_empty() {
+        return Err("latency samples must not be empty".into());
+    }
     let sorted = {
         let mut sorted = samples.to_vec();
         sorted.sort_unstable();
@@ -252,13 +259,13 @@ fn sample_statistics(samples: &[u64]) -> (u64, u64, u64, u64, u64) {
         .map(|sample| sample.abs_diff(median))
         .collect();
     deviations.sort_unstable();
-    (
+    Ok((
         sorted[0],
         median,
         percentile(&sorted, 90),
         percentile(&deviations, 50),
         sorted[sorted.len() - 1],
-    )
+    ))
 }
 
 struct MeasurementSpec<'a> {
@@ -282,32 +289,38 @@ where
 {
     let expected_dimensions = (spec.output.width, spec.output.height);
     for _ in 0..config.warmups {
-        let thumb = extract().ok_or("preview failed during latency warmup")?;
+        let thumb = extract().ok_or(format!(
+            "{}: preview failed during latency warmup",
+            spec.filename
+        ))?;
         validate_timed_output(
             spec.filename,
             &thumb,
             expected_dimensions,
             spec.expected_pixels,
-        );
+        )?;
         std::hint::black_box(thumb);
     }
 
     let mut samples = Vec::with_capacity(config.samples);
     for _ in 0..config.samples {
         let start = Instant::now();
-        let thumb = extract().ok_or("preview failed during latency measurement")?;
+        let thumb = extract().ok_or(format!(
+            "{}: preview failed during latency measurement",
+            spec.filename
+        ))?;
         let elapsed_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
         validate_timed_output(
             spec.filename,
             &thumb,
             expected_dimensions,
             spec.expected_pixels,
-        );
+        )?;
         std::hint::black_box(thumb);
         samples.push(elapsed_ns);
     }
 
-    let (min_ns, median_ns, p90_ns, mad_ns, max_ns) = sample_statistics(&samples);
+    let (min_ns, median_ns, p90_ns, mad_ns, max_ns) = sample_statistics(&samples)?;
     let mut report = serde_json::json!({
         "record": "iris.preview_latency.v1",
         "operation": spec.operation,
@@ -637,27 +650,25 @@ fn validate_timed_output(
     thumb: &ThumbnailResult,
     expected: (u32, u32),
     expected_pixels: Option<&image::RgbImage>,
-) {
-    assert_eq!(
-        thumb.format,
-        ImageFormat::Jpeg,
-        "{name}: timed output format"
-    );
-    assert_eq!(
-        (thumb.width, thumb.height),
-        expected,
-        "{name}: timed output dimensions changed"
-    );
-    assert!(!thumb.data.is_empty(), "{name}: timed output is empty");
+) -> Result<(), Box<dyn Error>> {
+    if thumb.format != ImageFormat::Jpeg {
+        return Err(format!("{name}: timed output format is not JPEG").into());
+    }
+    if (thumb.width, thumb.height) != expected {
+        return Err(format!("{name}: timed output dimensions changed").into());
+    }
+    if thumb.data.is_empty() {
+        return Err(format!("{name}: timed output is empty").into());
+    }
     if let Some(pixels) = expected_pixels {
         let decoded = image::load_from_memory_with_format(&thumb.data, image::ImageFormat::Jpeg)
-            .unwrap_or_else(|err| panic!("{name}: invalid repeated JPEG: {err}"))
+            .map_err(|err| format!("{name}: invalid repeated JPEG: {err}"))?
             .to_rgb8();
-        assert!(
-            &decoded == pixels,
-            "{name}: repeated rendered pixels changed"
-        );
+        if &decoded != pixels {
+            return Err(format!("{name}: repeated rendered pixels changed").into());
+        }
     }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -720,16 +731,21 @@ fn check_fixture(
 ) -> Result<ThumbnailResult, Box<dyn Error>> {
     match filename {
         JPEG => {
-            let info = encoded::probe_encoded_image_path(path).ok_or("missing JPEG dimensions")?;
-            assert_eq!((info.width, info.height), (4000, 3000));
+            let info = encoded::probe_encoded_image_path(path)
+                .ok_or_else(|| format!("{filename}: missing JPEG dimensions"))?;
+            if (info.width, info.height) != (4000, 3000) {
+                return Err(format!("{filename}: unexpected JPEG dimensions").into());
+            }
             let start = Instant::now();
             let thumb = check(
                 "high-res JPEG",
                 image_generic::extract_image_thumbnail(path, hint),
                 start,
                 true,
-            );
-            assert_eq!((thumb.width, thumb.height), (256, 192));
+            )?;
+            if (thumb.width, thumb.height) != (256, 192) {
+                return Err(format!("{filename}: unexpected JPEG thumbnail size").into());
+            }
             Ok(thumb)
         }
         SMALL => {
@@ -739,10 +755,16 @@ fn check_fixture(
                 image_generic::extract_image_thumbnail(path, hint),
                 start,
                 false,
-            );
-            assert_eq!((thumb.width, thumb.height), (200, 200));
-            assert_eq!(thumb.source, ThumbnailSource::OriginalEncoded);
-            assert_eq!(thumb.data, std::fs::read(path)?);
+            )?;
+            if (thumb.width, thumb.height) != (200, 200) {
+                return Err(format!("{filename}: unexpected passthrough size").into());
+            }
+            if thumb.source != ThumbnailSource::OriginalEncoded {
+                return Err(format!("{filename}: passthrough was re-encoded").into());
+            }
+            if thumb.data != std::fs::read(path)? {
+                return Err(format!("{filename}: passthrough bytes changed").into());
+            }
 
             Ok(thumb)
         }
@@ -753,8 +775,10 @@ fn check_fixture(
                 raw::extract_raw_thumbnail(path, MAX_DIMENSION, &CancellationToken::new()),
                 start,
                 true,
-            );
-            assert_eq!(thumb.source, ThumbnailSource::EmbeddedPreview);
+            )?;
+            if thumb.source != ThumbnailSource::EmbeddedPreview {
+                return Err(format!("{filename}: unexpected CR3 source").into());
+            }
             Ok(thumb)
         }
         H264 | HEVC => {
@@ -769,23 +793,29 @@ fn check_fixture(
                 video::extract_video_thumbnail(path, MAX_DIMENSION),
                 start,
                 false, // Black fade-in (H.264) or unknown first-frame uniformity (HEVC).
-            );
-            assert_eq!((thumb.width, thumb.height), (256, 144));
-            assert_eq!(thumb.source, ThumbnailSource::PartialDecode);
+            )?;
+            if (thumb.width, thumb.height) != (256, 144) {
+                return Err(format!("{label}: unexpected video thumbnail size").into());
+            }
+            if thumb.source != ThumbnailSource::PartialDecode {
+                return Err(format!("{label}: unexpected video source").into());
+            }
             Ok(thumb)
         }
         PDF => {
-            assert_eq!(pdf::pdf_page_count(path), Some(1));
+            if pdf::pdf_page_count(path) != Some(1) {
+                return Err(format!("{filename}: pdf page count is not 1").into());
+            }
             let start = Instant::now();
             let thumb = check(
                 "PDF",
                 pdf::extract_pdf_thumbnail(path, MAX_DIMENSION),
                 start,
                 true,
-            );
+            )?;
             Ok(thumb)
         }
-        _ => unreachable!(),
+        _ => Err(format!("unknown fixture {filename}").into()),
     }
 }
 
@@ -826,7 +856,7 @@ fn measure(
             }
             Ok(report)
         }
-        _ => unreachable!(),
+        _ => Err(format!("unknown timed fixture {}", spec.filename).into()),
     }
 }
 
@@ -837,6 +867,7 @@ struct Corpus<'a> {
 }
 
 impl Corpus<'_> {
+    #[allow(clippy::needless_return)]
     fn report(
         &self,
         filename: &str,
@@ -851,7 +882,7 @@ impl Corpus<'_> {
             H264 => "video::extract_video_thumbnail",
             PDF => "pdf::extract_pdf_thumbnail",
             HEVC => "video::extract_hevc_thumbnail",
-            _ => unreachable!(),
+            _ => return Err(format!("unknown timed fixture {filename}").into()),
         };
         measure(
             &MeasurementSpec {
@@ -927,7 +958,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         .ok_or("expected corpus directory")?;
     let dir = Path::new(&dir);
     let config = latency_config()?;
-    assert!(video::supports_video_thumbnails());
+    if !video::supports_video_thumbnails() {
+        return Err("video thumbnails are not supported in this build".into());
+    }
     let corpus = Corpus {
         dir,
         config,
@@ -962,9 +995,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some(name) if TIMED.contains(&name) => return corpus.isolated(name),
         _ => return Err("unknown corpus mode".into()),
     };
-    assert!(pdf::supports_pdf_thumbnails());
+    if !pdf::supports_pdf_thumbnails() {
+        return Err("PDF thumbnails are not supported in this build".into());
+    }
     // CR3 alone is also supported by raw-core; check full RAW feature availability explicitly.
-    assert!(raw::supports_raw_extension("raf") && raw::supports_raw_extension("x3f"));
+    if !(raw::supports_raw_extension("raf") && raw::supports_raw_extension("x3f")) {
+        return Err("full RAW support is not available in this build".into());
+    }
     let filenames = [JPEG, SMALL, CR3, H264, PDF, HEVC];
     let pins = filenames
         .iter()
@@ -1086,7 +1123,7 @@ mod tests {
     #[test]
     fn sample_statistics_keep_chronological_order_for_paired_tests() {
         let chronological = [7_u64, 3, 5, 1, 9, 2, 4];
-        assert_eq!(sample_statistics(&chronological), (1, 4, 7, 2, 9));
+        assert_eq!(sample_statistics(&chronological).unwrap(), (1, 4, 7, 2, 9));
         assert_eq!(chronological, [7, 3, 5, 1, 9, 2, 4]);
     }
 
@@ -1127,20 +1164,24 @@ mod tests {
 
         // Same dimensions and valid JPEG bytes are insufficient: reject a pixel
         // change at each warmup/measured position, and reject invalid JPEG data.
+        // Failures return errors naming the fixture (no panic/abort), so the
+        // installed smoke reports which case failed instead of exiting silent.
         for bad_call in 1..=3 {
             for malformed in [false, true] {
                 let mut calls = 0;
-                assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let _ = latency_report(&spec, config, || {
-                        calls += 1;
-                        let mut thumb = thumbnail(if calls == bad_call { 255 } else { 0 });
-                        if malformed && calls == bad_call {
-                            thumb.data = vec![1, 2, 3];
-                        }
-                        Some(thumb)
-                    });
-                }))
-                .is_err());
+                let result = latency_report(&spec, config, || {
+                    calls += 1;
+                    let mut thumb = thumbnail(if calls == bad_call { 255 } else { 0 });
+                    if malformed && calls == bad_call {
+                        thumb.data = vec![1, 2, 3];
+                    }
+                    Some(thumb)
+                });
+                let err = result.expect_err("pixel change must fail the timing check");
+                assert!(
+                    err.to_string().contains("one-page.pdf"),
+                    "timing error must name the fixture: {err}"
+                );
             }
         }
     }

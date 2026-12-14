@@ -268,6 +268,29 @@ mod platform {
         dirs
     }
 
+    /// File candidates honoured when the provenance gate is set.
+    ///
+    /// Exe-relative directories plus the working directory cover an in-tree
+    /// helper, but the installed-preview helper runs outside the install tree
+    /// with `cwd` set to the corpus directory, so those directories never
+    /// contain the staged library. The required file itself is the only
+    /// additional allowed candidate; the canonical-match filter in `pdfium()`
+    /// still restricts binding to that file with no system fallback.
+    fn gated_library_candidates(
+        exe: Option<&Path>,
+        cwd: Option<PathBuf>,
+        required: &Path,
+    ) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = pdfium_dirs(exe, cwd)
+            .into_iter()
+            .map(|dir| Pdfium::pdfium_platform_library_name_at_path(&dir))
+            .collect();
+        if !files.iter().any(|candidate| candidate == required) {
+            files.push(required.to_path_buf());
+        }
+        files
+    }
+
     /// Opt-in gate naming the provenance-verified local library a candidate smoke must bind.
     const REQUIRED_LIBRARY_ENV: &str = "IRIS_PDFIUM_REQUIRE_LIBRARY";
 
@@ -312,7 +335,10 @@ mod platform {
                     .map(PathBuf::from);
 
                 let (bindings, local_path) = if let Some(required) = required.as_deref() {
-                    let bound = candidates
+                    let exe = exe.as_deref();
+                    let cwd = std::env::current_dir().ok();
+                    let bound = gated_library_candidates(exe, cwd, required)
+                        .into_iter()
                         .filter(|candidate| canonicalized_library_matches(candidate, required))
                         .find_map(|candidate| {
                             Pdfium::bind_to_library(&candidate)
@@ -442,7 +468,7 @@ mod platform {
 
     #[cfg(test)]
     mod tests {
-        use super::{canonicalized_library_matches, pdfium_dirs};
+        use super::{canonicalized_library_matches, gated_library_candidates, pdfium_dirs};
         use std::path::{Path, PathBuf};
 
         #[tokio::test]
@@ -566,6 +592,22 @@ mod platform {
         #[test]
         fn search_order_without_executable_or_working_directory_is_empty() {
             assert!(pdfium_dirs(None, None).is_empty());
+        }
+
+        #[test]
+        fn required_library_is_candidate_outside_executable_and_working_directory() {
+            // Installed-preview runs the helper outside the install tree with
+            // cwd set to the corpus directory: exe/cwd-derived files never
+            // equal the staged library, so the gate must still offer the
+            // required file itself (canonical matching still decides).
+            let required = PathBuf::from("/opt/iris/pdfium.dll");
+            let files = gated_library_candidates(
+                Some(Path::new("/tmp/tools/preview_corpus_smoke")),
+                Some(PathBuf::from("/tmp/corpus")),
+                &required,
+            );
+            assert!(files.iter().any(|candidate| candidate == &required));
+            assert!(!files.is_empty());
         }
 
         #[test]
