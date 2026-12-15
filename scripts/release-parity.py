@@ -206,6 +206,37 @@ def _balanced_bounds_ns(balanced, t_critical):
     return mean, mean - margin_of_error, mean + margin_of_error, deviation
 
 
+def _require_control_coverage(pairs, j2k, policy, label):
+    """Require a complete, policy-shaped measurement set for diagnostics.
+
+    Both control summaries must refuse partial or incompatible runs instead
+    of reporting calibrated-looking bounds over whichever rows are present:
+    the configured corpus operations exactly once, the J2K identity in its
+    own slot, and the configured number of order-balanced estimates
+    (``rounds // 2``) on every operation.
+    """
+    required = policy.get('required_operations')
+    require(type(required) is list and required
+            and all(type(name) is str and name for name in required),
+            f'invalid {label} required operations in policy')
+    rounds = policy.get('rounds')
+    require(type(rounds) is int and rounds % 2 == 0 and rounds // 2 >= 2,
+            f'invalid {label} rounds in policy')
+    expected = rounds // 2
+    operations = [pair.get('operation') for pair in pairs]
+    require(all(type(name) is str and name for name in operations)
+            and len(operations) == len(required)
+            and set(operations) == set(required),
+            f'invalid {label} operation set')
+    require(j2k.get('operation') == J2K_OPERATION,
+            f'invalid {label} J2K operation')
+    for pair in pairs + [j2k]:
+        balanced = pair.get('balanced_delta_sums_ns')
+        require(type(balanced) is list and len(balanced) == expected,
+                f'invalid {label} balanced estimate count for '
+                f'{pair.get("operation")}')
+
+
 def aa_control_summary(report, policy):
     """Diagnostic-only noise-floor summary for a same-build A/A control report.
 
@@ -229,6 +260,7 @@ def aa_control_summary(report, policy):
             'invalid A/A paired latency')
     j2k = report.get('paired_j2k')
     require(type(j2k) is dict, 'invalid A/A paired J2K')
+    _require_control_coverage(pairs, j2k, policy, 'A/A control')
     summary = []
     for pair in pairs + [j2k]:
         operation = pair.get('operation')
@@ -279,6 +311,7 @@ def positive_control_outcomes(report, policy):
             'invalid positive-control paired latency')
     j2k = report.get('paired_j2k')
     require(type(j2k) is dict, 'invalid positive-control paired J2K')
+    _require_control_coverage(pairs, j2k, policy, 'positive control')
     outcomes = []
     for pair in pairs + [j2k]:
         operation = pair.get('operation')

@@ -885,6 +885,28 @@ class ReleaseParityTests(unittest.TestCase):
             self.assertFalse(entry["within_margin"])
             self.assertGreater(entry["upper_bound_ns"], entry["margin_ns"])
 
+    def test_aa_summary_requires_complete_operation_set_and_count(self):
+        """Partial A/A runs fail closed instead of reporting calibration bounds."""
+        policy = json.loads(POLICY.read_text(encoding="utf-8"))
+        def aa_report():
+            report = make_report("linux", baseline_median=100000,
+                                 candidate_median=100000)
+            report["diagnostic_control"] = m.AA_CONTROL_MARKER
+            report["gate_eligible"] = False
+            return report
+        missing = aa_report()
+        missing["paired_latency"] = missing["paired_latency"][:-1]
+        with self.assertRaisesRegex(ValueError, "operation set"):
+            m.aa_control_summary(missing, policy)
+        short = aa_report()
+        short["paired_latency"][0]["balanced_delta_sums_ns"] = [0, 0]
+        with self.assertRaisesRegex(ValueError, "balanced estimate count"):
+            m.aa_control_summary(short, policy)
+        wrong_j2k = aa_report()
+        wrong_j2k["paired_j2k"]["operation"] = "image_generic::extract_image_thumbnail"
+        with self.assertRaisesRegex(ValueError, "J2K operation"):
+            m.aa_control_summary(wrong_j2k, policy)
+
     def test_rejects_positive_control_as_gate_evidence(self):
         """A positive-control report is diagnostic-only, never gate evidence."""
         report = make_report("linux", baseline_median=100000,
@@ -1004,6 +1026,37 @@ class ReleaseParityTests(unittest.TestCase):
             self.assertTrue(entry["detected"])
             self.assertEqual(entry["lower_bound_ns"], 3000.0)
             self.assertEqual(entry["margin_ns"], 2000.0)
+
+    def test_positive_outcomes_require_complete_operation_set_and_count(self):
+        """Partial/short positive controls fail closed; complete ones unchanged.
+
+        Deleting operations or shortening balanced estimates to two must not
+        exit as detected with the df=7 multiplier (auditor seq1044).
+        """
+        policy = json.loads(POLICY.read_text(encoding="utf-8"))
+        def detected_report():
+            return self._positive_report([6000] * 8, baseline_median=100000,
+                                         delta=3000)
+        missing = detected_report()
+        missing["paired_latency"] = missing["paired_latency"][:1]
+        with self.assertRaisesRegex(ValueError, "operation set"):
+            m.positive_control_outcomes(missing, policy)
+        duplicate = detected_report()
+        duplicate["paired_latency"][1]["operation"] = (
+            duplicate["paired_latency"][0]["operation"])
+        with self.assertRaisesRegex(ValueError, "operation set"):
+            m.positive_control_outcomes(duplicate, policy)
+        j2k_in_corpus = detected_report()
+        j2k_in_corpus["paired_latency"][0]["operation"] = m.J2K_OPERATION
+        with self.assertRaisesRegex(ValueError, "operation set"):
+            m.positive_control_outcomes(j2k_in_corpus, policy)
+        short = detected_report()
+        for pair in short["paired_latency"] + [short["paired_j2k"]]:
+            pair["balanced_delta_sums_ns"] = [12000, 12000]
+        with self.assertRaisesRegex(ValueError, "balanced estimate count"):
+            m.positive_control_outcomes(short, policy)
+        with self.assertRaisesRegex(ValueError, "balanced estimate count"):
+            m.positive_control_summary(short, policy)
 
     def test_release_policy_thresholds_unchanged(self):
         """Gate thresholds, margins and operation family stay pinned."""
