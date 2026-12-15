@@ -42,8 +42,8 @@ import argparse
 import copy
 from contextlib import ExitStack, contextmanager
 import hashlib
+import importlib.util
 import json
-import math
 import ntpath
 import os
 from pathlib import Path
@@ -117,13 +117,49 @@ AA_CONTROL_MARKER = "aa-same-build"
 HARNESS_OVERRIDE_MARKER = "harness-override"
 POSITIVE_CONTROL_MARKER = "aa-positive-control"
 POSITIVE_SLOWDOWN_NS = 3000000
-# Mirrors release-parity policy (scripts/release-parity.json): the positive
-# control's directional detection bound uses the same t multiplier and
-# relative margin as the equivalence gate. Detection requires the lower
-# bound (effect - t * sd / sqrt(n) over order-balanced estimates) to exceed
-# the margin, so high-variance noise alone cannot count as detection.
-POSITIVE_T_CRITICAL_DF7 = 3.94668386632081
-POSITIVE_MIN_RELATIVE_EFFECT = 0.02
+_RELEASE_PARITY_MODULE = None
+
+
+def release_parity_module():
+    """Load the sibling release-parity gate for the shared detection computation.
+
+    Cached after the first load; any load failure fails closed before a
+    positive report is written.
+    """
+    global _RELEASE_PARITY_MODULE
+    if _RELEASE_PARITY_MODULE is None:
+        try:
+            spec = importlib.util.spec_from_file_location(
+                'iris_release_parity',
+                Path(__file__).with_name('release-parity.py'))
+            require(spec is not None and spec.loader is not None,
+                    'positive-control shared computation unavailable')
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        except ValueError:
+            raise
+        except Exception as error:
+            require(False, 'positive-control shared computation '
+                           f'unavailable: {error}')
+        _RELEASE_PARITY_MODULE = module
+    return _RELEASE_PARITY_MODULE
+
+
+def positive_control_policy():
+    return release_parity_module().load_policy(
+        Path(__file__).with_name('release-parity.json'))
+
+
+def positive_detection_outcomes(body):
+    """Shared positive-control outcomes; raises only on malformed input."""
+    return release_parity_module().positive_control_outcomes(
+        body, positive_control_policy())
+
+
+def require_positive_detection(body):
+    """Fail closed unless detected; the decision is the shared summary's."""
+    release_parity_module().positive_control_summary(
+        body, positive_control_policy())
 SLOWDOWN_ENV = "IRIS_PAIRED_SLOWDOWN_NS"
 SAMPLER_MODE = "--paired-sampler"
 SAMPLER_READY = "SAMPLER_READY"
@@ -1642,46 +1678,10 @@ def pool_round_sections(rounds, side, name, operations, label):
     return section
 
 
-def verify_positive_detection(paired_corpus, paired_j2k, label):
-    """Fail closed unless the injected slowdown is detected on every operation.
-
-    Detection is positive evidence in the slowdown direction: the
-    directional lower bound over the order-balanced estimates must exceed
-    the margin (POSITIVE_MIN_RELATIVE_EFFECT times the baseline median).
-    A merely positive median or an upper bound crossing the margin can be
-    produced by noise alone and does not count as detection.
-    """
-    require(type(paired_corpus) is list and paired_corpus,
-            f'{label}: missing positive-control paired latency')
-    require(type(paired_j2k) is dict, f'{label}: missing positive-control J2K')
-    for pair in paired_corpus + [paired_j2k]:
-        operation = pair.get('operation')
-        delta = pair.get('candidate_minus_baseline_ns')
-        require(type(operation) is str and operation,
-                f'{label}: invalid positive-control operation')
-        require(type(delta) is int and delta > 0,
-                f'{label}: {operation} positive-control slowdown was not detected')
-        balanced = pair.get('balanced_delta_sums_ns')
-        baseline = pair.get('baseline_median_ns')
-        require(type(balanced) is list and len(balanced) >= 2
-                and all(type(value) is int for value in balanced),
-                f'{label}: invalid positive-control balanced sums for {operation}')
-        require(type(baseline) is int and baseline > 0,
-                f'{label}: invalid positive-control baseline median for {operation}')
-        estimates = [value / 2.0 for value in balanced]
-        count = len(estimates)
-        effect = sum(estimates) / count
-        if all(estimate == effect for estimate in estimates):
-            deviation = 0.0
-        else:
-            variance = (sum((estimate - effect) ** 2 for estimate in estimates)
-                        / (count - 1))
-            deviation = math.sqrt(variance)
-        lower = effect - POSITIVE_T_CRITICAL_DF7 * (deviation / math.sqrt(count))
-        margin = POSITIVE_MIN_RELATIVE_EFFECT * baseline
-        require(lower > margin,
-                f'{label}: {operation} positive-control slowdown was not detected: '
-                f'lower bound {lower:.3f}ns does not exceed margin {margin:.3f}ns')
+# Positive-control detection uses the shared computation in
+# scripts/release-parity.py (positive_control_outcomes) via
+# positive_detection_outcomes/require_positive_detection above; no local
+# bound computation is kept here.
 
 
 def collect_with_binaries(checkouts, binaries, shas, libraries, corpus, fixture,
@@ -1870,9 +1870,11 @@ def compare(args):
                 body = mark_aa_control(body, True)
             elif diagnostic == 'positive':
                 body = mark_positive_control(body, True)
-                verify_positive_detection(
-                    body['paired_latency'], body['paired_j2k'],
-                    'positive control')
+                outcomes = positive_detection_outcomes(body)
+                body['positive_detection'] = dict(
+                    detected=all(outcome.get('detected') is True
+                                 for outcome in outcomes),
+                    operations=outcomes)
             return body
 
         if args.linux_opt3_faults:
@@ -1913,6 +1915,7 @@ def compare(args):
             report = assemble(reports, diagnostic='positive')
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_text(report_bytes(report), encoding='utf-8')
+            require_positive_detection(report)
             return output
 
         if positive_output is not None:
@@ -1932,6 +1935,7 @@ def compare(args):
             positive_output.parent.mkdir(parents=True, exist_ok=True)
             positive_output.write_text(report_bytes(positive_report),
                                        encoding='utf-8')
+            require_positive_detection(positive_report)
             return output
         reports = build_sampler_report(
             checkouts, shas, libraries, corpus, fixture, toolchain, 0,

@@ -1217,6 +1217,12 @@ class AaControlTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             m.mark_positive_control([], True)
 
+    def _positive_body(self, pairs, j2k):
+        body = m.mark_positive_control(dict(limits='base limits.'), True)
+        body['paired_latency'] = pairs
+        body['paired_j2k'] = j2k
+        return body
+
     def test_positive_control_detection_requires_slowdown_on_every_operation(self):
         # Calibrated near the decision scale: effect 5000 ns vs 2000 ns margin
         # (2% of 100000) with zero dispersion detects.
@@ -1227,11 +1233,19 @@ class AaControlTests(unittest.TestCase):
                         candidate_minus_baseline_ns=5000,
                         baseline_median_ns=100000,
                         balanced_delta_sums_ns=[10000] * 8)
-        m.verify_positive_detection(good, good_j2k, 'positive')
+        good_body = self._positive_body(good, good_j2k)
+        outcomes = m.positive_detection_outcomes(good_body)
+        self.assertTrue(outcomes)
+        for outcome in outcomes:
+            self.assertIs(outcome['detected'], True)
+        m.require_positive_detection(good_body)
         bad = copy.deepcopy(good)
         bad[0]['candidate_minus_baseline_ns'] = 0
+        bad_body = self._positive_body(bad, good_j2k)
+        bad_outcomes = m.positive_detection_outcomes(bad_body)
+        self.assertIs(bad_outcomes[0]['detected'], False)
         with self.assertRaisesRegex(ValueError, 'not detected'):
-            m.verify_positive_detection(bad, good_j2k, 'positive')
+            m.require_positive_detection(bad_body)
 
     def test_positive_control_detection_rejects_high_variance_near_zero(self):
         """Effect +1 ns with ~53k SD must stay inconclusive, not detected.
@@ -1247,8 +1261,15 @@ class AaControlTests(unittest.TestCase):
         j2k = dict(operation=m.J2K_OPERATION, candidate_minus_baseline_ns=1,
                    baseline_median_ns=1000000,
                    balanced_delta_sums_ns=list(noisy))
+        body = self._positive_body(pairs, j2k)
+        outcomes = m.positive_detection_outcomes(body)
+        self.assertTrue(outcomes)
+        for outcome in outcomes:
+            self.assertIs(outcome['detected'], False)
+            self.assertLessEqual(outcome['lower_bound_ns'],
+                                 outcome['margin_ns'])
         with self.assertRaisesRegex(ValueError, 'not detected'):
-            m.verify_positive_detection(pairs, j2k, 'positive')
+            m.require_positive_detection(body)
 
     def test_positive_control_detection_near_margin_requires_precision(self):
         """Same near-margin effect with wide dispersion stays inconclusive."""
@@ -1259,15 +1280,60 @@ class AaControlTests(unittest.TestCase):
         j2k = dict(operation=m.J2K_OPERATION, candidate_minus_baseline_ns=5000,
                    baseline_median_ns=100000,
                    balanced_delta_sums_ns=[30000, -10000] * 4)
+        body = self._positive_body(pairs, j2k)
+        outcomes = m.positive_detection_outcomes(body)
+        self.assertTrue(outcomes)
+        for outcome in outcomes:
+            self.assertIs(outcome['detected'], False)
+            self.assertLessEqual(outcome['lower_bound_ns'],
+                                 outcome['margin_ns'])
         with self.assertRaisesRegex(ValueError, 'not detected'):
-            m.verify_positive_detection(pairs, j2k, 'positive')
+            m.require_positive_detection(body)
 
-    def test_positive_control_constants_match_release_policy(self):
-        policy = json.loads(
-            (ROOT / 'scripts' / 'release-parity.json').read_text(encoding='utf-8'))
-        self.assertEqual(m.POSITIVE_T_CRITICAL_DF7, policy['t_critical_df7'])
-        self.assertEqual(m.POSITIVE_MIN_RELATIVE_EFFECT,
-                         policy['min_relative_effect'])
+    def test_positive_control_uses_shared_release_parity_computation(self):
+        """Producer outcomes equal release-parity outcomes on the same input."""
+        release_spec = importlib.util.spec_from_file_location(
+            'iris_release_parity_check',
+            ROOT / 'scripts' / 'release-parity.py')
+        release = importlib.util.module_from_spec(release_spec)
+        release_spec.loader.exec_module(release)
+        policy = release.load_policy(ROOT / 'scripts' / 'release-parity.json')
+        pairs = [dict(operation=op, candidate_minus_baseline_ns=5000,
+                      baseline_median_ns=100000,
+                      balanced_delta_sums_ns=[10000] * 8) for op in m.CORPUS_INPUTS]
+        j2k = dict(operation=m.J2K_OPERATION,
+                   candidate_minus_baseline_ns=5000,
+                   baseline_median_ns=100000,
+                   balanced_delta_sums_ns=[10000] * 8)
+        body = self._positive_body(pairs, j2k)
+        self.assertEqual(m.positive_detection_outcomes(body),
+                         release.positive_control_outcomes(body, policy))
+
+    def test_inconclusive_positive_report_preserves_evidence(self):
+        """An inconclusive positive report keeps per-op outcomes and stays ineligible."""
+        pairs = [dict(operation=op, candidate_minus_baseline_ns=5000,
+                      baseline_median_ns=100000,
+                      balanced_delta_sums_ns=[30000, -10000] * 4)
+                 for op in m.CORPUS_INPUTS]
+        j2k = dict(operation=m.J2K_OPERATION, candidate_minus_baseline_ns=5000,
+                   baseline_median_ns=100000,
+                   balanced_delta_sums_ns=[30000, -10000] * 4)
+        body = self._positive_body(pairs, j2k)
+        outcomes = m.positive_detection_outcomes(body)
+        body['positive_detection'] = dict(
+            detected=all(outcome.get('detected') is True
+                         for outcome in outcomes),
+            operations=outcomes)
+        self.assertIs(body['gate_eligible'], False)
+        self.assertEqual(body['diagnostic_control'], 'aa-positive-control')
+        self.assertIn('positive_detection', body)
+        self.assertIs(body['positive_detection']['detected'], False)
+        self.assertEqual(len(body['positive_detection']['operations']),
+                         len(pairs) + 1)
+        for outcome in body['positive_detection']['operations']:
+            self.assertIs(outcome['detected'], False)
+        with self.assertRaisesRegex(ValueError, 'not detected'):
+            m.require_positive_detection(body)
 
 
 class SameOperationSamplerTests(unittest.TestCase):

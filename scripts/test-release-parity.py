@@ -974,6 +974,37 @@ class ReleaseParityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not detected"):
             m.positive_control_summary(report, policy)
 
+    def test_positive_control_outcomes_report_inconclusive_without_raising(self):
+        """Inconclusive measurement returns detected=False; summary still raises."""
+        policy = json.loads(POLICY.read_text(encoding="utf-8"))
+        report = self._positive_report([30000, -10000] * 4,
+                                       baseline_median=100000, delta=5000)
+        outcomes = m.positive_control_outcomes(report, policy)
+        self.assertTrue(outcomes)
+        for outcome in outcomes:
+            self.assertIs(outcome["detected"], False)
+            self.assertLessEqual(outcome["lower_bound_ns"],
+                                 outcome["margin_ns"])
+        with self.assertRaisesRegex(ValueError, "not detected"):
+            m.positive_control_summary(report, policy)
+
+    def test_positive_control_outcomes_match_summary_on_success(self):
+        """Detected outcomes agree with the summary fields on success."""
+        policy = json.loads(POLICY.read_text(encoding="utf-8"))
+        report = self._positive_report([6000] * 8, baseline_median=100000,
+                                       delta=3000)
+        outcomes = m.positive_control_outcomes(report, policy)
+        summary = m.positive_control_summary(report, policy)
+        self.assertEqual(len(outcomes), len(summary))
+        for outcome, entry in zip(outcomes, summary):
+            self.assertIs(outcome["detected"], True)
+            for key, value in entry.items():
+                self.assertEqual(outcome[key], value)
+        for entry in summary:
+            self.assertTrue(entry["detected"])
+            self.assertEqual(entry["lower_bound_ns"], 3000.0)
+            self.assertEqual(entry["margin_ns"], 2000.0)
+
     def test_release_policy_thresholds_unchanged(self):
         """Gate thresholds, margins and operation family stay pinned."""
         policy = json.loads(POLICY.read_text(encoding="utf-8"))

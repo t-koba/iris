@@ -249,17 +249,17 @@ def aa_control_summary(report, policy):
     return summary
 
 
-def positive_control_summary(report, policy):
-    """Diagnostic-only positive-control summary; verifies the injected slowdown.
+def positive_control_outcomes(report, policy):
+    """Shared positive-control detection computation; non-raising on measurement.
 
-    Requires the positive-control marker (never gate evidence) and recomputes
-    the gate's equivalence statistics with the unchanged policy thresholds.
-    Detection is positive evidence in the slowdown direction: every paired
-    operation's directional lower bound (effect minus t times its standard
-    error) must exceed the policy margin. An upper bound above the margin
-    alone proves nothing, since high variance can produce it from noise, so
-    a near-zero effect with wide dispersion stays inconclusive and this
-    raises fail-closed. Malformed input also fails closed.
+    Applies the same validation as the summary (report shape, positive-control
+    marker, gate ineligibility, policy thresholds, paired latency/J2K shape and
+    per-operation fields) and recomputes the gate's equivalence statistics with
+    the unchanged policy thresholds. A non-positive pooled median delta or a
+    directional lower bound at or below the policy margin yields
+    ``detected=False`` for that operation instead of raising; malformed input
+    still fails closed. A non-int delta type stays a validation failure, as
+    before.
     """
     require(type(report) is dict, 'invalid positive-control report')
     require(report.get('diagnostic_control') == POSITIVE_CONTROL_MARKER,
@@ -279,7 +279,7 @@ def positive_control_summary(report, policy):
             'invalid positive-control paired latency')
     j2k = report.get('paired_j2k')
     require(type(j2k) is dict, 'invalid positive-control paired J2K')
-    summary = []
+    outcomes = []
     for pair in pairs + [j2k]:
         operation = pair.get('operation')
         balanced = pair.get('balanced_delta_sums_ns')
@@ -292,21 +292,54 @@ def positive_control_summary(report, policy):
                 f'invalid positive-control balanced sums for {operation}')
         require(type(baseline) is int and baseline > 0,
                 f'invalid positive-control baseline median for {operation}')
-        require(type(delta) is int and delta > 0,
+        require(type(delta) is int,
                 f'positive control not detected for {operation}')
         effect, lower, upper, deviation = _balanced_bounds_ns(
             balanced, multiplier)
         margin = relative * baseline
-        require(lower > margin,
-                f'positive control not detected for {operation}: '
-                f'lower bound {lower:.3f}ns does not exceed margin {margin:.3f}ns')
-        summary.append(dict(operation=operation, baseline_median_ns=baseline,
-                            effect_ns=effect, sd_ns=deviation,
-                            lower_bound_ns=lower,
-                            upper_bound_ns=upper, margin_ns=margin,
-                            within_margin=upper <= margin,
-                            detected=lower > margin))
-    return summary
+        detected = delta > 0 and lower > margin
+        outcomes.append(dict(operation=operation, baseline_median_ns=baseline,
+                             effect_ns=effect, sd_ns=deviation,
+                             lower_bound_ns=lower,
+                             upper_bound_ns=upper, margin_ns=margin,
+                             within_margin=upper <= margin,
+                             detected=detected,
+                             candidate_minus_baseline_ns=delta))
+    return outcomes
+
+
+def positive_control_summary(report, policy):
+    """Diagnostic-only positive-control summary; verifies the injected slowdown.
+
+    Requires the positive-control marker (never gate evidence) and recomputes
+    the gate's equivalence statistics with the unchanged policy thresholds.
+    Detection is positive evidence in the slowdown direction: every paired
+    operation's directional lower bound (effect minus t times its standard
+    error) must exceed the policy margin. An upper bound above the margin
+    alone proves nothing, since high variance can produce it from noise, so
+    a near-zero effect with wide dispersion stays inconclusive and this
+    raises fail-closed. Malformed input also fails closed.
+    """
+    outcomes = positive_control_outcomes(report, policy)
+    for outcome in outcomes:
+        operation = outcome['operation']
+        delta = outcome['candidate_minus_baseline_ns']
+        if type(delta) is int and delta > 0:
+            message = (f'positive control not detected for {operation}: '
+                       f"lower bound {outcome['lower_bound_ns']:.3f}ns "
+                       f"does not exceed margin {outcome['margin_ns']:.3f}ns")
+        else:
+            message = f'positive control not detected for {operation}'
+        require(outcome['detected'] is True, message)
+    return [dict(operation=outcome['operation'],
+                 baseline_median_ns=outcome['baseline_median_ns'],
+                 effect_ns=outcome['effect_ns'], sd_ns=outcome['sd_ns'],
+                 lower_bound_ns=outcome['lower_bound_ns'],
+                 upper_bound_ns=outcome['upper_bound_ns'],
+                 margin_ns=outcome['margin_ns'],
+                 within_margin=outcome['within_margin'],
+                 detected=outcome['detected'])
+            for outcome in outcomes]
 
 
 def load_policy(path):
