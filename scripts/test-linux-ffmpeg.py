@@ -688,11 +688,15 @@ exit "${PDFIUM_TEST_GH_EXIT:-0}"
                 steps = contents.split("      - ")
                 packages = [step for step in steps if "run: ./scripts/package-linux-appdir.sh" in step]
                 self.assertEqual(len(packages), calls)
+                # Direct fetch-pdfium steps also fetch at runtime, so the retry
+                # policy must be step-local there too (never job/global level).
+                fetches = [step for step in steps
+                           if "./scripts/fetch-pdfium-runtime.sh" in step]
                 for name, default in (("IRIS_PDFIUM_FETCH_RETRIES", 3),
                                       ("IRIS_PDFIUM_FETCH_RETRY_DELAY_SECONDS", 2)):
                     setting = name + ": ${{ vars." + name + " || " + str(default) + " }}"
-                    self.assertEqual(contents.count(name + ":"), calls)
-                    for step in packages:
+                    self.assertEqual(contents.count(name + ":"), calls + len(fetches))
+                    for step in packages + fetches:
                         self.assertIn("        env:\n", step)
                         self.assertIn("          " + setting, step)
 

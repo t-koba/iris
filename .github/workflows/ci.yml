@@ -340,6 +340,8 @@ jobs:
         env:
           IRIS_PDFIUM_PROFILE: "8179"
           IRIS_VERIFY_PDFIUM_PROVENANCE: "1"
+          IRIS_PDFIUM_FETCH_RETRIES: ${{ vars.IRIS_PDFIUM_FETCH_RETRIES || 3 }}
+          IRIS_PDFIUM_FETCH_RETRY_DELAY_SECONDS: ${{ vars.IRIS_PDFIUM_FETCH_RETRY_DELAY_SECONDS || 2 }}
           GH_TOKEN: ${{ github.token }}
         run: |
           umask 077
@@ -1642,6 +1644,8 @@ jobs:
       - name: Stage pinned PDFium runtime for Linux parity smoke
         env:
           IRIS_VERIFY_PDFIUM_PROVENANCE: "0"
+          IRIS_PDFIUM_FETCH_RETRIES: ${{ vars.IRIS_PDFIUM_FETCH_RETRIES || 3 }}
+          IRIS_PDFIUM_FETCH_RETRY_DELAY_SECONDS: ${{ vars.IRIS_PDFIUM_FETCH_RETRY_DELAY_SECONDS || 2 }}
         run: |
           ./scripts/fetch-pdfium-runtime.sh "$RUNNER_TEMP/iris-pdfium-stage"
           sudo install -m 0755 "$RUNNER_TEMP/iris-pdfium-stage/usr/lib/iris/libpdfium.so" /usr/local/lib/libpdfium.so
