@@ -931,8 +931,8 @@ impl Corpus<'_> {
     }
 }
 
-fn sampler_slowdown_ns() -> Result<u64, Box<dyn Error>> {
-    match std::env::var_os(SLOWDOWN_ENV) {
+fn parse_sampler_slowdown_ns(value: Option<&std::ffi::OsStr>) -> Result<u64, Box<dyn Error>> {
+    match value {
         None => Ok(0),
         Some(value) => {
             let text = value.to_str().ok_or("invalid paired slowdown value")?;
@@ -944,6 +944,10 @@ fn sampler_slowdown_ns() -> Result<u64, Box<dyn Error>> {
                 .map_err(|_| -> Box<dyn Error> { "invalid paired slowdown value".into() })
         }
     }
+}
+
+fn sampler_slowdown_ns() -> Result<u64, Box<dyn Error>> {
+    parse_sampler_slowdown_ns(std::env::var_os(SLOWDOWN_ENV).as_deref())
 }
 
 fn sampler_j2k_thumb(
@@ -1415,25 +1419,27 @@ mod tests {
 
     #[test]
     fn sampler_slowdown_parses_bounded_nanos_and_rejects_malformed() {
-        // SAFETY: single-threaded test mutates process env for this helper only.
-        unsafe {
-            std::env::remove_var(SLOWDOWN_ENV);
-        }
-        assert_eq!(sampler_slowdown_ns().unwrap(), 0);
-        unsafe {
-            std::env::set_var(SLOWDOWN_ENV, "3000000");
-        }
-        assert_eq!(sampler_slowdown_ns().unwrap(), 3_000_000);
-        unsafe {
-            std::env::set_var(SLOWDOWN_ENV, "  ");
-        }
-        assert_eq!(sampler_slowdown_ns().unwrap(), 0);
-        unsafe {
-            std::env::set_var(SLOWDOWN_ENV, "not-a-number");
-        }
-        assert!(sampler_slowdown_ns().is_err());
-        unsafe {
-            std::env::remove_var(SLOWDOWN_ENV);
+        use std::ffi::OsStr;
+
+        assert_eq!(parse_sampler_slowdown_ns(None).unwrap(), 0);
+        assert_eq!(
+            parse_sampler_slowdown_ns(Some(OsStr::new("3000000"))).unwrap(),
+            3_000_000
+        );
+        assert_eq!(
+            parse_sampler_slowdown_ns(Some(OsStr::new("  3000000  "))).unwrap(),
+            3_000_000
+        );
+        assert_eq!(
+            parse_sampler_slowdown_ns(Some(OsStr::new("  "))).unwrap(),
+            0
+        );
+        assert!(parse_sampler_slowdown_ns(Some(OsStr::new("not-a-number"))).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+
+            assert!(parse_sampler_slowdown_ns(Some(OsStr::from_bytes(&[0xff]))).is_err());
         }
     }
 }
