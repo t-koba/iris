@@ -1616,6 +1616,34 @@ class HevcPhasesTests(unittest.TestCase):
         self.assertEqual(report['library_delta_ns'], 1000000)
         self.assertEqual(report['unattributed_ns'], 800000)
 
+    def test_hevc_phase_envs_strip_slowdown_from_baseline_only(self):
+        """Control must inject candidate-side only or it cancels in deltas."""
+        key = m.HEVC_PHASES_SLOWDOWN_ENV
+        envs = m.hevc_phase_envs({key: '3000000', 'OTHER': 'x'},
+                                 {key: '3000000', 'OTHER': 'y'})
+        self.assertNotIn(key, envs['baseline'])
+        self.assertEqual(envs['baseline']['OTHER'], 'x')
+        self.assertEqual(envs['candidate'][key], '3000000')
+        self.assertEqual(envs['candidate']['OTHER'], 'y')
+
+    def test_hevc_phases_slowdown_ns_parsing(self):
+        key = m.HEVC_PHASES_SLOWDOWN_ENV
+        self.assertEqual(m.hevc_phases_slowdown_ns({}), 0)
+        self.assertEqual(m.hevc_phases_slowdown_ns({key: '  '}), 0)
+        self.assertEqual(m.hevc_phases_slowdown_ns({key: '3000000'}), 3000000)
+        for bad in ('-1', '3.5', 'abc', '1e6'):
+            with self.assertRaisesRegex(ValueError, 'invalid hevc-phases slowdown'):
+                m.hevc_phases_slowdown_ns({key: bad})
+
+    def test_build_report_records_library_slowdown_control(self):
+        baseline = self.phases()
+        candidate = self.phases(library_ns=600 + 3000000)
+        report = m.build_hevc_phases_report('a' * 40, 'b' * 40, baseline, candidate,
+                                            library_slowdown_ns=3000000)
+        self.assertEqual(report['library_slowdown_ns'], 3000000)
+        self.assertEqual(report['unattributed_ns'], 3000000)
+        self.assertIn('candidate side only', report['limits'])
+
     def test_build_hevc_phases_report_rejects_dimension_mismatch(self):
         baseline = self.phases()
         candidate = self.phases(source_width=320)

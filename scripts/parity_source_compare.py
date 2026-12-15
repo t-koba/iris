@@ -80,6 +80,7 @@ HEVC_PHASES_MARKER = 'HEVC_PHASES '
 HEVC_PHASE_KEYS = ('open_ns', 'decode_ns', 'scale_ns', 'repack_ns', 'encode_ns',
                      'library_ns')
 HEVC_PHASES_SCHEMA = 'iris.hevc_phases.v1'
+HEVC_PHASES_SLOWDOWN_ENV = 'IRIS_HEVC_PHASES_SLOWDOWN_NS'
 CORPUS_INPUTS = {
     "image_generic::extract_image_thumbnail": "landscape.jpg",
     "raw::extract_raw_thumbnail": "canon-eos-r.cr3",
@@ -788,7 +789,41 @@ def parse_hevc_phases(text, label):
     return record
 
 
-def build_hevc_phases_report(baseline_sha, candidate_sha, baseline_phases, candidate_phases):
+def hevc_phases_slowdown_ns(environ=None):
+    """Candidate-side library-only slowdown control value in nanoseconds.
+
+    Mirrors the harness parser (blank/unset is zero, otherwise a decimal
+    u64); the producer validates fail-closed before building so a malformed
+    control cannot silently cancel or distort the residual.
+    """
+    raw = (os.environ if environ is None else environ).get(
+        HEVC_PHASES_SLOWDOWN_ENV)
+    if raw is None or not raw.strip():
+        return 0
+    text = raw.strip()
+    require(re.fullmatch(r'[0-9]+', text) is not None,
+            'invalid hevc-phases slowdown value')
+    value = int(text)
+    require(value <= 2 ** 64 - 1, 'invalid hevc-phases slowdown value')
+    return value
+
+
+def hevc_phase_envs(baseline_env, candidate_env):
+    """Side environments for hevc-phases: the control sleeps candidate-side only.
+
+    cargo_env copies the producer environment into both sides, which would
+    inject the library-interval sleep into baseline too; the two sleeps then
+    cancel in the candidate-minus-baseline subtraction and the residual
+    would show nothing. Strip the control from the baseline side so a set
+    value lands entirely in unattributed_ns end-to-end.
+    """
+    baseline_env = dict(baseline_env)
+    baseline_env.pop(HEVC_PHASES_SLOWDOWN_ENV, None)
+    return dict(baseline=baseline_env, candidate=dict(candidate_env))
+
+
+def build_hevc_phases_report(baseline_sha, candidate_sha, baseline_phases, candidate_phases,
+                             library_slowdown_ns=0):
     """Assemble the report-only HEVC phase-attribution diagnostic."""
     require(type(baseline_phases) is dict and type(candidate_phases) is dict,
             'hevc-phases: invalid phase records')
@@ -814,6 +849,7 @@ def build_hevc_phases_report(baseline_sha, candidate_sha, baseline_phases, candi
         phase_delta_sum_ns=phase_delta_sum_ns,
         library_delta_ns=library_delta_ns,
         unattributed_ns=unattributed_ns,
+        library_slowdown_ns=library_slowdown_ns,
         limits=('Report-only HEVC phase-attribution diagnostic; never release-gate evidence. '
                 'Sequential per-side loops (2 warmups + 30 measured), not paired interleaving. '
                 'Replica phases are shared harness code compiled into each side\'s helper '
@@ -822,7 +858,8 @@ def build_hevc_phases_report(baseline_sha, candidate_sha, baseline_phases, candi
                 'effects only. Work present only in the real product path (e.g. product '
                 'input setup) is captured by unattributed_ns (library delta minus replica '
                 'phase-delta sum), validated by the IRIS_HEVC_PHASES_SLOWDOWN_NS control '
-                'which sleeps only inside the library interval and must appear in '
+                'which the producer injects on the candidate side only and which '
+                'sleeps only inside the library interval, so it must appear in '
                 'unattributed_ns. Replica scale via the ffmpeg-next wrapper with null '
                 'filters and BILINEAR, equivalent to the product raw scaler.'),
     )
@@ -1711,20 +1748,25 @@ def compare(args):
                 'paired revisions pin different corpus manifests')
 
         if hevc_phases:
+            slowdown_ns = hevc_phases_slowdown_ns()
             checkouts = dict(baseline=baseline, candidate=candidate)
             shas = dict(baseline=args.baseline, candidate=args.candidate)
             binaries = {side: build_sampler_helper(checkout, toolchain,
                                                     f'{side} hevc-phases build')
                         for side, checkout in checkouts.items()}
+            envs = hevc_phase_envs(
+                cargo_env(shas['baseline'], args.warmups, args.samples,
+                          toolchain=toolchain),
+                cargo_env(shas['candidate'], args.warmups, args.samples,
+                          toolchain=toolchain))
             phases = {}
             for side in ('baseline', 'candidate'):
-                env = cargo_env(shas[side], args.warmups, args.samples,
-                                toolchain=toolchain)
                 text, _ = run([str(binaries[side]), str(corpus), 'hevc-phases'],
-                              checkouts[side], env, f'{side} hevc-phases')
+                              checkouts[side], envs[side], f'{side} hevc-phases')
                 phases[side] = parse_hevc_phases(text, f'{side} hevc-phases')
             report = build_hevc_phases_report(args.baseline, args.candidate,
-                                              phases['baseline'], phases['candidate'])
+                                              phases['baseline'], phases['candidate'],
+                                              library_slowdown_ns=slowdown_ns)
             report['cargo_profile_release_opt_level'] = os.environ.get(
                 'CARGO_PROFILE_RELEASE_OPT_LEVEL')
             output.parent.mkdir(parents=True, exist_ok=True)
