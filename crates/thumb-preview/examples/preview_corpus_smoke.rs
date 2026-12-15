@@ -1188,6 +1188,192 @@ fn run_paired_sampler(dir: &Path, j2k_path: &Path) -> Result<(), Box<dyn Error>>
     Ok(())
 }
 
+/// Median of post-warmup phase samples in nanoseconds.
+///
+/// Sorts in place; empty input yields 0. Odd lengths take the middle element,
+/// even lengths average the two middle values with truncating division.
+fn phase_median_ns(samples: &mut [u64]) -> u64 {
+    if samples.is_empty() {
+        return 0;
+    }
+    samples.sort_unstable();
+    let mid = samples.len() / 2;
+    if samples.len() % 2 == 1 {
+        samples[mid]
+    } else {
+        ((u128::from(samples[mid - 1]) + u128::from(samples[mid])) / 2) as u64
+    }
+}
+
+/// Local copy of the product fit logic for HEVC phase attribution.
+///
+/// Duplicated (not imported) because the product helper is private; keep in
+/// sync with `crates/thumb-preview/src/video.rs::fit_dimensions`.
+fn hevc_fit_dimensions(src_w: u32, src_h: u32, max_dim: u32) -> (u32, u32) {
+    if src_w == 0 || src_h == 0 {
+        return (max_dim, max_dim);
+    }
+    if src_w <= max_dim && src_h <= max_dim {
+        return (src_w, src_h);
+    }
+    let scale = (f64::from(max_dim) / f64::from(src_w)).min(f64::from(max_dim) / f64::from(src_h));
+    let dst_w = ((f64::from(src_w) * scale).round() as u32).max(1);
+    let dst_h = ((f64::from(src_h) * scale).round() as u32).max(1);
+    (dst_w, dst_h)
+}
+
+/// Report-only HEVC phase attribution for the Linux parity delta.
+///
+/// Sequential per-side loop (2 warmups + 30 measured); never gates evidence.
+/// Each phase mirrors the product `video::extract_video_thumbnail` path while
+/// the replica scale uses the safe `ffmpeg-next` wrapper (null filters,
+/// BILINEAR), equivalent to the product raw scaler.
+#[allow(clippy::too_many_lines)]
+fn run_hevc_phases(dir: &Path) -> Result<(), Box<dyn Error>> {
+    let path = dir.join(HEVC);
+    let _ = ffmpeg_next::init();
+    const WARMUPS: usize = 2;
+    const MEASURED: usize = 30;
+    let mut open_ns: Vec<u64> = Vec::with_capacity(MEASURED);
+    let mut decode_ns: Vec<u64> = Vec::with_capacity(MEASURED);
+    let mut scale_ns: Vec<u64> = Vec::with_capacity(MEASURED);
+    let mut repack_ns: Vec<u64> = Vec::with_capacity(MEASURED);
+    let mut encode_ns: Vec<u64> = Vec::with_capacity(MEASURED);
+    let mut library_ns: Vec<u64> = Vec::with_capacity(MEASURED);
+    let mut last_width = 0_u32;
+    let mut last_height = 0_u32;
+    let mut last_format = String::new();
+    let mut last_bytes = 0_usize;
+    for iteration in 0..(WARMUPS + MEASURED) {
+        let start = Instant::now();
+        let mut input = ffmpeg_next::format::input(&path)
+            .map_err(|err| format!("hevc-phases: open failed: {err}"))?;
+        let video_index = input
+            .streams()
+            .best(ffmpeg_next::media::Type::Video)
+            .ok_or("hevc-phases: no video stream")?
+            .index();
+        let params = input
+            .stream(video_index)
+            .ok_or("hevc-phases: missing video stream")?
+            .parameters();
+        let mut decoder = ffmpeg_next::codec::context::Context::from_parameters(params)
+            .map_err(|err| format!("hevc-phases: decoder context failed: {err}"))?
+            .decoder()
+            .video()
+            .map_err(|err| format!("hevc-phases: video decoder failed: {err}"))?;
+        let open_elapsed = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+
+        let start = Instant::now();
+        let mut frame = ffmpeg_next::frame::Video::empty();
+        let mut decoded = false;
+        for (stream, packet) in input.packets() {
+            if stream.index() != video_index {
+                continue;
+            }
+            decoder
+                .send_packet(&packet)
+                .map_err(|err| format!("hevc-phases: send_packet failed: {err}"))?;
+            if decoder.receive_frame(&mut frame).is_ok() {
+                decoded = true;
+                break;
+            }
+        }
+        if !decoded {
+            return Err("hevc-phases: no frame decoded".into());
+        }
+        let decode_elapsed = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let src_w = frame.width();
+        let src_h = frame.height();
+        let src_format = format!("{:?}", frame.format());
+
+        let start = Instant::now();
+        let (dst_w, dst_h) = hevc_fit_dimensions(src_w, src_h, MAX_DIMENSION);
+        let _fit_elapsed = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        std::hint::black_box((dst_w, dst_h));
+
+        let start = Instant::now();
+        let mut scaler = ffmpeg_next::software::scaling::context::Context::get(
+            frame.format(),
+            src_w,
+            src_h,
+            ffmpeg_next::format::Pixel::RGB24,
+            dst_w,
+            dst_h,
+            ffmpeg_next::software::scaling::flag::Flags::BILINEAR,
+        )
+        .map_err(|err| format!("hevc-phases: scaler init failed: {err}"))?;
+        let mut rgb =
+            ffmpeg_next::frame::Video::new(ffmpeg_next::format::Pixel::RGB24, dst_w, dst_h);
+        scaler
+            .run(&frame, &mut rgb)
+            .map_err(|err| format!("hevc-phases: scale failed: {err}"))?;
+        let scale_elapsed = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+
+        let start = Instant::now();
+        let stride = rgb.stride(0);
+        let actual_w = rgb.width() as usize;
+        let actual_h = rgb.height() as usize;
+        let row_bytes = actual_w * 3;
+        let plane = rgb.data(0);
+        let pixels = if stride == row_bytes {
+            plane[..row_bytes * actual_h].to_vec()
+        } else {
+            let mut buf = Vec::with_capacity(row_bytes * actual_h);
+            for y in 0..actual_h {
+                let offset = y * stride;
+                buf.extend_from_slice(&plane[offset..offset + row_bytes]);
+            }
+            buf
+        };
+        let img = image::RgbImage::from_raw(actual_w as u32, actual_h as u32, pixels)
+            .ok_or("hevc-phases: repack failed")?;
+        let repack_elapsed = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+
+        let start = Instant::now();
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut cursor, image::ImageFormat::Jpeg)
+            .map_err(|err| format!("hevc-phases: jpeg encode failed: {err}"))?;
+        let output_len = cursor.into_inner().len();
+        let encode_elapsed = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+
+        let start = Instant::now();
+        let thumb = video::extract_video_thumbnail(&path, MAX_DIMENSION)
+            .ok_or("hevc-phases: library extraction failed")?;
+        std::hint::black_box(&thumb);
+        let library_elapsed = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+
+        if iteration >= WARMUPS {
+            open_ns.push(open_elapsed);
+            decode_ns.push(decode_elapsed);
+            scale_ns.push(scale_elapsed);
+            repack_ns.push(repack_elapsed);
+            encode_ns.push(encode_elapsed);
+            library_ns.push(library_elapsed);
+            last_width = src_w;
+            last_height = src_h;
+            last_format = src_format;
+            last_bytes = output_len;
+        }
+    }
+    let report = serde_json::json!({
+        "iterations": MEASURED,
+        "open_ns": phase_median_ns(&mut open_ns),
+        "decode_ns": phase_median_ns(&mut decode_ns),
+        "scale_ns": phase_median_ns(&mut scale_ns),
+        "repack_ns": phase_median_ns(&mut repack_ns),
+        "encode_ns": phase_median_ns(&mut encode_ns),
+        "library_ns": phase_median_ns(&mut library_ns),
+        "source_width": last_width,
+        "source_height": last_height,
+        "source_format": last_format,
+        "output_bytes": last_bytes,
+    });
+    println!("HEVC_PHASES {report}");
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn child(dir: &Path, mode: &str) -> Result<(), Box<dyn Error>> {
     let status = Command::new(std::env::current_exe()?)
@@ -1205,6 +1391,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         .nth(1)
         .ok_or("expected corpus directory")?;
     let dir = Path::new(&dir);
+    if std::env::args_os()
+        .nth(2)
+        .as_ref()
+        .and_then(|mode| mode.to_str())
+        == Some("hevc-phases")
+    {
+        return run_hevc_phases(dir);
+    }
     let config = latency_config()?;
     if !video::supports_video_thumbnails() {
         return Err("video thumbnails are not supported in this build".into());
@@ -1465,6 +1659,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!((announced.width, announced.height), (2, 2));
+    }
+
+    #[test]
+    fn phase_median_ns_reports_middle_for_odd_samples() {
+        assert_eq!(phase_median_ns(&mut [30, 10, 20]), 20);
+    }
+
+    #[test]
+    fn phase_median_ns_averages_middle_two_for_even_samples() {
+        assert_eq!(phase_median_ns(&mut [40, 10, 30, 20]), 25);
+    }
+
+    #[test]
+    fn phase_median_ns_returns_zero_for_empty_samples() {
+        let mut empty: Vec<u64> = Vec::new();
+        assert_eq!(phase_median_ns(&mut empty), 0);
     }
 
     #[test]

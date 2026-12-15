@@ -1526,5 +1526,54 @@ class SameOperationSamplerTests(unittest.TestCase):
         self.assertIn('stale per-block', source)
 
 
+class HevcPhasesTests(unittest.TestCase):
+    """Report-only HEVC phase attribution: single record, delta math, dims gate."""
+
+    def phases(self, **changes):
+        record = dict(iterations=30, open_ns=100, decode_ns=200, scale_ns=300,
+                      repack_ns=400, encode_ns=500, library_ns=600,
+                      source_width=640, source_height=480,
+                      source_format='YUV420P', output_bytes=1234)
+        record.update(changes)
+        return record
+
+    def text(self, record):
+        return 'noise\nHEVC_PHASES ' + json.dumps(record) + '\n'
+
+    def test_parse_hevc_phases_accepts_single_record(self):
+        record = m.parse_hevc_phases(self.text(self.phases()), 'test')
+        self.assertEqual(record['open_ns'], 100)
+        self.assertEqual(record['source_format'], 'YUV420P')
+
+    def test_parse_hevc_phases_rejects_missing_record(self):
+        with self.assertRaisesRegex(ValueError, 'exactly one'):
+            m.parse_hevc_phases('no phases here\n', 'test')
+
+    def test_parse_hevc_phases_rejects_duplicate_record(self):
+        record = self.phases()
+        text = self.text(record) + self.text(record)
+        with self.assertRaisesRegex(ValueError, 'exactly one'):
+            m.parse_hevc_phases(text, 'test')
+
+    def test_build_hevc_phases_report_computes_candidate_minus_baseline(self):
+        baseline = self.phases(open_ns=100, library_ns=600)
+        candidate = self.phases(open_ns=150, library_ns=580)
+        report = m.build_hevc_phases_report('a' * 40, 'b' * 40, baseline, candidate)
+        self.assertEqual(report['schema'], 'iris.hevc_phases.v1')
+        self.assertIs(report['diagnostic_only'], True)
+        self.assertIs(report['gate_eligible'], False)
+        self.assertEqual(report['delta_ns']['open_ns'], 50)
+        self.assertEqual(report['delta_ns']['library_ns'], -20)
+        self.assertIn('never release-gate evidence', report['limits'])
+        self.assertIn('not paired interleaving', report['limits'])
+        self.assertIn('BILINEAR', report['limits'])
+
+    def test_build_hevc_phases_report_rejects_dimension_mismatch(self):
+        baseline = self.phases()
+        candidate = self.phases(source_width=320)
+        with self.assertRaisesRegex(ValueError, 'source_width mismatch'):
+            m.build_hevc_phases_report('a' * 40, 'b' * 40, baseline, candidate)
+
+
 if __name__ == '__main__':
     unittest.main()

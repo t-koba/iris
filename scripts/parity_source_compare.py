@@ -75,6 +75,10 @@ J2K_OPERATION = "image_generic::extract_image_thumbnail_from_bytes"
 HEVC_OPERATION = "video::extract_hevc_thumbnail"
 HEVC_CONTROLS = ('isolated_hevc', 'hevc_after_pins', 'hevc_after_jpeg', 'hevc_after_cr3',
                  'hevc_after_h264')
+HEVC_PHASES_MARKER = 'HEVC_PHASES '
+HEVC_PHASE_KEYS = ('open_ns', 'decode_ns', 'scale_ns', 'repack_ns', 'encode_ns',
+                     'library_ns')
+HEVC_PHASES_SCHEMA = 'iris.hevc_phases.v1'
 CORPUS_INPUTS = {
     "image_generic::extract_image_thumbnail": "landscape.jpg",
     "raw::extract_raw_thumbnail": "canon-eos-r.cr3",
@@ -747,6 +751,60 @@ def sampler_binary_path(checkout):
     name = ('preview_corpus_smoke.exe' if sys.platform == 'win32'
             else 'preview_corpus_smoke')
     return Path(checkout) / 'target' / 'release' / 'examples' / name
+
+
+def parse_hevc_phases(text, label):
+    """Parse the single report-only HEVC phase record from helper stdout."""
+    lines = [line for line in text.splitlines() if line.startswith(HEVC_PHASES_MARKER)]
+    require(len(lines) == 1, f'{label}: expected exactly one HEVC phases record')
+    try:
+        record = json.loads(lines[0][len(HEVC_PHASES_MARKER):])
+    except json.JSONDecodeError as error:
+        raise ValueError(f'{label}: invalid HEVC phases JSON') from error
+    require(type(record) is dict, f'{label}: invalid HEVC phases record')
+    for key in ('iterations',) + HEVC_PHASE_KEYS + ('source_width', 'source_height',
+                                                    'source_format', 'output_bytes'):
+        require(key in record, f'{label}: missing HEVC phases key {key}')
+    require(type(record['iterations']) is int and record['iterations'] == 30,
+            f'{label}: invalid HEVC phases iteration count')
+    for key in HEVC_PHASE_KEYS:
+        require(type(record[key]) is int and record[key] >= 0,
+                f'{label}: invalid HEVC phases timing for {key}')
+    require(type(record['source_width']) is int and record['source_width'] > 0
+            and type(record['source_height']) is int and record['source_height'] > 0,
+            f'{label}: invalid HEVC phases dimensions')
+    require(type(record['source_format']) is str and record['source_format'].strip(),
+            f'{label}: invalid HEVC phases pixel format')
+    require(type(record['output_bytes']) is int and record['output_bytes'] > 0,
+            f'{label}: invalid HEVC phases output size')
+    return record
+
+
+def build_hevc_phases_report(baseline_sha, candidate_sha, baseline_phases, candidate_phases):
+    """Assemble the report-only HEVC phase-attribution diagnostic."""
+    require(type(baseline_phases) is dict and type(candidate_phases) is dict,
+            'hevc-phases: invalid phase records')
+    for key in ('source_width', 'source_height', 'source_format', 'output_bytes'):
+        require(baseline_phases.get(key) == candidate_phases.get(key),
+                f'hevc-phases: {key} mismatch')
+    for key in ('iterations',) + HEVC_PHASE_KEYS:
+        require(type(baseline_phases.get(key)) is int
+                and type(candidate_phases.get(key)) is int,
+                f'hevc-phases: invalid phase timing for {key}')
+    delta = {key: candidate_phases[key] - baseline_phases[key] for key in HEVC_PHASE_KEYS}
+    return dict(
+        schema=HEVC_PHASES_SCHEMA,
+        diagnostic_only=True,
+        gate_eligible=False,
+        source_revision=dict(baseline=baseline_sha, candidate=candidate_sha),
+        baseline=dict(baseline_phases),
+        candidate=dict(candidate_phases),
+        delta_ns=delta,
+        limits=('Report-only HEVC phase-attribution diagnostic; never release-gate evidence. '
+                'Sequential per-side loops (2 warmups + 30 measured), not paired interleaving. '
+                'Replica scale via the ffmpeg-next wrapper with null filters and BILINEAR, '
+                'equivalent to the product raw scaler.'),
+    )
 
 
 def build_sampler_helper(checkout, toolchain, label):
@@ -1560,8 +1618,14 @@ def compare(args):
                 'HEVC fault probe requires the Linux opt-level 3 diagnostic')
     positive_output = getattr(args, 'positive_output', None)
     aa_positive = getattr(args, 'aa_positive_control', False)
+    hevc_phases = getattr(args, 'hevc_phases', False) is True
+    if hevc_phases:
+        require(not args.aa_control and not aa_positive and positive_output is None
+                and not args.linux_opt3_faults,
+                'hevc-phases does not run with A/A or fault-probe modes')
     if args.linux_opt3_faults:
-        require(not args.aa_control and not aa_positive and positive_output is None,
+        require(not args.aa_control and not aa_positive and positive_output is None
+                and not hevc_phases,
                 'fault probe does not run with A/A controls')
     repo, corpus, output = args.repo.resolve(), args.corpus.resolve(), args.output.resolve()
     if positive_output is not None:
@@ -1582,7 +1646,7 @@ def compare(args):
     if args.aa_control or aa_positive:
         require(args.baseline == args.candidate,
                 'A/A controls require baseline and candidate to be the same revision')
-        require(not args.linux_opt3_faults,
+        require(not args.linux_opt3_faults and not hevc_phases,
                 'A/A controls do not run with the fault probe')
     with tempfile.TemporaryDirectory(prefix='iris-parity-source-') as scratch, ExitStack() as stack:
         scratch = Path(scratch)
@@ -1596,6 +1660,27 @@ def compare(args):
         require(digest(baseline / 'tests/preview-corpus/fixtures.json')
                 == digest(candidate / 'tests/preview-corpus/fixtures.json'),
                 'paired revisions pin different corpus manifests')
+
+        if hevc_phases:
+            checkouts = dict(baseline=baseline, candidate=candidate)
+            shas = dict(baseline=args.baseline, candidate=args.candidate)
+            binaries = {side: build_sampler_helper(checkout, toolchain,
+                                                    f'{side} hevc-phases build')
+                        for side, checkout in checkouts.items()}
+            phases = {}
+            for side in ('baseline', 'candidate'):
+                env = cargo_env(shas[side], args.warmups, args.samples,
+                                toolchain=toolchain)
+                text, _ = run([str(binaries[side]), str(corpus), 'hevc-phases'],
+                              checkouts[side], env, f'{side} hevc-phases')
+                phases[side] = parse_hevc_phases(text, f'{side} hevc-phases')
+            report = build_hevc_phases_report(args.baseline, args.candidate,
+                                              phases['baseline'], phases['candidate'])
+            report['cargo_profile_release_opt_level'] = os.environ.get(
+                'CARGO_PROFILE_RELEASE_OPT_LEVEL')
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(report_bytes(report), encoding='utf-8')
+            return output
 
         fixture = scratch / FIXTURE
         run(cargo_example_command(GENERATOR, fixture), candidate,
@@ -1719,6 +1804,9 @@ def compare(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--linux-opt3-faults', action='store_true')
+    parser.add_argument('--hevc-phases', action='store_true',
+                        help='report-only HEVC phase-attribution diagnostic; '
+                             'sequential per-side loops, never gate evidence')
     parser.add_argument('--aa-control', action='store_true',
                         help='same-build noise-floor control: requires --baseline == --candidate; '
                              'labels the report diagnostic so it can never satisfy the release gate')
