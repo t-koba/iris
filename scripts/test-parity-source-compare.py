@@ -1152,7 +1152,7 @@ class AaControlTests(unittest.TestCase):
             corpus=Path(temporary) / 'corpus', output=Path(temporary) / 'out.json',
             baseline=baseline, candidate=candidate, warmups=m.WARMUPS_PER_BLOCK,
             samples=m.SAMPLES_PER_SIDE, pdfium_library=None, aa_control=aa_control,
-            aa_positive_control=aa_positive_control,
+            aa_positive_control=aa_positive_control, schedule_rounds=None,
             positive_output=positive_output)
 
     def test_aa_control_requires_identical_revisions(self):
@@ -1257,11 +1257,12 @@ class PositiveControlProducerTests(unittest.TestCase):
             return False
 
     def _args(self, temporary, aa_control, aa_positive_control,
-              positive_output=None):
+              positive_output=None, schedule_rounds=None):
         return argparse.Namespace(
             linux_opt3_faults=False, hevc_phases=False, harness_revision=None,
             aa_control=aa_control, aa_positive_control=aa_positive_control,
-            positive_output=positive_output, repo=Path(temporary) / 'repo',
+            positive_output=positive_output, schedule_rounds=schedule_rounds,
+            repo=Path(temporary) / 'repo',
             corpus=Path(temporary) / 'corpus',
             output=Path(temporary) / 'out.json', baseline='a' * 40,
             candidate='a' * 40, warmups=m.WARMUPS_PER_BLOCK,
@@ -1375,6 +1376,51 @@ class PositiveControlProducerTests(unittest.TestCase):
             json.loads(args.output.read_text(encoding='utf-8'))
             self._assert_inconclusive(
                 json.loads(positive_output.read_text(encoding='utf-8')))
+
+
+    def test_schedule_variant_rejected_without_plain_aa_control(self):
+        with tempfile.TemporaryDirectory(
+                prefix='iris-parity-schedule-mode-') as temporary:
+            (Path(temporary) / 'repo').mkdir()
+            (Path(temporary) / 'corpus').mkdir()
+            args = self._args(temporary, aa_control=False,
+                              aa_positive_control=False, schedule_rounds=32)
+            args.samples = 480
+            with self.assertRaisesRegex(ValueError, 'plain --aa-control'):
+                m.compare(args)
+            args = self._args(temporary, aa_control=True,
+                              aa_positive_control=False, schedule_rounds=31)
+            args.samples = 465
+            with self.assertRaisesRegex(ValueError, 'even integer'):
+                m.compare(args)
+            self.assertEqual(m.ROUNDS, 16)
+            self.assertEqual(m.SAMPLES_PER_SIDE, 240)
+
+    def test_schedule_variant_writes_32_round_aa_report_and_restores(self):
+        with tempfile.TemporaryDirectory(
+                prefix='iris-parity-schedule-32-') as temporary:
+            (Path(temporary) / 'repo').mkdir()
+            (Path(temporary) / 'corpus').mkdir()
+            args = self._args(temporary, aa_control=True,
+                              aa_positive_control=False, schedule_rounds=32)
+            args.samples = 480
+            self._enter(self._producer_stubs(temporary) + [
+                mock.patch.object(m, 'build_sampler_report',
+                                  return_value={'baseline': {}, 'candidate': {}}),
+            ])
+            m.compare(args)
+            body = json.loads(args.output.read_text(encoding='utf-8'))
+            self.assertIs(body['gate_eligible'], False)
+            self.assertEqual(len(body['measurement_rounds']), 32)
+            self.assertEqual(body['measurement_rounds'][0]['order'],
+                             ['baseline', 'candidate'])
+            self.assertEqual(body['measurement_rounds'][-1]['order'],
+                             ['candidate', 'baseline'])
+            self.assertIn('32 rounds x 15 matched pairs (480 samples',
+                          body['limits'])
+            self.assertEqual(m.ROUNDS, 16)
+            self.assertEqual(m.SAMPLES_PER_SIDE, 240)
+            self.assertEqual(len(m.ROUND_ORDER), 16)
 
 
 class SameOperationSamplerTests(unittest.TestCase):
@@ -1551,6 +1597,17 @@ class SameOperationSamplerTests(unittest.TestCase):
                     dict(baseline=None, candidate=None),
                     'corpus', 'fixture', None, 0, 'test')
         self.assertEqual(stopped, ['baseline sampler', 'candidate sampler'])
+
+    def test_collect_sampler_pairs_honors_schedule_variant_rounds(self):
+        baseline, candidate = self.FakeProcess(), self.FakeProcess()
+        with mock.patch.object(m, 'ROUNDS', 4), \
+                mock.patch.object(m, 'SAMPLES_PER_SIDE', 60), \
+                mock.patch.object(m, 'ROUND_ORDER',
+                                  m._alternating_round_order(4)):
+            pairs = m.collect_sampler_pairs(baseline, candidate, 'test')
+        for operation in m.SAMPLER_OPERATIONS:
+            self.assertEqual(len(pairs[operation]['baseline']), 60)
+            self.assertEqual(len(pairs[operation]['candidate']), 60)
 
     def test_sampler_operations_cover_all_timed_operations(self):
         self.assertEqual(set(m.SAMPLER_OPERATIONS),

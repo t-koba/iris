@@ -1246,6 +1246,16 @@ jobs:
         continue-on-error: true
         shell: bash
         run: python3 scripts/parity_source_compare.py --aa-control --repo . --baseline $GITHUB_SHA --candidate $GITHUB_SHA --corpus "$RUNNER_TEMP/iris-preview-corpus" --output audit/parity/aa-macos.json --positive-output audit/parity/aa-positive-macos.json
+      - name: Produce macOS A/A 32-round schedule variant (diagnostic only)
+        continue-on-error: true
+        shell: bash
+        run: python3 scripts/parity_source_compare.py --aa-control --schedule-rounds 32 --samples 480 --repo . --baseline $GITHUB_SHA --candidate $GITHUB_SHA --corpus "$RUNNER_TEMP/iris-preview-corpus" --output audit/parity/aa-macos-r32.json
+      - name: Summarize macOS A/A 32-round schedule variant (diagnostic only)
+        continue-on-error: true
+        shell: bash
+        run: |
+          echo "diagnostic: macOS A/A 32-round schedule-variant summary (never gate evidence)"
+          python3 -c "import importlib.util, json, pathlib; spec=importlib.util.spec_from_file_location('release_parity', 'scripts/release-parity.py'); m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m); report=json.loads(pathlib.Path('audit/parity/aa-macos-r32.json').read_text()); policy=m.load_policy(pathlib.Path('scripts/release-parity.json')); policy['rounds']=32; [print(f\"diagnostic-r32 {row['operation']}: effect_ns={row['effect_ns']:.3f} sd_ns={row['sd_ns']:.3f} upper_bound_ns={row['upper_bound_ns']:.3f} margin_ns={row['margin_ns']:.3f} within_margin={row['within_margin']}\") for row in m.aa_control_summary(report, policy)]"
       - name: Summarize macOS A/A noise floor (diagnostic only)
         continue-on-error: true
         shell: bash
@@ -1264,6 +1274,7 @@ jobs:
           path: |
             audit/parity/aa-macos.json
             audit/parity/aa-positive-macos.json
+            audit/parity/aa-macos-r32.json
           if-no-files-found: error
 
   parity-aa-diagnostic-windows:
@@ -1481,12 +1492,20 @@ jobs:
           # Run from pwsh where the MSVC developer PATH is authoritative (as parity-windows).
           python3 scripts/parity_source_compare.py --aa-control --repo . --baseline $env:GITHUB_SHA --candidate $env:GITHUB_SHA --corpus "$env:RUNNER_TEMP/iris-preview-corpus" --pdfium-library "$env:IRIS_VALIDATION_PDFIUM_RUNTIME/pdfium.dll" --output audit/parity/aa-windows.json --positive-output audit/parity/aa-positive-windows.json
           if ($LASTEXITCODE -ne 0) { throw "Windows A/A diagnostic failed" }
+      - name: Produce Windows A/A 32-round schedule variant (diagnostic only)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python3 scripts/parity_source_compare.py --aa-control --schedule-rounds 32 --samples 480 --repo . --baseline $env:GITHUB_SHA --candidate $env:GITHUB_SHA --corpus "$env:RUNNER_TEMP/iris-preview-corpus" --pdfium-library "$env:IRIS_VALIDATION_PDFIUM_RUNTIME/pdfium.dll" --output audit/parity/aa-windows-r32.json
+          if ($LASTEXITCODE -ne 0) { throw "Windows A/A 32-round diagnostic failed" }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: aa-parity-windows
           path: |
             audit/parity/aa-windows.json
             audit/parity/aa-positive-windows.json
+            audit/parity/aa-windows-r32.json
           if-no-files-found: error
   parity-hevc-phases:
     if: github.event_name == 'workflow_dispatch'

@@ -192,27 +192,15 @@ def require(ok, message):
 
 # 16 interleaved rounds x 15 samples = 240 samples per side; every adjacent pair has opposite order.
 WARMUPS_PER_BLOCK = 2
+def _alternating_round_order(count):
+    return tuple(('baseline', 'candidate') if index % 2 == 0
+                 else ('candidate', 'baseline') for index in range(count))
+
+
 ROUNDS = 16
 BLOCK_SAMPLES = 15
 SAMPLES_PER_SIDE = ROUNDS * BLOCK_SAMPLES
-ROUND_ORDER = (
-    ("baseline", "candidate"),
-    ("candidate", "baseline"),
-    ("baseline", "candidate"),
-    ("candidate", "baseline"),
-    ("baseline", "candidate"),
-    ("candidate", "baseline"),
-    ("baseline", "candidate"),
-    ("candidate", "baseline"),
-    ("baseline", "candidate"),
-    ("candidate", "baseline"),
-    ("baseline", "candidate"),
-    ("candidate", "baseline"),
-    ("baseline", "candidate"),
-    ("candidate", "baseline"),
-    ("baseline", "candidate"),
-    ("candidate", "baseline"),
-)
+ROUND_ORDER = _alternating_round_order(ROUNDS)
 
 
 def measurement_rounds():
@@ -1765,6 +1753,19 @@ def compare(args):
                 'positive output requires --aa-control without --aa-positive-control')
         require(positive_output != output,
                 'positive output must differ from the A/A output path')
+    global ROUNDS, SAMPLES_PER_SIDE, ROUND_ORDER
+    schedule_rounds = getattr(args, 'schedule_rounds', None)
+    if schedule_rounds is not None:
+        require(args.aa_control and not aa_positive
+                and positive_output is None and not hevc_phases
+                and harness_revision is None and not args.linux_opt3_faults,
+                'schedule variant requires plain --aa-control')
+        require(type(schedule_rounds) is int and schedule_rounds >= 4
+                and schedule_rounds % 2 == 0,
+                'schedule rounds must be an even integer of at least 4')
+    ROUNDS = 16 if schedule_rounds is None else schedule_rounds
+    SAMPLES_PER_SIDE = ROUNDS * BLOCK_SAMPLES
+    ROUND_ORDER = _alternating_round_order(ROUNDS)
     require(COMMAND_SECONDS > 0, 'command timeout must be positive')
     require(0 < SAMPLER_IO_SECONDS <= COMMAND_SECONDS,
             'sampler I/O timeout must be positive and no greater than command timeout')
@@ -1861,8 +1862,8 @@ def compare(args):
                     if args.linux_opt3_faults else
                     'Same-runner same-operation paired sampler: helpers built once '
                     'and kept alive, SAME operation interleaved B/C then C/B across '
-                    '16 rounds x 15 matched pairs (240 samples/side/operation, '
-                    '2 warmups, 16 block medians); '
+                    f'{ROUNDS} rounds x {BLOCK_SAMPLES} matched pairs ({SAMPLES_PER_SIDE} samples/side/operation, '
+                    f'2 warmups, {ROUNDS} block medians); '
                     'no UI latency, platform or feature-parity claim.'),
             )
             body = mark_harness_override(body, harness_revision)
@@ -1937,13 +1938,18 @@ def compare(args):
                                        encoding='utf-8')
             require_positive_detection(positive_report)
             return output
-        reports = build_sampler_report(
-            checkouts, shas, libraries, corpus, fixture, toolchain, 0,
-            'paired sampler')
-        report = assemble(
-            reports, diagnostic='aa' if args.aa_control else None)
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(report_bytes(report), encoding='utf-8')
+        try:
+            reports = build_sampler_report(
+                checkouts, shas, libraries, corpus, fixture, toolchain, 0,
+                'paired sampler')
+            report = assemble(
+                reports, diagnostic='aa' if args.aa_control else None)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(report_bytes(report), encoding='utf-8')
+        finally:
+            ROUNDS = 16
+            SAMPLES_PER_SIDE = ROUNDS * BLOCK_SAMPLES
+            ROUND_ORDER = _alternating_round_order(ROUNDS)
         return output
 
 
@@ -1959,6 +1965,10 @@ def main():
     parser.add_argument('--aa-positive-control', action='store_true',
                         help='same-build positive control: candidate injects a deterministic '
                              'slowdown inside the measured interval; diagnostic-only, never gate evidence')
+    parser.add_argument('--schedule-rounds', type=int, default=None,
+                        help='diagnostic A/A only: genuinely collect this many '
+                             'even rounds (at least 4) instead of 16; requires '
+                             '--samples rounds*15; never gate evidence')
     parser.add_argument('--positive-output', type=Path, default=None,
                         help='with --aa-control, also write the positive-control report in one invocation')
     parser.add_argument('--harness-revision', default=None,
