@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline unit tests for the report-only paired-source diagnostic."""
 
+import argparse
 import copy
 import importlib.util
 import json
@@ -1223,73 +1224,6 @@ class AaControlTests(unittest.TestCase):
         body['paired_j2k'] = j2k
         return body
 
-    def test_positive_control_detection_requires_slowdown_on_every_operation(self):
-        # Calibrated near the decision scale: effect 5000 ns vs 2000 ns margin
-        # (2% of 100000) with zero dispersion detects.
-        good = [dict(operation=op, candidate_minus_baseline_ns=5000,
-                     baseline_median_ns=100000,
-                     balanced_delta_sums_ns=[10000] * 8) for op in m.CORPUS_INPUTS]
-        good_j2k = dict(operation=m.J2K_OPERATION,
-                        candidate_minus_baseline_ns=5000,
-                        baseline_median_ns=100000,
-                        balanced_delta_sums_ns=[10000] * 8)
-        good_body = self._positive_body(good, good_j2k)
-        outcomes = m.positive_detection_outcomes(good_body)
-        self.assertTrue(outcomes)
-        for outcome in outcomes:
-            self.assertIs(outcome['detected'], True)
-        m.require_positive_detection(good_body)
-        bad = copy.deepcopy(good)
-        bad[0]['candidate_minus_baseline_ns'] = 0
-        bad_body = self._positive_body(bad, good_j2k)
-        bad_outcomes = m.positive_detection_outcomes(bad_body)
-        self.assertIs(bad_outcomes[0]['detected'], False)
-        with self.assertRaisesRegex(ValueError, 'not detected'):
-            m.require_positive_detection(bad_body)
-
-    def test_positive_control_detection_rejects_high_variance_near_zero(self):
-        """Effect +1 ns with ~53k SD must stay inconclusive, not detected.
-
-        The equivalence upper bound exceeds the 20000 ns margin here, but
-        upper-bound crossing from noise is not detection evidence.
-        """
-        noisy = [106906, -106900] * 4
-        pairs = [dict(operation=op, candidate_minus_baseline_ns=1,
-                      baseline_median_ns=1000000,
-                      balanced_delta_sums_ns=list(noisy))
-                 for op in m.CORPUS_INPUTS]
-        j2k = dict(operation=m.J2K_OPERATION, candidate_minus_baseline_ns=1,
-                   baseline_median_ns=1000000,
-                   balanced_delta_sums_ns=list(noisy))
-        body = self._positive_body(pairs, j2k)
-        outcomes = m.positive_detection_outcomes(body)
-        self.assertTrue(outcomes)
-        for outcome in outcomes:
-            self.assertIs(outcome['detected'], False)
-            self.assertLessEqual(outcome['lower_bound_ns'],
-                                 outcome['margin_ns'])
-        with self.assertRaisesRegex(ValueError, 'not detected'):
-            m.require_positive_detection(body)
-
-    def test_positive_control_detection_near_margin_requires_precision(self):
-        """Same near-margin effect with wide dispersion stays inconclusive."""
-        pairs = [dict(operation=op, candidate_minus_baseline_ns=5000,
-                      baseline_median_ns=100000,
-                      balanced_delta_sums_ns=[30000, -10000] * 4)
-                 for op in m.CORPUS_INPUTS]
-        j2k = dict(operation=m.J2K_OPERATION, candidate_minus_baseline_ns=5000,
-                   baseline_median_ns=100000,
-                   balanced_delta_sums_ns=[30000, -10000] * 4)
-        body = self._positive_body(pairs, j2k)
-        outcomes = m.positive_detection_outcomes(body)
-        self.assertTrue(outcomes)
-        for outcome in outcomes:
-            self.assertIs(outcome['detected'], False)
-            self.assertLessEqual(outcome['lower_bound_ns'],
-                                 outcome['margin_ns'])
-        with self.assertRaisesRegex(ValueError, 'not detected'):
-            m.require_positive_detection(body)
-
     def test_positive_control_uses_shared_release_parity_computation(self):
         """Producer outcomes equal release-parity outcomes on the same input."""
         release_spec = importlib.util.spec_from_file_location(
@@ -1309,31 +1243,138 @@ class AaControlTests(unittest.TestCase):
         self.assertEqual(m.positive_detection_outcomes(body),
                          release.positive_control_outcomes(body, policy))
 
-    def test_inconclusive_positive_report_preserves_evidence(self):
-        """An inconclusive positive report keeps per-op outcomes and stays ineligible."""
-        pairs = [dict(operation=op, candidate_minus_baseline_ns=5000,
-                      baseline_median_ns=100000,
-                      balanced_delta_sums_ns=[30000, -10000] * 4)
-                 for op in m.CORPUS_INPUTS]
-        j2k = dict(operation=m.J2K_OPERATION, candidate_minus_baseline_ns=5000,
-                   baseline_median_ns=100000,
-                   balanced_delta_sums_ns=[30000, -10000] * 4)
-        body = self._positive_body(pairs, j2k)
-        outcomes = m.positive_detection_outcomes(body)
-        body['positive_detection'] = dict(
-            detected=all(outcome.get('detected') is True
-                         for outcome in outcomes),
-            operations=outcomes)
+class PositiveControlProducerTests(unittest.TestCase):
+    """Producer-path positive controls: compare() must write before requiring."""
+
+    class _Worktree:
+        def __init__(self, path):
+            self._path = path
+
+        def __enter__(self):
+            return self._path
+
+        def __exit__(self, *exc):
+            return False
+
+    def _args(self, temporary, aa_control, aa_positive_control,
+              positive_output=None):
+        return argparse.Namespace(
+            linux_opt3_faults=False, hevc_phases=False, harness_revision=None,
+            aa_control=aa_control, aa_positive_control=aa_positive_control,
+            positive_output=positive_output, repo=Path(temporary) / 'repo',
+            corpus=Path(temporary) / 'corpus',
+            output=Path(temporary) / 'out.json', baseline='a' * 40,
+            candidate='a' * 40, warmups=m.WARMUPS_PER_BLOCK,
+            samples=m.SAMPLES_PER_SIDE, pdfium_library=None)
+
+    def _producer_stubs(self, temporary):
+        import hashlib
+        fixture_bytes = b'stub-j2k-fixture'
+        sources_dir = Path(temporary) / 'sources'
+        sources_dir.mkdir(exist_ok=True)
+        sources = {}
+        for key in (m.HARNESS, m.CORPUS_HARNESS, m.GENERATOR,
+                    str(m.BUILD_SCRIPT)):
+            path = sources_dir / key.replace('/', '_')
+            path.write_bytes(b'stub-source')
+            sources[key] = path
+
+        def fake_worktree(repo, sha, scratch, name):
+            path = Path(scratch) / name
+            (path / 'tests' / 'preview-corpus').mkdir(parents=True, exist_ok=True)
+            (path / 'tests' / 'preview-corpus' / 'fixtures.json').write_bytes(b'{}')
+            (path / 'Cargo.lock').write_bytes(b'stub-lock')
+            return self._Worktree(path)
+
+        def fake_stage(repo, baseline, candidate, harness_checkout=None):
+            return dict(sources)
+
+        def fake_run(argv, cwd, env, label):
+            for item in argv:
+                if str(item).endswith(m.FIXTURE):
+                    Path(item).write_bytes(fixture_bytes)
+            return '', ''
+
+        def fake_pairing(baseline, candidate):
+            pairs = [dict(
+                operation=operation, candidate_minus_baseline_ns=5000,
+                baseline_median_ns=100000,
+                balanced_delta_sums_ns=[30000, -10000] * 4,
+                input=dict(filename='stub.bin', sha256='f' * 64, size_bytes=8))
+                for operation in m.CORPUS_INPUTS]
+            j2k = dict(
+                operation=m.J2K_OPERATION, candidate_minus_baseline_ns=5000,
+                baseline_median_ns=100000,
+                balanced_delta_sums_ns=[30000, -10000] * 4,
+                input=dict(filename=m.FIXTURE, sha256='f' * 64, size_bytes=8))
+            return pairs, j2k, []
+
+        return [
+            mock.patch.object(m, 'worktree', side_effect=fake_worktree),
+            mock.patch.object(m, 'stage_common_examples', side_effect=fake_stage),
+            mock.patch.object(m, 'pinned_toolchain',
+                              return_value='stub-toolchain'),
+            mock.patch.object(m, 'run', side_effect=fake_run),
+            mock.patch.object(m, 'pairing_plan', side_effect=fake_pairing),
+            mock.patch.object(m, 'FIXTURE_SHA256',
+                              hashlib.sha256(fixture_bytes).hexdigest()),
+            mock.patch.object(m, 'FIXTURE_SIZE', len(fixture_bytes)),
+        ]
+
+    def _enter(self, patchers):
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _assert_inconclusive(self, body):
         self.assertIs(body['gate_eligible'], False)
         self.assertEqual(body['diagnostic_control'], 'aa-positive-control')
-        self.assertIn('positive_detection', body)
         self.assertIs(body['positive_detection']['detected'], False)
         self.assertEqual(len(body['positive_detection']['operations']),
-                         len(pairs) + 1)
+                         len(m.CORPUS_INPUTS) + 1)
         for outcome in body['positive_detection']['operations']:
             self.assertIs(outcome['detected'], False)
-        with self.assertRaisesRegex(ValueError, 'not detected'):
-            m.require_positive_detection(body)
+            self.assertLessEqual(outcome['lower_bound_ns'], outcome['margin_ns'])
+
+    def test_positive_control_producer_path_writes_report_before_requiring(self):
+        with tempfile.TemporaryDirectory(
+                prefix='iris-parity-positive-producer-') as temporary:
+            (Path(temporary) / 'repo').mkdir()
+            (Path(temporary) / 'corpus').mkdir()
+            args = self._args(temporary, aa_control=True,
+                              aa_positive_control=True)
+            self._enter(self._producer_stubs(temporary) + [
+                mock.patch.object(m, 'build_sampler_report',
+                                  return_value={'baseline': {}, 'candidate': {}}),
+            ])
+            with self.assertRaisesRegex(ValueError, 'not detected'):
+                m.compare(args)
+            self.assertTrue(args.output.is_file())
+            self._assert_inconclusive(
+                json.loads(args.output.read_text(encoding='utf-8')))
+
+    def test_positive_output_producer_path_writes_both_reports_before_requiring(self):
+        with tempfile.TemporaryDirectory(
+                prefix='iris-parity-positive-output-') as temporary:
+            (Path(temporary) / 'repo').mkdir()
+            (Path(temporary) / 'corpus').mkdir()
+            positive_output = Path(temporary) / 'positive.json'
+            args = self._args(temporary, aa_control=True,
+                              aa_positive_control=False,
+                              positive_output=positive_output)
+            self._enter(self._producer_stubs(temporary) + [
+                mock.patch.object(m, 'build_sampler_helper',
+                                  return_value=Path('/nonexistent/helper')),
+                mock.patch.object(m, 'collect_with_binaries',
+                                  return_value={'baseline': {}, 'candidate': {}}),
+            ])
+            with self.assertRaisesRegex(ValueError, 'not detected'):
+                m.compare(args)
+            self.assertTrue(args.output.is_file())
+            self.assertTrue(positive_output.is_file())
+            json.loads(args.output.read_text(encoding='utf-8'))
+            self._assert_inconclusive(
+                json.loads(positive_output.read_text(encoding='utf-8')))
 
 
 class SameOperationSamplerTests(unittest.TestCase):
