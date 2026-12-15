@@ -19,7 +19,10 @@ curvature can leave a systematic residual and cause a false slowdown report.
 Correctness/input/output/build identity is validated once per helper at
 startup and every sample is output-validated inside the helper; no per-block
 processes are spawned. The Linux fault probe keeps its sequential workload.
-This script writes a bounded JSON report for the existing release-parity verifier;
+Helper protocol reads have a configurable finite timeout
+(IRIS_PARITY_SAMPLER_IO_SECONDS, default min(120, command timeout)); stderr is
+drained continuously with only a bounded excerpt retained. This script writes a
+bounded JSON report for the existing release-parity verifier;
 it does not upload corpus bytes, change policy thresholds, or itself assert parity.
 Baseline dependencies may need network; run with
 CARGO_NET_OFFLINE=true only when both dependency sets are already cached.
@@ -41,14 +44,16 @@ import ntpath
 import os
 from pathlib import Path
 import posixpath
+import queue
 import re
 import shlex
 import shutil
 import signal
 import subprocess
-import tomllib
 import sys
 import tempfile
+import threading
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE_SHA = "8e55c491f27b3cb9ca7c7245610812d3e7dcb5cc"
@@ -90,6 +95,11 @@ MAX_COMMAND_BYTES = 65536
 MAX_ERROR_BYTES = 4096
 MAX_REPORT_BYTES = 266240
 COMMAND_SECONDS = int(os.environ.get("IRIS_PARITY_SOURCE_COMMAND_SECONDS", "1800"))
+SAMPLER_IO_SECONDS = int(os.environ.get(
+    "IRIS_PARITY_SAMPLER_IO_SECONDS", str(min(COMMAND_SECONDS, 120))))
+SAMPLER_STDOUT_QUEUE_LINES = 8
+SAMPLER_STDERR_CHUNK_BYTES = 4096
+SAMPLER_THREAD_JOIN_SECONDS = 5
 SHA_PATTERN = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 CORPUS_MANIFEST = Path("tests/preview-corpus/fixtures.json")
@@ -752,10 +762,132 @@ def build_sampler_helper(checkout, toolchain, label):
     return binary
 
 
+class SamplerReadTimeout(TimeoutError):
+    """A persistent helper failed to return one bounded protocol line."""
+
+
+class SamplerStdoutReader:
+    """Read bounded protocol lines off-thread so callers can enforce a timeout."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.lines = queue.Queue(maxsize=SAMPLER_STDOUT_QUEUE_LINES)
+        self.overflow = threading.Event()
+        self.thread = threading.Thread(target=self._read, daemon=True,
+                                       name='iris-parity-stdout')
+        self.thread.start()
+
+    def _put(self, value):
+        try:
+            self.lines.put_nowait(value)
+        except queue.Full:
+            self.overflow.set()
+            return False
+        return True
+
+    def _read(self):
+        try:
+            source = self.stream.buffer
+            while True:
+                raw = source.readline(MAX_COMMAND_BYTES + 1)
+                if not raw:
+                    break
+                if len(raw) > MAX_COMMAND_BYTES:
+                    self._put(ValueError('sampler line exceeds budget'))
+                    break
+                if not raw.endswith(b'\n'):
+                    self._put(ValueError('sampler line is not newline-terminated'))
+                    break
+                if not self._put(raw.decode('utf-8')):
+                    break
+        except BaseException as error:
+            self._put(error)
+        finally:
+            self._put(None)
+
+    def readline(self, timeout):
+        if self.overflow.is_set():
+            raise ValueError('sampler stdout exceeded its bounded queue')
+        try:
+            line = self.lines.get(timeout=timeout)
+        except queue.Empty as error:
+            if self.overflow.is_set():
+                raise ValueError('sampler stdout exceeded its bounded queue') from error
+            raise SamplerReadTimeout(
+                f'no sampler response within {timeout}s') from error
+        if self.overflow.is_set():
+            raise ValueError('sampler stdout exceeded its bounded queue')
+        if isinstance(line, BaseException):
+            raise ValueError(str(line)) from line
+        return line or ''
+
+
+class SamplerStderrDrain:
+    """Continuously drain stderr while retaining only a bounded prefix."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.captured = bytearray()
+        self.truncated = False
+        self.lock = threading.Lock()
+        self.thread = threading.Thread(target=self._drain, daemon=True,
+                                       name='iris-parity-stderr')
+        self.thread.start()
+
+    def _drain(self):
+        source = self.stream.buffer
+        try:
+            while True:
+                chunk = source.read1(SAMPLER_STDERR_CHUNK_BYTES)
+                if not chunk:
+                    return
+                with self.lock:
+                    remaining = MAX_ERROR_BYTES - len(self.captured)
+                    if remaining > 0:
+                        self.captured.extend(chunk[:remaining])
+                    if len(chunk) > remaining:
+                        self.truncated = True
+        except (OSError, ValueError):
+            return
+
+    def excerpt(self):
+        with self.lock:
+            excerpt = bytes(self.captured).decode('utf-8', errors='replace')
+            truncated = self.truncated
+        if truncated:
+            excerpt += ' [stderr truncated]'
+        return excerpt
+
+
+def attach_sampler_readers(process):
+    # Drain stderr first: a child may fill that pipe before it emits stdout.
+    process.sampler_stderr_drain = SamplerStderrDrain(process.stderr)
+    process.sampler_stdout_reader = SamplerStdoutReader(process.stdout)
+
+
+def sampler_stderr_context(process):
+    drain = getattr(process, 'sampler_stderr_drain', None)
+    excerpt = drain.excerpt() if drain is not None else ''
+    return f'; stderr: {excerpt!r}' if excerpt else ''
+
+
 def read_sampler_line(process, label):
-    line = process.stdout.readline()
+    reader = getattr(process, 'sampler_stdout_reader', None)
+    if reader is None:
+        # Lightweight fake process used by unit tests; real helpers always use
+        # the bounded reader installed immediately after Popen.
+        line = process.stdout.readline()
+    else:
+        try:
+            line = reader.readline(SAMPLER_IO_SECONDS)
+        except SamplerReadTimeout as error:
+            raise SamplerReadTimeout(
+                f'{label}: sampler read timed out after {SAMPLER_IO_SECONDS}s') from error
+        except Exception as error:
+            raise ValueError(f'{label}: sampler stdout failed: {error}'
+                             f'{sampler_stderr_context(process)}') from error
     require(type(line) is str and line.strip(),
-            f'{label}: sampler terminated early')
+            f'{label}: sampler terminated early{sampler_stderr_context(process)}')
     require(len(line.encode()) <= MAX_COMMAND_BYTES,
             f'{label}: sampler line exceeds budget')
     return line.strip()
@@ -841,6 +973,7 @@ def start_sampler(checkout, binary, corpus, fixture, sha, pdfium_library,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True, bufsize=1)
     try:
+        attach_sampler_readers(process)
         line = read_sampler_line(process, label)
         require(line.startswith(SAMPLER_CORPUS_MARKER),
                 f'{label}: expected sampler corpus correctness')
@@ -871,12 +1004,23 @@ def start_sampler(checkout, binary, corpus, fixture, sha, pdfium_library,
             pdfium_runtime=pdfium_runtime,
             identity=identity)
     except BaseException as error:
+        details = sampler_stderr_context(process)
         try:
             terminate_sampler(process, f'{label} startup cleanup')
         except Exception as cleanup_error:
             if hasattr(error, 'add_note'):
                 error.add_note(f'sampler startup cleanup failed: {cleanup_error}')
+        if details and hasattr(error, 'add_note'):
+            error.add_note(details.lstrip('; '))
         raise
+
+
+def abort_sampler_after_error(process, label, error):
+    try:
+        terminate_sampler(process, label)
+    except Exception as cleanup_error:
+        if hasattr(error, 'add_note'):
+            error.add_note(f'sampler cleanup failed: {cleanup_error}')
 
 
 def sampler_request(process, operation, label):
@@ -886,26 +1030,47 @@ def sampler_request(process, operation, label):
         process.stdin.write(operation + '\n')
         process.stdin.flush()
     except (BrokenPipeError, OSError) as error:
-        raise ValueError(f'{label}: sampler request failed') from error
-    line = read_sampler_line(process, label)
-    require(line.startswith(SAMPLER_SAMPLE_MARKER),
-            f'{label}: expected sampler sample')
-    parts = line[len(SAMPLER_SAMPLE_MARKER):].split()
-    require(len(parts) == 2 and parts[0] == operation,
-            f'{label}: sampler operation mismatch')
-    require(re.fullmatch(r'[0-9]+', parts[1]) is not None,
-            f'{label}: invalid sampler elapsed')
-    elapsed = int(parts[1])
-    require(elapsed >= 0, f'{label}: invalid sampler elapsed')
-    return elapsed
+        failure = ValueError(f'{label}: sampler request failed')
+        abort_sampler_after_error(
+            process, f'{label} write cleanup', failure)
+        raise failure from error
+    try:
+        line = read_sampler_line(process, label)
+        require(line.startswith(SAMPLER_SAMPLE_MARKER),
+                f'{label}: expected sampler sample')
+        parts = line[len(SAMPLER_SAMPLE_MARKER):].split()
+        require(len(parts) == 2 and parts[0] == operation,
+                f'{label}: sampler operation mismatch')
+        require(re.fullmatch(r'[0-9]+', parts[1]) is not None,
+                f'{label}: invalid sampler elapsed')
+        elapsed = int(parts[1])
+        require(elapsed >= 0, f'{label}: invalid sampler elapsed')
+        return elapsed
+    except SamplerReadTimeout as error:
+        details = sampler_stderr_context(process)
+        abort_sampler_after_error(
+            process, f'{label} timeout cleanup', error)
+        raise ValueError(f'{error}{details}') from error
+    except Exception as error:
+        abort_sampler_after_error(
+            process, f'{label} protocol cleanup', error)
+        raise
 
 
 def close_sampler_streams(process):
+    readers = (getattr(process, 'sampler_stdout_reader', None),
+               getattr(process, 'sampler_stderr_drain', None))
+    for reader in readers:
+        if reader is not None:
+            reader.thread.join(timeout=SAMPLER_THREAD_JOIN_SECONDS)
     for stream in (process.stdin, process.stdout, process.stderr):
         try:
             stream.close()
         except Exception:
             pass
+    for reader in readers:
+        if reader is not None and reader.thread.is_alive():
+            reader.thread.join(timeout=SAMPLER_THREAD_JOIN_SECONDS)
 
 
 def terminate_sampler(process, label):
@@ -947,7 +1112,8 @@ def stop_sampler(process, label):
             except subprocess.TimeoutExpired as reap_error:
                 raise ValueError(f'{label}: timed-out sampler could not be reaped') from reap_error
             raise ValueError(f'{label}: sampler did not stop within {COMMAND_SECONDS}s') from error
-        require(code == 0, f'{label}: sampler exited with {code}')
+        require(code == 0,
+                f'{label}: sampler exited with {code}{sampler_stderr_context(process)}')
     finally:
         close_sampler_streams(process)
 
@@ -1404,6 +1570,9 @@ def compare(args):
                 'positive output requires --aa-control without --aa-positive-control')
         require(positive_output != output,
                 'positive output must differ from the A/A output path')
+    require(COMMAND_SECONDS > 0, 'command timeout must be positive')
+    require(0 < SAMPLER_IO_SECONDS <= COMMAND_SECONDS,
+            'sampler I/O timeout must be positive and no greater than command timeout')
     require(repo.is_dir() and corpus.is_dir(), 'repo and corpus directories are required')
     require(SHA_PATTERN.fullmatch(args.baseline) and SHA_PATTERN.fullmatch(args.candidate),
             'baseline and candidate must be full SHA values')

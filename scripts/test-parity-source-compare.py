@@ -1287,6 +1287,69 @@ class SameOperationSamplerTests(unittest.TestCase):
         m.terminate_sampler(process, 'test startup cleanup')
         self.assertTrue(process.stopped)
 
+    def test_sampler_drains_large_stderr_before_protocol_response(self):
+        script = (
+            "import sys; sys.stderr.write('x' * 100000); "
+            "sys.stderr.flush(); sys.stdout.write('SAMPLER_READY\\n'); "
+            "sys.stdout.flush()")
+        process = subprocess.Popen(
+            [sys.executable, '-c', script], stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+        try:
+            m.attach_sampler_readers(process)
+            self.assertEqual(m.read_sampler_line(process, 'stderr test'),
+                             'SAMPLER_READY')
+            self.assertEqual(process.wait(timeout=5), 0)
+            m.close_sampler_streams(process)
+            drain = process.sampler_stderr_drain
+            self.assertEqual(len(drain.captured), m.MAX_ERROR_BYTES)
+            self.assertIn('[stderr truncated]', drain.excerpt())
+        finally:
+            if process.poll() is None:
+                m.terminate_sampler(process, 'stderr test cleanup')
+            else:
+                m.close_sampler_streams(process)
+
+    def test_sampler_startup_timeout_terminates_and_reaps_helper(self):
+        real_popen = subprocess.Popen
+        processes = []
+
+        def spawn(*args, **kwargs):
+            process = real_popen(
+                [sys.executable, '-c', 'import time; time.sleep(30)'],
+                stdin=kwargs['stdin'], stdout=kwargs['stdout'],
+                stderr=kwargs['stderr'], text=kwargs['text'],
+                bufsize=kwargs['bufsize'])
+            processes.append(process)
+            return process
+
+        with mock.patch.object(m, 'cargo_env', return_value={}), \
+                mock.patch.object(m.subprocess, 'Popen', side_effect=spawn), \
+                mock.patch.object(m, 'SAMPLER_IO_SECONDS', 0.05):
+            with self.assertRaisesRegex(m.SamplerReadTimeout, 'read timed out'):
+                m.start_sampler(
+                    'checkout', Path('helper'), Path('corpus'), 'fixture',
+                    'a' * 40, None, 0, None, 'startup stall')
+        self.assertEqual(len(processes), 1)
+        self.assertIsNotNone(processes[0].poll())
+
+    def test_sampler_request_timeout_terminates_and_reaps_stalled_helper(self):
+        process = subprocess.Popen(
+            [sys.executable, '-c', 'import time; time.sleep(30)'],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, bufsize=1)
+        try:
+            m.attach_sampler_readers(process)
+            with mock.patch.object(m, 'SAMPLER_IO_SECONDS', 0.05):
+                with self.assertRaisesRegex(ValueError, 'read timed out'):
+                    m.sampler_request(process, m.J2K_OPERATION, 'stalled helper')
+            self.assertIsNotNone(process.poll())
+        finally:
+            if process.poll() is None:
+                m.terminate_sampler(process, 'stalled test cleanup')
+            else:
+                m.close_sampler_streams(process)
+
     def test_sampler_cleanup_stops_both_helpers_and_preserves_sample_failure(self):
         baseline, candidate = self.FakeProcess(), self.FakeProcess()
         processes = {'baseline': baseline, 'candidate': candidate}
