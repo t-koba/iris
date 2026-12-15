@@ -114,6 +114,7 @@ SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 CORPUS_MANIFEST = Path("tests/preview-corpus/fixtures.json")
 PARITY_CLAIM = "none; report-only diagnostic, release hold unchanged"
 AA_CONTROL_MARKER = "aa-same-build"
+HARNESS_OVERRIDE_MARKER = "harness-override"
 POSITIVE_CONTROL_MARKER = "aa-positive-control"
 POSITIVE_SLOWDOWN_NS = 3000000
 # Mirrors release-parity policy (scripts/release-parity.json): the positive
@@ -711,6 +712,27 @@ def identity_schema_matches(baseline_section, candidate_section):
             if timing_identity.get("identity_schema") != IDENTITY_SCHEMA:
                 return False
     return True
+
+
+def mark_harness_override(report, harness_revision):
+    """Label a staged-harness-override report diagnostic; normal reports untouched.
+
+    The override can stage exactly the candidate harness, so digests alone
+    cannot keep such a report out of the release gate; the marker (and the
+    harness_revision field, which the verifier also rejects) makes it
+    permanently ineligible, fail-closed.
+    """
+    require(type(report) is dict, 'invalid report for harness marking')
+    if harness_revision is None:
+        return report
+    marked = dict(report)
+    marked['harness_revision'] = harness_revision
+    marked['diagnostic_control'] = HARNESS_OVERRIDE_MARKER
+    marked['gate_eligible'] = False
+    marked['limits'] = (report.get('limits', '')
+                        + ' Harness-override diagnostic: staged examples come from '
+                          'harness_revision, not the candidate; never release-gate evidence.')
+    return marked
 
 
 def mark_aa_control(report, enabled):
@@ -1843,8 +1865,7 @@ def compare(args):
                     '2 warmups, 16 block medians); '
                     'no UI latency, platform or feature-parity claim.'),
             )
-            if harness_revision is not None:
-                body['harness_revision'] = harness_revision
+            body = mark_harness_override(body, harness_revision)
             if diagnostic == 'aa':
                 body = mark_aa_control(body, True)
             elif diagnostic == 'positive':

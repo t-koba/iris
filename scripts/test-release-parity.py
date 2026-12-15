@@ -816,6 +816,15 @@ class ReleaseParityTests(unittest.TestCase):
         result = self.assert_rejected()
         self.assertIn("diagnostic control", result.stderr)
 
+    def test_rejects_harness_override_report_as_gate_evidence(self):
+        """A harness-override report is diagnostic even when its staged
+        harness digest matches the candidate (override pinned to candidate)."""
+        report = make_report("linux")
+        report["harness_revision"] = "b" * 40
+        self.save("linux", report)
+        result = self.assert_rejected()
+        self.assertIn("harness-override", result.stderr)
+
     def test_aa_positive_control_detects_known_slowdown(self):
         """A known +5% candidate delay fails the gate; identical series pass the bound."""
         policy = json.loads(POLICY.read_text(encoding="utf-8"))

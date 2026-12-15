@@ -634,6 +634,8 @@ def validate_report(report, path, platform, expected, harness_digests, build_scr
             f"{label}: diagnostic control report is not gate evidence")
     require(report.get("gate_eligible", True) is True,
             f"{label}: report marked not gate eligible")
+    require(report.get("harness_revision") is None,
+            f"{label}: harness-override report is not gate evidence")
     require(report.get("measurement_rounds") == measurement_rounds(),
             f"{label}: measurement round alternation mismatch")
     revision = report.get("source_revision")

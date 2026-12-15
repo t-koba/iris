@@ -1668,6 +1668,16 @@ class HarnessRevisionTests(unittest.TestCase):
             hevc_phases=hevc_phases, harness_revision=harness_revision,
             positive_output=positive_output)
 
+    def test_harness_override_marks_report_ineligible(self):
+        report = {'limits': 'base.'}
+        marked = m.mark_harness_override(report, self.OLD_HARNESS)
+        self.assertEqual(marked['harness_revision'], self.OLD_HARNESS)
+        self.assertEqual(marked['diagnostic_control'], m.HARNESS_OVERRIDE_MARKER)
+        self.assertIs(marked['gate_eligible'], False)
+        self.assertIn('never release-gate evidence', marked['limits'])
+        self.assertEqual(report, {'limits': 'base.'})
+        self.assertIs(m.mark_harness_override(report, None), report)
+
     def test_harness_revision_rejects_hevc_phases(self):
         with tempfile.TemporaryDirectory(prefix='iris-parity-harness-') as temporary:
             (Path(temporary) / 'repo').mkdir()
