@@ -1628,6 +1628,18 @@ permissions:
         description: Validate the unshipped PDFium 8179 candidate under the production gate
         type: boolean
         default: false
+      parity_aa_macos:
+        description: Run report-only macOS A/A, positive-control and 32-round schedule diagnostics
+        type: boolean
+        default: false
+      parity_aa_windows:
+        description: Run report-only Windows A/A, positive-control and 32-round schedule diagnostics
+        type: boolean
+        default: false
+      parity_aa_repeated_linux:
+        description: Run report-only repeated Linux A/A diagnostics
+        type: boolean
+        default: false
   schedule:
     - cron: "17 3 * * 1"
 """,

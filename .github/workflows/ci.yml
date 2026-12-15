@@ -13,6 +13,18 @@ on:
         description: Validate the unshipped PDFium 8179 candidate under the production gate
         type: boolean
         default: false
+      parity_aa_macos:
+        description: Run report-only macOS A/A, positive-control and 32-round schedule diagnostics
+        type: boolean
+        default: false
+      parity_aa_windows:
+        description: Run report-only Windows A/A, positive-control and 32-round schedule diagnostics
+        type: boolean
+        default: false
+      parity_aa_repeated_linux:
+        description: Run report-only repeated Linux A/A diagnostics
+        type: boolean
+        default: false
   schedule:
     - cron: "17 3 * * 1"
 
@@ -1173,7 +1185,7 @@ jobs:
       linux_opt_level_3_diagnostic: true
 
   parity-aa-diagnostic:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.parity_aa_macos
     runs-on: macos-latest
     timeout-minutes: 90
     permissions:
@@ -1278,7 +1290,7 @@ jobs:
           if-no-files-found: error
 
   parity-aa-diagnostic-windows:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.parity_aa_windows
     runs-on: windows-latest
     timeout-minutes: 120
     permissions:
@@ -1507,205 +1519,8 @@ jobs:
             audit/parity/aa-positive-windows.json
             audit/parity/aa-windows-r32.json
           if-no-files-found: error
-  parity-hevc-phases:
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    permissions:
-      contents: read
-    continue-on-error: true
-    env:
-      IRIS_FFMPEG_JOBS: ${{ vars.IRIS_FFMPEG_JOBS || 2 }}
-      IRIS_FFMPEG_BUILD_SECONDS: ${{ vars.IRIS_FFMPEG_BUILD_SECONDS || 3600 }}
-      IRIS_FFMPEG_FETCH_SECONDS: ${{ vars.IRIS_FFMPEG_FETCH_SECONDS || 300 }}
-      IRIS_FFMPEG_FETCH_RETRIES: ${{ vars.IRIS_FFMPEG_FETCH_RETRIES || 1 }}
-      IRIS_FFMPEG_FETCH_RETRY_DELAY_SECONDS: ${{ vars.IRIS_FFMPEG_FETCH_RETRY_DELAY_SECONDS || 2 }}
-      IRIS_FFMPEG_COMMAND_SECONDS: ${{ vars.IRIS_FFMPEG_COMMAND_SECONDS || 60 }}
-      IRIS_FFMPEG_COMMAND_BYTES: ${{ vars.IRIS_FFMPEG_COMMAND_BYTES || 32768 }}
-      IRIS_FFMPEG_MAX_NATIVE_FILES: ${{ vars.IRIS_FFMPEG_MAX_NATIVE_FILES || 256 }}
-      IRIS_FFMPEG_MAX_REPORT_BYTES: ${{ vars.IRIS_FFMPEG_MAX_REPORT_BYTES || 266240 }}
-      IRIS_PREVIEW_CORPUS_MAX_BYTES: ${{ vars.IRIS_PREVIEW_CORPUS_MAX_BYTES || 40000000 }}
-      IRIS_PREVIEW_CORPUS_TIMEOUT_SECONDS: ${{ vars.IRIS_PREVIEW_CORPUS_TIMEOUT_SECONDS || 60 }}
-      IRIS_PREVIEW_CORPUS_RETRIES: ${{ vars.IRIS_PREVIEW_CORPUS_RETRIES || 4 }}
-      IRIS_PREVIEW_CORPUS_RETRY_DELAY_SECONDS: ${{ vars.IRIS_PREVIEW_CORPUS_RETRY_DELAY_SECONDS || 2 }}
-      IRIS_PREVIEW_CORPUS_MAX_RETRY_DELAY_SECONDS: ${{ vars.IRIS_PREVIEW_CORPUS_MAX_RETRY_DELAY_SECONDS || 30 }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Fetch pinned baseline commit for paired parity
-        shell: bash
-        run: |
-          git fetch origin refs/heads/main
-          git cat-file -e 8e55c491f27b3cb9ca7c7245610812d3e7dcb5cc^{commit}
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: '3.13'
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: 1.99.0
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: parity-linux-cargo
-          cache-targets: false
-      - name: Install product build tools (no system FFmpeg)
-        run: |
-          sudo rm -f /etc/apt/sources.list.d/microsoft*
-          sudo apt-get update
-          sudo apt-get install -y zsh pkg-config clang dpkg-dev build-essential nasm patchelf curl gnupg zlib1g-dev libbz2-dev liblzma-dev
-      - name: Fetch locked Rust inputs before offline parity runs
-        run: cargo fetch --locked
-      - name: Build and validate pinned FFmpeg runtime for Linux parity smoke
-        env:
-          IRIS_FFMPEG_PREFIX: ${{ github.workspace }}/build/linux-ffmpeg
-          FFMPEG_DIR: ${{ github.workspace }}/build/linux-ffmpeg
-          PKG_CONFIG_PATH: ${{ github.workspace }}/build/linux-ffmpeg/lib/pkgconfig
-          PKG_CONFIG_LIBDIR: ${{ github.workspace }}/build/linux-ffmpeg/lib/pkgconfig
-          LD_LIBRARY_PATH: ${{ github.workspace }}/build/linux-ffmpeg/lib
-        run: |
-          ./scripts/build-linux-ffmpeg.sh
-          python3 scripts/linux-ffmpeg.py validate "$IRIS_FFMPEG_PREFIX"
-          test "$(pkg-config --variable=prefix libavcodec)" = "$IRIS_FFMPEG_PREFIX"
-      - name: Fetch preview corpus bytes
-        run: python3 scripts/fetch-preview-corpus.py --output "$RUNNER_TEMP/iris-preview-corpus"
-      - name: Set Linux product build profile (opt-level from shared profile, as parity-linux)
-        run: echo "CARGO_PROFILE_RELEASE_OPT_LEVEL=$(python3 scripts/product_build_profile.py --platform linux)" >> "$GITHUB_ENV"
-      - name: Produce Linux HEVC phase diagnostic (diagnostic only)
-        continue-on-error: true
-        shell: bash
-        env:
-          FFMPEG_DIR: ${{ github.workspace }}/build/linux-ffmpeg
-          PKG_CONFIG_PATH: ${{ github.workspace }}/build/linux-ffmpeg/lib/pkgconfig
-          PKG_CONFIG_LIBDIR: ${{ github.workspace }}/build/linux-ffmpeg/lib/pkgconfig
-          LD_LIBRARY_PATH: ${{ github.workspace }}/build/linux-ffmpeg/lib
-        run: python3 scripts/parity_source_compare.py --hevc-phases --repo . --corpus "$RUNNER_TEMP/iris-preview-corpus" --output audit/parity/hevc-phases.json --baseline 8e55c491f27b3cb9ca7c7245610812d3e7dcb5cc --candidate $GITHUB_SHA
-      - name: Produce HEVC phase control report with candidate-side library slowdown (diagnostic only)
-        continue-on-error: true
-        shell: bash
-        env:
-          IRIS_HEVC_PHASES_SLOWDOWN_NS: "3000000"
-          FFMPEG_DIR: ${{ github.workspace }}/build/linux-ffmpeg
-          PKG_CONFIG_PATH: ${{ github.workspace }}/build/linux-ffmpeg/lib/pkgconfig
-          PKG_CONFIG_LIBDIR: ${{ github.workspace }}/build/linux-ffmpeg/lib/pkgconfig
-          LD_LIBRARY_PATH: ${{ github.workspace }}/build/linux-ffmpeg/lib
-        run: python3 scripts/parity_source_compare.py --hevc-phases --repo . --corpus "$RUNNER_TEMP/iris-preview-corpus" --output audit/parity/hevc-phases-control.json --baseline 8e55c491f27b3cb9ca7c7245610812d3e7dcb5cc --candidate $GITHUB_SHA
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: hevc-phases-diagnostic
-          path: |
-            audit/parity/hevc-phases.json
-            audit/parity/hevc-phases-control.json
-          if-no-files-found: error
-
-  parity-hevc-harness-ab:
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    permissions:
-      contents: read
-    continue-on-error: true
-    env:
-      IRIS_FFMPEG_JOBS: ${{ vars.IRIS_FFMPEG_JOBS || 2 }}
-      IRIS_FFMPEG_BUILD_SECONDS: ${{ vars.IRIS_FFMPEG_BUILD_SECONDS || 3600 }}
-      IRIS_FFMPEG_FETCH_SECONDS: ${{ vars.IRIS_FFMPEG_FETCH_SECONDS || 300 }}
-      IRIS_FFMPEG_FETCH_RETRIES: ${{ vars.IRIS_FFMPEG_FETCH_RETRIES || 1 }}
-      IRIS_FFMPEG_FETCH_RETRY_DELAY_SECONDS: ${{ vars.IRIS_FFMPEG_FETCH_RETRY_DELAY_SECONDS || 2 }}
-      IRIS_FFMPEG_COMMAND_SECONDS: ${{ vars.IRIS_FFMPEG_COMMAND_SECONDS || 60 }}
-      IRIS_FFMPEG_COMMAND_BYTES: ${{ vars.IRIS_FFMPEG_COMMAND_BYTES || 32768 }}
-      IRIS_FFMPEG_MAX_NATIVE_FILES: ${{ vars.IRIS_FFMPEG_MAX_NATIVE_FILES || 256 }}
-      IRIS_FFMPEG_MAX_REPORT_BYTES: ${{ vars.IRIS_FFMPEG_MAX_REPORT_BYTES || 266240 }}
-      IRIS_PREVIEW_CORPUS_MAX_BYTES: ${{ vars.IRIS_PREVIEW_CORPUS_MAX_BYTES || 40000000 }}
-      IRIS_PREVIEW_CORPUS_TIMEOUT_SECONDS: ${{ vars.IRIS_PREVIEW_CORPUS_TIMEOUT_SECONDS || 60 }}
-      IRIS_PREVIEW_CORPUS_RETRIES: ${{ vars.IRIS_PREVIEW_CORPUS_RETRIES || 4 }}
-      IRIS_PREVIEW_CORPUS_RETRY_DELAY_SECONDS: ${{ vars.IRIS_PREVIEW_CORPUS_RETRY_DELAY_SECONDS || 2 }}
-      IRIS_PREVIEW_CORPUS_MAX_RETRY_DELAY_SECONDS: ${{ vars.IRIS_PREVIEW_CORPUS_MAX_RETRY_DELAY_SECONDS || 30 }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Fetch pinned baseline commit for paired parity
-        shell: bash
-        run: |
-          git fetch origin refs/heads/main
-          git cat-file -e 8e55c491f27b3cb9ca7c7245610812d3e7dcb5cc^{commit}
-          git cat-file -e 86dbb03f14cac3ed70b568e6347bf7217231cc7d^{commit}
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: '3.13'
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: 1.99.0
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: parity-linux-cargo
-          cache-targets: false
-      - name: Verify PDFium provenance contracts before native builds
-        shell: bash
-        run: python3 scripts/test-parity-source-compare.py CanonicalPdfiumRuntimeTests ParitySourceCompareTests.test_linux_pdfium_path_matches_map_file_names_not_the_gate_value
-      - name: Install product build tools (no system FFmpeg)
-        run: |
-          sudo rm -f /etc/apt/sources.list.d/microsoft*
-          sudo apt-get update
-          sudo apt-get install -y zsh pkg-config clang dpkg-dev build-essential nasm patchelf curl gnupg zlib1g-dev libbz2-dev liblzma-dev
-      - name: Fetch locked Rust inputs before offline parity runs
-        run: cargo fetch --locked
-      - name: Build and validate pinned FFmpeg runtime for Linux parity smoke
-        env:
-          IRIS_FFMPEG_PREFIX: ${{ github.workspace }}/build/linux-ffmpeg
-          FFMPEG_DIR: ${{ github.workspace }}/build/linux-ffmpeg
-          PKG_CONFIG_PATH: ${{ github.workspace }}/build/linux-ffmpeg/lib/pkgconfig
-          PKG_CONFIG_LIBDIR: ${{ github.workspace }}/build/linux-ffmpeg/lib/pkgconfig
-          LD_LIBRARY_PATH: ${{ github.workspace }}/build/linux-ffmpeg/lib
-        run: |
-          ./scripts/build-linux-ffmpeg.sh
-          python3 scripts/linux-ffmpeg.py validate "$IRIS_FFMPEG_PREFIX"
-          test "$(pkg-config --variable=prefix libavcodec)" = "$IRIS_FFMPEG_PREFIX"
-      - name: Stage pinned PDFium runtime for Linux parity smoke
-        env:
-          IRIS_VERIFY_PDFIUM_PROVENANCE: "0"
-          IRIS_PDFIUM_FETCH_RETRIES: ${{ vars.IRIS_PDFIUM_FETCH_RETRIES || 3 }}
-          IRIS_PDFIUM_FETCH_RETRY_DELAY_SECONDS: ${{ vars.IRIS_PDFIUM_FETCH_RETRY_DELAY_SECONDS || 2 }}
-        run: |
-          ./scripts/fetch-pdfium-runtime.sh "$RUNNER_TEMP/iris-pdfium-stage"
-          sudo install -m 0755 "$RUNNER_TEMP/iris-pdfium-stage/usr/lib/iris/libpdfium.so" /usr/local/lib/libpdfium.so
-          sudo ldconfig
-          test -f /usr/local/lib/libpdfium.so
-      - name: Fetch preview corpus bytes
-        run: python3 scripts/fetch-preview-corpus.py --output "$RUNNER_TEMP/iris-preview-corpus"
-      - name: Set Linux product build profile (opt-level from shared profile, as parity-linux)
-        run: echo "CARGO_PROFILE_RELEASE_OPT_LEVEL=$(python3 scripts/product_build_profile.py --platform linux)" >> "$GITHUB_ENV"
-      - name: Produce Linux harness-current report (diagnostic only)
-        continue-on-error: true
-        shell: bash
-        env:
-          FFMPEG_DIR: ${{ github.workspace }}/build/linux-ffmpeg
-          PKG_CONFIG_PATH: ${{ github.workspace }}/build/linux-ffmpeg/lib/pkgconfig
-          PKG_CONFIG_LIBDIR: ${{ github.workspace }}/build/linux-ffmpeg/lib/pkgconfig
-          LD_LIBRARY_PATH: ${{ github.workspace }}/build/linux-ffmpeg/lib
-        run: python3 scripts/parity_source_compare.py --repo . --baseline 8e55c491f27b3cb9ca7c7245610812d3e7dcb5cc --candidate $GITHUB_SHA --corpus "$RUNNER_TEMP/iris-preview-corpus" --pdfium-library "$RUNNER_TEMP/iris-pdfium-stage/usr/lib/iris/libpdfium.so" --output audit/parity/harness-current.json
-      - name: Produce Linux harness-old report (diagnostic only)
-        continue-on-error: true
-        shell: bash
-        env:
-          FFMPEG_DIR: ${{ github.workspace }}/build/linux-ffmpeg
-          PKG_CONFIG_PATH: ${{ github.workspace }}/build/linux-ffmpeg/lib/pkgconfig
-          PKG_CONFIG_LIBDIR: ${{ github.workspace }}/build/linux-ffmpeg/lib/pkgconfig
-          LD_LIBRARY_PATH: ${{ github.workspace }}/build/linux-ffmpeg/lib
-        run: python3 scripts/parity_source_compare.py --repo . --baseline 8e55c491f27b3cb9ca7c7245610812d3e7dcb5cc --candidate $GITHUB_SHA --corpus "$RUNNER_TEMP/iris-preview-corpus" --pdfium-library "$RUNNER_TEMP/iris-pdfium-stage/usr/lib/iris/libpdfium.so" --harness-revision 86dbb03f14cac3ed70b568e6347bf7217231cc7d --output audit/parity/harness-old.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: hevc-harness-ab
-          path: |
-            audit/parity/harness-current.json
-            audit/parity/harness-old.json
-          if-no-files-found: error
-
   parity-aa-repeated-linux:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.parity_aa_repeated_linux
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
