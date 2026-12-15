@@ -33,9 +33,6 @@ only and can never satisfy the release gate. With --aa-positive-control (or
 deterministic IRIS_PAIRED_SLOWDOWN_NS sleep inside the measured interval; the
 positive-control report is diagnostic-only, never gate evidence, and must show
 the injected slowdown via the existing equivalence analysis.
-With --harness-revision, staged examples come from that revision on both sides to
-isolate staged-harness layout effects; the report carries harness_revision and is
-diagnostic-only, never gate evidence (note default harness_sha256 still records the staged harness digest).
 """
 
 import argparse
@@ -79,11 +76,6 @@ J2K_OPERATION = "image_generic::extract_image_thumbnail_from_bytes"
 HEVC_OPERATION = "video::extract_hevc_thumbnail"
 HEVC_CONTROLS = ('isolated_hevc', 'hevc_after_pins', 'hevc_after_jpeg', 'hevc_after_cr3',
                  'hevc_after_h264')
-HEVC_PHASES_MARKER = 'HEVC_PHASES '
-HEVC_PHASE_KEYS = ('open_ns', 'decode_ns', 'scale_ns', 'repack_ns', 'encode_ns',
-                     'library_ns')
-HEVC_PHASES_SCHEMA = 'iris.hevc_phases.v1'
-HEVC_PHASES_SLOWDOWN_ENV = 'IRIS_HEVC_PHASES_SLOWDOWN_NS'
 CORPUS_INPUTS = {
     "image_generic::extract_image_thumbnail": "landscape.jpg",
     "raw::extract_raw_thumbnail": "canon-eos-r.cr3",
@@ -114,7 +106,6 @@ SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 CORPUS_MANIFEST = Path("tests/preview-corpus/fixtures.json")
 PARITY_CLAIM = "none; report-only diagnostic, release hold unchanged"
 AA_CONTROL_MARKER = "aa-same-build"
-HARNESS_OVERRIDE_MARKER = "harness-override"
 POSITIVE_CONTROL_MARKER = "aa-positive-control"
 POSITIVE_SLOWDOWN_NS = 3000000
 _RELEASE_PARITY_MODULE = None
@@ -738,27 +729,6 @@ def identity_schema_matches(baseline_section, candidate_section):
     return True
 
 
-def mark_harness_override(report, harness_revision):
-    """Label a staged-harness-override report diagnostic; normal reports untouched.
-
-    The override can stage exactly the candidate harness, so digests alone
-    cannot keep such a report out of the release gate; the marker (and the
-    harness_revision field, which the verifier also rejects) makes it
-    permanently ineligible, fail-closed.
-    """
-    require(type(report) is dict, 'invalid report for harness marking')
-    if harness_revision is None:
-        return report
-    marked = dict(report)
-    marked['harness_revision'] = harness_revision
-    marked['diagnostic_control'] = HARNESS_OVERRIDE_MARKER
-    marked['gate_eligible'] = False
-    marked['limits'] = (report.get('limits', '')
-                        + ' Harness-override diagnostic: staged examples come from '
-                          'harness_revision, not the candidate; never release-gate evidence.')
-    return marked
-
-
 def mark_aa_control(report, enabled):
     """Label a same-revision control report diagnostic; normal reports are untouched.
 
@@ -809,113 +779,6 @@ def sampler_binary_path(checkout):
     name = ('preview_corpus_smoke.exe' if sys.platform == 'win32'
             else 'preview_corpus_smoke')
     return Path(checkout) / 'target' / 'release' / 'examples' / name
-
-
-def parse_hevc_phases(text, label):
-    """Parse the single report-only HEVC phase record from helper stdout."""
-    lines = [line for line in text.splitlines() if line.startswith(HEVC_PHASES_MARKER)]
-    require(len(lines) == 1, f'{label}: expected exactly one HEVC phases record')
-    try:
-        record = json.loads(lines[0][len(HEVC_PHASES_MARKER):])
-    except json.JSONDecodeError as error:
-        raise ValueError(f'{label}: invalid HEVC phases JSON') from error
-    require(type(record) is dict, f'{label}: invalid HEVC phases record')
-    for key in ('iterations',) + HEVC_PHASE_KEYS + ('source_width', 'source_height',
-                                                    'source_format', 'output_bytes'):
-        require(key in record, f'{label}: missing HEVC phases key {key}')
-    require(type(record['iterations']) is int and record['iterations'] == 30,
-            f'{label}: invalid HEVC phases iteration count')
-    for key in HEVC_PHASE_KEYS:
-        require(type(record[key]) is int and record[key] >= 0,
-                f'{label}: invalid HEVC phases timing for {key}')
-    require(type(record['source_width']) is int and record['source_width'] > 0
-            and type(record['source_height']) is int and record['source_height'] > 0,
-            f'{label}: invalid HEVC phases dimensions')
-    require(type(record['source_format']) is str and record['source_format'].strip(),
-            f'{label}: invalid HEVC phases pixel format')
-    require(type(record['output_bytes']) is int and record['output_bytes'] > 0,
-            f'{label}: invalid HEVC phases output size')
-    return record
-
-
-def hevc_phases_slowdown_ns(environ=None):
-    """Candidate-side library-only slowdown control value in nanoseconds.
-
-    Mirrors the harness parser (blank/unset is zero, otherwise a decimal
-    u64); the producer validates fail-closed before building so a malformed
-    control cannot silently cancel or distort the residual.
-    """
-    raw = (os.environ if environ is None else environ).get(
-        HEVC_PHASES_SLOWDOWN_ENV)
-    if raw is None or not raw.strip():
-        return 0
-    text = raw.strip()
-    require(re.fullmatch(r'[0-9]+', text) is not None,
-            'invalid hevc-phases slowdown value')
-    value = int(text)
-    require(value <= 2 ** 64 - 1, 'invalid hevc-phases slowdown value')
-    return value
-
-
-def hevc_phase_envs(baseline_env, candidate_env):
-    """Side environments for hevc-phases: the control sleeps candidate-side only.
-
-    cargo_env copies the producer environment into both sides, which would
-    inject the library-interval sleep into baseline too; the two sleeps then
-    cancel in the candidate-minus-baseline subtraction and the residual
-    would show nothing. Strip the control from the baseline side so a set
-    value lands entirely in unattributed_ns end-to-end.
-    """
-    baseline_env = dict(baseline_env)
-    baseline_env.pop(HEVC_PHASES_SLOWDOWN_ENV, None)
-    return dict(baseline=baseline_env, candidate=dict(candidate_env))
-
-
-def build_hevc_phases_report(baseline_sha, candidate_sha, baseline_phases, candidate_phases,
-                             library_slowdown_ns=0):
-    """Assemble the report-only HEVC phase-attribution diagnostic."""
-    require(type(baseline_phases) is dict and type(candidate_phases) is dict,
-            'hevc-phases: invalid phase records')
-    for key in ('source_width', 'source_height', 'source_format', 'output_bytes'):
-        require(baseline_phases.get(key) == candidate_phases.get(key),
-                f'hevc-phases: {key} mismatch')
-    for key in ('iterations',) + HEVC_PHASE_KEYS:
-        require(type(baseline_phases.get(key)) is int
-                and type(candidate_phases.get(key)) is int,
-                f'hevc-phases: invalid phase timing for {key}')
-    delta = {key: candidate_phases[key] - baseline_phases[key] for key in HEVC_PHASE_KEYS}
-    phase_delta_sum_ns = sum(delta[key] for key in HEVC_PHASE_KEYS if key != 'library_ns')
-    library_delta_ns = delta['library_ns']
-    unattributed_ns = library_delta_ns - phase_delta_sum_ns
-    return dict(
-        schema=HEVC_PHASES_SCHEMA,
-        diagnostic_only=True,
-        gate_eligible=False,
-        source_revision=dict(baseline=baseline_sha, candidate=candidate_sha),
-        baseline=dict(baseline_phases),
-        candidate=dict(candidate_phases),
-        delta_ns=delta,
-        phase_delta_sum_ns=phase_delta_sum_ns,
-        library_delta_ns=library_delta_ns,
-        unattributed_ns=unattributed_ns,
-        library_slowdown_ns=library_slowdown_ns,
-        limits=('Report-only HEVC phase-attribution diagnostic; never release-gate evidence. '
-                'Sequential per-side loops (2 warmups + 30 measured), not paired interleaving. '
-                'Replica phases are shared harness code compiled into each side\'s helper '
-                '(not per-revision product implementations), so they attribute replica '
-                'demux/decode/scale/repack/encode work and its per-binary codegen/layout '
-                'effects only. Work present only in the real product path (e.g. product '
-                'input setup) is captured by unattributed_ns (library delta minus replica '
-                'phase-delta sum). The replica runs immediately before each product '
-                'call in the same iteration (sequential warm-up the direct sampler '
-                'does not have), so this report is descriptive only: the '
-                'IRIS_HEVC_PHASES_SLOWDOWN_NS control (injected on the candidate side only, '
-                'sleeping inside the library interval, recorded as '
-                'library_slowdown_ns) checks the residual arithmetic when non-zero; '
-                'at zero it validates nothing about this draw. Replica scale via '
-                'the ffmpeg-next wrapper with null '
-                'filters and BILINEAR, equivalent to the product raw scaler.'),
-    )
 
 
 def build_sampler_helper(checkout, toolchain, label):
@@ -1476,13 +1339,9 @@ def install_example(source, checkout, name):
     install_file(source, checkout, EXAMPLES / name)
 
 
-def stage_common_examples(repo, baseline, candidate, harness_checkout=None):
-    """Share the candidate's v2 examples and build script on both sides.
-
-    With harness_checkout, stage that revision's examples instead to isolate
-    staged-harness layout effects; toolchain pinning still comes from candidate.
-    """
-    origin = harness_checkout if harness_checkout is not None else candidate
+def stage_common_examples(repo, baseline, candidate):
+    """Share the candidate's v2 examples and build script on both sides."""
+    origin = candidate
     sources = {name: source_example(origin, repo, name) for name in STAGED_EXAMPLES}
     sources[str(BUILD_SCRIPT)] = source_file(origin, repo, BUILD_SCRIPT)
     for checkout in (baseline, candidate):
@@ -1726,25 +1585,8 @@ def compare(args):
                 'HEVC fault probe requires the Linux opt-level 3 diagnostic')
     positive_output = getattr(args, 'positive_output', None)
     aa_positive = getattr(args, 'aa_positive_control', False)
-    hevc_phases = getattr(args, 'hevc_phases', False) is True
-    harness_revision = getattr(args, 'harness_revision', None)
-    # argparse always yields str-or-None; a Mock attribute (legacy test
-    # namespaces without the flag) counts as unset rather than a revision.
-    if not isinstance(harness_revision, str):
-        harness_revision = None
-    if harness_revision is not None:
-        require(SHA_PATTERN.fullmatch(harness_revision),
-                'harness revision must be a full SHA value')
-        require(not args.aa_control and not aa_positive and positive_output is None
-                and not args.linux_opt3_faults and not hevc_phases,
-                'harness revision does not run with A/A, fault-probe, or hevc-phases modes')
-    if hevc_phases:
-        require(not args.aa_control and not aa_positive and positive_output is None
-                and not args.linux_opt3_faults and harness_revision is None,
-                'hevc-phases does not run with A/A or fault-probe modes')
     if args.linux_opt3_faults:
-        require(not args.aa_control and not aa_positive and positive_output is None
-                and not hevc_phases and harness_revision is None,
+        require(not args.aa_control and not aa_positive and positive_output is None,
                 'fault probe does not run with A/A controls')
     repo, corpus, output = args.repo.resolve(), args.corpus.resolve(), args.output.resolve()
     if positive_output is not None:
@@ -1757,8 +1599,7 @@ def compare(args):
     schedule_rounds = getattr(args, 'schedule_rounds', None)
     if schedule_rounds is not None:
         require(args.aa_control and not aa_positive
-                and positive_output is None and not hevc_phases
-                and harness_revision is None and not args.linux_opt3_faults,
+                and positive_output is None and not args.linux_opt3_faults,
                 'schedule variant requires plain --aa-control')
         require(type(schedule_rounds) is int and schedule_rounds >= 4
                 and schedule_rounds % 2 == 0,
@@ -1766,8 +1607,7 @@ def compare(args):
     same_binary = getattr(args, 'aa_same_binary', False) is True
     if same_binary:
         require(args.aa_control and not aa_positive
-                and positive_output is None and not hevc_phases
-                and harness_revision is None and not args.linux_opt3_faults,
+                and positive_output is None and not args.linux_opt3_faults,
                 'same-binary variant requires plain --aa-control')
         require(args.baseline == args.candidate,
                 'same-binary A/A requires identical baseline and candidate revisions')
@@ -1788,18 +1628,13 @@ def compare(args):
     if args.aa_control or aa_positive:
         require(args.baseline == args.candidate,
                 'A/A controls require baseline and candidate to be the same revision')
-        require(not args.linux_opt3_faults and not hevc_phases
-                and harness_revision is None,
+        require(not args.linux_opt3_faults,
                 'A/A controls do not run with the fault probe')
     with tempfile.TemporaryDirectory(prefix='iris-parity-source-') as scratch, ExitStack() as stack:
         scratch = Path(scratch)
         baseline = stack.enter_context(worktree(repo, args.baseline, scratch, 'baseline'))
         candidate = stack.enter_context(worktree(repo, args.candidate, scratch, 'candidate'))
-        harness_checkout = None
-        if harness_revision is not None:
-            harness_checkout = stack.enter_context(
-                worktree(repo, harness_revision, scratch, 'harness'))
-        sources = stage_common_examples(repo, baseline, candidate, harness_checkout)
+        sources = stage_common_examples(repo, baseline, candidate)
         toolchain = pinned_toolchain(candidate)
         harness = sources[HARNESS]
         harness_sha = digest(harness)
@@ -1807,32 +1642,6 @@ def compare(args):
         require(digest(baseline / 'tests/preview-corpus/fixtures.json')
                 == digest(candidate / 'tests/preview-corpus/fixtures.json'),
                 'paired revisions pin different corpus manifests')
-
-        if hevc_phases:
-            slowdown_ns = hevc_phases_slowdown_ns()
-            checkouts = dict(baseline=baseline, candidate=candidate)
-            shas = dict(baseline=args.baseline, candidate=args.candidate)
-            binaries = {side: build_sampler_helper(checkout, toolchain,
-                                                    f'{side} hevc-phases build')
-                        for side, checkout in checkouts.items()}
-            envs = hevc_phase_envs(
-                cargo_env(shas['baseline'], args.warmups, args.samples,
-                          toolchain=toolchain),
-                cargo_env(shas['candidate'], args.warmups, args.samples,
-                          toolchain=toolchain))
-            phases = {}
-            for side in ('baseline', 'candidate'):
-                text, _ = run([str(binaries[side]), str(corpus), 'hevc-phases'],
-                              checkouts[side], envs[side], f'{side} hevc-phases')
-                phases[side] = parse_hevc_phases(text, f'{side} hevc-phases')
-            report = build_hevc_phases_report(args.baseline, args.candidate,
-                                              phases['baseline'], phases['candidate'],
-                                              library_slowdown_ns=slowdown_ns)
-            report['cargo_profile_release_opt_level'] = os.environ.get(
-                'CARGO_PROFILE_RELEASE_OPT_LEVEL')
-            output.parent.mkdir(parents=True, exist_ok=True)
-            output.write_text(report_bytes(report), encoding='utf-8')
-            return output
 
         fixture = scratch / FIXTURE
         run(cargo_example_command(GENERATOR, fixture), candidate,
@@ -1876,7 +1685,6 @@ def compare(args):
                     f'2 warmups, {ROUNDS} block medians); '
                     'no UI latency, platform or feature-parity claim.'),
             )
-            body = mark_harness_override(body, harness_revision)
             if diagnostic == 'aa':
                 body = mark_aa_control(body, True)
             elif diagnostic == 'positive':
@@ -1979,9 +1787,6 @@ def compare(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--linux-opt3-faults', action='store_true')
-    parser.add_argument('--hevc-phases', action='store_true',
-                        help='report-only HEVC phase-attribution diagnostic; '
-                             'sequential per-side loops, never gate evidence')
     parser.add_argument('--aa-control', action='store_true',
                         help='same-build noise-floor control: requires --baseline == --candidate; '
                              'labels the report diagnostic so it can never satisfy the release gate')
@@ -1999,9 +1804,6 @@ def main():
                              '--samples rounds*15; never gate evidence')
     parser.add_argument('--positive-output', type=Path, default=None,
                         help='with --aa-control, also write the positive-control report in one invocation')
-    parser.add_argument('--harness-revision', default=None,
-                        help='stage examples+build script from this revision on both sides; '
-                             'report-only harness A/B diagnostic, never gate evidence')
     parser.add_argument('--repo', type=Path, default=ROOT)
     parser.add_argument('--baseline', default=BASELINE_SHA)
     parser.add_argument('--candidate', required=True)

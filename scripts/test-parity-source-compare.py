@@ -1259,7 +1259,7 @@ class PositiveControlProducerTests(unittest.TestCase):
     def _args(self, temporary, aa_control, aa_positive_control,
               positive_output=None, schedule_rounds=None, aa_same_binary=False):
         return argparse.Namespace(
-            linux_opt3_faults=False, hevc_phases=False, harness_revision=None,
+            linux_opt3_faults=False,
             aa_control=aa_control, aa_positive_control=aa_positive_control,
             positive_output=positive_output, schedule_rounds=schedule_rounds,
             aa_same_binary=aa_same_binary,
@@ -1288,7 +1288,7 @@ class PositiveControlProducerTests(unittest.TestCase):
             (path / 'Cargo.lock').write_bytes(b'stub-lock')
             return self._Worktree(path)
 
-        def fake_stage(repo, baseline, candidate, harness_checkout=None):
+        def fake_stage(repo, baseline, candidate):
             return dict(sources)
 
         def fake_run(argv, cwd, env, label):
@@ -1794,184 +1794,6 @@ class SameOperationSamplerTests(unittest.TestCase):
         self.assertNotIn("'--paired'", source)
         self.assertIn('paired_sampler_for', source)
         self.assertIn('stale per-block', source)
-
-
-class HevcPhasesTests(unittest.TestCase):
-    """Report-only HEVC phase attribution: single record, delta math, dims gate."""
-
-    def phases(self, **changes):
-        record = dict(iterations=30, open_ns=100, decode_ns=200, scale_ns=300,
-                      repack_ns=400, encode_ns=500, library_ns=600,
-                      source_width=640, source_height=480,
-                      source_format='YUV420P', output_bytes=1234)
-        record.update(changes)
-        return record
-
-    def text(self, record):
-        return 'noise\nHEVC_PHASES ' + json.dumps(record) + '\n'
-
-    def test_parse_hevc_phases_accepts_single_record(self):
-        record = m.parse_hevc_phases(self.text(self.phases()), 'test')
-        self.assertEqual(record['open_ns'], 100)
-        self.assertEqual(record['source_format'], 'YUV420P')
-
-    def test_parse_hevc_phases_rejects_missing_record(self):
-        with self.assertRaisesRegex(ValueError, 'exactly one'):
-            m.parse_hevc_phases('no phases here\n', 'test')
-
-    def test_parse_hevc_phases_rejects_duplicate_record(self):
-        record = self.phases()
-        text = self.text(record) + self.text(record)
-        with self.assertRaisesRegex(ValueError, 'exactly one'):
-            m.parse_hevc_phases(text, 'test')
-
-    def test_build_hevc_phases_report_computes_candidate_minus_baseline(self):
-        baseline = self.phases(open_ns=100, library_ns=600)
-        candidate = self.phases(open_ns=150, library_ns=580)
-        report = m.build_hevc_phases_report('a' * 40, 'b' * 40, baseline, candidate)
-        self.assertEqual(report['schema'], 'iris.hevc_phases.v1')
-        self.assertIs(report['diagnostic_only'], True)
-        self.assertIs(report['gate_eligible'], False)
-        self.assertEqual(report['delta_ns']['open_ns'], 50)
-        self.assertEqual(report['delta_ns']['library_ns'], -20)
-        self.assertIn('never release-gate evidence', report['limits'])
-        self.assertIn('not paired interleaving', report['limits'])
-        self.assertIn('BILINEAR', report['limits'])
-        self.assertIn('unattributed', report['limits'])
-        self.assertIn('replica', report['limits'])
-        baseline = self.phases()
-        candidate = self.phases(open_ns=100 + 100000, decode_ns=200 + 50000,
-                                scale_ns=300 + 30000, repack_ns=400 + 10000,
-                                encode_ns=500 + 10000, library_ns=600 + 1000000)
-        report = m.build_hevc_phases_report('a' * 40, 'b' * 40, baseline, candidate)
-        self.assertEqual(report['phase_delta_sum_ns'], 200000)
-        self.assertEqual(report['library_delta_ns'], 1000000)
-        self.assertEqual(report['unattributed_ns'], 800000)
-
-    def test_hevc_phase_envs_strip_slowdown_from_baseline_only(self):
-        """Control must inject candidate-side only or it cancels in deltas."""
-        key = m.HEVC_PHASES_SLOWDOWN_ENV
-        envs = m.hevc_phase_envs({key: '3000000', 'OTHER': 'x'},
-                                 {key: '3000000', 'OTHER': 'y'})
-        self.assertNotIn(key, envs['baseline'])
-        self.assertEqual(envs['baseline']['OTHER'], 'x')
-        self.assertEqual(envs['candidate'][key], '3000000')
-        self.assertEqual(envs['candidate']['OTHER'], 'y')
-
-    def test_hevc_phases_slowdown_ns_parsing(self):
-        key = m.HEVC_PHASES_SLOWDOWN_ENV
-        self.assertEqual(m.hevc_phases_slowdown_ns({}), 0)
-        self.assertEqual(m.hevc_phases_slowdown_ns({key: '  '}), 0)
-        self.assertEqual(m.hevc_phases_slowdown_ns({key: '3000000'}), 3000000)
-        for bad in ('-1', '3.5', 'abc', '1e6'):
-            with self.assertRaisesRegex(ValueError, 'invalid hevc-phases slowdown'):
-                m.hevc_phases_slowdown_ns({key: bad})
-
-    def test_build_report_records_library_slowdown_control(self):
-        baseline = self.phases()
-        candidate = self.phases(library_ns=600 + 3000000)
-        report = m.build_hevc_phases_report('a' * 40, 'b' * 40, baseline, candidate,
-                                            library_slowdown_ns=3000000)
-        self.assertEqual(report['library_slowdown_ns'], 3000000)
-        self.assertEqual(report['unattributed_ns'], 3000000)
-        self.assertIn('candidate side only', report['limits'])
-
-    def test_build_hevc_phases_report_rejects_dimension_mismatch(self):
-        baseline = self.phases()
-        candidate = self.phases(source_width=320)
-        with self.assertRaisesRegex(ValueError, 'source_width mismatch'):
-            m.build_hevc_phases_report('a' * 40, 'b' * 40, baseline, candidate)
-
-
-class HarnessRevisionTests(unittest.TestCase):
-    """Report-only harness A/B diagnostic: staged-harness revision override."""
-
-    OLD_HARNESS = '86dbb03f14cac3ed70b568e6347bf7217231cc7d'
-
-    def namespace(self, temporary, harness_revision=None, hevc_phases=False,
-                  aa_control=False, aa_positive_control=False,
-                  positive_output=None, linux_opt3_faults=False):
-        return mock.Mock(
-            linux_opt3_faults=linux_opt3_faults, repo=Path(temporary) / 'repo',
-            corpus=Path(temporary) / 'corpus', output=Path(temporary) / 'out.json',
-            baseline='a' * 40, candidate='b' * 40, warmups=m.WARMUPS_PER_BLOCK,
-            samples=m.SAMPLES_PER_SIDE, pdfium_library=None, aa_control=aa_control,
-            aa_positive_control=aa_positive_control,
-            hevc_phases=hevc_phases, harness_revision=harness_revision,
-            positive_output=positive_output)
-
-    def test_harness_override_marks_report_ineligible(self):
-        report = {'limits': 'base.'}
-        marked = m.mark_harness_override(report, self.OLD_HARNESS)
-        self.assertEqual(marked['harness_revision'], self.OLD_HARNESS)
-        self.assertEqual(marked['diagnostic_control'], m.HARNESS_OVERRIDE_MARKER)
-        self.assertIs(marked['gate_eligible'], False)
-        self.assertIn('never release-gate evidence', marked['limits'])
-        self.assertEqual(report, {'limits': 'base.'})
-        self.assertIs(m.mark_harness_override(report, None), report)
-
-    def test_harness_revision_rejects_hevc_phases(self):
-        with tempfile.TemporaryDirectory(prefix='iris-parity-harness-') as temporary:
-            (Path(temporary) / 'repo').mkdir()
-            (Path(temporary) / 'corpus').mkdir()
-            args = self.namespace(temporary, harness_revision=self.OLD_HARNESS,
-                                  hevc_phases=True)
-            with self.assertRaisesRegex(ValueError, 'harness revision'):
-                m.compare(args)
-
-    def test_harness_revision_rejects_aa_control(self):
-        with tempfile.TemporaryDirectory(prefix='iris-parity-harness-') as temporary:
-            (Path(temporary) / 'repo').mkdir()
-            (Path(temporary) / 'corpus').mkdir()
-            args = self.namespace(temporary, harness_revision=self.OLD_HARNESS,
-                                  aa_control=True)
-            with self.assertRaisesRegex(ValueError, 'harness revision'):
-                m.compare(args)
-
-    def test_harness_revision_rejects_invalid_sha(self):
-        with tempfile.TemporaryDirectory(prefix='iris-parity-harness-') as temporary:
-            (Path(temporary) / 'repo').mkdir()
-            (Path(temporary) / 'corpus').mkdir()
-            args = self.namespace(temporary, harness_revision='not-a-sha')
-            with self.assertRaisesRegex(ValueError, 'harness revision'):
-                m.compare(args)
-
-    def test_stage_common_examples_prefers_harness_checkout(self):
-        with tempfile.TemporaryDirectory(prefix='iris-parity-harness-stage-') as temporary:
-            root = Path(temporary)
-            source_repo = root / 'source'
-            baseline = root / 'baseline'
-            candidate = root / 'candidate'
-            harness_checkout = root / 'harness'
-            for checkout in (source_repo, baseline, candidate, harness_checkout):
-                (checkout / m.EXAMPLES).mkdir(parents=True)
-            for name in m.STAGED_EXAMPLES:
-                (candidate / m.EXAMPLES / name).write_text(
-                    'candidate bytes ' + name, encoding='utf-8')
-                (harness_checkout / m.EXAMPLES / name).write_text(
-                    'harness bytes ' + name, encoding='utf-8')
-            (candidate / m.BUILD_SCRIPT).write_text(
-                'candidate build', encoding='utf-8')
-            (harness_checkout / m.BUILD_SCRIPT).write_text(
-                'harness build', encoding='utf-8')
-            staged = m.stage_common_examples(
-                source_repo, baseline, candidate, harness_checkout)
-            for name in m.STAGED_EXAMPLES:
-                expected = ('harness bytes ' + name).encode()
-                for checkout in (baseline, candidate):
-                    target = checkout / m.EXAMPLES / name
-                    self.assertTrue(target.is_file())
-                    self.assertEqual(target.read_bytes(), expected)
-            for checkout in (baseline, candidate):
-                target = checkout / m.BUILD_SCRIPT
-                self.assertEqual(target.read_bytes(), b'harness build')
-            # Default path is unchanged: without the override the candidate
-            # bytes are staged. assemble() only sets harness_revision when the
-            # flag is given, so default reports gain no new key; the nested
-            # assemble closure is not reachable without a full compare() run,
-            # so (a)+(b) establish the pattern here.
-            self.assertEqual(staged[str(m.BUILD_SCRIPT)].read_bytes(),
-                             b'harness build')
 
 
 if __name__ == '__main__':
