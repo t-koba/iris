@@ -33,6 +33,9 @@ only and can never satisfy the release gate. With --aa-positive-control (or
 deterministic IRIS_PAIRED_SLOWDOWN_NS sleep inside the measured interval; the
 positive-control report is diagnostic-only, never gate evidence, and must show
 the injected slowdown via the existing equivalence analysis.
+With --harness-revision, staged examples come from that revision on both sides to
+isolate staged-harness layout effects; the report carries harness_revision and is
+diagnostic-only, never gate evidence (note default harness_sha256 still records the staged harness digest).
 """
 
 import argparse
@@ -1423,10 +1426,15 @@ def install_example(source, checkout, name):
     install_file(source, checkout, EXAMPLES / name)
 
 
-def stage_common_examples(repo, baseline, candidate):
-    """Share the candidate's v2 examples and build script on both sides."""
-    sources = {name: source_example(candidate, repo, name) for name in STAGED_EXAMPLES}
-    sources[str(BUILD_SCRIPT)] = source_file(candidate, repo, BUILD_SCRIPT)
+def stage_common_examples(repo, baseline, candidate, harness_checkout=None):
+    """Share the candidate's v2 examples and build script on both sides.
+
+    With harness_checkout, stage that revision's examples instead to isolate
+    staged-harness layout effects; toolchain pinning still comes from candidate.
+    """
+    origin = harness_checkout if harness_checkout is not None else candidate
+    sources = {name: source_example(origin, repo, name) for name in STAGED_EXAMPLES}
+    sources[str(BUILD_SCRIPT)] = source_file(origin, repo, BUILD_SCRIPT)
     for checkout in (baseline, candidate):
         for name in STAGED_EXAMPLES:
             install_example(sources[name], checkout, name)
@@ -1705,13 +1713,24 @@ def compare(args):
     positive_output = getattr(args, 'positive_output', None)
     aa_positive = getattr(args, 'aa_positive_control', False)
     hevc_phases = getattr(args, 'hevc_phases', False) is True
+    harness_revision = getattr(args, 'harness_revision', None)
+    # argparse always yields str-or-None; a Mock attribute (legacy test
+    # namespaces without the flag) counts as unset rather than a revision.
+    if not isinstance(harness_revision, str):
+        harness_revision = None
+    if harness_revision is not None:
+        require(SHA_PATTERN.fullmatch(harness_revision),
+                'harness revision must be a full SHA value')
+        require(not args.aa_control and not aa_positive and positive_output is None
+                and not args.linux_opt3_faults and not hevc_phases,
+                'harness revision does not run with A/A, fault-probe, or hevc-phases modes')
     if hevc_phases:
         require(not args.aa_control and not aa_positive and positive_output is None
-                and not args.linux_opt3_faults,
+                and not args.linux_opt3_faults and harness_revision is None,
                 'hevc-phases does not run with A/A or fault-probe modes')
     if args.linux_opt3_faults:
         require(not args.aa_control and not aa_positive and positive_output is None
-                and not hevc_phases,
+                and not hevc_phases and harness_revision is None,
                 'fault probe does not run with A/A controls')
     repo, corpus, output = args.repo.resolve(), args.corpus.resolve(), args.output.resolve()
     if positive_output is not None:
@@ -1732,13 +1751,18 @@ def compare(args):
     if args.aa_control or aa_positive:
         require(args.baseline == args.candidate,
                 'A/A controls require baseline and candidate to be the same revision')
-        require(not args.linux_opt3_faults and not hevc_phases,
+        require(not args.linux_opt3_faults and not hevc_phases
+                and harness_revision is None,
                 'A/A controls do not run with the fault probe')
     with tempfile.TemporaryDirectory(prefix='iris-parity-source-') as scratch, ExitStack() as stack:
         scratch = Path(scratch)
         baseline = stack.enter_context(worktree(repo, args.baseline, scratch, 'baseline'))
         candidate = stack.enter_context(worktree(repo, args.candidate, scratch, 'candidate'))
-        sources = stage_common_examples(repo, baseline, candidate)
+        harness_checkout = None
+        if harness_revision is not None:
+            harness_checkout = stack.enter_context(
+                worktree(repo, harness_revision, scratch, 'harness'))
+        sources = stage_common_examples(repo, baseline, candidate, harness_checkout)
         toolchain = pinned_toolchain(candidate)
         harness = sources[HARNESS]
         harness_sha = digest(harness)
@@ -1815,6 +1839,8 @@ def compare(args):
                     '2 warmups, 16 block medians); '
                     'no UI latency, platform or feature-parity claim.'),
             )
+            if harness_revision is not None:
+                body['harness_revision'] = harness_revision
             if diagnostic == 'aa':
                 body = mark_aa_control(body, True)
             elif diagnostic == 'positive':
@@ -1906,6 +1932,9 @@ def main():
                              'slowdown inside the measured interval; diagnostic-only, never gate evidence')
     parser.add_argument('--positive-output', type=Path, default=None,
                         help='with --aa-control, also write the positive-control report in one invocation')
+    parser.add_argument('--harness-revision', default=None,
+                        help='stage examples+build script from this revision on both sides; '
+                             'report-only harness A/B diagnostic, never gate evidence')
     parser.add_argument('--repo', type=Path, default=ROOT)
     parser.add_argument('--baseline', default=BASELINE_SHA)
     parser.add_argument('--candidate', required=True)

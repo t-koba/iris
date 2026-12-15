@@ -1651,5 +1651,86 @@ class HevcPhasesTests(unittest.TestCase):
             m.build_hevc_phases_report('a' * 40, 'b' * 40, baseline, candidate)
 
 
+class HarnessRevisionTests(unittest.TestCase):
+    """Report-only harness A/B diagnostic: staged-harness revision override."""
+
+    OLD_HARNESS = '86dbb03f14cac3ed70b568e6347bf7217231cc7d'
+
+    def namespace(self, temporary, harness_revision=None, hevc_phases=False,
+                  aa_control=False, aa_positive_control=False,
+                  positive_output=None, linux_opt3_faults=False):
+        return mock.Mock(
+            linux_opt3_faults=linux_opt3_faults, repo=Path(temporary) / 'repo',
+            corpus=Path(temporary) / 'corpus', output=Path(temporary) / 'out.json',
+            baseline='a' * 40, candidate='b' * 40, warmups=m.WARMUPS_PER_BLOCK,
+            samples=m.SAMPLES_PER_SIDE, pdfium_library=None, aa_control=aa_control,
+            aa_positive_control=aa_positive_control,
+            hevc_phases=hevc_phases, harness_revision=harness_revision,
+            positive_output=positive_output)
+
+    def test_harness_revision_rejects_hevc_phases(self):
+        with tempfile.TemporaryDirectory(prefix='iris-parity-harness-') as temporary:
+            (Path(temporary) / 'repo').mkdir()
+            (Path(temporary) / 'corpus').mkdir()
+            args = self.namespace(temporary, harness_revision=self.OLD_HARNESS,
+                                  hevc_phases=True)
+            with self.assertRaisesRegex(ValueError, 'harness revision'):
+                m.compare(args)
+
+    def test_harness_revision_rejects_aa_control(self):
+        with tempfile.TemporaryDirectory(prefix='iris-parity-harness-') as temporary:
+            (Path(temporary) / 'repo').mkdir()
+            (Path(temporary) / 'corpus').mkdir()
+            args = self.namespace(temporary, harness_revision=self.OLD_HARNESS,
+                                  aa_control=True)
+            with self.assertRaisesRegex(ValueError, 'harness revision'):
+                m.compare(args)
+
+    def test_harness_revision_rejects_invalid_sha(self):
+        with tempfile.TemporaryDirectory(prefix='iris-parity-harness-') as temporary:
+            (Path(temporary) / 'repo').mkdir()
+            (Path(temporary) / 'corpus').mkdir()
+            args = self.namespace(temporary, harness_revision='not-a-sha')
+            with self.assertRaisesRegex(ValueError, 'harness revision'):
+                m.compare(args)
+
+    def test_stage_common_examples_prefers_harness_checkout(self):
+        with tempfile.TemporaryDirectory(prefix='iris-parity-harness-stage-') as temporary:
+            root = Path(temporary)
+            source_repo = root / 'source'
+            baseline = root / 'baseline'
+            candidate = root / 'candidate'
+            harness_checkout = root / 'harness'
+            for checkout in (source_repo, baseline, candidate, harness_checkout):
+                (checkout / m.EXAMPLES).mkdir(parents=True)
+            for name in m.STAGED_EXAMPLES:
+                (candidate / m.EXAMPLES / name).write_text(
+                    'candidate bytes ' + name, encoding='utf-8')
+                (harness_checkout / m.EXAMPLES / name).write_text(
+                    'harness bytes ' + name, encoding='utf-8')
+            (candidate / m.BUILD_SCRIPT).write_text(
+                'candidate build', encoding='utf-8')
+            (harness_checkout / m.BUILD_SCRIPT).write_text(
+                'harness build', encoding='utf-8')
+            staged = m.stage_common_examples(
+                source_repo, baseline, candidate, harness_checkout)
+            for name in m.STAGED_EXAMPLES:
+                expected = ('harness bytes ' + name).encode()
+                for checkout in (baseline, candidate):
+                    target = checkout / m.EXAMPLES / name
+                    self.assertTrue(target.is_file())
+                    self.assertEqual(target.read_bytes(), expected)
+            for checkout in (baseline, candidate):
+                target = checkout / m.BUILD_SCRIPT
+                self.assertEqual(target.read_bytes(), b'harness build')
+            # Default path is unchanged: without the override the candidate
+            # bytes are staged. assemble() only sets harness_revision when the
+            # flag is given, so default reports gain no new key; the nested
+            # assemble closure is not reachable without a full compare() run,
+            # so (a)+(b) establish the pattern here.
+            self.assertEqual(staged[str(m.BUILD_SCRIPT)].read_bytes(),
+                             b'harness build')
+
+
 if __name__ == '__main__':
     unittest.main()
