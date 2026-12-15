@@ -1,7 +1,14 @@
 use unicode_normalization::UnicodeNormalization;
 
 pub fn normalize_text(input: &str) -> String {
+    // Drop control characters before NFKC: one sitting between a base
+    // letter and a combining mark would block composition on the first
+    // pass and let it happen on the second, breaking idempotency
+    // (fuzz target ngram_normalize). Kana folding still applies after.
     input
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>()
         .nfkc()
         .flat_map(char::to_lowercase)
         .filter_map(fold_char)
@@ -73,6 +80,15 @@ mod tests {
     #[test]
     fn normalizes_nfkc_case_and_kana() {
         assert_eq!(normalize_text(" ＡＢＣ かな ｶﾅ "), "abc カナ カナ");
+    }
+
+    #[test]
+    fn normalization_is_idempotent_across_controls() {
+        // Fuzz regression: the NUL between "A" and the combining caron
+        // must not defer composition to a second normalization pass.
+        let normalized = normalize_text("A\u{0}\u{30c}");
+        assert_eq!(normalized, "\u{1ce}");
+        assert_eq!(normalize_text(&normalized), normalized);
     }
 
     #[test]
