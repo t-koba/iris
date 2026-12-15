@@ -38,6 +38,7 @@ fn check(
     result: Option<ThumbnailResult>,
     start: Instant,
     require_nonuniform_pixels: bool,
+    announce: bool,
 ) -> Result<ThumbnailResult, Box<dyn Error>> {
     let thumb = result.ok_or_else(|| format!("{name}: preview extraction failed"))?;
     if thumb.format != ImageFormat::Jpeg {
@@ -62,14 +63,16 @@ fn check(
             return Err(format!("{name}: blank output").into());
         }
     }
-    println!(
-        "{name}: {}x{}, {} bytes, {:?}, single-run correctness diagnostic {:?}",
-        thumb.width,
-        thumb.height,
-        thumb.data.len(),
-        thumb.source,
-        start.elapsed()
-    );
+    if announce {
+        println!(
+            "{name}: {}x{}, {} bytes, {:?}, single-run correctness diagnostic {:?}",
+            thumb.width,
+            thumb.height,
+            thumb.data.len(),
+            thumb.source,
+            start.elapsed()
+        );
+    }
     Ok(thumb)
 }
 
@@ -740,6 +743,7 @@ fn check_fixture(
     filename: &str,
     path: &Path,
     hint: &ThumbnailHint,
+    announce: bool,
 ) -> Result<ThumbnailResult, Box<dyn Error>> {
     match filename {
         JPEG => {
@@ -754,6 +758,7 @@ fn check_fixture(
                 image_generic::extract_image_thumbnail(path, hint),
                 start,
                 true,
+                announce,
             )?;
             if (thumb.width, thumb.height) != (256, 192) {
                 return Err(format!("{filename}: unexpected JPEG thumbnail size").into());
@@ -767,6 +772,7 @@ fn check_fixture(
                 image_generic::extract_image_thumbnail(path, hint),
                 start,
                 false,
+                announce,
             )?;
             if (thumb.width, thumb.height) != (200, 200) {
                 return Err(format!("{filename}: unexpected passthrough size").into());
@@ -787,6 +793,7 @@ fn check_fixture(
                 raw::extract_raw_thumbnail(path, MAX_DIMENSION, &CancellationToken::new()),
                 start,
                 true,
+                announce,
             )?;
             if thumb.source != ThumbnailSource::EmbeddedPreview {
                 return Err(format!("{filename}: unexpected CR3 source").into());
@@ -805,6 +812,7 @@ fn check_fixture(
                 video::extract_video_thumbnail(path, MAX_DIMENSION),
                 start,
                 false, // Black fade-in (H.264) or unknown first-frame uniformity (HEVC).
+                announce,
             )?;
             if (thumb.width, thumb.height) != (256, 144) {
                 return Err(format!("{label}: unexpected video thumbnail size").into());
@@ -824,6 +832,7 @@ fn check_fixture(
                 pdf::extract_pdf_thumbnail(path, MAX_DIMENSION),
                 start,
                 true,
+                announce,
             )?;
             Ok(thumb)
         }
@@ -915,7 +924,7 @@ impl Corpus<'_> {
 
     #[cfg(target_os = "linux")]
     fn hevc_control(&self, pin: &(String, u64), scope: &str) -> Result<(), Box<dyn Error>> {
-        let thumb = check_fixture(HEVC, &self.dir.join(HEVC), &self.hint)?;
+        let thumb = check_fixture(HEVC, &self.dir.join(HEVC), &self.hint, true)?;
         let identity = runtime_identity()?;
         println!(
             "PREVIEW_CORRECTNESS {}",
@@ -1018,7 +1027,7 @@ fn run_paired_sampler(dir: &Path, j2k_path: &Path) -> Result<(), Box<dyn Error>>
     if digest_hex(&Sha256::digest(&j2k_bytes)) != SAMPLER_J2K_SHA256 {
         return Err("paired sampler: J2K SHA-256 does not match its pin".into());
     }
-    let check_one = |name: &str| check_fixture(name, &dir.join(name), &hint);
+    let check_one = |name: &str| check_fixture(name, &dir.join(name), &hint, false);
     let jpeg_thumb = check_one(JPEG)?;
     let small_thumb = check_one(SMALL)?;
     let cr3_thumb = check_one(CR3)?;
@@ -1247,7 +1256,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     if control == Some(faults::PINS) {
         return corpus.hevc_control(&pins[5], faults::PINS);
     }
-    let check_one = |name| check_fixture(name, &dir.join(name), &corpus.hint);
+    let check_one = |name| check_fixture(name, &dir.join(name), &corpus.hint, true);
     let jpeg_thumb = check_one(JPEG)?;
     #[cfg(target_os = "linux")]
     if control == Some(faults::JPEG) {
@@ -1415,6 +1424,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn quiet_check_validates_without_announcing() {
+        // The paired sampler owns stdout for its line protocol; fixture
+        // checks on that path must stay silent while validating fully.
+        let thumb = check(
+            "synthetic",
+            Some(thumbnail(7)),
+            std::time::Instant::now(),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!((thumb.width, thumb.height), (2, 2));
+        let announced = check(
+            "synthetic",
+            Some(thumbnail(7)),
+            std::time::Instant::now(),
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!((announced.width, announced.height), (2, 2));
     }
 
     #[test]
