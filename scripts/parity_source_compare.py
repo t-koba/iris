@@ -860,10 +860,14 @@ def build_hevc_phases_report(baseline_sha, candidate_sha, baseline_phases, candi
                 'demux/decode/scale/repack/encode work and its per-binary codegen/layout '
                 'effects only. Work present only in the real product path (e.g. product '
                 'input setup) is captured by unattributed_ns (library delta minus replica '
-                'phase-delta sum), validated by the IRIS_HEVC_PHASES_SLOWDOWN_NS control '
-                'which the producer injects on the candidate side only and which '
-                'sleeps only inside the library interval, so it must appear in '
-                'unattributed_ns. Replica scale via the ffmpeg-next wrapper with null '
+                'phase-delta sum). The replica runs immediately before each product '
+                'call in the same iteration (sequential warm-up the direct sampler '
+                'does not have), so this report is descriptive only: the '
+                'IRIS_HEVC_PHASES_SLOWDOWN_NS control (injected on the candidate side only, '
+                'sleeping inside the library interval, recorded as '
+                'library_slowdown_ns) checks the residual arithmetic when non-zero; '
+                'at zero it validates nothing about this draw. Replica scale via '
+                'the ffmpeg-next wrapper with null '
                 'filters and BILINEAR, equivalent to the product raw scaler.'),
     )
 
