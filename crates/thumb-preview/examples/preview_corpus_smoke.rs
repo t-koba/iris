@@ -1225,11 +1225,18 @@ fn hevc_fit_dimensions(src_w: u32, src_h: u32, max_dim: u32) -> (u32, u32) {
 /// Report-only HEVC phase attribution for the Linux parity delta.
 ///
 /// Sequential per-side loop (2 warmups + 30 measured); never gates evidence.
-/// Each phase mirrors the product `video::extract_video_thumbnail` path while
-/// the replica scale uses the safe `ffmpeg-next` wrapper (null filters,
-/// BILINEAR), equivalent to the product raw scaler.
+/// Replica phases are shared harness code compiled per side; they attribute
+/// only replica components (and per-binary layout effects on them). Each phase
+/// mirrors the product `video::extract_video_thumbnail` path while the replica
+/// scale uses the safe `ffmpeg-next` wrapper (null filters, BILINEAR),
+/// equivalent to the product raw scaler. Product-only work appears in the
+/// library-vs-replica residual computed by the producer; the
+/// `IRIS_HEVC_PHASES_SLOWDOWN_NS` product-only control sleeps inside the
+/// library interval and must land in that residual.
 #[allow(clippy::too_many_lines)]
 fn run_hevc_phases(dir: &Path) -> Result<(), Box<dyn Error>> {
+    let slowdown_ns =
+        parse_sampler_slowdown_ns(std::env::var_os("IRIS_HEVC_PHASES_SLOWDOWN_NS").as_deref())?;
     let path = dir.join(HEVC);
     let _ = ffmpeg_next::init();
     const WARMUPS: usize = 2;
@@ -1342,6 +1349,9 @@ fn run_hevc_phases(dir: &Path) -> Result<(), Box<dyn Error>> {
         let thumb = video::extract_video_thumbnail(&path, MAX_DIMENSION)
             .ok_or("hevc-phases: library extraction failed")?;
         std::hint::black_box(&thumb);
+        if slowdown_ns > 0 {
+            std::thread::sleep(std::time::Duration::from_nanos(slowdown_ns));
+        }
         let library_elapsed = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
         if iteration >= WARMUPS {

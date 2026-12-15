@@ -792,6 +792,9 @@ def build_hevc_phases_report(baseline_sha, candidate_sha, baseline_phases, candi
                 and type(candidate_phases.get(key)) is int,
                 f'hevc-phases: invalid phase timing for {key}')
     delta = {key: candidate_phases[key] - baseline_phases[key] for key in HEVC_PHASE_KEYS}
+    phase_delta_sum_ns = sum(delta[key] for key in HEVC_PHASE_KEYS if key != 'library_ns')
+    library_delta_ns = delta['library_ns']
+    unattributed_ns = library_delta_ns - phase_delta_sum_ns
     return dict(
         schema=HEVC_PHASES_SCHEMA,
         diagnostic_only=True,
@@ -800,10 +803,20 @@ def build_hevc_phases_report(baseline_sha, candidate_sha, baseline_phases, candi
         baseline=dict(baseline_phases),
         candidate=dict(candidate_phases),
         delta_ns=delta,
+        phase_delta_sum_ns=phase_delta_sum_ns,
+        library_delta_ns=library_delta_ns,
+        unattributed_ns=unattributed_ns,
         limits=('Report-only HEVC phase-attribution diagnostic; never release-gate evidence. '
                 'Sequential per-side loops (2 warmups + 30 measured), not paired interleaving. '
-                'Replica scale via the ffmpeg-next wrapper with null filters and BILINEAR, '
-                'equivalent to the product raw scaler.'),
+                'Replica phases are shared harness code compiled into each side\'s helper '
+                '(not per-revision product implementations), so they attribute replica '
+                'demux/decode/scale/repack/encode work and its per-binary codegen/layout '
+                'effects only. Work present only in the real product path (e.g. product '
+                'input setup) is captured by unattributed_ns (library delta minus replica '
+                'phase-delta sum), validated by the IRIS_HEVC_PHASES_SLOWDOWN_NS control '
+                'which sleeps only inside the library interval and must appear in '
+                'unattributed_ns. Replica scale via the ffmpeg-next wrapper with null '
+                'filters and BILINEAR, equivalent to the product raw scaler.'),
     )
 
 

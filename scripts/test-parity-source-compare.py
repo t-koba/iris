@@ -1567,6 +1567,16 @@ class HevcPhasesTests(unittest.TestCase):
         self.assertIn('never release-gate evidence', report['limits'])
         self.assertIn('not paired interleaving', report['limits'])
         self.assertIn('BILINEAR', report['limits'])
+        self.assertIn('unattributed', report['limits'])
+        self.assertIn('replica', report['limits'])
+        baseline = self.phases()
+        candidate = self.phases(open_ns=100 + 100000, decode_ns=200 + 50000,
+                                scale_ns=300 + 30000, repack_ns=400 + 10000,
+                                encode_ns=500 + 10000, library_ns=600 + 1000000)
+        report = m.build_hevc_phases_report('a' * 40, 'b' * 40, baseline, candidate)
+        self.assertEqual(report['phase_delta_sum_ns'], 200000)
+        self.assertEqual(report['library_delta_ns'], 1000000)
+        self.assertEqual(report['unattributed_ns'], 800000)
 
     def test_build_hevc_phases_report_rejects_dimension_mismatch(self):
         baseline = self.phases()
