@@ -1310,6 +1310,35 @@ class SameOperationSamplerTests(unittest.TestCase):
             else:
                 m.close_sampler_streams(process)
 
+    def test_sampler_startup_rejects_stdout_diagnostic_before_marker(self):
+        # A helper that prints a human fixture diagnostic to stdout before
+        # SAMPLER_CORPUS_CORRECTNESS desyncs the line protocol; startup must
+        # fail closed and reap it (regression: run 49430847706).
+        real_popen = subprocess.Popen
+        processes = []
+        script = ("import sys, time; sys.stdout.write("
+                  "'high-res JPEG diagnostic' + chr(10)); "
+                  "sys.stdout.flush(); time.sleep(30)")
+
+        def spawn(*args, **kwargs):
+            process = real_popen(
+                [sys.executable, '-c', script],
+                stdin=kwargs['stdin'], stdout=kwargs['stdout'],
+                stderr=kwargs['stderr'], text=kwargs['text'],
+                bufsize=kwargs['bufsize'])
+            processes.append(process)
+            return process
+
+        with mock.patch.object(m, 'cargo_env', return_value={}), \
+                mock.patch.object(m.subprocess, 'Popen', side_effect=spawn):
+            with self.assertRaisesRegex(
+                    ValueError, 'expected sampler corpus correctness'):
+                m.start_sampler(
+                    'checkout', Path('helper'), Path('corpus'), 'fixture',
+                    'a' * 40, None, 0, None, 'polluted helper')
+        self.assertEqual(len(processes), 1)
+        self.assertIsNotNone(processes[0].poll())
+
     def test_sampler_startup_timeout_terminates_and_reaps_helper(self):
         real_popen = subprocess.Popen
         processes = []

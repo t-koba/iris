@@ -63,17 +63,31 @@ fn check(
             return Err(format!("{name}: blank output").into());
         }
     }
-    if announce {
-        println!(
+    if let Some(diagnostic) = check_diagnostic(name, &thumb, start, announce) {
+        println!("{diagnostic}");
+    }
+    Ok(thumb)
+}
+
+/// The single-run diagnostic `check` may announce, or `None` when the caller
+/// owns stdout (the paired sampler's line protocol starts with this
+/// fixture's correctness record, so any diagnostic line would desync it).
+fn check_diagnostic(
+    name: &str,
+    thumb: &ThumbnailResult,
+    start: Instant,
+    announce: bool,
+) -> Option<String> {
+    announce.then(|| {
+        format!(
             "{name}: {}x{}, {} bytes, {:?}, single-run correctness diagnostic {:?}",
             thumb.width,
             thumb.height,
             thumb.data.len(),
             thumb.source,
             start.elapsed()
-        );
-    }
-    Ok(thumb)
+        )
+    })
 }
 
 fn compiled_build_settings() -> Result<(&'static str, Option<&'static str>), Box<dyn Error>> {
@@ -1430,14 +1444,16 @@ mod tests {
     fn quiet_check_validates_without_announcing() {
         // The paired sampler owns stdout for its line protocol; fixture
         // checks on that path must stay silent while validating fully.
-        let thumb = check(
-            "synthetic",
-            Some(thumbnail(7)),
-            std::time::Instant::now(),
-            false,
-            false,
-        )
-        .unwrap();
+        // Pin the diagnostic itself: removing the announce guard makes the
+        // quiet call produce a line and fails here, not just downstream.
+        let start = std::time::Instant::now();
+        let quiet = thumbnail(7);
+        assert_eq!(check_diagnostic("synthetic", &quiet, start, false), None);
+        let diagnostic = check_diagnostic("synthetic", &quiet, start, true)
+            .unwrap_or_else(|| panic!("announcing check produces its diagnostic"));
+        assert!(diagnostic.starts_with("synthetic: 2x2"), "{diagnostic}");
+        assert!(diagnostic.contains("single-run correctness diagnostic"));
+        let thumb = check("synthetic", Some(quiet), start, false, false).unwrap();
         assert_eq!((thumb.width, thumb.height), (2, 2));
         let announced = check(
             "synthetic",
