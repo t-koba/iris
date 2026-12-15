@@ -179,15 +179,31 @@ def equivalence_upper_bound_ns(balanced, t_critical):
             "invalid balanced sums for equivalence bound")
     require(type(t_critical) is float and t_critical > 0,
             "invalid equivalence t multiplier")
+    mean, _lower, upper, deviation = _balanced_bounds_ns(balanced, t_critical)
+    return mean, upper, deviation
+
+
+def _balanced_bounds_ns(balanced, t_critical):
+    """Mean, directional lower bound, upper bound and sd over balanced estimates.
+
+    The lower bound mirrors the upper bound in the slowdown direction
+    (``mean - t_critical * sd / sqrt(n)``); a zero-variance profile carries
+    no sampling uncertainty, so both bounds equal the mean.
+    """
+    require(type(balanced) is list and len(balanced) >= 2
+            and all(type(value) is int for value in balanced),
+            "invalid balanced sums for equivalence bound")
+    require(type(t_critical) is float and t_critical > 0,
+            "invalid equivalence t multiplier")
     count = len(balanced)
     estimates = [value / 2.0 for value in balanced]
     mean = sum(estimates) / count
     if all(estimate == mean for estimate in estimates):
-        return mean, mean, 0.0
+        return mean, mean, mean, 0.0
     variance = sum((estimate - mean) ** 2 for estimate in estimates) / (count - 1)
     deviation = math.sqrt(variance)
-    upper = mean + t_critical * (deviation / math.sqrt(count))
-    return mean, upper, deviation
+    margin_of_error = t_critical * (deviation / math.sqrt(count))
+    return mean, mean - margin_of_error, mean + margin_of_error, deviation
 
 
 def aa_control_summary(report, policy):
@@ -238,9 +254,12 @@ def positive_control_summary(report, policy):
 
     Requires the positive-control marker (never gate evidence) and recomputes
     the gate's equivalence statistics with the unchanged policy thresholds.
-    Every paired operation must show a positive effect with its upper bound
-    above the policy margin; otherwise the control failed to detect the known
-    slowdown and this raises fail-closed. Malformed input also fails closed.
+    Detection is positive evidence in the slowdown direction: every paired
+    operation's directional lower bound (effect minus t times its standard
+    error) must exceed the policy margin. An upper bound above the margin
+    alone proves nothing, since high variance can produce it from noise, so
+    a near-zero effect with wide dispersion stays inconclusive and this
+    raises fail-closed. Malformed input also fails closed.
     """
     require(type(report) is dict, 'invalid positive-control report')
     require(report.get('diagnostic_control') == POSITIVE_CONTROL_MARKER,
@@ -275,17 +294,18 @@ def positive_control_summary(report, policy):
                 f'invalid positive-control baseline median for {operation}')
         require(type(delta) is int and delta > 0,
                 f'positive control not detected for {operation}')
-        effect, upper, deviation = equivalence_upper_bound_ns(
+        effect, lower, upper, deviation = _balanced_bounds_ns(
             balanced, multiplier)
         margin = relative * baseline
-        require(upper > margin,
+        require(lower > margin,
                 f'positive control not detected for {operation}: '
-                f'upper bound {upper:.3f}ns does not exceed margin {margin:.3f}ns')
+                f'lower bound {lower:.3f}ns does not exceed margin {margin:.3f}ns')
         summary.append(dict(operation=operation, baseline_median_ns=baseline,
                             effect_ns=effect, sd_ns=deviation,
+                            lower_bound_ns=lower,
                             upper_bound_ns=upper, margin_ns=margin,
                             within_margin=upper <= margin,
-                            detected=upper > margin))
+                            detected=lower > margin))
     return summary
 
 

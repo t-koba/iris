@@ -40,6 +40,7 @@ import copy
 from contextlib import ExitStack, contextmanager
 import hashlib
 import json
+import math
 import ntpath
 import os
 from pathlib import Path
@@ -111,6 +112,13 @@ PARITY_CLAIM = "none; report-only diagnostic, release hold unchanged"
 AA_CONTROL_MARKER = "aa-same-build"
 POSITIVE_CONTROL_MARKER = "aa-positive-control"
 POSITIVE_SLOWDOWN_NS = 3000000
+# Mirrors release-parity policy (scripts/release-parity.json): the positive
+# control's directional detection bound uses the same t multiplier and
+# relative margin as the equivalence gate. Detection requires the lower
+# bound (effect - t * sd / sqrt(n) over order-balanced estimates) to exceed
+# the margin, so high-variance noise alone cannot count as detection.
+POSITIVE_T_CRITICAL_DF7 = 3.94668386632081
+POSITIVE_MIN_RELATIVE_EFFECT = 0.02
 SLOWDOWN_ENV = "IRIS_PAIRED_SLOWDOWN_NS"
 SAMPLER_MODE = "--paired-sampler"
 SAMPLER_READY = "SAMPLER_READY"
@@ -1564,7 +1572,14 @@ def pool_round_sections(rounds, side, name, operations, label):
 
 
 def verify_positive_detection(paired_corpus, paired_j2k, label):
-    """Fail closed unless the injected slowdown is visible on every operation."""
+    """Fail closed unless the injected slowdown is detected on every operation.
+
+    Detection is positive evidence in the slowdown direction: the
+    directional lower bound over the order-balanced estimates must exceed
+    the margin (POSITIVE_MIN_RELATIVE_EFFECT times the baseline median).
+    A merely positive median or an upper bound crossing the margin can be
+    produced by noise alone and does not count as detection.
+    """
     require(type(paired_corpus) is list and paired_corpus,
             f'{label}: missing positive-control paired latency')
     require(type(paired_j2k) is dict, f'{label}: missing positive-control J2K')
@@ -1575,6 +1590,27 @@ def verify_positive_detection(paired_corpus, paired_j2k, label):
                 f'{label}: invalid positive-control operation')
         require(type(delta) is int and delta > 0,
                 f'{label}: {operation} positive-control slowdown was not detected')
+        balanced = pair.get('balanced_delta_sums_ns')
+        baseline = pair.get('baseline_median_ns')
+        require(type(balanced) is list and len(balanced) >= 2
+                and all(type(value) is int for value in balanced),
+                f'{label}: invalid positive-control balanced sums for {operation}')
+        require(type(baseline) is int and baseline > 0,
+                f'{label}: invalid positive-control baseline median for {operation}')
+        estimates = [value / 2.0 for value in balanced]
+        count = len(estimates)
+        effect = sum(estimates) / count
+        if all(estimate == effect for estimate in estimates):
+            deviation = 0.0
+        else:
+            variance = (sum((estimate - effect) ** 2 for estimate in estimates)
+                        / (count - 1))
+            deviation = math.sqrt(variance)
+        lower = effect - POSITIVE_T_CRITICAL_DF7 * (deviation / math.sqrt(count))
+        margin = POSITIVE_MIN_RELATIVE_EFFECT * baseline
+        require(lower > margin,
+                f'{label}: {operation} positive-control slowdown was not detected: '
+                f'lower bound {lower:.3f}ns does not exceed margin {margin:.3f}ns')
 
 
 def collect_with_binaries(checkouts, binaries, shas, libraries, corpus, fixture,

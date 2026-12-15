@@ -1218,18 +1218,56 @@ class AaControlTests(unittest.TestCase):
             m.mark_positive_control([], True)
 
     def test_positive_control_detection_requires_slowdown_on_every_operation(self):
-        good = [dict(operation=op, candidate_minus_baseline_ns=100,
+        # Calibrated near the decision scale: effect 5000 ns vs 2000 ns margin
+        # (2% of 100000) with zero dispersion detects.
+        good = [dict(operation=op, candidate_minus_baseline_ns=5000,
                      baseline_median_ns=100000,
-                     balanced_delta_sums_ns=[200] * 8) for op in m.CORPUS_INPUTS]
+                     balanced_delta_sums_ns=[10000] * 8) for op in m.CORPUS_INPUTS]
         good_j2k = dict(operation=m.J2K_OPERATION,
-                        candidate_minus_baseline_ns=100,
+                        candidate_minus_baseline_ns=5000,
                         baseline_median_ns=100000,
-                        balanced_delta_sums_ns=[200] * 8)
+                        balanced_delta_sums_ns=[10000] * 8)
         m.verify_positive_detection(good, good_j2k, 'positive')
         bad = copy.deepcopy(good)
         bad[0]['candidate_minus_baseline_ns'] = 0
         with self.assertRaisesRegex(ValueError, 'not detected'):
             m.verify_positive_detection(bad, good_j2k, 'positive')
+
+    def test_positive_control_detection_rejects_high_variance_near_zero(self):
+        """Effect +1 ns with ~53k SD must stay inconclusive, not detected.
+
+        The equivalence upper bound exceeds the 20000 ns margin here, but
+        upper-bound crossing from noise is not detection evidence.
+        """
+        noisy = [106906, -106900] * 4
+        pairs = [dict(operation=op, candidate_minus_baseline_ns=1,
+                      baseline_median_ns=1000000,
+                      balanced_delta_sums_ns=list(noisy))
+                 for op in m.CORPUS_INPUTS]
+        j2k = dict(operation=m.J2K_OPERATION, candidate_minus_baseline_ns=1,
+                   baseline_median_ns=1000000,
+                   balanced_delta_sums_ns=list(noisy))
+        with self.assertRaisesRegex(ValueError, 'not detected'):
+            m.verify_positive_detection(pairs, j2k, 'positive')
+
+    def test_positive_control_detection_near_margin_requires_precision(self):
+        """Same near-margin effect with wide dispersion stays inconclusive."""
+        pairs = [dict(operation=op, candidate_minus_baseline_ns=5000,
+                      baseline_median_ns=100000,
+                      balanced_delta_sums_ns=[30000, -10000] * 4)
+                 for op in m.CORPUS_INPUTS]
+        j2k = dict(operation=m.J2K_OPERATION, candidate_minus_baseline_ns=5000,
+                   baseline_median_ns=100000,
+                   balanced_delta_sums_ns=[30000, -10000] * 4)
+        with self.assertRaisesRegex(ValueError, 'not detected'):
+            m.verify_positive_detection(pairs, j2k, 'positive')
+
+    def test_positive_control_constants_match_release_policy(self):
+        policy = json.loads(
+            (ROOT / 'scripts' / 'release-parity.json').read_text(encoding='utf-8'))
+        self.assertEqual(m.POSITIVE_T_CRITICAL_DF7, policy['t_critical_df7'])
+        self.assertEqual(m.POSITIVE_MIN_RELATIVE_EFFECT,
+                         policy['min_relative_effect'])
 
 
 class SameOperationSamplerTests(unittest.TestCase):

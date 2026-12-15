@@ -902,6 +902,7 @@ class ReleaseParityTests(unittest.TestCase):
             self.assertFalse(entry["within_margin"])
             self.assertGreater(entry["effect_ns"], 0)
             self.assertGreater(entry["upper_bound_ns"], entry["margin_ns"])
+            self.assertGreater(entry["lower_bound_ns"], entry["margin_ns"])
         # The same report must never satisfy the gate.
         self.save("linux", report)
         result = self.assert_rejected()
@@ -918,6 +919,51 @@ class ReleaseParityTests(unittest.TestCase):
             m.positive_control_summary(report, policy)
         with self.assertRaises(ValueError):
             m.positive_control_summary(make_report("linux"), policy)
+
+    def _positive_report(self, balanced, baseline_median, delta):
+        report = make_report("linux", baseline_median=baseline_median,
+                             candidate_median=baseline_median + delta)
+        report["diagnostic_control"] = m.POSITIVE_CONTROL_MARKER
+        report["gate_eligible"] = False
+        for pair in report["paired_latency"] + [report["paired_j2k"]]:
+            pair["balanced_delta_sums_ns"] = list(balanced)
+            pair["baseline_median_ns"] = baseline_median
+            pair["candidate_minus_baseline_ns"] = delta
+        return report
+
+    def test_positive_control_summary_rejects_noise_only_upper_crossing(self):
+        """Effect +1 ns, sd ~57k ns, margin 20000 ns: upper crosses, lower does not.
+
+        Detection requires the directional lower bound above the margin, so
+        high variance alone must remain inconclusive.
+        """
+        policy = json.loads(POLICY.read_text(encoding="utf-8"))
+        balanced = [106906, -106900] * 4
+        _effect, upper, _sd = m.equivalence_upper_bound_ns(
+            balanced, policy["t_critical_df7"])
+        self.assertGreater(upper, 20000)
+        report = self._positive_report(balanced, baseline_median=1000000, delta=1)
+        with self.assertRaisesRegex(ValueError, "not detected"):
+            m.positive_control_summary(report, policy)
+
+    def test_positive_control_summary_detects_near_margin_slowdown(self):
+        """Effect modestly above the margin with zero dispersion detects."""
+        policy = json.loads(POLICY.read_text(encoding="utf-8"))
+        report = self._positive_report([6000] * 8, baseline_median=100000,
+                                       delta=3000)
+        summary = m.positive_control_summary(report, policy)
+        for entry in summary:
+            self.assertTrue(entry["detected"])
+            self.assertEqual(entry["lower_bound_ns"], 3000.0)
+            self.assertEqual(entry["margin_ns"], 2000.0)
+
+    def test_positive_control_summary_near_margin_wide_dispersion_inconclusive(self):
+        """Same near-margin effect with wide dispersion does not detect."""
+        policy = json.loads(POLICY.read_text(encoding="utf-8"))
+        report = self._positive_report([30000, -10000] * 4,
+                                       baseline_median=100000, delta=5000)
+        with self.assertRaisesRegex(ValueError, "not detected"):
+            m.positive_control_summary(report, policy)
 
     def test_release_policy_thresholds_unchanged(self):
         """Gate thresholds, margins and operation family stay pinned."""
