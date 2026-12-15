@@ -1763,6 +1763,16 @@ def compare(args):
         require(type(schedule_rounds) is int and schedule_rounds >= 4
                 and schedule_rounds % 2 == 0,
                 'schedule rounds must be an even integer of at least 4')
+    same_binary = getattr(args, 'aa_same_binary', False) is True
+    if same_binary:
+        require(args.aa_control and not aa_positive
+                and positive_output is None and not hevc_phases
+                and harness_revision is None and not args.linux_opt3_faults,
+                'same-binary variant requires plain --aa-control')
+        require(args.baseline == args.candidate,
+                'same-binary A/A requires identical baseline and candidate revisions')
+        require(schedule_rounds is None,
+                'same-binary requires the default schedule')
     ROUNDS = 16 if schedule_rounds is None else schedule_rounds
     SAMPLES_PER_SIDE = ROUNDS * BLOCK_SAMPLES
     ROUND_ORDER = _alternating_round_order(ROUNDS)
@@ -1939,11 +1949,24 @@ def compare(args):
             require_positive_detection(positive_report)
             return output
         try:
-            reports = build_sampler_report(
-                checkouts, shas, libraries, corpus, fixture, toolchain, 0,
-                'paired sampler')
+            same_binary_sha = None
+            if same_binary:
+                helper = build_sampler_helper(
+                    checkouts['candidate'], toolchain, 'candidate sampler build')
+                binaries = dict(baseline=helper, candidate=helper)
+                reports = collect_with_binaries(
+                    checkouts, binaries, shas, libraries, corpus, fixture,
+                    toolchain, 0, 'paired sampler')
+                same_binary_sha = hashlib.sha256(
+                    Path(helper).read_bytes()).hexdigest()
+            else:
+                reports = build_sampler_report(
+                    checkouts, shas, libraries, corpus, fixture, toolchain, 0,
+                    'paired sampler')
             report = assemble(
                 reports, diagnostic='aa' if args.aa_control else None)
+            if same_binary:
+                report['same_binary_helper_sha256'] = same_binary_sha
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_text(report_bytes(report), encoding='utf-8')
         finally:
@@ -1962,6 +1985,11 @@ def main():
     parser.add_argument('--aa-control', action='store_true',
                         help='same-build noise-floor control: requires --baseline == --candidate; '
                              'labels the report diagnostic so it can never satisfy the release gate')
+    parser.add_argument('--aa-same-binary', action='store_true',
+                        help='diagnostic A/A only: build the candidate helper once and launch '
+                             'that same binary for both sampler sides; records '
+                             'same_binary_helper_sha256; requires plain --aa-control with '
+                             'the default schedule; never gate evidence')
     parser.add_argument('--aa-positive-control', action='store_true',
                         help='same-build positive control: candidate injects a deterministic '
                              'slowdown inside the measured interval; diagnostic-only, never gate evidence')

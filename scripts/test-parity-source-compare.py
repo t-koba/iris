@@ -1257,11 +1257,12 @@ class PositiveControlProducerTests(unittest.TestCase):
             return False
 
     def _args(self, temporary, aa_control, aa_positive_control,
-              positive_output=None, schedule_rounds=None):
+              positive_output=None, schedule_rounds=None, aa_same_binary=False):
         return argparse.Namespace(
             linux_opt3_faults=False, hevc_phases=False, harness_revision=None,
             aa_control=aa_control, aa_positive_control=aa_positive_control,
             positive_output=positive_output, schedule_rounds=schedule_rounds,
+            aa_same_binary=aa_same_binary,
             repo=Path(temporary) / 'repo',
             corpus=Path(temporary) / 'corpus',
             output=Path(temporary) / 'out.json', baseline='a' * 40,
@@ -1418,6 +1419,73 @@ class PositiveControlProducerTests(unittest.TestCase):
                              ['candidate', 'baseline'])
             self.assertIn('32 rounds x 15 matched pairs (480 samples',
                           body['limits'])
+            self.assertEqual(m.ROUNDS, 16)
+            self.assertEqual(m.SAMPLES_PER_SIDE, 240)
+            self.assertEqual(len(m.ROUND_ORDER), 16)
+
+    def test_same_binary_rejected_without_plain_aa_control(self):
+        with tempfile.TemporaryDirectory(
+                prefix='iris-parity-same-binary-mode-') as temporary:
+            (Path(temporary) / 'repo').mkdir()
+            (Path(temporary) / 'corpus').mkdir()
+            args = self._args(temporary, aa_control=False,
+                              aa_positive_control=False, aa_same_binary=True)
+            with self.assertRaisesRegex(ValueError, 'plain --aa-control'):
+                m.compare(args)
+            args = self._args(temporary, aa_control=True,
+                              aa_positive_control=False, aa_same_binary=True)
+            args.candidate = 'b' * 40
+            with self.assertRaisesRegex(ValueError, 'identical baseline'):
+                m.compare(args)
+            args = self._args(temporary, aa_control=True,
+                              aa_positive_control=False, schedule_rounds=32,
+                              aa_same_binary=True)
+            args.samples = 480
+            with self.assertRaisesRegex(ValueError, 'default schedule'):
+                m.compare(args)
+            self.assertEqual(m.ROUNDS, 16)
+            self.assertEqual(m.SAMPLES_PER_SIDE, 240)
+
+    def test_same_binary_uses_single_helper_for_both_sides_and_restores(self):
+        import hashlib
+        with tempfile.TemporaryDirectory(
+                prefix='iris-parity-same-binary-') as temporary:
+            (Path(temporary) / 'repo').mkdir()
+            (Path(temporary) / 'corpus').mkdir()
+            args = self._args(temporary, aa_control=True,
+                              aa_positive_control=False, aa_same_binary=True)
+            helper = Path(temporary) / 'same-binary-helper'
+            helper_bytes = b'stub-same-binary-helper'
+            helper.write_bytes(helper_bytes)
+            expected_sha = hashlib.sha256(helper_bytes).hexdigest()
+            seen_binaries = []
+            build_mock = mock.MagicMock(return_value=helper)
+
+            def fake_start(checkout, binary, corpus, fixture, sha, library,
+                           slowdown, toolchain, label):
+                seen_binaries.append(binary)
+                return object(), {}
+
+            self._enter(self._producer_stubs(temporary) + [
+                mock.patch.object(m, 'build_sampler_helper', build_mock),
+                mock.patch.object(m, 'start_sampler', side_effect=fake_start),
+                mock.patch.object(m, 'collect_sampler_pairs',
+                                  return_value={}),
+                mock.patch.object(m, 'stop_sampler', return_value=None),
+                mock.patch.object(
+                    m, 'build_sampler_sections',
+                    return_value={'baseline': {'corpus': {}, 'j2k': {}},
+                                  'candidate': {'corpus': {}, 'j2k': {}}}),
+            ])
+            m.compare(args)
+            self.assertEqual(build_mock.call_count, 1)
+            self.assertEqual(len(seen_binaries), 2)
+            self.assertEqual(seen_binaries[0], helper)
+            self.assertEqual(seen_binaries[1], helper)
+            body = json.loads(args.output.read_text(encoding='utf-8'))
+            self.assertEqual(body['same_binary_helper_sha256'], expected_sha)
+            self.assertIs(body['gate_eligible'], False)
+            self.assertEqual(body['diagnostic_control'], 'aa-same-build')
             self.assertEqual(m.ROUNDS, 16)
             self.assertEqual(m.SAMPLES_PER_SIDE, 240)
             self.assertEqual(len(m.ROUND_ORDER), 16)

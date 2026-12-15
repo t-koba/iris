@@ -1594,21 +1594,6 @@ jobs:
         run: python3 scripts/fetch-preview-corpus.py --output "$RUNNER_TEMP/iris-preview-corpus"
       - name: Set Linux product build profile (opt-level from shared profile, as parity-linux)
         run: echo "CARGO_PROFILE_RELEASE_OPT_LEVEL=$(python3 scripts/product_build_profile.py --platform linux)" >> "$GITHUB_ENV"
-      - name: Hash helpers built from same revision in two worktrees (diagnostic only)
-        continue-on-error: true
-        shell: bash
-        env:
-          FFMPEG_DIR: ${{ github.workspace }}/build/linux-ffmpeg
-          PKG_CONFIG_PATH: ${{ github.workspace }}/build/linux-ffmpeg/lib/pkgconfig
-          PKG_CONFIG_LIBDIR: ${{ github.workspace }}/build/linux-ffmpeg/lib/pkgconfig
-          LD_LIBRARY_PATH: ${{ github.workspace }}/build/linux-ffmpeg/lib
-        run: |
-          git worktree add $RUNNER_TEMP/wt-main $GITHUB_SHA
-          git worktree add $RUNNER_TEMP/wt-alt $GITHUB_SHA
-          (cd $RUNNER_TEMP/wt-main && cargo build --release --locked --offline --example preview_corpus_smoke)
-          sha256sum $RUNNER_TEMP/wt-main/target/release/examples/preview_corpus_smoke
-          (cd $RUNNER_TEMP/wt-alt && cargo build --release --locked --offline --example preview_corpus_smoke)
-          sha256sum $RUNNER_TEMP/wt-alt/target/release/examples/preview_corpus_smoke
       - name: Produce Linux A/A repetition 1 (diagnostic only)
         continue-on-error: true
         shell: bash
@@ -1617,7 +1602,7 @@ jobs:
           PKG_CONFIG_PATH: ${{ github.workspace }}/build/linux-ffmpeg/lib/pkgconfig
           PKG_CONFIG_LIBDIR: ${{ github.workspace }}/build/linux-ffmpeg/lib/pkgconfig
           LD_LIBRARY_PATH: ${{ github.workspace }}/build/linux-ffmpeg/lib
-        run: python3 scripts/parity_source_compare.py --repo . --aa-control --baseline $GITHUB_SHA --candidate $GITHUB_SHA --corpus "$RUNNER_TEMP/iris-preview-corpus" --pdfium-library "$RUNNER_TEMP/iris-pdfium-stage/usr/lib/iris/libpdfium.so" --output audit/parity/aa-linux-rep1.json
+        run: python3 scripts/parity_source_compare.py --repo . --aa-control --aa-same-binary --baseline $GITHUB_SHA --candidate $GITHUB_SHA --corpus "$RUNNER_TEMP/iris-preview-corpus" --pdfium-library "$RUNNER_TEMP/iris-pdfium-stage/usr/lib/iris/libpdfium.so" --output audit/parity/aa-linux-rep1.json
       - name: Produce Linux A/A repetition 2 (diagnostic only)
         continue-on-error: true
         shell: bash
@@ -1626,7 +1611,7 @@ jobs:
           PKG_CONFIG_PATH: ${{ github.workspace }}/build/linux-ffmpeg/lib/pkgconfig
           PKG_CONFIG_LIBDIR: ${{ github.workspace }}/build/linux-ffmpeg/lib/pkgconfig
           LD_LIBRARY_PATH: ${{ github.workspace }}/build/linux-ffmpeg/lib
-        run: python3 scripts/parity_source_compare.py --repo . --aa-control --baseline $GITHUB_SHA --candidate $GITHUB_SHA --corpus "$RUNNER_TEMP/iris-preview-corpus" --pdfium-library "$RUNNER_TEMP/iris-pdfium-stage/usr/lib/iris/libpdfium.so" --output audit/parity/aa-linux-rep2.json
+        run: python3 scripts/parity_source_compare.py --repo . --aa-control --aa-same-binary --baseline $GITHUB_SHA --candidate $GITHUB_SHA --corpus "$RUNNER_TEMP/iris-preview-corpus" --pdfium-library "$RUNNER_TEMP/iris-pdfium-stage/usr/lib/iris/libpdfium.so" --output audit/parity/aa-linux-rep2.json
       - name: Produce Linux A/A repetition 3 (diagnostic only)
         continue-on-error: true
         shell: bash
@@ -1635,7 +1620,7 @@ jobs:
           PKG_CONFIG_PATH: ${{ github.workspace }}/build/linux-ffmpeg/lib/pkgconfig
           PKG_CONFIG_LIBDIR: ${{ github.workspace }}/build/linux-ffmpeg/lib/pkgconfig
           LD_LIBRARY_PATH: ${{ github.workspace }}/build/linux-ffmpeg/lib
-        run: python3 scripts/parity_source_compare.py --repo . --aa-control --baseline $GITHUB_SHA --candidate $GITHUB_SHA --corpus "$RUNNER_TEMP/iris-preview-corpus" --pdfium-library "$RUNNER_TEMP/iris-pdfium-stage/usr/lib/iris/libpdfium.so" --output audit/parity/aa-linux-rep3.json
+        run: python3 scripts/parity_source_compare.py --repo . --aa-control --aa-same-binary --baseline $GITHUB_SHA --candidate $GITHUB_SHA --corpus "$RUNNER_TEMP/iris-preview-corpus" --pdfium-library "$RUNNER_TEMP/iris-pdfium-stage/usr/lib/iris/libpdfium.so" --output audit/parity/aa-linux-rep3.json
       - name: Summarize Linux repeated A/A HEVC rows (diagnostic only)
         continue-on-error: true
         shell: bash
