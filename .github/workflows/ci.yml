@@ -1567,6 +1567,10 @@ jobs:
         shell: bash
         env:
           IRIS_HEVC_PHASES_SLOWDOWN_NS: "3000000"
+          FFMPEG_DIR: ${{ github.workspace }}/build/linux-ffmpeg
+          PKG_CONFIG_PATH: ${{ github.workspace }}/build/linux-ffmpeg/lib/pkgconfig
+          PKG_CONFIG_LIBDIR: ${{ github.workspace }}/build/linux-ffmpeg/lib/pkgconfig
+          LD_LIBRARY_PATH: ${{ github.workspace }}/build/linux-ffmpeg/lib
         run: python3 scripts/parity_source_compare.py --hevc-phases --repo . --corpus "$RUNNER_TEMP/iris-preview-corpus" --output audit/parity/hevc-phases-control.json --baseline 8e55c491f27b3cb9ca7c7245610812d3e7dcb5cc --candidate $GITHUB_SHA
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
