@@ -1188,6 +1188,7 @@ fn run_paired_sampler(dir: &Path, j2k_path: &Path) -> Result<(), Box<dyn Error>>
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn child(dir: &Path, mode: &str) -> Result<(), Box<dyn Error>> {
     let status = Command::new(std::env::current_exe()?)
         .arg(dir)
