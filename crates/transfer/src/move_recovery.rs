@@ -129,14 +129,21 @@ pub(crate) mod retention {
         Rename,
     }
 
+    fn selected_paths(
+        store: &JobStore,
+        selected: &MoveRecovery,
+    ) -> Result<(PathBuf, PathBuf), Refused> {
+        if !selected_on_disk(store, selected) {
+            return Err(Refused::Journal);
+        }
+        selected.paths().map_err(|_| Refused::Journal)
+    }
+
     /// Resolve only the selected row, never either file. Transfer the pin
     /// to the writer: even after a reply timeout it may still remove the row.
     /// On journal error, drain the writer and reload rather than assume failure.
     pub(crate) fn acknowledge(store: &JobStore, selected: &MoveRecovery) -> Result<(), Refused> {
-        if !selected_on_disk(store, selected) {
-            return Err(Refused::Journal);
-        }
-        let (original, retained) = selected.paths().map_err(|_| Refused::Journal)?;
+        let (original, retained) = selected_paths(store, selected)?;
         validate_recovery_locations(&original, &retained, &selected.recovery_id)
             .map_err(|_| Refused::Pin)?;
         let proof = hold(selected, &original, selected.original_parent).ok_or(Refused::Pin)?;
@@ -152,10 +159,7 @@ pub(crate) mod retention {
     /// Blocking, explicit restore only. Neither success nor refusal resolves
     /// the record. The last journal observation is not a lock on the row.
     pub(crate) fn restore(store: &JobStore, selected: &MoveRecovery) -> Result<(), Refused> {
-        if !selected_on_disk(store, selected) {
-            return Err(Refused::Journal);
-        }
-        let (original, retained) = selected.paths().map_err(|_| Refused::Journal)?;
+        let (original, retained) = selected_paths(store, selected)?;
         let id = |index| windows_file_id(selected.volume, index);
         // hold validates both recorded locations before opening either path.
         let held = RecoveryRestore::hold(
@@ -180,10 +184,7 @@ pub(crate) mod retention {
     /// checkable and retryable. The destination is never opened, renamed
     /// or removed.
     pub(crate) fn discard(store: &JobStore, selected: &MoveRecovery) -> Result<(), Refused> {
-        if !selected_on_disk(store, selected) {
-            return Err(Refused::Journal);
-        }
-        let (original, retained) = selected.paths().map_err(|_| Refused::Journal)?;
+        let (original, retained) = selected_paths(store, selected)?;
         validate_recovery_locations(&original, &retained, &selected.recovery_id)
             .map_err(|_| Refused::Pin)?;
         let parent = retained.parent().ok_or(Refused::Pin)?.to_owned();
