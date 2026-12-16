@@ -167,10 +167,9 @@ the reference was never a shipped release, and the reports cover that exact sour
 pair and workflow run only.
 
 Release readiness is separate from this diagnostic: the paired-source report is not
-installer or publication evidence. Releases default to unsigned. Both modes require
+installer or publication evidence. Releases are unsigned and require
 a `main` version tag, the complete three-platform inventory, checksums, native audits,
-parity evidence, and CI rehearsals. The optional signed tag mode also requires trust
-evidence for the final macOS PKG and Windows setup; the Windows ZIP remains unsigned.
+parity evidence, and CI rehearsals.
 This report does not establish those outputs or the Windows product runtime. The
 macOS install/launch rehearsal tests the exact PKG, not Gatekeeper behavior on a
 normally downloaded copy. That first-open experience remains unobserved.

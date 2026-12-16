@@ -80,15 +80,11 @@ class Verification(unittest.TestCase):
             self.assertEqual(Path(args[-1]), self.extraction / "Iris.app")
             self.assertTrue((self.extraction / EXECUTABLE).exists())
         key = (command, args[1])
-        example_output = {
-            ("/usr/bin/codesign", "--display"): b"Authority=Developer ID Application: Private Person (TEAM)\n",
-            ("/usr/sbin/spctl", "--assess"): f"{args[-1]}: accepted\nsource=Notarized Developer ID\n".encode(),
-        }
-        code, text = self.results.get(key, (0, example_output.get(key, b"")))
+        code, text = self.results.get(key, (0, b""))
         return subprocess.CompletedProcess(args, code, text)
 
-    def verify(self, mode="unsigned"):
-        VERIFY.verify(self.archive, mode, self.report)
+    def verify(self):
+        VERIFY.verify(self.archive, self.report)
 
     def setup_startup(self, probe_results=()):
         self.write_zip()
@@ -134,7 +130,7 @@ class Verification(unittest.TestCase):
         self.setup_startup([0, 1, 0, 0])
         self.child.wait.side_effect = [subprocess.TimeoutExpired("Iris", 2), -9]
         with patch.object(sys, "argv", [str(SCRIPT), "startup", "--zip", str(self.archive),
-                                       "--mode", "unsigned", "--output", str(self.report)]):
+                                       "--output", str(self.report)]):
             self.assertEqual(VERIFY.main(), 0)
         candidate = Path(self.tool.call_args_list[0].args[0][3])
         self.assertEqual(candidate, self.extraction.parent / self.archive.name)
@@ -158,7 +154,7 @@ class Verification(unittest.TestCase):
                 else:
                     self.checksum.write_bytes(content)
                 with self.assertRaisesRegex(VERIFY.VerificationError, "adjacent .*checksum"):
-                    VERIFY.verify(self.archive, "unsigned", self.report, startup_seconds=3)
+                    VERIFY.verify(self.archive, self.report, startup_seconds=3)
                 self.assertFalse(self.report.exists())
                 self.assert_cleaned()
         self.tool.assert_not_called()
@@ -169,7 +165,7 @@ class Verification(unittest.TestCase):
         self.report.write_text("stale success")
         self.launch.side_effect = OSError("synthetic launch error")
         with self.assertRaisesRegex(VERIFY.VerificationError, "could not launch extracted Iris"):
-            VERIFY.verify(self.archive, "unsigned", self.report, startup_seconds=3)
+            VERIFY.verify(self.archive, self.report, startup_seconds=3)
         self.launch.assert_called_once()
         self.kill.assert_not_called()
         self.assertFalse(self.report.exists())
@@ -184,7 +180,7 @@ class Verification(unittest.TestCase):
                 self.kill.reset_mock()
                 self.child.wait.reset_mock()
                 with self.assertRaisesRegex(VERIFY.VerificationError, error):
-                    VERIFY.verify(self.archive, "unsigned", self.report, startup_seconds=3)
+                    VERIFY.verify(self.archive, self.report, startup_seconds=3)
                 self.assertFalse(self.report.exists())
                 self.assert_stopped()
 
@@ -251,64 +247,47 @@ class Verification(unittest.TestCase):
         self.assertEqual(self.tool.call_count, 1)
         self.assertFalse(self.extraction.exists())
 
-    def test_both_modes_verify_the_extracted_bundle_and_write_path_free_evidence(self):
+    def test_extracted_bundle_verification_writes_path_free_evidence(self):
         self.write_zip()
         expected = [["/usr/bin/codesign", "--verify", "--deep", "--strict"]]
-        signed = [["/usr/bin/codesign", "--display", "--verbose=4"],
-                  ["/usr/sbin/spctl", "--assess", "--type", "execute", "--verbose=2"],
-                  ["/usr/bin/xcrun", "stapler", "validate"]]
         content = self.archive.read_bytes()
-        for mode in ("unsigned", "signed"):
-            with self.subTest(mode=mode):
-                self.tool.reset_mock()
-                self.verify(mode)
-                calls = [call.args[0][:-1] for call in self.tool.call_args_list[1:]]
-                self.assertEqual(calls, expected + (signed if mode == "signed" else []))
-                record = dict(schema=1, artifact="Iris-macos.zip", mode=mode, codesign=True,
-                              bytes=len(content), sha256=hashlib.sha256(content).hexdigest())
-                if mode == "signed":
-                    record.update(developer_id=True, spctl=True, stapler=True)
-                self.assertEqual(json.loads(self.report.read_text(encoding="utf-8")), record)
-                self.assertFalse(self.extraction.exists())
+        self.verify()
+        calls = [call.args[0][:-1] for call in self.tool.call_args_list[1:]]
+        self.assertEqual(calls, expected)
+        record = dict(schema=1, artifact="Iris-macos.zip", mode="unsigned", codesign=True,
+                      bytes=len(content), sha256=hashlib.sha256(content).hexdigest())
+        self.assertEqual(json.loads(self.report.read_text(encoding="utf-8")), record)
+        self.assertFalse(self.extraction.exists())
 
     def test_verification_failures_cannot_leave_a_success_report(self):
         self.write_zip()
         self.report.parent.mkdir()
-        for command, flag, result in (
-            ("/usr/bin/codesign", "--verify", (1, b"")),
-            ("/usr/bin/codesign", "--display", (0, b"Authority=Apple Development: Private Person\n")),
-            ("/usr/sbin/spctl", "--assess", (0, b"Iris.app: rejected\n")),
-            ("/usr/bin/xcrun", "stapler", (1, b"")),
-        ):
-            with self.subTest(command=command, flag=flag):
-                self.report.write_text("stale success", encoding="utf-8")
-                self.results = {(command, flag): result}
-                with self.assertRaises(VERIFY.VerificationError):
-                    self.verify("signed")
-                self.assertFalse(self.report.exists())
+        self.report.write_text("stale success", encoding="utf-8")
+        self.results = {("/usr/bin/codesign", "--verify"): (1, b"")}
+        with self.assertRaises(VERIFY.VerificationError):
+            self.verify()
+        self.assertFalse(self.report.exists())
 
-    def test_check_binds_downloaded_zip_bytes_and_requested_mode(self):
+    def test_check_binds_downloaded_zip_bytes(self):
         self.write_zip()
-        self.verify("signed")
+        self.verify()
         content = self.archive.read_bytes()
         downloaded = self.root / "download/Iris-macos.zip"
         downloaded.parent.mkdir()
         downloaded.write_bytes(content)
         self.tool.reset_mock()
-        VERIFY.check(downloaded, "signed", self.report)
-        with self.assertRaisesRegex(VERIFY.VerificationError, "does not match"):
-            VERIFY.check(downloaded, "unsigned", self.report)
+        VERIFY.check(downloaded, self.report)
         for changed in (content[:-1] + bytes([content[-1] ^ 1]), content + b"x"):
             downloaded.write_bytes(changed)
             with self.assertRaisesRegex(VERIFY.VerificationError, "does not match"):
-                VERIFY.check(downloaded, "signed", self.report)
+                VERIFY.check(downloaded, self.report)
         downloaded.write_bytes(content)
         report = self.report.read_bytes()
-        for changed in (report.replace(b'"stapler":true', b'"stapler":1'), report + b" " * 4096,
+        for changed in (report.replace(b'"codesign":true', b'"codesign":1'), report + b" " * 4096,
                         report.replace(b'"schema":1', b'"schema":1,"schema":1')):
             self.report.write_bytes(changed)
             with self.assertRaisesRegex(VERIFY.VerificationError, "does not match"):
-                VERIFY.check(downloaded, "signed", self.report)
+                VERIFY.check(downloaded, self.report)
         self.tool.assert_not_called()
 
 
@@ -321,7 +300,7 @@ def steps(job_text):
 
 
 class Workflow(unittest.TestCase):
-    def test_zip_evidence_gates_upload_and_publication_in_both_modes(self):
+    def test_zip_evidence_gates_upload_and_publication(self):
         release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         package = steps(job(release, "package-macos"))
@@ -339,9 +318,8 @@ class Workflow(unittest.TestCase):
             (verifier[check], "check", "release", "evidence", "audit/macos"),
         ):
             self.assertNotRegex(step, r"(?m)^        (?:if|continue-on-error):")
-            self.assertIn("SIGNING_MODE: ${{ needs.release-preflight.outputs.signing_mode }}", step)
             self.assertIn(f"python3 scripts/macos-app-zip-smoke.py {command} --zip dist/{artifact_dir}/Iris-macos.zip", step)
-            self.assertIn(f'--mode "$SIGNING_MODE" --{flag} {evidence_dir}/macos-app-zip-smoke.json', step)
+            self.assertIn(f'--{flag} {evidence_dir}/macos-app-zip-smoke.json', step)
         self.assertIn("name: audit-macos", package["Retain macos audit evidence"])
         self.assertIn("audit/macos-app-zip-smoke.json", package["Retain macos audit evidence"])
         self.assertIn("name: audit-macos", verifier["Download macOS audit evidence"])
@@ -365,7 +343,7 @@ class Workflow(unittest.TestCase):
         checksum = "shasum -a 256 Iris-macos.zip > Iris-macos.zip.sha256"
         self.assertLess(pretag.index("./scripts/package-macos-app.sh"), pretag.index(checksum))
         self.assertLess(pretag.index(checksum), pretag.index(command))
-        self.assertIn(f"{command} --mode unsigned --output {report}", pretag)
+        self.assertIn(f"{command} --output {report}", pretag)
         self.assertIn(report, runtime_steps["Retain JSON evidence only"])
 
         staged = steps(job(release, "package-macos"))["Stage macOS release assets"]
@@ -387,9 +365,8 @@ class Workflow(unittest.TestCase):
         self.assertEqual(re.findall(r"(?m)^        if: (.*)$", final[startup]), [
             "${{ !cancelled() && steps.final_macos_assets.outcome == 'success' }}",
         ])
-        self.assertIn("SIGNING_MODE: ${{ needs.release-preflight.outputs.signing_mode }}", final[startup])
         self.assertEqual(final[startup].split("        run: >-\n", 1)[1].strip(),
-                         f'{command}\n          --mode "$SIGNING_MODE" --output {report}')
+                         f'{command}\n          --output {report}')
         self.assertNotRegex(rehearsal, r"shasum|continue-on-error")
         self.assertIn("id: zip_startup", final[startup])
         self.assertIn("if: ${{ !cancelled() && steps.zip_startup.outcome == 'success' }}", final[retain])

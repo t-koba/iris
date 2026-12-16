@@ -4,7 +4,7 @@
 
 ## 信頼状態
 
-ダウンロードするリリースのタイトルと説明を確認してください。**既定は未署名です。** macOS アプリの ad-hoc 署名は発行元を示さず、PKG は未署名で、どちらも公証されません。Windows セットアップにも Authenticode 署名はありません。タグのリリースで任意の署名モードを使った場合、macOS アプリと PKG に Developer ID 署名と公証、Windows セットアップにタイムスタンプ付きの Authenticode 署名が付きます。Windows ZIP 内の `Iris.exe` と Linux の配布物は、どちらのモードでも未署名です。
+Iris のリリースは**未署名**です。macOS アプリの ad-hoc 署名は発行元を示さず、PKG は未署名で、どちらも公証されません。Windows セットアップと `Iris.exe` に Authenticode 署名はありません。Linux の配布物も未署名です。
 
 通常のブラウザーダウンロードから Iris を開く際の警告は確認していません。OS のバージョン、ダウンロード方法、端末ポリシーで結果が異なります。
 
@@ -12,7 +12,7 @@ OS やウイルス対策ソフトが Iris をマルウェアと判定した場�
 
 ## macOS
 
-Iris には macOS 14 以降が必要です。未署名のリリースを取得した場合は `Iris-macos.zip` を選び、展開した `Iris.app` を開きます。macOS のバージョンやポリシーによって Gatekeeper が **“Iris” cannot be opened because the developer cannot be verified** または **“Iris” cannot be opened because Apple cannot check it for malicious software** と表示する場合があります。これらは macOS の警告文言の例であり、通常のダウンロードから Iris を起動した際に観察したものではありません。
+Iris には macOS 14 以降が必要です。`Iris-macos.zip` を選び、展開した `Iris.app` を開きます。macOS のバージョンやポリシーによって Gatekeeper が **“Iris” cannot be opened because the developer cannot be verified** または **“Iris” cannot be opened because Apple cannot check it for malicious software** と表示する場合があります。これらは macOS の警告文言の例であり、通常のダウンロードから Iris を起動した際に観察したものではありません。
 
 公式配布元と SHA-256 を確認し、かつ開発元不明・未確認アプリの警告である場合に限り（マルウェアや破損の警告には使わず）、Apple の案内するアプリ単体の承認手順を選べます。
 
@@ -38,7 +38,7 @@ Debian / Ubuntu では、ダウンロードした `.deb` を `sudo apt install .
 
 `Iris-windows.zip` と `Iris-windows-setup.exe` のどちらにも、Microsoft がサポートする **Visual C++ Redistributable for Visual Studio 2015–2022 (x64)** が必要です。Iris はこれを同梱・ダウンロードしません。必要なランタイム DLL が一つでもない場合、セットアップはインストールを中止します。Microsoft の[再頒布の案内](https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files?view=msvc-170)と[最新のサポート対象パッケージ](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170)を参照してください。
 
-公式リリースから `Iris-windows.zip` または `Iris-windows-setup.exe` を取得し、対応する `.sha256` と照合してください。未署名の配布物（両モードの ZIP と、未署名モードのセットアップ）に対し、SmartScreen が **Windows によって PC が保護されました（Windows protected your PC）** などの未認識アプリ警告を表示する場合があります。その SmartScreen 画面に **詳細情報（More info）** → **実行（Run anyway）** が表示された場合でも、公式配布元とハッシュを確認したときだけ検討してください。端末によっては選択肢が表示されません。
+公式リリースから `Iris-windows.zip` または `Iris-windows-setup.exe` を取得し、対応する `.sha256` と照合してください。どちらの場合も、SmartScreen が **Windows によって PC が保護されました（Windows protected your PC）** などの未認識アプリ警告を表示する場合があります。その SmartScreen 画面に **詳細情報（More info）** → **実行（Run anyway）** が表示された場合でも、公式配布元とハッシュを確認したときだけ検討してください。端末によっては選択肢が表示されません。
 
 Windows 11 の Smart App Control は未署名アプリをブロックすることがあり、アプリ単体で許可する方法はありません。ブロックされた場合は Smart App Control やその他の保護を有効のままにし、その端末では Iris を実行しないでください。インストールのために Smart App Control、SmartScreen、Defender、組織のセキュリティポリシーを無効にしないでください。
 

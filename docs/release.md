@@ -4,7 +4,7 @@ Download installers and archives only from the [official GitHub Releases page](h
 
 ## Trust status
 
-Check the title and notes of the release you download. Releases are **unsigned by default**: the macOS app has an ad-hoc signature that does not identify the publisher, the PKG is unsigned, neither is notarized, and Windows setup has no Authenticode signature. In the optional signed tag mode, the macOS app and PKG are signed with Developer ID and notarized, and Windows setup is Authenticode-signed and timestamped. The Windows ZIP’s `Iris.exe` and Linux packages remain unsigned in both modes.
+Iris releases are **unsigned**. The macOS app has an ad-hoc signature that does not identify the publisher. The PKG is unsigned, and neither the app nor the PKG is notarized. Windows setup and `Iris.exe` have no Authenticode signature. Linux packages are unsigned.
 
 First-open prompts on a normally browser-downloaded copy of Iris have not been observed. OS version, download provenance, and device policy can change the result.
 
@@ -12,7 +12,7 @@ If an OS or antivirus product identifies Iris as malware, reports that it is dam
 
 ## macOS
 
-Iris requires macOS 14 or later. If you downloaded an unsigned release, prefer `Iris-macos.zip`: extract `Iris.app` and try to open the app. Depending on macOS version and policy, Gatekeeper may display **“Iris” cannot be opened because the developer cannot be verified** or **“Iris” cannot be opened because Apple cannot check it for malicious software**. These are examples of macOS warning wording, not prompts observed on a normally downloaded Iris copy.
+Iris requires macOS 14 or later. Prefer `Iris-macos.zip`: extract `Iris.app` and try to open the app. Depending on macOS version and policy, Gatekeeper may display **“Iris” cannot be opened because the developer cannot be verified** or **“Iris” cannot be opened because Apple cannot check it for malicious software**. These are examples of macOS warning wording, not prompts observed on a normally downloaded Iris copy.
 
 Only after confirming the official download and its SHA-256, and only for an unidentified-developer / unverified-app warning (not a malware or damage warning), you may choose Apple's documented per-app approval flow:
 
@@ -38,7 +38,7 @@ On Debian or Ubuntu, install the downloaded `.deb` with `sudo apt install ./iris
 
 Both `Iris-windows.zip` and `Iris-windows-setup.exe` require the Microsoft-supported **Visual C++ Redistributable for Visual Studio 2015–2022 (x64)**. Iris does not bundle or download it. Setup refuses to install if any required runtime DLL is missing. See Microsoft's [redistribution guidance](https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files?view=msvc-170) and [latest supported package](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170).
 
-Download `Iris-windows.zip` or `Iris-windows-setup.exe` from the official release and compare its hash with the matching `.sha256` file. For unsigned downloads (the ZIP in both modes and setup in unsigned mode), SmartScreen may show **Windows protected your PC** or another unrecognized-app warning. If that specific SmartScreen dialog offers **More info** → **Run anyway**, consider it only after verifying the source and hash; the option may be unavailable on your device.
+Download `Iris-windows.zip` or `Iris-windows-setup.exe` from the official release and compare its hash with the matching `.sha256` file. For either download, SmartScreen may show **Windows protected your PC** or another unrecognized-app warning. If that specific SmartScreen dialog offers **More info** → **Run anyway**, consider it only after verifying the source and hash; the option may be unavailable on your device.
 
 Windows 11 Smart App Control can block unsigned apps and does not provide a per-app bypass. If it blocks Iris, leave Smart App Control and other system protections enabled and do not run Iris on that device. Never turn off Smart App Control, SmartScreen, Defender, or an organizational security policy to install Iris.
 

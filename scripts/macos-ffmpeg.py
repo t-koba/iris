@@ -802,7 +802,7 @@ def stage_preview(executable, prefix, app, sdk):
     return dest
 
 
-def sign_runtime(app, identity):
+def sign_runtime(app):
     """Only rebind hashes across our own signing of the already-verified bytes."""
     docs = app / 'Contents/Resources/ffmpeg'
     manifest = json.loads((docs / 'manifest.json').read_text())
@@ -811,11 +811,7 @@ def sign_runtime(app, identity):
             'runtime changed before signing')
     for name in manifest['staged_libraries']:
         path = frameworks / name
-        if identity in ('-', ''):
-            args = ['codesign', '--force', '--sign', identity, '--timestamp=none']
-        else:
-            args = ['codesign', '--force', '--sign', identity, '--options', 'runtime', '--timestamp']
-        run(*args, path)
+        run('codesign', '--force', '--sign', '-', '--timestamp=none', path)
         run('codesign', '--verify', '--strict', path)
         manifest['staged_libraries'][name] = digest(path)
     (docs / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
@@ -856,7 +852,7 @@ def product(app, sdk):
         # This is mandatory correctness, not the optional paired latency experiment.
         correctness = parse_preview(run(smoke, corpus, env=env), source)
         smoke.unlink()  # Test tooling is not part of the distributed product.
-        sign_runtime(app, os.environ.get('IRIS_MACOS_SIGN_IDENTITY', '-'))
+        sign_runtime(app)
         report = check(app, sdk)
         # The outer app signature is applied later. Do not label pre-sign main
         # executable hashes as final artifact bytes; nested dylib hashes are final.
@@ -957,7 +953,7 @@ def validate(output):
             prefix, target = work / 'candidate', work / 'cargo-candidate'
             build(prefix, sdk)
             env = dict(preview_env(prefix, target, source), IRIS_MACOS_REPORT_ONLY='1', IRIS_MACOS_FFMPEG_CANDIDATE=str(prefix),
-                       IRIS_BUILD_VARIANT='product', IRIS_MACOS_SIGN_IDENTITY='-', IRIS_MACOS_NOTARY_PROFILE='')
+                       IRIS_BUILD_VARIANT='product')
             candidate_exe = build_preview(env)
             run('cargo', 'build', '--release', '-p', 'iris-thumb-preview', '--example', 'video_thumbnail_smoke',
                 '--locked', '--offline', cwd=ROOT, env=env, seconds=setting('IRIS_FFMPEG_BUILD_SECONDS', 3600))

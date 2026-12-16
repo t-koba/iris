@@ -49,7 +49,7 @@ def main():
         evidence = root / "evidence.json"
         for command, option in (("verify", "--output"), ("check", "--evidence")):
             run([sys.executable, str(VERIFIER), command, "--zip", str(archive),
-                 "--mode", "unsigned", option, str(evidence)], cwd=root, env=env)
+                 option, str(evidence)], cwd=root, env=env)
         record = json.loads(evidence.read_text(encoding="utf-8"))
         if (record.get("artifact") != archive.name or record.get("mode") != "unsigned"
                 or record.get("bytes") != archive.stat().st_size

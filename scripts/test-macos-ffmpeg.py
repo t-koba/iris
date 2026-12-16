@@ -1074,43 +1074,15 @@ class ProductRuntime(unittest.TestCase):
         self.assertIn('macos-ffmpeg.py check dist/macos/Iris.app', release)
         shell = (ROOT / 'scripts/package-macos-app.sh').read_text()
         self.assertIn('"$baseline" == 1 && "${IRIS_MACOS_REPORT_ONLY:-}" == 1', shell)
-        self.assertIn('"$sign_identity" == - && -z "$notary_profile"', shell)
         steps = ['macos-ffmpeg.py" product', 'codesign "${codesign_args[@]}"',
-                 'macos-ffmpeg.py" check', 'ditto -c', 'notarytool submit', 'stapler staple',
-                 'pkgbuild --component', 'productsign --sign "$installer_identity" "$pkg_path"',
-                 'notarytool submit "$pkg_path" --keychain-profile "$installer_notary_profile" --wait',
-                 'stapler staple "$pkg_path"']
+                 'macos-ffmpeg.py" check', 'ditto -c', 'pkgbuild --component']
         self.assertEqual(sorted(shell.index(step) for step in steps), [shell.index(step) for step in steps])
         self.assertNotIn('--deep', shell.split('codesign_args=(')[1].split(')')[0])
-        self.assertIn('installer_identity="${IRIS_MACOS_INSTALLER_IDENTITY:-}"', shell)
-        self.assertIn('installer_notary_profile="${IRIS_MACOS_INSTALLER_NOTARY_PROFILE:-$notary_profile}"', shell)
-        self.assertIn('"$installer_identity" == "-" || -z "$installer_notary_profile"', shell)
-        self.assertIn('created $pkg_path (signed and notarized installer)', shell)
         self.assertIn('created $pkg_path (unsigned installer; not notarized)', shell)
 
-    def test_developer_id_signing_uses_secure_timestamp_for_both_notarizations(self):
-        shell = (ROOT / 'scripts/package-macos-app.sh').read_text()
-        args = shell.split('codesign_args=(', 1)[1].split(
-            '\ncodesign "${codesign_args[@]}"', 1)[0]
-        self.assertIn('if [[ "$sign_identity" == "-" ]]', args)
-        self.assertIn('codesign_args+=(--timestamp=none)', args)
-        self.assertIn('codesign_args+=(--options runtime --timestamp)', args)
-        self.assertLess(args.index('--timestamp=none'),
-                        args.index('--options runtime --timestamp'))
-        zip_notary = ('xcrun notarytool submit "$zip_path" '
-                      '--keychain-profile "$notary_profile" --wait')
-        pkg_notary = ('xcrun notarytool submit "$pkg_path" '
-                      '--keychain-profile "$installer_notary_profile" --wait')
-        self.assertIn(zip_notary, shell)
-        self.assertIn(pkg_notary, shell)
-        self.assertLess(shell.index('codesign "${codesign_args[@]}"'), shell.index(zip_notary))
-        self.assertLess(shell.index('productsign --sign "$installer_identity"'),
-                        shell.index(pkg_notary))
-
     def test_signing_rebinds_only_verified_bytes_and_fails_closed(self):
-        for identity, failure in (('-', None), ('', None), ('Developer ID synthetic', None),
-                                  ('-', 'tamper'), ('-', 'sign'), ('-', 'verify')):
-            with self.subTest(identity=identity, failure=failure), tempfile.TemporaryDirectory() as tmp:
+        for failure in (None, 'tamper', 'sign', 'verify'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
                 app = Path(tmp)
                 docs, frameworks = app / 'Contents/Resources/ffmpeg', app / 'Contents/Frameworks'
                 docs.mkdir(parents=True)
@@ -1130,20 +1102,16 @@ class ProductRuntime(unittest.TestCase):
                 with patch.object(m, 'run', side_effect=run) as command:
                     if failure:
                         with self.assertRaises(ValueError):
-                            m.sign_runtime(app, identity)
+                            m.sign_runtime(app)
                         self.assertEqual(manifest.read_text(), original)
                         if failure == 'tamper':
                             command.assert_not_called()
                     else:
-                        m.sign_runtime(app, identity)
+                        m.sign_runtime(app)
                         self.assertEqual(json.loads(manifest.read_text())['staged_libraries'], {lib.name: m.digest(lib)})
                         sign_args = command.call_args_list[0].args
-                        if identity in ('-', ''):
-                            self.assertEqual(sign_args, ('codesign', '--force', '--sign', identity,
-                                                         '--timestamp=none', lib))
-                        else:
-                            self.assertEqual(sign_args, ('codesign', '--force', '--sign', identity,
-                                                         '--options', 'runtime', '--timestamp', lib))
+                        self.assertEqual(sign_args, ('codesign', '--force', '--sign', '-',
+                                                     '--timestamp=none', lib))
                         self.assertEqual(command.call_args_list[1].args, ('codesign', '--verify', '--strict', lib))
 
     def test_product_requires_corpus_staged_closure_and_audit_and_cleans_scratch(self):
@@ -1187,8 +1155,7 @@ class ProductRuntime(unittest.TestCase):
                     return [(macos / 'Iris', '@loader_path/libavcodec.1.dylib',
                              app / 'Contents/Frameworks/libavcodec.1.dylib')]
                 with patch.object(m, 'ROOT', root), patch.object(m.sys, 'platform', 'darwin'), \
-                        patch.dict(m.os.environ, {'GITHUB_SHA': 'synthetic', 'FFMPEG_DIR': '/untrusted',
-                                                 'IRIS_MACOS_SIGN_IDENTITY': '-'}, clear=True), \
+                        patch.dict(m.os.environ, {'GITHUB_SHA': 'synthetic', 'FFMPEG_DIR': '/untrusted'}, clear=True), \
                         patch.object(m, 'build', side_effect=build), patch.object(m, 'build_preview', side_effect=preview), \
                         patch.object(m, 'run', side_effect=run), patch.object(m, 'stage') as stage, \
                         patch.object(m, 'closure', side_effect=edges), \

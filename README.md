@@ -99,7 +99,7 @@ macOS 以外で PDF をプレビューするには、実行時に PDFium 共有�
 
 [GitHub Releases](https://github.com/t-koba/iris/releases) から利用する OS のファイルを選び、同じリリースにある `.sha256` と照合してください。`v<version>` タグはルート `Cargo.toml` の workspace version と一致し、`main` 上のコミットを指します。公開前に全 OS の成果物、チェックサム、製品ランタイムを検証し、一部 OS だけの不完全なリリースは公開しません。
 
-**信頼に関する重要な注意:** 既定のリリースは未署名です。macOS アプリの ad-hoc 署名は発行元を証明せず、PKG と Windows セットアップにも発行元の署名はありません。タグのリリースで任意の署名モードを選んだ場合は、macOS アプリと PKG に Developer ID 署名・公証、Windows セットアップに Authenticode 署名が付きます。Windows ZIP 内の `Iris.exe` と Linux の配布物はどちらのモードでも未署名です。各リリースのタイトルと説明で確認してください。SHA-256 はファイルの一致を確認するもので、安全性や発行元を保証しません。
+**信頼に関する重要な注意:** Iris のリリースは未署名です。macOS アプリの ad-hoc 署名は発行元を証明せず、PKG と Windows セットアップにも発行元の署名はありません。macOS アプリと PKG は公証されていません。SHA-256 はファイルの一致を確認するもので、安全性や発行元を保証しません。
 
 インストール前の警告と安全な確認手順は [日本語リリースガイド](docs/release-ja.md) / [English release guide](docs/release.md) を参照してください。
 

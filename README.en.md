@@ -126,12 +126,9 @@ release. The `v<version>` tag must match the workspace version in the root `Carg
 commit on `main`. Before publishing, all OS artifacts, checksums, and product runtimes are
 verified; incomplete releases for only some OSes are not published.
 
-**Important trust note:** releases are unsigned by default. An ad-hoc signature on the macOS app
-does not identify its publisher; PKG installers and Windows setup installers are also unsigned by
-default. If a tagged release selects the optional signing mode, the macOS app and PKG receive
-Developer ID signing and notarization, and the Windows setup receives Authenticode signing.
-`Iris.exe` inside the Windows ZIP and Linux artifacts remain unsigned in either mode. Check the
-release title and description. SHA-256 confirms file equality, not safety or publisher identity.
+**Important trust note:** Iris releases are unsigned. The macOS app has an ad-hoc signature that
+does not identify the publisher. Neither the app nor the PKG is notarized. Windows setup and
+`Iris.exe` have no Authenticode signature. SHA-256 confirms file equality, not safety or publisher identity.
 
 For warnings and safe verification before installation, see the [English release guide](docs/release.md).
 

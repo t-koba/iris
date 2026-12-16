@@ -259,12 +259,6 @@ def audit_commands(workflow):
     return commands
 
 
-installer_verify = ("python3 scripts/macos-installer-trust.py verify --pkg dist/macos/Iris-macos.pkg "
-                    "--output audit/macos-installer-trust.json")
-installer_check = ("python3 scripts/macos-installer-trust.py check --pkg dist/release/Iris-macos.pkg "
-                   "--evidence audit/macos/macos-installer-trust.json")
-
-
 macos_generate = (
     "python3 scripts/posix-native-evidence.py generate --platform macos --stage dist/macos "
     "--mapping packaging/native-evidence/macos-mapping.json "
@@ -890,7 +884,7 @@ def release_verification_contract():
         and re.findall(r"(?m)^ {2,6}[\w-]+: write[^\S\n]*$", release) == ["      contents: write"]
         and assets and assets == ci_step_block("Download staged release assets", "publish", release)
         and re.findall(r"(?m)^      - (.*)$", publish) == [
-            "name: Download staged release assets", "name: Write mode-specific release notes",
+            "name: Download staged release assets", "name: Write release notes",
             "name: Publish complete release",
         ]
     )
@@ -1205,16 +1199,10 @@ release_verify = ci_job_block("verify-release", release)
 tag_version_guard = ci_step_block("Check tag matches crate version", "release-preflight", release)
 
 checks = {
-    "Final macOS installer trust runs before publication and is offline-tested": (
-        release.count(installer_verify) == 1 and release.count(installer_check) == 1
-        and "        run: python3 scripts/test-macos-installer-trust.py\n" in release
-        and release_macos_job.index("      - name: Verify macOS artifact\n")
-        < release_macos_job.index("      - name: Verify final macOS installer trust\n")
-        < release_macos_job.index("      - name: Stage macOS release assets\n")
-        and release_verify.index("      - name: Download staged release assets\n")
+    "Release policy and inventory checked on staged assets": (
+        release_verify.index("      - name: Download staged release assets\n")
         < release_verify.index("      - name: Verify release policy (not legal approval)\n")
         < release_verify.index("      - name: Verify complete release set\n")
-        < release_verify.index("      - name: Verify final macOS installer trust evidence\n")
     ),
     "A clean macOS runner rehearses the exact uploaded installer": (
         "        run: python3 scripts/test-macos-installer-smoke.py\n" in release
@@ -1237,7 +1225,7 @@ checks = {
         and "        if: ${{ !cancelled() && steps.final_macos_assets.outcome == 'success' }}\n"
         in workflow_step(release_macos_smoke, "Install and launch final macOS package")
         and not any(text in release_macos_smoke for text in (
-            "secrets.", "macos-signing-provision.py", "continue-on-error", "package-macos-app.sh", "xattr", "spctl --"))
+            "secrets.", "continue-on-error", "package-macos-app.sh", "xattr", "spctl --"))
     ),
     "Preview corpus CI retries and delay cap keep operator overrides": all(
         f"IRIS_PREVIEW_CORPUS_RETRIES: ${{{{ vars.IRIS_PREVIEW_CORPUS_RETRIES || {retries} }}}}" in workflow

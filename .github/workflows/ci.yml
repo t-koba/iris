@@ -107,9 +107,6 @@ jobs:
       - name: Release policy report driver regression
         if: matrix.os == 'ubuntu-latest'
         run: python3 scripts/test-release-policy-report.py
-      - name: macOS signing credential provisioning regression
-        if: matrix.os == 'ubuntu-latest'
-        run: python3 scripts/test-macos-signing-provision.py
       - name: Windows FFmpeg provenance contract
         if: matrix.os == 'ubuntu-latest'
         run: python3 scripts/test-windows-ffmpeg-provenance.py
@@ -145,10 +142,6 @@ jobs:
       - name: Windows release package contract
         if: matrix.os == 'ubuntu-latest'
         run: python3 scripts/test-windows-package.py
-
-      - name: Windows Authenticode signing contract
-        if: matrix.os == 'ubuntu-latest'
-        run: python3 scripts/test-windows-signing.py
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:

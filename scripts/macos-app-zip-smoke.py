@@ -123,7 +123,7 @@ def run_tool(command, *args, capture=False, cwd=None, env=None, timeout=None, al
     return result
 
 
-def inspect_extracted(root, mode):
+def inspect_extracted(root):
     executable = root / EXECUTABLE
     for parent in (root / APP, executable.parent.parent, executable.parent):
         require(stat.S_ISDIR(parent.lstat().st_mode), "extracted bundle path is not a directory")
@@ -134,14 +134,6 @@ def inspect_extracted(root, mode):
         require(macho_executable(stream, file_stat.st_size), "extracted Iris is not a Mach-O executable")
     app = root / APP
     run_tool("/usr/bin/codesign", "--verify", "--deep", "--strict", app)
-    if mode == "signed":
-        details = run_tool("/usr/bin/codesign", "--display", "--verbose=4", app, capture=True).stdout
-        require(any(line.startswith(b"Authority=Developer ID Application: ") for line in details.splitlines()),
-                "extracted app lacks Developer ID Application authority")
-        assessment = run_tool("/usr/sbin/spctl", "--assess", "--type", "execute", "--verbose=2", app, capture=True).stdout
-        require(any(line.endswith(b": accepted") for line in assessment.splitlines()),
-                "extracted app was not accepted by spctl")
-        run_tool("/usr/bin/xcrun", "stapler", "validate", app)
 
 
 def sustain_window(binary, probe, sample, work, env, seconds):
@@ -203,18 +195,15 @@ def startup(binary, work, seconds):
     return {**runner, "startup": "observed sustained on-screen Iris window"}
 
 
-def zip_record(source, mode):
+def zip_record(source):
     info = os.fstat(source.fileno())
     require(stat.S_ISREG(info.st_mode) and info.st_size > 0, "ZIP is empty or not a regular file")
     source.seek(0)
     digest = hashlib.sha256()
     for chunk in iter(lambda: source.read(1024 * 1024), b""):
         digest.update(chunk)
-    record = {"schema": 1, "artifact": ARTIFACT, "mode": mode, "bytes": info.st_size,
+    return {"schema": 1, "artifact": ARTIFACT, "mode": "unsigned", "bytes": info.st_size,
               "sha256": digest.hexdigest(), "codesign": True}
-    if mode == "signed":
-        record.update(developer_id=True, spctl=True, stapler=True)
-    return record
 
 
 def evidence_bytes(record):
@@ -234,7 +223,7 @@ def check_checksum(zip_path, digest):
                 "ZIP SHA-256 differs from the adjacent release checksum")
 
 
-def verify(zip_path, mode, output, *, startup_seconds=None):
+def verify(zip_path, output, *, startup_seconds=None):
     # Never leave a previous success report behind on failure.
     output.unlink(missing_ok=True)
     require(sys.platform == "darwin", "verification requires macOS")
@@ -250,14 +239,14 @@ def verify(zip_path, mode, output, *, startup_seconds=None):
             shutil.copyfile(zip_path, candidate)
         with candidate.open("rb") as source:
             before = fingerprint(os.fstat(source.fileno()))
-            record = zip_record(source, mode)
+            record = zip_record(source)
             if startup_seconds is not None:
                 check_checksum(zip_path, record["sha256"])
             inspect_zip(source)
             root = work / "bundle"
             root.mkdir()
             run_tool("/usr/bin/ditto", "-x", "-k", candidate, root)
-            inspect_extracted(root, mode)
+            inspect_extracted(root)
             require(before == fingerprint(candidate.stat()) == fingerprint(os.fstat(source.fileno())),
                     "ZIP changed during verification")
             if startup_seconds is not None:
@@ -266,14 +255,14 @@ def verify(zip_path, mode, output, *, startup_seconds=None):
     output.write_bytes(evidence_bytes(record))
 
 
-def check(zip_path, mode, evidence):
+def check(zip_path, evidence):
     with zip_path.open("rb") as source:
-        expected = evidence_bytes(zip_record(source, mode))
+        expected = evidence_bytes(zip_record(source))
     # Only accept the canonical record this verifier writes. The read is bounded;
     # additional fields, duplicate keys, changed types and trailing bytes all fail.
     with evidence.open("rb") as stream:
         require(stream.read(len(expected) + 1) == expected,
-                "evidence does not match the downloaded ZIP or requested mode")
+                "evidence does not match the downloaded ZIP")
 
 
 def main():
@@ -282,7 +271,6 @@ def main():
     for name, argument in (("verify", "--output"), ("startup", "--output"), ("check", "--evidence")):
         command = commands.add_parser(name)
         command.add_argument("--zip", type=Path, required=True)
-        command.add_argument("--mode", choices=("unsigned", "signed"), required=True)
         command.add_argument(argument, type=Path, required=True)
         if name == "startup":
             command.add_argument("--startup-seconds", type=int, default=30)
@@ -290,12 +278,12 @@ def main():
     try:
         require(args.zip.name == ARTIFACT, "unexpected macOS ZIP artifact name")
         if args.command == "check":
-            check(args.zip, args.mode, args.evidence)
+            check(args.zip, args.evidence)
         else:
             seconds = getattr(args, "startup_seconds", None)
             if seconds is not None and seconds <= 0:
                 parser.error("--startup-seconds must be positive")
-            verify(args.zip, args.mode, args.output, startup_seconds=seconds)
+            verify(args.zip, args.output, startup_seconds=seconds)
     except VerificationError as error:
         print(f"macOS ZIP verification failed: {error}", file=sys.stderr)
         return 1

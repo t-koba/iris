@@ -15,8 +15,6 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       IRIS_BUILD_VARIANT: product
-      IRIS_MACOS_SIGN_IDENTITY: '-'
-      IRIS_MACOS_NOTARY_PROFILE: ''
       IRIS_MACOS_DEPLOYMENT_TARGET: "14.0"
       MACOSX_DEPLOYMENT_TARGET: "14.0"
       IRIS_RELEASE_AUDIT_MAX_REPORT_BYTES: ${{ vars.IRIS_RELEASE_AUDIT_MAX_REPORT_BYTES || 2097152 }}
@@ -118,7 +116,7 @@ jobs:
           python3 scripts/posix-native-evidence.py generate --platform macos --stage dist/macos --mapping packaging/native-evidence/macos-mapping.json --output audit/native-evidence/macos-product.json --report audit/native-evidence/macos-product-review.json
           python3 scripts/release-audit.py macos --output audit/macos-product.json --native-evidence audit/native-evidence/macos-product.json --require-native-evidence
           (cd dist/macos && shasum -a 256 Iris-macos.zip > Iris-macos.zip.sha256)
-          python3 scripts/macos-app-zip-smoke.py startup --zip dist/macos/Iris-macos.zip --mode unsigned --output audit/macos-app-zip-startup.json
+          python3 scripts/macos-app-zip-smoke.py startup --zip dist/macos/Iris-macos.zip --output audit/macos-app-zip-startup.json
           (cd dist/macos && shasum -a 256 Iris-macos.pkg > Iris-macos.pkg.sha256)
           python3 scripts/macos-installer-smoke.py --pkg dist/macos/Iris-macos.pkg --output audit/macos-installer-smoke.json
       - name: Validate macos product audit against release policy
