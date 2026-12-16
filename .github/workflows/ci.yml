@@ -205,39 +205,8 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --no-deps --locked -- -D warnings
 
-      - name: S3 conflict policy regressions
-        if: matrix.os == 'ubuntu-latest'
-        run: cargo test -p iris-backends s3::adapter::tests --locked
-
-      - name: macOS no-replace occupancy regressions
-        if: matrix.os == 'macos-latest'
-        run: "cargo test -p iris-backends --lib common::tests:: --locked"
-
-      - name: SFTP staged mode regressions
-        if: matrix.os == 'ubuntu-latest'
-        run: cargo test -p iris-remote-transport sftp::tests --locked
-
-      - name: pCloud credential ordering regressions
-        if: matrix.os == 'ubuntu-latest'
-        run: cargo test -p iris-ui-shell --lib runtime::backend_lifecycle::tests --locked
-
-      - name: Directory transfer containment regressions
-        if: matrix.os == 'ubuntu-latest'
-        run: cargo test -p iris-ui-shell --lib runtime::transfer_driver::tests --locked
-
-      - name: JPEG XR signature and decoder regressions
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          cargo test -p iris-thumb-preview --lib modern_image::tests::detects_all_container_signatures --locked
-          cargo test -p iris-thumb-preview --lib modern_image::tests::jpeg_xr_decoder_releases_after_failed_initialization --locked
-          cargo test -p jpegxr --locked
-
-      - name: JPEG 2000 decoder and registry guard regressions
-        run: |
-          cargo test -p iris-thumb-preview --lib modern_image::tests::decodes_jpeg2000_preview --locked
-          cargo test -p iris-thumb-preview --lib modern_image::tests::rejects_truncated_jpeg2000_codestream --locked
-          cargo test -p iris-thumb-preview --lib modern_image::tests::tlm_ --locked
-          python3 scripts/test-jpeg2k-route.py
+      - name: JPEG 2000 registry route guard regression
+        run: python3 scripts/test-jpeg2k-route.py
 
       - name: JPEG XR release route and guard regression
         if: matrix.os == 'ubuntu-latest'
@@ -265,13 +234,6 @@ jobs:
       - name: Block dependency regression
         if: matrix.os == 'ubuntu-latest'
         run: python3 scripts/test-block-dependency.py
-
-      - name: Path identity regressions
-        run: |
-          cargo test -p iris-core-domain --lib path_identity::tests:: --locked
-          cargo test -p iris-catalog --lib schema::tests::snapshot_path_collation_uses_byte_equality_on_every_platform --locked
-          cargo test -p iris-search --lib reconcile::tests::reconcile_path_identity_preserves_original_records_with_byte_equality --locked
-          cargo test -p iris-ui-shell --lib state::cache::tests::thumbnail_keys_use_path_identity_but_preserve_display_spelling --locked
 
       - name: Library panic-path policy
         run: cargo clippy --workspace --lib --no-deps --locked -- -D warnings -D clippy::unwrap_used
@@ -427,12 +389,6 @@ jobs:
 
       - name: Tests
         run: cargo test --workspace --locked
-
-      - name: UI shell integration smoke
-        run: cargo test -p iris-ui-shell --test integration_smoke --locked
-
-      - name: Thumb preview RAW smoke
-        run: cargo test -p iris-thumb-preview --test golden --locked
 
       - name: Preview corpus fetch regression
         if: matrix.os == 'ubuntu-latest'

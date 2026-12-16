@@ -182,7 +182,7 @@ class Jpeg2kRegistryRoute(unittest.TestCase):
         self.assertIn("if !j2k_tlm_sot_consistent(data)", modern_image)
 
         ci = read(".github/workflows/ci.yml")
-        self.assertIn("JPEG 2000 decoder and registry guard regressions", ci)
+        self.assertIn("JPEG 2000 registry route guard regression", ci)
         self.assertIn("python3 scripts/test-jpeg2k-route.py", ci)
         self.assertNotIn("test-openjpeg-backport.py", ci)
         self.assertNotIn("vendor/openjpeg-sys", read(".gitattributes"))

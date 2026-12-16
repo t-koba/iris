@@ -363,8 +363,6 @@ def macos_workspace_ffmpeg_contract():
         "Format",
         "Clippy",
         "Tests",
-        "UI shell integration smoke",
-        "Thumb preview RAW smoke",
         "Default-feature preview corpus correctness and bounded latency smoke",
         cleanup_name,
     )
