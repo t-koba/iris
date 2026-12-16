@@ -205,8 +205,10 @@ class JxrVendorRetirement(unittest.TestCase):
 
     def test_guard_runs_in_ci(self):
         ci = read(".github/workflows/ci.yml")
+        members = tomllib.loads(read("Cargo.toml"))["workspace"]["members"]
         self.assertIn("python3 scripts/test-jxr-vendor-hardening.py", ci)
-        self.assertIn("cargo test -p jpegxr --locked", ci)
+        self.assertIn("crates/jpegxr", members)
+        self.assertIn("cargo test --workspace --locked", ci)
 
 
 if __name__ == "__main__":
