@@ -547,7 +547,7 @@ jobs:
           # inferred target is incompatible with ASan. Build for the runner's
           # GNU target so the nightly sanitizer runtime can link.
           IRIS_FUZZ_TARGET: x86_64-unknown-linux-gnu
-        run: FUZZ_RUNS=1000 bash ./scripts/fuzz-all.sh
+        run: FUZZ_RUNS=10000 bash ./scripts/fuzz-all.sh
 
       - name: Default-feature preview corpus correctness and bounded latency smoke
         env:
