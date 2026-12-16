@@ -43,6 +43,14 @@ fn x3f_images(source: &impl BlockingBinaryReader) -> Option<Vec<X3fImage>> {
         return None;
     }
     let entry_count = read_u32_le(&directory_header[8..12])? as u64;
+    let max_entries = source
+        .len()
+        .checked_sub(directory_offset)?
+        .checked_sub(12)?
+        / 12;
+    if entry_count > max_entries {
+        return None;
+    }
 
     let images = (0..entry_count)
         .filter_map(|idx| {

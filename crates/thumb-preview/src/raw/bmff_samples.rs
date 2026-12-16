@@ -55,13 +55,19 @@ pub(super) fn stbl_sample_ranges(
         })
         .unwrap_or_default();
 
-    build_sample_ranges(&chunk_offsets, &sample_to_chunk, &sample_sizes)
+    build_sample_ranges(
+        &chunk_offsets,
+        &sample_to_chunk,
+        &sample_sizes,
+        source.len(),
+    )
 }
 
 pub(super) fn build_sample_ranges(
     chunk_offsets: &[u64],
     sample_to_chunk: &[SampleToChunkEntry],
     sample_sizes: &SampleSizeTable,
+    file_len: u64,
 ) -> Vec<(u64, usize)> {
     if chunk_offsets.is_empty() || sample_to_chunk.is_empty() || sample_sizes.len() == 0 {
         return Vec::new();
@@ -92,11 +98,17 @@ pub(super) fn build_sample_ranges(
             if sample_size == 0 {
                 return Vec::new();
             }
-            ranges.push((sample_offset, sample_size));
-            sample_offset = match sample_offset.checked_add(sample_size as u64) {
-                Some(v) => v,
-                None => return Vec::new(),
+            let Ok(sample_len) = u64::try_from(sample_size) else {
+                return Vec::new();
             };
+            let Some(end) = sample_offset.checked_add(sample_len) else {
+                return Vec::new();
+            };
+            if end > file_len {
+                return ranges;
+            }
+            ranges.push((sample_offset, sample_size));
+            sample_offset = end;
             sample_index += 1;
             if sample_index >= sample_sizes.len() {
                 return ranges;
@@ -159,7 +171,8 @@ pub(super) fn parse_stsz(
         return None;
     }
 
-    let mut sizes = Vec::with_capacity(sample_count);
+    let mut sizes = Vec::new();
+    sizes.try_reserve_exact(sample_count).ok()?;
     for chunk in bytes[12..required_len].as_chunks::<4>().0 {
         let size = read_u32_be(chunk)? as usize;
         if size == 0 {
@@ -194,13 +207,22 @@ pub(super) fn parse_stz2_bytes(bytes: &[u8]) -> Option<SampleSizeTable> {
         return None;
     }
 
-    let mut sizes = Vec::with_capacity(sample_count);
-    match field_size {
+    // A sample needs at least 4 bits (compact `stz2` nibbles), so no valid
+    // encoding holds more than two samples per remaining byte. Reject larger
+    // claims before reserving memory for them.
+    let remaining = bytes.len().checked_sub(12)?;
+    if sample_count > remaining.checked_mul(2)? {
+        return None;
+    }
+
+    let sizes = match field_size {
         4 => {
             let required_len = 12usize.checked_add(sample_count.div_ceil(2))?;
             if bytes.len() < required_len {
                 return None;
             }
+            let mut sizes = Vec::new();
+            sizes.try_reserve_exact(sample_count).ok()?;
             for byte in &bytes[12..required_len] {
                 let hi = (byte >> 4) as usize;
                 let lo = (byte & 0x0F) as usize;
@@ -217,24 +239,30 @@ pub(super) fn parse_stz2_bytes(bytes: &[u8]) -> Option<SampleSizeTable> {
                     sizes.push(lo);
                 }
             }
+            sizes
         }
         8 => {
             let required_len = 12usize.checked_add(sample_count)?;
             if bytes.len() < required_len {
                 return None;
             }
+            let mut sizes = Vec::new();
+            sizes.try_reserve_exact(sample_count).ok()?;
             for size in &bytes[12..required_len] {
                 if *size == 0 {
                     return None;
                 }
                 sizes.push(*size as usize);
             }
+            sizes
         }
         16 => {
             let required_len = 12usize.checked_add(sample_count.checked_mul(2)?)?;
             if bytes.len() < required_len {
                 return None;
             }
+            let mut sizes = Vec::new();
+            sizes.try_reserve_exact(sample_count).ok()?;
             for chunk in bytes[12..required_len].as_chunks::<2>().0 {
                 let size = read_u16_endian(chunk, Endian::Big)? as usize;
                 if size == 0 {
@@ -242,9 +270,10 @@ pub(super) fn parse_stz2_bytes(bytes: &[u8]) -> Option<SampleSizeTable> {
                 }
                 sizes.push(size);
             }
+            sizes
         }
         _ => return None,
-    }
+    };
 
     Some(SampleSizeTable {
         constant_size: None,
