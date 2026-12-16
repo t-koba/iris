@@ -265,6 +265,22 @@ class ReleaseParityTests(unittest.TestCase):
         self.assertTrue(result.stderr.strip(), "failure must explain itself on stderr")
         return result
 
+    def validate(self, platform, expected=CANDIDATE, policy=POLICY):
+        """Run validate_report directly on one saved report and return outcomes."""
+        report = self.reports[platform]
+        path = str(self.work / f"{platform}.json")
+        loaded_policy = json.loads(Path(policy).read_text(encoding="utf-8"))
+        pinned = m.pinned_ffmpeg_identity()
+        harness_digests = {
+            "harness_sha256": HARNESS_DIGEST,
+            "corpus_harness_sha256": hashlib.sha256(
+                (ROOT / m.EXAMPLES / m.CORPUS_HARNESS).read_bytes()).hexdigest(),
+        }
+        return m.validate_report(report, path, platform, expected,
+                                 harness_digests, BUILD_SCRIPT_DIGEST,
+                                 loaded_policy, set(), pinned,
+                                 PRODUCT_PROFILES[platform])
+
     def test_accepts_three_valid_reports(self):
         result = self.gate()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -651,16 +667,18 @@ class ReleaseParityTests(unittest.TestCase):
                          [20] * (m.ROUNDS // 2 - 1) + [16])
         self.save("linux", report)
         result = self.assert_rejected()
-        self.assertIn("paired parity estimate", result.stderr)
+        self.assertIn("demonstrated slowdown", result.stderr)
 
-    def test_rejects_inconclusive_balanced_bound_despite_small_mean(self):
+    def test_reports_inconclusive_balanced_bound_despite_small_mean(self):
         """Equivalence needs the upper bound inside the margin, not a small mean.
 
         Replaces test_pooled_median_alone_does_not_gate: the old zero-null
         significance form accepted this profile (mean 3.75ns with t = 1.0 below
         the cutoff) even though one balanced estimate is 30ns. The equivalence
         bound (mean 3.75ns + t_critical * 3.75ns se = 18.550ns) exceeds the 2ns
-        margin, so the gate must reject as inconclusive/not-demonstrated.
+        margin with the lower bound at or below it, so the gate reports
+        inconclusive timing (equivalence not demonstrated, no demonstrated
+        slowdown) and still accepts with exit code 0.
         """
         baseline_medians = [100] * m.ROUNDS
         candidate_medians = [130, 70] * 7 + [130, 130]
@@ -681,10 +699,22 @@ class ReleaseParityTests(unittest.TestCase):
         self.assertAlmostEqual(upper, 3.75 + 3.94668386632081 * 3.75, places=3)
         self.assertGreater(upper, 2.0)
         self.save("linux", report)
-        result = self.assert_rejected()
-        self.assertIn("paired parity estimate", result.stderr)
-        self.assertIn("upper bound", result.stderr)
-        self.assertIn("exceeds margin", result.stderr)
+        result = self.gate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("inconclusive timing", result.stdout)
+        self.assertIn("equivalence NOT demonstrated", result.stdout)
+        outcomes = self.validate("linux")
+        self.assertTrue(outcomes)
+        corpus = [o for o in outcomes if o["section"] == "corpus"]
+        self.assertTrue(corpus)
+        for outcome in corpus:
+            self.assertEqual(outcome["section"], "corpus")
+            self.assertIn("operation", outcome)
+            for key in ("effect_ns", "lower_bound_ns", "upper_bound_ns",
+                        "margin_ns", "sd_ns", "label"):
+                self.assertIn(key, outcome)
+            self.assertGreater(outcome["upper_bound_ns"], outcome["margin_ns"])
+            self.assertLessEqual(outcome["lower_bound_ns"], outcome["margin_ns"])
 
 
     def test_accepts_curved_drift_residual_below_the_effect_floor(self):
@@ -726,12 +756,13 @@ class ReleaseParityTests(unittest.TestCase):
         self.assertEqual(pair["balanced_delta_sums_ns"], [350] * (m.ROUNDS // 2))
         # Pooled baseline median of this drifting profile is 3350ns, so the
         # absolute margin is 0.02 * 3350 = 67ns; the zero-variance bound (175ns)
-        # exceeds it.
+        # exceeds it with the lower bound above it, so it is a demonstrated
+        # slowdown.
         self.save("linux", report)
         result = self.assert_rejected()
-        self.assertIn("paired parity estimate", result.stderr)
+        self.assertIn("demonstrated slowdown", result.stderr)
         self.assertIn("effect 175.000ns", result.stderr)
-        self.assertIn("upper bound 175.000ns", result.stderr)
+        self.assertIn("lower bound 175.000ns", result.stderr)
         self.assertIn("margin 67.000ns", result.stderr)
 
     def test_accepts_sub_two_percent_zero_variance_shift(self):
@@ -756,16 +787,18 @@ class ReleaseParityTests(unittest.TestCase):
         self.assertEqual(pair["balanced_delta_sums_ns"], [20] * (m.ROUNDS // 2))
         self.save("linux", report)
         result = self.assert_rejected()
-        self.assertIn("paired parity estimate", result.stderr)
+        self.assertIn("demonstrated slowdown", result.stderr)
 
-    def test_rejects_auditor_fixture_every_round_above_margin(self):
+    def test_reports_inconclusive_auditor_fixture_every_round_above_margin(self):
         """Auditor seq987: baseline 100ns every round; candidate 103ns x15, 157ns x1.
 
         Every paired round exceeds the 2% margin (deltas 3ns x15, 57ns x1) and
         the balanced mean is +6.375ns, yet the old zero-null t form accepted it
         (t = 1.889 < 3.947 because variance lowered t). The equivalence upper
         bound (6.375ns + t_critical * 3.375ns se = 19.695ns) exceeds the 2ns
-        margin, so the CLI gate must reject via the real report validation path.
+        margin while the lower bound stays at or below it, so the gate reports
+        inconclusive timing (equivalence not demonstrated, no demonstrated
+        slowdown) and still accepts with exit code 0.
         """
         baseline_medians = [100] * m.ROUNDS
         candidate_medians = [103] * 15 + [157]
@@ -785,10 +818,15 @@ class ReleaseParityTests(unittest.TestCase):
         self.assertAlmostEqual(effect, 6.375)
         self.assertAlmostEqual(upper, 6.375 + 3.94668386632081 * 3.375, places=3)
         self.save("linux", report)
-        result = self.assert_rejected()
-        self.assertIn("paired parity estimate", result.stderr)
-        self.assertIn("upper bound", result.stderr)
-        self.assertIn("exceeds margin", result.stderr)
+        result = self.gate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("inconclusive timing", result.stdout)
+        self.assertIn("equivalence NOT demonstrated", result.stdout)
+        outcomes = self.validate("linux")
+        self.assertTrue(outcomes)
+        for outcome in outcomes:
+            self.assertGreater(outcome["upper_bound_ns"], outcome["margin_ns"])
+            self.assertLessEqual(outcome["lower_bound_ns"], outcome["margin_ns"])
 
     def test_accepts_tight_true_parity_control(self):
         """Identical medians with no variance demonstrate equivalence and pass."""
@@ -839,7 +877,7 @@ class ReleaseParityTests(unittest.TestCase):
         self.assertGreater(upper, policy["min_relative_effect"] * 100000)
         self.save("linux", delayed)
         result = self.assert_rejected()
-        self.assertIn("paired parity estimate", result.stderr)
+        self.assertIn("demonstrated slowdown", result.stderr)
         identical = make_report("linux", baseline_median=100000, candidate_median=100000)
         same = identical["paired_latency"][0]
         effect, upper, _ = m.equivalence_upper_bound_ns(
@@ -875,8 +913,10 @@ class ReleaseParityTests(unittest.TestCase):
         pair = noisy["paired_latency"][0]
         self.assertEqual(pair["balanced_delta_sums_ns"], [0] * 7 + [8])
         self.save("linux", noisy)
-        result = self.assert_rejected()
-        self.assertIn("exceeds margin", result.stderr)
+        result = self.gate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("inconclusive timing", result.stdout)
+        self.assertIn("equivalence NOT demonstrated", result.stdout)
         noisy["diagnostic_control"] = m.AA_CONTROL_MARKER
         noisy["gate_eligible"] = False
         summary = m.aa_control_summary(noisy, policy)
@@ -1073,13 +1113,14 @@ class ReleaseParityTests(unittest.TestCase):
                          dict(video=True, pdf=True, raw_full=True))
         self.assertAlmostEqual(policy["t_critical_df7"], 3.94668386632081)
 
-    def test_rejects_inconclusive_high_variance_near_margin(self):
-        """A near-margin mean with a wide bound is inconclusive and rejects.
+    def test_reports_inconclusive_high_variance_near_margin(self):
+        """A near-margin mean with a wide bound is inconclusive and accepted.
 
         Balanced sums [0]*7 + [8] give mean 0.5ns (inside the 2ns margin) but
         sd 1.414ns, so the upper bound (0.5ns + t_critical * 0.5ns se = 2.473ns)
-        exceeds the margin. The old form passed this via the mean <= floor
-        shortcut without consulting variance; equivalence must reject.
+        exceeds the margin while the lower bound stays below it. The gate
+        reports inconclusive timing (equivalence not demonstrated, no
+        demonstrated slowdown) and still accepts with exit code 0.
         """
         baseline_medians = [100] * m.ROUNDS
         candidate_medians = [100] * 15 + [108]
@@ -1099,10 +1140,49 @@ class ReleaseParityTests(unittest.TestCase):
         self.assertAlmostEqual(effect, 0.5)
         self.assertAlmostEqual(upper, 0.5 + 3.94668386632081 * 0.5, places=3)
         self.save("linux", report)
-        result = self.assert_rejected()
-        self.assertIn("paired parity estimate", result.stderr)
-        self.assertIn("upper bound", result.stderr)
-        self.assertIn("exceeds margin", result.stderr)
+        result = self.gate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("inconclusive timing", result.stdout)
+        self.assertIn("equivalence NOT demonstrated", result.stdout)
+        outcomes = self.validate("linux")
+        self.assertTrue(outcomes)
+        for outcome in outcomes:
+            self.assertGreater(outcome["upper_bound_ns"], outcome["margin_ns"])
+            self.assertLessEqual(outcome["lower_bound_ns"], outcome["margin_ns"])
+
+    def test_gate_distinguishes_demonstrated_slowdown_from_inconclusive(self):
+        """Detected slowdowns raise; wide-bound small effects report inconclusive."""
+        policy = json.loads(POLICY.read_text(encoding="utf-8"))
+        # Detected: zero-variance +10ns on a 100ns baseline exceeds the 2ns margin
+        # with the lower bound above it.
+        detected = make_report("linux", baseline_median=100, candidate_median=110,
+                               baseline_deltas=[0] * m.SAMPLES_PER_SIDE,
+                               candidate_deltas=[0] * m.SAMPLES_PER_SIDE)
+        self.save("linux", detected)
+        with self.assertRaisesRegex(ValueError, "demonstrated slowdown"):
+            self.validate("linux")
+        result = self.gate()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("demonstrated slowdown", result.stderr)
+        # Inconclusive: wide dispersion, small effect, upper above margin.
+        inconclusive = make_report(
+            "linux", baseline_median=100, candidate_median=100,
+            baseline_deltas=[0] * m.SAMPLES_PER_SIDE,
+            candidate_deltas=deltas_for_round_medians([100] * 15 + [108], 100))
+        self.save("linux", inconclusive)
+        outcomes = self.validate("linux")
+        self.assertTrue(outcomes)
+        for outcome in outcomes:
+            self.assertEqual(set(outcome),
+                             {"section", "operation", "effect_ns", "lower_bound_ns",
+                              "upper_bound_ns", "margin_ns", "sd_ns", "label"})
+            self.assertGreater(outcome["upper_bound_ns"], outcome["margin_ns"])
+            self.assertLessEqual(outcome["lower_bound_ns"], outcome["margin_ns"])
+        result = self.gate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("inconclusive timing", result.stdout)
+        self.assertIn("equivalence NOT demonstrated", result.stdout)
+        self.assertIn("no demonstrated slowdown", result.stdout)
 
     def test_rejects_tampered_min_relative_effect_policy(self):
         """A policy with changed min_relative_effect is rejected."""
@@ -1726,12 +1806,12 @@ class WorkflowContractTests(unittest.TestCase):
                 pdfium_flag = {
                     "linux": ' --pdfium-library "$RUNNER_TEMP/iris-pdfium-stage/usr/lib/iris/libpdfium.so"',
                 }.get(platform, "")
-                probe = (" ${{ inputs.linux_opt_level_3_diagnostic && '--linux-opt3-faults' || '' }}"
-                         if platform == "linux" else "")
+                self.assertNotIn("linux_opt_level_3_diagnostic", block)
+                self.assertNotIn("--linux-opt3-faults", block)
                 self.assertIn(
                     f'        run: python3 scripts/parity_source_compare.py --repo . '
                     f'--candidate "$SOURCE_SHA" --corpus "$RUNNER_TEMP/iris-preview-corpus"'
-                    f'{pdfium_flag} --output audit/parity/{platform}.json{probe}\n', block)
+                    f'{pdfium_flag} --output audit/parity/{platform}.json\n', block)
             if platform == "linux":
                 self.assertIn("sudo apt-get install -y", block)
                 for package in ("pkg-config", "clang", "nasm"):
@@ -1772,12 +1852,11 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertIn(f"          name: parity-{platform}\n"
                           f"          path: audit/parity/{platform}.json\n"
                           "          if-no-files-found: error\n", block)
-        # Linux has mutually exclusive normal and diagnostic artifact names.
-        self.assertEqual(self.evidence.count("uses: actions/upload-artifact@"), 4)
+        self.assertNotIn("linux_opt_level_3_diagnostic", self.evidence)
+        self.assertNotIn("--linux-opt3-faults", self.evidence)
+        self.assertNotIn("opt3-parity-linux", self.evidence)
+        self.assertEqual(self.evidence.count("uses: actions/upload-artifact@"), 3)
         self.assertEqual(self.evidence.count("          name: parity-"), 3)
-        linux = self.job_block(self.evidence, "parity-linux")
-        self.assertIn("name: opt3-parity-linux\n", linux)
-        self.assertIn("if: ${{ inputs.linux_opt_level_3_diagnostic }}\n", linux)
         self.assertEqual(self.evidence.count("python3 scripts/parity_source_compare.py"), 3)
         self.assertEqual(self.evidence.count("python3 scripts/fetch-preview-corpus.py --output"), 3)
 

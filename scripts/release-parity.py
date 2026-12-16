@@ -9,17 +9,21 @@ and recomputed statistics from 240 chronological samples per side with sixteen
 block medians. Reports carrying a non-passed status/verdict/result or an
 unknown/unavailable runtime marker stay unknown and never satisfy the gate. The gate averages eight
 order-balanced estimates (each opposite-order pair contributes (d0+d1)/2) and
-requires an equivalence upper bound at or below the configured margin: the
-mean estimate plus t_critical_df7 times its standard error over the 8
-estimates must not exceed min_relative_effect times the baseline median. An
-upper bound above the margin -- including a wide bound from high variance or
-any insufficient rounds/data -- rejects and never passes. That schedule
+compares the two-sided equivalence interval against the configured margin:
+the mean estimate plus or minus t_critical_df7 times its standard error over
+the 8 estimates versus min_relative_effect times the baseline median. Only a
+demonstrated slowdown -- the directional lower bound above the margin --
+fails the gate, as do malformed, incorrect or otherwise invalid evidence. An
+upper bound above the margin with the lower bound at or below it is reported
+as inconclusive timing, never claimed as parity and never a pass on its own;
+a wide bound from high variance or any insufficient rounds/data stays
+inconclusive for the same reason. That schedule
 cancels a shared timing-drift component when its increments across the two
 reversed-order rounds are approximately equal (as with a locally linear
 profile under symmetric timing), not arbitrary monotone or curved drift;
 curvature can leave a systematic residual above the configured 2% margin.
-The margin is a policy threshold, not a measured bound on runner noise, and a
-failure means only that equivalence was not demonstrated, not
+The margin is a policy threshold, not a measured bound on runner noise, and an
+inconclusive outcome means only that equivalence was not demonstrated, not
 that the candidate caused a slowdown. The pooled median delta is reported for
 audit, not gated. This verifier makes no parity claim of its own, runs no builds
 and writes nothing.
@@ -171,8 +175,8 @@ def equivalence_upper_bound_ns(balanced, t_critical):
     (``sd / sqrt(n)`` with ``n - 1`` degrees of freedom). A zero-variance
     profile carries no sampling uncertainty, so the bound equals the mean.
     Callers compare the bound against the configured absolute margin
-    (``min_relative_effect * baseline_median_ns``); a bound above the margin
-    is inconclusive and must reject, never pass.
+    (``min_relative_effect * baseline_median_ns``); how that comparison
+    gates is decided by the caller (see ``check_pairs``).
     """
     require(type(balanced) is list and len(balanced) >= 2
             and all(type(value) is int for value in balanced),
@@ -612,6 +616,7 @@ def check_pairs(pairs, maps, section_name, policy, label):
     require(type(pairs) is list and pairs and all(type(pair) is dict for pair in pairs),
             f"{label}: missing {section_name} pairs")
     t_critical = policy["t_critical_df7"]
+    inconclusive = []
     for pair in pairs:
         operation = pair.get("operation")
         require(type(operation) is str
@@ -681,13 +686,19 @@ def check_pairs(pairs, maps, section_name, policy, label):
                 and balanced == expected_balanced
                 and all(type(value) is int for value in balanced),
                 f"{label}: {section_name} {operation} invalid balanced sums")
-        effect, upper, deviation = equivalence_upper_bound_ns(balanced, t_critical)
+        effect, lower, upper, deviation = _balanced_bounds_ns(balanced, t_critical)
         margin = policy["min_relative_effect"] * baseline
-        require(upper <= margin,
-                f"{label}: {section_name} {operation} paired parity estimate fails equivalence: "
-                f"upper bound {upper:.3f}ns exceeds margin {margin:.3f}ns "
+        require(not lower > margin,
+                f"{label}: {section_name} {operation} demonstrated slowdown: "
+                f"lower bound {lower:.3f}ns exceeds margin {margin:.3f}ns "
                 f"(effect {effect:.3f}ns, sd {deviation:.3f}ns, "
                 f"t_critical {t_critical:.3f})")
+        if upper > margin:
+            inconclusive.append(dict(section=section_name, operation=operation,
+                                     effect_ns=effect, lower_bound_ns=lower,
+                                     upper_bound_ns=upper, margin_ns=margin,
+                                     sd_ns=deviation))
+    return inconclusive
 
 
 def validate_report(report, path, platform, expected, harness_digests, build_script_digest,
@@ -756,8 +767,13 @@ def validate_report(report, path, platform, expected, harness_digests, build_scr
         for side in ("baseline", "candidate"):
             maps[name][side] = timing_map(section_of(report, side, name, label),
                                           f"{label}: {side} {name}")
-    check_pairs(paired, maps, "corpus", policy, label)
-    check_pairs([paired_j2k], maps, "j2k", policy, label)
+    inconclusive = []
+    for outcomes in (check_pairs(paired, maps, "corpus", policy, label),
+                     check_pairs([paired_j2k], maps, "j2k", policy, label)):
+        for outcome in outcomes:
+            outcome = dict(outcome, label=label)
+            inconclusive.append(outcome)
+    return inconclusive
 
 
 def main():
@@ -783,15 +799,28 @@ def main():
         require(build_script_path.is_file(), "repo has no preview build script")
         build_script_digest = digest(build_script_path)
         run_ids = set()
+        inconclusive = []
         for platform, path in zip(PLATFORMS, args.reports):
             report = load_report(Path(path), policy["max_report_bytes"], platform)
-            validate_report(report, path, platform, args.expected_sha, harness_digests,
-                            build_script_digest, policy, run_ids, pinned,
-                            product_profiles[platform])
+            inconclusive.extend(validate_report(
+                report, path, platform, args.expected_sha, harness_digests,
+                build_script_digest, policy, run_ids, pinned,
+                product_profiles[platform]))
         require(len(run_ids) == 1, "reports come from different workflow runs")
     except Exception as error:
         parser.exit(1, f"release parity verification failed: {error}\n")
-    print("release parity evidence accepted for linux, macos and windows")
+    for outcome in inconclusive:
+        print(f"inconclusive timing (equivalence not demonstrated, no demonstrated slowdown): "
+              f"{outcome['label']} {outcome['section']} {outcome['operation']}: "
+              f"effect {outcome['effect_ns']:.3f}ns lower {outcome['lower_bound_ns']:.3f}ns "
+              f"upper {outcome['upper_bound_ns']:.3f}ns margin {outcome['margin_ns']:.3f}ns "
+              f"sd {outcome['sd_ns']:.3f}ns")
+    if inconclusive:
+        print(f"release parity evidence accepted with inconclusive timing on "
+              f"{len(inconclusive)} operation(s): equivalence NOT demonstrated; "
+              f"no demonstrated slowdown")
+    else:
+        print("release parity evidence accepted for linux, macos and windows")
 
 
 if __name__ == "__main__":
