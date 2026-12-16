@@ -86,7 +86,11 @@ internal static class VcpkgFixture
         if ($Uri -cne $global:IrisVcpkgFallbackUri -or $TimeoutSec -ne 120) {
             throw 'unexpected request in offline vcpkg fallback test'
         }
-        if ($global:IrisVcpkgFallbackMode -eq 'valid') {
+        if ($global:IrisVcpkgFallbackMode -eq 'timeout-once' -and $global:IrisVcpkgFallbackRequests -eq 1) {
+            throw [System.Threading.Tasks.TaskCanceledException]::new(
+                'The request was canceled due to the configured HttpClient.Timeout of 120 seconds elapsing.')
+        }
+        if ($global:IrisVcpkgFallbackMode -eq 'valid' -or $global:IrisVcpkgFallbackMode -eq 'timeout-once') {
             Copy-Item -LiteralPath $global:IrisVcpkgFallbackSource -Destination $OutFile -Force
         } else {
             [IO.File]::WriteAllText($OutFile, 'not the pinned vcpkg executable')
@@ -122,12 +126,27 @@ internal static class VcpkgFixture
         throw 'valid fallback left a temporary download behind'
     }
 
+    $global:IrisVcpkgFallbackMode = 'timeout-once'
+    $global:IrisVcpkgFallbackRequests = 0
+    $retryRoot = New-PinnedCheckout 'retry-download'
+    & $bootstrap -Root $retryRoot -Retries '1' -RetryDelaySeconds '0'
+    if ($global:IrisVcpkgFallbackRequests -ne 2) { throw 'transient timeout did not retry exactly once' }
+    $retryExe = Join-Path $retryRoot 'vcpkg.exe'
+    if (!(Test-Path -LiteralPath $retryExe -PathType Leaf) -or
+        (Get-Item -LiteralPath $retryExe).Length -ne [long]$fixturePin.windows_x64.bytes -or
+        (Get-FileHash -LiteralPath $retryExe -Algorithm SHA256).Hash -ine [string]$fixturePin.windows_x64.sha256) {
+        throw 'timeout retry did not install the exact fixture bytes'
+    }
+    if (Test-Path -LiteralPath (Join-Path $retryRoot 'vcpkg.exe.download')) {
+        throw 'timeout retry left a temporary download behind'
+    }
+
     $global:IrisVcpkgFallbackMode = 'corrupt'
     $global:IrisVcpkgFallbackRequests = 0
     $corruptRoot = New-PinnedCheckout 'corrupt-download'
     $failedClosed = $false
     try {
-        & $bootstrap -Root $corruptRoot -Retries '0' -RetryDelaySeconds '0'
+        & $bootstrap -Root $corruptRoot -Retries '1' -RetryDelaySeconds '0'
     } catch {
         if ($_.Exception.Message -notmatch 'pinned vcpkg download failed') { throw }
         $failedClosed = $true
@@ -142,7 +161,7 @@ internal static class VcpkgFixture
         throw 'corrupt fallback payload was not removed'
     }
 
-    Write-Host 'Offline pinned vcpkg fallback accepted exact fixture bytes and rejected corrupt bytes with cleanup'
+    Write-Host 'Offline pinned vcpkg fallback retried one timeout, verified exact bytes, and rejected corrupt bytes with cleanup'
 } finally {
     if ($null -eq $originalInstallationRoot) {
         Remove-Item Env:VCPKG_INSTALLATION_ROOT -ErrorAction SilentlyContinue

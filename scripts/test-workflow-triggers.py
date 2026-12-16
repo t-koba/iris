@@ -457,6 +457,7 @@ def windows_vcpkg_bootstrap_workflow_contract():
             command += " -Retries $retryText -RetryDelaySeconds $delayText"
             build = "Pinned FFmpeg source and toolchain gate"
         else:
+            command += " -Retries 1 -RetryDelaySeconds 2"
             steps.append("Assert pinned vcpkg HEAD and baseline port")
             build = "Install FFmpeg via pinned vcpkg with verified overlay"
         steps.extend(("Bootstrap pinned vcpkg", "Set up MSVC developer environment (x64)", build))
@@ -468,7 +469,11 @@ def windows_vcpkg_bootstrap_workflow_contract():
                 or "        shell: pwsh\n" not in step or "        if:" in step
                 or not has_run_line(step, command)):
             return False
-    return True
+    ci_commands = (
+        "run: ./scripts/bootstrap-pinned-vcpkg.ps1 -Root .vcpkg-ffmpeg-compatibility -Retries 1 -RetryDelaySeconds 2",
+        "run: ./scripts/bootstrap-pinned-vcpkg.ps1 -Root $env:IRIS_PARITY_VCPKG_ROOT -Retries 1 -RetryDelaySeconds 2",
+    )
+    return all(command in ci for command in ci_commands)
 
 
 def windows_vcpkg_runner_reuse_contract():

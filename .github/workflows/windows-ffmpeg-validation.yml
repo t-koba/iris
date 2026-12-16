@@ -122,7 +122,7 @@ jobs:
 
       - name: Bootstrap pinned vcpkg
         shell: pwsh
-        run: ./scripts/bootstrap-pinned-vcpkg.ps1 -Root $env:IRIS_VALIDATION_VCPKG_ROOT
+        run: ./scripts/bootstrap-pinned-vcpkg.ps1 -Root $env:IRIS_VALIDATION_VCPKG_ROOT -Retries 1 -RetryDelaySeconds 2
 
       - name: Set up MSVC developer environment (x64)
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
