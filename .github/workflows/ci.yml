@@ -705,6 +705,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      - name: Windows pinned vcpkg fallback test
+        shell: pwsh
+        run: ./scripts/test-bootstrap-pinned-vcpkg.ps1
+
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.99.0

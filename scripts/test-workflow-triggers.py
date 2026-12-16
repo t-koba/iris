@@ -473,7 +473,12 @@ def windows_vcpkg_bootstrap_workflow_contract():
         "run: ./scripts/bootstrap-pinned-vcpkg.ps1 -Root .vcpkg-ffmpeg-compatibility -Retries 1 -RetryDelaySeconds 2",
         "run: ./scripts/bootstrap-pinned-vcpkg.ps1 -Root $env:IRIS_PARITY_VCPKG_ROOT -Retries 1 -RetryDelaySeconds 2",
     )
-    return all(command in ci for command in ci_commands)
+    fallback_test = ci_step_block("Windows pinned vcpkg fallback test", "windows-minimal")
+    return (
+        all(command in ci for command in ci_commands)
+        and "        shell: pwsh\n" in fallback_test
+        and has_run_line(fallback_test, "./scripts/test-bootstrap-pinned-vcpkg.ps1")
+    )
 
 
 def windows_vcpkg_runner_reuse_contract():
