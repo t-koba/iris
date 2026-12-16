@@ -314,7 +314,7 @@ impl AppRuntime {
             let cancel_token = cancel_token.clone();
             let generated = tokio::task::spawn_blocking(move || {
                 #[cfg(windows)]
-                if !local_source_may_be_opened(&path, source_is_cloud_placeholder) {
+                if !local_source_may_be_opened(&path, local_source_is_cloud_placeholder) {
                     return Err(ThumbnailGenerationError::Unsupported(
                         "cloud placeholder or unresolved symbolic link",
                     ));
