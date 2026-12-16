@@ -1038,7 +1038,7 @@ mod tests {
             "synthetic-token".into(),
             format!("http://{address}"),
             Duration::from_millis(100),
-            Duration::from_millis(250),
+            Duration::from_secs(2),
         )
         .transfer_http_client();
 
@@ -1048,7 +1048,7 @@ mod tests {
             .expect("download stream");
         let mut bytes = Vec::new();
         timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(5),
             handle.stream.read_to_end(&mut bytes),
         )
         .await

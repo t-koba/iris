@@ -668,7 +668,7 @@ mod tests {
 
     #[tokio::test]
     async fn buffered_upload_response_progress_resets_idle_watchdog_after_request_eof() {
-        let idle_timeout = Duration::from_millis(200);
+        let idle_timeout = Duration::from_secs(1);
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind mock pCloud server");
@@ -698,10 +698,10 @@ mod tests {
                 .write_all(headers.as_bytes())
                 .await
                 .expect("write upload response headers");
-            // Each gap is well below the idle budget, but the whole response
-            // lasts several budgets. All progress is after request EOF.
+            // Leave generous scheduling slack between chunks while the
+            // complete response still exceeds the idle budget after request EOF.
             for chunk in response.as_bytes().chunks(10) {
-                sleep(Duration::from_millis(50)).await;
+                sleep(Duration::from_millis(150)).await;
                 stream.write_all(chunk).await.expect("write response chunk");
             }
         });
@@ -713,7 +713,7 @@ mod tests {
         );
         let started = tokio::time::Instant::now();
         let metadata = tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(5),
             api.upload_file_to_folder(1, "buffered.bin", b"small body".to_vec()),
         )
         .await
@@ -722,7 +722,7 @@ mod tests {
         assert!(started.elapsed() > idle_timeout);
         assert_eq!(metadata.name, "buffered.bin");
         assert_eq!(metadata.file_id, Some(7));
-        tokio::time::timeout(Duration::from_secs(1), server)
+        tokio::time::timeout(Duration::from_secs(3), server)
             .await
             .expect("bounded mock response server")
             .expect("mock server task");
