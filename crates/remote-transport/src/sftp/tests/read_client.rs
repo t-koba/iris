@@ -1,4 +1,7 @@
 use super::*;
+use crate::SshAuthKind;
+use std::collections::HashMap;
+use std::time::Duration;
 use tokio::sync::{mpsc, Notify};
 
 pub(in crate::sftp) const CONTENT: &[u8] = b"0123456789";
