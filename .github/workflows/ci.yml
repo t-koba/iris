@@ -798,13 +798,13 @@ jobs:
         run: "cargo test -p iris-backends --lib --locked localfs::stable_id::tests::stable_id_survives_rename_and_distinguishes_files -- --exact --show-output"
 
       - name: Windows SFTP named-pipe authentication
-        run: "cargo test -p iris-remote-transport --lib --locked sftp::tests::agent_authenticates_over_loopback_with_synthetic_named_pipe_agent -- --exact --show-output"
+        run: "cargo test -p iris-remote-transport --lib --locked sftp::tests::unit_tests::auth::agent_authenticates_over_loopback_with_synthetic_named_pipe_agent -- --exact --show-output"
 
       - name: Windows SFTP named-pipe bounded connection
-        run: "cargo test -p iris-remote-transport --lib --locked sftp::tests::named_pipe_busy_connect_stays_bounded -- --exact --show-output"
+        run: "cargo test -p iris-remote-transport --lib --locked sftp::tests::unit_tests::auth::named_pipe_busy_connect_stays_bounded -- --exact --show-output"
 
       - name: Windows SFTP download root reparse regression
-        run: "cargo test -p iris-remote-transport --lib --locked sftp::tests::download_directory_tree_rejects_top_level_local_symlink_before_writing -- --exact --show-output"
+        run: "cargo test -p iris-remote-transport --lib --locked sftp::tests::unit_tests::transfers::download_directory_tree_rejects_top_level_local_symlink_before_writing -- --exact --show-output"
 
       - name: Windows Cloud Files thumbnail path regressions
         run: "cargo test -p iris-ui-shell --lib --no-default-features --features minimal --locked runtime::thumbnail_bridge::tests::cloud_placeholder_guard_ -- --show-output"

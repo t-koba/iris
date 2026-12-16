@@ -636,7 +636,7 @@ def windows_localfs_move_probes_contract():
         encoding="utf-8"
     )
     adapter_source = (root / "crates/backends/src/localfs/adapter.rs").read_text(encoding="utf-8")
-    executor_source = (root / "crates/transfer/src/executor.rs").read_text(encoding="utf-8")
+    executor_source = (root / "crates/transfer/src/executor/tests/move_safety.rs").read_text(encoding="utf-8")
     lifecycle_test = "async fn move_source_pin_captures_contextless_identity_through_lifecycle()"
     success_test = re.search(
         r"#\[cfg\(windows\)\]\s*#\[tokio::test\]\s*"
@@ -682,7 +682,7 @@ def windows_sftp_agent_contract():
     """Windows CI runs both native named-pipe tests that its exact filters name."""
     authentication = ci_step_block("Windows SFTP named-pipe authentication", "windows-minimal")
     bounded = ci_step_block("Windows SFTP named-pipe bounded connection", "windows-minimal")
-    source = (root / "crates/remote-transport/src/sftp.rs").read_text(encoding="utf-8")
+    source = (root / "crates/remote-transport/src/sftp/unit_tests/auth.rs").read_text(encoding="utf-8")
     auth_test = re.search(
         r"#\[cfg\(windows\)\]\s*#\[tokio::test\]\s*"
         r"async fn agent_authenticates_over_loopback_with_synthetic_named_pipe_agent\(",
@@ -695,10 +695,10 @@ def windows_sftp_agent_contract():
     )
     return (
         'run: "cargo test -p iris-remote-transport --lib --locked '
-        'sftp::tests::agent_authenticates_over_loopback_with_synthetic_named_pipe_agent '
+        'sftp::tests::unit_tests::auth::agent_authenticates_over_loopback_with_synthetic_named_pipe_agent '
         '-- --exact --show-output"' in authentication
         and 'run: "cargo test -p iris-remote-transport --lib --locked '
-        'sftp::tests::named_pipe_busy_connect_stays_bounded -- --exact --show-output"' in bounded
+        'sftp::tests::unit_tests::auth::named_pipe_busy_connect_stays_bounded -- --exact --show-output"' in bounded
         and auth_test is not None
         and busy_test is not None
     )
