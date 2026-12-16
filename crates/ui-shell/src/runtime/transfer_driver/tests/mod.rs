@@ -10,6 +10,7 @@ use iris_core_domain::types::{
 mod admission;
 mod backend_contracts;
 mod directory_safety;
+#[cfg(unix)]
 mod symlinks;
 
 // Seed receipts using the former copy/Trash path without bypassing admission in
