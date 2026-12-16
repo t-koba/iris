@@ -144,7 +144,7 @@ async fn drive_move_preserves_source_when_delete_fails() {
         .drive_overwrites
         .discard_unchanged(&JobId(1), Some(0));
     let saved = f.recovery().expect("move delete failure keeps recovery");
-    assert!(saved.is_move);
+    assert!(saved.overwrite.is_move());
     assert!(!saved.uncertain);
     let (_, item) = f
         .drive_move_for_transfer(
@@ -188,7 +188,7 @@ async fn a_new_move_job_recovers_a_completed_delete_with_pending_snapshots() {
     let f = Fixture::new();
     lock(&f.drive.0).delete_fault = true;
     assert!(f.drive_move().await.is_err());
-    assert!(f.recovery().is_some_and(|saved| saved.is_move));
+    assert!(f.recovery().is_some_and(|saved| saved.overwrite.is_move()));
     // Model a task loss after source deletion but before it cleared recovery.
     lock(&f.drive.0).source_exists = false;
 
@@ -234,7 +234,7 @@ async fn drive_move_cancel_after_ambiguous_write_keeps_recovery_for_retry() {
     fixture.assert_target(&fixture.target, AFTER, 1);
     fixture.assert_source(true, AFTER);
     let recovery = fixture.recovery().expect("Move recovery retained");
-    assert!(recovery.is_move && recovery.uncertain);
+    assert!(recovery.overwrite.is_move() && recovery.uncertain);
 
     lock(&fixture.drive.0).target_read_blocks = false;
     let (_, item) = fixture.drive_move().await.unwrap();
@@ -258,7 +258,7 @@ async fn move_does_not_delete_a_source_replaced_during_the_destination_write() {
     assert_eq!(evidence.current(), TransferWriteOutcome::MayHaveWritten);
     f.assert_target(&f.target, AFTER, 1);
     f.assert_source(true, RACED);
-    assert!(f.recovery().is_some_and(|saved| saved.is_move));
+    assert!(f.recovery().is_some_and(|saved| saved.overwrite.is_move()));
 }
 
 #[tokio::test]
@@ -320,7 +320,7 @@ async fn redo_recovery_does_not_treat_a_source_moved_elsewhere_as_deleted() {
     assert!(f.replay(&item, false).await.is_err());
     assert!(f
         .recovery()
-        .is_some_and(|saved| saved.is_move && !saved.undo));
+        .is_some_and(|saved| saved.overwrite.is_move() && !saved.undo));
     {
         let mut drive = lock(&f.drive.0);
         drive.source_at_original_path = false;
@@ -331,7 +331,7 @@ async fn redo_recovery_does_not_treat_a_source_moved_elsewhere_as_deleted() {
     assert!(error.contains("still exists outside"), "{error}");
     assert!(f
         .recovery()
-        .is_some_and(|saved| saved.is_move && !saved.undo));
+        .is_some_and(|saved| saved.overwrite.is_move() && !saved.undo));
     f.assert_target(&f.target, AFTER, 4);
     f.assert_source(true, AFTER);
 }
@@ -352,7 +352,7 @@ async fn redo_recovery_keeps_uncertain_source_identity_probe() {
     assert!(f.replay(&item, false).await.is_err());
     assert!(f
         .recovery()
-        .is_some_and(|saved| saved.is_move && !saved.undo));
+        .is_some_and(|saved| saved.overwrite.is_move() && !saved.undo));
     f.assert_target(&f.target, AFTER, 4);
     f.assert_source(true, AFTER);
 }
@@ -487,7 +487,7 @@ async fn drive_copy_does_not_discard_pending_move_recovery() {
     lock(&f.drive.0).delete_fault = true;
     assert!(f.drive_move().await.is_err());
     let saved = f.recovery().expect("move recovery kept");
-    assert!(saved.is_move && !saved.uncertain);
+    assert!(saved.overwrite.is_move() && !saved.uncertain);
     // A copy overwrite for the same target must fail closed, not discard the move.
     let error = f.overwrite().await.unwrap_err();
     assert!(
@@ -497,7 +497,7 @@ async fn drive_copy_does_not_discard_pending_move_recovery() {
     let still = f
         .recovery()
         .expect("move recovery must survive copy attempt");
-    assert!(still.is_move);
+    assert!(still.overwrite.is_move());
     // Destination still holds the move's source bytes; source still exists.
     f.assert_target(&f.target, AFTER, 1);
     f.assert_source(true, AFTER);

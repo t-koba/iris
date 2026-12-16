@@ -26,7 +26,6 @@ struct Recovery {
     undo: bool,
     transfer: Option<Transfer>,
     uncertain: bool,
-    is_move: bool,
 }
 
 #[derive(Debug)]
@@ -151,7 +150,7 @@ impl DriveOverwrites {
 
     pub(super) fn discard_unchanged(&self, job: &JobId, index: Option<usize>) {
         lock(&self.recovery).retain(|_, recovery| {
-            recovery.is_move
+            recovery.overwrite.is_move()
                 || recovery.uncertain
                 || !recovery
                     .transfer
@@ -206,7 +205,10 @@ impl AppRuntime {
         let source = self.source_object_ref(source, &src)?;
         let reservation = self.drive_overwrites.reserve(target)?;
         let saved = reservation.saved();
-        if saved.as_ref().is_some_and(|saved| saved.is_move) {
+        if saved
+            .as_ref()
+            .is_some_and(|saved| saved.overwrite.is_move())
+        {
             return Err(recovery_error(
                 "A pending Drive move still needs reconciliation",
             ));
@@ -216,7 +218,7 @@ impl AppRuntime {
             .is_some_and(|saved| saved.transfer.as_ref() != Some(&transfer));
         let superseded = if owner_changed {
             if let Some(saved) = saved.as_ref().filter(|saved| saved.uncertain) {
-                if saved.is_move {
+                if saved.overwrite.is_move() {
                     return Err(recovery_error(
                         "A pending Drive move still needs reconciliation",
                     ));
@@ -251,7 +253,7 @@ impl AppRuntime {
         };
         let overwrite = if let Some(saved) = saved.as_ref().filter(|_| !owner_changed) {
             if saved.undo
-                || saved.is_move
+                || saved.overwrite.is_move()
                 || saved.transfer.is_none()
                 || saved.overwrite.0.source.key != source.key
                 || !same_target(&saved.overwrite.0.target, target)
@@ -377,7 +379,10 @@ impl AppRuntime {
         }
         let reservation = self.drive_overwrites.reserve(target)?;
         let saved = reservation.saved();
-        if saved.as_ref().is_some_and(|saved| !saved.is_move) {
+        if saved
+            .as_ref()
+            .is_some_and(|saved| !saved.overwrite.is_move())
+        {
             return Err(recovery_error(
                 "A pending Drive copy still needs reconciliation",
             ));
@@ -673,10 +678,9 @@ impl AppRuntime {
         }
         let reservation = self.drive_overwrites.reserve(target)?;
         let saved = reservation.saved();
-        if saved
-            .as_ref()
-            .is_some_and(|saved| !saved.is_move || !saved.undo || saved.overwrite != *overwrite)
-        {
+        if saved.as_ref().is_some_and(|saved| {
+            !saved.overwrite.is_move() || !saved.undo || saved.overwrite != *overwrite
+        }) {
             return Err(recovery_error(
                 "A different Drive write still needs reconciliation",
             ));
@@ -738,10 +742,9 @@ impl AppRuntime {
         }
         let reservation = self.drive_overwrites.reserve(target)?;
         let saved = reservation.saved();
-        if saved
-            .as_ref()
-            .is_some_and(|saved| !saved.is_move || saved.undo || saved.overwrite != *overwrite)
-        {
+        if saved.as_ref().is_some_and(|saved| {
+            !saved.overwrite.is_move() || saved.undo || saved.overwrite != *overwrite
+        }) {
             return Err(recovery_error(
                 "A different Drive write still needs reconciliation",
             ));
@@ -1094,22 +1097,20 @@ impl Reservation<'_> {
                     && saved.undo == superseded.undo
                     && saved.transfer == superseded.transfer
                     && saved.uncertain == superseded.uncertain
-                    && saved.is_move == superseded.is_move
             }) {
                 return Err(recovery_error(
                     "The previous Drive recovery changed before replacement",
                 ));
             }
-            if superseded.is_move != overwrite.0.is_move {
+            if superseded.overwrite.is_move() != overwrite.is_move() {
                 return Err(recovery_error(
                     "A pending Drive move still needs reconciliation",
                 ));
             }
-        } else if saved.as_ref().is_some_and(|saved| {
-            saved.overwrite != *overwrite
-                || saved.undo != undo
-                || saved.is_move != overwrite.0.is_move
-        }) {
+        } else if saved
+            .as_ref()
+            .is_some_and(|saved| saved.overwrite != *overwrite || saved.undo != undo)
+        {
             return Err(recovery_error(
                 "A different Drive write still needs reconciliation",
             ));
@@ -1121,7 +1122,7 @@ impl Reservation<'_> {
         let uncertain = superseded.is_none()
             && saved
                 .as_ref()
-                .is_some_and(|saved| saved.uncertain || saved.is_move);
+                .is_some_and(|saved| saved.uncertain || saved.overwrite.is_move());
         match compare(
             backend,
             &change.target,
@@ -1166,7 +1167,6 @@ impl Reservation<'_> {
                 undo,
                 transfer: transfer.clone(),
                 uncertain: true,
-                is_move: overwrite.0.is_move,
             },
         );
         if let Some(evidence) = evidence {
