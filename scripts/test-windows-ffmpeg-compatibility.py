@@ -115,14 +115,14 @@ class WindowsCompatibility(unittest.TestCase):
         self.assertIn("uses: ./.github/workflows/windows-ffmpeg-validation.yml\n    with:\n"
                       "      export_release_assets: true", release)
         self.assertIn("uses: ./.github/workflows/windows-ffmpeg-validation.yml\n    with:\n"
-                      "      validate_pdfium_candidate: true", ci)
+                      "      validate_pdfium_candidate: ${{ inputs.validate_pdfium_candidate }}", ci)
         for text in (validation, release):
             self.assertNotRegex(text, r"windows-ffmpeg-compatibility|ffmpeg-candidate\.json|ffmpeg-8\.1\.4")
 
     def test_workflow_only_enables_native_steps_on_exact_request(self):
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
         job = ci.split("\n  windows-ffmpeg-compatibility:\n")[1].split("\n\n  ")[0]
-        self.assertIn("    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu'\n", job)
+        self.assertIn("    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu' && inputs.native_validation\n", job)
         self.assertIn("    runs-on: windows-2022", job)
         self.assertNotIn("attestations:", job)
         jobs = job.split("\n      - ")[1:]

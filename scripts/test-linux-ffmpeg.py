@@ -87,7 +87,7 @@ class CandidateContracts(unittest.TestCase):
     def test_workflow_checks_marker_before_install_build_and_upload(self):
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
         job = ci.split("\n  linux-ffmpeg-compatibility:\n", 1)[1].split("\n\n  ", 1)[0]
-        self.assertIn("    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu'\n", job)
+        self.assertIn("    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu' && inputs.native_validation\n", job)
         self.assertIn("    runs-on: ubuntu-24.04\n", job)
         self.assertIn("ref: ${{ github.sha }}", job)
         self.assertIn("persist-credentials: false", job)

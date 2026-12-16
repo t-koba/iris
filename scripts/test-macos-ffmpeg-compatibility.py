@@ -35,7 +35,7 @@ class MacOSCompatibility(unittest.TestCase):
     def test_workflow_checkout_and_upload(self):
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
         job = ci.split("\n  macos-ffmpeg-compatibility:\n", 1)[1].split("\n\n  ", 1)[0]
-        self.assertIn("    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu'\n", job)
+        self.assertIn("    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu' && inputs.native_validation\n", job)
         self.assertIn("    runs-on: macos-latest\n", job)
         steps = job.split("\n      - ")[1:]
         self.assertIn("ref: ${{ github.sha }}", steps[0])

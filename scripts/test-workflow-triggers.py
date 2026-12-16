@@ -921,7 +921,7 @@ def release_verification_contract():
 
 
 windows_export_caller = """  windows-release-export-rehearsal:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.windows_release_rehearsal
     permissions:
       contents: read
       attestations: read
@@ -984,7 +984,7 @@ def windows_release_export_rehearsal_contract(workflow=ci):
         return False
     if not gate:
         return False
-    if re.findall(r"(?m)^    if: (.*)$", gate) != ["github.event_name == 'workflow_dispatch'"]:
+    if re.findall(r"(?m)^    if: (.*)$", gate) != ["github.event_name == 'workflow_dispatch' && inputs.windows_release_rehearsal"]:
         return False
     if (
         "    needs: windows-release-export-rehearsal\n" not in gate
@@ -1065,7 +1065,7 @@ def windows_release_export_mutation_regression():
         return False
 
     wrong_trigger = caller.replace(
-        "    if: github.event_name == 'workflow_dispatch'\n",
+        "    if: github.event_name == 'workflow_dispatch' && inputs.windows_release_rehearsal\n",
         "    if: github.event_name == 'push'\n", 1,
     )
     export_false = caller.replace(
@@ -1119,7 +1119,8 @@ def ffmpeg_source_probe_contract():
             r"""  ffmpeg-source-probe:
     if: >-
       github\.event_name == 'workflow_dispatch' &&
-      github\.ref == 'refs/heads/mizu'
+      github\.ref == 'refs/heads/mizu' &&
+      inputs\.native_validation
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -1176,7 +1177,8 @@ def pdfium_8193_probe_contract():
             r"""  pdfium-8193-provenance-probe:
     if: >-
       github\.event_name == 'workflow_dispatch' &&
-      github\.ref == 'refs/heads/mizu'
+      github\.ref == 'refs/heads/mizu' &&
+      inputs\.native_validation
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -1203,7 +1205,7 @@ def pdfium_8193_compatibility_contract():
     job = ci_job_block("pdfium-8193-compatibility")
     return (
         job.startswith("  pdfium-8193-compatibility:\n"
-                       "    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu'\n")
+                       "    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu' && inputs.native_validation\n")
         and job.count("if: hashFiles('pdfium-8193-compatibility.request') != ''") == 4
         and "os: [ubuntu-latest, windows-2022]" in job
         and "runs-on: ${{ matrix.os }}" in job
@@ -1318,7 +1320,7 @@ checks = {
       - '**'
 """ in ci,
     "CI invokes the reusable prototype only on manual dispatch": """  windows-ffmpeg-prototype:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.native_validation
     permissions:
       contents: read
     uses: ./.github/workflows/windows-ffmpeg-prototype.yml
@@ -1343,7 +1345,7 @@ checks = {
         )
     ),
     "CI invokes the Linux runtime audit only on manual dispatch": """  linux-ffmpeg-validation:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.native_validation
     permissions:
       contents: read
     uses: ./.github/workflows/linux-ffmpeg-validation.yml
@@ -1365,7 +1367,7 @@ checks = {
         and "actions/upload-artifact@" not in media_probe
     ),
     "CI invokes the macOS runtime audit only on manual dispatch": """  macos-runtime-validation:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.native_validation
     permissions:
       contents: read
     uses: ./.github/workflows/macos-runtime-validation.yml
@@ -1640,6 +1642,14 @@ permissions:
         description: Run report-only repeated Linux A/A diagnostics
         type: boolean
         default: false
+      native_validation:
+        description: Run native FFmpeg/PDFium validation and experiment jobs
+        type: boolean
+        default: false
+      windows_release_rehearsal:
+        description: Run Windows release-export rehearsal and gate
+        type: boolean
+        default: false
   schedule:
     - cron: "17 3 * * 1"
 """,
@@ -1671,7 +1681,7 @@ permissions:
         ))
     ),
     "CI invokes Windows native validation only on manual dispatch": """  windows-ffmpeg-validation:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.native_validation
     permissions:
       contents: read
       attestations: read

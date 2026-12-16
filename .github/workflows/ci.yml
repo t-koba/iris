@@ -25,6 +25,14 @@ on:
         description: Run report-only repeated Linux A/A diagnostics
         type: boolean
         default: false
+      native_validation:
+        description: Run native FFmpeg/PDFium validation and experiment jobs
+        type: boolean
+        default: false
+      windows_release_rehearsal:
+        description: Run Windows release-export rehearsal and gate
+        type: boolean
+        default: false
   schedule:
     - cron: "17 3 * * 1"
 
@@ -569,7 +577,8 @@ jobs:
   ffmpeg-source-probe:
     if: >-
       github.event_name == 'workflow_dispatch' &&
-      github.ref == 'refs/heads/mizu'
+      github.ref == 'refs/heads/mizu' &&
+      inputs.native_validation
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -586,7 +595,7 @@ jobs:
         run: python3 scripts/ffmpeg-source-probe.py --request ffmpeg-source-probe.request
 
   linux-ffmpeg-compatibility:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu' && inputs.native_validation
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -630,7 +639,7 @@ jobs:
           retention-days: 7
 
   macos-ffmpeg-compatibility:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu' && inputs.native_validation
     runs-on: macos-latest
     timeout-minutes: 90
     permissions:
@@ -677,7 +686,8 @@ jobs:
   pdfium-8193-provenance-probe:
     if: >-
       github.event_name == 'workflow_dispatch' &&
-      github.ref == 'refs/heads/mizu'
+      github.ref == 'refs/heads/mizu' &&
+      inputs.native_validation
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -697,7 +707,7 @@ jobs:
         run: python3 scripts/pdfium-8193-provenance-probe.py
 
   pdfium-8193-compatibility:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu' && inputs.native_validation
     strategy:
       fail-fast: false
       matrix:
@@ -1037,29 +1047,29 @@ jobs:
           cargo test -p iris-smb-client --lib --locked
 
   linux-ffmpeg-validation:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.native_validation
     permissions:
       contents: read
     uses: ./.github/workflows/linux-ffmpeg-validation.yml
 
   windows-ffmpeg-prototype:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.native_validation
     permissions:
       contents: read
     uses: ./.github/workflows/windows-ffmpeg-prototype.yml
 
   windows-ffmpeg-validation:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.native_validation
     permissions:
       contents: read
       attestations: read
     uses: ./.github/workflows/windows-ffmpeg-validation.yml
     with:
-      validate_pdfium_candidate: true
+      validate_pdfium_candidate: ${{ inputs.validate_pdfium_candidate }}
 
   # Keep candidate builds out of the reusable production/release workflow.
   windows-ffmpeg-compatibility:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu' && inputs.native_validation
     runs-on: windows-2022
     timeout-minutes: 150
     permissions:
@@ -1120,13 +1130,13 @@ jobs:
           retention-days: 3
 
   windows-media-foundation-probe:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.native_validation
     permissions:
       contents: read
     uses: ./.github/workflows/windows-media-foundation-probe.yml
 
   macos-runtime-validation:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.native_validation
     permissions:
       contents: read
     uses: ./.github/workflows/macos-runtime-validation.yml
@@ -1648,7 +1658,7 @@ jobs:
           if-no-files-found: error
 
   windows-release-export-rehearsal:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.windows_release_rehearsal
     permissions:
       contents: read
       attestations: read
@@ -1657,7 +1667,7 @@ jobs:
       export_release_assets: true
 
   windows-release-export-gate:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.windows_release_rehearsal
     needs: windows-release-export-rehearsal
     runs-on: ubuntu-latest
     permissions:
