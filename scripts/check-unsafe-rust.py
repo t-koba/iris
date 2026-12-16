@@ -11,13 +11,10 @@ from pathlib import Path
 AUDIT_ROOTS = ("crates", "prototype/windows-ffmpeg/preview-smoke/src")
 
 # Reviewed low-level boundaries only: filesystem/handle operations (including
-# the LocalFS NTFS move-pin Win32 queries/disposition boundary, the
-# thumbnail bridge's FindFirstFileW enumeration query, and its dynamically
-# resolved CldApi placeholder-state query — fail-closed, already-allowed file; +1 (seq989) for the preview smoke helper's Toolhelp32 loaded-module snapshot in crates/thumb-preview/examples/preview_corpus_smoke.rs, consumed fail-closed by windows-installed-smoke runtime_binding),
-# preview ABIs,
-# the block ABI facade, and the macOS menu bridge. The video boundary keeps
-# AVFrame.format raw; the PDF parity smoke uses GetModuleHandleW/GetModuleFileNameW;
-# block-compat owns the Metal block lifetime ABI. Adding a file requires review.
+# LocalFS move-pin and thumbnail enumeration), Cloud Files placeholder probing,
+# preview ABIs, the block ABI facade, macOS menu bridge, and installed-smoke module
+# discovery. The video boundary keeps AVFrame.format raw; PDF smoke uses Win32
+# module-path queries. Adding a file requires review.
 ALLOWED_FILES = frozenset(
     {
         "crates/backends/src/common.rs",
@@ -33,6 +30,7 @@ ALLOWED_FILES = frozenset(
         "crates/block-compat/src/lib.rs",
         "crates/ui-shell/src/macos_menu.rs",
         "crates/ui-shell/src/runtime/thumbnail_bridge.rs",
+        "crates/ui-shell/src/runtime/thumbnail_bridge/cloud_files.rs",
     }
 )
 # Includes unsafe attributes such as #[unsafe(no_mangle)]. This is the current
