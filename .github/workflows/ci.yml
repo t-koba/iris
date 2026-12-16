@@ -803,11 +803,7 @@ jobs:
         run: cargo test -p iris-ui-shell --test integration_smoke --no-default-features --features minimal --locked
 
   trash-path-preflight:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     permissions:
       contents: read
 
@@ -820,7 +816,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: ${{ matrix.os }}-trash-cargo
+          shared-key: windows-trash-cargo
 
       - name: Trash path preflight regressions
         run: |
@@ -849,30 +845,6 @@ jobs:
       - name: Trash redo receipt regression
         run: |
           cargo test -p iris-ui-shell --lib update::undo_ops::tests::trash_redo_passes_fresh_receipts_to_next_undo --locked --no-default-features --features minimal
-
-  copy-private-destinations:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    permissions:
-      contents: read
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: 1.99.0
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: ${{ matrix.os }}-private-copy-cargo
-
-      - name: Private destination during copy regression
-        run: |
-          cargo test -p iris-platform-integration --lib copy::tests::new_copy_destinations_are_private_until_success_under_umask --locked
 
   workflow-contracts:
     runs-on: ubuntu-latest

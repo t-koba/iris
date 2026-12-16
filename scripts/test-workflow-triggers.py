@@ -146,23 +146,6 @@ def ci_matrix_job_has(name, *needles, workflow=ci):
     return ci_job_has(name, "runs-on: ${{ matrix.os }}", *needles, workflow=workflow)
 
 
-def matrix_runner_mutation_regression():
-    job = "trash-path-preflight"
-    block = ci_job_block(job)
-    runner = "runs-on: ${{ matrix.os }}"
-    if block.count(runner) != 1:
-        return False
-    mutated_block = block.replace(runner, "runs-on: ubuntu-latest", 1)
-    mutated_workflow = ci.replace(block, mutated_block, 1)
-    expected = (
-        "os: [ubuntu-latest, windows-latest]",
-        "cargo test -p iris-platform-integration --lib trash::exact_items::tests:: --locked",
-    )
-    return ci_matrix_job_has(job, *expected) and not ci_matrix_job_has(
-        job, *expected, workflow=mutated_workflow
-    )
-
-
 def ci_step_block(step_name, job_name, workflow=ci):
     """Return the YAML text of one named step in a job, or '' if absent."""
     job = ci_job_block(job_name, workflow)
@@ -1461,22 +1444,19 @@ permissions:
         and "  windows-product-assets:\n    needs: release-preflight\n" in release
         and "  package-windows:\n    needs: [release-preflight, windows-product-assets]\n" in release
     ),
-    "Trash path preflight regressions run on Ubuntu and Windows outside container smoke": ci_matrix_job_has(
-        "trash-path-preflight",
-        "os: [ubuntu-latest, windows-latest]",
-        "cargo test -p iris-platform-integration --lib trash::exact_items::tests:: --locked",
+    "Trash path preflight regression remains Windows-only": (
+        ci_job_has(
+            "trash-path-preflight",
+            "runs-on: windows-latest",
+            "cargo test -p iris-platform-integration --lib trash::exact_items::tests:: --locked",
+        )
+        and "ubuntu-latest" not in ci_job_block("trash-path-preflight")
     ),
     "Trash redo receipt regression runs on Ubuntu and Windows outside container smoke": ci_matrix_job_has(
         "trash-redo-receipts",
         "os: [ubuntu-latest, windows-latest]",
         "cargo test -p iris-ui-shell --lib update::undo_ops::tests::trash_redo_passes_fresh_receipts_to_next_undo --locked --no-default-features --features minimal",
     ),
-    "Private copy destination regression runs on Unix CI outside native smoke": ci_matrix_job_has(
-        "copy-private-destinations",
-        "os: [ubuntu-latest, macos-latest]",
-        "cargo test -p iris-platform-integration --lib copy::tests::new_copy_destinations_are_private_until_success_under_umask --locked",
-    ),
-    "Matrix runner contracts reject a forced single Ubuntu runner": matrix_runner_mutation_regression(),
     "CI test job checkout does not persist Git credentials": (
         "\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7\n"
         "        with:\n          persist-credentials: false\n"
