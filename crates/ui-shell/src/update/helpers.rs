@@ -1059,7 +1059,7 @@ fn directory_result_message(
                 target,
                 request,
                 error,
-                preserve_entries: false,
+                preserve_entries: pane_idx == 0,
             },
         ),
     }
@@ -1069,17 +1069,31 @@ pub(crate) fn refresh_directory_task(state: &mut AppState, pane_idx: usize) -> T
     let target = state.pane(pane_idx).directory_target();
     // A failed virtual path has no exact object yet. Retry resolution (including the
     // ambiguity check) instead of sending its display path to the native loader.
-    if matches!(&target, DirectoryTarget::Object(_))
-        || matches!(&target, DirectoryTarget::Path(path) if app_runtime().is_virtual_display_path(path))
+    if matches!(&target, DirectoryTarget::Path(path) if app_runtime().is_virtual_display_path(path))
     {
         return load_current_directory(state, pane_idx);
     }
     let request = Arc::new(());
     state.pane_mut(pane_idx).directory_load_request = Some(request.clone());
-    Task::perform(
-        read_directory_task(target.clone(), state.show_hidden_files),
-        move |result| directory_result_message(pane_idx, target, request, result),
-    )
+    let show_hidden = state.show_hidden_files;
+    let runtime = app_runtime();
+    let backend_guidance = runtime.backend_error_guidance();
+    let read_target = target.clone();
+    let read_task = async move {
+        match read_target {
+            DirectoryTarget::Object(object) => {
+                runtime
+                    .refresh_directory_object(&object, show_hidden, &backend_guidance)
+                    .await
+            }
+            DirectoryTarget::Path(path) => {
+                read_directory_task(DirectoryTarget::Path(path), show_hidden).await
+            }
+        }
+    };
+    Task::perform(read_task, move |result| {
+        directory_result_message(pane_idx, target, request, result)
+    })
 }
 
 /// Disk usage per category of the directories the app manages.

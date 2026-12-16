@@ -490,6 +490,69 @@ async fn typed_deep_link_rejects_a_fetch_that_did_not_publish_completeness() {
 }
 
 #[tokio::test]
+async fn explicit_remote_refresh_revalidates_a_recent_complete_snapshot() {
+    let runtime = app_runtime();
+    for (suffix, initial_listing, initial_count) in [
+        ("nonempty", RootListing::Both, 2),
+        ("empty", RootListing::Empty, 0),
+    ] {
+        let adapter = Arc::new(DuplicateFolders(Mutex::new(initial_listing)));
+        let root = adapter.register_as(runtime, &format!("test-refresh-{suffix}"));
+        let target = runtime
+            .remote_directory_target(root.to_str().unwrap())
+            .unwrap();
+        let mut state = AppState::default();
+        state
+            .pane_mut(0)
+            .set_directory_target(DirectoryTarget::Object(Arc::new(target.clone())));
+
+        let initial = crate::update::helpers::load_current_directory(&mut state, 0);
+        for message in collect(initial).await {
+            let _ = update(&mut state, message);
+        }
+        assert_eq!(state.pane(0).entries.len(), initial_count);
+        assert!(runtime.has_recent_complete_directory_snapshot_for_object(&target));
+
+        if initial_count != 0 {
+            let b_index = state
+                .pane(0)
+                .entry_index_by_object_key(&ObjectKey {
+                    backend_id: target.key.backend_id.clone(),
+                    stable_id: StableId("b".into()),
+                })
+                .unwrap();
+            state.pane_mut(0).select_single(b_index);
+        }
+        *adapter.0.lock().unwrap() = RootListing::SurvivorOnly;
+        let refresh = crate::update::helpers::refresh_directory_task(&mut state, 0);
+        for message in collect(refresh).await {
+            let _ = update(&mut state, message);
+        }
+
+        assert_eq!(state.pane(0).entries.len(), 1);
+        assert_eq!(state.pane(0).entries[0].object_ref.key.stable_id.0, "b");
+        assert_eq!(state.pane(0).load_state, PaneLoadState::Loaded);
+        if initial_count != 0 {
+            assert_eq!(
+                state
+                    .pane(0)
+                    .selected_indices
+                    .iter()
+                    .map(|index| state
+                        .pane(0)
+                        .entry_object_key(*index)
+                        .unwrap()
+                        .stable_id
+                        .0
+                        .as_str())
+                    .collect::<Vec<_>>(),
+                vec!["b"]
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn remote_directory_first_page_is_visible_before_later_pages_finish() {
     let runtime = app_runtime();
     let resume = Arc::new(tokio::sync::Notify::new());

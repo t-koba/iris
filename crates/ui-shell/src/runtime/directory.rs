@@ -661,6 +661,22 @@ impl AppRuntime {
         .map(|_| ())
     }
 
+    pub(crate) async fn refresh_directory_object(
+        &self,
+        object: &ObjectRef,
+        show_hidden: bool,
+        guidance: &BackendErrorGuidance,
+    ) -> Result<Vec<iris_core_domain::types::list::ListEntry>, String> {
+        self.list_directory_object(
+            object,
+            show_hidden,
+            None,
+            guidance,
+            EmptyListingCache::Bypass,
+        )
+        .await
+    }
+
     pub(crate) async fn read_directory_object(
         &self,
         object: &ObjectRef,
