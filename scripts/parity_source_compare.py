@@ -2,10 +2,11 @@
 """Paired-source measurement producer; no product-wide parity claim or threshold change.
 
 Builds detached worktrees for two exact source revisions, builds the pinned
-same-operation sampler helper once per side, keeps both helpers alive, and
+same-operation sampler helper once per side, relaunches both helpers fresh
+every round, and
 interleaves short requests for the SAME operation in reversed B/C then C/B
 order across sixteen rounds x fifteen matched pairs per operation (240 samples
-per side per operation plus two warmups). Opposite-order round pairs cancel a
+per side per operation plus two warmups per launch). Opposite-order round pairs cancel a
 shared timing-drift component only when its increments across the two
 reversed-order rounds are approximately equal (as with a locally linear
 profile under symmetric timing); they do not remove arbitrary monotone or
@@ -16,9 +17,9 @@ per round; paired records carry round-by-round candidate-minus-baseline deltas
 = [d0+d1, d2+d3, d4+d5, d6+d7, d8+d9, d10+d11, d12+d13, d14+d15]). The verifier
 averages the eight estimates and applies the configured magnitude/t criteria;
 curvature can leave a systematic residual and cause a false slowdown report.
-Correctness/input/output/build identity is validated once per helper at
-startup and every sample is output-validated inside the helper; no per-block
-processes are spawned. The Linux fault probe keeps its sequential workload.
+Correctness/input/output/build identity is validated at every helper
+startup and every sample is output-validated inside the helper; helpers are
+relaunched fresh every round. The Linux fault probe keeps its sequential workload.
 Helper protocol reads have a configurable finite timeout
 (IRIS_PARITY_SAMPLER_IO_SECONDS, default min(120, command timeout)); stderr is
 drained continuously with only a bounded excerpt retained. This script writes a
@@ -782,7 +783,7 @@ def sampler_binary_path(checkout):
 
 
 def build_sampler_helper(checkout, toolchain, label):
-    """Build the sampler helper once; both helpers stay alive for collection."""
+    """Build the sampler helper binary once; helpers relaunch every round."""
     env = os.environ.copy()
     env.pop(FAULT_ENV, None)
     env.pop(SLOWDOWN_ENV, None)
@@ -795,7 +796,7 @@ def build_sampler_helper(checkout, toolchain, label):
 
 
 class SamplerReadTimeout(TimeoutError):
-    """A persistent helper failed to return one bounded protocol line."""
+    """A helper failed to return one bounded protocol line."""
 
 
 class SamplerStdoutReader:
@@ -989,7 +990,7 @@ def validate_sampler_startup(corpus_correctness, j2k_correctness, pdfium_runtime
 
 def start_sampler(checkout, binary, corpus, fixture, sha, pdfium_library,
                   slowdown_ns, toolchain, label):
-    """Spawn one persistent helper and validate its startup records."""
+    """Spawn one helper and validate its startup records."""
     env = cargo_env(sha, WARMUPS_PER_BLOCK, SAMPLES_PER_SIDE,
                     pdfium_library, toolchain)
     env.pop(FAULT_ENV, None)
@@ -1150,38 +1151,69 @@ def stop_sampler(process, label):
         close_sampler_streams(process)
 
 
-def collect_sampler_pairs(baseline_process, candidate_process, label):
+def collect_sampler_pairs(launch, discard, label):
     """Interleave SAME-operation requests B/C then C/B across 16x15 pairs.
 
-    Warmups (2 per side per operation) are discarded. Every round requests
-    each operation fifteen times from each side in the round's declared order,
-    so each side contributes 240 chronological samples per operation.
+    Both helpers are relaunched fresh every round. Per launch, warmups
+    (2 per side per operation, in that round's order) are discarded. Every
+    round requests each operation fifteen times from each side in the round's
+    declared order, so each side contributes 240 chronological samples per
+    operation.
     """
     pairs = {operation: dict(baseline=[], candidate=[])
              for operation in SAMPLER_OPERATIONS}
-    processes = dict(baseline=baseline_process, candidate=candidate_process)
-    for operation in SAMPLER_OPERATIONS:
-        for order in ROUND_ORDER[:WARMUPS_PER_BLOCK]:
-            for side in order:
-                sampler_request(processes[side], operation,
-                                f'{label} {side} warmup {operation}')
-    for number, order in enumerate(ROUND_ORDER, 1):
-        require(set(order) == {'baseline', 'candidate'},
-                f'{label}: invalid sampler round order')
-        if number > 1:
-            require(list(order) != list(ROUND_ORDER[number - 2]),
-                    f'{label}: sampler rounds must alternate order')
+    processes = {}
+    try:
+        for number, order in enumerate(ROUND_ORDER, 1):
+            require(set(order) == {'baseline', 'candidate'},
+                    f'{label}: invalid sampler round order')
+            if number > 1:
+                require(list(order) != list(ROUND_ORDER[number - 2]),
+                        f'{label}: sampler rounds must alternate order')
+            for side in ('baseline', 'candidate'):
+                previous = processes.pop(side, None)
+                if previous is not None:
+                    discard(previous, side)
+            for side in ('baseline', 'candidate'):
+                processes[side] = launch(side)
+            for operation in SAMPLER_OPERATIONS:
+                for _ in range(WARMUPS_PER_BLOCK):
+                    for side in order:
+                        sampler_request(processes[side], operation,
+                                        f'{label} {side} warmup {operation}')
+            for operation in SAMPLER_OPERATIONS:
+                for _ in range(BLOCK_SAMPLES):
+                    for side in order:
+                        elapsed = sampler_request(
+                            processes[side], operation,
+                            f'{label} round {number} {side} {operation}')
+                        pairs[operation][side].append(elapsed)
         for operation in SAMPLER_OPERATIONS:
-            for _ in range(BLOCK_SAMPLES):
-                for side in order:
-                    elapsed = sampler_request(
-                        processes[side], operation,
-                        f'{label} round {number} {side} {operation}')
-                    pairs[operation][side].append(elapsed)
-    for operation in SAMPLER_OPERATIONS:
-        for side in ('baseline', 'candidate'):
-            require(len(pairs[operation][side]) == SAMPLES_PER_SIDE,
-                    f'{label}: {operation} {side} sample count mismatch')
+            for side in ('baseline', 'candidate'):
+                require(len(pairs[operation][side]) == SAMPLES_PER_SIDE,
+                        f'{label}: {operation} {side} sample count mismatch')
+    except BaseException as error:
+        discard_errors = []
+        for side, process in list(processes.items()):
+            try:
+                discard(process, side)
+            except BaseException as discard_error:
+                discard_errors.append((side, discard_error))
+        processes.clear()
+        for side, discard_error in discard_errors:
+            if hasattr(error, 'add_note'):
+                error.add_note(f'{side} sampler discard failed: {discard_error}')
+        raise error.with_traceback(error.__traceback__)
+    discard_errors = []
+    for side, process in list(processes.items()):
+        try:
+            discard(process, side)
+        except BaseException as discard_error:
+            discard_errors.append((side, discard_error))
+    processes.clear()
+    if discard_errors:
+        side, discard_error = discard_errors[0]
+        raise discard_error
     return pairs
 
 
@@ -1228,7 +1260,7 @@ def sampler_timing_record(operation, filename, input_pin, output, identity,
 
 
 def build_sampler_sections(startup_baseline, startup_candidate, pairs, label):
-    """Build corpus/J2K sections from persistent-helper samples.
+    """Build corpus/J2K sections from same-operation sampler samples.
 
     Startup correctness supplies inputs/outputs/identity; per-sample outputs
     were validated inside the helpers. Timing records carry the
@@ -1434,8 +1466,8 @@ def hevc_control(text, corpus, sha, name, label):
 
 
 def smoke(checkout, example, argument, env, label, pdfium_library=None):
-    # The report-only paired timing uses the persistent same-operation sampler
-    # (no per-block processes). This sequential smoke serves the Linux
+    # The report-only paired timing relaunches the same-operation sampler
+    # helpers fresh every round. This sequential smoke serves the Linux
     # fault-probe diagnostic only.
     command = cargo_example_command(example, argument)
     probe = FAULT_ENV in env
@@ -1533,33 +1565,22 @@ def pool_round_sections(rounds, side, name, operations, label):
 
 def collect_with_binaries(checkouts, binaries, shas, libraries, corpus, fixture,
                           toolchain, slowdown_candidate_ns, label):
-    """One bounded collection with both prebuilt helpers alive."""
+    """One bounded collection relaunching both prebuilt helpers every round."""
     slowdowns = dict(baseline=0, candidate=slowdown_candidate_ns)
-    processes, startups = {}, {}
-    failure = None
-    try:
-        for side in ('baseline', 'candidate'):
-            processes[side], startups[side] = start_sampler(
-                checkouts[side], binaries[side], corpus, fixture, shas[side],
-                libraries[side], slowdowns[side], toolchain, f'{side} sampler')
-        pairs = collect_sampler_pairs(
-            processes['baseline'], processes['candidate'], label)
-    except BaseException as error:
-        failure = error
-    stop_errors = []
-    for side, process in processes.items():
-        try:
-            stop_sampler(process, f'{side} sampler')
-        except BaseException as error:
-            stop_errors.append((side, error))
-    if failure is not None:
-        for side, error in stop_errors:
-            if hasattr(failure, 'add_note'):
-                failure.add_note(f'{side} sampler stop failed: {error}')
-        raise failure.with_traceback(failure.__traceback__)
-    if stop_errors:
-        side, error = stop_errors[0]
-        raise ValueError(f'{side} sampler stop failed: {error}') from error
+    startups = {}
+
+    def launch(side):
+        process, startup = start_sampler(
+            checkouts[side], binaries[side], corpus, fixture, shas[side],
+            libraries[side], slowdowns[side], toolchain, f'{side} sampler')
+        if side not in startups:
+            startups[side] = startup
+        return process
+
+    def discard(process, side):
+        stop_sampler(process, f'{side} sampler')
+
+    pairs = collect_sampler_pairs(launch, discard, label)
     sections = build_sampler_sections(
         startups['baseline'], startups['candidate'], pairs, label)
     reports = {side: dict(worktree=str(checkouts[side].resolve()),
@@ -1571,7 +1592,7 @@ def collect_with_binaries(checkouts, binaries, shas, libraries, corpus, fixture,
 
 def build_sampler_report(checkouts, shas, libraries, corpus, fixture, toolchain,
                          slowdown_candidate_ns, label):
-    """Build each helper once, then one bounded collection with both alive."""
+    """Build each helper binary once, then one bounded collection relaunching both every round."""
     binaries = {side: build_sampler_helper(checkout, toolchain, f'{side} sampler build')
                 for side, checkout in checkouts.items()}
     return collect_with_binaries(checkouts, binaries, shas, libraries, corpus,
@@ -1679,10 +1700,10 @@ def compare(args):
                     'Linux opt-level 3 HEVC fault probe: sequential per-process diagnostic; '
                     'no parity or release-gate evidence.'
                     if args.linux_opt3_faults else
-                    'Same-runner same-operation paired sampler: helpers built once '
-                    'and kept alive, SAME operation interleaved B/C then C/B across '
+                    'Same-runner same-operation paired sampler: helper binaries built once, '
+                    'helpers relaunched fresh every round, SAME operation interleaved B/C then C/B across '
                     f'{ROUNDS} rounds x {BLOCK_SAMPLES} matched pairs ({SAMPLES_PER_SIDE} samples/side/operation, '
-                    f'2 warmups, {ROUNDS} block medians); '
+                    f'2 warmups per launch, {ROUNDS} block medians); '
                     'no UI latency, platform or feature-parity claim.'),
             )
             if diagnostic == 'aa':

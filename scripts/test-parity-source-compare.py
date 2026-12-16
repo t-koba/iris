@@ -1466,11 +1466,16 @@ class PositiveControlProducerTests(unittest.TestCase):
                 seen_binaries.append(binary)
                 return object(), {}
 
+            def fake_collect(launch, discard, label):
+                launch('baseline')
+                launch('candidate')
+                return {}
+
             self._enter(self._producer_stubs(temporary) + [
                 mock.patch.object(m, 'build_sampler_helper', build_mock),
                 mock.patch.object(m, 'start_sampler', side_effect=fake_start),
                 mock.patch.object(m, 'collect_sampler_pairs',
-                                  return_value={}),
+                                  side_effect=fake_collect),
                 mock.patch.object(m, 'stop_sampler', return_value=None),
                 mock.patch.object(
                     m, 'build_sampler_sections',
@@ -1492,7 +1497,7 @@ class PositiveControlProducerTests(unittest.TestCase):
 
 
 class SameOperationSamplerTests(unittest.TestCase):
-    """Persistent helper, reversed B/C then C/B, 16x15 matched pairs."""
+    """Helpers relaunched every round, reversed B/C then C/B, 16x15 matched pairs."""
 
     class FakeProcess:
         def __init__(self):
@@ -1653,9 +1658,23 @@ class SameOperationSamplerTests(unittest.TestCase):
             if process is baseline:
                 raise ValueError('baseline stop failed')
 
+        def fake_collect(launch, discard, label):
+            launched = {}
+            launched['baseline'] = launch('baseline')
+            launched['candidate'] = launch('candidate')
+            try:
+                raise RuntimeError('sample failed')
+            except BaseException:
+                for side in ('baseline', 'candidate'):
+                    try:
+                        discard(launched[side], side)
+                    except BaseException:
+                        pass
+                raise
+
         with mock.patch.object(m, 'start_sampler', side_effect=start), \
                 mock.patch.object(m, 'collect_sampler_pairs',
-                                  side_effect=RuntimeError('sample failed')), \
+                                  side_effect=fake_collect), \
                 mock.patch.object(m, 'stop_sampler', side_effect=stop):
             with self.assertRaisesRegex(RuntimeError, 'sample failed'):
                 m.collect_with_binaries(
@@ -1667,15 +1686,28 @@ class SameOperationSamplerTests(unittest.TestCase):
         self.assertEqual(stopped, ['baseline sampler', 'candidate sampler'])
 
     def test_collect_sampler_pairs_honors_schedule_variant_rounds(self):
-        baseline, candidate = self.FakeProcess(), self.FakeProcess()
+        launches = []
+        discards = []
+
+        def launch(side):
+            launches.append(side)
+            return self.FakeProcess()
+
+        def discard(process, side):
+            discards.append(side)
+
         with mock.patch.object(m, 'ROUNDS', 4), \
                 mock.patch.object(m, 'SAMPLES_PER_SIDE', 60), \
                 mock.patch.object(m, 'ROUND_ORDER',
                                   m._alternating_round_order(4)):
-            pairs = m.collect_sampler_pairs(baseline, candidate, 'test')
+            pairs = m.collect_sampler_pairs(launch, discard, 'test')
         for operation in m.SAMPLER_OPERATIONS:
             self.assertEqual(len(pairs[operation]['baseline']), 60)
             self.assertEqual(len(pairs[operation]['candidate']), 60)
+        self.assertEqual(launches.count('baseline'), 4)
+        self.assertEqual(launches.count('candidate'), 4)
+        self.assertEqual(discards.count('baseline'), 4)
+        self.assertEqual(discards.count('candidate'), 4)
 
     def test_sampler_operations_cover_all_timed_operations(self):
         self.assertEqual(set(m.SAMPLER_OPERATIONS),
@@ -1687,49 +1719,73 @@ class SameOperationSamplerTests(unittest.TestCase):
         self.assertEqual(m.SAMPLES_PER_SIDE, 240)
 
     def test_collect_sampler_pairs_interleaves_reversed_order(self):
-        baseline, candidate = self.FakeProcess(), self.FakeProcess()
+        owners = {}
+
+        def launch(side):
+            process = self.FakeProcess()
+            owners[id(process)] = side
+            return process
+
+        def discard(process, side):
+            owners.pop(id(process), None)
+
         calls = []
         real_request = m.sampler_request
 
         def recording_request(process, operation, label):
-            side = 'baseline' if process is baseline else 'candidate'
+            side = owners[id(process)]
             calls.append((label, side, operation))
             return real_request(process, operation, label)
 
         with mock.patch.object(m, 'sampler_request',
                                side_effect=recording_request):
-            pairs = m.collect_sampler_pairs(baseline, candidate, 'test')
+            pairs = m.collect_sampler_pairs(launch, discard, 'test')
         for operation in m.SAMPLER_OPERATIONS:
             self.assertEqual(len(pairs[operation]['baseline']), 240)
             self.assertEqual(len(pairs[operation]['candidate']), 240)
-        # Warmups: two matched requests per side with reversed order, before
-        # any measured round.
+        # Warmups: per launch, before that round's measured block: for each
+        # operation, two warmup iterations x both sides in round order.
         warmup_calls = [(side, operation) for label, side, operation in calls
                         if 'warmup' in label]
-        self.assertEqual(len(warmup_calls), 2 * len(m.SAMPLER_OPERATIONS) * 2)
-        for index, operation in enumerate(m.SAMPLER_OPERATIONS):
-            start = index * 4
-            self.assertEqual(warmup_calls[start:start + 4],
-                             [('baseline', operation), ('candidate', operation),
-                              ('candidate', operation), ('baseline', operation)])
+        self.assertEqual(len(warmup_calls),
+                         16 * len(m.SAMPLER_OPERATIONS) * m.WARMUPS_PER_BLOCK * 2)
         # Measured requests: 16 rounds x 15 pairs x 6 operations x 2 sides.
         measured = [(label, side, operation) for label, side, operation in calls
                     if 'round' in label]
         self.assertEqual(len(measured), 16 * 15 * len(m.SAMPLER_OPERATIONS) * 2)
-        # Every measured pair requests the SAME operation on both sides, and
-        # rounds alternate B/C then C/B.
+        # Calls arrive round by round: each round's warmups precede its
+        # measured block, with per-(round, operation) warmup side order equal
+        # to the round order twice; every measured pair requests the SAME
+        # operation on both sides, and rounds alternate B/C then C/B.
         index = 0
+        warmup_index = 0
         for number, order in enumerate(m.ROUND_ORDER, 1):
+            for operation in m.SAMPLER_OPERATIONS:
+                expected = [(side, operation)
+                            for _ in range(m.WARMUPS_PER_BLOCK)
+                            for side in order]
+                self.assertEqual(
+                    warmup_calls[warmup_index:warmup_index + 2 * m.WARMUPS_PER_BLOCK],
+                    expected)
+                warmup_index += 2 * m.WARMUPS_PER_BLOCK
+                for _ in range(m.WARMUPS_PER_BLOCK):
+                    for expected_side in order:
+                        label, side, observed = calls[index]
+                        self.assertIn('warmup', label)
+                        self.assertEqual(side, expected_side)
+                        self.assertEqual(observed, operation)
+                        index += 1
             for operation in m.SAMPLER_OPERATIONS:
                 for _ in range(m.BLOCK_SAMPLES):
                     for expected_side in order:
-                        label, side, observed = measured[index]
+                        label, side, observed = calls[index]
                         self.assertEqual(side, expected_side)
                         self.assertEqual(observed, operation)
                         self.assertIn(f'round {number} {expected_side}',
                                       label)
                         index += 1
-        self.assertEqual(index, len(measured))
+        self.assertEqual(index, len(calls))
+        self.assertEqual(warmup_index, len(warmup_calls))
         self.assertEqual(list(m.ROUND_ORDER[0]), ['baseline', 'candidate'])
         self.assertEqual(list(m.ROUND_ORDER[1]), ['candidate', 'baseline'])
         for first, second in zip(m.ROUND_ORDER, m.ROUND_ORDER[1:]):
