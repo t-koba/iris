@@ -9,6 +9,7 @@ use crate::update::metadata_hydration::{
     apply_metadata_hydration, schedule_visible_metadata_hydration,
 };
 use crate::update::preview::refresh_preview_for_selection;
+use crate::update::recursive_filter::{recursive_filter_task, RecursiveFilterRequest};
 use crate::update::thumbnail::*;
 use crate::views::filter::map_panel::{visible_tiles, MapViewport, TileCoord};
 use crate::widgets::metrics::{

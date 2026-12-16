@@ -10,6 +10,7 @@ pub(crate) mod metadata_hydration;
 mod navigation;
 pub mod pane;
 pub mod preview;
+mod recursive_filter;
 mod remote_transport;
 mod settings;
 mod sidebar;
