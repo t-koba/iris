@@ -180,85 +180,6 @@ class ParitySourceCompareTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 m.smoke(None, m.CORPUS_HARNESS, 'dir', {}, 'test')
 
-    def test_hevc_faults_are_required_only_in_opt3_corpus(self):
-        stream = text(section()).splitlines()[0] + '\n' + ''.join(
-            'PREVIEW_LATENCY ' + json.dumps(timing(op)) + '\n' for op in m.PREVIEW_OPERATIONS)
-        marker = 'PREVIEW_HEVC_FAULTS 23 0\n'
-        def parse(extra, probe=True):
-            return m.parse_records(stream + extra, m.PREVIEW_OPERATIONS, 'test', probe)
-        with self.assertRaises(ValueError):
-            parse('', False)
-        self.assertEqual(parse(marker)['hevc_page_faults'], dict(minor=23, major=0))
-        with self.assertRaises(ValueError):
-            parse(marker, False)
-        for bad in ('', marker * 2, 'PREVIEW_HEVC_FAULTS -1 0',
-                    f'PREVIEW_HEVC_FAULTS 0 {2**64}', 'PREVIEW_HEVC_FAULTS 2 3 4'):
-            with self.subTest(bad=bad), self.assertRaises(ValueError):
-                parse(bad)
-
-    def test_hevc_controls_match_corpus_but_pool_separately(self):
-        block = section(filename='hevc.mp4', samples_ns=[1] + [2] * 13 + [3])
-        digest, size = m.pinned_corpus_fixtures()['hevc.mp4']
-        pin = dict(filename='hevc.mp4', sha256=digest, size_bytes=size)
-        out = dict(width=256, height=144, format='jpeg', source='PartialDecode')
-        block['correctness']['fixtures'] = [dict(pin, output=out)]
-        block['timings'][0].update(operation=m.HEVC_OPERATION, input=pin,
-                                   uses_ffmpeg=True, output=dict(out, bytes=123))
-        corpus = text(block) + ''.join(
-            'PREVIEW_LATENCY ' + json.dumps(timing(op)) + '\n'
-            for op in m.PREVIEW_OPERATIONS - {m.HEVC_OPERATION}) + 'PREVIEW_HEVC_FAULTS 3363 0\n'
-        controls = []
-        for i, name in enumerate(m.HEVC_CONTROLS):
-            block['correctness']['scope'] = name
-            controls.append(f'PREVIEW_HEVC_CONTROL {name}\n' + text(block)
-                            + f'PREVIEW_HEVC_FAULTS {i} 0\n')
-        control = ''.join(controls)
-        self.assertLess(len((corpus + control).encode()), m.MAX_COMMAND_BYTES)
-        sides = dict(baseline=None, candidate=None)
-        shas = dict.fromkeys(sides, identity()['source_revision'])
-
-        def measure(extra, number=1):
-            with mock.patch.object(m, 'run', side_effect=[(corpus + extra, ''),
-                                                         (text(section()), '')] * 2):
-                return m.measure_round(number, m.ROUND_ORDER[number - 1], sides, shas,
-                                       sides, 'corpus', 'fixture', 2, 15, probe=True)
-
-        rounds = [measure(control, n) for n in range(1, m.ROUNDS + 1)]
-        report = {}
-        for i, name in enumerate(m.HEVC_CONTROLS):
-            pair = report[name] = {}
-            for side in sides:
-                self.assertNotIn(name, rounds[0][side]['corpus'])
-                self.assertEqual(rounds[0][side]['corpus']['hevc_page_faults']['minor'], 3363)
-                pooled = m.pool_round_sections(rounds, side, name, {m.HEVC_OPERATION}, side)
-                self.assertEqual(pooled['hevc_page_faults'], [dict(minor=i, major=0)] * m.ROUNDS)
-                self.assertEqual(pooled['timings'][0]['timing']['round_medians_ns'], [2] * m.ROUNDS)
-                pair[side] = pooled
-            pair['paired_latency'] = m.paired_records(pair['baseline'], pair['candidate'], name)
-        self.assertLess(len(m.report_bytes(report).encode()), m.MAX_REPORT_BYTES)
-        with mock.patch.object(m, 'run', return_value=(text(section()) + 'PREVIEW_HEVC_CONTROL x\n', '')):
-            with self.assertRaises(ValueError):
-                m.smoke(None, m.HARNESS, 'fixture', {}, 'official')
-        for bad in ('', control + controls[-1], control.replace(controls[1], ''),
-                    control.replace(controls[1], controls[0]),
-                    control.replace('"scope": "hevc_after_cr3"', '"scope": "hevc_after_jpeg"'),
-                    control.replace('PREVIEW_HEVC_FAULTS 4 0', ''),
-                    control.replace(m.HEVC_OPERATION, m.J2K_OPERATION),
-                    control.replace('"cpu"', '"other"'), control.replace(digest, '0' * 64),
-                    control.replace('123}', '124}'), control.replace('"passed": true', '"passed": false'),
-                    control.replace('"warmup_iterations": 2', '"warmup_iterations": 1')):
-            with self.subTest(bad=bad), self.assertRaises(ValueError):
-                measure(bad)
-
-    def test_fault_opt_in_does_not_leak_to_official_or_j2k(self):
-        sides = dict(baseline=None, candidate=None)
-        for probe in (False, True):
-            with mock.patch.dict(os.environ, {m.FAULT_ENV: '1'}), mock.patch.object(m, 'smoke') as run:
-                m.measure_round(1, m.ROUND_ORDER[0], sides, sides, sides, 'corpus', 'fixture',
-                                2, 15, probe=probe)
-            self.assertEqual([m.FAULT_ENV in call.args[3] for call in run.call_args_list],
-                             [probe, False] * 2)
-
     def test_parse_records_accepts_exact_set_and_rejects_bad_streams(self):
         parsed = m.parse_records(text(section()), {m.J2K_OPERATION}, 'synthetic')
         self.assertEqual(parsed['correctness']['record'], 'iris.preview_correctness.v1')
@@ -1017,7 +938,7 @@ class CanonicalPdfiumRuntimeTests(unittest.TestCase):
                     m.canonical_pdfium_runtime(runtime, library, 'synthetic corpus smoke')
 
     def test_corpus_smoke_canonicalizes_runtime_and_fails_closed(self):
-        # Sequential probe smoke (fault-probe diagnostic) canonicalizes the
+        # Sequential corpus smoke canonicalizes the
         # loaded PDFium module; the persistent sampler validates the same way
         # at startup via start_sampler.
         name = m.pdfium_library_name()
@@ -1027,25 +948,22 @@ class CanonicalPdfiumRuntimeTests(unittest.TestCase):
             observed = pdfium_runtime(
                 path='  ' + str(Path(temporary) / 'nested' / '..' / name))
             (Path(temporary) / 'nested').mkdir()
-            probe_env = {m.FAULT_ENV: '1'}
-            with mock.patch.object(m, 'HEVC_CONTROLS', ()), \
-                 mock.patch.object(m, 'run', return_value=('', '')), \
+            with mock.patch.object(m, 'run', return_value=('', '')), \
                  mock.patch.object(m, 'parse_records',
                                    return_value=dict(pdfium_runtime=observed,
                                                      correctness=None, timings=[])):
                 parsed = m.smoke(Path(temporary), m.CORPUS_HARNESS, '/corpus',
-                                 probe_env, 'synthetic corpus smoke', staged)
+                                 {}, 'synthetic corpus smoke', staged)
             self.assertEqual(parsed['pdfium_runtime'],
                              pdfium_runtime(path=str(staged.resolve())))
             for runtime in (None, pdfium_runtime(path=str(staged), required=False)):
-                with mock.patch.object(m, 'HEVC_CONTROLS', ()), \
-                     mock.patch.object(m, 'run', return_value=('', '')), \
+                with mock.patch.object(m, 'run', return_value=('', '')), \
                      mock.patch.object(m, 'parse_records',
                                        return_value=dict(pdfium_runtime=runtime,
                                                          correctness=None, timings=[])):
                     with self.assertRaises(ValueError):
                         m.smoke(Path(temporary), m.CORPUS_HARNESS, '/corpus',
-                                probe_env, 'synthetic corpus smoke', staged)
+                                {}, 'synthetic corpus smoke', staged)
 
 
 class BuildScriptContractTests(unittest.TestCase):
@@ -1145,10 +1063,9 @@ class AaControlTests(unittest.TestCase):
     """Same-build noise-floor control: identical revisions, diagnostic label."""
 
     def namespace(self, temporary, baseline, candidate, aa_control,
-                  aa_positive_control=False, positive_output=None,
-                  linux_opt3_faults=False):
+                  aa_positive_control=False, positive_output=None):
         return mock.Mock(
-            linux_opt3_faults=linux_opt3_faults, repo=Path(temporary) / 'repo',
+            repo=Path(temporary) / 'repo',
             corpus=Path(temporary) / 'corpus', output=Path(temporary) / 'out.json',
             baseline=baseline, candidate=candidate, warmups=m.WARMUPS_PER_BLOCK,
             samples=m.SAMPLES_PER_SIDE, pdfium_library=None, aa_control=aa_control,
@@ -1259,7 +1176,6 @@ class PositiveControlProducerTests(unittest.TestCase):
     def _args(self, temporary, aa_control, aa_positive_control,
               positive_output=None, schedule_rounds=None, aa_same_binary=False):
         return argparse.Namespace(
-            linux_opt3_faults=False,
             aa_control=aa_control, aa_positive_control=aa_positive_control,
             positive_output=positive_output, schedule_rounds=schedule_rounds,
             aa_same_binary=aa_same_binary,

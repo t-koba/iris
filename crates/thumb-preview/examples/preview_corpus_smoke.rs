@@ -688,39 +688,6 @@ fn validate_timed_output(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-mod faults {
-    // Cargo tracks option_env! changes when reusing the example binary.
-    pub const ENABLED: bool = option_env!("IRIS_OPT3_HEVC_FAULTS").is_some();
-
-    pub const ISOLATED: &str = "isolated_hevc";
-    pub const PINS: &str = "hevc_after_pins";
-    pub const JPEG: &str = "hevc_after_jpeg";
-    pub const CR3: &str = "hevc_after_cr3";
-    pub const H264: &str = "hevc_after_h264";
-    pub const CONTROLS: [&str; 5] = [ISOLATED, PINS, JPEG, CR3, H264];
-
-    fn parse(stat: &str) -> Option<(u64, u64)> {
-        // comm (field 2) can contain spaces and ')'. Skip through flags (9),
-        // then read minflt (10) and majflt (12), not the child counters.
-        let mut fields = stat.rsplit_once(')')?.1.split_ascii_whitespace();
-        Some((fields.nth(7)?.parse().ok()?, fields.nth(1)?.parse().ok()?))
-    }
-
-    pub fn read() -> std::io::Result<(u64, u64)> {
-        parse(&std::fs::read_to_string("/proc/self/stat")?)
-            .ok_or(std::io::ErrorKind::InvalidData.into())
-    }
-
-    #[test]
-    fn process_counters_only() {
-        let prefix = "1 (a ) b) R 4 5 6 7 8 9";
-        assert_eq!(parse(&format!("{prefix} 10 11 12 13")), Some((10, 12)));
-        assert_eq!(parse(&format!("{prefix} 10 11")), None);
-        assert_eq!(parse(&format!("{prefix} -1 11 12")), None);
-    }
-}
-
 fn correctness_fixture(
     filename: &str,
     pin: &(String, u64),
@@ -874,23 +841,9 @@ fn measure(
         PDF => latency_report(spec, config, || {
             pdf::extract_pdf_thumbnail(path, MAX_DIMENSION)
         }),
-        H264 | HEVC => {
-            #[cfg(target_os = "linux")]
-            let before = (faults::ENABLED && spec.filename == HEVC)
-                .then(faults::read)
-                .transpose()?;
-            let report = latency_report(spec, config, || {
-                video::extract_video_thumbnail(path, MAX_DIMENSION)
-            })?;
-            #[cfg(target_os = "linux")]
-            if let Some((minor, major)) = before {
-                let (end_minor, end_major) = faults::read()?;
-                let minor = end_minor.checked_sub(minor).ok_or("minflt decreased")?;
-                let major = end_major.checked_sub(major).ok_or("majflt decreased")?;
-                println!("PREVIEW_HEVC_FAULTS {minor} {major}");
-            }
-            Ok(report)
-        }
+        H264 | HEVC => latency_report(spec, config, || {
+            video::extract_video_thumbnail(path, MAX_DIMENSION)
+        }),
         _ => Err(format!("unknown timed fixture {}", spec.filename).into()),
     }
 }
@@ -934,23 +887,6 @@ impl Corpus<'_> {
             &self.hint,
             self.config,
         )
-    }
-
-    #[cfg(target_os = "linux")]
-    fn hevc_control(&self, pin: &(String, u64), scope: &str) -> Result<(), Box<dyn Error>> {
-        let thumb = check_fixture(HEVC, &self.dir.join(HEVC), &self.hint, true)?;
-        let identity = runtime_identity()?;
-        println!(
-            "PREVIEW_CORRECTNESS {}",
-            serde_json::json!({
-                "record": "iris.preview_correctness.v1", "passed": true,
-                "fixtures": [correctness_fixture("hevc.mp4", pin, &thumb)], "identity": identity,
-                "scope": scope,
-            })
-        );
-        let report = self.report(HEVC, pin, &thumb, &identity, None)?;
-        println!("PREVIEW_LATENCY {report}");
-        Ok(())
     }
 }
 
@@ -1188,18 +1124,6 @@ fn run_paired_sampler(dir: &Path, j2k_path: &Path) -> Result<(), Box<dyn Error>>
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-fn child(dir: &Path, mode: &str) -> Result<(), Box<dyn Error>> {
-    let status = Command::new(std::env::current_exe()?)
-        .arg(dir)
-        .arg(mode)
-        .status()?;
-    if !status.success() {
-        return Err(format!("{mode} child failed: {status}").into());
-    }
-    Ok(())
-}
-
 fn main() -> Result<(), Box<dyn Error>> {
     let dir = std::env::args_os()
         .nth(1)
@@ -1222,36 +1146,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         .as_ref()
         .map(|s| s.to_str().ok_or("invalid corpus mode"))
         .transpose()?;
-    #[cfg(target_os = "linux")]
-    let control = mode.filter(|name| faults::ENABLED && faults::CONTROLS.contains(name));
-    #[cfg(target_os = "linux")]
-    if control == Some(faults::ISOLATED) {
-        return corpus.hevc_control(&verify_pinned_fixture(dir, HEVC)?, faults::ISOLATED);
-    }
-    #[cfg(target_os = "linux")]
-    let mode = if faults::ENABLED {
-        if mode != control {
-            return Err("unknown HEVC control".into());
-        }
-        None
-    } else {
-        mode
-    };
     if mode == Some(SAMPLER_MODE) {
-        #[cfg(target_os = "linux")]
-        if faults::ENABLED {
-            return Err("paired sampler does not run with the fault probe".into());
-        }
         let j2k_arg = std::env::args_os()
             .nth(3)
             .ok_or("paired sampler expects a J2K fixture path")?;
         return run_paired_sampler(dir, Path::new(&j2k_arg));
     }
-    #[cfg(target_os = "linux")]
-    if mode.is_some() {
-        return Err("unknown corpus mode".into());
-    }
-    #[cfg(not(target_os = "linux"))]
     if mode.is_some() {
         return Err("unknown corpus mode".into());
     }
@@ -1267,27 +1167,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         .iter()
         .map(|name| verify_pinned_fixture(dir, name))
         .collect::<Result<Vec<_>, _>>()?;
-    #[cfg(target_os = "linux")]
-    if control == Some(faults::PINS) {
-        return corpus.hevc_control(&pins[5], faults::PINS);
-    }
     let check_one = |name| check_fixture(name, &dir.join(name), &corpus.hint, true);
     let jpeg_thumb = check_one(JPEG)?;
-    #[cfg(target_os = "linux")]
-    if control == Some(faults::JPEG) {
-        return corpus.hevc_control(&pins[5], faults::JPEG);
-    }
     let small_thumb = check_one(SMALL)?;
     let cr3_thumb = check_one(CR3)?;
-    #[cfg(target_os = "linux")]
-    if control == Some(faults::CR3) {
-        return corpus.hevc_control(&pins[5], faults::CR3);
-    }
     let video_thumb = check_one(H264)?;
-    #[cfg(target_os = "linux")]
-    if control == Some(faults::H264) {
-        return corpus.hevc_control(&pins[5], faults::H264);
-    }
     let hevc_thumb = check_one(HEVC)?;
     let pdf_thumb = check_one(PDF)?;
     print_pdfium_runtime();
@@ -1323,10 +1207,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             "scope": "JPEG resize/passthrough, CR3 embedded preview, H.264 and H.265/HEVC decode, PDF page count/render; decoded JPEG dimensions and nonuniform photo/RAW/PDF pixels checked; HEVC decoder path and dimensions checked without asserting first-frame uniformity; not sensor demosaic or UI parity",
         })
     );
-    // Keep the sequential smoke and prefix diagnostic in one allocator history.
-    // This sequential path serves the Linux fault-probe diagnostic only; the
-    // report-only paired timing uses the persistent same-operation sampler
-    // above (no per-block processes).
+    // Keep the sequential smoke in one allocator history; the report-only
+    // paired timing uses the persistent same-operation sampler above
+    // (no per-block processes).
     let mut reports = Vec::with_capacity(TIMED.len());
     for ((filename, pin), thumb) in filenames.iter().zip(&pins).zip(outputs) {
         if *filename != SMALL {
@@ -1341,14 +1224,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     for report in reports {
         println!("PREVIEW_LATENCY {report}");
-    }
-    #[cfg(target_os = "linux")]
-    if faults::ENABLED {
-        // Each child returns from main at its prefix, before earlier thumbnails drop.
-        for name in faults::CONTROLS {
-            println!("PREVIEW_HEVC_CONTROL {name}");
-            child(dir, name)?;
-        }
     }
     println!("Corpus correctness smoke passed; latency reports are bounded diagnostics, not parity evidence.");
     Ok(())

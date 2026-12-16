@@ -873,21 +873,6 @@ def parity_rehearsal_contract():
     )
 
 
-def parity_opt3_diagnostic_contract():
-    """A failed published-head parity gate gets isolated, Linux-only diagnostics."""
-    job = ci_job_block("parity-opt3-diagnostic")
-    return (
-        "if: ${{ failure() && needs.parity-rehearsal-gate.result == 'failure' && github.ref == 'refs/heads/mizu' }}\n" in job
-        and "needs: parity-rehearsal-gate\n" in job
-        and "uses: ./.github/workflows/parity-evidence.yml\n" in job
-        and "source_sha: ${{ github.sha }}\n" in job
-        and "linux_opt_level_3_diagnostic: true\n" in job
-        and "name: opt3-parity-linux\n" in parity
-        and "opt3-parity-linux" not in ci_job_block("parity-rehearsal-gate")
-        and parity_rehearsal_call.rstrip("\n") == ci_job_block("parity-rehearsal").rstrip("\n")
-    )
-
-
 def release_verification_contract():
     """Dispatch and v-tag pushes share one read-only assembled release gate."""
     parity_call = ci_job_block("parity-evidence", release)
@@ -1703,7 +1688,6 @@ permissions:
           persist-credentials: false
 """ in win_validation,
     "Dispatch-only parity rehearsal runs the release gate without publishing": parity_rehearsal_contract(),
-    "Opt-level-3 parity diagnostic is manual, Linux-only and outside the release gate": parity_opt3_diagnostic_contract(),
     "Dispatch-only Windows export rehearsal verifies the exact-SHA handoff without publishing":
         windows_release_export_rehearsal_contract(),
     "Windows export rehearsal guard rejects trigger, export, evidence and publish mutations":

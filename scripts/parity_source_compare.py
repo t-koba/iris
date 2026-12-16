@@ -15,11 +15,13 @@ and pooled median reporting plus sixteen block medians (round_medians_ns), one
 per round; paired records carry round-by-round candidate-minus-baseline deltas
 (round_deltas_ns) and eight order-balanced sums (balanced_delta_sums_ns
 = [d0+d1, d2+d3, d4+d5, d6+d7, d8+d9, d10+d11, d12+d13, d14+d15]). The verifier
-averages the eight estimates and applies the configured magnitude/t criteria;
-curvature can leave a systematic residual and cause a false slowdown report.
+blocks a demonstrated slowdown (directional lower bound above the configured
+margin) and reports an upper-bound exceedance with the lower bound at or
+below the margin as inconclusive timing, never as parity;
+curvature can leave a systematic residual above the margin.
 Correctness/input/output/build identity is validated at every helper
 startup and every sample is output-validated inside the helper; helpers are
-relaunched fresh every round. The Linux fault probe keeps its sequential workload.
+relaunched fresh every round.
 Helper protocol reads have a configurable finite timeout
 (IRIS_PARITY_SAMPLER_IO_SECONDS, default min(120, command timeout)); stderr is
 drained continuously with only a bounded excerpt retained. This script writes a
@@ -60,7 +62,6 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE_SHA = "8e55c491f27b3cb9ca7c7245610812d3e7dcb5cc"
 EXAMPLES = Path("crates/thumb-preview/examples")
-FAULT_ENV = "IRIS_OPT3_HEVC_FAULTS"
 CORPUS_HARNESS = "preview_corpus_smoke.rs"
 HARNESS = "j2k_corpus_smoke.rs"
 GENERATOR = "generate_j2k_fixture.rs"
@@ -304,20 +305,10 @@ def run(command, cwd, env, label):
         return stdout.read().decode('utf-8'), tail
 
 
-def parse_records(text, operations, label, probe=False):
+def parse_records(text, operations, label):
     """Accept exactly one correctness record, the latency set and an optional runtime."""
     correctness, timings, runtimes = [], [], []
-    faults = None
     for line in text.splitlines():
-        if line.startswith('PREVIEW_HEVC_FAULTS'):
-            match = re.fullmatch(r'PREVIEW_HEVC_FAULTS ([0-9]{1,20}) ([0-9]{1,20})', line)
-            require(probe and faults is None and match
-                    and operations in (PREVIEW_OPERATIONS, {HEVC_OPERATION}),
-                    f'{label}: unexpected, duplicate or malformed HEVC fault record')
-            minor, major = map(int, match.groups())
-            require(max(minor, major) < 2**64, f'{label}: HEVC fault count overflow')
-            faults = dict(minor=minor, major=major)
-            continue
         if line.startswith('PREVIEW_PDFIUM_RUNTIME '):
             record = json.loads(line[len('PREVIEW_PDFIUM_RUNTIME '):])
             require(type(record) is dict and set(record) == {'path', 'required'}
@@ -347,7 +338,7 @@ def parse_records(text, operations, label, probe=False):
                 f'{label}: invalid chronological samples for {item["operation"]}')
     section = dict(correctness=correctness[0], timings=timings,
                    pdfium_runtime=runtimes[0] if runtimes else None)
-    if operations == PREVIEW_OPERATIONS and not probe:
+    if operations == PREVIEW_OPERATIONS:
         validate_exported_section(section, operations, label)
         for item in timings:
             timing = item['timing']
@@ -356,14 +347,6 @@ def parse_records(text, operations, label, probe=False):
             require(timing['warmup_iterations'] == WARMUPS_PER_BLOCK
                     and timing['sample_count'] == BLOCK_SAMPLES,
                     f'{label}: child timing budget mismatch')
-    if probe:
-        require(all('fresh_process_for' not in item for item in timings),
-                f'{label}: unexpected isolated timing in diagnostic')
-        require(faults is not None, f'{label}: missing HEVC fault record')
-        require(all(item['identity']['target_os'] == 'linux'
-                    and item['identity']['release_opt_level'] == '3' for item in timings),
-                f'{label}: expected Linux opt-level 3 timings')
-        section['hevc_page_faults'] = faults
     return section
 
 
@@ -785,7 +768,6 @@ def sampler_binary_path(checkout):
 def build_sampler_helper(checkout, toolchain, label):
     """Build the sampler helper binary once; helpers relaunch every round."""
     env = os.environ.copy()
-    env.pop(FAULT_ENV, None)
     env.pop(SLOWDOWN_ENV, None)
     if toolchain is not None:
         env['RUSTUP_TOOLCHAIN'] = toolchain
@@ -993,7 +975,6 @@ def start_sampler(checkout, binary, corpus, fixture, sha, pdfium_library,
     """Spawn one helper and validate its startup records."""
     env = cargo_env(sha, WARMUPS_PER_BLOCK, SAMPLES_PER_SIDE,
                     pdfium_library, toolchain)
-    env.pop(FAULT_ENV, None)
     if slowdown_ns:
         require(type(slowdown_ns) is int and slowdown_ns > 0,
                 f'{label}: invalid slowdown')
@@ -1417,7 +1398,6 @@ def pinned_toolchain(checkout):
 
 def cargo_env(sha, warmups, samples, pdfium_library=None, toolchain=None):
     env = os.environ.copy()
-    env.pop(FAULT_ENV, None)
     env.update(IRIS_PREVIEW_LATENCY_WARMUPS=str(warmups),
                IRIS_PREVIEW_LATENCY_SAMPLES=str(samples), GITHUB_SHA=sha)
     if pdfium_library is not None:
@@ -1437,53 +1417,17 @@ def cargo_example_command(example, argument):
             '--example', example[:-3], '--', argument]
 
 
-def hevc_control(text, corpus, sha, name, label):
-    control = parse_records(text, {HEVC_OPERATION}, label, probe=True)
-    correct = control['correctness']
-    require(correct.get('scope') == name, f'{label}: incorrect HEVC control scope')
-    record, = control['timings']
-    reference = next(t for t in corpus['timings'] if t['operation'] == HEVC_OPERATION)
-    identity = corpus['correctness']['identity']
-    require(control['pdfium_runtime'] is None and identity['source_revision'] == sha
-            and identity == reference['identity'] == correct['identity'] == record['identity'],
-            f'{label}: HEVC control runtime or identity mismatch')
-    digest, size = pinned_corpus_fixtures()['hevc.mp4']
-    pin = dict(filename='hevc.mp4', sha256=digest, size_bytes=size)
-    output = dict(width=256, height=144, format='jpeg', source='PartialDecode')
-    fixtures = [f for f in corpus['correctness']['fixtures'] if f['filename'] == 'hevc.mp4']
-    require(correct['fixtures'] == fixtures == [dict(pin, output=output)]
-            and record['input'] == reference['input'] == pin
-            and record['uses_ffmpeg'] is reference['uses_ffmpeg'] is True
-            and record['output'] == reference['output']
-            and all(record['output'].get(k) == v for k, v in output.items()),
-            f'{label}: HEVC control input or output mismatch')
-    for item in (record, reference):
-        timing = item['timing']
-        require(timing['unit'] == 'nanoseconds' and timing['sample_count'] == BLOCK_SAMPLES
-                and timing['warmup_iterations'] == WARMUPS_PER_BLOCK,
-                f'{label}: HEVC timing budget mismatch')
-    return control
-
-
 def smoke(checkout, example, argument, env, label, pdfium_library=None):
-    # The report-only paired timing relaunches the same-operation sampler
-    # helpers fresh every round. This sequential smoke serves the Linux
-    # fault-probe diagnostic only.
+    # Sequential corpus/J2K smoke; the report-only paired timing uses the
+    # same-operation sampler helpers instead.
     command = cargo_example_command(example, argument)
-    probe = FAULT_ENV in env
-    require(probe or example == HARNESS,
-            f'{label}: sequential smoke is probe/J2K only')
+    require(example in (CORPUS_HARNESS, HARNESS),
+            f'{label}: sequential smoke is corpus/J2K only')
     text, _ = run(command, checkout, env, label)
-    text, *controls = re.split(r'^PREVIEW_HEVC_CONTROL', text, flags=re.MULTILINE)
-    names = HEVC_CONTROLS if probe else ()
-    require(len(controls) == len(names) and 'PREVIEW_ISOLATED_HEVC' not in text,
+    require('PREVIEW_ISOLATED_HEVC' not in text,
             f'{label}: missing or unexpected HEVC controls')
     parsed = parse_records(text, PREVIEW_OPERATIONS if example == CORPUS_HARNESS
-                           else {J2K_OPERATION}, label, probe=probe)
-    for name, section in zip(names, controls):
-        marker, _, body = section.partition('\n')
-        require(marker == f' {name}', f'{label}: expected HEVC control {name}')
-        parsed[name] = hevc_control(body, parsed, env['GITHUB_SHA'], name, f'{label} {name}')
+                           else {J2K_OPERATION}, label)
     if pdfium_library is not None:
         require(example == CORPUS_HARNESS, f'{label}: staged PDFium library outside corpus smoke')
         require(parsed['pdfium_runtime'] is not None,
@@ -1494,22 +1438,18 @@ def smoke(checkout, example, argument, env, label, pdfium_library=None):
 
 
 def measure_round(number, order, checkouts, shas, libraries, corpus, fixture,
-                  warmups, samples_per_block, toolchain=None, probe=False):
+                  warmups, samples_per_block, toolchain=None):
     """Run the full corpus and J2K smokes for both sides in this round's order."""
     collected = {}
     for side in order:
         label = f'round {number} {side}'
         env = cargo_env(shas[side], warmups, samples_per_block, libraries[side],
                         toolchain)
-        corpus_env = {**env, FAULT_ENV: '1'} if probe else env
         collected[side] = dict(
-            corpus=smoke(checkouts[side], CORPUS_HARNESS, corpus, corpus_env,
+            corpus=smoke(checkouts[side], CORPUS_HARNESS, corpus, env,
                          f'{label} corpus smoke', libraries[side]),
             j2k=smoke(checkouts[side], HARNESS, fixture, env, f'{label} J2K smoke'),
         )
-        if probe:
-            for name in HEVC_CONTROLS:
-                collected[side][name] = collected[side]['corpus'].pop(name)
     return collected
 
 
@@ -1601,14 +1541,8 @@ def build_sampler_report(checkouts, shas, libraries, corpus, fixture, toolchain,
 
 
 def compare(args):
-    if args.linux_opt3_faults:
-        require(sys.platform == 'linux' and os.environ.get('CARGO_PROFILE_RELEASE_OPT_LEVEL') == '3',
-                'HEVC fault probe requires the Linux opt-level 3 diagnostic')
     positive_output = getattr(args, 'positive_output', None)
     aa_positive = getattr(args, 'aa_positive_control', False)
-    if args.linux_opt3_faults:
-        require(not args.aa_control and not aa_positive and positive_output is None,
-                'fault probe does not run with A/A controls')
     repo, corpus, output = args.repo.resolve(), args.corpus.resolve(), args.output.resolve()
     if positive_output is not None:
         positive_output = positive_output.resolve()
@@ -1620,7 +1554,7 @@ def compare(args):
     schedule_rounds = getattr(args, 'schedule_rounds', None)
     if schedule_rounds is not None:
         require(args.aa_control and not aa_positive
-                and positive_output is None and not args.linux_opt3_faults,
+                and positive_output is None,
                 'schedule variant requires plain --aa-control')
         require(type(schedule_rounds) is int and schedule_rounds >= 4
                 and schedule_rounds % 2 == 0,
@@ -1628,7 +1562,7 @@ def compare(args):
     same_binary = getattr(args, 'aa_same_binary', False) is True
     if same_binary:
         require(args.aa_control and not aa_positive
-                and positive_output is None and not args.linux_opt3_faults,
+                and positive_output is None,
                 'same-binary variant requires plain --aa-control')
         require(args.baseline == args.candidate,
                 'same-binary A/A requires identical baseline and candidate revisions')
@@ -1649,8 +1583,6 @@ def compare(args):
     if args.aa_control or aa_positive:
         require(args.baseline == args.candidate,
                 'A/A controls require baseline and candidate to be the same revision')
-        require(not args.linux_opt3_faults,
-                'A/A controls do not run with the fault probe')
     with tempfile.TemporaryDirectory(prefix='iris-parity-source-') as scratch, ExitStack() as stack:
         scratch = Path(scratch)
         baseline = stack.enter_context(worktree(repo, args.baseline, scratch, 'baseline'))
@@ -1697,9 +1629,6 @@ def compare(args):
                 measurement_rounds=measurement_rounds(),
                 cargo_net_offline=os.environ.get('CARGO_NET_OFFLINE'),
                 limits=(
-                    'Linux opt-level 3 HEVC fault probe: sequential per-process diagnostic; '
-                    'no parity or release-gate evidence.'
-                    if args.linux_opt3_faults else
                     'Same-runner same-operation paired sampler: helper binaries built once, '
                     'helpers relaunched fresh every round, SAME operation interleaved B/C then C/B across '
                     f'{ROUNDS} rounds x {BLOCK_SAMPLES} matched pairs ({SAMPLES_PER_SIDE} samples/side/operation, '
@@ -1716,37 +1645,6 @@ def compare(args):
                                  for outcome in outcomes),
                     operations=outcomes)
             return body
-
-        if args.linux_opt3_faults:
-            rounds = [
-                measure_round(number, order, checkouts, shas, libraries, corpus,
-                              fixture, args.warmups, BLOCK_SAMPLES, toolchain,
-                              True)
-                for number, order in enumerate(ROUND_ORDER, 1)
-            ]
-            reports = {
-                name: dict(
-                    worktree=str(checkout.resolve()),
-                    corpus=pool_round_sections(rounds, name, 'corpus',
-                                               PREVIEW_OPERATIONS,
-                                               f'{name} corpus'),
-                    j2k=pool_round_sections(rounds, name, 'j2k', {J2K_OPERATION},
-                                            f'{name} J2K'),
-                )
-                for name, checkout in checkouts.items()
-            }
-            report = assemble(reports)
-            for name in HEVC_CONTROLS:
-                control = {side: pool_round_sections(rounds, side, name,
-                                                     {HEVC_OPERATION},
-                                                     f'{side} {name}')
-                           for side in reports}
-                control['paired_latency'] = paired_records(
-                    control['baseline'], control['candidate'], name)
-                report[name] = control
-            output.parent.mkdir(parents=True, exist_ok=True)
-            output.write_text(report_bytes(report), encoding='utf-8')
-            return output
 
         if aa_positive:
             reports = build_sampler_report(
@@ -1807,7 +1705,6 @@ def compare(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--linux-opt3-faults', action='store_true')
     parser.add_argument('--aa-control', action='store_true',
                         help='same-build noise-floor control: requires --baseline == --candidate; '
                              'labels the report diagnostic so it can never satisfy the release gate')
