@@ -46,7 +46,9 @@ fn fit_dimensions(src_w: u32, src_h: u32, max_dim: u32) -> (u32, u32) {
 /// Uses the first keyframe.
 #[cfg(feature = "video")]
 pub fn extract_video_thumbnail(file_path: &Path, max_dimension: u32) -> Option<ThumbnailResult> {
-    extract_video_keyframe(open_path(file_path)?, max_dimension)
+    let input = open_path(file_path)?;
+    let duration_secs = duration_from_input(&input);
+    extract_keyframe(input, max_dimension, duration_secs)
 }
 
 #[cfg(feature = "video")]
@@ -64,7 +66,9 @@ pub(crate) fn extract_video_thumbnail_from_reader(
     max_dimension: u32,
     cancel_token: CancellationToken,
 ) -> Option<ThumbnailResult> {
-    extract_video_keyframe(open_reader(reader, path, cancel_token)?, max_dimension)
+    let input = open_reader(reader, path, cancel_token)?;
+    let duration_secs = duration_from_input(&input);
+    extract_keyframe(input, max_dimension, duration_secs)
 }
 
 /// Reads demux metadata without decoding a thumbnail or opening secondary inputs.
@@ -130,19 +134,11 @@ fn duration_from_input(input: &Input) -> Option<u64> {
     (duration > 0).then(|| duration as u64 / ffmpeg_next::ffi::AV_TIME_BASE as u64)
 }
 
-#[cfg(feature = "video")]
-fn extract_video_keyframe(input: Input, max_dimension: u32) -> Option<ThumbnailResult> {
-    let duration_secs = duration_from_input(&input);
-    let mut thumbnail = extract_keyframe(input, max_dimension)?;
-    thumbnail.duration_secs = duration_secs;
-    Some(thumbnail)
-}
-
 /// FFmpeg's mature still-image codecs are a fallback for variants which a
 /// format-specific decoder cannot represent (notably HDR JPEG XR and uncommon HEIF).
 #[cfg(feature = "video")]
 pub fn extract_still_thumbnail(file_path: &Path, max_dimension: u32) -> Option<ThumbnailResult> {
-    extract_keyframe(open_path(file_path)?, max_dimension)
+    extract_keyframe(open_path(file_path)?, max_dimension, None)
 }
 
 #[cfg(feature = "video")]
@@ -192,7 +188,11 @@ pub const fn supports_video_thumbnails() -> bool {
 }
 
 #[cfg(feature = "video")]
-fn extract_keyframe(mut ictx: Input, max_dimension: u32) -> Option<ThumbnailResult> {
+fn extract_keyframe(
+    mut ictx: Input,
+    max_dimension: u32,
+    duration_secs: Option<u64>,
+) -> Option<ThumbnailResult> {
     let video_stream_index = ictx
         .streams()
         .best(ffmpeg_next::media::Type::Video)?
@@ -257,7 +257,7 @@ fn extract_keyframe(mut ictx: Input, max_dimension: u32) -> Option<ThumbnailResu
                 width: actual_w as u32,
                 height: actual_h as u32,
                 source: ThumbnailSource::PartialDecode,
-                duration_secs: None,
+                duration_secs,
                 page_count: None,
             });
         }
