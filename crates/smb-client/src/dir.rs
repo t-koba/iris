@@ -275,6 +275,8 @@ pub fn decode_file_id_both_directory_entries(
 }
 
 fn decode_file_id_both_directory_entry(entry: &[u8]) -> Result<SmbDirectoryEntry, SmbClientError> {
+    // The current record may end before the overall response buffer does.
+    checked_slice(entry, 0, FILE_ID_BOTH_DIRECTORY_INFORMATION_FIXED_BYTES)?;
     let file_name_length = le_u32(entry, 60) as usize;
     let short_name_length = entry[68] as usize;
     if short_name_length > FILE_ID_BOTH_DIRECTORY_INFORMATION_SHORT_NAME_BYTES {
@@ -673,6 +675,23 @@ mod tests {
         assert_eq!(entries[0].file_id, 0xabc);
         assert_eq!(entries[1].file_name, "folder");
         assert_eq!(entries[1].short_name, None);
+    }
+
+    #[test]
+    fn decode_file_id_both_directory_entries_rejects_short_record_extent() {
+        let mut buffer = vec![0; FILE_ID_BOTH_DIRECTORY_INFORMATION_FIXED_BYTES];
+        put_u32(&mut buffer, 0, 56);
+
+        let error = decode_file_id_both_directory_entries(&buffer).expect_err("reject");
+
+        assert_eq!(
+            error,
+            SmbClientError::BufferRangeOutOfBounds {
+                offset: 0,
+                length: FILE_ID_BOTH_DIRECTORY_INFORMATION_FIXED_BYTES,
+                available: 56,
+            }
+        );
     }
 
     #[test]
