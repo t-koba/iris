@@ -669,7 +669,7 @@ async fn agent_authenticates_over_loopback_with_synthetic_named_pipe_agent() {
     use tokio::net::windows::named_pipe::ServerOptions;
 
     let pipe = unique_synthetic_pipe_name("auth");
-    assert_ne!(pipe, super::OPENSSH_AGENT_PIPE);
+    assert_ne!(pipe, OPENSSH_AGENT_PIPE);
     assert!(!pipe.contains("openssh-ssh-agent"));
 
     let client_key = synthetic_ed25519(0x46, "synthetic-named-pipe-client");
@@ -698,7 +698,7 @@ async fn agent_authenticates_over_loopback_with_synthetic_named_pipe_agent() {
 
     // Real named-pipe transport with a short test timeout; production
     // keeps the 5 second `AGENT_CONNECT_TIMEOUT` on the same helper.
-    let mut agent = super::connect_agent_named_pipe(&pipe, Duration::from_millis(2000))
+    let mut agent = connect_agent_named_pipe(&pipe, Duration::from_millis(2000))
         .await
         .expect("synthetic named-pipe agent connects");
 
@@ -795,10 +795,10 @@ async fn named_pipe_busy_connect_stays_bounded() {
 
     // Production keeps its 5 second bound; the test only shortens the
     // deadline through the same private helper.
-    assert_eq!(super::AGENT_CONNECT_TIMEOUT, Duration::from_secs(5));
+    assert_eq!(AGENT_CONNECT_TIMEOUT, Duration::from_secs(5));
 
     let pipe = unique_synthetic_pipe_name("busy");
-    assert_ne!(pipe, super::OPENSSH_AGENT_PIPE);
+    assert_ne!(pipe, OPENSSH_AGENT_PIPE);
     assert!(!pipe.contains("openssh-ssh-agent"));
 
     let server = ServerOptions::new()
@@ -813,7 +813,7 @@ async fn named_pipe_busy_connect_stays_bounded() {
     server.connect().await.expect("holder connects");
 
     let start = Instant::now();
-    let result = super::connect_agent_named_pipe(&pipe, Duration::from_millis(250)).await;
+    let result = connect_agent_named_pipe(&pipe, Duration::from_millis(250)).await;
     let elapsed = start.elapsed();
     let error = match result {
         Err(error) => error,
