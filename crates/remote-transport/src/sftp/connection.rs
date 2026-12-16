@@ -642,12 +642,12 @@ async fn authenticate_with_agent(handle: &mut SshHandle, username: &str) -> Resu
 /// with the key loaded. Never touched by synthetic tests, which use an
 /// isolated `iris-synthetic-ssh-agent-*` pipe instead.
 #[cfg(windows)]
-const OPENSSH_AGENT_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
+pub(super) const OPENSSH_AGENT_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
 /// Bound the library's busy-pipe retry: `connect_named_pipe` polls a busy
 /// pipe every 50 ms with no deadline of its own. Production keeps a 5 second
 /// bound; tests pass a shorter timeout through the same helper.
 #[cfg(windows)]
-const AGENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const AGENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Connect to a Windows agent named pipe with an explicit deadline.
 /// Private test seam for the timeout; production always passes

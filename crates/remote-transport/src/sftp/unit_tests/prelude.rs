@@ -13,6 +13,8 @@ pub(super) use super::super::super::connection::{
     default_private_key_paths, install_test_lease_factory, key_passphrase, sftp_pool_key,
     ssh_client_config, ConnectedSftp, KnownHostsHandler, SftpHandlerError, DEFAULT_KEY_CANDIDATES,
 };
+#[cfg(windows)]
+pub(super) use super::super::super::connection::{AGENT_CONNECT_TIMEOUT, OPENSSH_AGENT_PIPE};
 pub(super) use super::super::super::*;
 pub(super) use crate::{RemoteTransportKind, SshAuthKind};
 pub(super) use russh::keys::Algorithm;
