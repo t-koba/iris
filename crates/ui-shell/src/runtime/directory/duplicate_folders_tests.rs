@@ -24,6 +24,7 @@ enum RootListing {
     SurvivorOnly,
     EmptySurvivor,
     Paused(Arc<tokio::sync::Notify>),
+    PauseSecondPage(Arc<tokio::sync::Notify>),
     FailSecondPage,
     Renamed,
     Empty,
@@ -81,6 +82,11 @@ impl BackendAdapter for DuplicateFolders {
                     (RootListing::Paused(resume), false) => {
                         resume.notified().await;
                         (&[("a", "same")], false)
+                    }
+                    (RootListing::PauseSecondPage(_), false) => (&[("a", "alpha")], true),
+                    (RootListing::PauseSecondPage(resume), true) => {
+                        resume.notified().await;
+                        (&[("b", "beta")], false)
                     }
                     (RootListing::FailSecondPage, false) => (&[("b", "same")], true),
                     (RootListing::FailSecondPage, true) => {
@@ -484,6 +490,83 @@ async fn typed_deep_link_rejects_a_fetch_that_did_not_publish_completeness() {
 }
 
 #[tokio::test]
+async fn remote_directory_first_page_is_visible_before_later_pages_finish() {
+    let runtime = app_runtime();
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let adapter = Arc::new(DuplicateFolders(Mutex::new(RootListing::PauseSecondPage(
+        resume.clone(),
+    ))));
+    let root = adapter.register_as(runtime, "test-progressive-remote-listing");
+    let target = runtime
+        .remote_directory_target(root.to_str().unwrap())
+        .unwrap();
+    let mut state = AppState::default();
+    state
+        .pane_mut(0)
+        .set_directory_target(DirectoryTarget::Object(Arc::new(target)));
+
+    let task = crate::update::helpers::load_current_directory(&mut state, 0);
+    let mut stream = iced_runtime::task::into_stream(task).unwrap();
+    let Some(iced_runtime::Action::Output(first)) = stream.next().await else {
+        panic!("first remote page was not delivered");
+    };
+    let _ = update(&mut state, first);
+    assert_eq!(state.pane(0).entries.len(), 1);
+    assert_eq!(state.pane(0).entries[0].name, "alpha");
+    assert_eq!(state.pane(0).load_state, PaneLoadState::LoadingMore);
+
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(10), stream.next())
+            .await
+            .is_err()
+    );
+
+    resume.notify_one();
+    while let Some(action) = stream.next().await {
+        if let iced_runtime::Action::Output(message) = action {
+            let _ = update(&mut state, message);
+        }
+    }
+    assert_eq!(
+        state
+            .pane(0)
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["alpha", "beta"]
+    );
+    assert_eq!(state.pane(0).load_state, PaneLoadState::Loaded);
+}
+
+#[tokio::test]
+async fn failed_remote_directory_page_keeps_partial_results_without_completing_snapshot() {
+    let runtime = app_runtime();
+    let adapter = Arc::new(DuplicateFolders(Mutex::new(RootListing::FailSecondPage)));
+    let root = adapter.register_as(runtime, "test-progressive-remote-failure");
+    let target = runtime
+        .remote_directory_target(root.to_str().unwrap())
+        .unwrap();
+    let mut state = AppState::default();
+    state
+        .pane_mut(0)
+        .set_directory_target(DirectoryTarget::Object(Arc::new(target.clone())));
+
+    let task = crate::update::helpers::load_current_directory(&mut state, 0);
+    for message in collect(task).await {
+        let _ = update(&mut state, message);
+    }
+
+    assert_eq!(state.pane(0).entries.len(), 1);
+    assert_eq!(state.pane(0).entries[0].name, "same");
+    assert!(matches!(
+        state.pane(0).load_state,
+        PaneLoadState::Failed { .. }
+    ));
+    assert!(!runtime.has_recent_complete_directory_snapshot_for_object(&target));
+}
+
+#[tokio::test]
 async fn duplicate_folder_navigation_preserves_object_identity() {
     // Only a synthetic adapter in memory: no cloud accounts, credentials or remote requests.
     let runtime = app_runtime();
@@ -588,7 +671,9 @@ async fn duplicate_folder_navigation_preserves_object_identity() {
         } else {
             msg(PaneMessage::DirectoryLoadFailed {
                 target: a_target,
+                request: Arc::new(()),
                 error,
+                preserve_entries: false,
             })
         };
         let _ = update(&mut state, stale_failure);

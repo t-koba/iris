@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Arc;
 
 #[test]
 fn right_pane_back_and_forward_preserve_history() {
@@ -102,6 +103,7 @@ fn unchanged_directory_poll_marks_full_load_complete() {
         &mut state,
         DirectoryMessage::Polled {
             target: path.into(),
+            request: None,
             entries,
         }
         .into(),
@@ -138,6 +140,7 @@ fn stale_directory_poll_is_ignored() {
         &mut state,
         DirectoryMessage::Polled {
             target: "/tmp/old".to_string().into(),
+            request: None,
             entries: vec![local_entry("/tmp/old/alpha.txt", false)],
         }
         .into(),
@@ -164,6 +167,7 @@ fn directory_poll_restores_selection_focus_and_range_anchor_for_same_name_object
         &mut state,
         DirectoryMessage::Polled {
             target: target.clone(),
+            request: None,
             entries: vec![other.clone(), selected.clone()],
         }
         .into(),
@@ -180,6 +184,7 @@ fn directory_poll_restores_selection_focus_and_range_anchor_for_same_name_object
         &mut state,
         DirectoryMessage::Polled {
             target,
+            request: None,
             entries: vec![other, selected.clone()],
         }
         .into(),
@@ -201,12 +206,15 @@ fn stale_pane_directory_load_is_ignored() {
     let mut state = AppState::default();
     state.pane_mut(1).current_path = "/tmp/current".to_string();
 
+    let request = Arc::new(());
+    state.pane_mut(1).directory_load_request = Some(request.clone());
     let _ = update(
         &mut state,
         Message::Pane(
             1,
             PaneMessage::DirectoryLoaded {
                 target: "/tmp/old".to_string().into(),
+                request,
                 entries: vec![local_entry("/tmp/old/alpha.txt", false)],
             },
         ),
@@ -221,6 +229,8 @@ fn directory_batch_load_appends_entries_and_marks_done() {
     let mut state = AppState::default();
     let path = "/tmp/current".to_string();
     state.pane_mut(0).current_path = path.clone();
+    let request = Arc::new(());
+    state.pane_mut(0).directory_load_request = Some(request.clone());
 
     let _ = update(
         &mut state,
@@ -228,6 +238,7 @@ fn directory_batch_load_appends_entries_and_marks_done() {
             0,
             PaneMessage::DirectoryHeadLoaded {
                 target: path.clone().into(),
+                request: request.clone(),
                 entries: vec![local_entry("/tmp/current/beta.txt", false)],
             },
         ),
@@ -238,6 +249,7 @@ fn directory_batch_load_appends_entries_and_marks_done() {
             0,
             PaneMessage::DirectoryBatchLoaded {
                 target: path.into(),
+                request: request.clone(),
                 entries: vec![local_entry("/tmp/current/alpha.txt", false)],
                 done: true,
             },
@@ -260,14 +272,17 @@ fn stale_directory_batch_load_is_ignored() {
     let mut state = AppState::default();
     state.pane_mut(0).current_path = "/tmp/current".to_string();
     state.pane_mut(0).load_state = PaneLoadState::LoadingInitial;
+    let current_request = Arc::new(());
+    state.pane_mut(0).directory_load_request = Some(current_request);
 
     let _ = update(
         &mut state,
         Message::Pane(
             0,
             PaneMessage::DirectoryBatchLoaded {
-                target: "/tmp/old".to_string().into(),
-                entries: vec![local_entry("/tmp/old/alpha.txt", false)],
+                target: "/tmp/current".to_string().into(),
+                request: Arc::new(()),
+                entries: vec![local_entry("/tmp/current/alpha.txt", false)],
                 done: true,
             },
         ),

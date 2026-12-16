@@ -175,39 +175,98 @@ pub fn handle_pane_message(
                     pane.set_directory_target(exact);
                     return load_current_directory(state, pane_idx);
                 }
-                Err(message) => pane.load_state = PaneLoadState::Failed { message },
+                Err(message) => {
+                    pane.directory_load_request = None;
+                    pane.load_state = PaneLoadState::Failed { message };
+                }
             }
         }
 
-        PaneMessage::DirectoryHeadLoaded { target, entries } => {
+        PaneMessage::DirectoryHeadLoaded {
+            target,
+            request,
+            entries,
+        } => {
+            if state.pane(pane_idx).directory_target() != target
+                || !state
+                    .pane(pane_idx)
+                    .directory_load_request
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &request))
+            {
+                return Task::none();
+            }
             return apply_directory_entries(state, pane_idx, target, entries, true);
         }
 
-        PaneMessage::DirectoryLoaded { target, entries } => {
-            return apply_directory_entries(state, pane_idx, target, entries, false);
+        PaneMessage::DirectoryLoaded {
+            target,
+            request,
+            entries,
+        } => {
+            if state.pane(pane_idx).directory_target() != target
+                || !state
+                    .pane(pane_idx)
+                    .directory_load_request
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &request))
+            {
+                return Task::none();
+            }
+            let task = apply_directory_entries(state, pane_idx, target, entries, false);
+            state.pane_mut(pane_idx).directory_load_request = None;
+            return task;
         }
 
         PaneMessage::DirectoryBatchLoaded {
             target,
+            request,
             entries,
             done,
         } => {
-            return apply_directory_entry_batch(state, pane_idx, target, entries, done);
+            if state.pane(pane_idx).directory_target() != target
+                || !state
+                    .pane(pane_idx)
+                    .directory_load_request
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &request))
+            {
+                return Task::none();
+            }
+            let task = apply_directory_entry_batch(state, pane_idx, target, entries, done);
+            if done {
+                state.pane_mut(pane_idx).directory_load_request = None;
+            }
+            return task;
         }
 
         PaneMessage::MetadataHydrated(updates) => {
             return apply_metadata_hydration(state, pane_idx, updates);
         }
 
-        PaneMessage::DirectoryLoadFailed { target, error } => {
-            if state.pane(pane_idx).directory_target() != target {
+        PaneMessage::DirectoryLoadFailed {
+            target,
+            request,
+            error,
+            preserve_entries,
+        } => {
+            if state.pane(pane_idx).directory_target() != target
+                || !state
+                    .pane(pane_idx)
+                    .directory_load_request
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &request))
+            {
                 return Task::none();
             }
             let pane = state.pane_mut(pane_idx);
-            pane.clear_entries();
-            pane.metadata_hydration_inflight.clear();
-            pane.selected_indices.clear();
-            pane.focused_index = None;
+            if !preserve_entries {
+                pane.clear_entries();
+                pane.metadata_hydration_inflight.clear();
+                pane.selected_indices.clear();
+                pane.focused_index = None;
+            }
+            pane.directory_load_request = None;
             pane.load_state = PaneLoadState::Failed { message: error };
             if pane_idx == state.active_pane {
                 return refresh_preview_and_reveal(state, pane_idx);

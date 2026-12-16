@@ -7,9 +7,27 @@ pub fn handle(state: &mut AppState, message: DirectoryMessage) -> Task<Message> 
         DirectoryMessage::RefreshRequested { pane_idx, path } => {
             return schedule_directory_refresh(state, pane_idx, path);
         }
-        DirectoryMessage::Polled { target, entries } => {
+        DirectoryMessage::Polled {
+            target,
+            request,
+            entries,
+        } => {
             if state.pane(0).directory_target() != target {
                 return Task::none();
+            }
+            if request.is_none() && state.pane(0).directory_load_request.is_some() {
+                return Task::none();
+            }
+            if let Some(request) = request {
+                if !state
+                    .pane(0)
+                    .directory_load_request
+                    .as_ref()
+                    .is_some_and(|current| std::sync::Arc::ptr_eq(current, &request))
+                {
+                    return Task::none();
+                }
+                state.pane_mut(0).directory_load_request = None;
             }
 
             let old_signature = directory_signature(&state.pane(0).entries);
@@ -70,8 +88,9 @@ pub fn handle(state: &mut AppState, message: DirectoryMessage) -> Task<Message> 
             return schedule_visible_metadata_hydration(state, 0);
         }
         DirectoryMessage::LoadFailed { target, error } => {
-            if state.pane(0).directory_target() == target {
-                state.pane_mut(0).load_state = PaneLoadState::Failed { message: error };
+            let pane = state.pane_mut(0);
+            if pane.directory_target() == target && pane.directory_load_request.is_none() {
+                pane.load_state = PaneLoadState::Failed { message: error };
             }
         }
         DirectoryMessage::MountedVolumesChanged(volumes) => {

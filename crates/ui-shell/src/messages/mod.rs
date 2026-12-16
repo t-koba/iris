@@ -69,6 +69,7 @@ pub enum DirectoryMessage {
     },
     Polled {
         target: crate::state::DirectoryTarget,
+        request: Option<std::sync::Arc<()>>,
         entries: Vec<ListEntry>,
     },
     LoadFailed {

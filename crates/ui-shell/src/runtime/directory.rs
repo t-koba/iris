@@ -1,12 +1,61 @@
 use super::{remote_paths::EmptyListingCache, *};
 use crate::state::{local_breadcrumbs, BreadcrumbSegment, DirectoryTarget};
 use iris_backends::localfs::adapter::metadata_result;
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 const STAT_OBJECT_CONCURRENCY: usize = 16;
 
 fn drive_child_path_prefix(path: &str) -> String {
     format!("{}/", path.trim_end_matches('/'))
+}
+
+struct DirectoryBatchSender {
+    sender: mpsc::Sender<Vec<iris_core_domain::types::list::ListEntry>>,
+    batch: Vec<iris_core_domain::types::list::ListEntry>,
+    first_limit: usize,
+    batch_limit: usize,
+    first_sent: bool,
+}
+
+impl DirectoryBatchSender {
+    fn new(
+        sender: mpsc::Sender<Vec<iris_core_domain::types::list::ListEntry>>,
+        first_limit: usize,
+        batch_limit: usize,
+    ) -> Self {
+        let first_limit = first_limit.max(1);
+        let batch_limit = batch_limit.max(1);
+        Self {
+            sender,
+            batch: Vec::with_capacity(first_limit),
+            first_limit,
+            batch_limit,
+            first_sent: false,
+        }
+    }
+
+    async fn push(&mut self, entry: iris_core_domain::types::list::ListEntry) -> bool {
+        self.batch.push(entry);
+        let limit = if self.first_sent {
+            self.batch_limit
+        } else {
+            self.first_limit
+        };
+        self.batch.len() < limit || self.flush().await
+    }
+
+    async fn flush(&mut self) -> bool {
+        if self.batch.is_empty() {
+            return true;
+        }
+        let batch = std::mem::replace(&mut self.batch, Vec::with_capacity(self.batch_limit));
+        if self.sender.send(batch).await.is_err() {
+            return false;
+        }
+        self.first_sent = true;
+        true
+    }
 }
 
 /// `/Users/me` -> `/`, `Users`, `me`; `C:\\Users` -> `C:`, `Users` (the drive and its root are
@@ -582,6 +631,36 @@ impl AppRuntime {
         Ok(dir)
     }
 
+    pub(crate) async fn stream_directory_object(
+        &self,
+        object: &ObjectRef,
+        show_hidden: bool,
+        guidance: &BackendErrorGuidance,
+        sender: mpsc::Sender<Vec<iris_core_domain::types::list::ListEntry>>,
+        first_batch_limit: usize,
+        batch_limit: usize,
+    ) -> Result<(), String> {
+        let empty_cache = if self.drive_directory_needs_revalidation(object) {
+            EmptyListingCache::Bypass
+        } else {
+            EmptyListingCache::Allow
+        };
+        self.list_directory_object_inner(
+            object,
+            show_hidden,
+            None,
+            guidance,
+            empty_cache,
+            Some(DirectoryBatchSender::new(
+                sender,
+                first_batch_limit,
+                batch_limit,
+            )),
+        )
+        .await
+        .map(|_| ())
+    }
+
     pub(crate) async fn read_directory_object(
         &self,
         object: &ObjectRef,
@@ -607,6 +686,19 @@ impl AppRuntime {
         limit: Option<usize>,
         guidance: &BackendErrorGuidance,
         empty_cache: EmptyListingCache,
+    ) -> Result<Vec<iris_core_domain::types::list::ListEntry>, String> {
+        self.list_directory_object_inner(object, show_hidden, limit, guidance, empty_cache, None)
+            .await
+    }
+
+    async fn list_directory_object_inner(
+        &self,
+        object: &ObjectRef,
+        show_hidden: bool,
+        limit: Option<usize>,
+        guidance: &BackendErrorGuidance,
+        empty_cache: EmptyListingCache,
+        mut stream: Option<DirectoryBatchSender>,
     ) -> Result<Vec<iris_core_domain::types::list::ListEntry>, String> {
         object
             .ensure_operable()
@@ -688,7 +780,13 @@ impl AppRuntime {
                 if !show_hidden && hidden {
                     continue;
                 }
-                entries.push(entry);
+                if let Some(stream) = &mut stream {
+                    if !stream.push(entry).await {
+                        return Ok(Vec::new());
+                    }
+                } else {
+                    entries.push(entry);
+                }
                 if limit.is_some_and(|max| entries.len() >= max) {
                     if !metadata_page.is_empty() {
                         let _ = self
@@ -714,6 +812,12 @@ impl AppRuntime {
                 .is_some_and(|write| !self.append_directory_snapshot_entries(write, &snapshot_page))
             {
                 snapshot_write = None;
+            }
+
+            if let Some(stream) = &mut stream {
+                if !stream.flush().await {
+                    return Ok(Vec::new());
+                }
             }
 
             cursor = page.next_cursor;

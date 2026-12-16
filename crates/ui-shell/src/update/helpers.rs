@@ -48,6 +48,7 @@ pub fn reset_directory_state(state: &mut AppState) {
 pub fn reset_pane_directory_state(state: &mut AppState, pane_idx: usize) {
     let pane = state.pane_mut(pane_idx);
     pane.remote_path_request = None;
+    pane.directory_load_request = None;
     pane.clear_entries();
     pane.metadata_hydration_inflight.clear();
     pane.selected_indices.clear();
@@ -135,12 +136,14 @@ pub(crate) fn load_current_directory(state: &mut AppState, pane_idx: usize) -> T
         return Task::none();
     }
     pane.load_state = PaneLoadState::LoadingInitial;
+    let request = Arc::new(());
+    pane.directory_load_request = Some(request.clone());
     let runtime = app_runtime();
     pane.breadcrumb_segments = runtime.breadcrumbs_for_directory(&target);
     if let DirectoryTarget::Path(path) = &target {
         if runtime.is_virtual_display_path(path) {
-            let request = Arc::new(());
-            pane.remote_path_request = Some(request.clone());
+            let remote_request = Arc::new(());
+            pane.remote_path_request = Some(remote_request.clone());
             let path = path.clone();
             let guidance = runtime.backend_error_guidance();
             return Task::perform(
@@ -154,7 +157,7 @@ pub(crate) fn load_current_directory(state: &mut AppState, pane_idx: usize) -> T
                         pane_idx,
                         PaneMessage::RemotePathResolved {
                             target,
-                            request,
+                            request: remote_request,
                             result,
                         },
                     )
@@ -162,7 +165,7 @@ pub(crate) fn load_current_directory(state: &mut AppState, pane_idx: usize) -> T
             );
         }
     }
-    load_pane_directory(pane_idx, target, state.show_hidden_files)
+    load_pane_directory(pane_idx, target, state.show_hidden_files, request)
 }
 
 struct FolderOpenGuidance {
@@ -716,6 +719,7 @@ fn load_pane_directory(
     pane_idx: usize,
     target: DirectoryTarget,
     show_hidden: bool,
+    request: Arc<()>,
 ) -> Task<Message> {
     let folder_open_guidance = FolderOpenGuidance::localized();
     let backend_guidance = app_runtime().backend_error_guidance();
@@ -741,6 +745,7 @@ fn load_pane_directory(
                             pane_idx,
                             PaneMessage::DirectoryHeadLoaded {
                                 target: target.clone(),
+                                request: request.clone(),
                                 entries: cached_entries.clone(),
                             },
                         ))
@@ -750,7 +755,110 @@ fn load_pane_directory(
                     return;
                 }
 
-                if pane_idx != 0 || matches!(&target, DirectoryTarget::Object(_)) {
+                if let DirectoryTarget::Object(object) = &target {
+                    if recent_complete_snapshot {
+                        let _ = output
+                            .send(directory_result_message(
+                                pane_idx,
+                                target,
+                                request,
+                                Ok(cached_entries),
+                            ))
+                            .await;
+                        return;
+                    }
+
+                    let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+                    let object = object.as_ref().clone();
+                    let listing = tokio::spawn(async move {
+                        runtime
+                            .stream_directory_object(
+                                &object,
+                                show_hidden,
+                                &backend_guidance,
+                                sender,
+                                DIRECTORY_HEAD_LIMIT,
+                                DIRECTORY_BATCH_LIMIT,
+                            )
+                            .await
+                    });
+                    let mut head_sent = false;
+                    while let Some(entries) = receiver.recv().await {
+                        let message = if head_sent {
+                            Message::Pane(
+                                pane_idx,
+                                PaneMessage::DirectoryBatchLoaded {
+                                    target: target.clone(),
+                                    request: request.clone(),
+                                    entries,
+                                    done: false,
+                                },
+                            )
+                        } else {
+                            head_sent = true;
+                            Message::Pane(
+                                pane_idx,
+                                PaneMessage::DirectoryHeadLoaded {
+                                    target: target.clone(),
+                                    request: request.clone(),
+                                    entries,
+                                },
+                            )
+                        };
+                        if output.send(message).await.is_err() {
+                            listing.abort();
+                            return;
+                        }
+                    }
+
+                    let result = listing.await.unwrap_or_else(|error| Err(error.to_string()));
+                    match result {
+                        Ok(()) => {
+                            if !head_sent
+                                && output
+                                    .send(Message::Pane(
+                                        pane_idx,
+                                        PaneMessage::DirectoryHeadLoaded {
+                                            target: target.clone(),
+                                            request: request.clone(),
+                                            entries: Vec::new(),
+                                        },
+                                    ))
+                                    .await
+                                    .is_err()
+                            {
+                                return;
+                            }
+                            let _ = output
+                                .send(Message::Pane(
+                                    pane_idx,
+                                    PaneMessage::DirectoryBatchLoaded {
+                                        target,
+                                        request,
+                                        entries: Vec::new(),
+                                        done: true,
+                                    },
+                                ))
+                                .await;
+                        }
+                        Err(error) => {
+                            let _ = output
+                                .send(Message::Pane(
+                                    pane_idx,
+                                    PaneMessage::DirectoryLoadFailed {
+                                        target,
+                                        request,
+                                        error,
+                                        preserve_entries: head_sent,
+                                    },
+                                ))
+                                .await;
+                        }
+                    }
+                    return;
+                }
+
+                if pane_idx != 0 {
                     let result = if recent_complete_snapshot {
                         Ok(cached_entries)
                     } else {
@@ -762,27 +870,8 @@ fn load_pane_directory(
                         )
                         .await
                     };
-                    if let Ok(entries) = &result {
-                        if pane_idx == 0
-                            && !recent_complete_snapshot
-                            && !entries.is_empty()
-                            && output
-                                .send(Message::Pane(
-                                    pane_idx,
-                                    PaneMessage::DirectoryHeadLoaded {
-                                        target: target.clone(),
-                                        entries: entries[..entries.len().min(DIRECTORY_HEAD_LIMIT)]
-                                            .to_vec(),
-                                    },
-                                ))
-                                .await
-                                .is_err()
-                        {
-                            return;
-                        }
-                    }
                     let _ = output
-                        .send(directory_result_message(pane_idx, target, result))
+                        .send(directory_result_message(pane_idx, target, request, result))
                         .await;
                     return;
                 }
@@ -792,13 +881,15 @@ fn load_pane_directory(
                     Ok(rd) => rd,
                     Err(error) => {
                         let _ = output
-                            .send(
-                                DirectoryMessage::LoadFailed {
+                            .send(Message::Pane(
+                                pane_idx,
+                                PaneMessage::DirectoryLoadFailed {
                                     target: target.clone(),
+                                    request: request.clone(),
                                     error: format!("{}: {}", local_path.display(), error),
-                                }
-                                .into(),
-                            )
+                                    preserve_entries: false,
+                                },
+                            ))
                             .await;
                         return;
                     }
@@ -815,13 +906,15 @@ fn load_pane_directory(
                         Ok(entry) => entry,
                         Err(error) => {
                             let _ = output
-                                .send(
-                                    DirectoryMessage::LoadFailed {
+                                .send(Message::Pane(
+                                    pane_idx,
+                                    PaneMessage::DirectoryLoadFailed {
                                         target: target.clone(),
+                                        request: request.clone(),
                                         error: error.to_string(),
-                                    }
-                                    .into(),
-                                )
+                                        preserve_entries: head_sent,
+                                    },
+                                ))
                                 .await;
                             return;
                         }
@@ -861,6 +954,7 @@ fn load_pane_directory(
                                 0,
                                 PaneMessage::DirectoryBatchLoaded {
                                     target: target.clone(),
+                                    request: request.clone(),
                                     entries,
                                     done: false,
                                 },
@@ -871,6 +965,7 @@ fn load_pane_directory(
                                 0,
                                 PaneMessage::DirectoryHeadLoaded {
                                     target: target.clone(),
+                                    request: request.clone(),
                                     entries,
                                 },
                             )
@@ -900,6 +995,7 @@ fn load_pane_directory(
                             0,
                             PaneMessage::DirectoryBatchLoaded {
                                 target: target.clone(),
+                                request: request.clone(),
                                 entries,
                                 done: false,
                             },
@@ -909,6 +1005,7 @@ fn load_pane_directory(
                             0,
                             PaneMessage::DirectoryHeadLoaded {
                                 target: target.clone(),
+                                request: request.clone(),
                                 entries,
                             },
                         )
@@ -923,6 +1020,7 @@ fn load_pane_directory(
                         0,
                         PaneMessage::DirectoryBatchLoaded {
                             target,
+                            request,
                             entries: Vec::new(),
                             done: true,
                         },
@@ -937,13 +1035,33 @@ fn load_pane_directory(
 fn directory_result_message(
     pane_idx: usize,
     target: DirectoryTarget,
+    request: Arc<()>,
     result: Result<Vec<ListEntry>, String>,
 ) -> Message {
     match result {
-        Ok(entries) if pane_idx == 0 => DirectoryMessage::Polled { target, entries }.into(),
-        Ok(entries) => Message::Pane(pane_idx, PaneMessage::DirectoryLoaded { target, entries }),
-        Err(error) if pane_idx == 0 => DirectoryMessage::LoadFailed { target, error }.into(),
-        Err(error) => Message::Pane(pane_idx, PaneMessage::DirectoryLoadFailed { target, error }),
+        Ok(entries) if pane_idx == 0 => DirectoryMessage::Polled {
+            target,
+            request: Some(request),
+            entries,
+        }
+        .into(),
+        Ok(entries) => Message::Pane(
+            pane_idx,
+            PaneMessage::DirectoryLoaded {
+                target,
+                request,
+                entries,
+            },
+        ),
+        Err(error) => Message::Pane(
+            pane_idx,
+            PaneMessage::DirectoryLoadFailed {
+                target,
+                request,
+                error,
+                preserve_entries: false,
+            },
+        ),
     }
 }
 
@@ -951,14 +1069,16 @@ pub(crate) fn refresh_directory_task(state: &mut AppState, pane_idx: usize) -> T
     let target = state.pane(pane_idx).directory_target();
     // A failed virtual path has no exact object yet. Retry resolution (including the
     // ambiguity check) instead of sending its display path to the native loader.
-    if let DirectoryTarget::Path(path) = &target {
-        if app_runtime().is_virtual_display_path(path) {
-            return load_current_directory(state, pane_idx);
-        }
+    if matches!(&target, DirectoryTarget::Object(_))
+        || matches!(&target, DirectoryTarget::Path(path) if app_runtime().is_virtual_display_path(path))
+    {
+        return load_current_directory(state, pane_idx);
     }
+    let request = Arc::new(());
+    state.pane_mut(pane_idx).directory_load_request = Some(request.clone());
     Task::perform(
         read_directory_task(target.clone(), state.show_hidden_files),
-        move |result| directory_result_message(pane_idx, target, result),
+        move |result| directory_result_message(pane_idx, target, request, result),
     )
 }
 

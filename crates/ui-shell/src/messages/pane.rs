@@ -24,16 +24,19 @@ pub enum PaneMessage {
     },
     DirectoryLoaded {
         target: DirectoryTarget,
+        request: Arc<()>,
         entries: Vec<ListEntry>,
     },
     /// First batch of a progressive load.
     DirectoryHeadLoaded {
         target: DirectoryTarget,
+        request: Arc<()>,
         entries: Vec<ListEntry>,
     },
     /// Following batches of a progressive load.
     DirectoryBatchLoaded {
         target: DirectoryTarget,
+        request: Arc<()>,
         entries: Vec<ListEntry>,
         done: bool,
     },
@@ -41,7 +44,9 @@ pub enum PaneMessage {
     MetadataHydrated(Vec<EntryMetadataUpdate>),
     DirectoryLoadFailed {
         target: DirectoryTarget,
+        request: Arc<()>,
         error: String,
+        preserve_entries: bool,
     },
     SelectItem(EntryIndex),
     ToggleSelection(EntryIndex),
