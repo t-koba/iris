@@ -68,14 +68,6 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: python3 scripts/test-workflow-triggers.py
 
-      - name: FFmpeg source probe offline regression
-        if: matrix.os == 'ubuntu-latest'
-        run: python3 scripts/test-ffmpeg-source-probe.py
-
-      - name: macOS FFmpeg compatibility gate offline regression
-        if: matrix.os == 'ubuntu-latest'
-        run: python3 scripts/test-macos-ffmpeg-compatibility.py
-
       - name: PDFium 8193 provenance probe offline regression
         if: matrix.os == 'ubuntu-latest'
         run: python3 scripts/test-pdfium-8193-provenance-probe.py
@@ -125,9 +117,6 @@ jobs:
       - name: Windows FFmpeg validation config contract
         if: matrix.os == 'ubuntu-latest'
         run: python3 scripts/test-windows-ffmpeg-validation-config.py
-      - name: Windows FFmpeg candidate compatibility contract
-        if: matrix.os == 'ubuntu-latest'
-        run: python3 scripts/test-windows-ffmpeg-compatibility.py
       - name: Windows FFmpeg validation workflow contract
         if: matrix.os == 'ubuntu-latest'
         run: python3 scripts/test-windows-ffmpeg-validation-workflow.py
@@ -191,7 +180,7 @@ jobs:
         if: matrix.os == 'macos-latest'
         run: brew install pkg-config gnupg nasm cmake
 
-      - name: Prepare pinned FFmpeg 8.1.3 for macOS workspace checks
+      - name: Prepare pinned FFmpeg 8.1.4 for macOS workspace checks
         if: matrix.os == 'macos-latest'
         shell: bash
         run: |
@@ -531,115 +520,6 @@ jobs:
       - name: Remove pinned macOS FFmpeg workspace runtime
         if: always() && matrix.os == 'macos-latest'
         run: rm -rf "$RUNNER_TEMP/iris-macos-ffmpeg-ci"
-
-  ffmpeg-source-probe:
-    if: >-
-      github.event_name == 'workflow_dispatch' &&
-      github.ref == 'refs/heads/mizu' &&
-      inputs.native_validation
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-
-      # Keep the marker only in the one-shot probe snapshot; remove it afterward.
-      - name: Verify opted-in FFmpeg source candidate
-        if: hashFiles('ffmpeg-source-probe.request') != ''
-        run: python3 scripts/ffmpeg-source-probe.py --request ffmpeg-source-probe.request
-
-  linux-ffmpeg-compatibility:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Check exact FFmpeg candidate opt-in
-        id: request
-        shell: bash
-        run: |
-          enabled=$(python3 scripts/linux-ffmpeg-compatibility.py)
-          echo "enabled=$enabled" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        if: steps.request.outputs.enabled == 'true'
-        with:
-          toolchain: 1.99.0
-      - name: Install build tools (not system FFmpeg)
-        if: steps.request.outputs.enabled == 'true'
-        run: |
-          sudo rm -f /etc/apt/sources.list.d/microsoft*
-          sudo apt-get update
-          sudo apt-get install -y build-essential clang nasm pkg-config patchelf curl gnupg zlib1g-dev libbz2-dev liblzma-dev
-      - name: Verify both runtimes and smoke Iris video previews
-        id: compare
-        if: steps.request.outputs.enabled == 'true'
-        env:
-          IRIS_FFMPEG_JOBS: ${{ vars.IRIS_FFMPEG_JOBS || 2 }}
-          IRIS_FFMPEG_FETCH_SECONDS: ${{ vars.IRIS_FFMPEG_FETCH_SECONDS || 300 }}
-          IRIS_FFMPEG_FETCH_RETRIES: ${{ vars.IRIS_FFMPEG_FETCH_RETRIES || 1 }}
-          IRIS_FFMPEG_FETCH_RETRY_DELAY_SECONDS: ${{ vars.IRIS_FFMPEG_FETCH_RETRY_DELAY_SECONDS || 2 }}
-        run: python3 scripts/linux-ffmpeg-compatibility.py --report "$RUNNER_TEMP/linux-ffmpeg-compatibility.json"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: ${{ !cancelled() && steps.request.outputs.enabled == 'true' && steps.compare.outcome != 'skipped' }}
-        with:
-          name: linux-ffmpeg-compatibility
-          path: ${{ runner.temp }}/linux-ffmpeg-compatibility.json
-          if-no-files-found: error
-          retention-days: 7
-
-  macos-ffmpeg-compatibility:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu'
-    runs-on: macos-latest
-    timeout-minutes: 90
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Check exact FFmpeg candidate opt-in and checkout
-        id: request
-        shell: bash
-        run: |
-          enabled=$(python3 scripts/macos-ffmpeg-compatibility.py)
-          echo "enabled=$enabled" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        if: steps.request.outputs.enabled == 'true'
-        with:
-          python-version: '3.13'
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        if: steps.request.outputs.enabled == 'true'
-        with:
-          toolchain: 1.99.0
-      - name: Install native build tools (no Homebrew FFmpeg)
-        if: steps.request.outputs.enabled == 'true'
-        run: brew install pkg-config gnupg nasm cmake
-      - name: Compare pinned FFmpeg runtimes with Iris video previews
-        id: compare
-        if: steps.request.outputs.enabled == 'true'
-        env:
-          IRIS_FFMPEG_JOBS: ${{ vars.IRIS_FFMPEG_JOBS || 2 }}
-          IRIS_FFMPEG_FETCH_SECONDS: ${{ vars.IRIS_FFMPEG_FETCH_SECONDS || 300 }}
-          IRIS_FFMPEG_FETCH_RETRIES: ${{ vars.IRIS_FFMPEG_FETCH_RETRIES || 1 }}
-          IRIS_FFMPEG_FETCH_RETRY_DELAY_SECONDS: ${{ vars.IRIS_FFMPEG_FETCH_RETRY_DELAY_SECONDS || 2 }}
-        run: python3 scripts/macos-ffmpeg-compatibility.py --report "$RUNNER_TEMP/macos-ffmpeg-compatibility.json"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: ${{ !cancelled() && steps.request.outputs.enabled == 'true' && (steps.compare.outcome == 'success' || steps.compare.outcome == 'failure') }}
-        with:
-          name: macos-ffmpeg-compatibility
-          path: ${{ runner.temp }}/macos-ffmpeg-compatibility.json
-          if-no-files-found: error
-          retention-days: 7
 
   pdfium-8193-provenance-probe:
     if: >-
@@ -993,68 +873,6 @@ jobs:
     with:
       validate_pdfium_candidate: ${{ inputs.validate_pdfium_candidate }}
 
-  # Keep candidate builds out of the reusable production/release workflow.
-  windows-ffmpeg-compatibility:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu'
-    runs-on: windows-2022
-    timeout-minutes: 150
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Check exact FFmpeg candidate opt-in
-        id: request
-        shell: pwsh
-        run: |
-          $enabled = python3 scripts/windows-ffmpeg-compatibility.py
-          if ($LASTEXITCODE -ne 0) { throw 'Invalid FFmpeg compatibility request' }
-          "enabled=$enabled" >> $env:GITHUB_OUTPUT
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        if: steps.request.outputs.enabled == 'true'
-        with:
-          repository: microsoft/vcpkg
-          ref: b8dfe957ec8b5c0ef5c4b31eea594b8486af744f
-          path: .vcpkg-ffmpeg-compatibility
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Bootstrap pinned vcpkg
-        if: steps.request.outputs.enabled == 'true'
-        shell: pwsh
-        run: ./scripts/bootstrap-pinned-vcpkg.ps1 -Root .vcpkg-ffmpeg-compatibility -Retries 1 -RetryDelaySeconds 2
-      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
-        if: steps.request.outputs.enabled == 'true'
-        with:
-          arch: x64
-      - uses: ./.github/actions/restore-runner-ninja
-        if: steps.request.outputs.enabled == 'true'
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        if: steps.request.outputs.enabled == 'true'
-        with:
-          toolchain: 1.99.0
-      - name: Compare verified FFmpeg runtimes with Iris video smoke
-        id: compare
-        if: steps.request.outputs.enabled == 'true'
-        shell: pwsh
-        run: python3 scripts/windows-ffmpeg-compatibility.py --report "$env:RUNNER_TEMP/windows-ffmpeg-compatibility.json"
-      - name: Remove compatibility vcpkg checkout
-        if: ${{ always() && steps.request.outputs.enabled == 'true' }}
-        shell: pwsh
-        run: |
-          if (Test-Path -LiteralPath .vcpkg-ffmpeg-compatibility) {
-            Remove-Item -LiteralPath .vcpkg-ffmpeg-compatibility -Recurse -Force
-          }
-      - name: Retain only bounded FFmpeg compatibility evidence
-        if: ${{ !cancelled() && steps.request.outputs.enabled == 'true' && (steps.compare.outcome == 'success' || steps.compare.outcome == 'failure') }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: windows-ffmpeg-compatibility
-          path: ${{ runner.temp }}/windows-ffmpeg-compatibility.json
-          if-no-files-found: error
-          retention-days: 3
-
   windows-media-foundation-probe:
     if: github.event_name == 'workflow_dispatch' && inputs.native_validation
     permissions:
@@ -1304,15 +1122,15 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $pin = python3 scripts/windows-ffmpeg-source.py plan | ConvertFrom-Json
-          if ($pin.version -ne "8.1.3") { throw "unapproved FFmpeg version" }
+          if ($pin.version -ne "8.1.4") { throw "unapproved FFmpeg version" }
           $dest = $env:IRIS_VALIDATION_SOURCE
           New-Item -ItemType Directory -Force -Path $dest | Out-Null
           $gpgDir = "build/validation/gpg"
           New-Item -ItemType Directory -Force -Path $gpgDir | Out-Null
-          $archive = Join-Path $env:RUNNER_TEMP "ffmpeg-8.1.3.tar.xz"
-          $asc = Join-Path $env:RUNNER_TEMP "ffmpeg-8.1.3.tar.xz.asc"
-          $gpgArchive = "$gpgDir/ffmpeg-8.1.3.tar.xz"
-          $gpgAsc = "$gpgDir/ffmpeg-8.1.3.tar.xz.asc"
+          $archive = Join-Path $env:RUNNER_TEMP "ffmpeg-8.1.4.tar.xz"
+          $asc = Join-Path $env:RUNNER_TEMP "ffmpeg-8.1.4.tar.xz.asc"
+          $gpgArchive = "$gpgDir/ffmpeg-8.1.4.tar.xz"
+          $gpgAsc = "$gpgDir/ffmpeg-8.1.4.tar.xz.asc"
           $key = "$gpgDir/ffmpeg-key.asc"
           $gpgHome = "$gpgDir/home"
           New-Item -ItemType Directory -Force -Path $gpgHome | Out-Null
@@ -1332,7 +1150,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $sourceDir = Join-Path $env:IRIS_VALIDATION_SOURCE "ffmpeg-8.1.3"
+          $sourceDir = Join-Path $env:IRIS_VALIDATION_SOURCE "ffmpeg-8.1.4"
           if (!(Test-Path -LiteralPath (Join-Path $sourceDir "configure") -PathType Leaf)) { throw "staged FFmpeg source missing configure; layout drifted" }
           if (!(Test-Path -LiteralPath (Join-Path $sourceDir "RELEASE") -PathType Leaf)) { throw "staged FFmpeg source missing RELEASE; layout drifted" }
           $overlay = $env:IRIS_VALIDATION_OVERLAY

@@ -36,9 +36,9 @@ def load(name, relative):
 source = load("wfs_bundle", "scripts/windows-ffmpeg-source.py")
 overlay = load("wfo_bundle", "scripts/windows-ffmpeg-overlay.py")
 
-SOURCE_VERSION = "8.1.3"
+SOURCE_VERSION = "8.1.4"
 OUTPUTS = (
-    "ffmpeg-8.1.3.tar.xz",
+    "ffmpeg-8.1.4.tar.xz",
     "ffmpeg-legal-notices.tar.gz",
     "ffmpeg-build-materials.tar.gz",
     "pdfium-notices.tar.gz",
@@ -47,7 +47,7 @@ OUTPUTS = (
 ARCHIVES = OUTPUTS[1:4]
 REPORT_NAME = OUTPUTS[4]
 SAFE_REL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9][A-Za-z0-9_.-]*)*\Z")
-SOURCE_TOKEN = "$IRIS_VALIDATION_SOURCE/ffmpeg-8.1.3"
+SOURCE_TOKEN = "$IRIS_VALIDATION_SOURCE/ffmpeg-8.1.4"
 LEGAL_FILES = ("COPYING.LGPLv2.1", "COPYING.GPLv2", "COPYRIGHT", "CREDITS", "LICENSE")
 REQUIRED_LEGAL_FILES = ("COPYING.LGPLv2.1", "COPYING.GPLv2")
 COPYRIGHT_FILES = ("COPYRIGHT", "CREDITS", "LICENSE")
@@ -103,7 +103,7 @@ VCPKG_FILES = (
      "packaging/windows/validation/triplets/x64-windows-iris-dynamic.cmake"),
 )
 SIGNATURE_FILES = (
-    ("signature/ffmpeg-8.1.3.tar.xz.asc", "ffmpeg-8.1.3.tar.xz.asc"),
+    ("signature/ffmpeg-8.1.4.tar.xz.asc", "ffmpeg-8.1.4.tar.xz.asc"),
     ("signature/ffmpeg-key.asc", "ffmpeg-key.asc"),
     ("signature/gpg-status.txt", "status.txt"),
 )
@@ -267,7 +267,7 @@ def ffmpeg_members(args, inputs, notice):
             "source acquisition does not bind the signature-verified archive")
     members = {}
     for name in LEGAL_FILES:
-        member = "ffmpeg-8.1.3/" + name
+        member = "ffmpeg-8.1.4/" + name
         if member not in acquisition.get("files", {}) or (
                 name not in REQUIRED_LEGAL_FILES and not (tree / name).is_file()):
             require(name not in REQUIRED_LEGAL_FILES,
@@ -328,7 +328,7 @@ def overlay_members(args, inputs, acquisition, section):
         members["overlay/ffmpeg/" + name] = redact(
             data.decode("utf-8"), Path(args.source_tree), "overlay " + name)
     # The pinned vcpkg baseline stores its patches at the port root, next to
-    # portfile.cmake. They are retained as evidence, never applied to 8.1.3.
+    # portfile.cmake. They are retained as evidence, never applied to 8.1.4.
     patches = set(overlay.baseline_patches())
     names = sorted(name for name in top if name in patches)
     require(0 < len(names) <= MAX_PATCHES, "overlay patch count out of bounds")

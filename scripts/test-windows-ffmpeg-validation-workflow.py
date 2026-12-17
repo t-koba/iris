@@ -247,7 +247,7 @@ class FailClosedContracts(unittest.TestCase):
             self.mod.validate(mutated)
 
     def test_rejects_unsigned_source_marker(self):
-        mutated = self.text.replace('if ($pin.version -ne "8.1.3")', 'if ($pin.version -ne "9.1.0")', 1)
+        mutated = self.text.replace('if ($pin.version -ne "8.1.4")', 'if ($pin.version -ne "9.1.0")', 1)
         with self.assertRaises(ValueError):
             self.mod.validate(mutated)
 
@@ -345,7 +345,7 @@ class FailClosedContracts(unittest.TestCase):
 
     def test_rejects_wrong_source_path_layout(self):
         mutated = self.text.replace(
-            'Join-Path $env:IRIS_VALIDATION_SOURCE "ffmpeg-8.1.3"',
+            'Join-Path $env:IRIS_VALIDATION_SOURCE "ffmpeg-8.1.4"',
             "$env:IRIS_VALIDATION_SOURCE")
         with self.assertRaises(ValueError):
             self.mod.validate(mutated)

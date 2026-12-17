@@ -69,7 +69,7 @@ FFMPEG_MODULE_STEMS = ("avcodec-", "avdevice-", "avfilter-", "avformat-",
 # stem its packed major version names. The helper records the raw
 # ffmpeg-next packed lib versions (AV_VERSION_INT: major in the high 16 bits),
 # so the script derives the major with packed >> 16 (for example packed
-# 4070503 is 62.28.103 and names avcodec-62.dll). The record stays raw truth;
+# 4070504 is 62.28.104 and names avcodec-62.dll). The record stays raw truth;
 # the script extracts the major for the filename check.
 FFMPEG_VERSIONED_LIBRARIES = (("codec_version", "avcodec-"), ("format_version", "avformat-"),
                               ("util_version", "avutil-"))
@@ -747,7 +747,7 @@ def expected_ffmpeg_closure(expected, ffmpeg_runtime):
     (avcodec/avformat/avutil): each reports its raw ffmpeg-next packed lib
     version (AV_VERSION_INT, major in the high 16 bits), which must resolve
     to the versioned inventory entry its loaded major version names (for
-    example packed codec_version 4070503 is 62.28.103 and names
+    example packed codec_version 4070504 is 62.28.104 and names
     avcodec-62.dll). Inventory membership alone never requires a report: a
     subset report missing a required library — such as a lone avcodec module
     without the attested avformat — is a missing required module, never a

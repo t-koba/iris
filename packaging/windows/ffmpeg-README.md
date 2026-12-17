@@ -13,9 +13,9 @@ references the shared FFmpeg source pin in `packaging/linux/ffmpeg.json`;
 `packaging/windows/validation/` carries the manifest and triplet. Together they record the
 build inputs:
 
-- FFmpeg 8.1.3 from https://ffmpeg.org/releases/ffmpeg-8.1.3.tar.xz, SHA-256
-  `7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3`. Its
-  detached signature is https://ffmpeg.org/releases/ffmpeg-8.1.3.tar.xz.asc and
+- FFmpeg 8.1.4 from https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz, SHA-256
+  `8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac`. Its
+  detached signature is https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz.asc and
   its signing key is https://ffmpeg.org/ffmpeg-devel.asc; the required signing
   fingerprint is `FCF986EA15E6E293A5644F10B4322F04D67658D8`.
 - vcpkg baseline `b8dfe957ec8b5c0ef5c4b31eea594b8486af744f` (manifest
@@ -23,7 +23,7 @@ build inputs:
   `packaging/windows/validation/vcpkg-configuration.json`) and dynamic triplet
   `x64-windows-iris-dynamic`
   (`packaging/windows/validation/triplets/x64-windows-iris-dynamic.cmake`).
-  That baseline's ffmpeg port builds 9.0.2, so the verified 8.1.3 tarball
+  That baseline's ffmpeg port builds 9.0.2, so the verified 8.1.4 tarball
   overrides the port source. Locked bindings are ffmpeg-next 9.0.0 and
   ffmpeg-sys-next 9.0.1, whose ffmpeg_8_1 ABI matches this build.
 - PDFium release `chromium/8138` (159.0.8138.0),
@@ -39,9 +39,9 @@ build inputs:
 
 ## FFmpeg security scope
 
-The upstream security page (https://ffmpeg.org/security.html) lists fixes for CVE-2026-8461 and CVE-2026-30999 in 8.1.2; the selected build pin is the later n8.1.3 release.
+The upstream security page (https://ffmpeg.org/security.html) lists fixes for CVE-2026-8461 and CVE-2026-30999 in 8.1.2; the selected build pin is the later n8.1.4 release.
 
-The shared production source pin is n8.1.3 (libavcodec 62.28.103). Its upstream n8.1.3
+The shared production source pin is n8.1.4 (libavcodec 62.28.104). Its upstream n8.1.3
 Changelog (https://github.com/FFmpeg/FFmpeg/blob/n8.1.3/Changelog) records the 8.1-branch
 backports for CVE-2026-70628 (DVB subtitle parser signed overflow), CVE-2026-70629 (RSCC
 uninitialized data), CVE-2026-70630 (Screenpresso short deflate output), CVE-2026-70631
@@ -54,11 +54,10 @@ swscale conversion to RGB24 in crates/thumb-preview/src/video.rs.
 
 This is a source-level applicability mapping; the changelog does not establish that every
 entry is security-related, a CVE, a severity, an affected input, or exploitability in a
-shipped binary. These additional 8.1.4 changes are not part of the selected 8.1.3 source.
-The current release decision retains n8.1.3 and accepts the unresolved residual risk for
-this release; promotion is deferred to a separate review. Untrusted media remains untrusted;
-malformed media must not be assumed safe. This is not proof of shipped-artifact equivalence
-or a broader security review.
+shipped binary. The selected production source includes the n8.1.4 changes following
+source-authenticity, native-build, ABI/dependency-closure and preview checks on Linux, macOS
+and Windows. Untrusted media remains untrusted; malformed media must not be assumed safe.
+This is not proof of shipped-artifact equivalence or a broader security review.
 
 ## Notices and corresponding source
 
@@ -70,7 +69,7 @@ runner inputs, hashed in `ffmpeg-source-bundle.json`, and inventoried together
 with the binaries in `product-inventory.json`; the same list feeds the ZIP,
 the installer source file and the reviewed native evidence.
 
-- `ffmpeg-8.1.3.tar.xz`: the byte-exact, signature-verified upstream source
+- `ffmpeg-8.1.4.tar.xz`: the byte-exact, signature-verified upstream source
   archive, including its configure script, build system and complete source.
 - `ffmpeg-legal-notices.tar.gz`: upstream `COPYING.LGPLv2.1`, `COPYING.GPLv2`,
   `COPYRIGHT`/`CREDITS`, this notice and a `REPLACEMENT.md` excerpt of the
@@ -97,7 +96,7 @@ the installer source file and the reviewed native evidence.
   tree, MIT); the legal archive retains their upstream notices as
   `cmake-copyright.txt` and `vcpkg-license.txt`.
   The portfile's runner-local source path is replaced by
-  `$IRIS_VALIDATION_SOURCE/ffmpeg-8.1.3`; the original hash stays in the
+  `$IRIS_VALIDATION_SOURCE/ffmpeg-8.1.4`; the original hash stays in the
   bundle report so the derivation remains checkable without publishing a
   runner path.
 - `pdfium-notices.tar.gz`: the attested bundle's `LICENSE`, `VERSION`,

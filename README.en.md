@@ -109,11 +109,11 @@ development libraries and `pkg-config`.
 - macOS: `brew install ffmpeg pkg-config`
 - Ubuntu: `sudo apt-get install pkg-config clang libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev libavdevice-dev libswscale-dev libswresample-dev`
 
-The report-only macOS FFmpeg candidate build is separate from the normal build. It temporarily
+The report-only macOS FFmpeg runtime validation is separate from the normal build. It temporarily
 builds static liblzma from the pinned XZ Utils 5.8.4 source, signature, and 0BSD license document;
 it does not substitute Homebrew/SDK liblzma, retains only size-limited JSON, and removes the source,
 key, library, app, and Cargo work area when finished. This does not approve a license or change the
-release path. See [candidate build inputs and evidence scope](packaging/macos/ffmpeg-README.md).
+release path. See [runtime validation inputs and evidence scope](packaging/macos/ffmpeg-README.md).
 
 Outside macOS, PDF previews need the PDFium shared library at runtime. Iris searches in this order:
 next to the executable, the installation's `lib/iris` directory (for example `/usr/lib/iris`), the

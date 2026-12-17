@@ -190,10 +190,10 @@ class CompositionContracts(unittest.TestCase):
     def test_build_composes_all_pins(self):
         e = mod.build()
         self.assertEqual(e["vcpkg_baseline"], mod.BASELINE)
-        self.assertEqual(e["source_version"], "8.1.3")
+        self.assertEqual(e["source_version"], "8.1.4")
         self.assertEqual(e["source_sha256"],
-                         "7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3")
-        self.assertEqual(e["avcodec_version"], [62, 28, 103])
+                         "8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac")
+        self.assertEqual(e["avcodec_version"], [62, 28, 104])
         self.assertEqual(e["pdfium_release"], "chromium/8138")
         self.assertEqual(e["lgpl_features"],
                          ["avcodec", "avformat", "avfilter", "avdevice", "swresample", "swscale"])

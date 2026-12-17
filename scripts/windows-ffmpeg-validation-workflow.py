@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/windows-ffmpeg-validation.yml"
 
 BASELINE = "b8dfe957ec8b5c0ef5c4b31eea594b8486af744f"
-SOURCE_VERSION = "8.1.3"
+SOURCE_VERSION = "8.1.4"
 PDFIUM_RELEASE = "chromium/8138"
 
 OFFLINE_GATES = (
@@ -254,7 +254,7 @@ PRODUCT_NOTICE_MARKERS = (
 # flat files; every name must survive into the ZIP, installer list and native
 # evidence through the one product inventory.
 SOURCE_BUNDLE_OUTPUTS = (
-    "ffmpeg-8.1.3.tar.xz",
+    "ffmpeg-8.1.4.tar.xz",
     "ffmpeg-legal-notices.tar.gz",
     "ffmpeg-build-materials.tar.gz",
     "pdfium-notices.tar.gz",
@@ -263,9 +263,9 @@ SOURCE_BUNDLE_OUTPUTS = (
 SOURCE_BUNDLE_MARKERS = (
     "$sourceBundle = @(",
 ) + SOURCE_BUNDLE_OUTPUTS + (
-    '$sourceArchive = Join-Path $env:RUNNER_TEMP "ffmpeg-8.1.3.tar.xz"',
+    '$sourceArchive = Join-Path $env:RUNNER_TEMP "ffmpeg-8.1.4.tar.xz"',
     '$pdfiumAsset = Join-Path $env:RUNNER_TEMP "pdfium-win-x64.tgz"',
-    '$verifiedSource = Join-Path $env:IRIS_VALIDATION_SOURCE "ffmpeg-8.1.3"',
+    '$verifiedSource = Join-Path $env:IRIS_VALIDATION_SOURCE "ffmpeg-8.1.4"',
     '$bundleReport = Join-Path $env:IRIS_VALIDATION_EVIDENCE "ffmpeg-source-bundle.json"',
     "python3 scripts/windows-release-source-bundle.py build",
     "--source-archive $sourceArchive",
@@ -282,7 +282,7 @@ SOURCE_BUNDLE_MARKERS = (
     'throw "source/notice bundle missing from stage: $name"',
     'throw "source/notice bundle empty: $name"',
     "$productNames += $sourceBundle",
-    'foreach ($name in @("ffmpeg-8.1.3.tar.xz", "ffmpeg-legal-notices.tar.gz", "ffmpeg-build-materials.tar.gz", "pdfium-notices.tar.gz", "ffmpeg-source-bundle.json")) {',
+    'foreach ($name in @("ffmpeg-8.1.4.tar.xz", "ffmpeg-legal-notices.tar.gz", "ffmpeg-build-materials.tar.gz", "pdfium-notices.tar.gz", "ffmpeg-source-bundle.json")) {',
     'throw "source/notice bundle missing from product inventory: $name"',
     'source_bundle = report(ev / "ffmpeg-source-bundle.json", json.loads)',
     "source_bundle=source_bundle,",
@@ -360,7 +360,7 @@ REQUIRED_MARKERS = (
     BASELINE,
     "scripts/windows-ffmpeg-source.py stage",
     "scripts/windows-ffmpeg-overlay.py derive",
-    'Join-Path $env:IRIS_VALIDATION_SOURCE "ffmpeg-8.1.3"',
+    'Join-Path $env:IRIS_VALIDATION_SOURCE "ffmpeg-8.1.4"',
     'Join-Path $overlay "ffmpeg"',
     "VCPKG_OVERLAY_TRIPLETS",
     'Join-Path $env:VCPKG_INSTALLED_DIR "x64-windows-iris-dynamic/bin"',

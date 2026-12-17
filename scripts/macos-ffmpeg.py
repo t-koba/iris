@@ -304,8 +304,7 @@ def libraries(prefix):
     return result
 
 
-def runtime(paths, *, candidate=False):
-    policy = common.candidate_policy() if candidate else POLICY
+def runtime(paths):
     records = []
     for name, path in paths.items():
         library = ctypes.CDLL(str(path))
@@ -320,7 +319,7 @@ def runtime(paths, *, candidate=False):
         value = values['version']
         values['version'] = [value >> 16, (value >> 8) & 255, value & 255]
         if name == 'avcodec':
-            require(values['version'] == policy['avcodec_version'], 'unexpected avcodec ABI')
+            require(values['version'] == POLICY['avcodec_version'], 'unexpected avcodec ABI')
         records.append(dict(library=path.name, sha256=digest(path), **values))
     return records
 
@@ -328,13 +327,13 @@ def runtime(paths, *, candidate=False):
 RUNTIME_RECORD_FIELDS = {'library', 'sha256', 'configuration', 'license', 'version'}
 
 
-def runtime_identity(prefix, *, candidate=False):
+def runtime_identity(prefix):
     """Query the pinned prefix in a fresh process; never load its dylibs here.
 
     Identical install names from fresh and staged dylibs cannot coexist in one
     Python process, so only the subprocess loads this prefix's runtime.
     """
-    command = [sys.executable, str(Path(__file__).resolve()), 'runtime-identity', str(prefix), *(['--candidate'] if candidate else [])]
+    command = [sys.executable, str(Path(__file__).resolve()), 'runtime-identity', str(prefix)]
     try:
         output = subprocess.run(command, check=True, capture_output=True, text=True).stdout
     except subprocess.CalledProcessError as error:
@@ -356,8 +355,7 @@ def runtime_identity(prefix, *, candidate=False):
                 and all(isinstance(v, int) and not isinstance(v, bool) and v >= 0
                         for v in record['version']), 'malformed runtime identity')
         if name == 'avcodec':
-            policy = common.candidate_policy() if candidate else POLICY
-            require(record['version'] == policy['avcodec_version'], 'unexpected avcodec ABI')
+            require(record['version'] == POLICY['avcodec_version'], 'unexpected avcodec ABI')
         names.append(name)
     require(sorted(names) == sorted(POLICY['libraries']), 'malformed runtime identity')
     return records
@@ -493,15 +491,9 @@ def candidate_env(sdk, compiler):
                 LDFLAGS=f'-isysroot {shlex.quote(str(sdk))}', PKG_CONFIG_PATH='', PKG_CONFIG_LIBDIR='')
 
 
-def manifest_policy(policy, candidate):
-    if not candidate:
-        return MACOS_POLICY
-    return dict(MACOS_POLICY, source={k: policy[k] for k in MACOS_POLICY['source'] if k in policy})
-
-
-def build(prefix, sdk, *, candidate=False):
-    policy = common.candidate_policy() if candidate else POLICY
-    require(not prefix.exists(), 'candidate prefix must be fresh (no native cache reuse)')
+def build(prefix, sdk):
+    policy = POLICY
+    require(not prefix.exists(), 'pinned prefix must be fresh (no native cache reuse)')
     work = prefix.parent
     env = candidate_env(sdk, run('xcrun', '-f', 'clang'))
     (work / 'tmp').mkdir(exist_ok=True)
@@ -559,36 +551,36 @@ def build(prefix, sdk, *, candidate=False):
         closure(path, paths.values(), sdk)
     arch = run('uname', '-m')
     record = collect_links(source, paths, lzma / 'lib/liblzma.a', docs, arch)
-    manifest = dict(policy=manifest_policy(policy, candidate), signature_verified=True, enabled_codecs=codecs,
+    manifest = dict(policy=MACOS_POLICY, signature_verified=True, enabled_codecs=codecs,
                     liblzma=record, libraries={name: row['sha256'] for name, row in record['links'].items()},
                     documents={p.name: digest(p) for p in docs.iterdir()},
                     tools=dict(clang=run(env['CC'], '--version').splitlines()[0],
                                sdk=run('xcrun', '--show-sdk-version'), os=run('sw_vers', '-productVersion'),
                                architecture=arch, rustc=run('rustc', '--version')))
-    records = runtime_identity(prefix, candidate=candidate)
+    records = runtime_identity(prefix)
     require({r['library']: r['sha256'] for r in records} == manifest['libraries'],
-            'runtime identity does not match candidate bytes')
+            'runtime identity does not match built bytes')
     manifest['runtime'] = records
     (docs / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
 
 
-def verify_prefix(prefix, *, candidate=False):
-    policy = common.candidate_policy() if candidate else POLICY
+def verify_prefix(prefix):
+    policy = POLICY
     paths = libraries(prefix)
     docs = prefix / 'share/iris-ffmpeg'
     manifest = json.loads((docs / 'manifest.json').read_text())
-    require(manifest['policy'] == manifest_policy(policy, candidate) and manifest['signature_verified'] is True,
-            'candidate policy mismatch')
+    require(manifest['policy'] == MACOS_POLICY and manifest['signature_verified'] is True,
+            'runtime policy mismatch')
     require(digest(docs / 'source.tar.xz') == policy['sha256'], 'source hash mismatch')
     common.signature((docs / 'signature.status').read_text(), policy)
     evidence = lzma_evidence(docs)
     require(all(manifest['liblzma'].get(k) == v for k, v in evidence.items()), 'liblzma evidence mismatch')
     codecs = generated_config((docs / 'config.h').read_text(), (docs / 'config_components.h').read_text())
-    require(manifest['enabled_codecs'] == codecs, 'candidate codec manifest mismatch')
+    require(manifest['enabled_codecs'] == codecs, 'runtime codec manifest mismatch')
     require(manifest['documents'] == {p.name: digest(p) for p in docs.iterdir() if p.name != 'manifest.json'},
-            'candidate documents changed')
+            'runtime documents changed')
     common.check_rust_notices(docs)
-    require(manifest['libraries'] == {p.name: digest(p) for p in paths.values()}, 'candidate bytes changed')
+    require(manifest['libraries'] == {p.name: digest(p) for p in paths.values()}, 'runtime bytes changed')
     require(json.loads((docs / 'liblzma-build.json').read_text()) == manifest['liblzma'],
             'liblzma build record differs from manifest')
     containing_libraries(manifest['liblzma'], manifest['libraries'])
@@ -915,7 +907,7 @@ def validate(output):
     require(not any(k.startswith('DYLD_') for k in os.environ), 'ambient DYLD overrides forbidden')
     app = ROOT / 'dist/macos/Iris.app'
     require(not app.parent.exists(), 'temporary macOS output must be fresh')
-    report = dict(scope='Report-only pinned candidate (not the current release runtime); not legal approval or release approval.',
+    report = dict(scope='Report-only pinned production runtime validation (not a release artifact); not legal approval or release approval.',
                   status='failed', report_only_homebrew_package=report_only_homebrew_package())
     scratch = ROOT / 'target/macos-runtime-validation'
     require(not scratch.exists(), 'candidate scratch must be fresh')
@@ -1015,8 +1007,8 @@ if __name__ == '__main__':
                   Path(run('xcrun', '--sdk', 'macosx', '--show-sdk-path')).resolve())
         elif sys.argv[1] == 'prepare' and len(sys.argv) == 3:
             prepare(Path(sys.argv[2]))
-        elif sys.argv[1] == 'runtime-identity' and len(sys.argv) >= 3 and sys.argv[3:] in ([], ['--candidate']):
-            print(json.dumps(runtime(libraries(Path(sys.argv[2]).resolve()), candidate=len(sys.argv) == 4)))
+        elif sys.argv[1] == 'runtime-identity' and len(sys.argv) == 3:
+            print(json.dumps(runtime(libraries(Path(sys.argv[2]).resolve()))))
         else:
             raise ValueError('expected prepare PREFIX, validate OUTPUT, stage PREFIX APP, '
                              'product APP, check APP or runtime-identity PREFIX')

@@ -195,6 +195,9 @@ class CandidateContracts(unittest.TestCase):
         self.assertEqual(m.POLICY, json.loads((ROOT / 'packaging/linux/ffmpeg.json').read_text()))
         self.assertEqual(m.MACOS_POLICY['platform'], 'macOS')
         self.assertEqual(m.MACOS_POLICY['source']['sha256'], m.POLICY['sha256'])
+        self.assertEqual(m.MACOS_POLICY['source']['version'], '8.1.4')
+        self.assertEqual(m.MACOS_POLICY['source']['sha256'],
+                         '8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac')
         self.assertNotIn('system_packages', m.MACOS_POLICY['source'])
         self.assertNotIn('system_sonames', m.MACOS_POLICY['source'])
         fingerprint = m.POLICY['fingerprint']
@@ -701,12 +704,12 @@ Load command 2
             def __getattr__(self, name):
                 return Function(values[name.rsplit('_', 1)[1]])
         values = dict(configuration=' '.join(m.POLICY['configure_flags']).encode(),
-                      license=b'LGPL version 2.1 or later', version=(62 << 16) | (28 << 8) | 103)
+                      license=b'LGPL version 2.1 or later', version=(62 << 16) | (28 << 8) | 104)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'libavcodec.62.dylib'
             path.touch()
             with patch.object(m.ctypes, 'CDLL', return_value=Library()) as cdll:
-                self.assertEqual(m.runtime({'avcodec': path})[0]['version'], [62, 28, 103])
+                self.assertEqual(m.runtime({'avcodec': path})[0]['version'], [62, 28, 104])
                 cdll.assert_called_once_with(str(path))
                 for key, bad in (('license', b'GPL'), ('version', 0), ('configuration', b'--enable-gpl')):
                     good = values[key]
@@ -738,15 +741,11 @@ Load command 2
                          str(ROOT / 'scripts/macos-ffmpeg.py'), 'runtime-identity', str(prefix)])
         self.assertTrue(run.call_args.kwargs['capture_output'])
 
-        candidate = [dict(r, version=m.common.candidate_policy()['avcodec_version'])
+        wrong_abi = [dict(r, version=[62, 28, 103])
                      if r['library'].startswith('libavcodec.') else r for r in records]
-        with query(m.subprocess.CompletedProcess([], 0, json.dumps(candidate), '')) as run:
-            self.assertEqual(m.runtime_identity(prefix, candidate=True), candidate)
-            self.assertEqual(run.call_args.args[0][-1], '--candidate')
+        with query(m.subprocess.CompletedProcess([], 0, json.dumps(wrong_abi), '')):
             with self.assertRaisesRegex(ValueError, 'unexpected avcodec ABI'):
                 m.runtime_identity(prefix)
-        with query(), self.assertRaisesRegex(ValueError, 'unexpected avcodec ABI'):
-            m.runtime_identity(prefix, candidate=True)
 
         bad_outputs = [json.dumps(value) for value in (
             {}, records[:-1], records + records[:1],
@@ -853,16 +852,15 @@ Load command 2
             prefix = work / 'candidate'
             answer = m.subprocess.CompletedProcess([], 0, json.dumps(records), '')
 
-            def build(target, payload, *, candidate=False):
-                policy = m.common.candidate_policy() if candidate else m.POLICY
+            def build(target, payload):
                 with patch.object(m, 'build_lzma', side_effect=fake_lzma), \
                         patch.object(m, 'download_pinned', side_effect=fake_fetch), \
                         patch.object(m, 'run', side_effect=fake_run), \
-                        patch.object(m, 'digest', return_value=policy['sha256']), \
+                        patch.object(m, 'digest', return_value=m.POLICY['sha256']), \
                         patch.object(m, 'closure'), \
                         patch.object(m.subprocess, 'run',
                                      return_value=m.subprocess.CompletedProcess([], 0, payload, '')) as query:
-                    m.build(target, sdk, candidate=candidate)
+                    m.build(target, sdk)
                 return query
 
             query = build(prefix, json.dumps(records))
@@ -890,28 +888,11 @@ Load command 2
                         build(target, payload)
                     self.assertFalse((target / 'share/iris-ffmpeg/manifest.json').exists())
 
-        with tempfile.TemporaryDirectory() as tmp:
-            # The same builder and native checks choose the candidate only when explicit.
-            work = Path(tmp).resolve()
-            sdk = work / 'sdk'
-            policy = m.common.candidate_policy()
-            rows = [dict(r, sha256=policy['sha256'], version=policy['avcodec_version']
-                         if r['library'].startswith('libavcodec.') else r['version']) for r in records]
-            prefix = work / 'runtime'
-            query = build(prefix, json.dumps(rows), candidate=True)
-            query.assert_called_once()
-            self.assertEqual(query.call_args.args[0][-3:], ['runtime-identity', str(prefix), '--candidate'])
-            manifest = json.loads((prefix / 'share/iris-ffmpeg/manifest.json').read_text())
-            self.assertEqual(manifest['runtime'], rows)
-            self.assertEqual(manifest['policy']['source']['version'], '8.1.4')
-            self.assertEqual(manifest['policy']['source']['sha256'], policy['sha256'])
-            self.assertEqual(manifest['policy']['source']['configure_flags'], m.POLICY['configure_flags'])
-            self.assertEqual(m.MACOS_POLICY['source']['version'], '8.1.3')
 
     def test_prepare_builds_and_validates_a_fresh_pinned_prefix(self):
         with tempfile.TemporaryDirectory() as tmp:
             prefix = (Path(tmp) / 'runtime').resolve()
-            records = [{'library': 'libavcodec.62.dylib', 'version': [62, 28, 103]}]
+            records = [{'library': 'libavcodec.62.dylib', 'version': [62, 28, 104]}]
             manifest = dict(policy=m.MACOS_POLICY, signature_verified=True,
                             libraries={'libavcodec.62.dylib': '11' * 32}, runtime=records)
 
@@ -1015,7 +996,7 @@ Load command 2
         self.assertIn("PKG_CONFIG_LIBDIR=str(prefix / 'lib/pkgconfig')", source)
         self.assertIn("FFMPEG_DIR=str(prefix)", source)
         self.assertIn('shutil.rmtree(app.parent', source)
-        self.assertIn('not the current release runtime', source)
+        self.assertIn('not a release artifact', source)
         self.assertIn('not legal approval', source)
         self.assertIn('report_only_homebrew_package=report_only_homebrew_package()', source)
 

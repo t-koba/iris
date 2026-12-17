@@ -41,11 +41,6 @@ RUST_NOTICES = (
 )
 
 
-def candidate_policy():
-    pin = json.loads((ROOT / "packaging/linux/ffmpeg-candidate.json").read_text())
-    return dict({key: value for key, value in POLICY.items() if not key.startswith("security_")}, **pin)
-
-
 def stage_rust_notices(docs):
     """Copy the pinned notices into the existing runtime documentation set."""
     for name, relative, expected in RUST_NOTICES:
@@ -289,11 +284,8 @@ def main():
     parser.add_argument("path", type=Path)
     parser.add_argument("destination", type=Path, nargs="?")
     parser.add_argument("--max-report-bytes", type=int, default=int(os.environ.get("IRIS_FFMPEG_MAX_REPORT_BYTES", "266240")))
-    parser.add_argument("--candidate", action="store_true", help="use the fixed Linux candidate source pin")
     args = parser.parse_args()
-    if args.candidate and args.command not in {"signature", "record", "validate"}:
-        parser.error("the candidate cannot be used for packaging")
-    policy = candidate_policy() if args.candidate else POLICY
+    policy = POLICY
     if args.command == "signature":
         signature(args.path.read_text(), policy)
     elif args.command == "config":

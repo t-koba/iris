@@ -34,7 +34,7 @@ def valid_status(subkey=None):
 
 
 def make_archive(path, files=None):
-    files = files if files is not None else {"ffmpeg-8.1.3/configure": b"#!/bin/sh\n", "ffmpeg-8.1.3/RELEASE": b"8.1.3\n"}
+    files = files if files is not None else {"ffmpeg-8.1.4/configure": b"#!/bin/sh\n", "ffmpeg-8.1.4/RELEASE": b"8.1.4\n"}
     with tarfile.open(path, "w:xz") as tar:
         for name, data in files.items():
             info = tarfile.TarInfo(name)
@@ -46,10 +46,10 @@ def make_archive(path, files=None):
 class SourcePinContracts(unittest.TestCase):
     def test_source_pin_is_approved_and_stable(self):
         pin = module.source_pin()
-        self.assertEqual(pin["version"], "8.1.3")
-        self.assertEqual(pin["url"], "https://ffmpeg.org/releases/ffmpeg-8.1.3.tar.xz")
-        self.assertEqual(pin["sha256"], "7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3")
-        self.assertEqual(pin["avcodec_version"], [62, 28, 103])
+        self.assertEqual(pin["version"], "8.1.4")
+        self.assertEqual(pin["url"], "https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz")
+        self.assertEqual(pin["sha256"], "8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac")
+        self.assertEqual(pin["avcodec_version"], [62, 28, 104])
         self.assertNotIn("repository", pin)
         self.assertNotIn("commit", pin)
 
@@ -139,7 +139,7 @@ class VerificationContracts(unittest.TestCase):
 
     def test_verify_defaults_to_approved_pin(self):
         # With the real pin a synthetic archive must fail the hash check,
-        # proving the default path is the approved 8.1.3 pin, not the fixture.
+        # proving the default path is the approved 8.1.4 pin, not the fixture.
         with self.assertRaises(ValueError):
             module.verify_archive(self.archive, valid_status())
 
@@ -160,10 +160,10 @@ class StageContracts(unittest.TestCase):
         manifest = module.stage(self.archive, valid_status(), dest, self.pin)
         self.assertTrue(manifest["signature_verified"])
         self.assertEqual(manifest["source_sha256"], self.sha)
-        self.assertEqual((dest / "ffmpeg-8.1.3/RELEASE").read_bytes(), b"8.1.3\n")
+        self.assertEqual((dest / "ffmpeg-8.1.4/RELEASE").read_bytes(), b"8.1.4\n")
         record = json.loads((dest / "acquisition.json").read_text())
         self.assertEqual(record, manifest)
-        self.assertIn("ffmpeg-8.1.3/configure", record["files"])
+        self.assertIn("ffmpeg-8.1.4/configure", record["files"])
         self.assertTrue(all("\\" not in key for key in record["files"]),
                         "manifest keys must use POSIX separators on every host")
 
@@ -184,7 +184,7 @@ class StageContracts(unittest.TestCase):
         for kind in ("symlink", "fifo"):
             archive = self.dir / f"{kind}.tar.xz"
             with tarfile.open(archive, "w:xz") as tar:
-                info = tarfile.TarInfo("ffmpeg-8.1.3/bad")
+                info = tarfile.TarInfo("ffmpeg-8.1.4/bad")
                 info.type = tarfile.SYMTYPE if kind == "symlink" else tarfile.FIFOTYPE
                 info.linkname = "/etc/passwd" if kind == "symlink" else ""
                 tar.addfile(info)

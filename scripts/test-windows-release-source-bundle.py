@@ -46,12 +46,12 @@ class SourceBundleContracts(unittest.TestCase):
             patcher = mock.patch.object(self.mod.source, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.archive = base / "ffmpeg-8.1.3.tar.xz"
+        self.archive = base / "ffmpeg-8.1.4.tar.xz"
         self.archive.write_bytes(self.source_bytes)
-        self.tree = base / "source" / "ffmpeg-8.1.3"
+        self.tree = base / "source" / "ffmpeg-8.1.4"
         self.tree.mkdir(parents=True)
         (self.tree / "configure").write_text("#!/bin/sh\n", newline="\n")
-        (self.tree / "RELEASE").write_text("8.1.3\n", newline="\n")
+        (self.tree / "RELEASE").write_text("8.1.4\n", newline="\n")
         self.legal = {
             "COPYING.LGPLv2.1": "LGPL 2.1 text\n",
             "COPYING.GPLv2": "GPL 2 text\n",
@@ -65,7 +65,7 @@ class SourceBundleContracts(unittest.TestCase):
             "signature_verified": True,
             "source_sha256": self.pin["sha256"],
             "files": {
-                "ffmpeg-8.1.3/" + name: hashlib.sha256(value.encode()).hexdigest()
+                "ffmpeg-8.1.4/" + name: hashlib.sha256(value.encode()).hexdigest()
                 for name, value in self.legal.items()
             },
         }
@@ -75,7 +75,7 @@ class SourceBundleContracts(unittest.TestCase):
             json.dumps(acquisition, indent=2), newline="\n")
         self.gpg = base / "gpg"
         self.gpg.mkdir()
-        for name in ("ffmpeg-8.1.3.tar.xz.asc", "ffmpeg-key.asc", "status.txt"):
+        for name in ("ffmpeg-8.1.4.tar.xz.asc", "ffmpeg-key.asc", "status.txt"):
             (self.gpg / name).write_text("[GNUPG:] VALIDSIG mock\n", newline="\n")
         self.overlay = base / "overlay" / "ffmpeg"
         self.overlay.mkdir(parents=True)
@@ -88,7 +88,7 @@ class SourceBundleContracts(unittest.TestCase):
         (self.overlay / "portfile.cmake").write_text(portfile, newline="\n")
         (self.overlay / "portfile.evidence.json").write_text(
             json.dumps({"source_path": str(self.tree), "baseline_patches": []}), newline="\n")
-        (self.overlay / "vcpkg.json").write_text('{"name":"ffmpeg","version":"8.1.3"}\n', newline="\n")
+        (self.overlay / "vcpkg.json").write_text('{"name":"ffmpeg","version":"8.1.4"}\n', newline="\n")
         (self.overlay / "usage").write_text("ffmpeg needs nasm\n", newline="\n")
         for name in ("FindFFMPEG.cmake.in", "build.sh.in", "vcpkg-cmake-wrapper.cmake"):
             (self.overlay / name).write_text(name + " baseline\n", newline="\n")
@@ -139,7 +139,7 @@ class SourceBundleContracts(unittest.TestCase):
             capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         shape = json.loads(result.stdout)
-        self.assertEqual(shape["version"], "8.1.3")
+        self.assertEqual(shape["version"], "8.1.4")
         self.assertEqual(shape["outputs"], list(self.mod.OUTPUTS))
         self.assertEqual(shape["legal_files"],
                          list(self.mod.REQUIRED_LEGAL_FILES + self.mod.COPYRIGHT_FILES
@@ -179,8 +179,8 @@ class SourceBundleContracts(unittest.TestCase):
         report = self.build()
         for name in self.mod.OUTPUTS:
             self.assertTrue((self.stage / name).is_file(), name)
-        self.assertEqual((self.stage / "ffmpeg-8.1.3.tar.xz").read_bytes(), self.source_bytes)
-        self.assertEqual(report["outputs"]["ffmpeg-8.1.3.tar.xz"]["sha256"],
+        self.assertEqual((self.stage / "ffmpeg-8.1.4.tar.xz").read_bytes(), self.source_bytes)
+        self.assertEqual(report["outputs"]["ffmpeg-8.1.4.tar.xz"]["sha256"],
                          hashlib.sha256(self.source_bytes).hexdigest())
         legal = self.members("ffmpeg-legal-notices.tar.gz")
         for name in self.mod.REQUIRED_LEGAL_FILES + ("COPYRIGHT",):
@@ -198,7 +198,7 @@ class SourceBundleContracts(unittest.TestCase):
         self.assertIn("source-acquisition.json", materials)
         for name in self.mod.overlay.baseline_patches():
             self.assertIn("overlay/ffmpeg/" + name, materials)
-        for name in ("signature/ffmpeg-8.1.3.tar.xz.asc", "signature/ffmpeg-key.asc",
+        for name in ("signature/ffmpeg-8.1.4.tar.xz.asc", "signature/ffmpeg-key.asc",
                      "signature/gpg-status.txt", "vcpkg.json",
                      "vcpkg-configuration.json", "triplets/x64-windows-iris-dynamic.cmake"):
             self.assertIn(name, materials)
@@ -242,7 +242,7 @@ class SourceBundleContracts(unittest.TestCase):
 
     def test_rejects_unsupported_acquisition_digest_shape(self):
         record = json.loads((self.tree.parent / "acquisition.json").read_text())
-        member = "ffmpeg-8.1.3/COPYING.LGPLv2.1"
+        member = "ffmpeg-8.1.4/COPYING.LGPLv2.1"
         record["files"][member] = {"sha256": record["files"][member]}
         (self.tree.parent / "acquisition.json").write_text(
             json.dumps(record, indent=2), newline="\n")

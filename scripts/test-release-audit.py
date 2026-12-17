@@ -1210,7 +1210,7 @@ class WindowsNativeEvidencePipeline(unittest.TestCase):
         inputs = json.loads(inputs_path.read_text())
         names = ["Iris.exe", "avcodec-62.dll", "avformat-61.dll", "avutil-60.dll",
                  "pdfium.dll", "FFMPEG-NOTICE.md",
-                 "ffmpeg-8.1.3.tar.xz", "ffmpeg-legal-notices.tar.gz",
+                 "ffmpeg-8.1.4.tar.xz", "ffmpeg-legal-notices.tar.gz",
                  "ffmpeg-build-materials.tar.gz", "pdfium-notices.tar.gz",
                  "ffmpeg-source-bundle.json"]
         notice = (ROOT / "packaging/windows/ffmpeg-README.md").read_text()

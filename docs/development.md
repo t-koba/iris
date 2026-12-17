@@ -43,15 +43,11 @@ IRIS_SNAPSHOT_UPDATE=1 cargo test -p iris-ui-shell --test integration_smoke
 
 ### FFmpeg ピンの評価
 
-現行の製品ピンは FFmpeg 8.1.3（libavcodec 62.28.103）です。FFmpeg 公式ダウンロードページでは 9.1（2026-11-20 公開）が最新 stable で、n9.1 の libavcodec は 63.24.100 です。8.1.4 候補は同じ ABI 系の 62.28.104 です。ロック済み `ffmpeg-sys-next` 9.0.1 のビルドスクリプトは `ffmpeg_8_1`（62.28）と `ffmpeg_9_0`（63.1）の両方を認識します。このため 9.1 は現行ピンからの major ABI 移行ですが、binding の crate version だけを理由に候補外にはできません。実際の各 OS ビルドと API 互換性を別途検証する必要があります。
+現行の製品ピンは FFmpeg 8.1.4（libavcodec 62.28.104）です。FFmpeg 公式ダウンロードページでは 9.1（2026-11-20 公開）が最新 stable で、n9.1 の libavcodec は 63.24.100 です。ロック済み `ffmpeg-sys-next` 9.0.1 のビルドスクリプトは `ffmpeg_8_1`（62.28）と `ffmpeg_9_0`（63.1）の両方を認識します。このため 9.1 は現行ピンからの major ABI 移行であり、binding の crate version だけを理由に候補外にはできません。実際の各 OS ビルドと API 互換性を別途検証する必要があります。native compatibility evidence がないため、9.1 は現行ピンにはしません。
 
-n8.1.4 の Changelog には、最終行・奇数幅の書き込み境界を含む libswscale、H.264/H.265 decoder / parser、MOV などの demux 処理の変更があります。Iris の動画サムネイルは libavformat で入力し、選択された video decoder を通して RGB24 に swscale 変換します（`crates/thumb-preview/src/video.rs`）。互換性 smoke は、64×48 MPEG-4 AVI、65×49 非圧縮 BGR AVI、65×49 raw YUV420P AVI、および既存の 32×16 MPEG-4 MP4 fixture（`crates/thumb-preview/tests/fixtures/red-blue-32x16.mp4`）を使います。最後の 2 つは odd-width YUV→RGB と MOV demux の経路をそれぞれ含みます。8.1.4 で変更された odd-width YUV の JPEG byte equality は比較値として記録しますが、既知の変換修正を parity failure と誤認しないよう成功条件にはしません。decode 成功と出力寸法は必須で、残りの fixture は production と byte equality を要求します。MP4 fixture は単純な MPEG-4 sample のみであり、H.264/H.265 decoder / parser や各種 container の互換性を証明するものではありません。
+n8.1.4 の Changelog には、最終行・奇数幅の書き込み境界を含む libswscale、H.264/H.265 decoder / parser、MOV などの demux 処理の変更があります。Iris の動画サムネイルは libavformat で入力し、選択された video decoder を通して RGB24 に swscale 変換します（`crates/thumb-preview/src/video.rs`）。現行の生産ソースは、署名・SHA-256 検証、Linux/macOS/Windows の native build、ABI / dependency closure、および既定 feature の preview 検証を経て 8.1.4 に固定しています。`packaging/linux/ffmpeg.json` が共有 source pin で、各 platform の `ffmpeg-README.md` が runtime と証拠範囲を説明します。
 
-FFmpeg の security ページは CVE の修正を主に major release ごとに掲載しています。n8.1.3 の Changelog には 8.1 ブランチへの CVE-2026-70628〜70632 の backport が記載されています。また n8.1.3 と n8.1.4 のソースミラーでは AV1 の primary-reference 境界チェックと RASC move 用 scratch buffer が確認でき、9.0 の CVE 一覧だけから 8.1.3 に未修正と判断することはできません。一方、Changelog はすべての変更の CVE・severity・対象入力や配布バイナリでの exploitability を示すものではなく、これらのソース確認も署名検証済み配布アーカイブのレビューに代わりません。壊れたメディアは引き続き untrusted です。
-
-この比較の marker は `mizu` ブランチのリポジトリ直下にある通常ファイル `ffmpeg-8.1.4-compatibility.request` で、内容は改行なしの `8.1.4` に限ります。`CI` を同ブランチで手動 dispatch した場合に限り、Linux x64・macOS・Windows x64 の各 compatibility job が候補と 8.1.3 を署名・SHA-256 確認後に別々にビルドし、ABI / dependency closure と上記 smoke の結果を比較します。以前の snapshot の成功は新しい MP4/YUV420 入力を含まないため、現在の gate の結果は exact SHA で再取得します。marker がなければ build は行わず、不正な内容や symlink は失敗します。検証後は marker を削除します。
-
-決定は、現行リリースでは 8.1.3 の pin を維持し、変更しないことです。8.1.4 の署名確認、native builds、ABI と dependency closure は三 OS で既に確認していますが、今回追加した MP4/YUV420 smoke の exact-SHA 結果は未取得で、H.264/H.265 decoder / parser の比較もありません。これらを含む限定的な証拠をレビューしてから、8.1.4 を後続リリース向けに再評価します。9.1 は major ABI 移行であり、native compatibility evidence がないため今回の候補にはしません。この比較は出荷 artifact の同一性や広範な脆弱性レビュー完了を示しません。
+FFmpeg の security ページは CVE の修正を主に major release ごとに掲載しています。n8.1.3 の Changelog には 8.1 ブランチへの CVE-2026-70628〜70632 の backport が記載されています。また n8.1.3 と n8.1.4 のソースミラーでは AV1 の primary-reference 境界チェックと RASC move 用 scratch buffer が確認でき、9.0 の CVE 一覧だけから 8.1.4 に未修正と判断することはできません。一方、Changelog はすべての変更の CVE・severity・対象入力や配布バイナリでの exploitability を示すものではなく、これらのソース確認も署名検証済み配布アーカイブのレビューに代わりません。壊れたメディアは引き続き untrusted です。
 
 ### PDFium 8193 候補の検証
 
@@ -279,7 +275,7 @@ patch 適用状況やライセンス互換性をこのレポートだけで保�
 `CI` の手動 dispatch で `windows-ffmpeg-validation / validate` を呼ぶと、
 `workflow_call` 専用の `Windows FFmpeg native validation` が `windows-2022` runner で
 呼び出し元と同じ commit（exact SHA）だけを checkout して実行します。
-署名検証済み FFmpeg 8.1.3 source と pinned vcpkg overlay から product をビルドし、
+署名検証済み FFmpeg 8.1.4 source と pinned vcpkg overlay から product をビルドし、
 PE import closure、PDFium の固定 pin/`gh attestation verify` と staging、
 インストール済み preview の video/PDF/RAW smoke を検査して JSON evidence に残します。
 permission は read-only で、通常の dispatch では JSON evidence だけを upload します。

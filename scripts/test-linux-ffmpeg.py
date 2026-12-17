@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
 """Offline contracts: no source download, native compilation or package install."""
-from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import importlib.util
-import io
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -25,203 +22,6 @@ def load(name):
 
 
 module = load("linux-ffmpeg")
-gate = load("linux-ffmpeg-compatibility")
-
-
-class CandidateContracts(unittest.TestCase):
-    dispatch = dict(GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/mizu")
-
-    def test_root_marker_is_exact_and_fail_closed(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        marker = root / gate.MARKER
-        self.assertFalse(gate.requested(root, self.dispatch))
-        with self.assertRaisesRegex(ValueError, "candidate policy version"):
-            gate.requested(root, self.dispatch, "8.1.5")
-        for contents in (b"", b"8.1.3", b"8.1.4\n", b"8.1.4\0", b" 8.1.4", b"8.1.4" + b"x" * 10000):
-            marker.write_bytes(contents)
-            with self.subTest(contents=contents[:15]), self.assertRaises(ValueError):
-                gate.requested(root, self.dispatch)
-        marker.write_bytes(b"8.1.4")
-        self.assertTrue(gate.requested(root, self.dispatch))
-        other = root / "other"
-        marker.rename(other)
-        self.assertFalse(gate.requested(root, self.dispatch))
-        marker.symlink_to(other)
-        with self.assertRaises(OSError):
-            gate.requested(root, self.dispatch)
-        other.unlink()
-        with self.assertRaises(OSError):
-            gate.requested(root, self.dispatch)
-        marker.unlink()
-        marker.mkdir()
-        with self.assertRaises(ValueError):
-            gate.requested(root, self.dispatch)
-        marker.rmdir()
-        os.mkfifo(marker)
-        with self.assertRaises(ValueError):
-            gate.requested(root, self.dispatch)
-
-    def test_wrong_event_or_head_cannot_run_comparison(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        (root / gate.MARKER).write_bytes(b"8.1.4")
-        report = root / "report.json"
-        for env in ({}, dict(self.dispatch, GITHUB_EVENT_NAME="push"),
-                    dict(self.dispatch, GITHUB_EVENT_NAME="pull_request"),
-                    dict(self.dispatch, GITHUB_EVENT_NAME="schedule"),
-                    dict(self.dispatch, GITHUB_REF="refs/heads/dev"),
-                    dict(self.dispatch, GITHUB_REF="refs/tags/mizu")):
-            with self.subTest(env=env):
-                self.assertFalse(gate.requested(root, env))
-                with patch.object(gate, "ROOT", root), patch.dict(os.environ, env, clear=True), \
-                     patch.object(gate, "compare") as compare, redirect_stderr(io.StringIO()), \
-                     patch.object(sys, "argv", ["gate", "--report", str(report)]), self.assertRaises(SystemExit):
-                    gate.main()
-                compare.assert_not_called()
-                self.assertFalse(report.exists())
-        with patch.object(gate, "ROOT", root), patch.dict(os.environ, self.dispatch, clear=True), \
-             patch.object(gate, "compare", return_value=0) as compare, \
-             patch.object(sys, "argv", ["gate", "--report", str(report)]):
-            self.assertEqual(gate.main(), 0)
-        compare.assert_called_once_with(report)
-
-    def test_workflow_checks_marker_before_install_build_and_upload(self):
-        ci = (ROOT / ".github/workflows/ci.yml").read_text()
-        job = ci.split("\n  linux-ffmpeg-compatibility:\n", 1)[1].split("\n\n  ", 1)[0]
-        self.assertIn("    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu'\n", job)
-        self.assertIn("    runs-on: ubuntu-24.04\n", job)
-        self.assertIn("ref: ${{ github.sha }}", job)
-        self.assertIn("persist-credentials: false", job)
-        steps = job.split("\n      - ")[1:]
-        self.assertIn("enabled=$(python3 scripts/linux-ffmpeg-compatibility.py)", steps[1])
-        for step in steps[2:]:
-            self.assertIn("steps.request.outputs.enabled == 'true'", step)
-        self.assertEqual(len(steps), 6)
-        self.assertIn('run: python3 scripts/linux-ffmpeg-compatibility.py --report "$RUNNER_TEMP/linux-ffmpeg-compatibility.json"', steps[-2])
-        self.assertIn("path: ${{ runner.temp }}/linux-ffmpeg-compatibility.json", steps[-1])
-        self.assertNotIn("needs: linux-ffmpeg-compatibility", ci)
-
-    def test_preview_output_is_measured_and_parsed(self):
-        output = "Video smoke passed: 32x24, 120 bytes, sha256=" + "a" * 64 + "\n"
-        self.assertEqual(gate.preview_identity(output),
-                         dict(width=32, height=24, bytes=120, sha256="a" * 64))
-        logged = "FFmpeg: opened synthetic AVI\n" + output + "FFmpeg: completed decode\n"
-        self.assertEqual(gate.preview_identity(logged),
-                         dict(width=32, height=24, bytes=120, sha256="a" * 64))
-        with self.assertRaises(ValueError):
-            gate.preview_identity("Video smoke passed: 32x24, 120 bytes\n")
-        example = (ROOT / "crates/thumb-preview/examples/video_thumbnail_smoke.rs").read_text()
-        self.assertIn("Sha256::digest(&thumbnail.data)", example)
-        self.assertIn("sha256={}", example)
-
-    def test_fixed_candidate_policy_does_not_change_the_default(self):
-        candidate = module.candidate_policy()
-        self.assertEqual(candidate["version"], "8.1.4")
-        self.assertEqual(candidate["sha256"], "8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac")
-        self.assertEqual(candidate["avcodec_version"], [62, 28, 104])
-        self.assertEqual(candidate["url"], "https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz")
-        self.assertEqual(candidate["signature_url"], candidate["url"] + ".asc")
-        self.assertEqual(candidate["key_url"], "https://ffmpeg.org/ffmpeg-devel.asc")
-        self.assertEqual(candidate["configure_flags"], module.POLICY["configure_flags"])
-        fingerprint = "FCF986EA15E6E293A5644F10B4322F04D67658D8"
-        self.assertEqual(candidate["fingerprint"], fingerprint)
-        status = "[GNUPG:] VALIDSIG {} 2026-01-01 1 0 4 0 1 10 00"
-        module.signature(status.format(fingerprint), candidate)
-        with self.assertRaises(ValueError):
-            module.signature(status.format(fingerprint[:-1]), candidate)
-        self.assertEqual(module.POLICY["version"], "8.1.3")
-        self.assertEqual(module.POLICY["avcodec_version"], [62, 28, 103])
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        with patch.object(gate, "ROOT", root), patch.dict(os.environ, self.dispatch, clear=True), \
-             patch.object(gate, "compare") as compare, patch.object(sys, "argv", ["gate"]), \
-             redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(gate.main(), 0)
-        self.assertEqual(output.getvalue(), "false\n")
-        compare.assert_not_called()
-
-
-    def test_paired_comparison_checks_clips_and_cleans_scratch(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        output = root / "compatibility.json"
-        self.assertEqual(gate.SYNTHETIC_CLIPS, {
-            "baseline": (64, 48), "odd_width": (65, 49), "odd_yuv420": (65, 49),
-            "mp4_mpeg4": (32, 16), "mpeg2_avi": (32, 24),
-        })
-
-        for closure_drift, baseline_drift, odd_drift, yuv_drift, yuv_dimensions_drift, mp4_drift, mpeg2_drift in (
-            (False, False, False, False, False, False, False), (True, False, False, False, False, False, False),
-            (False, True, False, False, False, False, False), (False, False, True, False, False, False, False),
-            (False, False, False, True, False, False, False), (False, False, False, False, True, False, False),
-            (False, False, False, False, False, True, False), (False, False, False, False, False, False, True),
-        ):
-            def build(work, clips, env, candidate, report):
-                self.assertEqual(work.parent, root)
-                self.assertEqual(env["CARGO_HOME"], str(work / "cargo"))
-                self.assertNotIn("LD_LIBRARY_PATH", env)
-                self.assertEqual(set(clips), set(gate.SYNTHETIC_CLIPS))
-                prefix = work / ("candidate" if candidate else "production")
-                prefix.mkdir()
-                (prefix / "staged.so").touch()
-                if not candidate:
-                    report["clips"] = {}
-                for name, clip in clips.items():
-                    if not candidate:
-                        clip.write_bytes(f"synthetic {name}".encode())
-                        report["clips"][name] = dict(bytes=clip.stat().st_size, sha256="unchanged")
-                    self.assertEqual(clip.read_bytes(), f"synthetic {name}".encode())
-                previews = {
-                    "baseline": dict(width=32, height=24, bytes=120,
-                                     sha256="b" * 64 if candidate and baseline_drift else "a" * 64),
-                    "odd_width": dict(width=32, height=24, bytes=120,
-                                      sha256="c" * 64 if candidate and odd_drift else "a" * 64),
-                    "odd_yuv420": dict(width=32,
-                                        height=25 if candidate and yuv_dimensions_drift else 24, bytes=120,
-                                        sha256="d" * 64 if candidate and yuv_drift else "a" * 64),
-                    "mp4_mpeg4": dict(width=32, height=16, bytes=120,
-                                       sha256="e" * 64 if candidate and mp4_drift else "a" * 64),
-                    "mpeg2_avi": dict(width=32, height=24, bytes=120,
-                                      sha256="f" * 64 if candidate and mpeg2_drift else "a" * 64),
-                }
-                return dict(libraries={"libavcodec.so.62": dict(version=[62, 28, 103 + candidate], dependencies={})},
-                            smoke=dict(previews=previews,
-                                       closure={"system": {"libc.so.6": "drift" if candidate and closure_drift else "same"}}))
-
-            failed = closure_drift or baseline_drift or odd_drift or yuv_dimensions_drift or mp4_drift or mpeg2_drift
-            with self.subTest(closure=closure_drift, baseline=baseline_drift, odd=odd_drift,
-                              yuv=yuv_drift, yuv_dimensions=yuv_dimensions_drift, mp4=mp4_drift,
-                              mpeg2=mpeg2_drift), \
-                 patch.dict(os.environ, RUNNER_TEMP=str(root), GITHUB_SHA="abc", LD_LIBRARY_PATH="/wrong"), \
-                 patch.dict(gate.FFMPEG, run=lambda *args: "abc"), patch.object(subprocess, "run") as fetch, \
-                 patch.object(gate, "build_and_smoke", side_effect=build) as builder, redirect_stderr(io.StringIO()):
-                self.assertEqual(gate.compare(output), int(failed))
-            self.assertEqual(fetch.call_args.args[0], ["cargo", "fetch", "--locked"])
-            self.assertEqual([call.args[3] for call in builder.call_args_list], [False, True])
-            report = json.loads(output.read_text())
-            self.assertEqual(report["status"], "failed" if failed else "passed")
-            self.assertEqual(set(report["clips"]), set(gate.SYNTHETIC_CLIPS))
-            if closure_drift:
-                self.assertEqual(report["stage"], "ABI and dependency closure comparison")
-            elif baseline_drift:
-                self.assertEqual(report["stage"], "baseline synthetic preview comparison")
-            elif odd_drift:
-                self.assertEqual(report["stage"], "odd-width BGR preview comparison")
-            elif yuv_dimensions_drift:
-                self.assertEqual(report["stage"], "odd-width YUV420 preview observation")
-                self.assertFalse(report["preview_comparison"]["odd_yuv420"]["equality_required"])
-            elif mp4_drift:
-                self.assertEqual(report["stage"], "MP4/MOV demux preview comparison")
-            elif mpeg2_drift:
-                self.assertEqual(report["stage"], "MPEG-2 AVI preview comparison")
-            else:
-                self.assertNotIn("stage", report)
-                self.assertEqual(report["preview_comparison"]["odd_yuv420"], {
-                    "jpeg_output_equal": not yuv_drift, "equality_required": False,
-                })
-                self.assertTrue(report["preview_comparison"]["baseline"]["equality_required"])
-                self.assertTrue(report["preview_comparison"]["odd_width"]["equality_required"])
-                self.assertTrue(report["preview_comparison"]["mp4_mpeg4"]["equality_required"])
-                self.assertTrue(report["preview_comparison"]["mpeg2_avi"]["equality_required"])
-            self.assertLessEqual(output.stat().st_size, gate.MAX_REPORT_BYTES)
-            self.assertEqual(list(root.iterdir()), [output])
 
 
 class RuntimeContracts(unittest.TestCase):
@@ -237,9 +37,11 @@ class RuntimeContracts(unittest.TestCase):
         policy = module.POLICY
         self.assertEqual(policy["system_packages"]["libgcc-s1"],
                          "GPL-3.0-or-later WITH GCC-exception-3.1 (GCC runtime library exception; see distro copyright)")
-        self.assertEqual(policy["sha256"], "7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3")
-        self.assertEqual(policy["avcodec_version"], [62, 28, 103])
-        self.assertEqual(policy["url"], "https://ffmpeg.org/releases/ffmpeg-8.1.3.tar.xz")
+        self.assertEqual(policy["sha256"], "8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac")
+        self.assertEqual(policy["avcodec_version"], [62, 28, 104])
+        self.assertEqual(policy["url"], "https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz")
+        self.assertEqual(policy["signature_url"], policy["url"] + ".asc")
+        self.assertEqual(policy["fingerprint"], "FCF986EA15E6E293A5644F10B4322F04D67658D8")
 
     def test_generated_config_fails_closed(self):
         text = "\n".join(f"#define CONFIG_{k} {v}" for k, v in
@@ -265,11 +67,11 @@ class RuntimeContracts(unittest.TestCase):
     def test_library_inventory_and_symlink_ownership(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
-            (path / "libavcodec.so.62.28.103").write_bytes(b"exact shared library")
-            (path / "libavcodec.so.62").symlink_to("libavcodec.so.62.28.103")
+            (path / "libavcodec.so.62.28.104").write_bytes(b"exact shared library")
+            (path / "libavcodec.so.62").symlink_to("libavcodec.so.62.28.104")
             before = module.inventory(path)
-            self.assertEqual(before["libavcodec.so.62"], {"target": "libavcodec.so.62.28.103"})
-            (path / "libavcodec.so.62.28.103").write_bytes(b"different bytes")
+            self.assertEqual(before["libavcodec.so.62"], {"target": "libavcodec.so.62.28.104"})
+            (path / "libavcodec.so.62.28.104").write_bytes(b"different bytes")
             self.assertNotEqual(before, module.inventory(path))
             (path / "libavcodec.so").symlink_to("../elsewhere")
             with self.assertRaises(ValueError):
@@ -307,7 +109,7 @@ class RuntimeContracts(unittest.TestCase):
         flags = ("--prefix=/example/build --libdir=/example/build/lib "
                  + " ".join(module.POLICY["configure_flags"]))
         license_text = "LGPL version 2.1 or later"
-        abi = (62 << 16) | (28 << 8) | 103
+        abi = (62 << 16) | (28 << 8) | 104
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
             for name in module.POLICY["libraries"]:
@@ -333,7 +135,8 @@ class RuntimeContracts(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "ABI"):
                     module.runtime(path)
                 abi = (62 << 16) | (28 << 8) | 104
-                module.runtime(path, module.candidate_policy())
+                module.runtime(path)
+                abi += 1
                 with self.assertRaisesRegex(ValueError, "ABI"):
                     module.runtime(path)
                 abi -= 1
@@ -388,28 +191,31 @@ class RuntimeContracts(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "system FFmpeg"):
                     module.check(root, output, 4096)
 
-    def test_ffmpeg_security_scope_records_813_backports_and_814_deferral(self):
+    def test_ffmpeg_security_scope_records_814_pin(self):
         scope = module.POLICY["security_scope"]
         readme = (ROOT / "packaging/linux/ffmpeg-README.md").read_text(encoding="utf-8")
         windows = (ROOT / "packaging/windows/ffmpeg-README.md").read_text(encoding="utf-8")
         for text in (scope, readme, windows):
             normalized = text.replace("\n", " ")
             self.assertIn("n8.1.3 Changelog", normalized)
+            self.assertIn("n8.1.4 Changelog", normalized)
+            self.assertIn("n8.1.4", normalized)
+            self.assertIn("62.28.104", normalized)
             for cve in ("8461", "30999", "70628", "70629", "70630", "70631", "70632"):
                 self.assertIn("CVE-2026-" + cve, normalized)
             self.assertNotIn("pinned 8.1.3 is in range", normalized)
+            self.assertNotIn("retains n8.1.3", normalized)
+            self.assertNotIn("promotion is deferred", normalized)
+            self.assertNotIn("not part of the selected 8.1.3 source", normalized)
         for text in (scope, readme):
             self.assertIn("NVD/CVE CPE ranges describe upstream releases", text.replace("\n", " "))
             self.assertIn("Debian's tracker lists distribution versions", text.replace("\n", " "))
         for text in (scope, readme, windows):
             normalized = text.replace("\n", " ")
-            self.assertIn("n8.1.4 Changelog", normalized)
             self.assertIn("Iris's video-thumbnail path", normalized)
-            self.assertIn("current release decision retains n8.1.3", normalized)
-            self.assertIn("accepts the unresolved residual risk", normalized)
-            self.assertIn("promotion is deferred", normalized)
+            self.assertIn("includes the n8.1.4 changes", normalized)
             self.assertIn("not establish that every entry is security-related", normalized)
-        self.assertEqual(module.POLICY["version"], "8.1.3")
+        self.assertEqual(module.POLICY["version"], "8.1.4")
 
     def test_pinned_fetch_retries_are_bounded_and_configurable(self):
         build = (ROOT / "scripts/build-linux-ffmpeg.sh").read_text()

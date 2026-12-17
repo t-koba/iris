@@ -5,7 +5,7 @@ A CI-green test-only prototype exists under prototype/windows-ffmpeg, but it
 builds an unsigned FFmpeg git commit (db8537d8) with an unsigned
 ffmpeg-sys-next 9.1.0 source override. Those sources are investigation
 evidence only and must never enter a product release. Production approves the
-signature-verified FFmpeg 8.1.3 source (packaging/linux/ffmpeg.json) and the
+signature-verified FFmpeg 8.1.4 source (packaging/linux/ffmpeg.json) and the
 locked crates.io bindings ffmpeg-next 9.0.0 / ffmpeg-sys-next 9.0.1, whose
 ffmpeg_8_1 ABI (62.28) matches that source.
 
@@ -127,8 +127,9 @@ class WindowsFfmpegProvenance(unittest.TestCase):
 
     def test_approved_ffmpeg_target_is_signature_verified(self):
         policy = json.loads(read("packaging/linux/ffmpeg.json"))
-        self.assertEqual(policy["version"], "8.1.3")
-        self.assertEqual(policy["avcodec_version"], [62, 28, 103])
+        self.assertEqual(policy["version"], "8.1.4")
+        self.assertEqual(policy["avcodec_version"], [62, 28, 104])
+        self.assertEqual(policy["sha256"], "8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac")
         for field in ("url", "sha256", "signature_url", "key_url", "fingerprint"):
             self.assertTrue(policy.get(field), f"approved pin missing {field}")
         flags = policy["configure_flags"]
@@ -161,11 +162,11 @@ class WindowsFfmpegProvenance(unittest.TestCase):
         plan = json.loads(read("packaging/windows/ffmpeg.json"))
 
         # The FFmpeg source is referenced, not duplicated: it must resolve to
-        # the approved signature-verified 8.1.3 pin.
+        # the approved signature-verified 8.1.4 pin.
         self.assertEqual(plan["ffmpeg"]["source"], "packaging/linux/ffmpeg.json")
         approved = json.loads(read(plan["ffmpeg"]["source"]))
-        self.assertEqual(approved["version"], "8.1.3")
-        self.assertEqual(approved["avcodec_version"], [62, 28, 103])
+        self.assertEqual(approved["version"], "8.1.4")
+        self.assertEqual(approved["avcodec_version"], [62, 28, 104])
         for field in ("url", "sha256", "signature_url", "key_url", "fingerprint"):
             self.assertTrue(approved.get(field))
 
@@ -174,13 +175,13 @@ class WindowsFfmpegProvenance(unittest.TestCase):
         self.assertEqual(plan["bindings"]["ffmpeg-sys-next"], bindings["ffmpeg-sys-next"][0])
 
         # The vcpkg baseline's port builds 9.0.2; the plan must record that
-        # verified mismatch so a build knows it has to override to the 8.1.3
+        # verified mismatch so a build knows it has to override to the 8.1.4
         # tarball rather than promoting an unsigned git commit.
         self.assertRegex(plan["vcpkg"]["baseline"], r"^[0-9a-f]{40}$")
         self.assertEqual(plan["vcpkg"]["ffmpeg_port_version"], "9.0.2")
         self.assertEqual(plan["vcpkg"]["ffmpeg_port_revision"], 6)
         self.assertNotEqual(plan["vcpkg"]["ffmpeg_port_version"], approved["version"])
-        self.assertIn("8.1.3", plan["vcpkg"]["constraint"])
+        self.assertIn("8.1.4", plan["vcpkg"]["constraint"])
 
         # PDFium must match the production chromium/8138 release and require
         # attestation; the Windows asset identity is pinned, not computed.

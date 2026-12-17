@@ -304,7 +304,7 @@ class InstallerFilesContracts(unittest.TestCase):
         ])
 
     def test_source_bundle_entries_flow_into_installer_source_list(self):
-        bundles = ("ffmpeg-8.1.3.tar.xz", "ffmpeg-legal-notices.tar.gz",
+        bundles = ("ffmpeg-8.1.4.tar.xz", "ffmpeg-legal-notices.tar.gz",
                    "ffmpeg-build-materials.tar.gz", "pdfium-notices.tar.gz",
                    "ffmpeg-source-bundle.json")
         inventory = write_inventory(self.root, [entry("Iris.exe")]

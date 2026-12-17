@@ -2,18 +2,18 @@
   "$comment": "Approved production Windows native-preview runtime plan. This is a contract and single source of truth for the product Windows build, not a release payload. A Windows-runner build must realize this plan and pass exact-SHA CI; release.yml packages the resulting verified assets.",
   "ffmpeg": {
     "source": "packaging/linux/ffmpeg.json",
-    "note": "Reuse the signature-verified FFmpeg 8.1.3 source pin defined there (url, sha256, signature_url, key_url, fingerprint, avcodec_version 62.28.103, required_decoders). The pin is deliberately not duplicated here; the offline contract checks the reference resolves to the approved release."
+    "note": "Reuse the signature-verified FFmpeg 8.1.4 source pin defined there (url, sha256, signature_url, key_url, fingerprint, avcodec_version 62.28.104, required_decoders). The pin is deliberately not duplicated here; the offline contract checks the reference resolves to the approved release."
   },
   "vcpkg": {
     "baseline": "b8dfe957ec8b5c0ef5c4b31eea594b8486af744f",
     "ffmpeg_port_version": "9.0.2",
     "ffmpeg_port_revision": 6,
-    "constraint": "This baseline's ffmpeg port builds 9.0.2, not the approved 8.1.3. A production build must override the port source to the approved signature-verified 8.1.3 tarball and adapt only patches justified from exact pinned-source contexts. It must not use an unsigned git commit or an unsigned Rust binding override."
+    "constraint": "This baseline's ffmpeg port builds 9.0.2, not the approved 8.1.4. A production build must override the port source to the approved signature-verified 8.1.4 tarball and adapt only patches justified from exact pinned-source contexts. It must not use an unsigned git commit or an unsigned Rust binding override."
   },
   "bindings": {
     "ffmpeg-next": "9.0.0",
     "ffmpeg-sys-next": "9.0.1",
-    "note": "Stock crates.io versions from Cargo.lock, whose ffmpeg-sys-next 9.0.1 declares the ffmpeg_8_1 (62.28) ABI matching 8.1.3. No git or path override."
+    "note": "Stock crates.io versions from Cargo.lock, whose ffmpeg-sys-next 9.0.1 declares the ffmpeg_8_1 (62.28) ABI matching 8.1.4. No git or path override."
   },
   "binding_abi": {
     "ffmpeg_8_1": [
@@ -21,7 +21,7 @@
       28
     ],
     "declared_by": "ffmpeg-sys-next 9.0.1 build.rs",
-    "note": "Checked-in copy of the ffmpeg_8_1 ABI tuple declared by the locked ffmpeg-sys-next build.rs. Recorded here so the semantic tie to the approved source (avcodec_version 62.28.103) is asserted in CI without a crate source cache; the build.rs bytes are additionally checked when the cache is present."
+    "note": "Checked-in copy of the ffmpeg_8_1 ABI tuple declared by the locked ffmpeg-sys-next build.rs. Recorded here so the semantic tie to the approved source (avcodec_version 62.28.104) is asserted in CI without a crate source cache; the build.rs bytes are additionally checked when the cache is present."
   },
   "pdfium": {
     "release": "chromium/8138",

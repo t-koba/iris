@@ -14,7 +14,7 @@ spec = importlib.util.spec_from_file_location("overlay", ROOT / "scripts/windows
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
-GOOD_SRC = "/build/staged/ffmpeg-8.1.3-src"
+GOOD_SRC = "/build/staged/ffmpeg-8.1.4-src"
 
 
 def portfile(fetch=None):
@@ -49,14 +49,14 @@ class SourcePathContracts(unittest.TestCase):
 
     def test_rejects_relative_source(self):
         with self.assertRaises(ValueError):
-            mod.validate_source_dir("build/staged/ffmpeg-8.1.3-src")
+            mod.validate_source_dir("build/staged/ffmpeg-8.1.4-src")
 
     def test_windows_source_path_is_cmake_string_safe(self):
         # CMake treats \a as an invalid escape; the overlay must use
         # forward-slash separators while evidence keeps the caller's path.
-        source = r"D:\a\iris\iris\build\validation\ffmpeg-src\ffmpeg-8.1.3"
+        source = r"D:\a\iris\iris\build\validation\ffmpeg-src\ffmpeg-8.1.4"
         rewritten, evidence = mod.derive(portfile(), source)
-        line = 'set(SOURCE_PATH "D:/a/iris/iris/build/validation/ffmpeg-src/ffmpeg-8.1.3")'
+        line = 'set(SOURCE_PATH "D:/a/iris/iris/build/validation/ffmpeg-src/ffmpeg-8.1.4")'
         self.assertIn(line, rewritten)
         self.assertNotIn('set(SOURCE_PATH "D:\\', rewritten)
         self.assertEqual(evidence["source_path"], source)
@@ -71,12 +71,12 @@ class DerivationContracts(unittest.TestCase):
         self.assertIn("if(SOURCE_PATH MATCHES", rewritten)  # untouched tail preserved
         self.assertEqual(evidence["source_path"], GOOD_SRC)
         self.assertEqual(evidence["baseline_ffmpeg_version"], "9.0.2")
-        self.assertEqual(evidence["production_ffmpeg_version"], "8.1.3")
+        self.assertEqual(evidence["production_ffmpeg_version"], "8.1.4")
 
     def test_evidence_records_unapplied_patches(self):
         _, evidence = mod.derive(portfile(), GOOD_SRC)
         self.assertEqual(len(evidence["baseline_patches_not_applied"]), 14)
-        self.assertIn("unvalidated for 8.1.3", evidence["patch_note"])
+        self.assertIn("unvalidated for 8.1.4", evidence["patch_note"])
         self.assertIn("exact-SHA Windows CI", evidence["patch_note"])
 
     def test_source_path_sha256_is_path_digest_not_fetch_digest(self):
@@ -111,7 +111,7 @@ class DerivationContracts(unittest.TestCase):
             self.assertIn('set(SOURCE_PATH "%s")' % GOOD_SRC, out.read_text())
             import json
             evidence = json.loads(out.with_suffix(".evidence.json").read_text())
-            self.assertEqual(evidence["production_ffmpeg_version"], "8.1.3")
+            self.assertEqual(evidence["production_ffmpeg_version"], "8.1.4")
 
 
 class FailClosedContracts(unittest.TestCase):
@@ -140,7 +140,7 @@ class FailClosedContracts(unittest.TestCase):
 
     def test_rejects_spaces_in_source_path(self):
         with self.assertRaises(ValueError):
-            mod.derive(portfile(), "/build/staged path/ffmpeg-8.1.3-src")
+            mod.derive(portfile(), "/build/staged path/ffmpeg-8.1.4-src")
 
     def test_rejects_shell_metacharacters_in_source_path(self):
         for bad in ("/build/$(id)/src", "/build/a;b/src", "/build/a`b/src", "/build/a'b/src"):

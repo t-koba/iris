@@ -243,12 +243,12 @@ PRODUCT_PREVIEW = {
 # avdevice/avfilter/swscale/swresample siblings that a legitimate preview
 # never loads (ffmpeg-next enables only codec/format/software-scaling), so
 # they are neither required nor forbidden. Packed encoding is AV_VERSION_INT
-# (major in the high 16 bits): 4070503 is 62.28.103 (pinned FFmpeg 8.1.3
+# (major in the high 16 bits): 4070504 is 62.28.104 (pinned FFmpeg 8.1.4
 # avcodec), 3999492 is 61.7.4, and 3808612 is 58.29.100.
 FFMPEG_CLOSURE = ("avcodec-62.dll", "avformat-61.dll", "avutil-58.dll")
 FFMPEG_STAGED_UNLOADED = ("avdevice-62.dll", "avfilter-11.dll", "swscale-9.dll",
                           "swresample-6.dll")
-FFMPEG_RUNTIME = {"codec_version": 4070503, "format_version": 3999492, "util_version": 3808612,
+FFMPEG_RUNTIME = {"codec_version": 4070504, "format_version": 3999492, "util_version": 3808612,
                   "configuration": "synthetic", "license": "LGPL version 2.1 or later"}
 PREVIEW_FIXTURES = ("landscape.jpg", "sample.jpg", "one-page.pdf", "bunny.mp4",
                     "canon-eos-r.cr3", "hevc.mp4")
@@ -362,7 +362,7 @@ class InstalledPreview(unittest.TestCase):
         self.assertEqual(record["smoke_timeout_seconds"], 300)
         self.assertEqual(set(record["phases"]), set(SMOKE.PREVIEW_PHASES))
         self.assertTrue(all(phase == {"status": "pass"} for phase in record["phases"].values()))
-        self.assertEqual(record["ffmpeg_runtime"]["codec_version"], 4070503)
+        self.assertEqual(record["ffmpeg_runtime"]["codec_version"], 4070504)
         self.assertEqual(record["pdfium_runtime"]["required"], True)
         self.assertEqual(Path(record["pdfium_runtime"]["path"]).resolve(),
                          (self.install / "pdfium.dll").resolve())
@@ -561,7 +561,7 @@ class InstalledPreview(unittest.TestCase):
     def test_packed_ffmpeg_versions_resolve_to_major_dlls(self):
         # Regression: the helper records raw packed lib versions
         # (AV_VERSION_INT, major in the high 16 bits), not bare majors.
-        # Packed 62.28.103 / 61.7.4 / 58.29.100 must name the
+        # Packed 62.28.104 / 61.7.4 / 58.29.100 must name the
         # avcodec-62/avformat-61/avutil-58.dll inventory entries.
         expected, _ = SMOKE._load_inventory(self.inventory)
         closure = SMOKE.expected_ffmpeg_closure(expected, dict(FFMPEG_RUNTIME))
@@ -594,7 +594,7 @@ class InstalledPreview(unittest.TestCase):
 
     def test_out_of_range_ffmpeg_versions_are_rejected(self):
         expected, _ = SMOKE._load_inventory(self.inventory)
-        for bad in (0, -1, 1 << 32, True, "4070503", None):
+        for bad in (0, -1, 1 << 32, True, "4070504", None):
             with self.subTest(bad=bad):
                 with self.assertRaisesRegex(
                         ValueError, "missing from preview evidence|does not match"):

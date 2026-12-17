@@ -98,7 +98,7 @@ is `audit/macos.json`, explicitly selected with `IRIS_MACOS_REPORT_ONLY=1` and
 Only bounded JSON leaves that workflow. Apps, archives, sources, fixtures and
 native/Cargo scratch are deleted; it never dispatches Release. Optional baseline
 or corpus-fetch failure there records unavailable comparison evidence without
-suppressing the candidate's generated MPEG-4/PNG checks. In production, corpus
+suppressing the pinned runtime's generated MPEG-4/PNG checks. In production, corpus
 fetch and correctness are mandatory. No comparison claims parity, sensor
 RAW demosaic, HDR/HEIF coverage or legal approval.
 

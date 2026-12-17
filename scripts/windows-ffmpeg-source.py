@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Signature-verified source helpers for Windows FFmpeg builds.
 
-The production CLI plan remains pinned to FFmpeg 8.1.3 in
+The production CLI plan remains pinned to FFmpeg 8.1.4 in
 packaging/windows/ffmpeg.json and packaging/linux/ffmpeg.json. Candidate callers
 may pass a separately verified explicit pin to ``stage``; this never changes the
 production default or accepts a test-only prototype's unsigned source or binding
@@ -38,9 +38,9 @@ def source_pin():
     ref = PLAN["ffmpeg"]["source"]
     require(ref == "packaging/linux/ffmpeg.json", "FFmpeg source must reference the approved pin")
     pin = json.loads((ROOT / ref).read_text())
-    require(pin["version"] == "8.1.3", "unapproved FFmpeg version")
-    require(pin["avcodec_version"] == [62, 28, 103], "unapproved FFmpeg ABI")
-    require(pin["url"] == "https://ffmpeg.org/releases/ffmpeg-8.1.3.tar.xz",
+    require(pin["version"] == "8.1.4", "unapproved FFmpeg version")
+    require(pin["avcodec_version"] == [62, 28, 104], "unapproved FFmpeg ABI")
+    require(pin["url"] == "https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz",
             "unapproved FFmpeg source URL")
     for field in ("sha256", "signature_url", "key_url", "fingerprint"):
         require(isinstance(pin.get(field), str) and pin[field], f"missing source field {field}")

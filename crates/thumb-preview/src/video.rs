@@ -200,10 +200,10 @@ fn open_video_decoder(
     parameters: ffmpeg_next::codec::Parameters,
 ) -> Option<ffmpeg_next::codec::decoder::Video> {
     let mut context = ffmpeg_next::codec::context::Context::from_parameters(parameters).ok()?;
-    // FFmpeg 8.1.3's MPEG-1/2 decoder can write out of bounds when slice
-    // threading processes picture data from codec extradata. Frame-only mode
-    // avoids that path; one thread keeps short previews from buffering their
-    // first frame while a frame-thread pool fills.
+    // The MPEG-1/2 decoder can write out of bounds when slice threading
+    // processes picture data from codec extradata. Frame-only mode avoids that
+    // path; one thread keeps short previews from buffering their first frame
+    // while a frame-thread pool fills.
     context.set_threading(preview_threading_config());
     context.decoder().video().ok()
 }

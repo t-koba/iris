@@ -44,7 +44,7 @@ to the upstream source. Iris uses `$ORIGIN/../lib/iris`.
 
 The exact, unmodified corresponding source is included as `source.tar.xz`, with
 `source.tar.xz.asc` and `signing-key.asc`. The official source is also available
-at https://ffmpeg.org/releases/ffmpeg-8.1.3.tar.xz. Verify the SHA-256 in the
+at https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz. Verify the SHA-256 in the
 manifest and verify the signature with the fingerprint recorded there before
 building. The upstream license, copyright notices, configure script, build
 system and source are all in the archive.
@@ -52,7 +52,7 @@ system and source are all in the archive.
 Install a C compiler, binutils, make, nasm, pkg-config, patchelf, and the
 zlib, bzip2 and liblzma development headers/libraries (on Ubuntu:
 `zlib1g-dev libbz2-dev liblzma-dev`). Extract the
-archive, enter `ffmpeg-8.1.3`, and run `./configure --prefix=/absolute/prefix
+archive, enter `ffmpeg-8.1.4`, and run `./configure --prefix=/absolute/prefix
 --libdir=/absolute/prefix/lib` followed by every flag from the manifest's
 `policy.configure_flags` array. Run `make -j2 && make install`. Set each real
 shared library's RUNPATH with `patchelf --set-rpath '$ORIGIN' path/to/library`.
@@ -94,14 +94,13 @@ also supports a compatible replacement through the dynamic loader's normal
 ## Security and system dependencies
 
 The upstream security page (https://ffmpeg.org/security.html) lists fixes for CVE-2026-8461
-and CVE-2026-30999 in 8.1.2; this runtime selects n8.1.3 (libavcodec 62.28.103). The
+and CVE-2026-30999 in 8.1.2; this runtime selects n8.1.4 (libavcodec 62.28.104). The
 upstream n8.1.3 Changelog (https://github.com/FFmpeg/FFmpeg/blob/n8.1.3/Changelog) records
 the 8.1-branch backports for CVE-2026-70628 (DVB subtitle parser signed overflow),
 CVE-2026-70629 (RSCC uninitialized data), CVE-2026-70630 (Screenpresso short deflate
 output), CVE-2026-70631 (TIFF short inflate output) and CVE-2026-70632 (CFHD transform-2
 output width). Debian's tracker lists distribution versions, while NVD/CVE CPE ranges
-describe upstream releases as before 9.0; neither models those 8.1-branch backports in
-n8.1.3, and the upstream security web page has no 8.1.3 section.
+describe upstream releases as before 9.0; neither models those 8.1-branch backports.
 
 The upstream n8.1.4 Changelog (https://github.com/FFmpeg/FFmpeg/blob/n8.1.4/Changelog) adds
 changes in components reached by Iris video previews, including odd-width/last-line and
@@ -110,11 +109,10 @@ bounds or overflow handling. Iris's video-thumbnail path uses libavformat input,
 decoder, and swscale conversion to RGB24 in crates/thumb-preview/src/video.rs. This is a
 source-level applicability mapping; the changelog does not establish that every entry is
 security-related, a CVE, a severity, an affected input, or exploitability in a shipped
-binary. These additional 8.1.4 changes are not part of the selected 8.1.3 source. The
-current release decision retains n8.1.3 and accepts the unresolved residual risk for this
-release; promotion is deferred to a separate review. Untrusted media remains untrusted;
-malformed media must not be assumed safe. This is not proof of shipped-artifact equivalence
-or a broader security review.
+binary. The selected production source includes the n8.1.4 changes following source-authenticity,
+native-build, ABI/dependency-closure and preview checks on Linux, macOS and Windows. Untrusted
+media remains untrusted; malformed media must not be assumed safe. This is not proof of
+shipped-artifact equivalence or a broader security review.
 
 To ship FFmpeg fixes, distributors must update the source/hash/signature pin and rebuild;
 Ubuntu does not update these private bundled libraries. Debian `Depends`

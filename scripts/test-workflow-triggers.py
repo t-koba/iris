@@ -14,7 +14,6 @@ linux = (root / ".github/workflows/linux-ffmpeg-validation.yml").read_text(encod
 
 macos = (root / ".github/workflows/macos-runtime-validation.yml").read_text(encoding="utf-8")
 media_probe = (root / ".github/workflows/windows-media-foundation-probe.yml").read_text(encoding="utf-8")
-source_probe = (root / ".github/workflows/ffmpeg-source-probe.yml").read_text(encoding="utf-8")
 win_validation = (root / ".github/workflows/windows-ffmpeg-validation.yml").read_text(encoding="utf-8")
 parity = (root / ".github/workflows/parity-evidence.yml").read_text(encoding="utf-8")
 vcpkg_bootstrap = (root / "scripts/bootstrap-pinned-vcpkg.ps1").read_text(encoding="utf-8")
@@ -353,7 +352,7 @@ audit_bounds = (
 def macos_workspace_ffmpeg_contract():
     """Workspace checks must bind to the production FFmpeg prefix, not Homebrew."""
     install = ci_step_block("Install system dependencies (macOS)", "test")
-    prepare_name = "Prepare pinned FFmpeg 8.1.3 for macOS workspace checks"
+    prepare_name = "Prepare pinned FFmpeg 8.1.4 for macOS workspace checks"
     prepare = ci_step_block(prepare_name, "test")
     cleanup_name = "Remove pinned macOS FFmpeg workspace runtime"
     cleanup = ci_step_block(cleanup_name, "test")
@@ -487,7 +486,6 @@ def windows_vcpkg_bootstrap_workflow_contract():
                 or not has_run_line(step, command)):
             return False
     ci_commands = (
-        "run: ./scripts/bootstrap-pinned-vcpkg.ps1 -Root .vcpkg-ffmpeg-compatibility -Retries 1 -RetryDelaySeconds 2",
         "run: ./scripts/bootstrap-pinned-vcpkg.ps1 -Root $env:IRIS_PARITY_VCPKG_ROOT -Retries 1 -RetryDelaySeconds 2",
     )
     fallback_test = ci_step_block("Windows pinned vcpkg fallback test", "windows-minimal")
@@ -1071,67 +1069,6 @@ def windows_release_export_mutation_regression():
     )
 
 
-def ffmpeg_source_probe_contract():
-    # The live probe and the test matrix must not depend on each other. Match
-    # the entire probe job to keep the marker check after checkout and log-only.
-    return (
-        ci_matrix_job_has("test", "os: [ubuntu-latest, macos-latest]")
-        and "\n    needs:" not in ci_job_block("test")
-        and ci_step_block("FFmpeg source probe offline regression", "test").startswith(
-            "      - name: FFmpeg source probe offline regression\n"
-            "        if: matrix.os == 'ubuntu-latest'\n"
-            "        run: python3 scripts/test-ffmpeg-source-probe.py\n"
-        )
-        and ci.count("scripts/ffmpeg-source-probe.py") == 1
-        and re.fullmatch(
-            r"""  ffmpeg-source-probe:
-    if: >-
-      github\.event_name == 'workflow_dispatch' &&
-      github\.ref == 'refs/heads/mizu' &&
-      inputs\.native_validation
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@[0-9a-f]{40}(?: #[^\n]+)?
-        with:
-          ref: \$\{\{ github\.sha \}\}
-          persist-credentials: false
-
-(?:      #[^\n]+\n)*      - name: Verify opted-in FFmpeg source candidate
-        if: hashFiles\('ffmpeg-source-probe\.request'\) != ''
-        run: python3 scripts/ffmpeg-source-probe\.py --request ffmpeg-source-probe\.request
-\n*""",
-            ci_job_block("ffmpeg-source-probe"),
-        )
-        # The manual fallback remains dispatch-only, read-only, exact-SHA and log-only.
-        and re.fullmatch(
-            r"""name: [^\n]+
-
-(?:#[^\n]+\n)*on:
-  workflow_dispatch:
-
-permissions:
-  contents: read
-
-jobs:
-  probe:
-    runs-on: ubuntu-24\.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@[0-9a-f]{40}(?: #[^\n]+)?
-        with:
-          ref: \$\{\{ github\.sha \}\}
-          persist-credentials: false
-      - name: Verify upstream candidate
-        run: python3 scripts/ffmpeg-source-probe\.py
-""",
-            source_probe,
-        )
-    )
-
-
 def pdfium_8193_probe_contract():
     # Match the whole job: only manual mizu dispatch, read-only, independent of
     # the test matrix and no artifact upload. The script validates marker bytes.
@@ -1316,9 +1253,6 @@ checks = {
   workflow_call:
 """ in linux
     and all(trigger not in linux for trigger in ("  workflow_dispatch:", "  pull_request:", "  push:")),
-    "FFmpeg source probe runs independently of the test matrix and retains its manual fallback": (
-        ffmpeg_source_probe_contract()
-    ),
     "PDFium 8193 downloads stay in the opted-in, dispatch-only mizu job": pdfium_8193_probe_contract(),
     "Media Foundation probe resolves runner temp from a step, not job-level context": (
         "runner.temp" not in media_probe

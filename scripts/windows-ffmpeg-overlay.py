@@ -3,9 +3,8 @@
 
 The pinned vcpkg baseline (b8dfe957) ffmpeg port fetches FFmpeg 9.0.2 from
 GitHub with a PATCHES list written for that release. The production build must
-instead use the signature-verified 8.1.3 source tree already staged by
-scripts/windows-ffmpeg-source.py. The compatibility gate can supply its own
-verified release tree without changing the production CLI. The offline rewrite
+instead use the signature-verified 8.1.4 source tree already staged by
+scripts/windows-ffmpeg-source.py. The offline rewrite
 validates the exact known baseline fetch shape and replaces only
 that fetch with a direct SOURCE_PATH assignment to the verified local tree.
 
@@ -15,7 +14,7 @@ Fail-closed guarantees:
 - the verified source path must be absolute and free of spaces (a vcpkg
   constraint stated in the baseline portfile) and shell metacharacters;
 - baseline PATCHES are not applied: they target 9.0.2 and are unvalidated for
-  8.1.3. Any required patch must be justified from exact pinned-source context
+  8.1.4. Any required patch must be justified from exact pinned-source context
   in a native build validated by exact-SHA Windows CI.
 
 No download, vcpkg invocation, patch application or native build occurs here.
@@ -108,14 +107,17 @@ def validate_features(features):
     return list(features)
 
 
-def derive(portfile, source_dir, *, source_version="8.1.3"):
+SOURCE_VERSION = "8.1.4"
+
+
+def derive(portfile, source_dir):
     """Rewrite a pinned baseline portfile to use the verified local source tree.
 
     Returns (rewritten_portfile, evidence). The caller supplies the portfile
     text from the pinned vcpkg checkout; this function never reads it from an
     unpinned location.
     """
-    require(re.fullmatch(r"\d+\.\d+\.\d+", source_version), "invalid FFmpeg source version")
+    require(re.fullmatch(r"\d+\.\d+\.\d+", SOURCE_VERSION), "invalid FFmpeg source version")
     require(baseline_patches(), "baseline fetch has no patches")
     matches = FETCH_RE.findall(portfile)
     require(len(matches) == 1, "expected exactly one baseline source fetch")
@@ -130,10 +132,8 @@ def derive(portfile, source_dir, *, source_version="8.1.3"):
     # unescaped Windows path such as D:\a\iris fails at configure time.
     # Forward slashes are accepted for Windows paths by CMake and vcpkg.
     cmake_source = source.replace("\\", "/")
-    production = source_version == "8.1.3"
-    label = "Production" if production else "Compatibility"
     replacement = (
-        f"# {label} overlay: use the signature-verified FFmpeg {source_version} source\n"
+        f"# Production overlay: use the signature-verified FFmpeg {SOURCE_VERSION} source\n"
         "# staged by windows-ffmpeg-source.py. No network fetch or git source.\n"
         'set(SOURCE_PATH "%s")\n' % cmake_source
     )
@@ -150,14 +150,14 @@ def derive(portfile, source_dir, *, source_version="8.1.3"):
         baseline_fetch_sha256=hashlib.sha256(fetch.encode()).hexdigest(),
         baseline_portfile_sha256=hashlib.sha256(portfile.encode()).hexdigest(),
         baseline_ffmpeg_version="9.0.2",
-        **{"production_ffmpeg_version" if production else "source_ffmpeg_version": source_version},
+        production_ffmpeg_version=SOURCE_VERSION,
         source_path=str(source),
         # Identity of the path string, NOT the source tree content. Content
         # attestation is the acquisition manifest source_sha256 (FFmpeg release).
         source_path_sha256=hashlib.sha256(str(source).encode()).hexdigest(),
         baseline_patches_not_applied=baseline_patches(),
         forbidden_features=list(FORBIDDEN_FEATURES),
-        patch_note=f"Baseline patches target FFmpeg 9.0.2 and are unvalidated for {source_version}; "
+        patch_note=f"Baseline patches target FFmpeg 9.0.2 and are unvalidated for {SOURCE_VERSION}; "
                    "none are applied. Any required patch needs exact pinned-source context "
                    "and native validation via exact-SHA Windows CI.",
     )
