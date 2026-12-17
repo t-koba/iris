@@ -104,13 +104,16 @@ class MacOSCompatibility(unittest.TestCase):
 
     def test_paired_smokes_are_isolated_and_only_a_bounded_report_survives(self):
         names = gate.mac.POLICY["libraries"]
-        for drift, stage in ((None, None), ("width", "preview output comparison"),
-                             ("odd width", "odd-width preview output comparison"),
-                             ("height", "preview output comparison"), ("bytes", "preview output comparison"),
-                             ("sha256", "preview output comparison"), ("bad output", "candidate Iris video thumbnail smoke"),
+        for drift, stage in ((None, None), ("width", "baseline synthetic preview comparison"),
+                             ("odd width", "odd-width BGR preview comparison"),
+                             ("odd yuv", None), ("mp4", "MP4/MOV demux preview comparison"),
+                             ("height", "baseline synthetic preview comparison"),
+                             ("bytes", "baseline synthetic preview comparison"), ("sha256", "baseline synthetic preview comparison"),
+                             ("bad output", "candidate Iris video thumbnail smoke"),
                              ("ABI", "ABI and dependency closure comparison"),
                              ("closure", "ABI and dependency closure comparison"),
-                             ("oversize", "report exceeds byte budget"), ("build failure", "candidate FFmpeg build and verification")):
+                             ("oversize", "report exceeds byte budget"),
+                             ("build failure", "candidate FFmpeg build and verification")):
             with self.subTest(drift=drift), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary).resolve()
                 output, cases, targets, smokes, generated = root / "report.json", {}, [], [], []
@@ -185,8 +188,11 @@ class MacOSCompatibility(unittest.TestCase):
                         args[-1].write_bytes(f"clip {args[-1].stem}".encode())
                         return ""
                     binary, clip = args
-                    self.assertIn(clip, generated)
-                    self.assertEqual(clip.read_bytes(), f"clip {clip.stem}".encode())
+                    if clip.stem == "mp4_mpeg4":
+                        self.assertEqual(clip.read_bytes(), (ROOT / gate.MP4_MPEG4_FIXTURE).read_bytes())
+                    else:
+                        self.assertIn(clip, generated)
+                        self.assertEqual(clip.read_bytes(), f"clip {clip.stem}".encode())
                     self.assertEqual(binary.name, "video_thumbnail_smoke")
                     smokes.append((binary, clip))
                     variant = drift if binary.parents[3].name.startswith("candidate-") else None
@@ -194,10 +200,18 @@ class MacOSCompatibility(unittest.TestCase):
                         variant = None
                     elif variant == "odd width":
                         variant = "width"
+                    if variant == "odd yuv" and clip.stem != "odd_yuv420":
+                        variant = None
+                    elif variant == "odd yuv":
+                        variant = "sha256"
+                    if variant == "mp4" and clip.stem != "mp4_mpeg4":
+                        variant = None
+                    elif variant == "mp4":
+                        variant = "sha256"
                     if variant == "bad output":
                         return "Video smoke passed: 32x24, 123 bytes"
                     width = 33 if variant == "width" else 32
-                    height = 25 if variant == "height" else 24
+                    height = 25 if variant == "height" else 16 if clip.stem == "mp4_mpeg4" else 24
                     size = 124 if variant == "bytes" else 123
                     sha256 = ("b" if variant == "sha256" else "a") * 64
                     return f"Video smoke passed: {width}x{height}, {size} bytes, sha256={sha256}"
@@ -215,8 +229,13 @@ class MacOSCompatibility(unittest.TestCase):
                 report = json.loads(output.read_bytes())
                 self.assertEqual(report["status"], "failed" if stage else "passed")
                 self.assertEqual(report.get("stage"), stage)
-                self.assertEqual(len(generated), len(gate.SYNTHETIC_CLIPS))
-                expected_smokes = 2 if drift == "build failure" else 3 if drift == "bad output" else 4
+                if drift == "odd yuv":
+                    self.assertEqual(report["status"], "passed")
+                    self.assertEqual(report["preview_comparison"]["odd_yuv420"], {
+                        "jpeg_output_equal": False, "equality_required": False,
+                    })
+                self.assertEqual(len(generated), len(gate.SYNTHETIC_CLIPS) - 1)
+                expected_smokes = 4 if drift == "build failure" else 5 if drift == "bad output" else 8
                 self.assertEqual(len(smokes), expected_smokes)
                 if drift != "oversize":
                     self.assertEqual(set(report["clips"]), set(gate.SYNTHETIC_CLIPS))

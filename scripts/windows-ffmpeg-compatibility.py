@@ -19,8 +19,10 @@ from tempfile import TemporaryDirectory
 import time
 
 sys.dont_write_bytecode = True
-from ffmpeg_compatibility import (MARKER, MAX_CLIP_BYTES, MAX_REPORT_BYTES, SYNTHETIC_CLIPS,
-                                  preview_identity, requested)
+from ffmpeg_compatibility import (MARKER, MAX_CLIP_BYTES, MAX_REPORT_BYTES,
+                                  MP4_MPEG4_FIXTURE, PREVIEW_COMPARISON_STAGES,
+                                  SYNTHETIC_CLIPS, preview_comparison, requested,
+                                  preview_identity)
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = Path(__file__).resolve()
@@ -99,23 +101,44 @@ def acquire(own, pin):
     return source
 
 
-def synthetic_avi(width, height):
-    """Four uncompressed BGR frames; the vcpkg port ships no ffmpeg CLI."""
+def synthetic_avi(width, height, pixel_format="bgr24"):
+    """Write four deterministic raw AVI frames; the vcpkg port ships no ffmpeg CLI."""
     def chunk(tag, data):
         return tag + struct.pack("<I", len(data)) + data + (b"\0" if len(data) % 2 else b"")
 
     w, h, fps, count = width, height, 4, 4
-    size = w * h * 3
+    if pixel_format == "bgr24":
+        handler, bpp, compression = b"DIB ", 24, 0
+        size = w * h * 3
+        frames = (bytes(c for y in range(h) for x in range(w)
+                        for c in ((x * 4) & 255, (y * 5) & 255, ((x + y + n) * 2) & 255))
+                  for n in range(count))
+    elif pixel_format == "yuv420p":
+        handler = b"I420"
+        bpp, compression = 12, int.from_bytes(handler, "little")
+        chroma_width, chroma_height = (w + 1) // 2, (h + 1) // 2
+        size = w * h + 2 * chroma_width * chroma_height
+
+        def yuv_frames():
+            for n in range(count):
+                y_plane = bytes((x * 3 + y * 5 + n * 7) & 255 for y in range(h) for x in range(w))
+                u_plane = bytes((64 + x * 2 + y * 3 + n * 5) & 255
+                                for y in range(chroma_height) for x in range(chroma_width))
+                v_plane = bytes((192 - x * 3 - y * 2 - n * 7) & 255
+                                for y in range(chroma_height) for x in range(chroma_width))
+                yield y_plane + u_plane + v_plane
+
+        frames = yuv_frames()
+    else:
+        raise ValueError(f"unsupported synthetic AVI pixel format: {pixel_format}")
     avih = struct.pack("<14I", 1_000_000 // fps, size * fps, 0, 0, count, 0, 1, size, w, h, 0, 0, 0, 0)
-    strh = struct.pack("<4s4sIHH8I4h", b"vids", b"DIB ", 0, 0, 0, 0, 1, fps, 0, count, size,
+    strh = struct.pack("<4s4sIHH8I4h", b"vids", handler, 0, 0, 0, 0, 1, fps, 0, count, size,
                        0xFFFFFFFF, 0, 0, 0, w, h)
-    strf = struct.pack("<IiiHHIIiiII", 40, w, h, 1, 24, 0, size, 0, 0, 0, 0)
+    strf = struct.pack("<IiiHHIIiiII", 40, w, h, 1, bpp, compression, size, 0, 0, 0, 0)
     stream = chunk(b"LIST", b"strl" + chunk(b"strh", strh) + chunk(b"strf", strf))
     header = chunk(b"LIST", b"hdrl" + chunk(b"avih", avih) + stream)
-    frames = b"".join(chunk(b"00db", bytes(c for y in range(h) for x in range(w)
-                                          for c in ((x * 4) & 255, (y * 5) & 255, ((x + y + n) * 2) & 255)))
-                       for n in range(count))
-    return chunk(b"RIFF", b"AVI " + header + chunk(b"LIST", b"movi" + frames))
+    frame_chunks = b"".join(chunk(b"00db", frame) for frame in frames)
+    return chunk(b"RIFF", b"AVI " + header + chunk(b"LIST", b"movi" + frame_chunks))
 
 
 def ffmpeg_dlls(files):
@@ -389,11 +412,15 @@ def compare(output, sha):
             registries_cache.mkdir()
             env.update(CARGO_HOME=str(work / "cargo"), VCPKG_DOWNLOADS=str(work / "downloads"),
                        X_VCPKG_REGISTRIES_CACHE=str(registries_cache), VCPKG_DISABLE_METRICS="1")
-            clips = {name: work / f"{name}.avi" for name in SYNTHETIC_CLIPS}
+            clips = {name: work / f"{name}.{'mp4' if name == 'mp4_mpeg4' else 'avi'}"
+                     for name in SYNTHETIC_CLIPS}
             report["clips"] = {}
             for name, (width, height) in SYNTHETIC_CLIPS.items():
                 clip = clips[name]
-                data = synthetic_avi(width, height)
+                if name == "mp4_mpeg4":
+                    data = (ROOT / MP4_MPEG4_FIXTURE).read_bytes()
+                else:
+                    data = synthetic_avi(width, height, "yuv420p" if name == "odd_yuv420" else "bgr24")
                 require(0 < len(data) < MAX_CLIP_BYTES, "synthetic clip exceeds byte budget or is empty")
                 clip.write_bytes(data)
                 report["clips"][name] = dict(sha256=digest(clip), bytes=len(data))
@@ -403,12 +430,14 @@ def compare(output, sha):
             report["stage"] = "ABI, configuration and PE closure comparison"
             require(compatibility_identity(report["production"]) == compatibility_identity(report["candidate"]),
                     "FFmpeg ABI, configuration or PE closure changed")
+            report["preview_comparison"] = {}
             for name in SYNTHETIC_CLIPS:
-                report["stage"] = ("Iris preview output comparison" if name == "baseline" else
-                                    "odd-width preview output comparison")
-                require(report["production"]["smoke"]["previews"][name] ==
-                        report["candidate"]["smoke"]["previews"][name],
-                        f"Iris {name} thumbnail output changed")
+                report["stage"] = PREVIEW_COMPARISON_STAGES[name]
+                comparison, error = preview_comparison(
+                    name, report["production"]["smoke"]["previews"][name],
+                    report["candidate"]["smoke"]["previews"][name])
+                report["preview_comparison"][name] = comparison
+                require(error is None, error or "preview comparison failed")
             report["stage"] = "cleanup"
         report.update(status="passed", stage="complete")
     except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:

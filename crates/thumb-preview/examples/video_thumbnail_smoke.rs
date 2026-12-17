@@ -1,4 +1,4 @@
-//! Exercises Iris's decoder against a generated validation clip.
+//! Exercises Iris's decoder against validation video clips.
 
 use sha2::{Digest, Sha256};
 
@@ -23,9 +23,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         iris_thumb_preview::video::extract_video_thumbnail(path.as_ref(), 32)
             .ok_or("Iris video thumbnail extraction failed")?
     };
-    if thumbnail.width != 32 || thumbnail.height != 24 || !thumbnail.data.starts_with(&[0xff, 0xd8])
+    if thumbnail.width == 0
+        || thumbnail.height == 0
+        || thumbnail.width > 32
+        || thumbnail.height > 32
+        || !thumbnail.data.starts_with(&[0xff, 0xd8])
     {
-        return Err("video thumbnail dimensions or JPEG encoding are incorrect".into());
+        return Err("video thumbnail exceeds the requested bounds or is not JPEG".into());
     }
     let sha256 = Sha256::digest(&thumbnail.data)
         .iter()

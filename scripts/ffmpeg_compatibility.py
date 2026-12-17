@@ -7,7 +7,36 @@ CANDIDATE_VERSION = "8.1.4"
 MARKER = "ffmpeg-8.1.4-compatibility.request"
 MAX_CLIP_BYTES = 1024 * 1024
 MAX_REPORT_BYTES = 64 * 1024
-SYNTHETIC_CLIPS = {"baseline": (64, 48), "odd_width": (65, 49)}
+MP4_MPEG4_FIXTURE = "crates/thumb-preview/tests/fixtures/red-blue-32x16.mp4"
+SYNTHETIC_CLIPS = {
+    "baseline": (64, 48),
+    "odd_width": (65, 49),
+    "odd_yuv420": (65, 49),
+    "mp4_mpeg4": (32, 16),
+}
+# FFmpeg 8.1.4 changes the odd-width YUV-to-RGB last-pixel path. Record that
+# thumbnail comparison for review instead of treating the change as a
+# compatibility failure; decoding and output dimensions remain required.
+OBSERVATION_ONLY_CLIPS = frozenset({"odd_yuv420"})
+PREVIEW_COMPARISON_STAGES = {
+    "baseline": "baseline synthetic preview comparison",
+    "odd_width": "odd-width BGR preview comparison",
+    "odd_yuv420": "odd-width YUV420 preview observation",
+    "mp4_mpeg4": "MP4/MOV demux preview comparison",
+}
+
+
+def preview_comparison(name, production, candidate):
+    """Return the observed relation and any failure under the comparison policy."""
+    equal = production == candidate
+    required = name not in OBSERVATION_ONLY_CLIPS
+    result = {"jpeg_output_equal": equal, "equality_required": required}
+    if required and not equal:
+        return result, f"candidate {name} preview output differs from production"
+    if not required and (production["width"], production["height"]) != \
+            (candidate["width"], candidate["height"]):
+        return result, "candidate odd-width YUV420 preview dimensions changed"
+    return result, None
 
 
 def requested(root, env, version=CANDIDATE_VERSION):

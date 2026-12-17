@@ -185,16 +185,32 @@ class WindowsCompatibility(unittest.TestCase):
             with self.subTest(unexpected=unexpected), self.assertRaisesRegex(ValueError, "unexpected FFmpeg DLL"):
                 gate.ffmpeg_dlls({**files, unexpected: None})
 
-    def test_synthetic_avi_stream_headers(self):
+    def test_video_fixture_headers(self):
+        fixture = gate.ROOT / gate.MP4_MPEG4_FIXTURE
+        mp4 = fixture.read_bytes()
+        self.assertEqual(mp4[4:8], b"ftyp")
+        self.assertIn(b"mp4v", mp4)
+        self.assertLess(len(mp4), gate.MAX_CLIP_BYTES)
         for name, (width, height) in gate.SYNTHETIC_CLIPS.items():
+            if name == "mp4_mpeg4":
+                continue
             with self.subTest(clip=name):
-                data = gate.synthetic_avi(width, height)
+                yuv420 = name == "odd_yuv420"
+                pixel_format = "yuv420p" if yuv420 else "bgr24"
+                data = gate.synthetic_avi(width, height, pixel_format)
                 self.assertEqual((data[:4], data[8:12]), (b"RIFF", b"AVI "))
+                size = (width * height + 2 * ((width + 1) // 2) * ((height + 1) // 2)
+                        if yuv420 else width * height * 3)
+                handler, bpp, compression = ((b"I420", 12, int.from_bytes(b"I420", "little"))
+                                             if yuv420 else (b"DIB ", 24, 0))
                 header = struct.unpack_from("<4s4sIHH8I4h", data, data.index(b"strh") + 8)
-                self.assertEqual(header[:2], (b"vids", b"DIB "))
-                self.assertEqual(header[5:13], (0, 1, 4, 0, 4, width * height * 3, 0xFFFFFFFF, 0))
+                self.assertEqual(header[:2], (b"vids", handler))
+                self.assertEqual(header[5:13], (0, 1, 4, 0, 4, size, 0xFFFFFFFF, 0))
                 self.assertEqual(header[13:], (0, 0, width, height))
+                bitmap = struct.unpack_from("<IiiHHII", data, data.index(b"strf") + 8)
+                self.assertEqual(bitmap, (40, width, height, 1, bpp, compression, size))
                 self.assertEqual(struct.unpack_from("<II", data, 64), (width, height))
+                self.assertEqual(struct.unpack_from("<I", data, data.index(b"00db") + 4)[0], size)
                 self.assertEqual(struct.unpack_from("<I", data, 4)[0], len(data) - 8)
 
     def test_runtime_attribution_and_configuration(self):
@@ -223,8 +239,10 @@ class WindowsCompatibility(unittest.TestCase):
 
     def test_paired_result_gating_and_cleanup(self):
         for change, stage in ((None, "complete"), ("closure", "ABI, configuration and PE closure comparison"),
-                              ("hash", "Iris preview output comparison"),
-                              ("odd hash", "odd-width preview output comparison"), ("build", "test build"),
+                              ("hash", "baseline synthetic preview comparison"),
+                              ("odd hash", "odd-width BGR preview comparison"),
+                              ("odd yuv hash", "complete"),
+                              ("mp4 hash", "MP4/MOV demux preview comparison"), ("build", "test build"),
                               ("oversized", "report exceeds byte budget")):
             with self.subTest(change=change), TemporaryDirectory() as temp:
                 output, scratch = Path(temp) / "report.json", []
@@ -236,9 +254,13 @@ class WindowsCompatibility(unittest.TestCase):
                     for name, clip in clips.items():
                         self.assertEqual(clip.parent, own.parent)
                         data = clip.read_bytes()
-                        self.assertEqual((data[:4], data[8:12]), (b"RIFF", b"AVI "))
-                        self.assertEqual(struct.unpack_from("<I", data, 4)[0], len(data) - 8)
-                        self.assertEqual(struct.unpack_from("<II", data, 64), gate.SYNTHETIC_CLIPS[name])
+                        if name == "mp4_mpeg4":
+                            self.assertEqual(data[4:8], b"ftyp")
+                            self.assertIn(b"mp4v", data)
+                        else:
+                            self.assertEqual((data[:4], data[8:12]), (b"RIFF", b"AVI "))
+                            self.assertEqual(struct.unpack_from("<I", data, 4)[0], len(data) - 8)
+                            self.assertEqual(struct.unpack_from("<II", data, 64), gate.SYNTHETIC_CLIPS[name])
                         self.assertEqual(gate.digest(clip), report["clips"][name]["sha256"])
                     self.assertEqual(pin["version"], "8.1.3" if kind == "production" else "8.1.4")
                     (own / "native-dummy").write_bytes(b"mocked native output")
@@ -249,8 +271,11 @@ class WindowsCompatibility(unittest.TestCase):
                     previews = {}
                     for name in gate.SYNTHETIC_CLIPS:
                         changed = ((drift == "hash" and name == "baseline") or
-                                   (drift == "odd hash" and name == "odd_width"))
-                        previews[name] = dict(sha256=("z" * gate.MAX_REPORT_BYTES if drift == "oversized" else
+                                   (drift == "odd hash" and name == "odd_width") or
+                                   (drift == "odd yuv hash" and name == "odd_yuv420") or
+                                   (drift == "mp4 hash" and name == "mp4_mpeg4"))
+                        previews[name] = dict(width=32, height=16 if name == "mp4_mpeg4" else 24, bytes=120,
+                                              sha256=("z" * gate.MAX_REPORT_BYTES if drift == "oversized" else
                                                       "changed" if changed else "same"))
                     return dict(pe_imports={"exe": ["other.dll" if drift == "closure" else "codec.dll"]},
                                 libraries={}, smoke=dict(loaded_from_stage={name: ["codec.dll"] for name in gate.SYNTHETIC_CLIPS},
@@ -265,13 +290,18 @@ class WindowsCompatibility(unittest.TestCase):
                 with patch.dict(os.environ, {"RUNNER_TEMP": temp}), patch.object(sys, "platform", "win32"), \
                         patch.object(gate, "run", side_effect=run), \
                         patch.object(gate, "build_and_smoke", side_effect=build), redirect_stdout(io.StringIO()):
-                    self.assertEqual(gate.compare(output, SHA), int(change is not None))
+                    self.assertEqual(gate.compare(output, SHA),
+                                     int(change not in (None, "odd yuv hash")))
                 self.assertEqual(len(scratch), 2)
                 self.assertEqual(list(Path(temp).iterdir()), [output])
                 self.assertLessEqual(output.stat().st_size, gate.MAX_REPORT_BYTES)
                 result = json.loads(output.read_text())
                 self.assertEqual(result.get("stage", result.get("error")), stage)
                 self.assertEqual(result["source_sha"], SHA)
+                if change == "odd yuv hash":
+                    self.assertEqual(result["preview_comparison"]["odd_yuv420"], {
+                        "jpeg_output_equal": False, "equality_required": False,
+                    })
 
 
 if __name__ == "__main__":

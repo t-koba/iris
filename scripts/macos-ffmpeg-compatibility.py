@@ -11,7 +11,10 @@ import sys
 from tempfile import TemporaryDirectory
 
 sys.dont_write_bytecode = True
-from ffmpeg_compatibility import MAX_CLIP_BYTES, MAX_REPORT_BYTES, SYNTHETIC_CLIPS, preview_identity, requested
+from ffmpeg_compatibility import (MAX_CLIP_BYTES, MAX_REPORT_BYTES,
+                                  MP4_MPEG4_FIXTURE, PREVIEW_COMPARISON_STAGES,
+                                  SYNTHETIC_CLIPS, preview_comparison, requested,
+                                  preview_identity)
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("macos_ffmpeg", ROOT / "scripts/macos-ffmpeg.py")
@@ -74,13 +77,23 @@ def build_and_smoke(own, clips, sdk, candidate, report):
         check_executable(generator, paths, sdk, ("avcodec", "avformat", "avfilter"))
         report["clips"] = {}
         for name, (width, height) in SYNTHETIC_CLIPS.items():
-            source, encoder = (("testsrc2", ("-c:v", "mpeg4")) if name == "baseline" else
-                               ("testsrc", ("-c:v", "rawvideo", "-pix_fmt", "bgr24")))
             clip = clips[name]
-            mac.run(generator, "-nostdin", "-v", "error", "-f", "lavfi", "-i",
-                    f"{source}=size={width}x{height}:rate=4", "-frames:v", "4", *encoder,
-                    "-threads", "1", "-fflags", "+bitexact", "-flags:v", "+bitexact",
-                    "-an", "-fs", str(MAX_CLIP_BYTES), clip, cwd=own, env=env)
+            if name == "mp4_mpeg4":
+                clip.write_bytes((ROOT / MP4_MPEG4_FIXTURE).read_bytes())
+            else:
+                if name == "baseline":
+                    source, encoder = "testsrc2", ("-c:v", "mpeg4")
+                elif name == "odd_width":
+                    source, encoder = "testsrc", ("-c:v", "rawvideo", "-pix_fmt", "bgr24")
+                elif name == "odd_yuv420":
+                    source, encoder = "testsrc", ("-vf", "format=yuv420p", "-c:v", "rawvideo",
+                                                    "-pix_fmt", "yuv420p")
+                else:
+                    raise ValueError(f"unknown synthetic clip: {name}")
+                mac.run(generator, "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                        f"{source}=size={width}x{height}:rate=4", "-frames:v", "4", *encoder,
+                        "-threads", "1", "-fflags", "+bitexact", "-flags:v", "+bitexact",
+                        "-an", "-fs", str(MAX_CLIP_BYTES), clip, cwd=own, env=env)
             size = clip.stat().st_size
             require(0 < size < MAX_CLIP_BYTES, "synthetic clip exceeded its byte budget or is empty")
             report["clips"][name] = dict(bytes=size, sha256=digest(clip))
@@ -122,18 +135,21 @@ def compare(output, sha):
             mac.run("cargo", "fetch", "--locked", cwd=ROOT,
                     env=dict(os.environ, CARGO_HOME=str(work / "cargo"), TMPDIR=str(work)),
                     seconds=mac.setting("IRIS_FFMPEG_FETCH_SECONDS", 300))
-            clips = {name: work / f"{name}.avi" for name in SYNTHETIC_CLIPS}
+            clips = {name: work / f"{name}.{'mp4' if name == 'mp4_mpeg4' else 'avi'}"
+                     for name in SYNTHETIC_CLIPS}
             for candidate_build, kind in ((False, "production"), (True, "candidate")):
                 with TemporaryDirectory(prefix=kind + "-", dir=work) as scratch:
                     report[kind] = build_and_smoke(Path(scratch), clips, sdk, candidate_build, report)
             production, candidate = report["production"], report["candidate"]
             report["stage"] = "ABI and dependency closure comparison"
             require(abi_and_closure(production) == abi_and_closure(candidate), "ABI or Mach-O dependency closure changed")
+            report["preview_comparison"] = {}
             for name in SYNTHETIC_CLIPS:
-                report["stage"] = ("preview output comparison" if name == "baseline" else
-                                    "odd-width preview output comparison")
-                require(production["smoke"]["previews"][name] == candidate["smoke"]["previews"][name],
-                        f"Iris {name} video preview output changed")
+                report["stage"] = PREVIEW_COMPARISON_STAGES[name]
+                comparison, error = preview_comparison(
+                    name, production["smoke"]["previews"][name], candidate["smoke"]["previews"][name])
+                report["preview_comparison"][name] = comparison
+                require(error is None, error or "preview comparison failed")
             report["stage"] = "temporary directory cleanup"
         report["status"] = "passed"
         del report["stage"]

@@ -45,13 +45,13 @@ IRIS_SNAPSHOT_UPDATE=1 cargo test -p iris-ui-shell --test integration_smoke
 
 現行の製品ピンは FFmpeg 8.1.3（libavcodec 62.28.103）です。FFmpeg 公式ダウンロードページでは 9.1（2026-11-20 公開）が最新 stable で、n9.1 の libavcodec は 63.24.100 です。8.1.4 候補は同じ ABI 系の 62.28.104 です。ロック済み `ffmpeg-sys-next` 9.0.1 のビルドスクリプトは `ffmpeg_8_1`（62.28）と `ffmpeg_9_0`（63.1）の両方を認識します。このため 9.1 は現行ピンからの major ABI 移行ですが、binding の crate version だけを理由に候補外にはできません。実際の各 OS ビルドと API 互換性を別途検証する必要があります。
 
-n8.1.4 の Changelog には、最終行・奇数幅の書き込み境界を含む libswscale、H.264/H.265 decoder / parser、MOV などの demux 処理の変更があります。Iris の動画サムネイルは libavformat で入力し、選択された video decoder を通して RGB24 に swscale 変換します（`crates/thumb-preview/src/video.rs`）。現在の比較用 smoke は 64×48 MPEG-4 と 65×49 非圧縮 BGR を使い、基本的な decode / odd-dimension swscale の一致を確かめます。これは H.264/H.265 decoder の変更や全 demux 形式の互換性を検証するものではありません。
+n8.1.4 の Changelog には、最終行・奇数幅の書き込み境界を含む libswscale、H.264/H.265 decoder / parser、MOV などの demux 処理の変更があります。Iris の動画サムネイルは libavformat で入力し、選択された video decoder を通して RGB24 に swscale 変換します（`crates/thumb-preview/src/video.rs`）。互換性 smoke は、64×48 MPEG-4 AVI、65×49 非圧縮 BGR AVI、65×49 raw YUV420P AVI、および既存の 32×16 MPEG-4 MP4 fixture（`crates/thumb-preview/tests/fixtures/red-blue-32x16.mp4`）を使います。最後の 2 つは odd-width YUV→RGB と MOV demux の経路をそれぞれ含みます。8.1.4 で変更された odd-width YUV の JPEG byte equality は比較値として記録しますが、既知の変換修正を parity failure と誤認しないよう成功条件にはしません。decode 成功と出力寸法は必須で、残りの fixture は production と byte equality を要求します。MP4 fixture は単純な MPEG-4 sample のみであり、H.264/H.265 decoder / parser や各種 container の互換性を証明するものではありません。
 
 FFmpeg の security ページは CVE の修正を主に major release ごとに掲載しています。n8.1.3 の Changelog には 8.1 ブランチへの CVE-2026-70628〜70632 の backport が記載されています。また n8.1.3 と n8.1.4 のソースミラーでは AV1 の primary-reference 境界チェックと RASC move 用 scratch buffer が確認でき、9.0 の CVE 一覧だけから 8.1.3 に未修正と判断することはできません。一方、Changelog はすべての変更の CVE・severity・対象入力や配布バイナリでの exploitability を示すものではなく、これらのソース確認も署名検証済み配布アーカイブのレビューに代わりません。壊れたメディアは引き続き untrusted です。
 
-この比較の marker は `mizu` ブランチのリポジトリ直下にある通常ファイル `ffmpeg-8.1.4-compatibility.request` で、内容は改行なしの `8.1.4` に限ります。`CI` を同ブランチで手動 dispatch した場合に限り、Linux x64・macOS・Windows x64 の各 compatibility job が候補と 8.1.3 を署名・SHA-256 確認後に別々にビルドし、ABI / dependency closure と上記 smoke の結果を比較します。marker がなければ build は行わず、不正な内容や symlink は失敗します。検証後は marker を削除します。
+この比較の marker は `mizu` ブランチのリポジトリ直下にある通常ファイル `ffmpeg-8.1.4-compatibility.request` で、内容は改行なしの `8.1.4` に限ります。`CI` を同ブランチで手動 dispatch した場合に限り、Linux x64・macOS・Windows x64 の各 compatibility job が候補と 8.1.3 を署名・SHA-256 確認後に別々にビルドし、ABI / dependency closure と上記 smoke の結果を比較します。以前の snapshot の成功は新しい MP4/YUV420 入力を含まないため、現在の gate の結果は exact SHA で再取得します。marker がなければ build は行わず、不正な内容や symlink は失敗します。検証後は marker を削除します。
 
-今回の評価では現行リリースの 8.1.3 ピンを維持し、8.1.4 も 9.1 も昇格しません。8.1.4 の認証済み native builds と、変更の影響を受ける codec / container を含む互換性証拠を得てから後続リリース向けに判断します。9.1 は ABI 移行として別に評価します。この判断は出荷 artifact の同一性や広範な脆弱性レビュー完了を示しません。
+決定は、現行リリースでは 8.1.3 の pin を維持し、変更しないことです。8.1.4 の署名確認、native builds、ABI と dependency closure は三 OS で既に確認していますが、今回追加した MP4/YUV420 smoke の exact-SHA 結果は未取得で、H.264/H.265 decoder / parser の比較もありません。これらを含む限定的な証拠をレビューしてから、8.1.4 を後続リリース向けに再評価します。9.1 は major ABI 移行であり、native compatibility evidence がないため今回の候補にはしません。この比較は出荷 artifact の同一性や広範な脆弱性レビュー完了を示しません。
 
 ### PDFium 8193 候補の検証
 
