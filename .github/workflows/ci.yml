@@ -26,7 +26,7 @@ on:
         type: boolean
         default: false
       native_validation:
-        description: Run native FFmpeg/PDFium validation and experiment jobs
+        description: Run optional native/PDFium diagnostics; production FFmpeg checks also run on manual mizu CI
         type: boolean
         default: false
       windows_release_rehearsal:
@@ -852,8 +852,10 @@ jobs:
       - name: Workflow contract regressions
         run: python3 scripts/test-workflow-triggers.py
 
+  # The dispatcher cannot set inputs; keep only these production validators on mizu
+  # by default, leaving PDFium candidates, prototypes, and experiments opted in.
   linux-ffmpeg-validation:
-    if: github.event_name == 'workflow_dispatch' && inputs.native_validation
+    if: github.event_name == 'workflow_dispatch' && (inputs.native_validation || github.ref == 'refs/heads/mizu')
     permissions:
       contents: read
     uses: ./.github/workflows/linux-ffmpeg-validation.yml
@@ -865,7 +867,7 @@ jobs:
     uses: ./.github/workflows/windows-ffmpeg-prototype.yml
 
   windows-ffmpeg-validation:
-    if: github.event_name == 'workflow_dispatch' && inputs.native_validation
+    if: github.event_name == 'workflow_dispatch' && (inputs.native_validation || github.ref == 'refs/heads/mizu')
     permissions:
       contents: read
       attestations: read
@@ -880,7 +882,7 @@ jobs:
     uses: ./.github/workflows/windows-media-foundation-probe.yml
 
   macos-runtime-validation:
-    if: github.event_name == 'workflow_dispatch' && inputs.native_validation
+    if: github.event_name == 'workflow_dispatch' && (inputs.native_validation || github.ref == 'refs/heads/mizu')
     permissions:
       contents: read
     uses: ./.github/workflows/macos-runtime-validation.yml

@@ -11,9 +11,6 @@ root = Path(__file__).resolve().parents[1]
 ci = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
 prototype = (root / ".github/workflows/windows-ffmpeg-prototype.yml").read_text(encoding="utf-8")
 linux = (root / ".github/workflows/linux-ffmpeg-validation.yml").read_text(encoding="utf-8")
-native_ffmpeg = (
-    root / ".github/workflows/ffmpeg-native-validation.yml"
-).read_text(encoding="utf-8")
 macos = (root / ".github/workflows/macos-runtime-validation.yml").read_text(encoding="utf-8")
 media_probe = (root / ".github/workflows/windows-media-foundation-probe.yml").read_text(encoding="utf-8")
 win_validation = (root / ".github/workflows/windows-ffmpeg-validation.yml").read_text(encoding="utf-8")
@@ -148,32 +145,35 @@ def ci_matrix_job_has(name, *needles, workflow=ci):
 
 
 def native_ffmpeg_dispatch_contract():
-    triggers = native_ffmpeg.split("on:\n", 1)[1].split("\npermissions:\n", 1)[0]
+    """The active CI workflow routes only production validators on manual mizu runs."""
+    condition = (
+        "if: github.event_name == 'workflow_dispatch' && "
+        "(inputs.native_validation || github.ref == 'refs/heads/mizu')"
+    )
     expected = {
         "linux-ffmpeg-validation": "./.github/workflows/linux-ffmpeg-validation.yml",
         "macos-runtime-validation": "./.github/workflows/macos-runtime-validation.yml",
         "windows-ffmpeg-validation": "./.github/workflows/windows-ffmpeg-validation.yml",
     }
-    jobs = re.findall(
-        r"(?m)^  ([a-zA-Z0-9_-]+):\n", native_ffmpeg.split("jobs:\n", 1)[1],
-    )
     return (
-        triggers == "  workflow_dispatch:\n"
-        and jobs == list(expected)
+        not (root / ".github/workflows/ffmpeg-native-validation.yml").exists()
         and all(
-            ci_job_has(
-                name,
-                "if: github.ref == 'refs/heads/mizu'",
-                f"uses: {workflow}",
-                workflow=native_ffmpeg,
-            )
+            ci_job_has(name, condition, f"uses: {workflow}")
             for name, workflow in expected.items()
         )
+        and ci.count(f"uses: {expected['linux-ffmpeg-validation']}") == 1
+        and ci.count(macos_call) == 1
         and ci_job_has(
             "windows-ffmpeg-validation",
-            "attestations: read",
-            "validate_pdfium_candidate: false",
-            workflow=native_ffmpeg,
+            "validate_pdfium_candidate: ${{ inputs.validate_pdfium_candidate }}",
+        )
+        and ci_job_has(
+            "windows-ffmpeg-prototype",
+            "if: github.event_name == 'workflow_dispatch' && inputs.native_validation",
+        )
+        and ci_job_has(
+            "windows-media-foundation-probe",
+            "if: github.event_name == 'workflow_dispatch' && inputs.native_validation",
         )
     )
 
@@ -1276,13 +1276,7 @@ checks = {
             ("IRIS_PROTOTYPE_VCPKG_BOOTSTRAP_RETRY_DELAY_SECONDS", 2),
         )
     ),
-    "Native FFmpeg validation dispatch runs only on the exact mizu head": native_ffmpeg_dispatch_contract(),
-    "CI invokes the Linux runtime audit only on manual dispatch": """  linux-ffmpeg-validation:
-    if: github.event_name == 'workflow_dispatch' && inputs.native_validation
-    permissions:
-      contents: read
-    uses: ./.github/workflows/linux-ffmpeg-validation.yml
-""" in ci,
+    "CI dispatch on mizu routes only the production FFmpeg validators by default": native_ffmpeg_dispatch_contract(),
     "Linux runtime audit is reusable, not independently registered": """on:
   workflow_call:
 """ in linux
@@ -1296,12 +1290,6 @@ checks = {
         and "if: always()" in media_probe
         and "actions/upload-artifact@" not in media_probe
     ),
-    "CI invokes the macOS runtime audit only on manual dispatch": """  macos-runtime-validation:
-    if: github.event_name == 'workflow_dispatch' && inputs.native_validation
-    permissions:
-      contents: read
-    uses: ./.github/workflows/macos-runtime-validation.yml
-""" in ci and ci.count(macos_call) == 1,
     "macOS workspace checks use the pinned production FFmpeg prefix": macos_workspace_ffmpeg_contract(),
     "macOS runtime audit is workflow_call only": """on:
   workflow_call:
@@ -1564,7 +1552,7 @@ permissions:
         type: boolean
         default: false
       native_validation:
-        description: Run native FFmpeg/PDFium validation and experiment jobs
+        description: Run optional native/PDFium diagnostics; production FFmpeg checks also run on manual mizu CI
         type: boolean
         default: false
       windows_release_rehearsal:
@@ -1601,13 +1589,6 @@ permissions:
             "if recorded != required:",
         ))
     ),
-    "CI invokes Windows native validation only on manual dispatch": """  windows-ffmpeg-validation:
-    if: github.event_name == 'workflow_dispatch' && inputs.native_validation
-    permissions:
-      contents: read
-      attestations: read
-    uses: ./.github/workflows/windows-ffmpeg-validation.yml
-""" in ci,
     "Windows native validation is workflow_call only with a gated asset export": """on:
   workflow_call:
     inputs:
