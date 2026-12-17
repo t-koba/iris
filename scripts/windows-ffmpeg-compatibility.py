@@ -20,7 +20,7 @@ import time
 
 sys.dont_write_bytecode = True
 from ffmpeg_compatibility import (MARKER, MAX_CLIP_BYTES, MAX_REPORT_BYTES,
-                                  MP4_MPEG4_FIXTURE, PREVIEW_COMPARISON_STAGES,
+                                  FIXTURE_PATHS, PREVIEW_COMPARISON_STAGES,
                                   SYNTHETIC_CLIPS, preview_comparison, requested,
                                   preview_identity)
 
@@ -417,8 +417,8 @@ def compare(output, sha):
             report["clips"] = {}
             for name, (width, height) in SYNTHETIC_CLIPS.items():
                 clip = clips[name]
-                if name == "mp4_mpeg4":
-                    data = (ROOT / MP4_MPEG4_FIXTURE).read_bytes()
+                if name in FIXTURE_PATHS:
+                    data = (ROOT / FIXTURE_PATHS[name]).read_bytes()
                 else:
                     data = synthetic_avi(width, height, "yuv420p" if name == "odd_yuv420" else "bgr24")
                 require(0 < len(data) < MAX_CLIP_BYTES, "synthetic clip exceeds byte budget or is empty")

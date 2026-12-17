@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 
 sys.dont_write_bytecode = True
 from ffmpeg_compatibility import (MAX_CLIP_BYTES, MAX_REPORT_BYTES,
-                                  MP4_MPEG4_FIXTURE, PREVIEW_COMPARISON_STAGES,
+                                  FIXTURE_PATHS, PREVIEW_COMPARISON_STAGES,
                                   SYNTHETIC_CLIPS, preview_comparison, requested,
                                   preview_identity)
 
@@ -78,8 +78,8 @@ def build_and_smoke(own, clips, sdk, candidate, report):
         report["clips"] = {}
         for name, (width, height) in SYNTHETIC_CLIPS.items():
             clip = clips[name]
-            if name == "mp4_mpeg4":
-                clip.write_bytes((ROOT / MP4_MPEG4_FIXTURE).read_bytes())
+            if name in FIXTURE_PATHS:
+                clip.write_bytes((ROOT / FIXTURE_PATHS[name]).read_bytes())
             else:
                 if name == "baseline":
                     source, encoder = "testsrc2", ("-c:v", "mpeg4")

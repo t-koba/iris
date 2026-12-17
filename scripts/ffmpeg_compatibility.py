@@ -8,11 +8,16 @@ MARKER = "ffmpeg-8.1.4-compatibility.request"
 MAX_CLIP_BYTES = 1024 * 1024
 MAX_REPORT_BYTES = 64 * 1024
 MP4_MPEG4_FIXTURE = "crates/thumb-preview/tests/fixtures/red-blue-32x16.mp4"
+# Synthetic MPEG-2 AVI exercises the decoder under review. Windows vcpkg
+# builds omit the ffmpeg CLI, so keep its input with the shared fixtures.
+MPEG2_AVI_FIXTURE = "crates/thumb-preview/tests/fixtures/mpeg2-32x24.avi"
+FIXTURE_PATHS = {"mp4_mpeg4": MP4_MPEG4_FIXTURE, "mpeg2_avi": MPEG2_AVI_FIXTURE}
 SYNTHETIC_CLIPS = {
     "baseline": (64, 48),
     "odd_width": (65, 49),
     "odd_yuv420": (65, 49),
     "mp4_mpeg4": (32, 16),
+    "mpeg2_avi": (32, 24),
 }
 # FFmpeg 8.1.4 changes the odd-width YUV-to-RGB last-pixel path. Record that
 # thumbnail comparison for review instead of treating the change as a
@@ -23,6 +28,7 @@ PREVIEW_COMPARISON_STAGES = {
     "odd_width": "odd-width BGR preview comparison",
     "odd_yuv420": "odd-width YUV420 preview observation",
     "mp4_mpeg4": "MP4/MOV demux preview comparison",
+    "mpeg2_avi": "MPEG-2 AVI preview comparison",
 }
 
 

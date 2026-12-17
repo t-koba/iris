@@ -144,14 +144,14 @@ class CandidateContracts(unittest.TestCase):
         output = root / "compatibility.json"
         self.assertEqual(gate.SYNTHETIC_CLIPS, {
             "baseline": (64, 48), "odd_width": (65, 49), "odd_yuv420": (65, 49),
-            "mp4_mpeg4": (32, 16),
+            "mp4_mpeg4": (32, 16), "mpeg2_avi": (32, 24),
         })
 
-        for closure_drift, baseline_drift, odd_drift, yuv_drift, yuv_dimensions_drift, mp4_drift in (
-            (False, False, False, False, False, False), (True, False, False, False, False, False),
-            (False, True, False, False, False, False), (False, False, True, False, False, False),
-            (False, False, False, True, False, False), (False, False, False, False, True, False),
-            (False, False, False, False, False, True),
+        for closure_drift, baseline_drift, odd_drift, yuv_drift, yuv_dimensions_drift, mp4_drift, mpeg2_drift in (
+            (False, False, False, False, False, False, False), (True, False, False, False, False, False, False),
+            (False, True, False, False, False, False, False), (False, False, True, False, False, False, False),
+            (False, False, False, True, False, False, False), (False, False, False, False, True, False, False),
+            (False, False, False, False, False, True, False), (False, False, False, False, False, False, True),
         ):
             def build(work, clips, env, candidate, report):
                 self.assertEqual(work.parent, root)
@@ -178,14 +178,17 @@ class CandidateContracts(unittest.TestCase):
                                         sha256="d" * 64 if candidate and yuv_drift else "a" * 64),
                     "mp4_mpeg4": dict(width=32, height=16, bytes=120,
                                        sha256="e" * 64 if candidate and mp4_drift else "a" * 64),
+                    "mpeg2_avi": dict(width=32, height=24, bytes=120,
+                                      sha256="f" * 64 if candidate and mpeg2_drift else "a" * 64),
                 }
                 return dict(libraries={"libavcodec.so.62": dict(version=[62, 28, 103 + candidate], dependencies={})},
                             smoke=dict(previews=previews,
                                        closure={"system": {"libc.so.6": "drift" if candidate and closure_drift else "same"}}))
 
-            failed = closure_drift or baseline_drift or odd_drift or yuv_dimensions_drift or mp4_drift
+            failed = closure_drift or baseline_drift or odd_drift or yuv_dimensions_drift or mp4_drift or mpeg2_drift
             with self.subTest(closure=closure_drift, baseline=baseline_drift, odd=odd_drift,
-                              yuv=yuv_drift, yuv_dimensions=yuv_dimensions_drift, mp4=mp4_drift), \
+                              yuv=yuv_drift, yuv_dimensions=yuv_dimensions_drift, mp4=mp4_drift,
+                              mpeg2=mpeg2_drift), \
                  patch.dict(os.environ, RUNNER_TEMP=str(root), GITHUB_SHA="abc", LD_LIBRARY_PATH="/wrong"), \
                  patch.dict(gate.FFMPEG, run=lambda *args: "abc"), patch.object(subprocess, "run") as fetch, \
                  patch.object(gate, "build_and_smoke", side_effect=build) as builder, redirect_stderr(io.StringIO()):
@@ -206,6 +209,8 @@ class CandidateContracts(unittest.TestCase):
                 self.assertFalse(report["preview_comparison"]["odd_yuv420"]["equality_required"])
             elif mp4_drift:
                 self.assertEqual(report["stage"], "MP4/MOV demux preview comparison")
+            elif mpeg2_drift:
+                self.assertEqual(report["stage"], "MPEG-2 AVI preview comparison")
             else:
                 self.assertNotIn("stage", report)
                 self.assertEqual(report["preview_comparison"]["odd_yuv420"], {
@@ -214,6 +219,7 @@ class CandidateContracts(unittest.TestCase):
                 self.assertTrue(report["preview_comparison"]["baseline"]["equality_required"])
                 self.assertTrue(report["preview_comparison"]["odd_width"]["equality_required"])
                 self.assertTrue(report["preview_comparison"]["mp4_mpeg4"]["equality_required"])
+                self.assertTrue(report["preview_comparison"]["mpeg2_avi"]["equality_required"])
             self.assertLessEqual(output.stat().st_size, gate.MAX_REPORT_BYTES)
             self.assertEqual(list(root.iterdir()), [output])
 

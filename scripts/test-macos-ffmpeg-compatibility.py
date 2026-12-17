@@ -107,6 +107,7 @@ class MacOSCompatibility(unittest.TestCase):
         for drift, stage in ((None, None), ("width", "baseline synthetic preview comparison"),
                              ("odd width", "odd-width BGR preview comparison"),
                              ("odd yuv", None), ("mp4", "MP4/MOV demux preview comparison"),
+                             ("mpeg2", "MPEG-2 AVI preview comparison"),
                              ("height", "baseline synthetic preview comparison"),
                              ("bytes", "baseline synthetic preview comparison"), ("sha256", "baseline synthetic preview comparison"),
                              ("bad output", "candidate Iris video thumbnail smoke"),
@@ -188,8 +189,8 @@ class MacOSCompatibility(unittest.TestCase):
                         args[-1].write_bytes(f"clip {args[-1].stem}".encode())
                         return ""
                     binary, clip = args
-                    if clip.stem == "mp4_mpeg4":
-                        self.assertEqual(clip.read_bytes(), (ROOT / gate.MP4_MPEG4_FIXTURE).read_bytes())
+                    if clip.stem in gate.FIXTURE_PATHS:
+                        self.assertEqual(clip.read_bytes(), (ROOT / gate.FIXTURE_PATHS[clip.stem]).read_bytes())
                     else:
                         self.assertIn(clip, generated)
                         self.assertEqual(clip.read_bytes(), f"clip {clip.stem}".encode())
@@ -207,6 +208,10 @@ class MacOSCompatibility(unittest.TestCase):
                     if variant == "mp4" and clip.stem != "mp4_mpeg4":
                         variant = None
                     elif variant == "mp4":
+                        variant = "sha256"
+                    if variant == "mpeg2" and clip.stem != "mpeg2_avi":
+                        variant = None
+                    elif variant == "mpeg2":
                         variant = "sha256"
                     if variant == "bad output":
                         return "Video smoke passed: 32x24, 123 bytes"
@@ -229,13 +234,15 @@ class MacOSCompatibility(unittest.TestCase):
                 report = json.loads(output.read_bytes())
                 self.assertEqual(report["status"], "failed" if stage else "passed")
                 self.assertEqual(report.get("stage"), stage)
+                if stage is None:
+                    self.assertTrue(report["preview_comparison"]["mpeg2_avi"]["equality_required"])
                 if drift == "odd yuv":
                     self.assertEqual(report["status"], "passed")
                     self.assertEqual(report["preview_comparison"]["odd_yuv420"], {
                         "jpeg_output_equal": False, "equality_required": False,
                     })
-                self.assertEqual(len(generated), len(gate.SYNTHETIC_CLIPS) - 1)
-                expected_smokes = 4 if drift == "build failure" else 5 if drift == "bad output" else 8
+                self.assertEqual(len(generated), len(gate.SYNTHETIC_CLIPS) - len(gate.FIXTURE_PATHS))
+                expected_smokes = 5 if drift == "build failure" else 6 if drift == "bad output" else 10
                 self.assertEqual(len(smokes), expected_smokes)
                 if drift != "oversize":
                     self.assertEqual(set(report["clips"]), set(gate.SYNTHETIC_CLIPS))

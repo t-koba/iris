@@ -186,13 +186,19 @@ class WindowsCompatibility(unittest.TestCase):
                 gate.ffmpeg_dlls({**files, unexpected: None})
 
     def test_video_fixture_headers(self):
-        fixture = gate.ROOT / gate.MP4_MPEG4_FIXTURE
+        fixture = gate.ROOT / gate.FIXTURE_PATHS["mp4_mpeg4"]
         mp4 = fixture.read_bytes()
         self.assertEqual(mp4[4:8], b"ftyp")
         self.assertIn(b"mp4v", mp4)
         self.assertLess(len(mp4), gate.MAX_CLIP_BYTES)
+        mpeg2 = (gate.ROOT / gate.FIXTURE_PATHS["mpeg2_avi"]).read_bytes()
+        self.assertEqual((mpeg2[:4], mpeg2[8:12]), (b"RIFF", b"AVI "))
+        self.assertEqual(struct.unpack_from("<I", mpeg2, 4)[0], len(mpeg2) - 8)
+        self.assertEqual(struct.unpack_from("<II", mpeg2, 64), (32, 24))
+        self.assertIn(b"mpg2", mpeg2)
+        self.assertLess(len(mpeg2), gate.MAX_CLIP_BYTES)
         for name, (width, height) in gate.SYNTHETIC_CLIPS.items():
-            if name == "mp4_mpeg4":
+            if name in gate.FIXTURE_PATHS:
                 continue
             with self.subTest(clip=name):
                 yuv420 = name == "odd_yuv420"
@@ -242,7 +248,8 @@ class WindowsCompatibility(unittest.TestCase):
                               ("hash", "baseline synthetic preview comparison"),
                               ("odd hash", "odd-width BGR preview comparison"),
                               ("odd yuv hash", "complete"),
-                              ("mp4 hash", "MP4/MOV demux preview comparison"), ("build", "test build"),
+                              ("mp4 hash", "MP4/MOV demux preview comparison"),
+                              ("mpeg2 hash", "MPEG-2 AVI preview comparison"), ("build", "test build"),
                               ("oversized", "report exceeds byte budget")):
             with self.subTest(change=change), TemporaryDirectory() as temp:
                 output, scratch = Path(temp) / "report.json", []
@@ -261,6 +268,8 @@ class WindowsCompatibility(unittest.TestCase):
                             self.assertEqual((data[:4], data[8:12]), (b"RIFF", b"AVI "))
                             self.assertEqual(struct.unpack_from("<I", data, 4)[0], len(data) - 8)
                             self.assertEqual(struct.unpack_from("<II", data, 64), gate.SYNTHETIC_CLIPS[name])
+                            if name == "mpeg2_avi":
+                                self.assertIn(b"mpg2", data)
                         self.assertEqual(gate.digest(clip), report["clips"][name]["sha256"])
                     self.assertEqual(pin["version"], "8.1.3" if kind == "production" else "8.1.4")
                     (own / "native-dummy").write_bytes(b"mocked native output")
@@ -273,7 +282,8 @@ class WindowsCompatibility(unittest.TestCase):
                         changed = ((drift == "hash" and name == "baseline") or
                                    (drift == "odd hash" and name == "odd_width") or
                                    (drift == "odd yuv hash" and name == "odd_yuv420") or
-                                   (drift == "mp4 hash" and name == "mp4_mpeg4"))
+                                   (drift == "mp4 hash" and name == "mp4_mpeg4") or
+                                   (drift == "mpeg2 hash" and name == "mpeg2_avi"))
                         previews[name] = dict(width=32, height=16 if name == "mp4_mpeg4" else 24, bytes=120,
                                               sha256=("z" * gate.MAX_REPORT_BYTES if drift == "oversized" else
                                                       "changed" if changed else "same"))
