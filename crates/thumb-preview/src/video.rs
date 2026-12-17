@@ -188,6 +188,27 @@ pub const fn supports_video_thumbnails() -> bool {
 }
 
 #[cfg(feature = "video")]
+fn preview_threading_config() -> ffmpeg_next::codec::threading::Config {
+    let mut threading =
+        ffmpeg_next::codec::threading::Config::kind(ffmpeg_next::codec::threading::Type::Frame);
+    threading.count = 1;
+    threading
+}
+
+#[cfg(feature = "video")]
+fn open_video_decoder(
+    parameters: ffmpeg_next::codec::Parameters,
+) -> Option<ffmpeg_next::codec::decoder::Video> {
+    let mut context = ffmpeg_next::codec::context::Context::from_parameters(parameters).ok()?;
+    // FFmpeg 8.1.3's MPEG-1/2 decoder can write out of bounds when slice
+    // threading processes picture data from codec extradata. Frame-only mode
+    // avoids that path; one thread keeps short previews from buffering their
+    // first frame while a frame-thread pool fills.
+    context.set_threading(preview_threading_config());
+    context.decoder().video().ok()
+}
+
+#[cfg(feature = "video")]
 fn extract_keyframe(
     mut ictx: Input,
     max_dimension: u32,
@@ -200,11 +221,7 @@ fn extract_keyframe(
 
     let codec_params = ictx.stream(video_stream_index)?.parameters();
 
-    let mut decoder = ffmpeg_next::codec::context::Context::from_parameters(codec_params)
-        .ok()?
-        .decoder()
-        .video()
-        .ok()?;
+    let mut decoder = open_video_decoder(codec_params)?;
 
     let mut frame = ffmpeg_next::frame::Video::empty();
 
@@ -406,6 +423,31 @@ mod tests {
         // frame remains allocated, but its format ID is deliberately unknown.
         unsafe { (*frame.as_mut_ptr()).format = i32::MAX };
         assert!(scale_to_rgb24(&frame, 2, 2).is_none());
+    }
+
+    #[test]
+    fn mpeg2_preview_excludes_slice_threading() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mpeg2-32x24.avi");
+        let input = open_path(&path).expect("MPEG-2 fixture opens");
+        let codec_params = input
+            .streams()
+            .best(ffmpeg_next::media::Type::Video)
+            .expect("video stream")
+            .parameters();
+        let requested = preview_threading_config();
+        assert_eq!(requested.kind, ffmpeg_next::codec::threading::Type::Frame);
+        assert_eq!(requested.count, 1);
+        let decoder = open_video_decoder(codec_params).expect("MPEG-2 decoder opens");
+        assert_ne!(
+            decoder.threading().kind,
+            ffmpeg_next::codec::threading::Type::Slice
+        );
+        drop(decoder);
+        drop(input);
+
+        let thumbnail = extract_video_thumbnail(&path, 32).expect("MPEG-2 preview");
+        let preview = image::load_from_memory(&thumbnail.data).expect("JPEG preview");
+        assert_eq!((preview.width(), preview.height()), (32, 24));
     }
 
     #[test]
