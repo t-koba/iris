@@ -376,62 +376,23 @@ impl LocalFsAdapter {
     ) -> Option<ListedEntry> {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
+        let display_path = path
+            .strip_prefix(&self.root)
+            .ok()?
+            .to_string_lossy()
+            .to_string();
 
-        let display_path = match path.strip_prefix(&self.root) {
-            Ok(rel) => rel.to_string_lossy().to_string(),
-            Err(_) => return None,
-        };
-
-        // Resolve the file type first so inaccessible entries can be reported
-        // without a native identity.
-        let file_type = match entry.file_type().await {
-            Ok(file_type) => file_type,
-            Err(_) => {
-                let stable_id = StableId(iris_platform_integration::staging::encode_path(&path));
-                return Some(ListedEntry::NameOnly(EntryNameOnly {
-                    object_ref: ObjectRef {
-                        context: None,
-                        local_path_is_lossy: path.to_str().is_none(),
-                        key: ObjectKey {
-                            backend_id: self.backend_id.clone(),
-                            stable_id,
-                        },
-                        parent_stable_id: Some(parent_stable_id.clone()),
-                        display_path,
-                    },
-                    name,
-                    is_dir: false,
-                    is_type_known: true,
-                    is_symlink: false,
-                    is_inaccessible: true,
-                }));
-            }
-        };
-
-        // Directory-entry key: path-encoded so hardlinks and symlinks with
-        // different names never collide. This name-only fast path never
-        // acquires optional native identity; regular files stay typed and
-        // accessible with no context, and `pin_move_source` captures the
-        // native identity from the pinned handle at pin time.
-        let stable_id = StableId(iris_platform_integration::staging::encode_path(&path));
-        let is_symlink = file_type.is_symlink();
-        Some(ListedEntry::NameOnly(EntryNameOnly {
-            object_ref: ObjectRef {
-                context: None,
-                local_path_is_lossy: path.to_str().is_none(),
-                key: ObjectKey {
-                    backend_id: self.backend_id.clone(),
-                    stable_id,
-                },
-                parent_stable_id: Some(parent_stable_id.clone()),
-                display_path,
-            },
+        // Directory-entry keys are path-encoded so hardlinks and symlinks
+        // with different names never collide. Listing stays name-only and
+        // leaves native identity for `pin_move_source` to capture later.
+        Some(local_name_entry(
+            &self.backend_id,
+            &path,
+            display_path,
+            parent_stable_id,
             name,
-            is_dir: file_type.is_dir(),
-            is_type_known: true,
-            is_symlink,
-            is_inaccessible: false,
-        }))
+            entry.file_type().await,
+        ))
     }
 }
 
@@ -1203,6 +1164,39 @@ impl BackendAdapter for LocalFsAdapter {
             capabilities
         }
     }
+}
+
+fn local_name_entry(
+    backend_id: &BackendId,
+    path: &Path,
+    display_path: String,
+    parent_stable_id: &StableId,
+    name: String,
+    file_type: std::io::Result<std::fs::FileType>,
+) -> ListedEntry {
+    let (is_dir, is_symlink, is_type_known, is_inaccessible) = match file_type {
+        Ok(file_type) => (file_type.is_dir(), file_type.is_symlink(), true, false),
+        Err(_) => (false, false, false, true),
+    };
+    let stable_id = StableId(iris_platform_integration::staging::encode_path(path));
+
+    ListedEntry::NameOnly(EntryNameOnly {
+        object_ref: ObjectRef {
+            context: None,
+            local_path_is_lossy: path.to_str().is_none(),
+            key: ObjectKey {
+                backend_id: backend_id.clone(),
+                stable_id,
+            },
+            parent_stable_id: Some(parent_stable_id.clone()),
+            display_path,
+        },
+        name,
+        is_dir,
+        is_symlink,
+        is_type_known,
+        is_inaccessible,
+    })
 }
 
 fn parse_local_list_cursor(cursor: &ListCursor) -> Result<u64, BackendError> {

@@ -38,6 +38,31 @@ async fn abandoned_list_cursors_are_bounded() {
     assert!(registry.states.len() <= MAX_ACTIVE_LIST_CURSORS);
 }
 
+#[test]
+fn failed_local_file_type_lookup_is_inaccessible_and_unknown() {
+    let backend_id = BackendId("localfs-unknown-type-test".to_string());
+    let parent = StableId("parent".to_string());
+    let path = Path::new("unknown-entry");
+    let entry = local_name_entry(
+        &backend_id,
+        path,
+        "unknown-entry".to_string(),
+        &parent,
+        "unknown-entry".to_string(),
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "file type unavailable",
+        )),
+    );
+    let name = entry.name();
+
+    assert!(!name.is_type_known);
+    assert!(name.is_inaccessible);
+    assert!(!name.is_dir);
+    assert!(!name.is_symlink);
+    assert_eq!(name.name, "unknown-entry");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn list_leaves_symlink_directory_kind_for_stat_hydration() {
