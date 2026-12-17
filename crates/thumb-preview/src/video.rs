@@ -200,16 +200,10 @@ fn open_video_decoder(
     parameters: ffmpeg_next::codec::Parameters,
 ) -> Option<ffmpeg_next::codec::decoder::Video> {
     let mut context = ffmpeg_next::codec::context::Context::from_parameters(parameters).ok()?;
-    // The MPEG-1/2 decoder can write out of bounds when slice threading
-    // processes picture data from codec extradata. Frame-only mode avoids that
-    // path; apply it only to those codecs so other previews retain FFmpeg's
-    // normal threading.
-    if matches!(
-        context.id(),
-        ffmpeg_next::codec::Id::MPEG1VIDEO | ffmpeg_next::codec::Id::MPEG2VIDEO
-    ) {
-        context.set_threading(preview_threading_config());
-    }
+    // Thumbnail extraction consumes one frame, so frame-thread pool startup can
+    // delay short-video previews. One frame thread keeps this path responsive;
+    // frame-only mode also avoids MPEG-1/2's unsafe slice-thread path.
+    context.set_threading(preview_threading_config());
     context.decoder().video().ok()
 }
 
