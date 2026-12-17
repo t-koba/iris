@@ -188,6 +188,8 @@ pub const fn supports_video_thumbnails() -> bool {
 }
 
 #[cfg(feature = "video")]
+#[cold]
+#[inline(never)]
 fn preview_threading_config() -> ffmpeg_next::codec::threading::Config {
     let mut threading =
         ffmpeg_next::codec::threading::Config::kind(ffmpeg_next::codec::threading::Type::Frame);
@@ -196,15 +198,19 @@ fn preview_threading_config() -> ffmpeg_next::codec::threading::Config {
 }
 
 #[cfg(feature = "video")]
-fn open_video_decoder(
-    parameters: ffmpeg_next::codec::Parameters,
-) -> Option<ffmpeg_next::codec::decoder::Video> {
-    let mut context = ffmpeg_next::codec::context::Context::from_parameters(parameters).ok()?;
-    // Thumbnail extraction consumes one frame, so frame-thread pool startup can
-    // delay short-video previews. One frame thread keeps this path responsive;
-    // frame-only mode also avoids MPEG-1/2's unsafe slice-thread path.
+#[cold]
+#[inline(never)]
+fn restrict_mpeg_threading(context: &mut ffmpeg_next::codec::context::Context) {
+    // The MPEG-1/2 decoder can write out of bounds when slice threading
+    // processes picture data from codec extradata. Frame-only mode avoids that
+    // path; keep the common video path on FFmpeg's default threading.
+    if !matches!(
+        context.id(),
+        ffmpeg_next::codec::Id::MPEG1VIDEO | ffmpeg_next::codec::Id::MPEG2VIDEO
+    ) {
+        return;
+    }
     context.set_threading(preview_threading_config());
-    context.decoder().video().ok()
 }
 
 #[cfg(feature = "video")]
@@ -220,7 +226,9 @@ fn extract_keyframe(
 
     let codec_params = ictx.stream(video_stream_index)?.parameters();
 
-    let mut decoder = open_video_decoder(codec_params)?;
+    let mut context = ffmpeg_next::codec::context::Context::from_parameters(codec_params).ok()?;
+    restrict_mpeg_threading(&mut context);
+    let mut decoder = context.decoder().video().ok()?;
 
     let mut frame = ffmpeg_next::frame::Video::empty();
 
@@ -436,7 +444,10 @@ mod tests {
         let requested = preview_threading_config();
         assert_eq!(requested.kind, ffmpeg_next::codec::threading::Type::Frame);
         assert_eq!(requested.count, 1);
-        let decoder = open_video_decoder(codec_params).expect("MPEG-2 decoder opens");
+        let mut context = ffmpeg_next::codec::context::Context::from_parameters(codec_params)
+            .expect("MPEG-2 parameters load");
+        restrict_mpeg_threading(&mut context);
+        let decoder = context.decoder().video().expect("MPEG-2 decoder opens");
         assert_ne!(
             decoder.threading().kind,
             ffmpeg_next::codec::threading::Type::Slice
