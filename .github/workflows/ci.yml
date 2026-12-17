@@ -727,16 +727,40 @@ jobs:
         run: "cargo test -p iris-backends --lib common::tests:: --locked"
 
       - name: Windows LocalFS adapter lifecycle regressions
-        run: "cargo test -p iris-backends --lib --locked localfs::adapter::tests:: -- --show-output"
+        shell: bash
+        run: |
+          status=0
+          output=$(cargo test -p iris-backends --lib --locked localfs::adapter::tests:: -- --show-output 2>&1) || status=$?
+          printf '%s\n' "$output"
+          test "$status" -eq 0
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' <<< "$output"
 
       - name: Windows LocalFS handle probes
-        run: "cargo test -p iris-backends --lib --locked localfs::windows_handle_tests:: -- --show-output"
+        shell: bash
+        run: |
+          status=0
+          output=$(cargo test -p iris-backends --lib --locked localfs::windows_handle_tests:: -- --show-output 2>&1) || status=$?
+          printf '%s\n' "$output"
+          test "$status" -eq 0
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' <<< "$output"
 
       - name: Windows LocalFS Move refusal regression
-        run: "cargo test -p iris-transfer --lib --locked localfs_move_is_refused_before_copy_and_source_removal -- --show-output"
+        shell: bash
+        run: |
+          status=0
+          output=$(cargo test -p iris-transfer --lib --locked localfs_move_is_refused_before_copy_and_source_removal -- --show-output 2>&1) || status=$?
+          printf '%s\n' "$output"
+          test "$status" -eq 0
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' <<< "$output"
 
       - name: Windows LocalFS pinned Move lifecycle regression
-        run: "cargo test -p iris-transfer --lib --locked localfs_pinned_move_ -- --show-output"
+        shell: bash
+        run: |
+          status=0
+          output=$(cargo test -p iris-transfer --lib --locked localfs_pinned_move_ -- --show-output 2>&1) || status=$?
+          printf '%s\n' "$output"
+          test "$status" -eq 0
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' <<< "$output"
 
       - name: Windows retained Move proposal regressions
         run: "cargo test -p iris-transfer --lib --locked retained_proposal_ -- --show-output"
@@ -748,7 +772,13 @@ jobs:
         run: "cargo test -p iris-ui-shell --lib --no-default-features --features minimal --locked retained_discard_jobs_lifecycle_ -- --show-output"
 
       - name: Windows LocalFS stable-ID rename regression
-        run: "cargo test -p iris-backends --lib --locked localfs::stable_id::tests::stable_id_survives_rename_and_distinguishes_files -- --exact --show-output"
+        shell: bash
+        run: |
+          status=0
+          output=$(cargo test -p iris-backends --lib --locked localfs::stable_id::tests::stable_id_survives_rename_and_distinguishes_files -- --exact --show-output 2>&1) || status=$?
+          printf '%s\n' "$output"
+          test "$status" -eq 0
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' <<< "$output"
 
       - name: Windows SFTP named-pipe authentication
         run: "cargo test -p iris-remote-transport --lib --locked sftp::tests::unit_tests::auth::agent_authenticates_over_loopback_with_synthetic_named_pipe_agent -- --exact --show-output"

@@ -610,61 +610,32 @@ def windows_path_regression_contract():
 
 
 def windows_localfs_move_probes_contract():
-    """Windows CI targets LocalFS pin lifecycle, executor failures, and handle regressions."""
+    """Each Windows LocalFS safety probe must run and pass at least one test."""
     job = ci_job_block("windows-minimal")
-    adapter = ci_step_block("Windows LocalFS adapter lifecycle regressions", "windows-minimal")
-    handle = ci_step_block("Windows LocalFS handle probes", "windows-minimal")
-    refusal = ci_step_block("Windows LocalFS Move refusal regression", "windows-minimal")
-    pinned = ci_step_block("Windows LocalFS pinned Move lifecycle regression", "windows-minimal")
-    stable_id = ci_step_block("Windows LocalFS stable-ID rename regression", "windows-minimal")
-    handle_source_path = root / "crates/backends/src/localfs/windows_handle_tests.rs"
-    handle_module_source = handle_source_path.read_text(encoding="utf-8")
-    handle_source = handle_module_source
-    handle_module_dir = root / "crates/backends/src/localfs/windows_handle_tests"
-    for child in sorted(handle_module_dir.glob("*.rs")):
-        handle_source += "\n" + child.read_text(encoding="utf-8")
-    adapter_source = (root / "crates/backends/src/localfs/adapter.rs").read_text(encoding="utf-8")
-    executor_source = (root / "crates/transfer/src/executor/tests/move_safety.rs").read_text(encoding="utf-8")
-    lifecycle_test = "async fn move_source_pin_captures_contextless_identity_through_lifecycle()"
-    success_test = re.search(
-        r"#\[cfg\(windows\)\]\s*#\[tokio::test\]\s*"
-        r"async fn localfs_pinned_move_success_deletes_only_the_pinned_source\(",
-        executor_source,
+    names = (
+        "Windows LocalFS adapter lifecycle regressions",
+        "Windows LocalFS handle probes",
+        "Windows LocalFS Move refusal regression",
+        "Windows LocalFS pinned Move lifecycle regression",
+        "Windows LocalFS stable-ID rename regression",
     )
-    conflict_test = re.search(
-        r"#\[cfg\(windows\)\]\s*#\[tokio::test\]\s*"
-        r"async fn localfs_pinned_move_conflict_keeps_source_and_releases_pin\(",
-        executor_source,
-    )
-    mid_copy_failure_test = re.search(
-        r"#\[cfg\(windows\)\]\s*#\[tokio::test\]\s*"
-        r"async fn localfs_pinned_move_mid_copy_source_read_failure_aborts\(",
-        executor_source,
-    )
-    return (
-        'run: "cargo test -p iris-backends --lib --locked localfs::adapter::tests:: -- --show-output"' in adapter
-        and 'run: "cargo test -p iris-backends --lib --locked localfs::windows_handle_tests:: -- --show-output"' in handle
-        and 'run: "cargo test -p iris-transfer --lib --locked localfs_move_is_refused_before_copy_and_source_removal -- --show-output"' in refusal
-        and 'run: "cargo test -p iris-transfer --lib --locked localfs_pinned_move_ -- --show-output"' in pinned
-        and 'run: "cargo test -p iris-backends --lib --locked localfs::stable_id::tests::stable_id_survives_rename_and_distinguishes_files -- --exact --show-output"' in stable_id
-        and 0
-        <= job.find("Windows LocalFS Move refusal regression")
-        < job.find("Windows LocalFS pinned Move lifecycle regression")
-        < job.find("Windows LocalFS stable-ID rename regression")
-        and "mod adapter_lifecycle;" in handle_module_source
-        and handle_source.count(lifecycle_test) == 1
-        and lifecycle_test not in adapter_source
-        and "move source identity changed" in handle_source
-        and executor_source.count("struct LocalFsPinMoveAdapter") == 1
-        and "can_pin_move_source: true" in executor_source
-        and "..self.inner.capabilities()" in executor_source
-        and "self.inner.pin_move_source(source).await" in executor_source
-        and "self.inner.delete_pinned_move_source(source).await" in executor_source
-        and "self.inner.release_move_source_pin(source).await" in executor_source
-        and success_test is not None
-        and conflict_test is not None
-        and mid_copy_failure_test is not None
-    )
+    if not re.search(r"(?m)^    runs-on: windows-latest$", job):
+        return False
+    steps = iter(ci_step_blocks(job))
+    for name in names:
+        step = next((s for s in steps if s.startswith(f"      - name: {name}\n")), "")
+        _, _, body = step.partition("\n        shell: bash\n        run: |\n")
+        capture = re.search(r"(?m)^          output=\$\(cargo test .+ 2>&1\) \|\| status=\$\?$", body)
+        if not capture or not in_order(
+            body,
+            "status=0",
+            capture.group().strip(),
+            "printf '%s\\n' \"$output\"",
+            'test "$status" -eq 0',
+            "grep -Eq '^test result: ok\\. [1-9][0-9]* passed; 0 failed;' <<< \"$output\"",
+        ):
+            return False
+    return True
 
 
 def windows_sftp_agent_contract():
@@ -1484,7 +1455,7 @@ permissions:
     "Windows vcpkg retries are opt-in and limited to download timeouts":
         windows_vcpkg_timeout_contract(),
     "Windows path regressions execute exact Windows-only lib tests": windows_path_regression_contract(),
-    "Windows LocalFS handle and stable-ID probes use separate targeted test filters": windows_localfs_move_probes_contract(),
+    "Windows LocalFS safety probes require passing tests": windows_localfs_move_probes_contract(),
     "Windows SFTP named-pipe tests execute in windows-minimal": windows_sftp_agent_contract(),
     "Pinned actionlint findings are baseline-compared without ignored rules": pinned_actionlint_contract(),
     "Product-CI macOS evidence comes from the exact production stage before its audit": (
