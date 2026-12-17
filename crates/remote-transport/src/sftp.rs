@@ -505,9 +505,36 @@ struct SftpPlanProgress {
     entry_started: bool,
 }
 
+// Preserve readiness errors until the retry decision; server status text is not transport evidence.
+enum SftpPlanError {
+    Readiness(SftpError),
+    Operation(String),
+}
+
+impl SftpPlanError {
+    fn is_transport_failure(&self) -> bool {
+        matches!(self, Self::Readiness(SftpError::IO(_) | SftpError::Timeout))
+    }
+
+    fn into_string(self) -> String {
+        match self {
+            Self::Readiness(error) => {
+                format!("SFTP entry readiness check failed: {error}")
+            }
+            Self::Operation(error) => error,
+        }
+    }
+}
+
+impl From<String> for SftpPlanError {
+    fn from(error: String) -> Self {
+        Self::Operation(error)
+    }
+}
+
 impl SftpPlanProgress {
-    fn can_retry(&self, reused: bool, error: &str) -> bool {
-        reused && !self.entry_started && sftp_error_is_connection_failure(error)
+    fn can_retry(&self, reused: bool, error: &SftpPlanError) -> bool {
+        reused && !self.entry_started && error.is_transport_failure()
     }
 }
 
@@ -564,21 +591,7 @@ pub async fn execute_sftp_plan(plan: &SftpTransferPlan) -> Result<(), String> {
         lease.close().await;
     }
 
-    result
-}
-
-fn sftp_error_is_connection_failure(error: &str) -> bool {
-    let error = error.to_ascii_lowercase();
-    [
-        "connection closed",
-        "connection reset",
-        "broken pipe",
-        "unexpected eof",
-        "timed out",
-        "timeout",
-    ]
-    .iter()
-    .any(|needle| error.contains(needle))
+    result.map_err(SftpPlanError::into_string)
 }
 
 fn normalize_pipeline_depth(requested: usize) -> usize {
@@ -600,7 +613,7 @@ async fn execute_sftp_entries(
     transfer_session: Arc<SftpTransferSession>,
     pipeline_depth: usize,
     progress: &mut SftpPlanProgress,
-) -> Result<(), String> {
+) -> Result<(), SftpPlanError> {
     let mut remote_dirs = RemoteDirCreateCache::default();
     for entry in &plan.entries[progress.completed..] {
         // Probe before any entry side effects, so a stale pooled connection can
@@ -608,7 +621,7 @@ async fn execute_sftp_entries(
         session
             .canonicalize(".")
             .await
-            .map_err(|error| format!("SFTP entry readiness check failed: {error}"))?;
+            .map_err(SftpPlanError::Readiness)?;
         progress.entry_started = true;
         match plan.direction {
             SftpTransferDirection::Upload => {

@@ -1,5 +1,6 @@
 //! Connection, configuration and pool behaviour.
 
+use super::super::{SftpPlanError, SftpPlanProgress};
 use super::prelude::*;
 use super::support::*;
 
@@ -183,15 +184,70 @@ fn sftp_pool_key_includes_identity_file_and_hashed_passphrase() {
         )));
 }
 
+#[test]
+fn pooled_retry_gate_uses_typed_transport_errors() {
+    let mut status = memory_ok(7);
+    status.status_code = SftpStatusCode::Failure;
+    status.error_message = "connection reset".into();
+    let cases = [
+        (
+            true,
+            false,
+            SftpPlanError::Readiness(SftpError::IO("connection reset".into())),
+            true,
+        ),
+        (
+            true,
+            false,
+            SftpPlanError::Readiness(SftpError::Timeout),
+            true,
+        ),
+        (
+            true,
+            false,
+            SftpPlanError::Readiness(SftpError::Status(status)),
+            false,
+        ),
+        (
+            true,
+            false,
+            SftpPlanError::Readiness(SftpError::UnexpectedPacket),
+            false,
+        ),
+        (
+            true,
+            true,
+            SftpPlanError::Readiness(SftpError::Timeout),
+            false,
+        ),
+        (
+            false,
+            false,
+            SftpPlanError::Readiness(SftpError::IO("connection reset".into())),
+            false,
+        ),
+    ];
+
+    for (reused, entry_started, error, expected) in cases {
+        assert_eq!(
+            SftpPlanProgress {
+                completed: 1,
+                entry_started,
+            }
+            .can_retry(reused, &error),
+            expected,
+            "reused={reused}, entry_started={entry_started}"
+        );
+    }
+}
+
 #[tokio::test]
-async fn pooled_move_never_replays_committed_entries() {
-    // Drive execute_sftp_plan itself: only lease provisioning is injected,
-    // so the reused-lease retry gate and the resume point stay production code.
+async fn pooled_move_does_not_retry_status_text_or_replay_ambiguous_publish() {
+    // The memory server's readiness fault is an SFTP Status packet, not a
+    // transport failure, even when its message contains a transport keyword.
     for ambiguous in [false, true] {
         let (transfer, server) = memory_sftp_session().await;
         let control = memory_control_session(&server).await;
-        let (retry_transfer, _) = memory_sftp_with_server(server.clone()).await;
-        let retry_control = memory_control_session(&server).await;
         let temp = tempfile::tempdir().expect("tempdir");
         let entries = ["first", "second"].map(|name| SftpTransferEntry {
             local_path: temp.path().join(name),
@@ -220,26 +276,15 @@ async fn pooled_move_never_replays_committed_entries() {
             entries: entries.to_vec(),
         };
         let key = sftp_pool_key(&SftpConnectionOptions::from(&plan.mapping)).expect("pool key");
-        let leases = Arc::new(Mutex::new(VecDeque::from([
-            SftpConnectionLease {
-                key: key.clone(),
-                connected: Some(ConnectedSftp {
-                    _handle: None,
-                    session: control,
-                    transfer_session: transfer,
-                }),
-                reused: true,
-            },
-            SftpConnectionLease {
-                key,
-                connected: Some(ConnectedSftp {
-                    _handle: None,
-                    session: retry_control,
-                    transfer_session: retry_transfer,
-                }),
-                reused: false,
-            },
-        ])));
+        let leases = Arc::new(Mutex::new(VecDeque::from([SftpConnectionLease {
+            key,
+            connected: Some(ConnectedSftp {
+                _handle: None,
+                session: control,
+                transfer_session: transfer,
+            }),
+            reused: true,
+        }])));
         let fresh_calls = Arc::new(Mutex::new(Vec::new()));
         let calls = Arc::clone(&fresh_calls);
         let _factory_guard = install_test_lease_factory(move |_options, fresh| {
@@ -250,48 +295,33 @@ async fn pooled_move_never_replays_committed_entries() {
                 .pop_front()
                 .ok_or_else(|| "unexpected extra lease checkout".to_string())
         });
-        let result = execute_sftp_plan(&plan).await;
-        if ambiguous {
-            let error = result.expect_err("ambiguous failure must surface");
-            assert!(sftp_error_is_connection_failure(&error), "{error}");
-            assert!(entries[1].local_path.exists(), "uncertain source retained");
-            assert_eq!(
-                *fresh_calls.lock().unwrap(),
-                vec![false],
-                "ambiguous failure is not retried"
-            );
-        } else {
-            // The injected connection failure is consumed by the plan's
-            // retry gate; a successful fresh retry makes the plan succeed.
-            result.expect("fresh-lease retry completes remaining entry");
-            assert!(
-                !entries[1].local_path.exists(),
-                "retry removed second source"
-            );
-            assert_eq!(
-                *fresh_calls.lock().unwrap(),
-                vec![false, true],
-                "safe failure gets one fresh lease"
-            );
-        }
-        assert!(!entries[0].local_path.exists(), "first move source removed");
-        assert_eq!(server.files.lock().await.get("/first").unwrap(), b"/first");
+        execute_sftp_plan(&plan)
+            .await
+            .expect_err("status or ambiguous publication failure must surface");
+        assert!(entries[1].local_path.exists(), "uncertain source retained");
         assert_eq!(
-            server.files.lock().await.get("/second").unwrap(),
-            b"/second"
+            *fresh_calls.lock().unwrap(),
+            vec![false],
+            "server status text and an ambiguous publish do not trigger retry"
         );
+        assert!(!entries[0].local_path.exists(), "first move source removed");
+        let files = server.files.lock().await;
+        assert_eq!(files.get("/first").unwrap(), b"/first");
+        assert_eq!(files.contains_key("/second"), ambiguous);
         let faults = server.faults.lock().unwrap();
-        assert_eq!(faults.published, ["/first", "/second"]);
         assert_eq!(
-            faults
-                .published
-                .iter()
-                .filter(|path| path.as_str() == "/first")
-                .count(),
-            1,
+            faults.published,
+            if ambiguous {
+                vec!["/first".to_string(), "/second".to_string()]
+            } else {
+                vec!["/first".to_string()]
+            }
+        );
+        assert_eq!(
+            faults.opened.len(),
+            if ambiguous { 2 } else { 1 },
             "committed entry must never be replayed"
         );
-        assert_eq!(faults.opened.len(), 2);
         assert!(faults
             .opened
             .iter()
