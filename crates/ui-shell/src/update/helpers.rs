@@ -12,10 +12,93 @@ use iris_core_domain::types::metadata::MetadataLevel;
 use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef, StableId};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 const DIRECTORY_HEAD_LIMIT: usize = 100;
 const DIRECTORY_BATCH_LIMIT: usize = 500;
+const PROJECTION_BATCH_LIMIT: usize = 2_000;
+const PROJECTION_BATCH_DELAY: Duration = Duration::from_millis(16);
+
+/// Accumulates streamed rows before publishing a new full UI projection.
+/// Initial results remain immediate; later rows flush at a frame-sized interval
+/// or a bounded batch size, whichever comes first.
+pub(super) struct ProjectionBatch {
+    entries: Vec<ListEntry>,
+    started_at: Option<tokio::time::Instant>,
+}
+
+impl Default for ProjectionBatch {
+    fn default() -> Self {
+        Self {
+            entries: Vec::with_capacity(PROJECTION_BATCH_LIMIT),
+            started_at: None,
+        }
+    }
+}
+
+impl ProjectionBatch {
+    pub(super) fn push(&mut self, entry: ListEntry) {
+        if self.entries.is_empty() {
+            self.started_at = Some(tokio::time::Instant::now());
+        }
+        self.entries.push(entry);
+    }
+
+    pub(super) fn extend(&mut self, entries: Vec<ListEntry>) {
+        if entries.is_empty() {
+            return;
+        }
+        if self.entries.is_empty() {
+            self.started_at = Some(tokio::time::Instant::now());
+        }
+        self.entries.extend(entries);
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(super) fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.started_at
+            .map(|started_at| started_at + PROJECTION_BATCH_DELAY)
+    }
+
+    pub(super) fn is_due(&self) -> bool {
+        self.entries.len() >= PROJECTION_BATCH_LIMIT
+            || self
+                .deadline()
+                .is_some_and(|deadline| deadline <= tokio::time::Instant::now())
+    }
+
+    pub(super) fn take(&mut self) -> Vec<ListEntry> {
+        self.started_at = None;
+        std::mem::replace(
+            &mut self.entries,
+            Vec::with_capacity(PROJECTION_BATCH_LIMIT),
+        )
+    }
+}
+
+async fn send_directory_batch(
+    output: &mut iced::futures::channel::mpsc::Sender<Message>,
+    pane_idx: usize,
+    target: &DirectoryTarget,
+    request: &Arc<()>,
+    entries: Vec<ListEntry>,
+) -> bool {
+    output
+        .send(Message::Pane(
+            pane_idx,
+            PaneMessage::DirectoryBatchLoaded {
+                target: target.clone(),
+                request: request.clone(),
+                entries,
+                done: false,
+            },
+        ))
+        .await
+        .is_ok()
+}
 
 type DirectorySignatureRow = (
     String,
@@ -351,34 +434,78 @@ fn load_pane_directory(
                             .await
                     });
                     let mut head_sent = false;
-                    while let Some(entries) = receiver.recv().await {
-                        let message = if head_sent {
-                            Message::Pane(
-                                pane_idx,
-                                PaneMessage::DirectoryBatchLoaded {
-                                    target: target.clone(),
-                                    request: request.clone(),
-                                    entries,
-                                    done: false,
-                                },
-                            )
-                        } else {
-                            head_sent = true;
-                            Message::Pane(
+                    let mut pending = ProjectionBatch::default();
+                    loop {
+                        let deadline = pending.deadline();
+                        let entries = tokio::select! {
+                            entries = receiver.recv() => match entries {
+                                Some(entries) => entries,
+                                None => break,
+                            },
+                            _ = tokio::time::sleep_until(
+                                deadline.unwrap_or_else(tokio::time::Instant::now)
+                            ), if deadline.is_some() => {
+                                if !send_directory_batch(
+                                    &mut output,
+                                    pane_idx,
+                                    &target,
+                                    &request,
+                                    pending.take(),
+                                ).await {
+                                    listing.abort();
+                                    return;
+                                }
+                                continue;
+                            }
+                        };
+                        if head_sent {
+                            pending.extend(entries);
+                            if pending.is_due()
+                                && !send_directory_batch(
+                                    &mut output,
+                                    pane_idx,
+                                    &target,
+                                    &request,
+                                    pending.take(),
+                                )
+                                .await
+                            {
+                                listing.abort();
+                                return;
+                            }
+                            continue;
+                        }
+                        head_sent = true;
+                        if output
+                            .send(Message::Pane(
                                 pane_idx,
                                 PaneMessage::DirectoryHeadLoaded {
                                     target: target.clone(),
                                     request: request.clone(),
                                     entries,
                                 },
-                            )
-                        };
-                        if output.send(message).await.is_err() {
+                            ))
+                            .await
+                            .is_err()
+                        {
                             listing.abort();
                             return;
                         }
                     }
 
+                    if !pending.is_empty()
+                        && !send_directory_batch(
+                            &mut output,
+                            pane_idx,
+                            &target,
+                            &request,
+                            pending.take(),
+                        )
+                        .await
+                    {
+                        listing.abort();
+                        return;
+                    }
                     let result = listing.await.unwrap_or_else(|error| Err(error.to_string()));
                     match result {
                         Ok(()) => {
@@ -451,11 +578,42 @@ fn load_pane_directory(
                 let mut snapshot_write = app_runtime().begin_directory_snapshot_for_path(path);
                 let mut snapshot_batch = Vec::with_capacity(DIRECTORY_BATCH_LIMIT);
                 let mut batch = Vec::with_capacity(DIRECTORY_HEAD_LIMIT);
+                let mut pending = ProjectionBatch::default();
                 let mut head_sent = false;
                 loop {
-                    let entry = match rd.next_entry().await {
+                    let deadline = pending.deadline();
+                    let next_entry = tokio::select! {
+                        entry = rd.next_entry() => entry,
+                        _ = tokio::time::sleep_until(
+                            deadline.unwrap_or_else(tokio::time::Instant::now)
+                        ), if deadline.is_some() => {
+                            if !send_directory_batch(
+                                &mut output,
+                                pane_idx,
+                                &target,
+                                &request,
+                                pending.take(),
+                            ).await {
+                                return;
+                            }
+                            continue;
+                        }
+                    };
+                    let entry = match next_entry {
                         Ok(entry) => entry,
                         Err(error) => {
+                            if !pending.is_empty()
+                                && !send_directory_batch(
+                                    &mut output,
+                                    pane_idx,
+                                    &target,
+                                    &request,
+                                    pending.take(),
+                                )
+                                .await
+                            {
+                                return;
+                            }
                             let _ = output
                                 .send(Message::Pane(
                                     pane_idx,
@@ -491,40 +649,40 @@ fn load_pane_directory(
                         continue;
                     }
 
-                    batch.push(entry);
-
-                    let batch_limit = if head_sent {
-                        DIRECTORY_BATCH_LIMIT
-                    } else {
-                        DIRECTORY_HEAD_LIMIT
-                    };
-                    if batch.len() >= batch_limit {
-                        let entries = std::mem::take(&mut batch);
-                        let message = if head_sent {
-                            Message::Pane(
+                    if head_sent {
+                        pending.push(entry);
+                        if pending.is_due()
+                            && !send_directory_batch(
+                                &mut output,
                                 pane_idx,
-                                PaneMessage::DirectoryBatchLoaded {
-                                    target: target.clone(),
-                                    request: request.clone(),
-                                    entries,
-                                    done: false,
-                                },
+                                &target,
+                                &request,
+                                pending.take(),
                             )
-                        } else {
-                            head_sent = true;
-                            Message::Pane(
-                                pane_idx,
-                                PaneMessage::DirectoryHeadLoaded {
-                                    target: target.clone(),
-                                    request: request.clone(),
-                                    entries,
-                                },
-                            )
-                        };
-                        if output.send(message).await.is_err() {
+                            .await
+                        {
                             return;
                         }
-                        batch = Vec::with_capacity(DIRECTORY_BATCH_LIMIT);
+                    } else {
+                        batch.push(entry);
+                        if batch.len() >= DIRECTORY_HEAD_LIMIT {
+                            head_sent = true;
+                            let entries = std::mem::take(&mut batch);
+                            if output
+                                .send(Message::Pane(
+                                    pane_idx,
+                                    PaneMessage::DirectoryHeadLoaded {
+                                        target: target.clone(),
+                                        request: request.clone(),
+                                        entries,
+                                    },
+                                ))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
                     }
                 }
 
@@ -539,31 +697,32 @@ fn load_pane_directory(
                     let _ = app_runtime().complete_directory_snapshot(write);
                 }
 
-                if !batch.is_empty() || !head_sent {
-                    let entries = std::mem::take(&mut batch);
-                    let message = if head_sent {
-                        Message::Pane(
-                            pane_idx,
-                            PaneMessage::DirectoryBatchLoaded {
-                                target: target.clone(),
-                                request: request.clone(),
-                                entries,
-                                done: false,
-                            },
-                        )
-                    } else {
-                        Message::Pane(
+                if !head_sent {
+                    if output
+                        .send(Message::Pane(
                             pane_idx,
                             PaneMessage::DirectoryHeadLoaded {
                                 target: target.clone(),
                                 request: request.clone(),
-                                entries,
+                                entries: std::mem::take(&mut batch),
                             },
-                        )
-                    };
-                    if output.send(message).await.is_err() {
+                        ))
+                        .await
+                        .is_err()
+                    {
                         return;
                     }
+                } else if !pending.is_empty()
+                    && !send_directory_batch(
+                        &mut output,
+                        pane_idx,
+                        &target,
+                        &request,
+                        pending.take(),
+                    )
+                    .await
+                {
+                    return;
                 }
 
                 let _ = output

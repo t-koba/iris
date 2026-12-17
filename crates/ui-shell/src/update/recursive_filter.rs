@@ -1,3 +1,4 @@
+use super::helpers::ProjectionBatch;
 use crate::i18n::tr;
 use crate::messages::{Message, PaneMessage};
 use crate::runtime::app_runtime;
@@ -137,8 +138,24 @@ pub(super) fn recursive_filter_task(request: RecursiveFilterRequest) -> Task<Mes
                 });
                 let mut scanned = 0;
                 let mut matched = 0;
+                let mut pending = ProjectionBatch::default();
+                let mut first_batch_sent = false;
                 for event in events {
                     if cancellation_token.is_cancelled() {
+                        return;
+                    }
+                    if pending.is_due()
+                        && !send_recursive_batch(
+                            &mut output,
+                            pane_idx,
+                            run_id,
+                            pending.take(),
+                            scanned,
+                            matched,
+                            false,
+                        )
+                        .await
+                    {
                         return;
                     }
                     match event {
@@ -169,20 +186,33 @@ pub(super) fn recursive_filter_task(request: RecursiveFilterRequest) -> Task<Mes
                             if cancellation_token.is_cancelled() {
                                 return;
                             }
-                            if !entries.is_empty()
-                                && output
-                                    .send(Message::Pane(
-                                        pane_idx,
-                                        PaneMessage::RecursiveFilterBatch {
-                                            run_id,
-                                            entries,
-                                            scanned,
-                                            matched,
-                                            done: false,
-                                        },
-                                    ))
-                                    .await
-                                    .is_err()
+                            pending.extend(entries);
+                            if !first_batch_sent && !pending.is_empty() {
+                                first_batch_sent = true;
+                                if !send_recursive_batch(
+                                    &mut output,
+                                    pane_idx,
+                                    run_id,
+                                    pending.take(),
+                                    scanned,
+                                    matched,
+                                    false,
+                                )
+                                .await
+                                {
+                                    return;
+                                }
+                            } else if pending.is_due()
+                                && !send_recursive_batch(
+                                    &mut output,
+                                    pane_idx,
+                                    run_id,
+                                    pending.take(),
+                                    scanned,
+                                    matched,
+                                    false,
+                                )
+                                .await
                             {
                                 return;
                             }
@@ -190,6 +220,20 @@ pub(super) fn recursive_filter_task(request: RecursiveFilterRequest) -> Task<Mes
                         FilterEvent::Progress(stats) => {
                             scanned = stats.scanned;
                             matched = stats.matched;
+                            if pending.is_due()
+                                && !send_recursive_batch(
+                                    &mut output,
+                                    pane_idx,
+                                    run_id,
+                                    pending.take(),
+                                    scanned,
+                                    matched,
+                                    false,
+                                )
+                                .await
+                            {
+                                return;
+                            }
                             if output
                                 .send(Message::Pane(
                                     pane_idx,
@@ -212,22 +256,44 @@ pub(super) fn recursive_filter_task(request: RecursiveFilterRequest) -> Task<Mes
                     }
                 }
 
-                let _ = output
-                    .send(Message::Pane(
-                        pane_idx,
-                        PaneMessage::RecursiveFilterBatch {
-                            run_id,
-                            entries: Vec::new(),
-                            scanned,
-                            matched,
-                            done: true,
-                        },
-                    ))
-                    .await;
+                let _ = send_recursive_batch(
+                    &mut output,
+                    pane_idx,
+                    run_id,
+                    pending.take(),
+                    scanned,
+                    matched,
+                    true,
+                )
+                .await;
             },
         ),
         |message| message,
     )
+}
+
+async fn send_recursive_batch(
+    output: &mut iced::futures::channel::mpsc::Sender<Message>,
+    pane_idx: usize,
+    run_id: u64,
+    entries: Vec<ListEntry>,
+    scanned: usize,
+    matched: usize,
+    done: bool,
+) -> bool {
+    output
+        .send(Message::Pane(
+            pane_idx,
+            PaneMessage::RecursiveFilterBatch {
+                run_id,
+                entries,
+                scanned,
+                matched,
+                done,
+            },
+        ))
+        .await
+        .is_ok()
 }
 
 fn reconcile_records_with_index_cache(cache_path: &Path, records: Vec<SegmentRecord>) -> Segment {

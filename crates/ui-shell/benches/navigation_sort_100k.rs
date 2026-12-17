@@ -59,14 +59,14 @@ fn pane_with_entries(entries: Vec<ListEntry>) -> PaneState {
 }
 
 fn bench_navigation_sort(c: &mut Criterion) {
-    let entries = entries(100_000);
+    let all_entries = entries(100_000);
     let mut group = c.benchmark_group("navigation_100k");
     group.sample_size(10);
     group.measurement_time(Duration::from_secs(5));
 
     group.bench_function("sort_entries/name_projection", |b| {
         b.iter_batched(
-            || pane_with_entries(entries.clone()),
+            || pane_with_entries(all_entries.clone()),
             |mut pane| {
                 pane.sort_key = SortKey::Name;
                 pane.sort_entries();
@@ -78,7 +78,7 @@ fn bench_navigation_sort(c: &mut Criterion) {
 
     group.bench_function("sort_entries/file_type_projection", |b| {
         b.iter_batched(
-            || pane_with_entries(entries.clone()),
+            || pane_with_entries(all_entries.clone()),
             |mut pane| {
                 pane.sort_key = SortKey::FileType;
                 pane.sort_entries();
@@ -90,7 +90,7 @@ fn bench_navigation_sort(c: &mut Criterion) {
 
     group.bench_function("filter_query/recompute_visible_indices", |b| {
         b.iter_batched(
-            || pane_with_entries(entries.clone()),
+            || pane_with_entries(all_entries.clone()),
             |mut pane| {
                 pane.set_filter_query("東京".to_string());
                 std::hint::black_box((pane.focused_index, pane.selected_indices.len()));
@@ -100,6 +100,52 @@ fn bench_navigation_sort(c: &mut Criterion) {
     });
 
     group.finish();
+
+    let mut append_group = c.benchmark_group("streamed_append");
+    append_group.sample_size(10);
+    append_group.measurement_time(Duration::from_secs(5));
+    for count in [10_000usize, 50_000, 100_000] {
+        let mut remaining = entries(count).into_iter();
+        let mut batches = vec![remaining.by_ref().take(100).collect::<Vec<_>>()];
+        while let Some(first) = remaining.next() {
+            let mut batch = vec![first];
+            batch.extend(remaining.by_ref().take(499));
+            batches.push(batch);
+        }
+        let mut coalesced = Vec::new();
+        if let Some(head) = batches.first() {
+            coalesced.push(head.clone());
+        }
+        let mut pending = Vec::with_capacity(2_000);
+        for batch in batches.iter().skip(1) {
+            pending.extend(batch.iter().cloned());
+            if pending.len() >= 2_000 {
+                coalesced.push(std::mem::take(&mut pending));
+                pending = Vec::with_capacity(2_000);
+            }
+        }
+        if !pending.is_empty() {
+            coalesced.push(pending);
+        }
+        for (label, batches) in [("backend_500", &batches), ("projection_2000", &coalesced)] {
+            append_group.bench_function(format!("{count}_{label}"), |b| {
+                b.iter_batched(
+                    || batches.clone(),
+                    |batches| {
+                        let mut pane = PaneState::default();
+                        pane.sort_key = SortKey::Name;
+                        pane.sort_order = SortOrder::Ascending;
+                        for batch in batches {
+                            pane.append_entries(batch);
+                        }
+                        std::hint::black_box((pane.entries.len(), pane.visible_indices().len()));
+                    },
+                    BatchSize::SmallInput,
+                );
+            });
+        }
+    }
+    append_group.finish();
 }
 
 criterion_group!(benches, bench_navigation_sort);
