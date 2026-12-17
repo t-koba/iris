@@ -617,9 +617,12 @@ def windows_localfs_move_probes_contract():
     refusal = ci_step_block("Windows LocalFS Move refusal regression", "windows-minimal")
     pinned = ci_step_block("Windows LocalFS pinned Move lifecycle regression", "windows-minimal")
     stable_id = ci_step_block("Windows LocalFS stable-ID rename regression", "windows-minimal")
-    handle_source = (root / "crates/backends/src/localfs/windows_handle_tests.rs").read_text(
-        encoding="utf-8"
-    )
+    handle_source_path = root / "crates/backends/src/localfs/windows_handle_tests.rs"
+    handle_module_source = handle_source_path.read_text(encoding="utf-8")
+    handle_source = handle_module_source
+    handle_module_dir = root / "crates/backends/src/localfs/windows_handle_tests"
+    for child in sorted(handle_module_dir.glob("*.rs")):
+        handle_source += "\n" + child.read_text(encoding="utf-8")
     adapter_source = (root / "crates/backends/src/localfs/adapter.rs").read_text(encoding="utf-8")
     executor_source = (root / "crates/transfer/src/executor/tests/move_safety.rs").read_text(encoding="utf-8")
     lifecycle_test = "async fn move_source_pin_captures_contextless_identity_through_lifecycle()"
@@ -648,6 +651,7 @@ def windows_localfs_move_probes_contract():
         <= job.find("Windows LocalFS Move refusal regression")
         < job.find("Windows LocalFS pinned Move lifecycle regression")
         < job.find("Windows LocalFS stable-ID rename regression")
+        and "mod adapter_lifecycle;" in handle_module_source
         and handle_source.count(lifecycle_test) == 1
         and lifecycle_test not in adapter_source
         and "move source identity changed" in handle_source
