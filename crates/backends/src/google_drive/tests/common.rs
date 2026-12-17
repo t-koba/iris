@@ -217,6 +217,7 @@ pub(super) fn folder_metadata(id: &str) -> serde_json::Value {
 
 pub(super) const MEDIA_PATH: &str = "/drive/v3/files/file-id";
 pub(super) const BINARY_MIME: &str = "application/octet-stream";
+pub(super) const DRAWING_MIME: &str = "application/vnd.google-apps.drawing";
 
 pub(super) async fn serve_read_metadata(listener: &TcpListener, id: &str, mime: &str) {
     let socket = accept(listener, MEDIA_PATH, &METADATA_QUERY).await;
