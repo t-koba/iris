@@ -1156,7 +1156,6 @@ fn apply_directory_entry_batch(
         }
     }
 
-    prune_thumbnail_cache(state);
     sync_thumbnail_generation_queue(state);
     let thumbnail_task = generate_thumbnails(state);
     let preview_task = if pane_idx == state.active_pane {
