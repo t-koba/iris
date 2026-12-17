@@ -285,7 +285,7 @@ async fn discovers_root_and_pages_with_unmodified_next_link() {
     let next = format!("{}{path}", mock.origin());
     let server = mock.serve(vec![
         json(ROOT), json(ROOT),
-        json(&format!(r#"{{"value":[{{"id":"disk!dir","name":"Photos","folder":{{"childCount":1}}}}],"@odata.nextLink":"{next}"}}"#)),
+        json(&format!(r#"{{"value":[{{"id":"disk!dir","name":"Photos","folder":{{"childCount":1}}}},{{"id":"disk!special","name":"OneNote","package":{{}}}}],"@odata.nextLink":"{next}"}}"#)),
         json(&format!(r#"{{"value":[{FILE}]}}"#)),
     ]);
     assert_eq!(adapter.connect().await.unwrap().display_name, "OneDrive");
@@ -295,6 +295,11 @@ async fn discovers_root_and_pages_with_unmodified_next_link() {
     let first = adapter.list_names(&root, None).await.unwrap();
     assert!(first.entries[0].name().is_dir);
     assert_eq!(first.entries[0].name().object_ref.display_path, "Photos");
+    let untyped = first.entries[1].name();
+    assert!(!untyped.is_dir);
+    assert!(!untyped.is_type_known);
+    assert!(untyped.is_inaccessible);
+    assert_eq!(untyped.name, "OneNote");
     assert_eq!(first.next_cursor.as_ref().unwrap().0, next);
     let last = adapter.list_names(&root, first.next_cursor).await.unwrap();
     assert!(last.next_cursor.is_none());

@@ -218,6 +218,8 @@ impl BackendAdapter for OneDriveAdapter {
             .into_iter()
             .map(|item| {
                 let display_path = child_path(&dir.display_path, &item.name);
+                let is_dir = item.folder.is_some();
+                let is_type_known = is_dir || item.file.is_some();
                 ListedEntry::NameOnly(EntryNameOnly {
                     object_ref: self.object_ref(
                         item.id,
@@ -225,10 +227,10 @@ impl BackendAdapter for OneDriveAdapter {
                         display_path,
                     ),
                     name: item.name,
-                    is_dir: item.folder.is_some(),
-                    is_type_known: true,
+                    is_dir,
+                    is_type_known,
                     is_symlink: false,
-                    is_inaccessible: item.folder.is_none() && item.file.is_none(),
+                    is_inaccessible: !is_type_known,
                 })
             })
             .collect();
