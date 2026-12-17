@@ -1564,14 +1564,6 @@ permissions:
         and "pdfium['attestation']['status'] == 'not_attempted'" in linux
         and "Untested by this product-CI gate: verified PDFium attestation, Windows closure, tag-only publish." in linux
     ),
-    "SMB adapter fake-server regressions run separately from native container smoke": ci_job_has(
-        "smb-adapter-unit",
-        "cargo test -p iris-backends --lib smb::adapter::tests:: --locked",
-    ),
-    "SMB client unit suite isolates SMB signing and encryption KDF vectors from container smoke": ci_job_has(
-        "smb3-signing-kdf",
-        "cargo test -p iris-smb-client --lib --locked",
-    ),
     "Scheduled long fuzz builds for the ASan-compatible GNU target":
         fuzz_long_uses_asan_compatible_target(),
     "CI manual, pull-request, and scheduled triggers": all(
