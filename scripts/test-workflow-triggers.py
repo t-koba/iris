@@ -11,7 +11,9 @@ root = Path(__file__).resolve().parents[1]
 ci = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
 prototype = (root / ".github/workflows/windows-ffmpeg-prototype.yml").read_text(encoding="utf-8")
 linux = (root / ".github/workflows/linux-ffmpeg-validation.yml").read_text(encoding="utf-8")
-
+native_ffmpeg = (
+    root / ".github/workflows/ffmpeg-native-validation.yml"
+).read_text(encoding="utf-8")
 macos = (root / ".github/workflows/macos-runtime-validation.yml").read_text(encoding="utf-8")
 media_probe = (root / ".github/workflows/windows-media-foundation-probe.yml").read_text(encoding="utf-8")
 win_validation = (root / ".github/workflows/windows-ffmpeg-validation.yml").read_text(encoding="utf-8")
@@ -143,6 +145,37 @@ def ci_job_has(name, *needles, workflow=ci):
 
 def ci_matrix_job_has(name, *needles, workflow=ci):
     return ci_job_has(name, "runs-on: ${{ matrix.os }}", *needles, workflow=workflow)
+
+
+def native_ffmpeg_dispatch_contract():
+    triggers = native_ffmpeg.split("on:\n", 1)[1].split("\npermissions:\n", 1)[0]
+    expected = {
+        "linux-ffmpeg-validation": "./.github/workflows/linux-ffmpeg-validation.yml",
+        "macos-runtime-validation": "./.github/workflows/macos-runtime-validation.yml",
+        "windows-ffmpeg-validation": "./.github/workflows/windows-ffmpeg-validation.yml",
+    }
+    jobs = re.findall(
+        r"(?m)^  ([a-zA-Z0-9_-]+):\n", native_ffmpeg.split("jobs:\n", 1)[1],
+    )
+    return (
+        triggers == "  workflow_dispatch:\n"
+        and jobs == list(expected)
+        and all(
+            ci_job_has(
+                name,
+                "if: github.ref == 'refs/heads/mizu'",
+                f"uses: {workflow}",
+                workflow=native_ffmpeg,
+            )
+            for name, workflow in expected.items()
+        )
+        and ci_job_has(
+            "windows-ffmpeg-validation",
+            "attestations: read",
+            "validate_pdfium_candidate: false",
+            workflow=native_ffmpeg,
+        )
+    )
 
 
 def ci_step_block(step_name, job_name, workflow=ci):
@@ -1243,6 +1276,7 @@ checks = {
             ("IRIS_PROTOTYPE_VCPKG_BOOTSTRAP_RETRY_DELAY_SECONDS", 2),
         )
     ),
+    "Native FFmpeg validation dispatch runs only on the exact mizu head": native_ffmpeg_dispatch_contract(),
     "CI invokes the Linux runtime audit only on manual dispatch": """  linux-ffmpeg-validation:
     if: github.event_name == 'workflow_dispatch' && inputs.native_validation
     permissions:

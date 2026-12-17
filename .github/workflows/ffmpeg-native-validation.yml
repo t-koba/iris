@@ -1,0 +1,31 @@
+name: Native FFmpeg validation
+
+# Exact-head route for the production FFmpeg validators, without the optional
+# PDFium and experiment jobs bundled in ci.yml's native_validation input.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-ffmpeg-validation:
+    if: github.ref == 'refs/heads/mizu'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/linux-ffmpeg-validation.yml
+
+  macos-runtime-validation:
+    if: github.ref == 'refs/heads/mizu'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/macos-runtime-validation.yml
+
+  windows-ffmpeg-validation:
+    if: github.ref == 'refs/heads/mizu'
+    permissions:
+      contents: read
+      attestations: read
+    uses: ./.github/workflows/windows-ffmpeg-validation.yml
+    with:
+      validate_pdfium_candidate: false
