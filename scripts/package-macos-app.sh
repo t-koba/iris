@@ -171,6 +171,10 @@ cat > "$contents_dir/Info.plist" <<EOF
     <string>$deployment_target</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Iris accesses file servers and shares on your local network when you connect to them.</string>
+    <key>NSNetworkVolumesUsageDescription</key>
+    <string>Iris accesses files on mounted network volumes when you browse them.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
 </dict>

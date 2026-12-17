@@ -1054,6 +1054,8 @@ class ProductRuntime(unittest.TestCase):
             self.assertIn(name, release)
         self.assertIn('macos-ffmpeg.py check dist/macos/Iris.app', release)
         shell = (ROOT / 'scripts/package-macos-app.sh').read_text()
+        for key in ('NSLocalNetworkUsageDescription', 'NSNetworkVolumesUsageDescription'):
+            self.assertRegex(shell, rf'<key>{key}</key>\s*<string>[^<$]{{8,}}</string>')
         self.assertIn('"$baseline" == 1 && "${IRIS_MACOS_REPORT_ONLY:-}" == 1', shell)
         steps = ['macos-ffmpeg.py" product', 'codesign "${codesign_args[@]}"',
                  'macos-ffmpeg.py" check', 'ditto -c', 'pkgbuild --component']
