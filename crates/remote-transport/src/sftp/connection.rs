@@ -220,6 +220,7 @@ pub(super) struct SftpConnectionLease {
     pub(super) key: SftpPoolKey,
     pub(super) connected: Option<ConnectedSftp>,
     pub(super) reused: bool,
+    pub(super) readiness_checked: bool,
 }
 
 impl std::fmt::Display for SftpHandlerError {
@@ -389,6 +390,7 @@ impl SftpConnectionLease {
                 key,
                 connected: Some(connected),
                 reused: true,
+                readiness_checked: true,
             });
         }
 
@@ -417,6 +419,7 @@ impl SftpConnectionLease {
             key,
             connected: Some(connected),
             reused: false,
+            readiness_checked: false,
         })
     }
 

@@ -242,6 +242,60 @@ fn pooled_retry_gate_uses_typed_transport_errors() {
 }
 
 #[tokio::test]
+async fn pooled_checkout_probe_is_reused_at_first_entry() {
+    let mut mapping = mapping_with_auth(SshAuthKind::Password);
+    mapping.id = "probe-count-test".into();
+    mapping.host = "probe-count-test.invalid".into();
+    let options = SftpConnectionOptions::from(&mapping);
+    let key = sftp_pool_key(&options).expect("pool key");
+    let (transfer_session, server) = memory_sftp_session().await;
+    let control_session = memory_control_session(&server).await;
+    let mut lease = SftpConnectionLease {
+        key,
+        connected: Some(ConnectedSftp {
+            _handle: None,
+            session: control_session,
+            transfer_session,
+        }),
+        reused: false,
+        readiness_checked: false,
+    };
+    lease.return_to_pool();
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let source = temp.path().join("file");
+    tokio::fs::write(&source, b"payload")
+        .await
+        .expect("write source");
+    let plan = SftpTransferPlan {
+        mapping,
+        direction: SftpTransferDirection::Upload,
+        delete_sources: false,
+        pipeline_depth: DEFAULT_SFTP_PIPELINE_DEPTH,
+        entries: vec![SftpTransferEntry {
+            local_path: source,
+            remote_path: "/file".into(),
+            is_dir: false,
+        }],
+    };
+
+    execute_sftp_plan(&plan)
+        .await
+        .expect("pooled transfer should succeed");
+    {
+        let faults = server.faults.lock().unwrap();
+        assert_eq!(faults.probes, 1, "checkout probe serves the first entry");
+        assert_eq!(faults.published, ["/file"]);
+    }
+    assert_eq!(server.files.lock().await.get("/file").unwrap(), b"payload");
+
+    let mut pooled = SftpConnectionLease::checkout(&options, &plan.mapping.id)
+        .await
+        .expect("take pooled connection for cleanup");
+    pooled.close().await;
+}
+
+#[tokio::test]
 async fn pooled_move_does_not_retry_status_text_or_replay_ambiguous_publish() {
     // The memory server's readiness fault is an SFTP Status packet, not a
     // transport failure, even when its message contains a transport keyword.
@@ -284,6 +338,7 @@ async fn pooled_move_does_not_retry_status_text_or_replay_ambiguous_publish() {
                 transfer_session: transfer,
             }),
             reused: true,
+            readiness_checked: false,
         }])));
         let fresh_calls = Arc::new(Mutex::new(Vec::new()));
         let calls = Arc::clone(&fresh_calls);

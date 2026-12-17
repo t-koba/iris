@@ -559,12 +559,14 @@ pub async fn execute_sftp_plan(plan: &SftpTransferPlan) -> Result<(), String> {
     };
     let pipeline_depth = normalize_pipeline_depth(plan.pipeline_depth);
     let mut progress = SftpPlanProgress::default();
+    let mut readiness_checked = lease.readiness_checked;
     let mut result = execute_sftp_entries(
         plan,
         lease.session(),
         lease.transfer_session(),
         pipeline_depth,
         &mut progress,
+        &mut readiness_checked,
     )
     .await;
     if result
@@ -576,12 +578,14 @@ pub async fn execute_sftp_plan(plan: &SftpTransferPlan) -> Result<(), String> {
             Some(lease) => lease?,
             None => SftpConnectionLease::fresh(&options, &plan.mapping.id).await?,
         };
+        readiness_checked = lease.readiness_checked;
         result = execute_sftp_entries(
             plan,
             lease.session(),
             lease.transfer_session(),
             pipeline_depth,
             &mut progress,
+            &mut readiness_checked,
         )
         .await;
     }
@@ -613,15 +617,18 @@ async fn execute_sftp_entries(
     transfer_session: Arc<SftpTransferSession>,
     pipeline_depth: usize,
     progress: &mut SftpPlanProgress,
+    readiness_checked: &mut bool,
 ) -> Result<(), SftpPlanError> {
     let mut remote_dirs = RemoteDirCreateCache::default();
     for entry in &plan.entries[progress.completed..] {
-        // Probe before any entry side effects, so a stale pooled connection can
-        // reconnect at a known boundary without replaying earlier move entries.
-        session
-            .canonicalize(".")
-            .await
-            .map_err(SftpPlanError::Readiness)?;
+        // A pooled checkout's successful liveness probe also readies its first
+        // entry; later entries still probe before side effects.
+        if !std::mem::take(readiness_checked) {
+            session
+                .canonicalize(".")
+                .await
+                .map_err(SftpPlanError::Readiness)?;
+        }
         progress.entry_started = true;
         match plan.direction {
             SftpTransferDirection::Upload => {
