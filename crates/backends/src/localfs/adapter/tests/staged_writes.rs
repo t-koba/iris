@@ -241,9 +241,16 @@ async fn same_file_copies_preserve_bytes_and_conflict_semantics() {
 }
 
 #[tokio::test]
-async fn existing_entries_obey_conflicts_for_every_mutation() {
-    for dangling in [false, true] {
-        if dangling && !cfg!(unix) {
+async fn existing_targets_obey_conflicts_for_every_mutation() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Target {
+        File,
+        DanglingSymlink,
+        Directory,
+    }
+
+    for target in [Target::File, Target::DanglingSymlink, Target::Directory] {
+        if target == Target::DanglingSymlink && !cfg!(unix) {
             continue;
         }
         for mode in [
@@ -253,7 +260,7 @@ async fn existing_entries_obey_conflicts_for_every_mutation() {
             ConflictResolution::Overwrite,
         ] {
             // Overwrite's historical symlink-following behavior for writes is unchanged.
-            if dangling && matches!(mode, ConflictResolution::Overwrite) {
+            if target == Target::DanglingSymlink && matches!(mode, ConflictResolution::Overwrite) {
                 continue;
             }
             for operation in ["write", "stream", "clone-copy", "byte-copy", "move"] {
@@ -265,11 +272,17 @@ async fn existing_entries_obey_conflicts_for_every_mutation() {
                 let dst = file_ref(&backend_id, "dst.txt");
                 std::fs::write(temp.path().join("src.txt"), b"ours").expect("source");
                 let dst_path = temp.path().join("dst.txt");
-                if dangling {
-                    #[cfg(unix)]
-                    std::os::unix::fs::symlink("missing", &dst_path).expect("dangling link");
-                } else {
-                    std::fs::write(&dst_path, b"theirs").expect("destination");
+                match target {
+                    Target::File => {
+                        std::fs::write(&dst_path, b"theirs").expect("destination");
+                    }
+                    Target::DanglingSymlink => {
+                        #[cfg(unix)]
+                        std::os::unix::fs::symlink("missing", &dst_path).expect("dangling link");
+                    }
+                    Target::Directory => {
+                        std::fs::create_dir(&dst_path).expect("directory destination");
+                    }
                 }
                 let result = match operation {
                     "write" => {
@@ -311,34 +324,73 @@ async fn existing_entries_obey_conflicts_for_every_mutation() {
                 };
                 let renamed = matches!(mode, ConflictResolution::Rename);
                 let overwritten = matches!(mode, ConflictResolution::Overwrite);
-                if renamed || overwritten {
-                    result.expect("successful mutation");
-                    let output = if renamed {
-                        temp.path().join("dst (1).txt")
-                    } else {
-                        dst_path.clone()
-                    };
-                    assert_eq!(std::fs::read(output).expect("output"), b"ours");
-                } else {
-                    assert!(
-                        matches!(result, Err(BackendError::Conflict { .. })),
-                        "{operation} {mode:?}: {result:?}"
-                    );
-                }
-                if !overwritten {
-                    if dangling {
+                match target {
+                    Target::File => {
+                        if renamed || overwritten {
+                            result.expect("successful file mutation");
+                            let output = if renamed {
+                                temp.path().join("dst (1).txt")
+                            } else {
+                                dst_path.clone()
+                            };
+                            assert_eq!(std::fs::read(output).expect("output"), b"ours");
+                        } else {
+                            assert!(
+                                matches!(result, Err(BackendError::Conflict { .. })),
+                                "{operation} {mode:?} file: {result:?}"
+                            );
+                        }
+                        if !overwritten {
+                            assert_eq!(std::fs::read(&dst_path).expect("destination"), b"theirs");
+                        }
+                    }
+                    Target::DanglingSymlink => {
+                        if renamed {
+                            result.expect("rename retries past dangling symlink");
+                            assert_eq!(
+                                std::fs::read(temp.path().join("dst (1).txt"))
+                                    .expect("renamed output"),
+                                b"ours"
+                            );
+                        } else {
+                            assert!(
+                                matches!(result, Err(BackendError::Conflict { .. })),
+                                "{operation} {mode:?} dangling symlink: {result:?}"
+                            );
+                        }
                         assert_eq!(
                             std::fs::read_link(&dst_path).expect("link survives"),
                             Path::new("missing")
                         );
                         assert!(!temp.path().join("missing").exists());
-                    } else {
-                        assert_eq!(std::fs::read(&dst_path).expect("destination"), b"theirs");
+                    }
+                    Target::Directory => {
+                        if renamed {
+                            result.expect("rename retries past directory");
+                            assert_eq!(
+                                std::fs::read(temp.path().join("dst (1).txt"))
+                                    .expect("renamed output"),
+                                b"ours"
+                            );
+                        } else if overwritten {
+                            assert!(
+                                matches!(result, Err(BackendError::Internal(_))),
+                                "{operation} overwrite onto directory must not replace it: {result:?}"
+                            );
+                        } else {
+                            assert!(
+                                matches!(result, Err(BackendError::Conflict { .. })),
+                                "{operation} {mode:?} directory: {result:?}"
+                            );
+                        }
+                        assert!(dst_path.is_dir(), "directory destination survives");
                     }
                 }
+                let move_succeeded = renamed || (target == Target::File && overwritten);
                 assert_eq!(
                     temp.path().join("src.txt").exists(),
-                    operation != "move" || !(renamed || overwritten)
+                    operation != "move" || !move_succeeded,
+                    "source lifetime for {operation} {mode:?} {target:?}"
                 );
                 assert!(std::fs::read_dir(temp.path())
                     .expect("list")
@@ -348,104 +400,6 @@ async fn existing_entries_obey_conflicts_for_every_mutation() {
                         .to_string_lossy()
                         .starts_with(".iris-")));
             }
-        }
-    }
-}
-
-#[tokio::test]
-async fn directory_entries_obey_conflicts_for_every_mutation() {
-    for mode in [
-        ConflictResolution::Fail,
-        ConflictResolution::Skip,
-        ConflictResolution::Rename,
-        ConflictResolution::Overwrite,
-    ] {
-        for operation in ["write", "stream", "clone-copy", "byte-copy", "move"] {
-            let temp = TempDir::new().expect("tempdir");
-            let backend_id = BackendId("dir-conflict-test".into());
-            let mut adapter = LocalFsAdapter::new(temp.path().into(), backend_id.clone());
-            adapter.can_clone = operation == "clone-copy";
-            let src = file_ref(&backend_id, "src.txt");
-            let dst = file_ref(&backend_id, "dst.txt");
-            std::fs::write(temp.path().join("src.txt"), b"ours").expect("source");
-            let dst_path = temp.path().join("dst.txt");
-            std::fs::create_dir(&dst_path).expect("directory destination");
-            let result = match operation {
-                "write" => {
-                    adapter
-                        .write_object(&dst, b"ours".to_vec(), mode.clone())
-                        .await
-                }
-                "stream" => adapter
-                    .write_from_reader(
-                        &dst,
-                        Box::pin(std::io::Cursor::new(b"ours")),
-                        Some(4),
-                        mode.clone(),
-                    )
-                    .await
-                    .map(|outcome| outcome.ticket),
-                "move" => {
-                    adapter
-                        .move_object(
-                            &src,
-                            &dst,
-                            MoveOptions {
-                                on_conflict: mode.clone(),
-                            },
-                        )
-                        .await
-                }
-                _ => {
-                    adapter
-                        .copy(
-                            &src,
-                            &dst,
-                            CopyOptions {
-                                on_conflict: mode.clone(),
-                            },
-                        )
-                        .await
-                }
-            };
-            if matches!(mode, ConflictResolution::Rename) {
-                result.expect("rename retries past directory");
-                assert!(dst_path.is_dir(), "directory destination survives");
-                assert_eq!(
-                    std::fs::read(temp.path().join("dst (1).txt")).expect("renamed output"),
-                    b"ours"
-                );
-            } else if matches!(mode, ConflictResolution::Overwrite) {
-                assert!(
-                    matches!(result, Err(BackendError::Internal(_))),
-                    "{operation} overwrite onto directory must not replace it: {result:?}"
-                );
-                assert!(
-                    dst_path.is_dir(),
-                    "directory destination survives overwrite attempt"
-                );
-            } else {
-                assert!(
-                    matches!(result, Err(BackendError::Conflict { .. })),
-                    "{operation} {mode:?} directory must conflict: {result:?}"
-                );
-                assert!(dst_path.is_dir(), "directory destination survives");
-            }
-            // A renamed move consumes the source; failed and overwrite-attempted
-            // moves keep it.
-            let renamed = matches!(mode, ConflictResolution::Rename);
-            assert_eq!(
-                temp.path().join("src.txt").exists(),
-                operation != "move" || !renamed,
-                "source lifetime for directory collision"
-            );
-            assert!(std::fs::read_dir(temp.path())
-                .expect("list")
-                .all(|entry| !entry
-                    .expect("entry")
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(".iris-")));
         }
     }
 }
