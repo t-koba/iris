@@ -544,7 +544,7 @@ jobs:
         run: python3 scripts/ffmpeg-source-probe.py --request ffmpeg-source-probe.request
 
   linux-ffmpeg-compatibility:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu' && inputs.native_validation
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -588,7 +588,7 @@ jobs:
           retention-days: 7
 
   macos-ffmpeg-compatibility:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu' && inputs.native_validation
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu'
     runs-on: macos-latest
     timeout-minutes: 90
     permissions:
@@ -986,7 +986,7 @@ jobs:
 
   # Keep candidate builds out of the reusable production/release workflow.
   windows-ffmpeg-compatibility:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu' && inputs.native_validation
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu'
     runs-on: windows-2022
     timeout-minutes: 150
     permissions:

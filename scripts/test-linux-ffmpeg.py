@@ -87,7 +87,7 @@ class CandidateContracts(unittest.TestCase):
     def test_workflow_checks_marker_before_install_build_and_upload(self):
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
         job = ci.split("\n  linux-ffmpeg-compatibility:\n", 1)[1].split("\n\n  ", 1)[0]
-        self.assertIn("    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu' && inputs.native_validation\n", job)
+        self.assertIn("    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu'\n", job)
         self.assertIn("    runs-on: ubuntu-24.04\n", job)
         self.assertIn("ref: ${{ github.sha }}", job)
         self.assertIn("persist-credentials: false", job)
@@ -139,54 +139,56 @@ class CandidateContracts(unittest.TestCase):
         compare.assert_not_called()
 
 
-    def test_paired_comparison_cleans_scratch_even_when_closure_drifts(self):
+    def test_paired_comparison_checks_both_clips_and_cleans_scratch(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         output = root / "compatibility.json"
+        self.assertEqual(gate.SYNTHETIC_CLIPS, {"baseline": (64, 48), "odd_width": (65, 49)})
 
-        def smoke(work, clip, env, candidate, report):
-            self.assertEqual(work.parent, root)
-            self.assertEqual(env["CARGO_HOME"], str(work / "cargo"))
-            self.assertNotIn("LD_LIBRARY_PATH", env)
-            prefix = work / ("candidate" if candidate else "production")
-            prefix.mkdir()
-            (prefix / "staged.so").touch()
-            if not candidate:
-                clip.write_bytes(b"synthetic clip")
-            self.assertEqual(clip.read_bytes(), b"synthetic clip")
-            return dict(libraries={"libavcodec.so.62": dict(version=[62, 28, 103 + candidate], dependencies={})},
-                        smoke=dict(preview=dict(width=32, height=24, bytes=120, sha256="a" * 64),
-                                   closure={"system": {"libc.so.6": "drift" if candidate and drift else "same"}}))
-
-        for closure_drift, preview_drift in ((False, False), (True, False), (False, True)):
-            def smoke(work, clip, env, candidate, report):
+        for closure_drift, baseline_drift, odd_drift in (
+            (False, False, False), (True, False, False), (False, True, False), (False, False, True)
+        ):
+            def build(work, clips, env, candidate, report):
                 self.assertEqual(work.parent, root)
                 self.assertEqual(env["CARGO_HOME"], str(work / "cargo"))
                 self.assertNotIn("LD_LIBRARY_PATH", env)
+                self.assertEqual(set(clips), set(gate.SYNTHETIC_CLIPS))
                 prefix = work / ("candidate" if candidate else "production")
                 prefix.mkdir()
                 (prefix / "staged.so").touch()
                 if not candidate:
-                    clip.write_bytes(b"synthetic clip")
-                self.assertEqual(clip.read_bytes(), b"synthetic clip")
+                    report["clips"] = {}
+                for name, clip in clips.items():
+                    if not candidate:
+                        clip.write_bytes(f"synthetic {name}".encode())
+                        report["clips"][name] = dict(bytes=clip.stat().st_size, sha256="unchanged")
+                    self.assertEqual(clip.read_bytes(), f"synthetic {name}".encode())
+                previews = {
+                    "baseline": dict(width=32, height=24, bytes=120,
+                                     sha256="b" * 64 if candidate and baseline_drift else "a" * 64),
+                    "odd_width": dict(width=32, height=24, bytes=120,
+                                      sha256="c" * 64 if candidate and odd_drift else "a" * 64),
+                }
                 return dict(libraries={"libavcodec.so.62": dict(version=[62, 28, 103 + candidate], dependencies={})},
-                            smoke=dict(preview=dict(width=32, height=24, bytes=120,
-                                                    sha256="b" * 64 if candidate and preview_drift else "a" * 64),
+                            smoke=dict(previews=previews,
                                        closure={"system": {"libc.so.6": "drift" if candidate and closure_drift else "same"}}))
 
-            failed = closure_drift or preview_drift
-            with self.subTest(closure_drift=closure_drift, preview_drift=preview_drift), \
+            failed = closure_drift or baseline_drift or odd_drift
+            with self.subTest(closure=closure_drift, baseline=baseline_drift, odd=odd_drift), \
                  patch.dict(os.environ, RUNNER_TEMP=str(root), GITHUB_SHA="abc", LD_LIBRARY_PATH="/wrong"), \
                  patch.dict(gate.FFMPEG, run=lambda *args: "abc"), patch.object(subprocess, "run") as fetch, \
-                 patch.object(gate, "build_and_smoke", side_effect=smoke) as build, redirect_stderr(io.StringIO()):
+                 patch.object(gate, "build_and_smoke", side_effect=build) as builder, redirect_stderr(io.StringIO()):
                 self.assertEqual(gate.compare(output), int(failed))
             self.assertEqual(fetch.call_args.args[0], ["cargo", "fetch", "--locked"])
-            self.assertEqual([call.args[3] for call in build.call_args_list], [False, True])
+            self.assertEqual([call.args[3] for call in builder.call_args_list], [False, True])
             report = json.loads(output.read_text())
             self.assertEqual(report["status"], "failed" if failed else "passed")
+            self.assertEqual(set(report["clips"]), set(gate.SYNTHETIC_CLIPS))
             if closure_drift:
                 self.assertEqual(report["stage"], "ABI and dependency closure comparison")
-            elif preview_drift:
+            elif baseline_drift:
                 self.assertEqual(report["stage"], "synthetic preview output comparison")
+            elif odd_drift:
+                self.assertEqual(report["stage"], "odd-width synthetic preview output comparison")
             self.assertLessEqual(output.stat().st_size, gate.MAX_REPORT_BYTES)
             self.assertEqual(list(root.iterdir()), [output])
 

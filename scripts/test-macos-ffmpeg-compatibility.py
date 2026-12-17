@@ -35,7 +35,7 @@ class MacOSCompatibility(unittest.TestCase):
     def test_workflow_checkout_and_upload(self):
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
         job = ci.split("\n  macos-ffmpeg-compatibility:\n", 1)[1].split("\n\n  ", 1)[0]
-        self.assertIn("    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu' && inputs.native_validation\n", job)
+        self.assertIn("    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu'\n", job)
         self.assertIn("    runs-on: macos-latest\n", job)
         steps = job.split("\n      - ")[1:]
         self.assertIn("ref: ${{ github.sha }}", steps[0])
@@ -105,6 +105,7 @@ class MacOSCompatibility(unittest.TestCase):
     def test_paired_smokes_are_isolated_and_only_a_bounded_report_survives(self):
         names = gate.mac.POLICY["libraries"]
         for drift, stage in ((None, None), ("width", "preview output comparison"),
+                             ("odd width", "odd-width preview output comparison"),
                              ("height", "preview output comparison"), ("bytes", "preview output comparison"),
                              ("sha256", "preview output comparison"), ("bad output", "candidate Iris video thumbnail smoke"),
                              ("ABI", "ABI and dependency closure comparison"),
@@ -181,14 +182,18 @@ class MacOSCompatibility(unittest.TestCase):
                         self.assertIn("+bitexact", args)
                         self.assertTrue(args[0].parents[2].name.startswith("production-"))
                         generated.append(args[-1])
-                        args[-1].write_bytes(b"one deterministic clip")
+                        args[-1].write_bytes(f"clip {args[-1].stem}".encode())
                         return ""
                     binary, clip = args
-                    self.assertEqual(clip, generated[0])
-                    self.assertEqual(clip.read_bytes(), b"one deterministic clip")
+                    self.assertIn(clip, generated)
+                    self.assertEqual(clip.read_bytes(), f"clip {clip.stem}".encode())
                     self.assertEqual(binary.name, "video_thumbnail_smoke")
-                    smokes.append(binary)
+                    smokes.append((binary, clip))
                     variant = drift if binary.parents[3].name.startswith("candidate-") else None
+                    if variant == "odd width" and clip.stem != "odd_width":
+                        variant = None
+                    elif variant == "odd width":
+                        variant = "width"
                     if variant == "bad output":
                         return "Video smoke passed: 32x24, 123 bytes"
                     width = 33 if variant == "width" else 32
@@ -210,9 +215,11 @@ class MacOSCompatibility(unittest.TestCase):
                 report = json.loads(output.read_bytes())
                 self.assertEqual(report["status"], "failed" if stage else "passed")
                 self.assertEqual(report.get("stage"), stage)
-                self.assertEqual(len(generated), 1)
-                self.assertEqual(len(smokes), 1 if drift == "build failure" else 2)
+                self.assertEqual(len(generated), len(gate.SYNTHETIC_CLIPS))
+                expected_smokes = 2 if drift == "build failure" else 3 if drift == "bad output" else 4
+                self.assertEqual(len(smokes), expected_smokes)
                 if drift != "oversize":
+                    self.assertEqual(set(report["clips"]), set(gate.SYNTHETIC_CLIPS))
                     self.assertEqual(report["production"]["policy"]["source"]["version"], "8.1.3")
                     if "candidate" in report:
                         self.assertEqual(report["candidate"]["policy"]["source"]["version"], "8.1.4")

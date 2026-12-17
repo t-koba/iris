@@ -122,7 +122,7 @@ class WindowsCompatibility(unittest.TestCase):
     def test_workflow_only_enables_native_steps_on_exact_request(self):
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
         job = ci.split("\n  windows-ffmpeg-compatibility:\n")[1].split("\n\n  ")[0]
-        self.assertIn("    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu' && inputs.native_validation\n", job)
+        self.assertIn("    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu'\n", job)
         self.assertIn("    runs-on: windows-2022", job)
         self.assertNotIn("attestations:", job)
         jobs = job.split("\n      - ")[1:]
@@ -185,14 +185,17 @@ class WindowsCompatibility(unittest.TestCase):
             with self.subTest(unexpected=unexpected), self.assertRaisesRegex(ValueError, "unexpected FFmpeg DLL"):
                 gate.ffmpeg_dlls({**files, unexpected: None})
 
-    def test_synthetic_avi_stream_header(self):
-        data = gate.synthetic_avi()
-        self.assertEqual((data[:4], data[8:12]), (b"RIFF", b"AVI "))
-        header = struct.unpack_from("<4s4sIHH8I4h", data, data.index(b"strh") + 8)
-        self.assertEqual(header[:2], (b"vids", b"DIB "))
-        self.assertEqual(header[5:13], (0, 1, 4, 0, 4, 64 * 48 * 3, 0xFFFFFFFF, 0))
-        self.assertEqual(header[13:], (0, 0, 64, 48))
-        self.assertEqual(struct.unpack_from("<I", data, 4)[0], len(data) - 8)
+    def test_synthetic_avi_stream_headers(self):
+        for name, (width, height) in gate.SYNTHETIC_CLIPS.items():
+            with self.subTest(clip=name):
+                data = gate.synthetic_avi(width, height)
+                self.assertEqual((data[:4], data[8:12]), (b"RIFF", b"AVI "))
+                header = struct.unpack_from("<4s4sIHH8I4h", data, data.index(b"strh") + 8)
+                self.assertEqual(header[:2], (b"vids", b"DIB "))
+                self.assertEqual(header[5:13], (0, 1, 4, 0, 4, width * height * 3, 0xFFFFFFFF, 0))
+                self.assertEqual(header[13:], (0, 0, width, height))
+                self.assertEqual(struct.unpack_from("<II", data, 64), (width, height))
+                self.assertEqual(struct.unpack_from("<I", data, 4)[0], len(data) - 8)
 
     def test_runtime_attribution_and_configuration(self):
         root = PureWindowsPath("D:/temp")
@@ -220,28 +223,38 @@ class WindowsCompatibility(unittest.TestCase):
 
     def test_paired_result_gating_and_cleanup(self):
         for change, stage in ((None, "complete"), ("closure", "ABI, configuration and PE closure comparison"),
-                              ("hash", "Iris preview output comparison"), ("build", "test build"),
+                              ("hash", "Iris preview output comparison"),
+                              ("odd hash", "odd-width preview output comparison"), ("build", "test build"),
                               ("oversized", "report exceeds byte budget")):
             with self.subTest(change=change), TemporaryDirectory() as temp:
                 output, scratch = Path(temp) / "report.json", []
 
-                def build(own, clip, env, pin, report, kind):
+                def build(own, clips, env, pin, report, kind):
                     self.assertTrue(all(not path.exists() for path in scratch))
                     scratch.append(own)
-                    self.assertEqual(clip.parent, own.parent)
-                    data = clip.read_bytes()
-                    self.assertEqual((data[:4], data[8:12]), (b"RIFF", b"AVI "))
-                    self.assertEqual(struct.unpack_from("<I", data, 4)[0], len(data) - 8)
-                    self.assertEqual(gate.digest(clip), report["clip"]["sha256"])
+                    self.assertEqual(set(clips), set(gate.SYNTHETIC_CLIPS))
+                    for name, clip in clips.items():
+                        self.assertEqual(clip.parent, own.parent)
+                        data = clip.read_bytes()
+                        self.assertEqual((data[:4], data[8:12]), (b"RIFF", b"AVI "))
+                        self.assertEqual(struct.unpack_from("<I", data, 4)[0], len(data) - 8)
+                        self.assertEqual(struct.unpack_from("<II", data, 64), gate.SYNTHETIC_CLIPS[name])
+                        self.assertEqual(gate.digest(clip), report["clips"][name]["sha256"])
                     self.assertEqual(pin["version"], "8.1.3" if kind == "production" else "8.1.4")
                     (own / "native-dummy").write_bytes(b"mocked native output")
                     drift = change if kind == "candidate" else None
                     if drift == "build":
                         report["stage"] = "test build"
                         raise ValueError("simulated build failure")
+                    previews = {}
+                    for name in gate.SYNTHETIC_CLIPS:
+                        changed = ((drift == "hash" and name == "baseline") or
+                                   (drift == "odd hash" and name == "odd_width"))
+                        previews[name] = dict(sha256=("z" * gate.MAX_REPORT_BYTES if drift == "oversized" else
+                                                      "changed" if changed else "same"))
                     return dict(pe_imports={"exe": ["other.dll" if drift == "closure" else "codec.dll"]},
-                                libraries={}, smoke=dict(loaded_from_stage=["codec.dll"], preview=dict(
-                                    sha256="z" * gate.MAX_REPORT_BYTES if drift == "oversized" else str(drift))))
+                                libraries={}, smoke=dict(loaded_from_stage={name: ["codec.dll"] for name in gate.SYNTHETIC_CLIPS},
+                                                         previews=previews))
 
                 def run(*args, **kwargs):
                     if Path(args[0]).name == "vcpkg.exe":

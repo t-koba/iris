@@ -19,7 +19,8 @@ from tempfile import TemporaryDirectory
 import time
 
 sys.dont_write_bytecode = True
-from ffmpeg_compatibility import MARKER, MAX_CLIP_BYTES, MAX_REPORT_BYTES, preview_identity, requested
+from ffmpeg_compatibility import (MARKER, MAX_CLIP_BYTES, MAX_REPORT_BYTES, SYNTHETIC_CLIPS,
+                                  preview_identity, requested)
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = Path(__file__).resolve()
@@ -98,12 +99,12 @@ def acquire(own, pin):
     return source
 
 
-def synthetic_avi():
-    """Four 64×48 uncompressed BGR frames; the vcpkg port ships no ffmpeg CLI."""
+def synthetic_avi(width, height):
+    """Four uncompressed BGR frames; the vcpkg port ships no ffmpeg CLI."""
     def chunk(tag, data):
         return tag + struct.pack("<I", len(data)) + data + (b"\0" if len(data) % 2 else b"")
 
-    w, h, fps, count = 64, 48, 4, 4
+    w, h, fps, count = width, height, 4, 4
     size = w * h * 3
     avih = struct.pack("<14I", 1_000_000 // fps, size * fps, 0, 0, count, 0, 1, size, w, h, 0, 0, 0, 0)
     strh = struct.pack("<4s4sIHH8I4h", b"vids", b"DIB ", 0, 0, 0, 0, 1, fps, 0, count, size,
@@ -112,7 +113,8 @@ def synthetic_avi():
     stream = chunk(b"LIST", b"strl" + chunk(b"strh", strh) + chunk(b"strf", strf))
     header = chunk(b"LIST", b"hdrl" + chunk(b"avih", avih) + stream)
     frames = b"".join(chunk(b"00db", bytes(c for y in range(h) for x in range(w)
-                                          for c in (x * 4, y * 5, (x + y + n) * 2))) for n in range(count))
+                                          for c in ((x * 4) & 255, (y * 5) & 255, ((x + y + n) * 2) & 255)))
+                       for n in range(count))
     return chunk(b"RIFF", b"AVI " + header + chunk(b"LIST", b"movi" + frames))
 
 
@@ -290,7 +292,7 @@ def checked_metadata(records, libraries, hashes, own, pin):
     return records
 
 
-def build_and_smoke(own, clip, env, pin, report, kind):
+def build_and_smoke(own, clips, env, pin, report, kind):
     report["stage"] = kind + " verified source and overlay"
     src = acquire(own, pin)
     baseline_port = VCPKG / "ports/ffmpeg"
@@ -344,10 +346,14 @@ def build_and_smoke(own, clip, env, pin, report, kind):
     records = checked_metadata(records, libraries, initial, own, pin)
     require({name: digest(path) for name, path in files.items()} == initial, "staged bytes differ from build outputs")
     report["stage"] = kind + " Iris video smoke and live DLL attribution"
-    require(digest(clip) == report["clip"]["sha256"], "synthetic clip changed before smoke")
-    preview, loaded = smoke(binary, clip, runtime_env, files, system, needed)
-    require(digest(clip) == report["clip"]["sha256"] and
-            {name: digest(path) for name, path in files.items()} == initial, "clip or runtime bytes changed during smoke")
+    previews, loaded = {}, {}
+    for name, clip in clips.items():
+        expected = report["clips"][name]["sha256"]
+        require(digest(clip) == expected, "synthetic clip changed before smoke")
+        previews[name], loaded[name] = smoke(binary, clip, runtime_env, files, system, needed)
+        require(digest(clip) == expected, "synthetic clip changed during smoke")
+    require({name: digest(path) for name, path in files.items()} == initial,
+            "runtime bytes changed during smoke")
     return dict(source={k: pin[k] for k in ("version", "url", "sha256", "fingerprint")}, signature_verified=True,
                 overlay=dict(baseline_fetch_sha256=evidence["baseline_fetch_sha256"],
                              baseline_portfile_sha256=evidence["baseline_portfile_sha256"],
@@ -355,7 +361,7 @@ def build_and_smoke(own, clip, env, pin, report, kind):
                              baseline_patches_not_applied=evidence["baseline_patches_not_applied"],
                              patch_note=evidence["patch_note"]),
                 libraries=records, pe_imports=graph, stage_sha256=initial,
-                smoke=dict(preview=preview, loaded_from_stage=loaded))
+                smoke=dict(previews=previews, loaded_from_stage=loaded))
 
 
 def compatibility_identity(result):
@@ -383,20 +389,26 @@ def compare(output, sha):
             registries_cache.mkdir()
             env.update(CARGO_HOME=str(work / "cargo"), VCPKG_DOWNLOADS=str(work / "downloads"),
                        X_VCPKG_REGISTRIES_CACHE=str(registries_cache), VCPKG_DISABLE_METRICS="1")
-            clip = work / "synthetic.avi"
-            data = synthetic_avi()
-            require(0 < len(data) < MAX_CLIP_BYTES, "synthetic clip exceeds byte budget or is empty")
-            clip.write_bytes(data)
-            report["clip"] = dict(sha256=digest(clip), bytes=len(data))
+            clips = {name: work / f"{name}.avi" for name in SYNTHETIC_CLIPS}
+            report["clips"] = {}
+            for name, (width, height) in SYNTHETIC_CLIPS.items():
+                clip = clips[name]
+                data = synthetic_avi(width, height)
+                require(0 < len(data) < MAX_CLIP_BYTES, "synthetic clip exceeds byte budget or is empty")
+                clip.write_bytes(data)
+                report["clips"][name] = dict(sha256=digest(clip), bytes=len(data))
             for kind, pin in (("production", production), ("candidate", candidate)):
                 with TemporaryDirectory(prefix=kind[0], dir=work) as own:
-                    report[kind] = build_and_smoke(Path(own), clip, env, pin, report, kind)
+                    report[kind] = build_and_smoke(Path(own), clips, env, pin, report, kind)
             report["stage"] = "ABI, configuration and PE closure comparison"
             require(compatibility_identity(report["production"]) == compatibility_identity(report["candidate"]),
                     "FFmpeg ABI, configuration or PE closure changed")
-            report["stage"] = "Iris preview output comparison"
-            require(report["production"]["smoke"]["preview"] == report["candidate"]["smoke"]["preview"],
-                    "Iris thumbnail output changed")
+            for name in SYNTHETIC_CLIPS:
+                report["stage"] = ("Iris preview output comparison" if name == "baseline" else
+                                    "odd-width preview output comparison")
+                require(report["production"]["smoke"]["previews"][name] ==
+                        report["candidate"]["smoke"]["previews"][name],
+                        f"Iris {name} thumbnail output changed")
             report["stage"] = "cleanup"
         report.update(status="passed", stage="complete")
     except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:

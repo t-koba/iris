@@ -11,7 +11,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 sys.dont_write_bytecode = True
-from ffmpeg_compatibility import MAX_CLIP_BYTES, MAX_REPORT_BYTES, preview_identity, requested
+from ffmpeg_compatibility import MAX_CLIP_BYTES, MAX_REPORT_BYTES, SYNTHETIC_CLIPS, preview_identity, requested
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("macos_ffmpeg", ROOT / "scripts/macos-ffmpeg.py")
@@ -48,7 +48,7 @@ def check_executable(executable, paths, sdk, required):
     return closure_report(edges, paths)
 
 
-def build_and_smoke(own, clip, sdk, candidate, report):
+def build_and_smoke(own, clips, sdk, candidate, report):
     kind = "candidate" if candidate else "production"
     prefix, target = own / "ffmpeg", own / "target"
     report["stage"] = kind + " FFmpeg build and verification"
@@ -72,26 +72,35 @@ def build_and_smoke(own, clip, sdk, candidate, report):
         report["stage"] = "synthetic clip generation"
         generator = prefix / "bin/ffmpeg"
         check_executable(generator, paths, sdk, ("avcodec", "avformat", "avfilter"))
-        mac.run(generator, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=4",
-                "-frames:v", "4", "-c:v", "mpeg4", "-threads", "1", "-fflags", "+bitexact",
-                "-flags:v", "+bitexact", "-an", "-fs", str(MAX_CLIP_BYTES), clip, cwd=own, env=env)
-        size = clip.stat().st_size
-        require(0 < size < MAX_CLIP_BYTES, "synthetic clip exceeded its byte budget or is empty")
-        report["clip"] = dict(bytes=size, sha256=digest(clip))
+        report["clips"] = {}
+        for name, (width, height) in SYNTHETIC_CLIPS.items():
+            source, encoder = (("testsrc2", ("-c:v", "mpeg4")) if name == "baseline" else
+                               ("testsrc", ("-c:v", "rawvideo", "-pix_fmt", "bgr24")))
+            clip = clips[name]
+            mac.run(generator, "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                    f"{source}=size={width}x{height}:rate=4", "-frames:v", "4", *encoder,
+                    "-threads", "1", "-fflags", "+bitexact", "-flags:v", "+bitexact",
+                    "-an", "-fs", str(MAX_CLIP_BYTES), clip, cwd=own, env=env)
+            size = clip.stat().st_size
+            require(0 < size < MAX_CLIP_BYTES, "synthetic clip exceeded its byte budget or is empty")
+            report["clips"][name] = dict(bytes=size, sha256=digest(clip))
 
     report["stage"] = kind + " Iris video thumbnail smoke"
     binary = mac.build_preview(env, "video_thumbnail_smoke")
     closure = check_executable(binary, paths, sdk, ("avcodec", "avformat", "avutil", "swscale"))
     binary_sha = digest(binary)
-    require(digest(clip) == report["clip"]["sha256"], "synthetic clip changed before preview smoke")
-    preview = preview_identity(mac.run(binary, clip, cwd=own, env=env))
-    require(digest(clip) == report["clip"]["sha256"], "synthetic clip changed during preview smoke")
+    previews = {}
+    for name, clip in clips.items():
+        expected = report["clips"][name]["sha256"]
+        require(digest(clip) == expected, "synthetic clip changed before preview smoke")
+        previews[name] = preview_identity(mac.run(binary, clip, cwd=own, env=env))
+        require(digest(clip) == expected, "synthetic clip changed during preview smoke")
     require(digest(binary) == binary_sha and {path.name: digest(path) for path in paths.values()} == manifest["libraries"],
             "verified smoke or runtime bytes changed")
     return dict(policy=manifest["policy"], signature_verified=True, tools=manifest["tools"],
                 static_liblzma_sha256=manifest["liblzma"]["static_archive_sha256"],
                 libraries=libraries, closure=native,
-                smoke=dict(binary_sha256=binary_sha, preview=preview, closure=closure))
+                smoke=dict(binary_sha256=binary_sha, previews=previews, closure=closure))
 
 
 def abi_and_closure(result):
@@ -113,15 +122,18 @@ def compare(output, sha):
             mac.run("cargo", "fetch", "--locked", cwd=ROOT,
                     env=dict(os.environ, CARGO_HOME=str(work / "cargo"), TMPDIR=str(work)),
                     seconds=mac.setting("IRIS_FFMPEG_FETCH_SECONDS", 300))
-            clip = work / "generated.avi"
-            for candidate, kind in ((False, "production"), (True, "candidate")):
+            clips = {name: work / f"{name}.avi" for name in SYNTHETIC_CLIPS}
+            for candidate_build, kind in ((False, "production"), (True, "candidate")):
                 with TemporaryDirectory(prefix=kind + "-", dir=work) as scratch:
-                    report[kind] = build_and_smoke(Path(scratch), clip, sdk, candidate, report)
+                    report[kind] = build_and_smoke(Path(scratch), clips, sdk, candidate_build, report)
             production, candidate = report["production"], report["candidate"]
             report["stage"] = "ABI and dependency closure comparison"
             require(abi_and_closure(production) == abi_and_closure(candidate), "ABI or Mach-O dependency closure changed")
-            report["stage"] = "preview output comparison"
-            require(production["smoke"]["preview"] == candidate["smoke"]["preview"], "Iris video preview output changed")
+            for name in SYNTHETIC_CLIPS:
+                report["stage"] = ("preview output comparison" if name == "baseline" else
+                                    "odd-width preview output comparison")
+                require(production["smoke"]["previews"][name] == candidate["smoke"]["previews"][name],
+                        f"Iris {name} video preview output changed")
             report["stage"] = "temporary directory cleanup"
         report["status"] = "passed"
         del report["stage"]

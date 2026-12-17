@@ -41,21 +41,17 @@ cargo test --workspace
 IRIS_SNAPSHOT_UPDATE=1 cargo test -p iris-ui-shell --test integration_smoke
 ```
 
-### FFmpeg 8.1.4 候補の検証
+### FFmpeg ピンの評価
 
-現行リリースの製品ピンは FFmpeg 8.1.3 です。n8.1.3 の Changelog
-(https://github.com/FFmpeg/FFmpeg/blob/n8.1.3/Changelog) には、8.1 ブランチへの CVE 修正が記録されています。
+現行の製品ピンは FFmpeg 8.1.3（libavcodec 62.28.103）です。FFmpeg 公式ダウンロードページでは 9.1（2026-11-20 公開）が最新 stable で、n9.1 の libavcodec は 63.24.100 です。8.1.4 候補は同じ ABI 系の 62.28.104 です。ロック済み `ffmpeg-sys-next` 9.0.1 のビルドスクリプトは `ffmpeg_8_1`（62.28）と `ffmpeg_9_0`（63.1）の両方を認識します。このため 9.1 は現行ピンからの major ABI 移行ですが、binding の crate version だけを理由に候補外にはできません。実際の各 OS ビルドと API 互換性を別途検証する必要があります。
 
-n8.1.4 の Changelog (https://github.com/FFmpeg/FFmpeg/blob/n8.1.4/Changelog) には、奇数幅・最終行の境界処理を含む libswscale、H.264/H.265 の parser/decoder、MOV などの demux 処理に追加変更があります。Iris の動画サムネイルは libavformat で入力し、動画 decoder を通して RGB24 へ swscale 変換します（`crates/thumb-preview/src/video.rs`）。このため変更の一部はソース上の到達経路に関係しますが、各変更が脆弱性であること、CVE や severity、特定入力での再現性、配布バイナリでの exploitability を示すものではありません。
+n8.1.4 の Changelog には、最終行・奇数幅の書き込み境界を含む libswscale、H.264/H.265 decoder / parser、MOV などの demux 処理の変更があります。Iris の動画サムネイルは libavformat で入力し、選択された video decoder を通して RGB24 に swscale 変換します（`crates/thumb-preview/src/video.rs`）。現在の比較用 smoke は 64×48 MPEG-4 と 65×49 非圧縮 BGR を使い、基本的な decode / odd-dimension swscale の一致を確かめます。これは H.264/H.265 decoder の変更や全 demux 形式の互換性を検証するものではありません。
 
-このリリースでは 8.1.3 のピンを維持し、n8.1.4 の該当変更は未取り込みの残余リスクとして受容します。
-8.1.4 への昇格は別の判断と検証で扱い、この比較だけでピンや通常の包装処理は変えません。壊れたメディアを安全とみなすものではなく、広範なセキュリティレビューの完了を示すものでもありません。
+FFmpeg の security ページは CVE の修正を主に major release ごとに掲載しています。n8.1.3 の Changelog には 8.1 ブランチへの CVE-2026-70628〜70632 の backport が記載されています。また n8.1.3 と n8.1.4 のソースミラーでは AV1 の primary-reference 境界チェックと RASC move 用 scratch buffer が確認でき、9.0 の CVE 一覧だけから 8.1.3 に未修正と判断することはできません。一方、Changelog はすべての変更の CVE・severity・対象入力や配布バイナリでの exploitability を示すものではなく、これらのソース確認も署名検証済み配布アーカイブのレビューに代わりません。壊れたメディアは引き続き untrusted です。
 
-検証対象の `mizu` ヘッドのリポジトリ直下に、改行を含まない `8.1.4` だけを書いた通常ファイル `ffmpeg-8.1.4-compatibility.request` を置き、`CI` をそのブランチで手動実行します。マーカーがなければ比較をスキップし、不正な内容やシンボリックリンクなら比較前に失敗します。検証後はマーカーを取り除きます。
+この比較の marker は `mizu` ブランチのリポジトリ直下にある通常ファイル `ffmpeg-8.1.4-compatibility.request` で、内容は改行なしの `8.1.4` に限ります。`CI` を同ブランチで手動 dispatch した場合に限り、Linux x64・macOS・Windows x64 の各 compatibility job が候補と 8.1.3 を署名・SHA-256 確認後に別々にビルドし、ABI / dependency closure と上記 smoke の結果を比較します。marker がなければ build は行わず、不正な内容や symlink は失敗します。検証後は marker を削除します。
 
-Linux x64、macOS、Windows x64 の `*-ffmpeg-compatibility` ジョブは、候補と出荷ピン `8.1.3` のソース署名・SHA-256 を検証し、別々の一時ディレクトリにビルドします。macOS と Windows はチェックアウトが手動実行の SHA と一致することも確認します。Windows は出荷用と同じ vcpkg ベースラインと LGPL の動的リンク用トリプレットを使い、出荷ワークフローとは別のジョブで比較します。Windows は PE インポートと実行中の DLL のパスを確認し、Linux と macOS は ELF または Mach-O の依存関係を確認します。
-
-各ジョブは LGPL ライセンス、設定、ABI を確認し、同一の合成クリップ（Windows は非圧縮 AVI、Linux と macOS は MPEG-4）から Iris の `video_thumbnail_smoke` が生成したサムネイルの寸法・サイズ・JPEG の SHA-256 を比較します。一時ファイルは削除し、成果物は 64 KiB 以下の JSON だけです。この比較は出荷ピンや通常の包装処理を変えず、他の動画形式の互換性を示すものでもありません。
+今回の評価では現行リリースの 8.1.3 ピンを維持し、8.1.4 も 9.1 も昇格しません。8.1.4 の認証済み native builds と、変更の影響を受ける codec / container を含む互換性証拠を得てから後続リリース向けに判断します。9.1 は ABI 移行として別に評価します。この判断は出荷 artifact の同一性や広範な脆弱性レビュー完了を示しません。
 
 ### PDFium 8193 候補の検証
 

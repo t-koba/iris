@@ -10,7 +10,8 @@ import sys
 from tempfile import TemporaryDirectory
 
 sys.dont_write_bytecode = True
-from ffmpeg_compatibility import MARKER, MAX_CLIP_BYTES, MAX_REPORT_BYTES, preview_identity, requested
+from ffmpeg_compatibility import (MARKER, MAX_CLIP_BYTES, MAX_REPORT_BYTES, SYNTHETIC_CLIPS,
+                                  preview_identity, requested)
 
 ROOT = Path(__file__).resolve().parents[1]
 FFMPEG = runpy.run_path(str(ROOT / "scripts/linux-ffmpeg.py"))
@@ -57,7 +58,7 @@ def executable_closure(binary, files):
                                       for name in sorted(closure.keys() - set(ffmpeg))})
 
 
-def build_and_smoke(work, clip, env, candidate, report):
+def build_and_smoke(work, clips, env, candidate, report):
     kind = "candidate" if candidate else "production"
     with TemporaryDirectory(prefix=kind[0] + "-", dir=work) as tmp:
         path = Path(tmp)
@@ -78,12 +79,18 @@ def build_and_smoke(work, clip, env, candidate, report):
             generator = prefix / "bin/ffmpeg"
             FFMPEG["run"]("patchelf", "--set-rpath", str(libdir), str(generator))
             executable_closure(generator, files)
-            subprocess.run([generator, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=4",
-                            "-frames:v", "4", "-fs", str(MAX_CLIP_BYTES), "-c:v", "mpeg4", "-an", clip],
-                           env=env, check=True, timeout=30)
-            size = clip.stat().st_size
-            require(0 < size < MAX_CLIP_BYTES, "synthetic clip exceeded its byte budget or is empty")
-            report["clip"] = dict(bytes=size, sha256=digest(clip))
+            report["clips"] = {}
+            for name, (width, height) in SYNTHETIC_CLIPS.items():
+                source, encoder = (("testsrc2", ["-c:v", "mpeg4"]) if name == "baseline" else
+                                   ("testsrc", ["-c:v", "rawvideo", "-pix_fmt", "bgr24"]))
+                clip = clips[name]
+                subprocess.run([generator, "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                                f"{source}=size={width}x{height}:rate=4", "-frames:v", "4",
+                                "-fs", str(MAX_CLIP_BYTES), *encoder, "-an", clip],
+                               env=env, check=True, timeout=30)
+                size = clip.stat().st_size
+                require(0 < size < MAX_CLIP_BYTES, "synthetic clip exceeded its byte budget or is empty")
+                report["clips"][name] = dict(bytes=size, sha256=digest(clip))
         report["stage"] = kind + " Iris video thumbnail smoke"
         pkgconfig = str(libdir / "pkgconfig")
         subprocess.run(["cargo", "build", "--release", "-p", "iris-thumb-preview", "--example",
@@ -93,12 +100,18 @@ def build_and_smoke(work, clip, env, candidate, report):
         binary = target / "release/examples/video_thumbnail_smoke"
         FFMPEG["run"]("patchelf", "--set-rpath", str(libdir), str(binary))
         closure = executable_closure(binary, files)
-        smoke = subprocess.run([binary, clip], env=env, check=True, timeout=30,
-                               capture_output=True, text=True)
+        previews = {}
+        for name, clip in clips.items():
+            expected = report["clips"][name]["sha256"]
+            require(digest(clip) == expected, "synthetic clip changed before preview smoke")
+            smoke = subprocess.run([binary, clip], env=env, check=True, timeout=30,
+                                   capture_output=True, text=True)
+            previews[name] = preview_identity(smoke.stdout)
+            require(digest(clip) == expected, "synthetic clip changed during preview smoke")
         source = {key: policy[key] for key in ("version", "url", "sha256", "signature_url", "key_url", "fingerprint")}
         return dict(source=source, signature_verified=True, libraries=libraries,
                     smoke=dict(status="passed", binary_sha256=digest(binary),
-                               preview=preview_identity(smoke.stdout), closure=closure))
+                               previews=previews, closure=closure))
 
 
 def abi_and_closure(result):
@@ -122,15 +135,18 @@ def compare(output):
             env = {k: v for k, v in os.environ.items() if not k.startswith("LD_")}
             env.update(CARGO_HOME=str(work / "cargo"), TMPDIR=tmp)
             subprocess.run(["cargo", "fetch", "--locked"], cwd=ROOT, env=env, check=True)
-            clip = work / "generated.avi"
+            clips = {name: work / f"{name}.avi" for name in SYNTHETIC_CLIPS}
             for candidate, key in ((False, "production"), (True, "candidate")):
-                report[key] = build_and_smoke(work, clip, env, candidate, report)
+                report[key] = build_and_smoke(work, clips, env, candidate, report)
             report["stage"] = "ABI and dependency closure comparison"
             require(abi_and_closure(report["production"]) == abi_and_closure(report["candidate"]),
                     "candidate ABI or dependency closure differs from production")
-            report["stage"] = "synthetic preview output comparison"
-            require(report["production"]["smoke"]["preview"] == report["candidate"]["smoke"]["preview"],
-                    "candidate synthetic preview output differs from production")
+            for name in SYNTHETIC_CLIPS:
+                report["stage"] = ("synthetic preview output comparison" if name == "baseline" else
+                                    "odd-width synthetic preview output comparison")
+                require(report["production"]["smoke"]["previews"][name] ==
+                        report["candidate"]["smoke"]["previews"][name],
+                        f"candidate {name} preview output differs from production")
             report["stage"] = "temporary directory cleanup"
         del report["stage"]
         report["status"] = "passed"

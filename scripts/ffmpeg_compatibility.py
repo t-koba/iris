@@ -7,6 +7,7 @@ CANDIDATE_VERSION = "8.1.4"
 MARKER = "ffmpeg-8.1.4-compatibility.request"
 MAX_CLIP_BYTES = 1024 * 1024
 MAX_REPORT_BYTES = 64 * 1024
+SYNTHETIC_CLIPS = {"baseline": (64, 48), "odd_width": (65, 49)}
 
 
 def requested(root, env, version=CANDIDATE_VERSION):
