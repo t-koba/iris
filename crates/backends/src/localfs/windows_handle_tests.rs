@@ -17,6 +17,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
+// Keep LocalFS sibling modules available to nested tests via `super::...`.
+use super::{adapter, move_pin, stable_id};
+
 use super::move_pin::windows as prod;
 use super::move_pin::{is_ntfs_filesystem_name, validate_relative_components};
 
