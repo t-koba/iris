@@ -226,45 +226,85 @@ fn stale_pane_directory_load_is_ignored() {
 
 #[test]
 fn directory_batch_load_appends_entries_and_marks_done() {
-    let mut state = AppState::default();
-    let path = "/tmp/current".to_string();
-    state.pane_mut(0).current_path = path.clone();
-    let request = Arc::new(());
-    state.pane_mut(0).directory_load_request = Some(request.clone());
+    for pane_idx in 0..2 {
+        let mut state = AppState::default();
+        state.dual_pane_enabled = true;
+        let path = format!("/tmp/current-{pane_idx}");
+        state.pane_mut(pane_idx).current_path = path.clone();
+        let request = Arc::new(());
+        state.pane_mut(pane_idx).directory_load_request = Some(request.clone());
 
-    let _ = update(
-        &mut state,
-        Message::Pane(
-            0,
-            PaneMessage::DirectoryHeadLoaded {
-                target: path.clone().into(),
-                request: request.clone(),
-                entries: vec![local_entry("/tmp/current/beta.txt", false)],
-            },
-        ),
-    );
-    let _ = update(
-        &mut state,
-        Message::Pane(
-            0,
-            PaneMessage::DirectoryBatchLoaded {
-                target: path.into(),
-                request: request.clone(),
-                entries: vec![local_entry("/tmp/current/alpha.txt", false)],
-                done: true,
-            },
-        ),
-    );
+        let _ = update(
+            &mut state,
+            Message::Pane(
+                pane_idx,
+                PaneMessage::DirectoryHeadLoaded {
+                    target: path.clone().into(),
+                    request: request.clone(),
+                    entries: vec![local_entry(&format!("{path}/beta.txt"), false)],
+                },
+            ),
+        );
+        assert_eq!(state.pane(pane_idx).load_state, PaneLoadState::LoadingMore);
 
-    assert_eq!(
+        let _ = update(
+            &mut state,
+            Message::Pane(
+                pane_idx,
+                PaneMessage::DirectoryBatchLoaded {
+                    target: path.clone().into(),
+                    request,
+                    entries: vec![local_entry(
+                        &format!("/tmp/current-{pane_idx}/alpha.txt"),
+                        false,
+                    )],
+                    done: true,
+                },
+            ),
+        );
+
+        assert_eq!(
+            state
+                .pane(pane_idx)
+                .visible_entries()
+                .map(|(_, entry)| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alpha.txt", "beta.txt"]
+        );
+        assert_eq!(state.pane(pane_idx).load_state, PaneLoadState::Loaded);
+        assert!(state.pane(pane_idx).directory_load_request.is_none());
+
+        let empty_request = Arc::new(());
         state
-            .pane(0)
-            .visible_entries()
-            .map(|(_, entry)| entry.name.as_str())
-            .collect::<Vec<_>>(),
-        vec!["alpha.txt", "beta.txt"]
-    );
-    assert_eq!(state.pane(0).load_state, PaneLoadState::Loaded);
+            .pane_mut(pane_idx)
+            .replace_entries(vec![local_entry(&format!("{path}/stale.txt"), false)]);
+        state.pane_mut(pane_idx).directory_load_request = Some(empty_request.clone());
+        let _ = update(
+            &mut state,
+            Message::Pane(
+                pane_idx,
+                PaneMessage::DirectoryHeadLoaded {
+                    target: path.clone().into(),
+                    request: empty_request.clone(),
+                    entries: Vec::new(),
+                },
+            ),
+        );
+        assert!(state.pane(pane_idx).entries.is_empty());
+        let _ = update(
+            &mut state,
+            Message::Pane(
+                pane_idx,
+                PaneMessage::DirectoryBatchLoaded {
+                    target: path.into(),
+                    request: empty_request,
+                    entries: Vec::new(),
+                    done: true,
+                },
+            ),
+        );
+        assert_eq!(state.pane(pane_idx).load_state, PaneLoadState::Loaded);
+    }
 }
 
 #[test]

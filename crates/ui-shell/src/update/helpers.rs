@@ -426,35 +426,18 @@ fn load_pane_directory(
                     return;
                 }
 
-                if pane_idx != 0 {
-                    let result = if recent_complete_snapshot {
-                        Ok(cached_entries)
-                    } else {
-                        read_directory_with_guidance(
-                            &target,
-                            show_hidden,
-                            &folder_open_guidance,
-                            &backend_guidance,
-                        )
-                        .await
-                    };
-                    let _ = output
-                        .send(directory_result_message(pane_idx, target, request, result))
-                        .await;
-                    return;
-                }
-
                 let local_path = PathBuf::from(path);
                 let mut rd = match tokio::fs::read_dir(&local_path).await {
                     Ok(rd) => rd,
                     Err(error) => {
+                        let message = folder_open_error(&error, &folder_open_guidance);
                         let _ = output
                             .send(Message::Pane(
                                 pane_idx,
                                 PaneMessage::DirectoryLoadFailed {
                                     target: target.clone(),
                                     request: request.clone(),
-                                    error: format!("{}: {}", local_path.display(), error),
+                                    error: message,
                                     preserve_entries: false,
                                 },
                             ))
@@ -519,7 +502,7 @@ fn load_pane_directory(
                         let entries = std::mem::take(&mut batch);
                         let message = if head_sent {
                             Message::Pane(
-                                0,
+                                pane_idx,
                                 PaneMessage::DirectoryBatchLoaded {
                                     target: target.clone(),
                                     request: request.clone(),
@@ -530,7 +513,7 @@ fn load_pane_directory(
                         } else {
                             head_sent = true;
                             Message::Pane(
-                                0,
+                                pane_idx,
                                 PaneMessage::DirectoryHeadLoaded {
                                     target: target.clone(),
                                     request: request.clone(),
@@ -556,11 +539,11 @@ fn load_pane_directory(
                     let _ = app_runtime().complete_directory_snapshot(write);
                 }
 
-                if !batch.is_empty() {
+                if !batch.is_empty() || !head_sent {
                     let entries = std::mem::take(&mut batch);
                     let message = if head_sent {
                         Message::Pane(
-                            0,
+                            pane_idx,
                             PaneMessage::DirectoryBatchLoaded {
                                 target: target.clone(),
                                 request: request.clone(),
@@ -570,7 +553,7 @@ fn load_pane_directory(
                         )
                     } else {
                         Message::Pane(
-                            0,
+                            pane_idx,
                             PaneMessage::DirectoryHeadLoaded {
                                 target: target.clone(),
                                 request: request.clone(),
@@ -585,7 +568,7 @@ fn load_pane_directory(
 
                 let _ = output
                     .send(Message::Pane(
-                        0,
+                        pane_idx,
                         PaneMessage::DirectoryBatchLoaded {
                             target,
                             request,
