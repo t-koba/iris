@@ -122,6 +122,10 @@ pub enum PaneLoadState {
     Failed {
         message: String,
     },
+    /// A progressive listing failed after at least one batch became visible.
+    PartialFailure {
+        message: String,
+    },
 }
 
 impl PaneLoadState {
@@ -131,7 +135,7 @@ impl PaneLoadState {
 
     pub fn error_message(&self) -> Option<&str> {
         match self {
-            Self::Failed { message } => Some(message),
+            Self::Failed { message } | Self::PartialFailure { message } => Some(message),
             _ => None,
         }
     }

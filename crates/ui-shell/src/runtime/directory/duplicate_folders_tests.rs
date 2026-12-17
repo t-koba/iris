@@ -624,7 +624,7 @@ async fn failed_remote_directory_page_keeps_partial_results_without_completing_s
     assert_eq!(state.pane(0).entries[0].name, "same");
     assert!(matches!(
         state.pane(0).load_state,
-        PaneLoadState::Failed { .. }
+        PaneLoadState::PartialFailure { .. }
     ));
     assert!(!runtime.has_recent_complete_directory_snapshot_for_object(&target));
 }

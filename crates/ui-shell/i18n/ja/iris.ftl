@@ -338,6 +338,7 @@ folder-error-not-found = このフォルダは存在しません。
 folder-error-permission = このフォルダを開く権限がありません。
 folder-error-not-a-folder = フォルダではありません。
 pane-error = エラー: { $error }
+pane-partial-load-error = 一部の項目を表示していますが、ディレクトリ一覧は不完全です: { $error }
 pane-loading = 読み込み中…
 pane-retry = 再試行
 pane-empty-directory = 空のディレクトリ

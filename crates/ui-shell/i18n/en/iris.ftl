@@ -338,6 +338,7 @@ folder-error-not-found = This folder no longer exists.
 folder-error-permission = You do not have permission to open this folder.
 folder-error-not-a-folder = This is not a folder.
 pane-error = Error: { $error }
+pane-partial-load-error = Some items are shown, but the directory listing is incomplete: { $error }
 pane-loading = Loading…
 pane-retry = Retry
 pane-empty-directory = Empty directory

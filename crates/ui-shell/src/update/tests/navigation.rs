@@ -113,6 +113,42 @@ fn unchanged_directory_poll_marks_full_load_complete() {
 }
 
 #[test]
+fn remote_page_failure_without_fresh_entries_keeps_full_error_state() {
+    let mut state = AppState::default();
+    let target = DirectoryTarget::Object(Arc::new(
+        synthetic_remote_entry("remote:/root", "root").object_ref,
+    ));
+    let request = Arc::new(());
+    {
+        let pane = state.pane_mut(1);
+        pane.set_directory_target(target.clone());
+        pane.directory_load_request = Some(request.clone());
+        pane.load_state = PaneLoadState::LoadingMore;
+    }
+
+    let _ = update(
+        &mut state,
+        Message::Pane(
+            1,
+            PaneMessage::DirectoryLoadFailed {
+                target,
+                request,
+                error: "permission denied".into(),
+                preserve_entries: true,
+            },
+        ),
+    );
+
+    assert!(state.pane(1).entries.is_empty());
+    assert_eq!(
+        state.pane(1).load_state,
+        PaneLoadState::Failed {
+            message: "permission denied".into(),
+        }
+    );
+}
+
+#[test]
 fn directory_load_failure_replaces_loading_with_retryable_failed_state() {
     let mut state = AppState::default();
     state.pane_mut(0).current_path = "/tmp/missing".to_string();

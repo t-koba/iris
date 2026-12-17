@@ -1103,68 +1103,77 @@ fn format_filter_date(timestamp: i64) -> String {
         .unwrap_or_else(|| timestamp.to_string())
 }
 
-pub(super) fn view_pane_content(state: &AppState, pane_idx: usize) -> Element<'_, Message> {
+fn retry_directory_message(pane_idx: usize) -> Message {
+    Message::Pane(pane_idx, PaneMessage::RetryDirectory)
+}
+
+fn partial_listing_error_text(message: &str) -> String {
+    tr_with(
+        "pane-partial-load-error",
+        &[("error", message.to_owned().into())],
+    )
+}
+
+fn full_pane_error(state: &AppState, pane_idx: usize, message: &str) -> Element<'static, Message> {
     let pane = state.pane(pane_idx);
-    let compact = is_compact_layout(state);
-    let is_pane_drop_target =
-        state.dnd_state.target() == Some(DndTarget::PaneDirectory { pane: pane_idx });
-
-    let breadcrumb = view_pane_breadcrumb_bar(state, pane_idx);
-    let tab_bar = view_tab_bar(state, pane_idx);
-    let filter_bar = view_filter_bar(state, pane_idx);
-
-    let content: Element<'_, Message> = if let PaneLoadState::Failed { message } = &pane.load_state
-    {
-        // A folder that was deleted or a volume that vanished would otherwise be a dead end.
-        let parent_index = pane.breadcrumb_segments.len().checked_sub(2);
-        let up_button = parent_index.map(|parent| {
+    // A folder that was deleted or a volume that vanished would otherwise be a dead end.
+    let parent_index = pane.breadcrumb_segments.len().checked_sub(2);
+    let up_button = parent_index.map(|parent| {
+        button(
+            row![
+                crate::views::theme::icon("\u{E5D8}").size(14),
+                text(tr("toolbar-up")).size(12),
+            ]
+            .spacing(6)
+            .align_y(iced::Alignment::Center),
+        )
+        .padding([7, 14])
+        .style(button::secondary)
+        .on_press(Message::Pane(
+            pane_idx,
+            PaneMessage::NavigateToBreadcrumb(parent),
+        ))
+    });
+    container(
+        column![
+            crate::views::theme::icon("\u{F8B6}")
+                .size(36)
+                .style(|theme| iced::widget::text::Style {
+                    color: Some(theme.extended_palette().danger.base.color),
+                }),
+            text(tr_with(
+                "pane-error",
+                &[("error", message.to_owned().into())]
+            ))
+            .size(14),
+            text(app_runtime().format_display_path(&pane.current_path))
+                .size(11)
+                .color(crate::views::theme::muted_color(&crate::app::theme(state))),
             button(
                 row![
-                    crate::views::theme::icon("\u{E5D8}").size(14),
-                    text(tr("toolbar-up")).size(12),
+                    crate::views::theme::icon("\u{E5D5}").size(14),
+                    text(tr("pane-retry")).size(12),
                 ]
                 .spacing(6)
                 .align_y(iced::Alignment::Center),
             )
             .padding([7, 14])
-            .style(button::secondary)
-            .on_press(Message::Pane(
-                pane_idx,
-                PaneMessage::NavigateToBreadcrumb(parent),
-            ))
-        });
-        container(
-            column![
-                crate::views::theme::icon("\u{F8B6}")
-                    .size(36)
-                    .style(|theme| iced::widget::text::Style {
-                        color: Some(theme.extended_palette().danger.base.color),
-                    }),
-                text(tr_with("pane-error", &[("error", message.into())])).size(14),
-                text(app_runtime().format_display_path(&pane.current_path))
-                    .size(11)
-                    .color(crate::views::theme::muted_color(&crate::app::theme(state))),
-                button(
-                    row![
-                        crate::views::theme::icon("\u{E5D5}").size(14),
-                        text(tr("pane-retry")).size(12),
-                    ]
-                    .spacing(6)
-                    .align_y(iced::Alignment::Center),
-                )
-                .padding([7, 14])
-                .on_press(Message::Pane(pane_idx, PaneMessage::RetryDirectory,)),
-            ]
-            .push(up_button)
-            .spacing(12)
-            .align_x(iced::Alignment::Center),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
-        .into()
-    } else if pane.entries.is_empty() && pane.load_state.is_loading() {
+            .on_press(retry_directory_message(pane_idx)),
+        ]
+        .push(up_button)
+        .spacing(12)
+        .align_x(iced::Alignment::Center),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .center_x(Length::Fill)
+    .center_y(Length::Fill)
+    .into()
+}
+
+fn pane_listing_content(state: &AppState, pane_idx: usize, compact: bool) -> Element<'_, Message> {
+    let pane = state.pane(pane_idx);
+    if pane.entries.is_empty() && pane.load_state.is_loading() {
         pane_state_placeholder("\u{E88B}", tr("pane-loading"))
     } else if pane.entries.is_empty() {
         pane_state_placeholder("\u{E2C7}", tr("pane-empty-directory"))
@@ -1175,6 +1184,78 @@ pub(super) fn view_pane_content(state: &AppState, pane_idx: usize) -> Element<'_
             ViewMode::List => view_pane_list(state, pane_idx, compact),
             ViewMode::Grid => view_pane_grid(state, pane_idx),
         }
+    }
+}
+
+fn partial_listing_error_notice(pane_idx: usize, message: &str) -> Element<'static, Message> {
+    container(
+        row![
+            crate::views::theme::icon("\u{F8B6}")
+                .size(16)
+                .style(|theme: &iced::Theme| iced::widget::text::Style {
+                    color: Some(theme.extended_palette().warning.base.color),
+                }),
+            text(partial_listing_error_text(message))
+                .size(12)
+                .width(Length::Fill),
+            button(
+                row![
+                    crate::views::theme::icon("\u{E5D5}").size(14),
+                    text(tr("pane-retry")).size(12),
+                ]
+                .spacing(6)
+                .align_y(iced::Alignment::Center),
+            )
+            .padding([5, 10])
+            .style(button::secondary)
+            .on_press(retry_directory_message(pane_idx)),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center)
+        .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .padding([6, 10])
+    .style(|theme: &iced::Theme| {
+        let palette = theme.extended_palette();
+        container::Style {
+            background: Some(iced::Background::Color(palette.warning.weak.color)),
+            border: iced::Border {
+                color: palette.warning.base.color,
+                width: 1.0,
+                radius: 4.0.into(),
+            },
+            ..Default::default()
+        }
+    })
+    .into()
+}
+
+pub(super) fn view_pane_content(state: &AppState, pane_idx: usize) -> Element<'_, Message> {
+    let pane = state.pane(pane_idx);
+    let compact = is_compact_layout(state);
+    let is_pane_drop_target =
+        state.dnd_state.target() == Some(DndTarget::PaneDirectory { pane: pane_idx });
+
+    let breadcrumb = view_pane_breadcrumb_bar(state, pane_idx);
+    let tab_bar = view_tab_bar(state, pane_idx);
+    let filter_bar = view_filter_bar(state, pane_idx);
+
+    let content: Element<'_, Message> = match &pane.load_state {
+        PaneLoadState::Failed { message } | PaneLoadState::PartialFailure { message }
+            if pane.entries.is_empty() =>
+        {
+            full_pane_error(state, pane_idx, message)
+        }
+        PaneLoadState::Failed { message } => full_pane_error(state, pane_idx, message),
+        PaneLoadState::PartialFailure { message } => column![
+            partial_listing_error_notice(pane_idx, message),
+            pane_listing_content(state, pane_idx, compact),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into(),
+        _ => pane_listing_content(state, pane_idx, compact),
     };
 
     let content_container = container(content)
@@ -1400,4 +1481,62 @@ fn pane_state_placeholder(icon: &'static str, label: String) -> Element<'static,
     .height(Length::Fill)
     .center(Length::Fill)
     .into()
+}
+
+#[cfg(test)]
+mod partial_listing_view_tests {
+    use super::*;
+    use iced::advanced::widget::Tree;
+
+    fn contains_tag(tree: &Tree, tag: iced::advanced::widget::tree::Tag) -> bool {
+        tree.tag == tag || tree.children.iter().any(|child| contains_tag(child, tag))
+    }
+
+    #[test]
+    fn partial_remote_failures_keep_list_and_grid_visible_but_empty_failures_do_not() {
+        crate::i18n::initialize(Some("en"));
+        let notice = partial_listing_error_text("second page denied");
+        assert!(notice.to_lowercase().contains("incomplete"));
+        assert!(notice.contains("second page denied"));
+        assert!(matches!(
+            retry_directory_message(0),
+            Message::Pane(0, PaneMessage::RetryDirectory)
+        ));
+
+        for view_mode in [ViewMode::List, ViewMode::Grid] {
+            let mut state = AppState::default();
+            let pane = state.pane_mut(0);
+            pane.current_path = "/tmp".into();
+            pane.view_mode = view_mode.clone();
+            pane.replace_entries(vec![crate::test_support::tmp_entry("partial.jpg")]);
+            pane.load_state = PaneLoadState::PartialFailure {
+                message: "second page denied".into(),
+            };
+
+            let list_widget_tag = {
+                let listing = view_pane_list(&state, 0, false);
+                Tree::new(&listing).tag
+            };
+            {
+                let content = view_pane_content(&state, 0);
+                let tree = Tree::new(&content);
+                assert!(
+                    contains_tag(&tree, list_widget_tag),
+                    "partial failure hid the {view_mode:?} listing"
+                );
+            }
+
+            let pane = state.pane_mut(0);
+            pane.replace_entries(Vec::new());
+            pane.load_state = PaneLoadState::Failed {
+                message: "first page denied".into(),
+            };
+            let content = view_pane_content(&state, 0);
+            let tree = Tree::new(&content);
+            assert!(
+                !contains_tag(&tree, list_widget_tag),
+                "failure without results should use the full-pane error"
+            );
+        }
+    }
 }

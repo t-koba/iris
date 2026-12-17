@@ -261,6 +261,10 @@ pub fn handle_pane_message(
                 return Task::none();
             }
             let pane = state.pane_mut(pane_idx);
+            let has_partial_remote_results = preserve_entries
+                && matches!(&target, DirectoryTarget::Object(_))
+                && matches!(&pane.load_state, PaneLoadState::LoadingMore)
+                && !pane.entries.is_empty();
             if !preserve_entries {
                 pane.clear_entries();
                 pane.metadata_hydration_inflight.clear();
@@ -268,7 +272,11 @@ pub fn handle_pane_message(
                 pane.focused_index = None;
             }
             pane.directory_load_request = None;
-            pane.load_state = PaneLoadState::Failed { message: error };
+            pane.load_state = if has_partial_remote_results {
+                PaneLoadState::PartialFailure { message: error }
+            } else {
+                PaneLoadState::Failed { message: error }
+            };
             if pane_idx == state.active_pane {
                 return refresh_preview_and_reveal(state, pane_idx);
             }
