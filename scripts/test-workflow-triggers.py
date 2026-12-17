@@ -218,6 +218,29 @@ def fuzz_long_uses_asan_compatible_target():
     )
 
 
+def ci_fuzz_cache_contract():
+    """Cache detached smoke dependencies with the nightly toolchain in the key."""
+    job = ci_job_block("test")
+    cache = ci_step_block("Cache Rust dependencies and fuzz workspaces", "test")
+    setup = ci_step_block("Install fuzz toolchain", "test")
+    smoke = ci_step_block("Fuzz smoke", "test")
+    actual = re.findall(r"(?m)^            ([^\n]+ -> target)$", cache)
+    expected = {". -> target"} | {
+        f"{path.parent.relative_to(root).as_posix()} -> target"
+        for path in (root / "crates").glob("*/fuzz/Cargo.toml")
+    }
+    return bool(
+        cache and setup and smoke
+        and set(actual) == expected
+        and len(actual) == len(expected)
+        and "key: ${{ matrix.os == 'ubuntu-latest' && 'fuzz-nightly-2026-07-11-x86_64-unknown-linux-gnu' || '' }}" in cache
+        and "toolchain: nightly-2026-07-11" in setup
+        and job.index(setup) < job.index(cache) < job.index(smoke)
+        and "run: FUZZ_RUNS=10000 bash ./scripts/fuzz-all.sh" in smoke
+        and "IRIS_FUZZ_TARGET: x86_64-unknown-linux-gnu" in smoke
+    )
+
+
 def workflow_step(workflow, name):
     """Return one named step of these single-job validation workflows."""
     start_marker = f"      - name: {name}\n"
@@ -1539,6 +1562,8 @@ permissions:
         and "pdfium['attestation']['status'] == 'not_attempted'" in linux
         and "Untested by this product-CI gate: verified PDFium attestation, Windows closure, tag-only publish." in linux
     ),
+    "CI caches every detached fuzz workspace with the pinned nightly before smoke builds":
+        ci_fuzz_cache_contract(),
     "Scheduled long fuzz builds for the ASan-compatible GNU target":
         fuzz_long_uses_asan_compatible_target(),
     "CI manual, pull-request, and scheduled triggers": all(

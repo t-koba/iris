@@ -148,9 +148,24 @@ jobs:
           toolchain: 1.99.0
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Install fuzz toolchain
+        if: matrix.os == 'ubuntu-latest'
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: nightly-2026-07-11
+
+      - name: Cache Rust dependencies and fuzz workspaces
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: ${{ matrix.os }}-cargo
+          key: ${{ matrix.os == 'ubuntu-latest' && 'fuzz-nightly-2026-07-11-x86_64-unknown-linux-gnu' || '' }}
+          workspaces: |
+            . -> target
+            crates/thumb-preview/fuzz -> target
+            crates/ui-shell/fuzz -> target
+            crates/remote-transport/fuzz -> target
+            crates/search/fuzz -> target
+            crates/smb-client/fuzz -> target
 
       - name: Restore validated Linux FFmpeg runtime
         if: matrix.os == 'ubuntu-latest'
@@ -476,12 +491,6 @@ jobs:
       - name: Fuzz target routing regression
         if: matrix.os == 'ubuntu-latest'
         run: bash ./scripts/test-fuzz-target.sh
-
-      - name: Install fuzz toolchain
-        if: matrix.os == 'ubuntu-latest'
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: nightly-2026-07-11
 
       - name: Install cargo-fuzz
         if: matrix.os == 'ubuntu-latest'
