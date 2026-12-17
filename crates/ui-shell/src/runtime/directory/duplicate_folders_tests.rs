@@ -381,60 +381,57 @@ async fn typed_deep_link_rejects_ambiguous_missing_and_failed_listings() {
 }
 
 #[tokio::test]
-async fn typed_retry_finds_a_child_added_to_an_empty_parent() {
-    let runtime = app_runtime();
-    let adapter = Arc::new(DuplicateFolders(Mutex::new(RootListing::EmptySurvivor)));
-    let root = adapter.register_as(runtime, "test-typed-retry-empty-parent");
-    let path = root.join("same/leaf").to_string_lossy().into_owned();
-    let mut state = AppState::default();
+async fn typed_retry_finds_a_child_added_after_an_empty_listing() {
+    for (case, listing, backend_id, expected_error) in [
+        (
+            "empty parent",
+            RootListing::EmptySurvivor,
+            "test-typed-retry-empty-parent",
+            "Remote path not found: same/leaf",
+        ),
+        (
+            "empty root",
+            RootListing::Empty,
+            "test-typed-retry-empty-root",
+            "Remote path not found: same",
+        ),
+    ] {
+        let runtime = app_runtime();
+        let adapter = Arc::new(DuplicateFolders(Mutex::new(listing)));
+        let root = adapter.register_as(runtime, backend_id);
+        let path = root.join("same/leaf").to_string_lossy().into_owned();
+        let mut state = AppState::default();
 
-    dispatch(
-        &mut state,
-        Message::Pane(1, PaneMessage::NavigateToPath(path.clone())),
-    )
-    .await;
-    assert_eq!(
-        state.pane(1).directory_target(),
-        DirectoryTarget::Path(path)
-    );
-    assert_eq!(
-        state.pane(1).load_state,
-        PaneLoadState::Failed {
-            message: "Remote path not found: same/leaf".into(),
-        }
-    );
+        dispatch(
+            &mut state,
+            Message::Pane(1, PaneMessage::NavigateToPath(path.clone())),
+        )
+        .await;
+        assert_eq!(
+            state.pane(1).directory_target(),
+            DirectoryTarget::Path(path.clone()),
+            "{case} retry target"
+        );
+        assert_eq!(
+            state.pane(1).load_state,
+            PaneLoadState::Failed {
+                message: expected_error.into(),
+            },
+            "{case} initial failure"
+        );
 
-    *adapter.0.lock().unwrap() = RootListing::SurvivorOnly;
-    dispatch(&mut state, Message::Pane(1, PaneMessage::RetryDirectory)).await;
-    let DirectoryTarget::Object(dir) = state.pane(1).directory_target() else {
-        panic!("retry did not resolve the exact directory");
-    };
-    assert_eq!(dir.key.stable_id.0, "b-child");
-    assert_eq!(state.pane(1).load_state, PaneLoadState::Loaded);
-}
-
-#[tokio::test]
-async fn typed_retry_finds_a_child_added_to_an_empty_root() {
-    let runtime = app_runtime();
-    let adapter = Arc::new(DuplicateFolders(Mutex::new(RootListing::Empty)));
-    let root = adapter.register_as(runtime, "test-typed-retry-empty-root");
-    let path = root.join("same/leaf").to_string_lossy().into_owned();
-    let mut state = AppState::default();
-
-    dispatch(
-        &mut state,
-        Message::Pane(1, PaneMessage::NavigateToPath(path.clone())),
-    )
-    .await;
-    assert!(state.pane(1).load_state.error_message().is_some());
-
-    *adapter.0.lock().unwrap() = RootListing::SurvivorOnly;
-    dispatch(&mut state, Message::Pane(1, PaneMessage::RetryDirectory)).await;
-    let DirectoryTarget::Object(dir) = state.pane(1).directory_target() else {
-        panic!("retry did not resolve the exact directory");
-    };
-    assert_eq!(dir.key.stable_id.0, "b-child");
-    assert_eq!(state.pane(1).load_state, PaneLoadState::Loaded);
+        *adapter.0.lock().unwrap() = RootListing::SurvivorOnly;
+        dispatch(&mut state, Message::Pane(1, PaneMessage::RetryDirectory)).await;
+        let DirectoryTarget::Object(dir) = state.pane(1).directory_target() else {
+            panic!("{case} retry did not resolve the exact directory");
+        };
+        assert_eq!(dir.key.stable_id.0, "b-child", "{case} retry result");
+        assert_eq!(
+            state.pane(1).load_state,
+            PaneLoadState::Loaded,
+            "{case} load state"
+        );
+    }
 }
 
 #[tokio::test]
