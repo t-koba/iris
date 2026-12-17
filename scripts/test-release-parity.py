@@ -471,7 +471,7 @@ class ReleaseParityTests(unittest.TestCase):
 
     def test_accepts_pinned_ffmpeg_runtime_from_policy(self):
         pin = m.pinned_ffmpeg_identity()
-        self.assertEqual(pin['codec_version'], (62 << 16) | (28 << 8) | 103)
+        self.assertEqual(pin['codec_version'], (62 << 16) | (28 << 8) | 104)
         self.assertEqual(pin['license'], 'LGPL version 2.1 or later')
         self.assertIn('--disable-gpl', pin['configuration'])
         result = self.gate()

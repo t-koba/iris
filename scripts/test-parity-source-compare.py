@@ -524,7 +524,7 @@ class ParitySourceCompareTests(unittest.TestCase):
 
     def test_pinned_ffmpeg_identity_is_derived_from_the_packaging_pin(self):
         pin = m.pinned_ffmpeg_identity()
-        self.assertEqual(pin['codec_version'], (62 << 16) | (28 << 8) | 103)
+        self.assertEqual(pin['codec_version'], (62 << 16) | (28 << 8) | 104)
         self.assertEqual(pin['license'], m.PINNED_FFMPEG_LICENSE)
         self.assertEqual(pin['configuration'], ' '.join(
             json.loads((ROOT / m.FFMPEG_POLICY).read_text())['configure_flags']))
