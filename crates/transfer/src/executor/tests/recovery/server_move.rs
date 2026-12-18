@@ -1,5 +1,25 @@
 use super::*;
 
+async fn server_move(
+    backend: &MockBackend,
+    src: &ObjectRef,
+    dst: &ObjectRef,
+    tx: &watch::Sender<ProgressInfo>,
+) -> Result<TransferResult, BackendError> {
+    move_via_copy_with_verify_and_control(
+        backend,
+        src,
+        backend,
+        dst,
+        tx,
+        MoveCopyOptions {
+            server_side: true,
+            ..MoveCopyOptions::default()
+        },
+    )
+    .await
+}
+
 // Synthetic integrated Move cancellation against the real S3Adapter.
 // Blocks the first UploadPartCopy response, cancels with the real
 // TransferControl, then asserts no later part/complete, abort, no source
@@ -247,19 +267,9 @@ async fn server_move_pinned_checksum_proof_skips_body_reads() {
     let mut dst = make_ref("versioned", "b.bin");
     dst.key.stable_id = StableId("b.bin".into());
     let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
-    let result = move_via_copy_with_verify_and_control(
-        &backend,
-        &src,
-        &backend,
-        &dst,
-        &tx,
-        MoveCopyOptions {
-            server_side: true,
-            ..MoveCopyOptions::default()
-        },
-    )
-    .await
-    .expect("pinned proof must verify");
+    let result = server_move(&backend, &src, &dst, &tx)
+        .await
+        .expect("pinned proof must verify");
     assert!(result.destination.is_some());
     assert_eq!(backend.copy_pinned_calls.load(Ordering::Relaxed), 1);
     assert_eq!(backend.copy_calls.load(Ordering::Relaxed), 1);
@@ -282,19 +292,9 @@ async fn server_move_without_pinned_proof_falls_back_to_streaming() {
     let mut dst = make_ref("versioned", "b.bin");
     dst.key.stable_id = StableId("b.bin".into());
     let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
-    move_via_copy_with_verify_and_control(
-        &backend,
-        &src,
-        &backend,
-        &dst,
-        &tx,
-        MoveCopyOptions {
-            server_side: true,
-            ..MoveCopyOptions::default()
-        },
-    )
-    .await
-    .expect("streaming fallback must verify");
+    server_move(&backend, &src, &dst, &tx)
+        .await
+        .expect("streaming fallback must verify");
     // The pinned hook performed the single server-side copy; no proof means
     // fallback streaming SHA-256 reads of both revisions.
     assert_eq!(backend.copy_pinned_calls.load(Ordering::Relaxed), 1);
@@ -313,18 +313,7 @@ async fn server_move_pinned_checksum_mismatch_keeps_source() {
     let mut dst = make_ref("versioned", "b.bin");
     dst.key.stable_id = StableId("b.bin".into());
     let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
-    let result = move_via_copy_with_verify_and_control(
-        &backend,
-        &src,
-        &backend,
-        &dst,
-        &tx,
-        MoveCopyOptions {
-            server_side: true,
-            ..MoveCopyOptions::default()
-        },
-    )
-    .await;
+    let result = server_move(&backend, &src, &dst, &tx).await;
     assert!(result.is_err(), "mismatch must fail verification");
     // The single pinned copy still happened exactly once before verification.
     assert_eq!(backend.copy_pinned_calls.load(Ordering::Relaxed), 1);
@@ -358,19 +347,9 @@ async fn server_move_one_sided_source_proof_hashes_only_destination() {
     let mut dst = make_ref("versioned", "b.bin");
     dst.key.stable_id = StableId("b.bin".into());
     let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
-    move_via_copy_with_verify_and_control(
-        &backend,
-        &src,
-        &backend,
-        &dst,
-        &tx,
-        MoveCopyOptions {
-            server_side: true,
-            ..MoveCopyOptions::default()
-        },
-    )
-    .await
-    .expect("one-sided proof must verify");
+    server_move(&backend, &src, &dst, &tx)
+        .await
+        .expect("one-sided proof must verify");
     assert_eq!(backend.copy_pinned_calls.load(Ordering::Relaxed), 1);
     assert_eq!(backend.copy_calls.load(Ordering::Relaxed), 1);
     assert_eq!(backend.checksum_calls.load(Ordering::Relaxed), 1);
@@ -399,18 +378,7 @@ async fn server_move_one_sided_mismatch_and_read_error_keep_source() {
     let mut dst = make_ref("versioned", "b.bin");
     dst.key.stable_id = StableId("b.bin".into());
     let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
-    let result = move_via_copy_with_verify_and_control(
-        &backend,
-        &src,
-        &backend,
-        &dst,
-        &tx,
-        MoveCopyOptions {
-            server_side: true,
-            ..MoveCopyOptions::default()
-        },
-    )
-    .await;
+    let result = server_move(&backend, &src, &dst, &tx).await;
     assert!(result.is_err(), "one-sided mismatch must fail verification");
     assert_eq!(backend.read_ranges().len(), 1);
     assert!(backend.removed_revision.lock().unwrap().is_none());
@@ -435,18 +403,7 @@ async fn server_move_one_sided_mismatch_and_read_error_keep_source() {
     let mut dst = make_ref("versioned", "b.bin");
     dst.key.stable_id = StableId("b.bin".into());
     let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
-    let result = move_via_copy_with_verify_and_control(
-        &backend,
-        &src,
-        &backend,
-        &dst,
-        &tx,
-        MoveCopyOptions {
-            server_side: true,
-            ..MoveCopyOptions::default()
-        },
-    )
-    .await;
+    let result = server_move(&backend, &src, &dst, &tx).await;
     assert!(
         result.is_err(),
         "one-sided read error must fail verification"
@@ -469,19 +426,9 @@ async fn server_move_hook_unhandled_falls_back_to_single_ordinary_copy() {
     let mut dst = make_ref("versioned", "b.bin");
     dst.key.stable_id = StableId("b.bin".into());
     let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
-    move_via_copy_with_verify_and_control(
-        &backend,
-        &src,
-        &backend,
-        &dst,
-        &tx,
-        MoveCopyOptions {
-            server_side: true,
-            ..MoveCopyOptions::default()
-        },
-    )
-    .await
-    .expect("ordinary fallback must verify via streaming");
+    server_move(&backend, &src, &dst, &tx)
+        .await
+        .expect("ordinary fallback must verify via streaming");
     assert_eq!(backend.copy_pinned_calls.load(Ordering::Relaxed), 1);
     assert_eq!(backend.copy_calls.load(Ordering::Relaxed), 1);
     assert!(backend.removed_revision.lock().unwrap().is_some());
@@ -511,19 +458,9 @@ async fn server_move_destination_currentness_permits_deletion_for_both_proofs() 
         let mut dst = make_ref("versioned", "b.bin");
         dst.key.stable_id = StableId("b.bin".into());
         let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
-        move_via_copy_with_verify_and_control(
-            &backend,
-            &src,
-            &backend,
-            &dst,
-            &tx,
-            MoveCopyOptions {
-                server_side: true,
-                ..MoveCopyOptions::default()
-            },
-        )
-        .await
-        .expect("current destination must permit deletion");
+        server_move(&backend, &src, &dst, &tx)
+            .await
+            .expect("current destination must permit deletion");
         assert_eq!(
             backend.destination_current_calls.load(Ordering::Relaxed),
             1,
@@ -599,18 +536,7 @@ async fn server_move_destination_supersession_and_missing_keep_source_for_both_p
             let mut dst = make_ref("versioned", "b.bin");
             dst.key.stable_id = StableId("b.bin".into());
             let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
-            let result = move_via_copy_with_verify_and_control(
-                &backend,
-                &src,
-                &backend,
-                &dst,
-                &tx,
-                MoveCopyOptions {
-                    server_side: true,
-                    ..MoveCopyOptions::default()
-                },
-            )
-            .await;
+            let result = server_move(&backend, &src, &dst, &tx).await;
             assert!(
                 result.is_err(),
                 "stale={stale} proof={with_proof} must fail closed"
@@ -644,18 +570,7 @@ async fn server_move_verifies_the_pinned_revision_even_when_live_etag_matches() 
         dst.key.stable_id = StableId("b.bin".into());
         backend.put(&src.display_path, original);
         let (tx, rx) = watch::channel(ProgressInfo::single_file(0, None, false));
-        let result = move_via_copy_with_verify_and_control(
-            &backend,
-            &src,
-            &backend,
-            &dst,
-            &tx,
-            MoveCopyOptions {
-                server_side: true,
-                ..MoveCopyOptions::default()
-            },
-        )
-        .await;
+        let result = server_move(&backend, &src, &dst, &tx).await;
         assert_eq!(result.is_ok(), valid, "{result:?}");
         assert_eq!(rx.borrow().files_completed, u64::from(valid));
         if short {
