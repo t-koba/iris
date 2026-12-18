@@ -1,5 +1,20 @@
 use super::*;
 
+/// Names of the entries currently in `dir`.
+#[cfg(windows)]
+fn dir_entry_names(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .expect("list")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn persistent_range_installed_recovery_is_read_only_and_rechecks_identity() {
     use iris_platform_integration::staging::{decode_path, remove, OwnedStage};
@@ -900,16 +915,7 @@ fn windows_staged_dir_and_file_stay_private_while_streaming() {
         !pre_equal,
         "private staged file must not yet match the direct-parent reference DACL: dir_private={dir_private}, file_private={file_private}, pre_equal={pre_equal}"
     );
-    let names: Vec<_> = std::fs::read_dir(temp.path())
-        .expect("list parent")
-        .map(|entry| {
-            entry
-                .expect("entry")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
+    let names = dir_entry_names(temp.path());
     assert!(
         !names.iter().any(|name| name.starts_with(".iris-sentinel-")),
         "sentinel is only for post-stream finalization, found {names:?}"
@@ -969,16 +975,7 @@ fn windows_absent_install_finalizes_through_sentinel_with_parent_acl() {
         !staged_path.exists(),
         "private staged file must not survive finalization"
     );
-    let entries: Vec<_> = std::fs::read_dir(temp.path())
-        .expect("list")
-        .map(|entry| {
-            entry
-                .expect("entry")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
+    let entries = dir_entry_names(temp.path());
     assert!(
         !entries.iter().any(|name| name.starts_with(".iris-write-")),
         "install must remove its staging directory, found {entries:?}"
@@ -1093,16 +1090,7 @@ fn windows_existing_overwrite_stays_in_place_with_private_staging() {
         after_matches_synthetic,
         "in-place overwrite must preserve the destination's custom ACEs and DACL protection"
     );
-    let entries: Vec<_> = std::fs::read_dir(temp.path())
-        .expect("list")
-        .map(|entry| {
-            entry
-                .expect("entry")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
+    let entries = dir_entry_names(temp.path());
     assert!(
         !entries.iter().any(|name| name.starts_with(".iris-write-")),
         "overwrite must remove its staging directory, found {entries:?}"
@@ -1140,16 +1128,7 @@ fn windows_bound_overwrite_disappearance_fails_closed_without_create() {
         !dst_path.exists(),
         "disappeared destination must not be recreated as a parent-DACL file"
     );
-    let entries: Vec<_> = std::fs::read_dir(temp.path())
-        .expect("list")
-        .map(|entry| {
-            entry
-                .expect("entry")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
+    let entries = dir_entry_names(temp.path());
     assert!(
         !entries.iter().any(|name| name.starts_with(".iris-write-")),
         "failed bound overwrite must remove its staging directory, found {entries:?}"
@@ -1195,16 +1174,7 @@ fn windows_bound_overwrite_replacement_fails_closed_without_modify() {
         racer_id,
         "bound overwrite must leave the replacement file object untouched"
     );
-    let entries: Vec<_> = std::fs::read_dir(temp.path())
-        .expect("list")
-        .map(|entry| {
-            entry
-                .expect("entry")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
+    let entries = dir_entry_names(temp.path());
     assert!(
         !entries.iter().any(|name| name.starts_with(".iris-write-")),
         "failed bound overwrite must remove its staging directory, found {entries:?}"
@@ -1237,16 +1207,7 @@ fn windows_cancelled_staged_write_leaves_no_stage_or_temp() {
     assert!(staging_dir.exists());
     assert!(target.path().exists());
     drop(target);
-    let entries: Vec<_> = std::fs::read_dir(temp.path())
-        .expect("list after cancel")
-        .map(|entry| {
-            entry
-                .expect("entry")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
+    let entries = dir_entry_names(temp.path());
     assert!(
         entries.is_empty(),
         "cancellation must remove staging dir and leave no sentinel, found {entries:?}"
@@ -1293,16 +1254,7 @@ fn windows_stage_substitution_fails_closed_without_install() {
         b"victim bytes",
         "stage substitution must not modify unrelated files"
     );
-    let entries: Vec<_> = std::fs::read_dir(temp.path())
-        .expect("list")
-        .map(|entry| {
-            entry
-                .expect("entry")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
+    let entries = dir_entry_names(temp.path());
     assert!(
         !entries.iter().any(|name| name.starts_with(".iris-write-")),
         "failed substitution must remove its staging directory, found {entries:?}"
@@ -1382,16 +1334,7 @@ fn windows_parent_identity_mismatch_fails_closed_without_broaden() {
         "mismatched parent must not create the destination"
     );
     drop(target);
-    let entries: Vec<_> = std::fs::read_dir(temp.path())
-        .expect("list")
-        .map(|entry| {
-            entry
-                .expect("entry")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
+    let entries = dir_entry_names(temp.path());
     assert!(
         !entries
             .iter()
