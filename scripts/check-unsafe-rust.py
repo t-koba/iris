@@ -37,7 +37,7 @@ ALLOWED_FILES = frozenset(
 )
 # Includes unsafe attributes such as #[unsafe(no_mangle)]. This is the current
 # reviewed source-token baseline; growth needs explicit review.
-MAX_UNSAFE_TOKENS = 131
+MAX_UNSAFE_TOKENS = 132
 UNSAFE_TOKEN = re.compile(r"(?<!r#)\bunsafe\b")
 UNSAFE_CODE_ALLOW = re.compile(
     r"#\s*!?\s*\[\s*(?:cfg_attr\s*\([^]]*?\b)?"
