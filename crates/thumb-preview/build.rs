@@ -97,6 +97,14 @@ fn main() {
         matches!(opt_level.as_str(), "0" | "1" | "2" | "3" | "s" | "z"),
         "unexpected OPT_LEVEL value for preview identity: {opt_level}"
     );
+    // ffmpeg-sys-next (a build dependency under the `video` feature) reports
+    // the detected libavcodec generation as link metadata; `alpha_mode`
+    // joined AVCodecParameters in FFmpeg 8.1, so downstream code may only
+    // name the field under this cfg.
+    println!("cargo::rustc-check-cfg=cfg(iris_ffmpeg_alpha_mode)");
+    if env::var("DEP_FFMPEG_FFMPEG_8_1").is_ok_and(|value| value == "true") {
+        println!("cargo:rustc-cfg=iris_ffmpeg_alpha_mode");
+    }
     println!("cargo:rustc-env=IRIS_BUILD_PROFILE={profile}");
     println!("cargo:rustc-env=IRIS_BUILD_OPT_LEVEL={opt_level}");
 }

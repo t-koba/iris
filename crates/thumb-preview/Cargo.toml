@@ -10,7 +10,7 @@ ignored = ["kamadak-exif"]
 
 [features]
 default = ["video", "pdf", "raw-full"]
-video = ["dep:ffmpeg-next"]
+video = ["dep:ffmpeg-next", "dep:ffmpeg-sys-next"]
 pdf = ["dep:pdfium-render"]
 raw-full = []
 raw-core = []
@@ -31,6 +31,7 @@ heif-oxide = { workspace = true }
 kamadak-exif = { workspace = true }
 jpeg-decoder = { workspace = true }
 ffmpeg-next = { workspace = true, optional = true }
+
 tempfile = { workspace = true }
 tracing = { workspace = true }
 chrono = { workspace = true }
@@ -72,3 +73,8 @@ required-features = ["video"]
 [[example]]
 name = "preview_corpus_smoke"
 required-features = ["video", "pdf", "raw-full"]
+[build-dependencies]
+# Only carries version metadata from the sys build into build.rs so the
+# decoder cache key can name FFmpeg 8+ AVCodecParameters fields; the sys
+# crate is never linked or called from product code.
+ffmpeg-sys-next = { workspace = true, optional = true }

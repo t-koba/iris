@@ -105,6 +105,7 @@ pdfium-render = "0.9"
 
 # Video: only the codec, container and scaler APIs used by thumbnails.
 ffmpeg-next = { version = "9.0", default-features = false, features = ["codec", "format", "software-scaling"] }
+ffmpeg-sys-next = { version = "9.0", default-features = false, features = ["avcodec", "avformat", "swscale"] }
 
 # S3
 # S3 injects Smithy's Hyper 1.x client and uses ring for TLS, like reqwest and russh.

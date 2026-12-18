@@ -36,6 +36,12 @@ thread_local! {
     /// Last swscale context, reused while its conversion geometry matches.
     static SCALER_CACHE: std::cell::RefCell<Option<CachedScaler>> =
         const { std::cell::RefCell::new(None) };
+    /// Last opened video decoder, reused while the stream configuration
+    /// matches. Opening a decoder allocates its internal frame pools and
+    /// codec state; freeing and re-creating them on every extract re-faults
+    /// those pages whenever the heap does not retain them.
+    static DECODER_CACHE: std::cell::RefCell<Option<CachedDecoder>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(feature = "video")]
@@ -233,6 +239,139 @@ fn restrict_mpeg_threading(context: &mut ffmpeg_next::codec::context::Context) {
     context.set_threading(preview_threading_config());
 }
 
+/// Largest frame size (in pixels) whose decoder may be retained per thread.
+#[cfg(feature = "video")]
+const MAX_CACHED_DECODER_PIXELS: u64 = 1920 * 1080;
+/// Largest extradata size retained in a cached decoder key.
+#[cfg(feature = "video")]
+const MAX_CACHED_DECODER_EXTRADATA_BYTES: usize = 64 * 1024;
+
+#[cfg(feature = "video")]
+struct CachedDecoder {
+    key: DecoderKey,
+    decoder: ffmpeg_next::codec::decoder::Video,
+}
+
+/// Every decode-relevant `AVCodecParameters` scalar plus the extradata
+/// bytes. A decoder is opened from the full parameter set, so reuse is
+/// only sound when the whole set matches: two streams can share codec,
+/// dimensions and extradata yet differ in pixel format or codec tag
+/// (for example uncompressed RGB24 vs BGR24 captures).
+#[cfg(feature = "video")]
+#[derive(PartialEq, Eq)]
+struct DecoderKey {
+    codec_type: std::ffi::c_int,
+    codec_id: std::ffi::c_int,
+    codec_tag: u32,
+    format: std::ffi::c_int,
+    bits_per_coded_sample: std::ffi::c_int,
+    bits_per_raw_sample: std::ffi::c_int,
+    profile: std::ffi::c_int,
+    level: std::ffi::c_int,
+    width: std::ffi::c_int,
+    height: std::ffi::c_int,
+    sample_aspect_ratio: (std::ffi::c_int, std::ffi::c_int),
+    framerate: (std::ffi::c_int, std::ffi::c_int),
+    field_order: std::ffi::c_int,
+    color_range: std::ffi::c_int,
+    color_primaries: std::ffi::c_int,
+    color_transfer: std::ffi::c_int,
+    color_space: std::ffi::c_int,
+    chroma_location: std::ffi::c_int,
+    video_delay: std::ffi::c_int,
+    // `AVCodecParameters.alpha_mode` exists only in FFmpeg 8.1+ headers, where
+    // `avcodec_parameters_to_context` copies it into the decoder; older
+    // libavcodec has no such input, so the key stays 0 there.
+    alpha_mode: i64,
+    extradata: Vec<u8>,
+}
+
+/// Cache key read from raw codec parameters. Returns `None` when the stream
+/// configuration is unknown or above the retention bounds, keeping the
+/// caller on the always-create path.
+#[cfg(feature = "video")]
+fn cached_decoder_key(params: &ffmpeg_next::codec::Parameters) -> Option<DecoderKey> {
+    // SAFETY: params owns a live AVCodecParameters for the open stream; the
+    // fields are read by value without retaining the pointer.
+    unsafe {
+        let raw = &*params.as_ptr();
+        let width = raw.width;
+        let height = raw.height;
+        if width <= 0
+            || height <= 0
+            || u64::try_from(width).ok()? * u64::try_from(height).ok()? > MAX_CACHED_DECODER_PIXELS
+        {
+            return None;
+        }
+        // Stream-level coded side data is deep-copied into the decoder
+        // context on open; it is not compared field-by-field here, so such
+        // streams stay on the always-create path.
+        if raw.nb_coded_side_data != 0 {
+            return None;
+        }
+        let extradata_size = usize::try_from(raw.extradata_size).ok()?;
+        if extradata_size > MAX_CACHED_DECODER_EXTRADATA_BYTES {
+            return None;
+        }
+        let extradata = if extradata_size == 0 {
+            Vec::new()
+        } else {
+            if raw.extradata.is_null() {
+                return None;
+            }
+            std::slice::from_raw_parts(raw.extradata.cast::<u8>(), extradata_size).to_vec()
+        };
+        Some(DecoderKey {
+            codec_type: raw.codec_type as std::ffi::c_int,
+            codec_id: raw.codec_id as std::ffi::c_int,
+            codec_tag: raw.codec_tag,
+            format: raw.format,
+            bits_per_coded_sample: raw.bits_per_coded_sample,
+            bits_per_raw_sample: raw.bits_per_raw_sample,
+            profile: raw.profile,
+            level: raw.level,
+            width,
+            height,
+            sample_aspect_ratio: (raw.sample_aspect_ratio.num, raw.sample_aspect_ratio.den),
+            framerate: (raw.framerate.num, raw.framerate.den),
+            field_order: raw.field_order as std::ffi::c_int,
+            color_range: raw.color_range as std::ffi::c_int,
+            color_primaries: raw.color_primaries as std::ffi::c_int,
+            color_transfer: raw.color_trc as std::ffi::c_int,
+            color_space: raw.color_space as std::ffi::c_int,
+            chroma_location: raw.chroma_location as std::ffi::c_int,
+            video_delay: raw.video_delay,
+            alpha_mode: {
+                #[cfg(iris_ffmpeg_alpha_mode)]
+                {
+                    raw.alpha_mode as i64
+                }
+                #[cfg(not(iris_ffmpeg_alpha_mode))]
+                {
+                    0
+                }
+            },
+            extradata,
+        })
+    }
+}
+
+#[cfg(feature = "video")]
+fn take_cached_decoder(key: &Option<DecoderKey>) -> Option<ffmpeg_next::codec::decoder::Video> {
+    let key = key.as_ref()?;
+    let cached = DECODER_CACHE
+        .try_with(|cache| cache.borrow_mut().take())
+        .ok()
+        .flatten()?;
+    if cached.key == *key {
+        let mut decoder = cached.decoder;
+        decoder.flush();
+        Some(decoder)
+    } else {
+        None
+    }
+}
+
 #[cfg(feature = "video")]
 fn extract_keyframe(
     mut ictx: Input,
@@ -245,10 +384,17 @@ fn extract_keyframe(
         .index();
 
     let codec_params = ictx.stream(video_stream_index)?.parameters();
+    let decoder_key = cached_decoder_key(&codec_params);
 
-    let mut context = ffmpeg_next::codec::context::Context::from_parameters(codec_params).ok()?;
-    restrict_mpeg_threading(&mut context);
-    let mut decoder = context.decoder().video().ok()?;
+    let mut decoder = match take_cached_decoder(&decoder_key) {
+        Some(decoder) => decoder,
+        None => {
+            let mut context =
+                ffmpeg_next::codec::context::Context::from_parameters(codec_params).ok()?;
+            restrict_mpeg_threading(&mut context);
+            context.decoder().video().ok()?
+        }
+    };
 
     let mut frame = DECODED_FRAME_CACHE
         .try_with(|cache| cache.borrow_mut().take())
@@ -295,6 +441,11 @@ fn extract_keyframe(
             if frame.data(0).len() <= MAX_CACHED_FRAME_PLANE_BYTES {
                 let _ = DECODED_FRAME_CACHE.try_with(|cache| {
                     *cache.borrow_mut() = Some(frame);
+                });
+            }
+            if let Some(key) = decoder_key {
+                let _ = DECODER_CACHE.try_with(|cache| {
+                    *cache.borrow_mut() = Some(CachedDecoder { key, decoder });
                 });
             }
 
@@ -526,6 +677,27 @@ mod tests {
         let thumbnail = extract_video_thumbnail(&path, 32).expect("MPEG-2 preview");
         let preview = image::load_from_memory(&thumbnail.data).expect("JPEG preview");
         assert_eq!((preview.width(), preview.height()), (32, 24));
+    }
+
+    #[test]
+    fn alternating_streams_reuse_decoders_safely() {
+        // Same thread, alternating codecs/dimensions: the cached decoder
+        // must never serve a stream whose parameters differ from its key.
+        let mpeg2 = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mpeg2-32x24.avi");
+        let mpeg4 = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/red-blue-32x16.mp4");
+        let mut previous: Vec<ThumbnailResult> = Vec::new();
+        for round in 0..2 {
+            let first = extract_video_thumbnail(&mpeg2, 32).expect("MPEG-2 preview");
+            let second = extract_video_thumbnail(&mpeg4, 32).expect("MPEG-4 preview");
+            assert_eq!((first.width, first.height), (32, 24), "round {round}");
+            assert_eq!((second.width, second.height), (32, 16), "round {round}");
+            if round == 1 {
+                assert_eq!(first.data, previous[0].data);
+                assert_eq!(second.data, previous[1].data);
+            } else {
+                previous = vec![first, second];
+            }
+        }
     }
 
     #[test]
