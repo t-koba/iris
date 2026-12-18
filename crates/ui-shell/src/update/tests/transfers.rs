@@ -1,5 +1,21 @@
 use super::*;
 
+fn push_test_job(app: &mut AppState, id: JobId, job_state: JobState, files_total: Option<u64>) {
+    app.jobs.push(JobDisplayInfo {
+        id,
+        description: String::new(),
+        state: job_state,
+        progress: ProgressInfo {
+            bytes_completed: 0,
+            bytes_total: None,
+            files_completed: 0,
+            files_total,
+        },
+        speed_samples: std::collections::VecDeque::new(),
+        speed_bps: None,
+    });
+}
+
 fn item_done() -> Result<crate::messages::PendingItemResult, TransferFailure> {
     Ok(crate::messages::PendingItemResult {
         bytes_completed: 10,
@@ -522,19 +538,7 @@ async fn fresh_directory_batch_falls_back_to_per_item_transfers() {
     static NEXT_TEST_JOB: AtomicU64 = AtomicU64::new(9_610_000);
     let mut state = AppState::default();
     let job_id = JobId(NEXT_TEST_JOB.fetch_add(1, Ordering::Relaxed));
-    state.jobs.push(JobDisplayInfo {
-        id: job_id.clone(),
-        description: String::new(),
-        state: JobState::Running,
-        progress: ProgressInfo {
-            bytes_completed: 0,
-            bytes_total: None,
-            files_completed: 0,
-            files_total: Some(2),
-        },
-        speed_samples: std::collections::VecDeque::new(),
-        speed_bps: None,
-    });
+    push_test_job(&mut state, job_id.clone(), JobState::Running, Some(2));
 
     let temp = tempfile::tempdir().expect("temp directory");
     let source_dir = temp.path().join("album");
@@ -590,19 +594,7 @@ async fn stale_rsync_batch_completion_does_not_credit_a_resumed_job() {
     static NEXT_TEST_JOB: AtomicU64 = AtomicU64::new(9_620_000);
     let mut state = AppState::default();
     let job_id = JobId(NEXT_TEST_JOB.fetch_add(1, Ordering::Relaxed));
-    state.jobs.push(JobDisplayInfo {
-        id: job_id.clone(),
-        description: String::new(),
-        state: JobState::Running,
-        progress: ProgressInfo {
-            bytes_completed: 0,
-            bytes_total: None,
-            files_completed: 0,
-            files_total: Some(2),
-        },
-        speed_samples: std::collections::VecDeque::new(),
-        speed_bps: None,
-    });
+    push_test_job(&mut state, job_id.clone(), JobState::Running, Some(2));
 
     let temp = tempfile::tempdir().expect("temp directory");
     let source_dir = temp.path().join("src");
@@ -664,19 +656,12 @@ async fn stale_rsync_batch_completion_does_not_credit_a_resumed_job() {
 async fn successful_rsync_batch_undo_covers_every_destination() {
     static NEXT_TEST_JOB: AtomicU64 = AtomicU64::new(9_600_000);
     let mut state = AppState::default();
-    state.jobs.push(JobDisplayInfo {
-        id: JobId(NEXT_TEST_JOB.fetch_add(1, Ordering::Relaxed)),
-        description: String::new(),
-        state: JobState::Running,
-        progress: ProgressInfo {
-            bytes_completed: 0,
-            bytes_total: None,
-            files_completed: 0,
-            files_total: Some(2),
-        },
-        speed_samples: std::collections::VecDeque::new(),
-        speed_bps: None,
-    });
+    push_test_job(
+        &mut state,
+        JobId(NEXT_TEST_JOB.fetch_add(1, Ordering::Relaxed)),
+        JobState::Running,
+        Some(2),
+    );
     let job_id = state.jobs[0].id.clone();
 
     let temp = tempfile::tempdir().expect("temp directory");
@@ -767,19 +752,12 @@ async fn successful_rsync_batch_undo_covers_every_destination() {
 async fn skipped_conflict_destination_stays_out_of_undo() {
     static NEXT_TEST_JOB: AtomicU64 = AtomicU64::new(9_200_000);
     let mut state = AppState::default();
-    state.jobs.push(JobDisplayInfo {
-        id: JobId(NEXT_TEST_JOB.fetch_add(2, Ordering::Relaxed)),
-        description: String::new(),
-        state: JobState::Completed,
-        progress: ProgressInfo {
-            bytes_completed: 0,
-            bytes_total: None,
-            files_completed: 0,
-            files_total: None,
-        },
-        speed_samples: std::collections::VecDeque::new(),
-        speed_bps: None,
-    });
+    push_test_job(
+        &mut state,
+        JobId(NEXT_TEST_JOB.fetch_add(2, Ordering::Relaxed)),
+        JobState::Completed,
+        None,
+    );
 
     let temp = tempfile::tempdir().expect("temp directory");
     let src = temp.path().join("src");
@@ -929,19 +907,7 @@ async fn restarted_multi_item_copy_undo_targets_installed_conflict_sibling() {
     static NEXT_TEST_JOB: AtomicU64 = AtomicU64::new(9_400_000);
     let mut state = AppState::default();
     let base = JobId(NEXT_TEST_JOB.fetch_add(2, Ordering::Relaxed));
-    state.jobs.push(JobDisplayInfo {
-        id: base,
-        description: String::new(),
-        state: JobState::Running,
-        progress: ProgressInfo {
-            bytes_completed: 0,
-            bytes_total: None,
-            files_completed: 0,
-            files_total: Some(2),
-        },
-        speed_samples: std::collections::VecDeque::new(),
-        speed_bps: None,
-    });
+    push_test_job(&mut state, base, JobState::Running, Some(2));
 
     let temp = tempfile::tempdir().expect("temp directory");
     let src = temp.path().join("src");
@@ -1034,19 +1000,7 @@ async fn restarted_multi_item_copy_undo_targets_installed_conflict_sibling() {
     // Fresh UI state: Resume restores the operation through the job store's
     // real reader, and the remaining item finishes there.
     let mut state = AppState::default();
-    state.jobs.push(JobDisplayInfo {
-        id: job_id.clone(),
-        description: String::new(),
-        state: JobState::Paused,
-        progress: ProgressInfo {
-            bytes_completed: 0,
-            bytes_total: None,
-            files_completed: 0,
-            files_total: Some(2),
-        },
-        speed_samples: std::collections::VecDeque::new(),
-        speed_bps: None,
-    });
+    push_test_job(&mut state, job_id.clone(), JobState::Paused, Some(2));
     let resumed = update(
         &mut state,
         Message::Job(crate::messages::JobMessage::Resume(job_id.clone())),
@@ -1163,19 +1117,7 @@ async fn restarted_merged_directory_copy_stays_out_of_undo() {
     );
 
     let mut state = AppState::default();
-    state.jobs.push(JobDisplayInfo {
-        id: job_id.clone(),
-        description: String::new(),
-        state: JobState::Paused,
-        progress: ProgressInfo {
-            bytes_completed: 0,
-            bytes_total: None,
-            files_completed: 0,
-            files_total: Some(1),
-        },
-        speed_samples: std::collections::VecDeque::new(),
-        speed_bps: None,
-    });
+    push_test_job(&mut state, job_id.clone(), JobState::Paused, Some(1));
     let resumed = update(
         &mut state,
         Message::Job(crate::messages::JobMessage::Resume(job_id)),
