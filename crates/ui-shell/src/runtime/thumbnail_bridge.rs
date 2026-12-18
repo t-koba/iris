@@ -584,9 +584,7 @@ impl AppRuntime {
         content_type: Option<&str>,
     ) -> Option<CachedObject> {
         let mut cached = self
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .catalog()
             .get_object(&object.key.backend_id.0, &object.key.stable_id.0)
             .ok()
             .flatten()?;
@@ -617,9 +615,7 @@ impl AppRuntime {
         source_metadata: &CachedObject,
     ) -> Result<Option<ThumbnailResult>, String> {
         let thumbnail_entry = self
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .catalog()
             .get_thumbnail(
                 &object.key.backend_id.0,
                 &object.key.stable_id.0,
@@ -824,10 +820,7 @@ impl AppRuntime {
         };
 
         let previous_thumbnail_path = {
-            let catalog = self
-                .catalog
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let catalog = self.catalog();
             let previous = catalog
                 .get_thumbnail(
                     &object.key.backend_id.0,

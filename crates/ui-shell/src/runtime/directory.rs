@@ -99,9 +99,7 @@ impl AppRuntime {
             stable_id: dir_stable_id,
         } = key;
         let cached = self
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .catalog()
             .get_snapshot_entries(&backend_id.0, &dir_stable_id.0)
             .ok()
             .flatten()
@@ -173,9 +171,7 @@ impl AppRuntime {
         dir_stable_id: &StableId,
     ) -> Option<DirectorySnapshotWrite> {
         let generation = match self
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .catalog()
             .begin_snapshot_generation(&backend_id.0, &dir_stable_id.0)
         {
             Ok(generation) => generation,
@@ -234,9 +230,7 @@ impl AppRuntime {
 
     pub(crate) fn complete_directory_snapshot(&self, mut write: DirectorySnapshotWrite) -> bool {
         let completed = self
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .catalog()
             .complete_snapshot_generation(
                 &write.backend_id.0,
                 &write.dir_stable_id.0,
@@ -365,11 +359,9 @@ impl AppRuntime {
                 .unwrap_or_else(|| current_path.to_string())
         };
         let backend_id = self.backend_id_for_path(Path::new(&prefix));
-        if let Ok(paths) = self
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .list_object_display_paths_by_prefix(&backend_id.0, &prefix, limit)
+        if let Ok(paths) =
+            self.catalog()
+                .list_object_display_paths_by_prefix(&backend_id.0, &prefix, limit)
         {
             for path in paths {
                 let display_path = self.format_display_path(&path);
@@ -805,22 +797,14 @@ impl AppRuntime {
                 }
                 if limit.is_some_and(|max| entries.len() >= max) {
                     if !metadata_page.is_empty() {
-                        let _ = self
-                            .catalog
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .upsert_objects(&metadata_page);
+                        let _ = self.catalog().upsert_objects(&metadata_page);
                     }
                     return Ok(entries);
                 }
             }
 
             if !metadata_page.is_empty() {
-                let _ = self
-                    .catalog
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .upsert_objects(&metadata_page);
+                let _ = self.catalog().upsert_objects(&metadata_page);
             }
 
             if snapshot_write
@@ -1093,11 +1077,7 @@ impl AppRuntime {
             cached_level: MetadataLevel::L1,
             last_accessed: SystemTime::now(),
         };
-        let _ = self
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .upsert_object(&cached);
+        let _ = self.catalog().upsert_object(&cached);
     }
 
     pub(super) fn record_directory_snapshot(
@@ -1115,11 +1095,7 @@ impl AppRuntime {
             snapshot_at: SystemTime::now(),
             is_complete,
         };
-        let _ = self
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .upsert_snapshot(&snapshot);
+        let _ = self.catalog().upsert_snapshot(&snapshot);
     }
 
     pub(crate) fn has_recent_complete_directory_snapshot(&self, key: &ObjectKey) -> bool {
@@ -1132,9 +1108,7 @@ impl AppRuntime {
         }
 
         let snapshot = self
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .catalog()
             .get_snapshot(&backend_id.0, &stable_id.0)
             .ok()
             .flatten();
@@ -1236,11 +1210,11 @@ impl AppRuntime {
         self.remember_negative_path(backend_id, old_display_path, NegativeCacheKind::MissingPath);
         self.clear_parent_empty_cache(backend_id, old_display_path);
         self.clear_parent_empty_cache(backend_id, new_display_path);
-        let _ = self
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .rebind_display_path_prefix(&backend_id.0, old_display_path, new_display_path);
+        let _ = self.catalog().rebind_display_path_prefix(
+            &backend_id.0,
+            old_display_path,
+            new_display_path,
+        );
     }
 
     pub(super) fn purge_local_display_path_prefix(
@@ -1251,9 +1225,7 @@ impl AppRuntime {
         self.clear_negative_path_prefix(backend_id, display_path);
         self.clear_parent_empty_cache(backend_id, display_path);
         let removed_stable_ids = self
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .catalog()
             .delete_objects_by_display_path_prefix(&backend_id.0, display_path)
             .unwrap_or_default();
         for stable_id in removed_stable_ids {
@@ -1293,10 +1265,7 @@ impl AppRuntime {
         let absolute = |relative: &str| self.absolute_display_path(backend, relative);
         let old_absolute = absolute(&source.display_path);
         let persisted_subtree = {
-            let catalog = self
-                .catalog
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let catalog = self.catalog();
             match catalog.cached_subtree(&backend.0, &source.key.stable_id.0) {
                 Ok(subtree) => subtree,
                 Err(error) => {
@@ -1338,10 +1307,7 @@ impl AppRuntime {
         // A committed listing preserves exact parent identity after RemotePaths has
         // forgotten its in-memory descendants. Rebind only cached rows under this
         // source's old path; unproven moves retire those exact rows instead.
-        let catalog = self
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let catalog = self.catalog();
         for (id, old_path) in &persisted_subtree {
             let stable_id = StableId(id.clone());
             if tracked_ids.contains(&stable_id) {
@@ -1592,9 +1558,7 @@ mod tests {
         runtime.record_directory_snapshot(&backend_id, &stable_id, 7, true);
 
         let snapshot = runtime
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .catalog()
             .get_snapshot(&backend_id.0, &stable_id.0)
             .expect("load snapshot")
             .expect("snapshot exists");
@@ -1652,9 +1616,7 @@ mod tests {
         // Generations come from a durable counter and are never reused. A cancelled write
         // leaves no committed listing behind, and the next write still gets a fresh number.
         assert!(runtime
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .catalog()
             .get_snapshot_entries(&backend_id.0, &parent_stable_id.0)
             .expect("catalog read")
             .is_none_or(|entries| entries.is_empty()));
@@ -1772,18 +1734,14 @@ mod tests {
         assert_eq!(all.len(), 2);
 
         let mut snapshot = runtime
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .catalog()
             .get_snapshot(&backend_id.0, &parent_stable_id.0)
             .expect("load snapshot")
             .expect("snapshot exists");
         snapshot.snapshot_at =
             SystemTime::now() - DIRECTORY_SNAPSHOT_FAST_PATH_TTL - Duration::from_secs(1);
         runtime
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .catalog()
             .upsert_snapshot(&snapshot)
             .expect("age snapshot");
         assert!(!runtime.has_recent_complete_directory_snapshot(&key));
@@ -1817,21 +1775,15 @@ mod tests {
             parent_row("empty-id", "/Drive/Empty", "Empty"),
         ];
         let generation = runtime
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .catalog()
             .begin_snapshot_generation(&backend_id.0, "root")
             .expect("begin root snapshot");
         runtime
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .catalog()
             .append_snapshot_entries(&backend_id.0, "root", generation, &root_rows)
             .expect("append root folders");
         runtime
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .catalog()
             .complete_snapshot_generation(&backend_id.0, "root", generation)
             .expect("complete root snapshot");
         let folder_object = ObjectRef {
@@ -1860,21 +1812,15 @@ mod tests {
             is_inaccessible: false,
         };
         let generation = runtime
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .catalog()
             .begin_snapshot_generation(&backend_id.0, &folder.0)
             .expect("begin folder snapshot");
         runtime
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .catalog()
             .append_snapshot_entries(&backend_id.0, &folder.0, generation, &[child])
             .expect("append folder child");
         runtime
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .catalog()
             .complete_snapshot_generation(&backend_id.0, &folder.0, generation)
             .expect("complete folder snapshot");
         assert!(!runtime.drive_directory_needs_revalidation(&folder_object));
@@ -1896,15 +1842,11 @@ mod tests {
             local_path_is_lossy: false,
         };
         let generation = runtime
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .catalog()
             .begin_snapshot_generation(&backend_id.0, &empty.0)
             .expect("begin empty snapshot");
         runtime
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .catalog()
             .complete_snapshot_generation(&backend_id.0, &empty.0, generation)
             .expect("complete empty snapshot");
         assert!(!runtime.drive_directory_needs_revalidation(&empty_object));
@@ -1952,15 +1894,11 @@ mod tests {
             is_inaccessible: false,
         };
         let generation = runtime
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .catalog()
             .begin_snapshot_generation(&backend_id.0, "root")
             .expect("begin parent snapshot");
         runtime
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .catalog()
             .append_snapshot_entries(
                 &backend_id.0,
                 "root",
@@ -1969,9 +1907,7 @@ mod tests {
             )
             .expect("append parent rows");
         runtime
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .catalog()
             .complete_snapshot_generation(&backend_id.0, "root", generation)
             .expect("complete parent snapshot");
         // The alias target contents are stale as soon as the shortcut retargets.
@@ -1991,21 +1927,15 @@ mod tests {
             is_inaccessible: false,
         };
         let generation = runtime
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .catalog()
             .begin_snapshot_generation(&backend_id.0, "alias-id")
             .expect("begin alias snapshot");
         runtime
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .catalog()
             .append_snapshot_entries(&backend_id.0, "alias-id", generation, &[stale_child])
             .expect("append stale child");
         runtime
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .catalog()
             .complete_snapshot_generation(&backend_id.0, "alias-id", generation)
             .expect("complete alias snapshot");
         let alias_object = ObjectRef {
@@ -2042,15 +1972,11 @@ mod tests {
             is_inaccessible: false,
         };
         let generation = runtime
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .catalog()
             .begin_snapshot_generation(&backend_id.0, "physical-id")
             .expect("begin physical snapshot");
         runtime
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .catalog()
             .append_snapshot_entries(
                 &backend_id.0,
                 "physical-id",
@@ -2059,9 +1985,7 @@ mod tests {
             )
             .expect("append mismatched child");
         runtime
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .catalog()
             .complete_snapshot_generation(&backend_id.0, "physical-id", generation)
             .expect("complete physical snapshot");
         let physical_object = ObjectRef {
@@ -2097,9 +2021,7 @@ mod tests {
         let root = format!("/tmp/iris-path-completion-{unique}");
         let child = format!("{root}/child");
         runtime
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .catalog()
             .upsert_object(&CachedObject {
                 backend_id: "local".to_string(),
                 stable_id: format!("path-completion-{unique}"),

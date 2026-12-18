@@ -376,6 +376,14 @@ pub struct AppRuntime {
 }
 
 impl AppRuntime {
+    /// The catalog behind its lock. A poisoned lock still yields the guard:
+    /// every catalog operation is atomic on its own, so the data is consistent.
+    fn catalog(&self) -> std::sync::MutexGuard<'_, CatalogRepository> {
+        self.catalog
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
     /// Apply the selected locale and refresh the guidance on the UI thread.
     pub(crate) fn set_ui_locale(&self, locale: Option<&str>) {
         crate::i18n::initialize(locale);

@@ -172,9 +172,7 @@ impl AppRuntime {
         if virtual_path && is_google_drive_backend_id(&resolved.backend_id) {
             self.remember_remote_destination_if_known(resolved, &created);
             let _ = self
-                .catalog
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
+                .catalog()
                 .invalidate_snapshots(&resolved.backend_id.0, [parent.key.stable_id.0.as_str()]);
             created.display_path = path.to_string_lossy().into_owned();
             return Ok(CreatedFolder::Drive(created));
