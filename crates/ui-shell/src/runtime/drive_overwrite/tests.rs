@@ -1234,6 +1234,27 @@ impl Fixture {
     }
 }
 
+impl Fixture {
+    /// Tracks the running job a pending item is applied under.
+    fn track_pending_job(&self, job_id: u64) -> JobId {
+        let job_id = JobId(job_id);
+        self.runtime
+            .job_manager
+            .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
+        job_id
+    }
+}
+
+/// One directory transfer item, as the driver receives it.
+fn directory_item(source: ObjectRef, destination: &std::path::Path) -> PendingFileItem {
+    PendingFileItem {
+        source,
+        destination_path: destination.to_string_lossy().into_owned(),
+        installed_path: None,
+        undoable: false,
+    }
+}
+
 mod directory_copy;
 mod directory_move;
 mod drive_move;

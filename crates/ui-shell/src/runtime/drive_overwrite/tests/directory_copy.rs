@@ -13,22 +13,13 @@ async fn directory_copy_rolls_back_new_drive_children_after_later_overwrite_fail
         drive.target.object.display_path = "b-overwrite.bin".into();
         drive.write_fault = WriteFault::BeforeCommit;
     }
-    let job_id = JobId(9_101_000);
-    fixture
-        .runtime
-        .job_manager
-        .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
+    let job_id = fixture.track_pending_job(9_101_000);
     let destination = virtual_root_path(&fixture.target.key.backend_id);
     let result = Arc::clone(&fixture.runtime)
         .apply_pending_item(
             job_id.clone(),
             0,
-            PendingFileItem {
-                source,
-                destination_path: destination.to_string_lossy().into_owned(),
-                installed_path: None,
-                undoable: false,
-            },
+            directory_item(source, &destination),
             false,
             ConflictResolution::Overwrite,
             0,
@@ -56,22 +47,13 @@ async fn directory_copy_preserves_empty_created_drive_folder_during_rollback() {
     let (source, _) = fixture.register_remote_source_backend(source);
     let destination = virtual_root_path(&fixture.target.key.backend_id).join("new-folder");
     lock(&fixture.drive.0).write_fault = WriteFault::CreateFails;
-    let job_id = JobId(9_101_001);
-    fixture
-        .runtime
-        .job_manager
-        .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
+    let job_id = fixture.track_pending_job(9_101_001);
 
     let error = Arc::clone(&fixture.runtime)
         .apply_pending_item(
             job_id.clone(),
             0,
-            PendingFileItem {
-                source,
-                destination_path: destination.to_string_lossy().into_owned(),
-                installed_path: None,
-                undoable: false,
-            },
+            directory_item(source, &destination),
             false,
             ConflictResolution::Skip,
             0,
@@ -106,21 +88,12 @@ async fn directory_copy_preserves_late_child_added_after_empty_rollback_probe() 
     let source = fixture.ordered_source_directory(&[("a-owned.bin", AFTER), ("b-gone.bin", AFTER)]);
     let (source, _) = fixture.register_remote_source_backend(source);
     let destination = virtual_root_path(&fixture.target.key.backend_id).join("new-folder");
-    let job_id = JobId(9_101_011);
-    fixture
-        .runtime
-        .job_manager
-        .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
+    let job_id = fixture.track_pending_job(9_101_011);
     let child_pause = install_directory_child_pause(&job_id);
     let mut transfer = tokio::spawn(Arc::clone(&fixture.runtime).apply_pending_item(
         job_id.clone(),
         0,
-        PendingFileItem {
-            source,
-            destination_path: destination.to_string_lossy().into_owned(),
-            installed_path: None,
-            undoable: false,
-        },
+        directory_item(source, &destination),
         false,
         ConflictResolution::Fail,
         0,
@@ -183,21 +156,12 @@ async fn directory_copy_preserves_created_file_when_write_has_no_etag() {
     let source = fixture.ordered_source_directory(&[("a-owned.bin", AFTER), ("b-gone.bin", AFTER)]);
     let (source, _) = fixture.register_remote_source_backend(source);
     let destination = virtual_root_path(&fixture.target.key.backend_id).join("new-folder");
-    let job_id = JobId(9_101_014);
-    fixture
-        .runtime
-        .job_manager
-        .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
+    let job_id = fixture.track_pending_job(9_101_014);
     let child_pause = install_directory_child_pause(&job_id);
     let mut transfer = tokio::spawn(Arc::clone(&fixture.runtime).apply_pending_item(
         job_id.clone(),
         0,
-        PendingFileItem {
-            source,
-            destination_path: destination.to_string_lossy().into_owned(),
-            installed_path: None,
-            undoable: false,
-        },
+        directory_item(source, &destination),
         false,
         ConflictResolution::Fail,
         0,
@@ -250,21 +214,12 @@ async fn directory_copy_does_not_trash_concurrent_skipped_child_after_later_fail
         raced_path.to_str().unwrap(),
         crate::runtime::NegativeCacheKind::MissingPath,
     );
-    let job_id = JobId(9_101_002);
-    fixture
-        .runtime
-        .job_manager
-        .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
+    let job_id = fixture.track_pending_job(9_101_002);
     let pause = install_directory_child_pause(&job_id);
     let mut transfer = tokio::spawn(Arc::clone(&fixture.runtime).apply_pending_item(
         job_id.clone(),
         0,
-        PendingFileItem {
-            source,
-            destination_path: destination.to_string_lossy().into_owned(),
-            installed_path: None,
-            undoable: false,
-        },
+        directory_item(source, &destination),
         false,
         ConflictResolution::Skip,
         0,
@@ -323,21 +278,12 @@ async fn directory_copy_reports_an_unidentified_create_without_trashing_it() {
     let (source, _) = fixture.register_remote_source_backend(source);
     let destination = virtual_root_path(&fixture.target.key.backend_id);
     lock(&fixture.drive.0).write_fault = WriteFault::CreateWithoutId;
-    let job_id = JobId(9_101_003);
-    fixture
-        .runtime
-        .job_manager
-        .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
+    let job_id = fixture.track_pending_job(9_101_003);
     let error = Arc::clone(&fixture.runtime)
         .apply_pending_item(
             job_id.clone(),
             0,
-            PendingFileItem {
-                source,
-                destination_path: destination.to_string_lossy().into_owned(),
-                installed_path: None,
-                undoable: false,
-            },
+            directory_item(source, &destination),
             false,
             ConflictResolution::Overwrite,
             0,
@@ -375,21 +321,13 @@ async fn drive_directory_cleanup_uses_each_copied_files_revision() {
             state.supports_remove_empty_directory = true;
         }
         let destination = virtual_root_path(&f.target.key.backend_id).join("new-folder");
-        let job_id = JobId(9_101_030 + index as u64);
-        f.runtime
-            .job_manager
-            .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
+        let job_id = f.track_pending_job(9_101_030 + index as u64);
         let pause = install_drive_move_cleanup_pause(&job_id);
         let outcome = tokio::time::timeout(PROBE_TIMEOUT, async {
             let transfer = Arc::clone(&f.runtime).apply_pending_item(
                 job_id.clone(),
                 0,
-                PendingFileItem {
-                    source,
-                    destination_path: destination.to_string_lossy().into_owned(),
-                    installed_path: None,
-                    undoable: false,
-                },
+                directory_item(source, &destination),
                 true,
                 ConflictResolution::Fail,
                 0,
