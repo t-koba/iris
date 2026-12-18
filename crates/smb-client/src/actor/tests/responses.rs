@@ -20,7 +20,6 @@ fn compound_request(command: Smb2Command) -> SmbCompoundRequest {
 }
 
 /// Receives one request packet on the server side and decodes its header.
-
 async fn recv_request(
     transport: &mut DirectTcpTransport<tokio::io::DuplexStream>,
 ) -> (Vec<u8>, Smb2Header) {
