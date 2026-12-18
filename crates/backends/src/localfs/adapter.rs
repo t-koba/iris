@@ -11,7 +11,7 @@ use crate::common::{
 use crate::localfs::capabilities::localfs_capabilities;
 use crate::localfs::move_pin::{
     self, local_move_pin, native_file_id, pinned_context, reject_pinned_path_operation,
-    require_move_source_pin,
+    require_move_source_pin, LocalMoveSourcePin,
 };
 use crate::localfs::reflink::{platform_may_support_reflink, try_reflink_copy};
 use crate::localfs::stable_id::get_stable_id;
@@ -394,6 +394,44 @@ impl LocalFsAdapter {
             entry.file_type().await,
         ))
     }
+    /// The immutable move pin attached to `object`, provided it belongs to
+    /// this adapter and to exactly this object. A misplaced pin is refused,
+    /// never followed to a different file.
+    fn move_source_pin<'a>(
+        &self,
+        object: &'a ObjectRef,
+    ) -> Result<Option<&'a std::sync::Arc<LocalMoveSourcePin>>, BackendError> {
+        let Some(pin) = local_move_pin(object) else {
+            return Ok(None);
+        };
+        if pin.key != object.key || pin.key.backend_id != self.backend_id {
+            return Err(BackendError::Unsupported {
+                operation: "local move source pin belongs to a different object",
+            });
+        }
+        Ok(Some(pin))
+    }
+
+    /// Metadata of the pinned file itself, reported under the object's path.
+    async fn pinned_metadata(
+        &self,
+        object: &ObjectRef,
+        pin: &LocalMoveSourcePin,
+        level: MetadataLevel,
+    ) -> Result<MetadataResult, BackendError> {
+        let path = PathBuf::from(&object.display_path);
+        let pin_file = pin
+            .try_clone_file()
+            .map_err(|e| BackendError::Internal(Box::new(e)))?;
+        let metadata = tokio::task::spawn_blocking(move || {
+            pin_file
+                .metadata()
+                .map_err(|e| BackendError::Internal(Box::new(e)))
+        })
+        .await
+        .map_err(|e| BackendError::Internal(Box::new(e)))??;
+        Ok(metadata_result(&path, &metadata, level))
+    }
 }
 
 #[async_trait]
@@ -458,24 +496,8 @@ impl BackendAdapter for LocalFsAdapter {
     }
 
     async fn stat(&self, object: &ObjectRef) -> Result<MetadataResult, BackendError> {
-        if let Some(pin) = local_move_pin(object) {
-            if pin.key != object.key || pin.key.backend_id != self.backend_id {
-                return Err(BackendError::Unsupported {
-                    operation: "local move source pin belongs to a different object",
-                });
-            }
-            let path = PathBuf::from(&object.display_path);
-            let pin_file = pin
-                .try_clone_file()
-                .map_err(|e| BackendError::Internal(Box::new(e)))?;
-            let metadata = tokio::task::spawn_blocking(move || {
-                pin_file
-                    .metadata()
-                    .map_err(|e| BackendError::Internal(Box::new(e)))
-            })
-            .await
-            .map_err(|e| BackendError::Internal(Box::new(e)))??;
-            return Ok(metadata_result(&path, &metadata, MetadataLevel::L1));
+        if let Some(pin) = self.move_source_pin(object)? {
+            return self.pinned_metadata(object, pin, MetadataLevel::L1).await;
         }
         let path = self.resolve(object)?;
         let metadata = fs::metadata(&path)
@@ -493,12 +515,7 @@ impl BackendAdapter for LocalFsAdapter {
         /// and keep reading ahead while the writer waits on the network.
         const READ_BUFFER_SIZE: usize = 1024 * 1024; // 1 MB
 
-        if let Some(pin) = local_move_pin(object) {
-            if pin.key != object.key || pin.key.backend_id != self.backend_id {
-                return Err(BackendError::Unsupported {
-                    operation: "local move source pin belongs to a different object",
-                });
-            }
+        if let Some(pin) = self.move_source_pin(object)? {
             debug!(
                 backend_id = %self.backend_id,
                 path_hash = %iris_core_domain::observability::path_hash(&object.display_path),
@@ -999,24 +1016,8 @@ impl BackendAdapter for LocalFsAdapter {
         object: &ObjectRef,
         level: MetadataLevel,
     ) -> Result<MetadataResult, BackendError> {
-        if let Some(pin) = local_move_pin(object) {
-            if pin.key != object.key || pin.key.backend_id != self.backend_id {
-                return Err(BackendError::Unsupported {
-                    operation: "local move source pin belongs to a different object",
-                });
-            }
-            let path = PathBuf::from(&object.display_path);
-            let pin_file = pin
-                .try_clone_file()
-                .map_err(|e| BackendError::Internal(Box::new(e)))?;
-            let metadata = tokio::task::spawn_blocking(move || {
-                pin_file
-                    .metadata()
-                    .map_err(|e| BackendError::Internal(Box::new(e)))
-            })
-            .await
-            .map_err(|e| BackendError::Internal(Box::new(e)))??;
-            return Ok(metadata_result(&path, &metadata, level));
+        if let Some(pin) = self.move_source_pin(object)? {
+            return self.pinned_metadata(object, pin, level).await;
         }
         let path = self.resolve(object)?;
         let metadata = fs::metadata(&path)
@@ -1027,12 +1028,7 @@ impl BackendAdapter for LocalFsAdapter {
     }
 
     async fn get_stable_id(&self, object: &ObjectRef) -> Result<StableId, BackendError> {
-        if let Some(pin) = local_move_pin(object) {
-            if pin.key != object.key || pin.key.backend_id != self.backend_id {
-                return Err(BackendError::Unsupported {
-                    operation: "local move source pin belongs to a different object",
-                });
-            }
+        if let Some(pin) = self.move_source_pin(object)? {
             return Ok(pin.stable_id.clone());
         }
         let path = self.resolve(object)?;
