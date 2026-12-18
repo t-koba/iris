@@ -1,6 +1,6 @@
 use super::*;
 use crate::state::{JobDisplayInfo, PendingFileItem, PendingFileOperation, PendingUndoAction};
-use crate::test_support::local_entry;
+use crate::test_support::{local_entry, push_test_job};
 use iris_core_domain::types::progress::ProgressInfo;
 use iris_core_domain::types::transfer::JobState;
 
@@ -88,19 +88,7 @@ fn retained_replacement_persisted_supersedes_only_after_successful_persist() {
             (old_id.clone(), JobState::Failed),
             (new_id.clone(), JobState::Running),
         ] {
-            state.jobs.push(JobDisplayInfo {
-                id,
-                description: String::new(),
-                state: job_state,
-                progress: ProgressInfo {
-                    bytes_completed: 0,
-                    bytes_total: None,
-                    files_completed: 0,
-                    files_total: Some(1),
-                },
-                speed_samples: std::collections::VecDeque::new(),
-                speed_bps: None,
-            });
+            push_test_job(&mut state, id, job_state, Some(1));
         }
         state.add_notification(
             NotificationSeverity::Error,
@@ -240,19 +228,7 @@ fn retained_replacement_persist_success_clears_backup_and_starts_replacement() {
         (old_id.clone(), JobState::Failed),
         (new_id.clone(), JobState::Running),
     ] {
-        state.jobs.push(JobDisplayInfo {
-            id,
-            description: String::new(),
-            state: job_state,
-            progress: ProgressInfo {
-                bytes_completed: 0,
-                bytes_total: None,
-                files_completed: 0,
-                files_total: Some(1),
-            },
-            speed_samples: std::collections::VecDeque::new(),
-            speed_bps: None,
-        });
+        push_test_job(&mut state, id, job_state, Some(1));
     }
     state.add_notification(
         NotificationSeverity::Error,
@@ -463,19 +439,7 @@ fn retained_replacement_late_failure_does_not_overwrite_newer_operation() {
         (new_id.clone(), JobState::Canceled),
         (other_id.clone(), JobState::Running),
     ] {
-        state.jobs.push(JobDisplayInfo {
-            id,
-            description: String::new(),
-            state: job_state,
-            progress: ProgressInfo {
-                bytes_completed: 0,
-                bytes_total: None,
-                files_completed: 0,
-                files_total: Some(1),
-            },
-            speed_samples: std::collections::VecDeque::new(),
-            speed_bps: None,
-        });
+        push_test_job(&mut state, id, job_state, Some(1));
     }
 
     let _ = handle(
@@ -521,19 +485,7 @@ fn retained_replacement_stale_success_leaves_newer_backup_untouched() {
         (b_old.clone(), JobState::Failed),
         (b_new.clone(), JobState::Running),
     ] {
-        state.jobs.push(JobDisplayInfo {
-            id,
-            description: String::new(),
-            state: job_state,
-            progress: ProgressInfo {
-                bytes_completed: 0,
-                bytes_total: None,
-                files_completed: 0,
-                files_total: Some(1),
-            },
-            speed_samples: std::collections::VecDeque::new(),
-            speed_bps: None,
-        });
+        push_test_job(&mut state, id, job_state, Some(1));
     }
 
     // A delayed success for the superseded retry A arrives after B stashed.
@@ -584,19 +536,7 @@ fn retained_replacement_stale_failure_preserves_newer_backup_until_own_failure()
         (b_old.clone(), JobState::Failed),
         (b_new.clone(), JobState::Running),
     ] {
-        state.jobs.push(JobDisplayInfo {
-            id,
-            description: String::new(),
-            state: job_state,
-            progress: ProgressInfo {
-                bytes_completed: 0,
-                bytes_total: None,
-                files_completed: 0,
-                files_total: Some(1),
-            },
-            speed_samples: std::collections::VecDeque::new(),
-            speed_bps: None,
-        });
+        push_test_job(&mut state, id, job_state, Some(1));
     }
     state.add_notification(
         NotificationSeverity::Error,

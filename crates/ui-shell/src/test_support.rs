@@ -3,6 +3,8 @@
 use iris_core_domain::types::list::ListEntry;
 use iris_core_domain::types::metadata::MetadataLevel;
 use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef, StableId};
+use iris_core_domain::types::progress::ProgressInfo;
+use iris_core_domain::types::transfer::{JobId, JobState};
 
 pub(crate) fn local_object_ref(path: &str) -> ObjectRef {
     ObjectRef {
@@ -15,6 +17,28 @@ pub(crate) fn local_object_ref(path: &str) -> ObjectRef {
         parent_stable_id: None,
         display_path: path.to_string(),
     }
+}
+
+/// A queued display job with no progress yet.
+pub(crate) fn push_test_job(
+    app: &mut crate::state::AppState,
+    id: JobId,
+    job_state: JobState,
+    files_total: Option<u64>,
+) {
+    app.jobs.push(crate::state::JobDisplayInfo {
+        id,
+        description: String::new(),
+        state: job_state,
+        progress: ProgressInfo {
+            bytes_completed: 0,
+            bytes_total: None,
+            files_completed: 0,
+            files_total,
+        },
+        speed_samples: std::collections::VecDeque::new(),
+        speed_bps: None,
+    });
 }
 
 /// An L1 entry for a local file or directory; the name is the last path component.

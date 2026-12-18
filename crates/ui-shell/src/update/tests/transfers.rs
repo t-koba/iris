@@ -1,20 +1,5 @@
 use super::*;
-
-fn push_test_job(app: &mut AppState, id: JobId, job_state: JobState, files_total: Option<u64>) {
-    app.jobs.push(JobDisplayInfo {
-        id,
-        description: String::new(),
-        state: job_state,
-        progress: ProgressInfo {
-            bytes_completed: 0,
-            bytes_total: None,
-            files_completed: 0,
-            files_total,
-        },
-        speed_samples: std::collections::VecDeque::new(),
-        speed_bps: None,
-    });
-}
+use crate::test_support::push_test_job;
 
 fn item_done() -> Result<crate::messages::PendingItemResult, TransferFailure> {
     Ok(crate::messages::PendingItemResult {
