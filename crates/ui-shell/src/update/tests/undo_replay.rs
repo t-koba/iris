@@ -129,21 +129,29 @@ fn replay_that_fails_before_writing(op: UndoableOp, push_redo: bool) -> (AppStat
 }
 
 fn replay_op() -> UndoableOp {
+    undo_op(UndoOpKind::Move, vec![undo_item("/src/0", "/dst/0")])
+}
+
+fn undo_item(source: &str, destination: &str) -> UndoItem {
+    UndoItem {
+        source_path: PathBuf::from(source),
+        destination_path: PathBuf::from(destination),
+        size: None,
+        mtime: None,
+        trashed_path: None,
+        trash_id: None,
+        normalized_path: None,
+        deletion_instance: None,
+        drive_overwrite: None,
+        drive_transfer_move: None,
+        exact_move: None,
+    }
+}
+
+fn undo_op(kind: UndoOpKind, items: Vec<UndoItem>) -> UndoableOp {
     UndoableOp {
-        kind: UndoOpKind::Move,
-        items: vec![UndoItem {
-            source_path: PathBuf::from("/src/0"),
-            destination_path: PathBuf::from("/dst/0"),
-            size: None,
-            mtime: None,
-            trashed_path: None,
-            trash_id: None,
-            normalized_path: None,
-            deletion_instance: None,
-            drive_overwrite: None,
-            drive_transfer_move: None,
-            exact_move: None,
-        }],
+        kind,
+        items,
         performed_at: std::time::SystemTime::UNIX_EPOCH,
     }
 }
@@ -206,23 +214,13 @@ fn runtime_cancel_of_may_have_written_replay(op: UndoableOp, push_redo: bool) ->
 #[test]
 fn remote_copy_undo_requires_confirmation_without_popping_stack() {
     let mut state = AppState::default();
-    let op = UndoableOp {
-        kind: UndoOpKind::Copy,
-        items: vec![UndoItem {
-            source_path: PathBuf::from("/tmp/source.txt"),
-            destination_path: PathBuf::from("/__iris_remote__/s3:test/copied.txt"),
-            size: None,
-            mtime: None,
-            trashed_path: None,
-            trash_id: None,
-            normalized_path: None,
-            deletion_instance: None,
-            drive_overwrite: None,
-            drive_transfer_move: None,
-            exact_move: None,
-        }],
-        performed_at: std::time::SystemTime::UNIX_EPOCH,
-    };
+    let op = undo_op(
+        UndoOpKind::Copy,
+        vec![undo_item(
+            "/tmp/source.txt",
+            "/__iris_remote__/s3:test/copied.txt",
+        )],
+    );
     state.undo_journal.record(op);
 
     let _ = update(&mut state, Message::Undo);
@@ -238,23 +236,13 @@ fn remote_copy_undo_requires_confirmation_without_popping_stack() {
 fn disabled_remote_copy_undo_warns_without_popping_stack() {
     let mut state = AppState::default();
     state.remote_copy_undo_enabled = false;
-    let op = UndoableOp {
-        kind: UndoOpKind::Copy,
-        items: vec![UndoItem {
-            source_path: PathBuf::from("/tmp/source.txt"),
-            destination_path: PathBuf::from("/__iris_remote__/s3:test/copied.txt"),
-            size: None,
-            mtime: None,
-            trashed_path: None,
-            trash_id: None,
-            normalized_path: None,
-            deletion_instance: None,
-            drive_overwrite: None,
-            drive_transfer_move: None,
-            exact_move: None,
-        }],
-        performed_at: std::time::SystemTime::UNIX_EPOCH,
-    };
+    let op = undo_op(
+        UndoOpKind::Copy,
+        vec![undo_item(
+            "/tmp/source.txt",
+            "/__iris_remote__/s3:test/copied.txt",
+        )],
+    );
     state.undo_journal.record(op);
 
     let _ = update(&mut state, Message::Undo);
@@ -267,23 +255,7 @@ fn disabled_remote_copy_undo_warns_without_popping_stack() {
 #[test]
 fn undo_completed_success_shows_notification() {
     let mut state = AppState::default();
-    let op = UndoableOp {
-        kind: UndoOpKind::Move,
-        items: vec![UndoItem {
-            source_path: PathBuf::from("/tmp/a"),
-            destination_path: PathBuf::from("/tmp/b"),
-            size: None,
-            mtime: None,
-            trashed_path: None,
-            trash_id: None,
-            normalized_path: None,
-            deletion_instance: None,
-            drive_overwrite: None,
-            drive_transfer_move: None,
-            exact_move: None,
-        }],
-        performed_at: std::time::SystemTime::UNIX_EPOCH,
-    };
+    let op = undo_op(UndoOpKind::Move, vec![undo_item("/tmp/a", "/tmp/b")]);
 
     let _ = update(
         &mut state,
@@ -302,23 +274,10 @@ fn undo_completed_success_shows_notification() {
 #[test]
 fn failed_undo_keeps_operation_available_for_retry() {
     let mut state = AppState::default();
-    let op = UndoableOp {
-        kind: UndoOpKind::Copy,
-        items: vec![UndoItem {
-            source_path: PathBuf::from("/tmp/source.txt"),
-            destination_path: PathBuf::from("/tmp/copy.txt"),
-            size: None,
-            mtime: None,
-            trashed_path: None,
-            trash_id: None,
-            normalized_path: None,
-            deletion_instance: None,
-            drive_overwrite: None,
-            drive_transfer_move: None,
-            exact_move: None,
-        }],
-        performed_at: std::time::SystemTime::UNIX_EPOCH,
-    };
+    let op = undo_op(
+        UndoOpKind::Copy,
+        vec![undo_item("/tmp/source.txt", "/tmp/copy.txt")],
+    );
 
     let _ = update(
         &mut state,
@@ -337,23 +296,10 @@ fn failed_undo_keeps_operation_available_for_retry() {
 #[test]
 fn failed_redo_keeps_operation_available_for_retry() {
     let mut state = AppState::default();
-    let op = UndoableOp {
-        kind: UndoOpKind::CreateFolder,
-        items: vec![UndoItem {
-            source_path: PathBuf::from("/tmp/parent"),
-            destination_path: PathBuf::from("/tmp/parent/new"),
-            size: None,
-            mtime: None,
-            trashed_path: None,
-            trash_id: None,
-            normalized_path: None,
-            deletion_instance: None,
-            drive_overwrite: None,
-            drive_transfer_move: None,
-            exact_move: None,
-        }],
-        performed_at: std::time::SystemTime::UNIX_EPOCH,
-    };
+    let op = undo_op(
+        UndoOpKind::CreateFolder,
+        vec![undo_item("/tmp/parent", "/tmp/parent/new")],
+    );
 
     let _ = update(
         &mut state,
@@ -409,23 +355,7 @@ fn applied_but_not_undoable_replay_item_is_dropped_from_both_stacks() {
 fn pending_completion_moves_transfer_ops_to_expected_stack() {
     let mut state = AppState::default();
     let job_id = JobId(99);
-    let op = UndoableOp {
-        kind: UndoOpKind::Move,
-        items: vec![UndoItem {
-            source_path: PathBuf::from("/tmp/a"),
-            destination_path: PathBuf::from("/tmp/b"),
-            size: None,
-            mtime: None,
-            trashed_path: None,
-            trash_id: None,
-            normalized_path: None,
-            deletion_instance: None,
-            drive_overwrite: None,
-            drive_transfer_move: None,
-            exact_move: None,
-        }],
-        performed_at: std::time::SystemTime::UNIX_EPOCH,
-    };
+    let op = undo_op(UndoOpKind::Move, vec![undo_item("/tmp/a", "/tmp/b")]);
     let mut pending = PendingFileOperation::new(
         job_id,
         Vec::new(),
@@ -447,9 +377,9 @@ fn undo_replay_records_installed_path_in_redo() {
     let requested = PathBuf::from("/dst/0");
     let installed = PathBuf::from("/dst/0 (2)");
     let original_source = PathBuf::from("/src/0");
-    let op = UndoableOp {
-        kind: UndoOpKind::Move,
-        items: vec![UndoItem {
+    let op = undo_op(
+        UndoOpKind::Move,
+        vec![UndoItem {
             source_path: requested,
             destination_path: original_source.clone(),
             size: None,
@@ -462,8 +392,7 @@ fn undo_replay_records_installed_path_in_redo() {
             drive_transfer_move: None,
             exact_move: None,
         }],
-        performed_at: std::time::SystemTime::UNIX_EPOCH,
-    };
+    );
 
     let mut state = replay_transfer_with_installed_path(
         PendingUndoAction::PushRedo(op),
@@ -479,9 +408,9 @@ fn undo_replay_records_installed_path_in_redo() {
 fn redo_replay_records_installed_path_in_undo() {
     let requested = PathBuf::from("/dst/0");
     let installed = PathBuf::from("/dst/0 (2)");
-    let op = UndoableOp {
-        kind: UndoOpKind::Move,
-        items: vec![UndoItem {
+    let op = undo_op(
+        UndoOpKind::Move,
+        vec![UndoItem {
             source_path: PathBuf::from("/src/0"),
             destination_path: requested,
             size: None,
@@ -494,8 +423,7 @@ fn redo_replay_records_installed_path_in_undo() {
             drive_transfer_move: None,
             exact_move: None,
         }],
-        performed_at: std::time::SystemTime::UNIX_EPOCH,
-    };
+    );
 
     let mut state = replay_transfer_with_installed_path(
         PendingUndoAction::RecordOp(op),
