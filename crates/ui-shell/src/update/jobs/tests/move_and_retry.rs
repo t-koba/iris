@@ -300,6 +300,7 @@ fn retained_retry_in_session_preserves_pending_and_notifies_unavailable() {
     );
 }
 
+#[cfg(not(windows))]
 #[test]
 fn retained_retry_restored_routes_to_unavailable_on_linux() {
     use crate::state::{JobDisplayInfo, PendingFileItem};
