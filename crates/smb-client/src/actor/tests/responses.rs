@@ -2,6 +2,23 @@ use super::*;
 use crate::crypto::sign_smb2_packet_hmac_sha256;
 use crate::packet::header::{SMB2_FLAGS_ASYNC_COMMAND, SMB2_FLAGS_SERVER_TO_REDIR};
 
+/// Installs `key` as the actor's signing key.
+async fn set_signing_key(actor: &SmbConnectionActor, key: &[u8]) {
+    actor
+        .set_signing_key(SmbSigningKey::hmac_sha256(key))
+        .await
+        .expect("signing key");
+}
+
+/// Receives one request packet on the server side and decodes its header.
+async fn recv_request(
+    transport: &mut DirectTcpTransport<tokio::io::DuplexStream>,
+) -> (Vec<u8>, Smb2Header) {
+    let request = transport.recv_packet().await.expect("request");
+    let header = Smb2Header::decode(&request).expect("header");
+    (request, header)
+}
+
 #[tokio::test]
 async fn actor_dispatches_out_of_order_responses_by_message_id() {
     let (client, server) = duplex(4096);
@@ -195,8 +212,7 @@ async fn actor_rejects_response_for_another_command() {
     let actor = SmbConnectionActor::spawn(client);
     let server_task = tokio::spawn(async move {
         let mut transport = DirectTcpTransport::new(server);
-        let request = transport.recv_packet().await.expect("request");
-        let header = Smb2Header::decode(&request).expect("header");
+        let (_, header) = recv_request(&mut transport).await;
         transport
             .send_packet(&response_packet(
                 Smb2Header::new(Smb2Command::Cancel, header.message_id),
@@ -259,8 +275,7 @@ async fn actor_accepts_unsigned_pending_interim_then_signed_async_final() {
     let actor = SmbConnectionActor::spawn(client);
     let server_task = tokio::spawn(async move {
         let mut transport = DirectTcpTransport::new(server);
-        let request = transport.recv_packet().await.expect("request");
-        let header = Smb2Header::decode(&request).expect("header");
+        let (_, header) = recv_request(&mut transport).await;
         assert_eq!(header.command, Smb2Command::Write);
         // Signing is enabled on the request; the STATUS_PENDING response
         // below intentionally omits SMB2_FLAGS_SIGNED.
@@ -286,10 +301,7 @@ async fn actor_accepts_unsigned_pending_interim_then_signed_async_final() {
         sign_smb2_packet_hmac_sha256(&server_key, &mut packet).expect("sign final");
         transport.send_packet(&packet).await.expect("final");
     });
-    actor
-        .set_signing_key(SmbSigningKey::hmac_sha256(key))
-        .await
-        .expect("signing key");
+    set_signing_key(&actor, &key).await;
     let before = actor.state().await.expect("state").available_credits;
     let response = tokio::time::timeout(
         Duration::from_secs(2),
@@ -319,8 +331,7 @@ async fn actor_extends_request_deadline_on_validated_interim() {
     let actor = SmbConnectionActor::spawn_with_timeout(client, Duration::from_millis(800));
     let server_task = tokio::spawn(async move {
         let mut transport = DirectTcpTransport::new(server);
-        let request = transport.recv_packet().await.expect("request");
-        let header = Smb2Header::decode(&request).expect("header");
+        let (_, header) = recv_request(&mut transport).await;
         let message_id = header.message_id;
         tokio::time::sleep(Duration::from_millis(400)).await;
         let mut interim = Smb2Header::new(header.command, message_id);
@@ -360,8 +371,7 @@ async fn actor_extended_request_still_times_out_without_final() {
     let actor = SmbConnectionActor::spawn_with_timeout(client, Duration::from_millis(300));
     let server_task = tokio::spawn(async move {
         let mut transport = DirectTcpTransport::new(server);
-        let request = transport.recv_packet().await.expect("request");
-        let header = Smb2Header::decode(&request).expect("header");
+        let (_, header) = recv_request(&mut transport).await;
         let mut interim = Smb2Header::new(header.command, header.message_id);
         interim.status_or_channel_sequence = SmbNtStatus::PENDING.0;
         interim.flags |= SMB2_FLAGS_ASYNC_COMMAND | SMB2_FLAGS_SERVER_TO_REDIR;
@@ -463,8 +473,7 @@ async fn actor_rejects_async_final_with_id_mismatch() {
     let actor = SmbConnectionActor::spawn(client);
     let server_task = tokio::spawn(async move {
         let mut transport = DirectTcpTransport::new(server);
-        let request = transport.recv_packet().await.expect("request");
-        let header = Smb2Header::decode(&request).expect("header");
+        let (_, header) = recv_request(&mut transport).await;
         transport
             .send_packet(&unsigned_pending_interim(header.message_id, INTERIM_ID, 1))
             .await
@@ -481,10 +490,7 @@ async fn actor_rejects_async_final_with_id_mismatch() {
             .await
             .expect("final");
     });
-    actor
-        .set_signing_key(SmbSigningKey::hmac_sha256(key))
-        .await
-        .expect("signing key");
+    set_signing_key(&actor, &key).await;
     let error = actor
         .request(Smb2Command::Write, b"payload".to_vec())
         .await
@@ -511,8 +517,7 @@ async fn actor_rejects_async_final_without_async_flag() {
     let actor = SmbConnectionActor::spawn(client);
     let server_task = tokio::spawn(async move {
         let mut transport = DirectTcpTransport::new(server);
-        let request = transport.recv_packet().await.expect("request");
-        let header = Smb2Header::decode(&request).expect("header");
+        let (_, header) = recv_request(&mut transport).await;
         transport
             .send_packet(&unsigned_pending_interim(header.message_id, ASYNC_ID, 1))
             .await
@@ -525,10 +530,7 @@ async fn actor_rejects_async_final_without_async_flag() {
         sign_smb2_packet_hmac_sha256(&server_key, &mut packet).expect("sign");
         transport.send_packet(&packet).await.expect("final");
     });
-    actor
-        .set_signing_key(SmbSigningKey::hmac_sha256(key))
-        .await
-        .expect("signing key");
+    set_signing_key(&actor, &key).await;
     let error = actor
         .request(Smb2Command::Write, b"payload".to_vec())
         .await
@@ -592,10 +594,7 @@ async fn actor_accepts_interim_segment_inside_compounded_response() {
         sign_smb2_packet_hmac_sha256(&server_key, &mut packet).expect("sign async final");
         transport.send_packet(&packet).await.expect("async final");
     });
-    actor
-        .set_signing_key(SmbSigningKey::hmac_sha256(key))
-        .await
-        .expect("signing key");
+    set_signing_key(&actor, &key).await;
     let before = actor.state().await.expect("state").available_credits;
     let responses = tokio::time::timeout(
         Duration::from_secs(2),
@@ -672,10 +671,7 @@ async fn actor_accepts_standalone_interim_for_compound_member() {
             .await
             .expect("async final");
     });
-    actor
-        .set_signing_key(SmbSigningKey::hmac_sha256(key))
-        .await
-        .expect("signing key");
+    set_signing_key(&actor, &key).await;
     let before = actor.state().await.expect("state").available_credits;
     let responses = tokio::time::timeout(
         Duration::from_secs(2),
@@ -742,10 +738,7 @@ async fn actor_rejects_compound_async_final_with_id_mismatch_and_retires_generat
             .await
             .expect("mismatched final");
     });
-    actor
-        .set_signing_key(SmbSigningKey::hmac_sha256(key))
-        .await
-        .expect("signing key");
+    set_signing_key(&actor, &key).await;
     let before = actor.state().await.expect("state").available_credits;
     let error = tokio::time::timeout(
         Duration::from_secs(2),
@@ -835,10 +828,7 @@ async fn actor_rejects_compound_interim_with_zero_async_id_and_retires_generatio
             .await
             .expect("compounded bad interim");
     });
-    actor
-        .set_signing_key(SmbSigningKey::hmac_sha256(key))
-        .await
-        .expect("signing key");
+    set_signing_key(&actor, &key).await;
     let _before = actor.state().await.expect("state").available_credits;
     let error = tokio::time::timeout(
         Duration::from_secs(2),
@@ -908,10 +898,7 @@ async fn actor_rejects_unsigned_compound_async_final_and_retires_generation() {
             .await
             .expect("unsigned final");
     });
-    actor
-        .set_signing_key(SmbSigningKey::hmac_sha256(key))
-        .await
-        .expect("signing key");
+    set_signing_key(&actor, &key).await;
     let _before = actor.state().await.expect("state").available_credits;
     let error = tokio::time::timeout(
         Duration::from_secs(2),
@@ -981,8 +968,7 @@ async fn actor_rejects_async_final_without_server_to_redir() {
     let actor = SmbConnectionActor::spawn(client);
     let server_task = tokio::spawn(async move {
         let mut transport = DirectTcpTransport::new(server);
-        let request = transport.recv_packet().await.expect("request");
-        let header = Smb2Header::decode(&request).expect("header");
+        let (_, header) = recv_request(&mut transport).await;
         transport
             .send_packet(&unsigned_pending_interim(header.message_id, ASYNC_ID, 1))
             .await
@@ -996,10 +982,7 @@ async fn actor_rejects_async_final_without_server_to_redir() {
         sign_smb2_packet_hmac_sha256(&server_key, &mut packet).expect("sign");
         transport.send_packet(&packet).await.expect("final");
     });
-    actor
-        .set_signing_key(SmbSigningKey::hmac_sha256(key))
-        .await
-        .expect("signing key");
+    set_signing_key(&actor, &key).await;
     let error = actor
         .request(Smb2Command::Write, b"payload".to_vec())
         .await
@@ -1055,8 +1038,7 @@ async fn actor_accepts_interim_with_nonzero_reserved() {
     let actor = SmbConnectionActor::spawn(client);
     let server_task = tokio::spawn(async move {
         let mut transport = DirectTcpTransport::new(server);
-        let request = transport.recv_packet().await.expect("request");
-        let header = Smb2Header::decode(&request).expect("header");
+        let (_, header) = recv_request(&mut transport).await;
         let mut interim = Smb2Header::new(Smb2Command::Write, header.message_id);
         interim.status_or_channel_sequence = SmbNtStatus::PENDING.0;
         interim.flags |= SMB2_FLAGS_ASYNC_COMMAND | SMB2_FLAGS_SERVER_TO_REDIR;
@@ -1075,10 +1057,7 @@ async fn actor_accepts_interim_with_nonzero_reserved() {
         sign_smb2_packet_hmac_sha256(&server_key, &mut packet).expect("sign final");
         transport.send_packet(&packet).await.expect("final");
     });
-    actor
-        .set_signing_key(SmbSigningKey::hmac_sha256(key))
-        .await
-        .expect("signing key");
+    set_signing_key(&actor, &key).await;
     let response = tokio::time::timeout(
         Duration::from_secs(2),
         actor.request(Smb2Command::Write, b"payload".to_vec()),
