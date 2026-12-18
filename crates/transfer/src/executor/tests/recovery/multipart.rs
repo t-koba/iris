@@ -1,5 +1,14 @@
 use super::*;
 
+fn multipart_setup() -> (ObjectRef, ObjectRef, tempfile::TempDir, Arc<JobStore>) {
+    let src = make_ref("s3:source", "source.bin");
+    let dst = make_ref("s3-multipart:destination", "destination.bin");
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("jobs.sqlite3");
+    let store = Arc::new(JobStore::open(&path).unwrap());
+    (src, dst, dir, store)
+}
+
 fn save_running_job(store: &JobStore, job_id: JobId, description: &str) {
     store
         .save_job(&PersistedJob {
@@ -50,11 +59,7 @@ async fn multipart_completion_recovery_never_confuses_conflict_cleanup_with_succ
                 .multipart_interrupt_after_abort
                 .store(1, Ordering::Relaxed);
         }
-        let src = make_ref("s3:source", "source.bin");
-        let dst = make_ref("s3-multipart:destination", "destination.bin");
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("jobs.sqlite3");
-        let store = Arc::new(JobStore::open(&path).unwrap());
+        let (src, dst, _dir, store) = multipart_setup();
         let job_id = JobId(44);
         save_running_job(&store, job_id.clone(), "conditional completion recovery");
         let (tx, _rx) = watch::channel(ProgressInfo::single_file(0, Some(total_len), false));
@@ -112,7 +117,7 @@ async fn multipart_completion_recovery_never_confuses_conflict_cleanup_with_succ
             dst_backend.multipart_uploads.lock().unwrap().is_empty() || scenario == "abort failure"
         );
         drop(store);
-        let store = Arc::new(JobStore::open(&path).unwrap());
+        let store = Arc::new(JobStore::open(&_dir.path().join("jobs.sqlite3")).unwrap());
         let record = store.load_multipart_upload(&job_id, 0).unwrap();
         if matches!(scenario, "abort" | "abort retries") {
             assert!(record.is_none());
@@ -516,11 +521,7 @@ async fn multipart_move_never_deletes_source_without_byte_identical_recovery() {
         src_backend.put("source.bin", &vec![1; total_len as usize]);
         dst_backend.put("destination.bin", &vec![2; total_len as usize]);
         dst_backend.fail_next_completes(1);
-        let src = make_ref("s3:source", "source.bin");
-        let dst = make_ref("s3-multipart:destination", "destination.bin");
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("jobs.sqlite3");
-        let store = Arc::new(JobStore::open(&path).unwrap());
+        let (src, dst, _dir, store) = multipart_setup();
         let job_id = JobId(93);
         save_running_job(&store, job_id.clone(), "move competitor");
         let (tx, _rx) = watch::channel(ProgressInfo::single_file(0, Some(total_len), false));
@@ -571,11 +572,7 @@ async fn multipart_move_never_deletes_source_without_byte_identical_recovery() {
         src_backend.put("source.bin", &vec![1; total_len as usize]);
         dst_backend.put("destination.bin", &vec![1; total_len as usize]);
         dst_backend.fail_next_completes(1);
-        let src = make_ref("s3:source", "source.bin");
-        let dst = make_ref("s3-multipart:destination", "destination.bin");
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("jobs.sqlite3");
-        let store = Arc::new(JobStore::open(&path).unwrap());
+        let (src, dst, _dir, store) = multipart_setup();
         let job_id = JobId(94);
         save_running_job(&store, job_id.clone(), "move exact");
         let (tx, _rx) = watch::channel(ProgressInfo::single_file(0, Some(total_len), false));
@@ -626,11 +623,7 @@ async fn multipart_move_never_deletes_source_without_byte_identical_recovery() {
         dst_backend.put("destination.bin", &vec![1; total_len as usize]);
         dst_backend.fail_next_completes(1);
         dst_backend.fail_next_aborts(1);
-        let src = make_ref("s3:source", "source.bin");
-        let dst = make_ref("s3-multipart:destination", "destination.bin");
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("jobs.sqlite3");
-        let store = Arc::new(JobStore::open(&path).unwrap());
+        let (src, dst, _dir, store) = multipart_setup();
         let job_id = JobId(95);
         save_running_job(&store, job_id.clone(), "move cleanup failure");
         let (tx, _rx) = watch::channel(ProgressInfo::single_file(0, Some(total_len), false));
