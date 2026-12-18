@@ -399,6 +399,19 @@ mod tests {
     }
 
     use super::*;
+
+    fn session_setup(security: Option<NtlmV2SecurityConfig>) -> NtlmV2SessionSetup {
+        NtlmV2SessionSetup {
+            user: "User".into(),
+            domain: "Domain".into(),
+            password: "Password".into(),
+            workstation: "WORKSTATION".into(),
+            timestamp: 0x0123_4567_89ab_cdef,
+            client_challenge: hex_array_8("ffffff0011223344"),
+            target_name: "cifs/server".into(),
+            security,
+        }
+    }
     use crate::auth::ntlmssp::default_negotiate_flags;
     use crate::auth::spnego::{encode_neg_token_resp, SpnegoNegState};
     use crate::crypto::derive_smb2_signing_key;
@@ -575,20 +588,11 @@ mod tests {
         });
 
         let connection = SmbConnectionActor::spawn(client);
-        let setup = NtlmV2SessionSetup {
-            user: "User".into(),
-            domain: "Domain".into(),
-            password: "Password".into(),
-            workstation: "WORKSTATION".into(),
-            timestamp: 0x0123_4567_89ab_cdef,
-            client_challenge: hex_array_8("ffffff0011223344"),
-            target_name: "cifs/server".into(),
-            security: Some(NtlmV2SecurityConfig {
-                dialect: Smb2Dialect::Smb210,
-                encrypt: false,
-                cipher: Smb2EncryptionCipher::Aes128Gcm,
-            }),
-        };
+        let setup = session_setup(Some(NtlmV2SecurityConfig {
+            dialect: Smb2Dialect::Smb210,
+            encrypt: false,
+            cipher: Smb2EncryptionCipher::Aes128Gcm,
+        }));
         let session = authenticate_ntlm_v2(&connection, &setup)
             .await
             .expect("authenticate");
@@ -674,20 +678,11 @@ mod tests {
         });
 
         let connection = SmbConnectionActor::spawn(client);
-        let setup = NtlmV2SessionSetup {
-            user: "User".into(),
-            domain: "Domain".into(),
-            password: "Password".into(),
-            workstation: "WORKSTATION".into(),
-            timestamp: 0x0123_4567_89ab_cdef,
-            client_challenge: hex_array_8("ffffff0011223344"),
-            target_name: "cifs/server".into(),
-            security: Some(NtlmV2SecurityConfig {
-                dialect: Smb2Dialect::Smb210,
-                encrypt: false,
-                cipher: Smb2EncryptionCipher::Aes128Gcm,
-            }),
-        };
+        let setup = session_setup(Some(NtlmV2SecurityConfig {
+            dialect: Smb2Dialect::Smb210,
+            encrypt: false,
+            cipher: Smb2EncryptionCipher::Aes128Gcm,
+        }));
         let error = authenticate_ntlm_v2(&connection, &setup)
             .await
             .expect_err("tampered server MIC must fail");
@@ -759,16 +754,7 @@ mod tests {
         });
 
         let connection = SmbConnectionActor::spawn(client);
-        let setup = NtlmV2SessionSetup {
-            user: "User".into(),
-            domain: "Domain".into(),
-            password: "Password".into(),
-            workstation: "WORKSTATION".into(),
-            timestamp: 0x0123_4567_89ab_cdef,
-            client_challenge: hex_array_8("ffffff0011223344"),
-            target_name: "cifs/server".into(),
-            security: None,
-        };
+        let setup = session_setup(None);
         let error = authenticate_ntlm_v2(&connection, &setup)
             .await
             .expect_err("second MIC request must fail");
@@ -957,20 +943,11 @@ mod tests {
             exported_key
         });
 
-        let setup = NtlmV2SessionSetup {
-            user: "User".into(),
-            domain: "Domain".into(),
-            password: "Password".into(),
-            workstation: "WORKSTATION".into(),
-            timestamp: 0x0123_4567_89ab_cdef,
-            client_challenge: hex_array_8("ffffff0011223344"),
-            target_name: "cifs/server".into(),
-            security: Some(NtlmV2SecurityConfig {
-                dialect: Smb2Dialect::Smb311,
-                encrypt: true,
-                cipher: Smb2EncryptionCipher::Aes128Gcm,
-            }),
-        };
+        let setup = session_setup(Some(NtlmV2SecurityConfig {
+            dialect: Smb2Dialect::Smb311,
+            encrypt: true,
+            cipher: Smb2EncryptionCipher::Aes128Gcm,
+        }));
         let session = authenticate_ntlm_v2(&actor, &setup)
             .await
             .expect("authenticate");
@@ -1023,16 +1000,7 @@ mod tests {
         });
 
         let connection = SmbConnectionActor::spawn(client);
-        let setup = NtlmV2SessionSetup {
-            user: "User".into(),
-            domain: "Domain".into(),
-            password: "Password".into(),
-            workstation: "WORKSTATION".into(),
-            timestamp: 0x0123_4567_89ab_cdef,
-            client_challenge: hex_array_8("ffffff0011223344"),
-            target_name: "cifs/server".into(),
-            security: None,
-        };
+        let setup = session_setup(None);
         let error = authenticate_ntlm_v2(&connection, &setup)
             .await
             .expect_err("missing challenge");
