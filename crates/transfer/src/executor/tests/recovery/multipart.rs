@@ -1,5 +1,19 @@
 use super::*;
 
+fn save_running_job(store: &JobStore, job_id: JobId, description: &str) {
+    store
+        .save_job(&PersistedJob {
+            id: job_id,
+            state: JobState::Running,
+            created_at: "2026-07-10T00:00:00Z".into(),
+            updated_at: "2026-07-10T00:00:00Z".into(),
+            description: description.into(),
+            retained_move: false,
+            tasks: Vec::new(),
+        })
+        .unwrap();
+}
+
 #[tokio::test]
 async fn multipart_completion_recovery_never_confuses_conflict_cleanup_with_success() {
     // Cover conflict cleanup after success, retry, cancellation and crash,
@@ -42,17 +56,7 @@ async fn multipart_completion_recovery_never_confuses_conflict_cleanup_with_succ
         let path = dir.path().join("jobs.sqlite3");
         let store = Arc::new(JobStore::open(&path).unwrap());
         let job_id = JobId(44);
-        store
-            .save_job(&PersistedJob {
-                id: job_id.clone(),
-                state: JobState::Running,
-                created_at: "2026-07-10T00:00:00Z".into(),
-                updated_at: "2026-07-10T00:00:00Z".into(),
-                description: "conditional completion recovery".into(),
-                retained_move: false,
-                tasks: Vec::new(),
-            })
-            .unwrap();
+        save_running_job(&store, job_id.clone(), "conditional completion recovery");
         let (tx, _rx) = watch::channel(ProgressInfo::single_file(0, Some(total_len), false));
         let control = TransferControl::new();
         {
@@ -193,17 +197,7 @@ async fn multipart_recovery_abort_retry_preserves_untagged_source() {
     let path = directory.path().join("jobs.sqlite3");
     let store = Arc::new(JobStore::open(&path).unwrap());
     let job_id = JobId(96);
-    store
-        .save_job(&PersistedJob {
-            id: job_id.clone(),
-            state: JobState::Running,
-            created_at: "2026-07-10T00:00:00Z".into(),
-            updated_at: "2026-07-10T00:00:00Z".into(),
-            description: "multipart recovery abort retry".into(),
-            retained_move: false,
-            tasks: Vec::new(),
-        })
-        .unwrap();
+    save_running_job(&store, job_id.clone(), "multipart recovery abort retry");
     let (progress_tx, _progress_rx) =
         watch::channel(ProgressInfo::single_file(0, Some(total_len), false));
     let context = ResumableTransferContext {
@@ -271,17 +265,7 @@ async fn multipart_list_error_verifies_content_before_recovery() {
         let path = dir.path().join("jobs.sqlite3");
         let store = Arc::new(JobStore::open(&path).unwrap());
         let job_id = JobId(91);
-        store
-            .save_job(&PersistedJob {
-                id: job_id.clone(),
-                state: JobState::Running,
-                created_at: "2026-07-10T00:00:00Z".into(),
-                updated_at: "2026-07-10T00:00:00Z".into(),
-                description: "list recovery".into(),
-                retained_move: false,
-                tasks: Vec::new(),
-            })
-            .unwrap();
+        save_running_job(&store, job_id.clone(), "list recovery");
         // A valid record whose remote upload is gone forces the
         // ListParts-error recovery path on the next resume.
         store
@@ -427,17 +411,11 @@ async fn cancel_during_multipart_recovery_probes_keeps_the_journal() {
             "completion verification" => 95,
             _ => 96,
         });
-        store
-            .save_job(&PersistedJob {
-                id: job_id.clone(),
-                state: JobState::Running,
-                created_at: "2026-07-10T00:00:00Z".into(),
-                updated_at: "2026-07-10T00:00:00Z".into(),
-                description: "cancellable multipart recovery probe".into(),
-                retained_move: false,
-                tasks: Vec::new(),
-            })
-            .unwrap();
+        save_running_job(
+            &store,
+            job_id.clone(),
+            "cancellable multipart recovery probe",
+        );
         let destination_ref = make_ref("s3-multipart:destination", "destination.bin");
         let session = if scenario == "missing-session verification" {
             MultipartUploadSession {
@@ -544,17 +522,7 @@ async fn multipart_move_never_deletes_source_without_byte_identical_recovery() {
         let path = dir.path().join("jobs.sqlite3");
         let store = Arc::new(JobStore::open(&path).unwrap());
         let job_id = JobId(93);
-        store
-            .save_job(&PersistedJob {
-                id: job_id.clone(),
-                state: JobState::Running,
-                created_at: "2026-07-10T00:00:00Z".into(),
-                updated_at: "2026-07-10T00:00:00Z".into(),
-                description: "move competitor".into(),
-                retained_move: false,
-                tasks: Vec::new(),
-            })
-            .unwrap();
+        save_running_job(&store, job_id.clone(), "move competitor");
         let (tx, _rx) = watch::channel(ProgressInfo::single_file(0, Some(total_len), false));
         let context = ResumableTransferContext {
             job_store: Arc::clone(&store),
@@ -609,17 +577,7 @@ async fn multipart_move_never_deletes_source_without_byte_identical_recovery() {
         let path = dir.path().join("jobs.sqlite3");
         let store = Arc::new(JobStore::open(&path).unwrap());
         let job_id = JobId(94);
-        store
-            .save_job(&PersistedJob {
-                id: job_id.clone(),
-                state: JobState::Running,
-                created_at: "2026-07-10T00:00:00Z".into(),
-                updated_at: "2026-07-10T00:00:00Z".into(),
-                description: "move exact".into(),
-                retained_move: false,
-                tasks: Vec::new(),
-            })
-            .unwrap();
+        save_running_job(&store, job_id.clone(), "move exact");
         let (tx, _rx) = watch::channel(ProgressInfo::single_file(0, Some(total_len), false));
         let context = ResumableTransferContext {
             job_store: Arc::clone(&store),
@@ -674,17 +632,7 @@ async fn multipart_move_never_deletes_source_without_byte_identical_recovery() {
         let path = dir.path().join("jobs.sqlite3");
         let store = Arc::new(JobStore::open(&path).unwrap());
         let job_id = JobId(95);
-        store
-            .save_job(&PersistedJob {
-                id: job_id.clone(),
-                state: JobState::Running,
-                created_at: "2026-07-10T00:00:00Z".into(),
-                updated_at: "2026-07-10T00:00:00Z".into(),
-                description: "move cleanup failure".into(),
-                retained_move: false,
-                tasks: Vec::new(),
-            })
-            .unwrap();
+        save_running_job(&store, job_id.clone(), "move cleanup failure");
         let (tx, _rx) = watch::channel(ProgressInfo::single_file(0, Some(total_len), false));
         let context = ResumableTransferContext {
             job_store: Arc::clone(&store),
@@ -744,17 +692,7 @@ impl StaleMultipartFixture {
         let directory = tempdir().unwrap();
         let database = directory.path().join("jobs.sqlite3");
         let store = Arc::new(JobStore::open(&database).unwrap());
-        store
-            .save_job(&PersistedJob {
-                id: job_id.clone(),
-                state: JobState::Running,
-                created_at: "2026-07-10T00:00:00Z".into(),
-                updated_at: "2026-07-10T00:00:00Z".into(),
-                description: "stale multipart retirement".into(),
-                retained_move: false,
-                tasks: Vec::new(),
-            })
-            .unwrap();
+        save_running_job(&store, job_id.clone(), "stale multipart retirement");
         store
             .save_multipart_upload(&PersistedMultipartUpload {
                 job_id: job_id.clone(),
