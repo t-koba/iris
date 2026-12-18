@@ -70,7 +70,6 @@ use std::sync::{Arc, Mutex};
 /// the chain and the ancestors are behind interior mutability so `release_all`
 /// can close everything immediately while the `Arc` (and its `ObjectRef`)
 /// stays alive. Ancestors are never retained for the adapter lifetime.
-#[allow(dead_code)]
 pub struct LocalMoveSourcePin {
     pub key: ObjectKey,
     pub stable_id: StableId,
@@ -80,8 +79,8 @@ pub struct LocalMoveSourcePin {
     read_cursor_lock: Arc<Mutex<()>>,
 }
 
-#[allow(dead_code)]
 impl LocalMoveSourcePin {
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn new(
         key: ObjectKey,
         stable_id: StableId,
