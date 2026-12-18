@@ -59,21 +59,9 @@ fn completed_upload_with_version(version: &str) -> MockResponse {
     Ok(completed)
 }
 
-#[tokio::test]
-async fn pinned_copy_captures_destination_version_and_proves_full_object_sha256() {
-    let checksum = full_object_checksum_xml(ABC_SHA256_B64);
-    let (mut adapter, http) = adapter(vec![
-        sized_head(Some(FAST_SRC_VERSION), 3),
-        response(404, ""),
-        sized_head(Some(FAST_SRC_VERSION), 3),
-        pinned_copy_result(FAST_SRC_VERSION, FAST_DST_VERSION),
-        // Fallback streaming stat on the destination pin stays versioned.
-        sized_head(Some(FAST_DST_VERSION), 3),
-        attributes_response(FAST_SRC_VERSION, &checksum, 3),
-        attributes_response(FAST_DST_VERSION, &checksum, 3),
-    ]);
-    adapter.config.endpoint_url = None;
-
+/// Pins the source and performs the pinned copy to `target.txt`, expecting
+/// `expected` from the adapter.
+async fn pinned_copy_expecting(adapter: &S3Adapter, expected: &str) -> (ObjectRef, ObjectRef) {
     let src = adapter
         .pin_move_source(&object("source.txt"))
         .await
@@ -89,7 +77,30 @@ async fn pinned_copy_captures_destination_version_and_proves_full_object_sha256(
         )
         .await
         .unwrap()
-        .expect("pinned copy is handled");
+        .expect(expected);
+    (src, dst)
+}
+
+async fn pinned_copy(adapter: &S3Adapter) -> (ObjectRef, ObjectRef) {
+    pinned_copy_expecting(adapter, "pinned copy is handled").await
+}
+
+#[tokio::test]
+async fn pinned_copy_captures_destination_version_and_proves_full_object_sha256() {
+    let checksum = full_object_checksum_xml(ABC_SHA256_B64);
+    let (mut adapter, http) = adapter(vec![
+        sized_head(Some(FAST_SRC_VERSION), 3),
+        response(404, ""),
+        sized_head(Some(FAST_SRC_VERSION), 3),
+        pinned_copy_result(FAST_SRC_VERSION, FAST_DST_VERSION),
+        // Fallback streaming stat on the destination pin stays versioned.
+        sized_head(Some(FAST_DST_VERSION), 3),
+        attributes_response(FAST_SRC_VERSION, &checksum, 3),
+        attributes_response(FAST_DST_VERSION, &checksum, 3),
+    ]);
+    adapter.config.endpoint_url = None;
+
+    let (src, dst) = pinned_copy(&adapter).await;
     // The returned destination carries the exact committed version.
     adapter.stat(&dst).await.unwrap();
 
@@ -177,22 +188,7 @@ async fn pinned_checksum_composite_or_missing_on_both_sides_falls_back_to_stream
             attributes_response(FAST_DST_VERSION, &dst_checksum, 3),
         ]);
         adapter.config.endpoint_url = None;
-        let src = adapter
-            .pin_move_source(&object("source.txt"))
-            .await
-            .unwrap();
-        let dst = adapter
-            .copy_pinned_move(
-                &src,
-                &object("target.txt"),
-                CopyOptions {
-                    on_conflict: ConflictResolution::Fail,
-                },
-                None,
-            )
-            .await
-            .unwrap()
-            .expect("pinned copy is handled");
+        let (src, dst) = pinned_copy(&adapter).await;
         let proof = adapter
             .pinned_move_checksum_evidence(&src, &dst)
             .await
@@ -269,22 +265,7 @@ async fn pinned_checksum_one_sided_evidence_for_source_only_and_destination_only
             attributes_response(FAST_DST_VERSION, &dst_checksum, 3),
         ]);
         adapter.config.endpoint_url = None;
-        let src = adapter
-            .pin_move_source(&object("source.txt"))
-            .await
-            .unwrap();
-        let dst = adapter
-            .copy_pinned_move(
-                &src,
-                &object("target.txt"),
-                CopyOptions {
-                    on_conflict: ConflictResolution::Fail,
-                },
-                None,
-            )
-            .await
-            .unwrap()
-            .expect("pinned copy is handled");
+        let (src, dst) = pinned_copy(&adapter).await;
         let proof = adapter
             .pinned_move_checksum_evidence(&src, &dst)
             .await
@@ -330,22 +311,7 @@ async fn pinned_checksum_attribute_request_failure_returns_no_evidence() {
         attributes_response(FAST_DST_VERSION, &valid, 3),
     ]);
     adapter1.config.endpoint_url = None;
-    let src = adapter1
-        .pin_move_source(&object("source.txt"))
-        .await
-        .unwrap();
-    let dst = adapter1
-        .copy_pinned_move(
-            &src,
-            &object("target.txt"),
-            CopyOptions {
-                on_conflict: ConflictResolution::Fail,
-            },
-            None,
-        )
-        .await
-        .unwrap()
-        .expect("pinned copy is handled");
+    let (src, dst) = pinned_copy(&adapter1).await;
     assert_eq!(
         adapter1
             .pinned_move_checksum_evidence(&src, &dst)
@@ -367,22 +333,7 @@ async fn pinned_checksum_attribute_request_failure_returns_no_evidence() {
         transport_failure(),
     ]);
     adapter2.config.endpoint_url = None;
-    let src = adapter2
-        .pin_move_source(&object("source.txt"))
-        .await
-        .unwrap();
-    let dst = adapter2
-        .copy_pinned_move(
-            &src,
-            &object("target.txt"),
-            CopyOptions {
-                on_conflict: ConflictResolution::Fail,
-            },
-            None,
-        )
-        .await
-        .unwrap()
-        .expect("pinned copy is handled");
+    let (src, dst) = pinned_copy(&adapter2).await;
     assert_eq!(
         adapter2
             .pinned_move_checksum_evidence(&src, &dst)
@@ -421,22 +372,7 @@ async fn pinned_checksum_delete_marker_fails_closed_for_one_sided_evidence() {
             Ok(dst_attr),
         ]);
         adapter.config.endpoint_url = None;
-        let src = adapter
-            .pin_move_source(&object("source.txt"))
-            .await
-            .unwrap();
-        let dst = adapter
-            .copy_pinned_move(
-                &src,
-                &object("target.txt"),
-                CopyOptions {
-                    on_conflict: ConflictResolution::Fail,
-                },
-                None,
-            )
-            .await
-            .unwrap()
-            .expect("pinned copy is handled");
+        let (src, dst) = pinned_copy(&adapter).await;
         assert!(
             adapter
                 .pinned_move_checksum_evidence(&src, &dst)
@@ -468,22 +404,7 @@ async fn pinned_checksum_mismatch_or_version_mismatch_fails_closed() {
         ),
     ]);
     adapter1.config.endpoint_url = None;
-    let src = adapter1
-        .pin_move_source(&object("source.txt"))
-        .await
-        .unwrap();
-    let dst = adapter1
-        .copy_pinned_move(
-            &src,
-            &object("target.txt"),
-            CopyOptions {
-                on_conflict: ConflictResolution::Fail,
-            },
-            None,
-        )
-        .await
-        .unwrap()
-        .expect("pinned copy is handled");
+    let (src, dst) = pinned_copy(&adapter1).await;
     assert!(
         adapter1
             .pinned_move_checksum_evidence(&src, &dst)
@@ -504,22 +425,7 @@ async fn pinned_checksum_mismatch_or_version_mismatch_fails_closed() {
         attributes_response(FAST_DST_VERSION, &checksum, 4),
     ]);
     adapter2.config.endpoint_url = None;
-    let src = adapter2
-        .pin_move_source(&object("source.txt"))
-        .await
-        .unwrap();
-    let dst = adapter2
-        .copy_pinned_move(
-            &src,
-            &object("target.txt"),
-            CopyOptions {
-                on_conflict: ConflictResolution::Fail,
-            },
-            None,
-        )
-        .await
-        .unwrap()
-        .expect("pinned copy is handled");
+    let (src, dst) = pinned_copy(&adapter2).await;
     assert!(
         adapter2
             .pinned_move_checksum_evidence(&src, &dst)
@@ -539,22 +445,7 @@ async fn pinned_checksum_mismatch_or_version_mismatch_fails_closed() {
         attributes_response("other-version", &checksum, 3),
     ]);
     adapter3.config.endpoint_url = None;
-    let src = adapter3
-        .pin_move_source(&object("source.txt"))
-        .await
-        .unwrap();
-    let dst = adapter3
-        .copy_pinned_move(
-            &src,
-            &object("target.txt"),
-            CopyOptions {
-                on_conflict: ConflictResolution::Fail,
-            },
-            None,
-        )
-        .await
-        .unwrap()
-        .expect("pinned copy is handled");
+    let (src, dst) = pinned_copy(&adapter3).await;
     assert!(
         adapter3
             .pinned_move_checksum_evidence(&src, &dst)
@@ -581,22 +472,8 @@ async fn pinned_copy_without_usable_destination_version_falls_back_without_recop
         attributes_response(FAST_SRC_VERSION, &checksum, 3),
     ]);
     adapter.config.endpoint_url = None;
-    let src = adapter
-        .pin_move_source(&object("source.txt"))
-        .await
-        .unwrap();
-    let dst = adapter
-        .copy_pinned_move(
-            &src,
-            &object("target.txt"),
-            CopyOptions {
-                on_conflict: ConflictResolution::Fail,
-            },
-            None,
-        )
-        .await
-        .unwrap()
-        .expect("copy still handled without a destination version");
+    let (src, dst) =
+        pinned_copy_expecting(&adapter, "copy still handled without a destination version").await;
     // Without a destination pin there is no proof; verification falls back.
     assert_eq!(
         adapter
@@ -686,22 +563,7 @@ async fn pinned_multipart_copy_captures_completion_version_for_streaming_fallbac
     ]);
     adapter.config.endpoint_url = None;
 
-    let src = adapter
-        .pin_move_source(&object("source.txt"))
-        .await
-        .unwrap();
-    let dst = adapter
-        .copy_pinned_move(
-            &src,
-            &object("target.txt"),
-            CopyOptions {
-                on_conflict: ConflictResolution::Fail,
-            },
-            None,
-        )
-        .await
-        .unwrap()
-        .expect("pinned multipart copy is handled");
+    let (src, dst) = pinned_copy_expecting(&adapter, "pinned multipart copy is handled").await;
     // The completion version pins the destination for fallback streaming reads.
     adapter.stat(&dst).await.unwrap();
     // Composite checksums are not proof; verification falls back to streaming.
@@ -758,22 +620,11 @@ async fn pinned_multipart_copy_without_completion_version_stays_unpinned() {
     ]);
     adapter.config.endpoint_url = None;
 
-    let src = adapter
-        .pin_move_source(&object("source.txt"))
-        .await
-        .unwrap();
-    let dst = adapter
-        .copy_pinned_move(
-            &src,
-            &object("target.txt"),
-            CopyOptions {
-                on_conflict: ConflictResolution::Fail,
-            },
-            None,
-        )
-        .await
-        .unwrap()
-        .expect("multipart copy without a version is still handled without recopy");
+    let (src, dst) = pinned_copy_expecting(
+        &adapter,
+        "multipart copy without a version is still handled without recopy",
+    )
+    .await;
     // No destination pin means no proof; verification must fall back.
     assert_eq!(
         adapter
@@ -819,22 +670,7 @@ async fn pinned_destination_currentness_permits_unchanged_key() {
         sized_head(Some(FAST_DST_VERSION), 3),
     ]);
     adapter.config.endpoint_url = None;
-    let src = adapter
-        .pin_move_source(&object("source.txt"))
-        .await
-        .unwrap();
-    let dst = adapter
-        .copy_pinned_move(
-            &src,
-            &object("target.txt"),
-            CopyOptions {
-                on_conflict: ConflictResolution::Fail,
-            },
-            None,
-        )
-        .await
-        .unwrap()
-        .expect("pinned copy is handled");
+    let (src, dst) = pinned_copy(&adapter).await;
     adapter
         .verify_pinned_move_destination_current(&src, &dst)
         .await
@@ -875,22 +711,7 @@ async fn pinned_destination_currentness_fails_closed_on_supersession_missing_and
     ] {
         let (mut adapter, http) = adapter(queue(current));
         adapter.config.endpoint_url = None;
-        let src = adapter
-            .pin_move_source(&object("source.txt"))
-            .await
-            .unwrap();
-        let dst = adapter
-            .copy_pinned_move(
-                &src,
-                &object("target.txt"),
-                CopyOptions {
-                    on_conflict: ConflictResolution::Fail,
-                },
-                None,
-            )
-            .await
-            .unwrap()
-            .expect("pinned copy is handled");
+        let (src, dst) = pinned_copy(&adapter).await;
         assert!(
             adapter
                 .verify_pinned_move_destination_current(&src, &dst)
@@ -918,22 +739,7 @@ async fn pinned_destination_currentness_requires_captured_version_for_pinned_sou
         Ok(copy_without_version),
     ]);
     adapter.config.endpoint_url = None;
-    let src = adapter
-        .pin_move_source(&object("source.txt"))
-        .await
-        .unwrap();
-    let dst = adapter
-        .copy_pinned_move(
-            &src,
-            &object("target.txt"),
-            CopyOptions {
-                on_conflict: ConflictResolution::Fail,
-            },
-            None,
-        )
-        .await
-        .unwrap()
-        .expect("copy still handled");
+    let (src, dst) = pinned_copy_expecting(&adapter, "copy still handled").await;
     assert!(adapter
         .verify_pinned_move_destination_current(&src, &dst)
         .await
