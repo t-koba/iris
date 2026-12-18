@@ -593,7 +593,9 @@ fn retry_retained_restored(
     let remaining = items
         .into_iter()
         .enumerate()
-        .filter(|(index, _)| *index >= current_index && !skipped.contains(index))
+        .filter(|(index, item)| {
+            *index >= current_index && !skipped.contains(index) && item.installed_path.is_none()
+        })
         .map(|(_, item)| item)
         .collect::<Vec<_>>();
     let undo_action = Some(PendingUndoAction::RecordTransfer);

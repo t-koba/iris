@@ -287,12 +287,21 @@ impl PendingFileOperation {
             .filter_map(|(index, item)| (!self.skipped.contains(&index)).then_some((index, item)))
     }
 
+    /// Whether the item still needs a transfer. A restored job keeps completed
+    /// and skipped tasks in its items for Undo, so they must not run again.
+    fn is_runnable(&self, index: usize) -> bool {
+        !self.skipped.contains(&index)
+            && self
+                .items
+                .get(index)
+                .is_some_and(|item| item.installed_path.is_none())
+    }
+
     /// The item to start next: a retried one first, then the next new one.
     pub fn next_index(&self) -> Option<usize> {
-        self.retry
-            .last()
-            .copied()
-            .or_else(|| (self.current_index < self.items.len()).then_some(self.current_index))
+        self.retry.last().copied().or_else(|| {
+            (self.current_index..self.items.len()).find(|index| self.is_runnable(*index))
+        })
     }
 
     /// Marks [`Self::next_index`] as started.
@@ -300,14 +309,27 @@ impl PendingFileOperation {
         if let Some(index) = self.retry.pop() {
             return Some(index);
         }
-        let index = (self.current_index < self.items.len()).then_some(self.current_index)?;
-        self.current_index += 1;
-        Some(index)
+        while self.current_index < self.items.len() {
+            let index = self.current_index;
+            self.current_index += 1;
+            if self.is_runnable(index) {
+                return Some(index);
+            }
+        }
+        None
     }
 
-    /// Every item has been started at least once and none waits for a retry.
+    /// Whether every item from the resume point still needs a transfer. The rsync
+    /// batch path maps its result by position over that range, so it may only run
+    /// when the range holds no restored completion or skip.
+    pub fn remaining_are_runnable(&self) -> bool {
+        (self.current_index..self.items.len()).all(|index| self.is_runnable(index))
+    }
+
+    /// Every runnable item has been started at least once and none waits for a retry.
     pub fn all_started(&self) -> bool {
-        self.retry.is_empty() && self.current_index >= self.items.len()
+        self.retry.is_empty()
+            && (self.current_index..self.items.len()).all(|index| !self.is_runnable(index))
     }
 }
 

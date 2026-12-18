@@ -232,6 +232,7 @@ pub fn process_pending_operation(state: &mut AppState) -> Task<Message> {
     // with Skip must use the normal per-item path to learn which destinations were left alone.
     let remaining = pending.items.len() - pending.current_index;
     if remaining >= 2
+        && pending.remaining_are_runnable()
         && pending.in_flight == 0
         && pending.retry.is_empty()
         && !matches!(resolution, ConflictResolution::Rename)

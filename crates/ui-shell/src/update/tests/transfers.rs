@@ -1198,3 +1198,48 @@ async fn restarted_merged_directory_copy_stays_out_of_undo() {
         b"keep this file"
     );
 }
+
+/// A restored operation must not transfer again what an earlier session already
+/// installed or the user skipped: those items stay in the list for Undo only.
+#[test]
+fn restored_operation_does_not_restart_installed_or_skipped_items() {
+    let mut state = AppState::default();
+    running_transfer(&mut state, 3, 4);
+    {
+        let pending = state.pending_operation.as_mut().expect("pending operation");
+        pending.items[0].installed_path = Some("/dst/0 (1)".to_string());
+        pending.mark_skipped(2);
+        assert!(
+            !pending.remaining_are_runnable(),
+            "a restored completion and a skip remain in the tail"
+        );
+        assert_eq!(pending.next_index(), Some(1));
+    }
+
+    let _ = process_pending_operation(&mut state);
+
+    let pending = state.pending_operation.as_ref().expect("pending operation");
+    assert_eq!(pending.in_flight, 1, "only the pending item is dispatched");
+    assert_eq!(
+        pending.current_index, 3,
+        "installed and skipped items are passed over"
+    );
+}
+
+/// When only restored completions and skips remain, the operation finishes
+/// instead of waiting for a transfer that never starts.
+#[test]
+fn restored_operation_without_a_runnable_item_finishes() {
+    let mut state = AppState::default();
+    running_transfer(&mut state, 2, 4);
+    {
+        let pending = state.pending_operation.as_mut().expect("pending operation");
+        pending.items[0].installed_path = Some("/dst/0".to_string());
+        pending.mark_skipped(1);
+    }
+
+    let _ = process_pending_operation(&mut state);
+
+    assert!(state.pending_operation.is_none(), "the operation finished");
+    assert_eq!(state.jobs[0].state, JobState::Completed);
+}
