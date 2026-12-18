@@ -18,6 +18,26 @@ static FFMPEG_INIT: Once = Once::new();
 #[cfg(feature = "video")]
 static FFMPEG_INIT_OK: OnceLock<bool> = OnceLock::new();
 
+/// Largest first-plane size kept in the per-thread decoded-frame cache.
+/// Frames above this are dropped after use so a thread never retains
+/// outsized buffers for huge sources.
+#[cfg(feature = "video")]
+const MAX_CACHED_FRAME_PLANE_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(feature = "video")]
+thread_local! {
+    /// Decoded frame retained between extracts on this thread. Keeping its
+    /// buffers allocated makes repeated thumbnail extraction independent of
+    /// allocator state left by earlier work in the process: freed frame
+    /// buffers are re-faulted from fresh pages on every extract whenever
+    /// the heap happens to trim them, which costs as much as the decode.
+    static DECODED_FRAME_CACHE: std::cell::RefCell<Option<ffmpeg_next::frame::Video>> =
+        const { std::cell::RefCell::new(None) };
+    /// Last swscale context, reused while its conversion geometry matches.
+    static SCALER_CACHE: std::cell::RefCell<Option<CachedScaler>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[cfg(feature = "video")]
 fn ensure_ffmpeg_init() -> bool {
     FFMPEG_INIT.call_once(|| {
@@ -230,7 +250,11 @@ fn extract_keyframe(
     restrict_mpeg_threading(&mut context);
     let mut decoder = context.decoder().video().ok()?;
 
-    let mut frame = ffmpeg_next::frame::Video::empty();
+    let mut frame = DECODED_FRAME_CACHE
+        .try_with(|cache| cache.borrow_mut().take())
+        .ok()
+        .flatten()
+        .unwrap_or_else(ffmpeg_next::frame::Video::empty);
 
     for (stream, packet) in ictx.packets() {
         if stream.index() != video_stream_index {
@@ -267,6 +291,12 @@ fn extract_keyframe(
                 }
                 buf
             };
+
+            if frame.data(0).len() <= MAX_CACHED_FRAME_PLANE_BYTES {
+                let _ = DECODED_FRAME_CACHE.try_with(|cache| {
+                    *cache.borrow_mut() = Some(frame);
+                });
+            }
 
             let img = image::RgbImage::from_raw(actual_w as u32, actual_h as u32, pixels)?;
 
@@ -334,6 +364,16 @@ impl Drop for Scaler {
 }
 
 #[cfg(feature = "video")]
+struct CachedScaler {
+    src_w: std::ffi::c_int,
+    src_h: std::ffi::c_int,
+    src_format: std::ffi::c_int,
+    dst_w: std::ffi::c_int,
+    dst_h: std::ffi::c_int,
+    scaler: Scaler,
+}
+
+#[cfg(feature = "video")]
 fn scale_to_rgb24(
     frame: &ffmpeg_next::frame::Video,
     dst_w: u32,
@@ -361,18 +401,36 @@ fn scale_to_rgb24(
         if sws_is_supported_input_raw(src.format) <= 0 {
             return None;
         }
-        let scaler = Scaler(ptr::NonNull::new(sws_get_context_raw(
-            src.width,
-            src.height,
-            src.format,
-            dst_width,
-            dst_height,
-            ffi::AVPixelFormat::AV_PIX_FMT_RGB24 as c_int,
-            SWS_BILINEAR,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null(),
-        ))?);
+        let key = (src.width, src.height, src.format, dst_width, dst_height);
+        let cached = SCALER_CACHE
+            .try_with(|cache| cache.borrow_mut().take())
+            .ok()
+            .flatten();
+        let scaler = match cached {
+            Some(entry)
+                if (
+                    entry.src_w,
+                    entry.src_h,
+                    entry.src_format,
+                    entry.dst_w,
+                    entry.dst_h,
+                ) == key =>
+            {
+                entry.scaler
+            }
+            Some(_) | None => Scaler(ptr::NonNull::new(sws_get_context_raw(
+                key.0,
+                key.1,
+                key.2,
+                key.3,
+                key.4,
+                ffi::AVPixelFormat::AV_PIX_FMT_RGB24 as c_int,
+                SWS_BILINEAR,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null(),
+            ))?),
+        };
 
         let mut rgb = ffmpeg_next::frame::Video::empty();
         rgb.set_format(ffmpeg_next::format::Pixel::RGB24);
@@ -391,6 +449,16 @@ fn scale_to_rgb24(
             dst.data.as_ptr(),
             dst.linesize.as_ptr(),
         );
+        let _ = SCALER_CACHE.try_with(|cache| {
+            *cache.borrow_mut() = Some(CachedScaler {
+                src_w: key.0,
+                src_h: key.1,
+                src_format: key.2,
+                dst_w: key.3,
+                dst_h: key.4,
+                scaler,
+            });
+        });
         (rows == dst_height).then_some(rgb)
     }
 }
