@@ -1,11 +1,30 @@
 use super::*;
+use crate::state::{JobDisplayInfo, PendingFileItem, PendingFileOperation, PendingUndoAction};
+use crate::test_support::local_entry;
+use iris_core_domain::types::progress::ProgressInfo;
+use iris_core_domain::types::transfer::JobState;
+
+fn retained_item() -> PendingFileItem {
+    PendingFileItem {
+        source: local_entry("/src/retained.txt", false).object_ref,
+        destination_path: "/dst/retained.txt".to_owned(),
+        installed_path: None,
+        undoable: true,
+    }
+}
+
+fn retained_pending(job_id: JobId, items: Vec<PendingFileItem>) -> PendingFileOperation {
+    PendingFileOperation::new(
+        job_id,
+        items,
+        true,
+        Some(PendingUndoAction::RecordTransfer),
+        1,
+    )
+}
 
 #[test]
 fn supersede_retained_job_marks_old_job_canceled_and_dismisses_decisions() {
-    use crate::state::JobDisplayInfo;
-    use iris_core_domain::types::progress::ProgressInfo;
-    use iris_core_domain::types::transfer::JobState;
-
     let mut state = AppState::default();
     let job_id = JobId(9_800_500);
     let mut speed_samples = std::collections::VecDeque::new();
@@ -57,28 +76,12 @@ fn supersede_retained_job_marks_old_job_canceled_and_dismisses_decisions() {
 
 #[test]
 fn retained_replacement_persisted_supersedes_only_after_successful_persist() {
-    use crate::state::{JobDisplayInfo, PendingFileItem, PendingFileOperation, PendingUndoAction};
-    use crate::test_support::local_entry;
-    use iris_core_domain::types::progress::ProgressInfo;
-    use iris_core_domain::types::transfer::JobState;
-
     fn seed() -> (AppState, JobId, JobId) {
         let mut state = AppState::default();
         let old_id = JobId(9_800_600);
         let new_id = JobId(9_800_601);
-        let item = PendingFileItem {
-            source: local_entry("/src/retained.txt", false).object_ref,
-            destination_path: "/dst/retained.txt".to_owned(),
-            installed_path: None,
-            undoable: true,
-        };
-        let mut pending = PendingFileOperation::new(
-            new_id.clone(),
-            vec![item],
-            true,
-            Some(PendingUndoAction::RecordTransfer),
-            1,
-        );
+        let item = retained_item();
+        let mut pending = retained_pending(new_id.clone(), vec![item]);
         pending.retained_move = true;
         state.pending_operation = Some(pending);
         for (id, job_state) in [
@@ -220,39 +223,17 @@ fn stash_retained_retry_backup(
 
 #[test]
 fn retained_replacement_persist_success_clears_backup_and_starts_replacement() {
-    use crate::state::{JobDisplayInfo, PendingFileItem, PendingFileOperation, PendingUndoAction};
-    use crate::test_support::local_entry;
-    use iris_core_domain::types::progress::ProgressInfo;
-    use iris_core_domain::types::transfer::JobState;
-
     let mut state = AppState::default();
     let old_id = JobId(9_800_630);
     let new_id = JobId(9_800_631);
-    let item = PendingFileItem {
-        source: local_entry("/src/retained.txt", false).object_ref,
-        destination_path: "/dst/retained.txt".to_owned(),
-        installed_path: None,
-        undoable: true,
-    };
-    let mut old_pending = PendingFileOperation::new(
-        old_id.clone(),
-        vec![item.clone()],
-        true,
-        Some(PendingUndoAction::RecordTransfer),
-        1,
-    );
+    let item = retained_item();
+    let mut old_pending = retained_pending(old_id.clone(), vec![item.clone()]);
     old_pending.retained_move = true;
     old_pending.persisted = true;
     old_pending.failed = vec![0];
     // Stashed by the confirm path before installing the replacement.
     stash_retained_retry_backup(&mut state, &new_id, old_pending);
-    let mut replacement = PendingFileOperation::new(
-        new_id.clone(),
-        vec![item],
-        true,
-        Some(PendingUndoAction::RecordTransfer),
-        1,
-    );
+    let mut replacement = retained_pending(new_id.clone(), vec![item]);
     replacement.retained_move = true;
     state.pending_operation = Some(replacement);
     for (id, job_state) in [
@@ -317,40 +298,18 @@ fn retained_replacement_persist_success_clears_backup_and_starts_replacement() {
 
 #[test]
 fn retained_replacement_persist_failure_restores_backup_and_retry_routes_to_fresh_consent() {
-    use crate::state::{JobDisplayInfo, PendingFileItem, PendingFileOperation, PendingUndoAction};
-    use crate::test_support::local_entry;
-    use iris_core_domain::types::progress::ProgressInfo;
-    use iris_core_domain::types::transfer::JobState;
-
     let mut state = AppState::default();
     let old_id = JobId(9_800_620);
     let new_id = JobId(9_800_621);
-    let item = PendingFileItem {
-        source: local_entry("/src/retained.txt", false).object_ref,
-        destination_path: "/dst/retained.txt".to_owned(),
-        installed_path: None,
-        undoable: true,
-    };
+    let item = retained_item();
     // The live failed operation, in memory only: the confirm path stashes a
     // clone before installing the replacement pending operation.
-    let mut old_pending = PendingFileOperation::new(
-        old_id.clone(),
-        vec![item.clone()],
-        true,
-        Some(PendingUndoAction::RecordTransfer),
-        1,
-    );
+    let mut old_pending = retained_pending(old_id.clone(), vec![item.clone()]);
     old_pending.retained_move = true;
     old_pending.persisted = true;
     old_pending.failed = vec![0];
     stash_retained_retry_backup(&mut state, &new_id, old_pending);
-    let mut replacement = PendingFileOperation::new(
-        new_id.clone(),
-        vec![item.clone()],
-        true,
-        Some(PendingUndoAction::RecordTransfer),
-        1,
-    );
+    let mut replacement = retained_pending(new_id.clone(), vec![item.clone()]);
     replacement.retained_move = true;
     state.pending_operation = Some(replacement);
     for (id, job_state) in [
@@ -486,28 +445,12 @@ fn retained_replacement_persist_failure_restores_backup_and_retry_routes_to_fres
 
 #[test]
 fn retained_replacement_late_failure_does_not_overwrite_newer_operation() {
-    use crate::state::{JobDisplayInfo, PendingFileItem, PendingFileOperation, PendingUndoAction};
-    use crate::test_support::local_entry;
-    use iris_core_domain::types::progress::ProgressInfo;
-    use iris_core_domain::types::transfer::JobState;
-
     let mut state = AppState::default();
     let old_id = JobId(9_800_640);
     let new_id = JobId(9_800_641);
     let other_id = JobId(9_800_642);
-    let item = PendingFileItem {
-        source: local_entry("/src/retained.txt", false).object_ref,
-        destination_path: "/dst/retained.txt".to_owned(),
-        installed_path: None,
-        undoable: true,
-    };
-    let mut old_pending = PendingFileOperation::new(
-        old_id.clone(),
-        vec![item.clone()],
-        true,
-        Some(PendingUndoAction::RecordTransfer),
-        1,
-    );
+    let item = retained_item();
+    let mut old_pending = retained_pending(old_id.clone(), vec![item.clone()]);
     old_pending.retained_move = true;
     old_pending.failed = vec![0];
     stash_retained_retry_backup(&mut state, &new_id, old_pending);
@@ -557,41 +500,19 @@ fn retained_replacement_late_failure_does_not_overwrite_newer_operation() {
 
 #[test]
 fn retained_replacement_stale_success_leaves_newer_backup_untouched() {
-    use crate::state::{JobDisplayInfo, PendingFileItem, PendingFileOperation, PendingUndoAction};
-    use crate::test_support::local_entry;
-    use iris_core_domain::types::progress::ProgressInfo;
-    use iris_core_domain::types::transfer::JobState;
-
     let mut state = AppState::default();
     let a_old = JobId(9_800_660);
     let a_new = JobId(9_800_661);
     let b_old = JobId(9_800_662);
     let b_new = JobId(9_800_663);
-    let item = PendingFileItem {
-        source: local_entry("/src/retained.txt", false).object_ref,
-        destination_path: "/dst/retained.txt".to_owned(),
-        installed_path: None,
-        undoable: true,
-    };
-    let mut b_saved = PendingFileOperation::new(
-        b_old.clone(),
-        vec![item.clone()],
-        true,
-        Some(PendingUndoAction::RecordTransfer),
-        1,
-    );
+    let item = retained_item();
+    let mut b_saved = retained_pending(b_old.clone(), vec![item.clone()]);
     b_saved.retained_move = true;
     b_saved.persisted = true;
     b_saved.failed = vec![0];
     // Retry B stashed its backup and installed its replacement.
     stash_retained_retry_backup(&mut state, &b_new, b_saved);
-    let mut b_pending = PendingFileOperation::new(
-        b_new.clone(),
-        vec![item],
-        true,
-        Some(PendingUndoAction::RecordTransfer),
-        1,
-    );
+    let mut b_pending = retained_pending(b_new.clone(), vec![item]);
     b_pending.retained_move = true;
     state.pending_operation = Some(b_pending);
     for (id, job_state) in [
@@ -645,40 +566,18 @@ fn retained_replacement_stale_success_leaves_newer_backup_untouched() {
 
 #[test]
 fn retained_replacement_stale_failure_preserves_newer_backup_until_own_failure() {
-    use crate::state::{JobDisplayInfo, PendingFileItem, PendingFileOperation, PendingUndoAction};
-    use crate::test_support::local_entry;
-    use iris_core_domain::types::progress::ProgressInfo;
-    use iris_core_domain::types::transfer::JobState;
-
     let mut state = AppState::default();
     let a_old = JobId(9_800_670);
     let a_new = JobId(9_800_671);
     let b_old = JobId(9_800_672);
     let b_new = JobId(9_800_673);
-    let item = PendingFileItem {
-        source: local_entry("/src/retained.txt", false).object_ref,
-        destination_path: "/dst/retained.txt".to_owned(),
-        installed_path: None,
-        undoable: true,
-    };
-    let mut b_saved = PendingFileOperation::new(
-        b_old.clone(),
-        vec![item.clone()],
-        true,
-        Some(PendingUndoAction::RecordTransfer),
-        1,
-    );
+    let item = retained_item();
+    let mut b_saved = retained_pending(b_old.clone(), vec![item.clone()]);
     b_saved.retained_move = true;
     b_saved.persisted = true;
     b_saved.failed = vec![0];
     stash_retained_retry_backup(&mut state, &b_new, b_saved);
-    let mut b_pending = PendingFileOperation::new(
-        b_new.clone(),
-        vec![item.clone()],
-        true,
-        Some(PendingUndoAction::RecordTransfer),
-        1,
-    );
+    let mut b_pending = retained_pending(b_new.clone(), vec![item.clone()]);
     b_pending.retained_move = true;
     state.pending_operation = Some(b_pending);
     for (id, job_state) in [
