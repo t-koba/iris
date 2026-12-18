@@ -10,7 +10,17 @@ async fn set_signing_key(actor: &SmbConnectionActor, key: &[u8]) {
         .expect("signing key");
 }
 
+fn compound_request(command: Smb2Command) -> SmbCompoundRequest {
+    SmbCompoundRequest {
+        command,
+        body: Vec::new(),
+        credit_charge: 0,
+        related: false,
+    }
+}
+
 /// Receives one request packet on the server side and decodes its header.
+
 async fn recv_request(
     transport: &mut DirectTcpTransport<tokio::io::DuplexStream>,
 ) -> (Vec<u8>, Smb2Header) {
@@ -599,18 +609,8 @@ async fn actor_accepts_interim_segment_inside_compounded_response() {
     let responses = tokio::time::timeout(
         Duration::from_secs(2),
         actor.request_compound(vec![
-            SmbCompoundRequest {
-                command: Smb2Command::Create,
-                body: vec![],
-                credit_charge: 0,
-                related: false,
-            },
-            SmbCompoundRequest {
-                command: Smb2Command::Read,
-                body: vec![],
-                credit_charge: 0,
-                related: false,
-            },
+            compound_request(Smb2Command::Create),
+            compound_request(Smb2Command::Read),
         ]),
     )
     .await
@@ -676,18 +676,8 @@ async fn actor_accepts_standalone_interim_for_compound_member() {
     let responses = tokio::time::timeout(
         Duration::from_secs(2),
         actor.request_compound(vec![
-            SmbCompoundRequest {
-                command: Smb2Command::Write,
-                body: vec![],
-                credit_charge: 0,
-                related: false,
-            },
-            SmbCompoundRequest {
-                command: Smb2Command::Read,
-                body: vec![],
-                credit_charge: 0,
-                related: false,
-            },
+            compound_request(Smb2Command::Write),
+            compound_request(Smb2Command::Read),
         ]),
     )
     .await
@@ -743,18 +733,8 @@ async fn actor_rejects_compound_async_final_with_id_mismatch_and_retires_generat
     let error = tokio::time::timeout(
         Duration::from_secs(2),
         actor.request_compound(vec![
-            SmbCompoundRequest {
-                command: Smb2Command::Write,
-                body: vec![],
-                credit_charge: 0,
-                related: false,
-            },
-            SmbCompoundRequest {
-                command: Smb2Command::Read,
-                body: vec![],
-                credit_charge: 0,
-                related: false,
-            },
+            compound_request(Smb2Command::Write),
+            compound_request(Smb2Command::Read),
         ]),
     )
     .await
@@ -833,18 +813,8 @@ async fn actor_rejects_compound_interim_with_zero_async_id_and_retires_generatio
     let error = tokio::time::timeout(
         Duration::from_secs(2),
         actor.request_compound(vec![
-            SmbCompoundRequest {
-                command: Smb2Command::Write,
-                body: vec![],
-                credit_charge: 0,
-                related: false,
-            },
-            SmbCompoundRequest {
-                command: Smb2Command::Read,
-                body: vec![],
-                credit_charge: 0,
-                related: false,
-            },
+            compound_request(Smb2Command::Write),
+            compound_request(Smb2Command::Read),
         ]),
     )
     .await
@@ -903,18 +873,8 @@ async fn actor_rejects_unsigned_compound_async_final_and_retires_generation() {
     let error = tokio::time::timeout(
         Duration::from_secs(2),
         actor.request_compound(vec![
-            SmbCompoundRequest {
-                command: Smb2Command::Write,
-                body: vec![],
-                credit_charge: 0,
-                related: false,
-            },
-            SmbCompoundRequest {
-                command: Smb2Command::Read,
-                body: vec![],
-                credit_charge: 0,
-                related: false,
-            },
+            compound_request(Smb2Command::Write),
+            compound_request(Smb2Command::Read),
         ]),
     )
     .await
