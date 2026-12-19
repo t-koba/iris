@@ -3503,7 +3503,6 @@ version = "0.4.0"
 dependencies = [
  "iris-core-domain",
  "iris-platform-integration",
- "proptest",
  "rusqlite",
  "tempfile",
  "thiserror 2.0.21",
