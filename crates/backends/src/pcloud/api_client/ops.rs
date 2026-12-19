@@ -335,7 +335,7 @@ impl PCloudApiClient {
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|e| internal_reqwest_error(method, e))?
+            .map_err(|e| body_read_error(method, e))?
         {
             if !chunk.is_empty() {
                 if let Some(progress) = progress {
@@ -386,6 +386,16 @@ fn upload_stalled_error() -> BackendError {
         message: "pCloud uploadfile stalled without transfer progress".to_owned(),
         is_timeout: true,
     })
+}
+
+/// A failure while reading a response body is a network condition when it is a
+/// timeout; anything else is a malformed or unexpected response.
+fn body_read_error(method: &str, error: reqwest::Error) -> BackendError {
+    if error.is_timeout() {
+        network_error(method, error)
+    } else {
+        internal_reqwest_error(method, error)
+    }
 }
 
 fn network_error(method: &str, error: reqwest::Error) -> BackendError {
@@ -605,7 +615,11 @@ mod tests {
             .expect("API request deadline applies while reading the response body")
             .expect_err("incomplete API response should fail");
         assert_token_redacted(&error);
-        assert!(error.to_string().contains("listfolder response failed"));
+        assert!(matches!(
+            &error,
+            BackendError::Network(detail) if detail.is_timeout
+                && detail.message.contains("pCloud listfolder failed")
+        ));
         server.abort();
     }
 
