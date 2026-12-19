@@ -55,7 +55,8 @@ pub enum FileNameProblem {
     Empty,
     /// `/` or `\` would address another folder.
     PathSeparator,
-    /// `.` and `..` name the folder itself and its parent.
+    /// `.` and `..` name the folder itself and its parent; on Windows also
+    /// device names such as `CON` or `NUL.txt`, which never name a regular file.
     Reserved,
     /// Control characters anywhere; on Windows also `<>:"|?*` and a trailing dot or space.
     InvalidCharacter,
@@ -77,6 +78,9 @@ pub fn file_name_problem_with_slash(name: &str, allow_slash: bool) -> Option<Fil
     if name == "." || name == ".." {
         return Some(FileNameProblem::Reserved);
     }
+    if cfg!(windows) && windows_reserved_name(name) {
+        return Some(FileNameProblem::Reserved);
+    }
     if name.chars().any(char::is_control)
         || (cfg!(windows)
             && (name.contains(['<', '>', ':', '"', '|', '?', '*']) || name.ends_with(['.', ' '])))
@@ -84,6 +88,22 @@ pub fn file_name_problem_with_slash(name: &str, allow_slash: bool) -> Option<Fil
         return Some(FileNameProblem::InvalidCharacter);
     }
     None
+}
+
+/// Windows keeps these device names reserved even with an extension, so
+/// `CON.txt` and `COM1.log` still address devices instead of files.
+fn windows_reserved_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches([' ', '.'])
+        .to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || matches!(
+            stem.as_bytes(),
+            [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
+        )
 }
 
 pub fn sanitize_file_name(name: &str) -> String {
@@ -95,8 +115,14 @@ pub fn sanitize_file_name(name: &str) -> String {
         })
         .collect::<String>();
 
-    if sanitized.is_empty() {
+    let sanitized = if sanitized.is_empty() {
         "download".to_string()
+    } else {
+        sanitized
+    };
+
+    if cfg!(windows) && windows_reserved_name(&sanitized) {
+        format!("_{sanitized}")
     } else {
         sanitized
     }
@@ -130,6 +156,30 @@ mod file_name_tests {
         assert_eq!(file_name_problem(".hidden"), None);
         assert_eq!(file_name_problem("...and more"), None);
         assert_eq!(file_name_problem("Café 2024"), None);
+    }
+
+    #[test]
+    fn windows_reserved_name_matches_devices_with_or_without_extensions() {
+        for name in [
+            "CON", "con", "NUL.txt", "COM1.log", "lpt9", "AUX", "PRN.", "CON .txt",
+        ] {
+            assert!(windows_reserved_name(name), "{name} should be reserved");
+        }
+        for name in [
+            "CONS",
+            "COM",
+            "COM0",
+            "COM10",
+            "LPT",
+            "connection.txt",
+            ".CON",
+            "",
+        ] {
+            assert!(
+                !windows_reserved_name(name),
+                "{name} should not be reserved"
+            );
+        }
     }
 }
 
