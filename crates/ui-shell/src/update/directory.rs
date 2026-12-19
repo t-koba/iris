@@ -133,6 +133,11 @@ fn schedule_directory_refresh(
     if pane_idx >= 2 || state.active_dialog.is_some() || state.pending_operation.is_some() {
         return Task::none();
     }
+    // An untouched pane has no directory yet; loading "" would only fail and
+    // replace its empty view with an error page.
+    if state.pane(pane_idx).current_path.is_empty() {
+        return Task::none();
+    }
     if state.pane(pane_idx).current_path != path {
         return Task::none();
     }
