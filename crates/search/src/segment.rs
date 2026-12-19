@@ -72,6 +72,33 @@ pub struct SegmentRecord {
     pub content_signature: Option<BloomSignature>,
 }
 
+/// One minimal file record for tests; a test overrides only the fields it cares about.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::{IndexedKind, SegmentRecord};
+
+    pub(crate) fn record(path: &str, size: u64, mtime_secs: i64) -> SegmentRecord {
+        SegmentRecord {
+            native_locator: None,
+            local_path_is_lossy: false,
+            path: path.to_string(),
+            name: path.rsplit('/').next().unwrap_or(path).to_string(),
+            size,
+            mtime_secs,
+            kind: IndexedKind::File,
+            width: None,
+            height: None,
+            capture_secs: None,
+            capture_offset_min: None,
+            camera: None,
+            lens: None,
+            gps_lat: None,
+            gps_lon: None,
+            content_signature: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Segment {
     records: Vec<SegmentRecord>,

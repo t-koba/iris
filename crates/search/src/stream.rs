@@ -107,28 +107,11 @@ fn sorted_hits(mut batch: Vec<FilterHit<'_>>) -> FilterEvent<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::segment::{IndexedKind, SegmentRecord};
+    use crate::segment::SegmentRecord;
     use std::cell::Cell;
 
     fn record(path: &str) -> SegmentRecord {
-        SegmentRecord {
-            native_locator: None,
-            local_path_is_lossy: false,
-            path: path.to_string(),
-            name: path.rsplit('/').next().unwrap_or(path).to_string(),
-            size: 1,
-            mtime_secs: 1,
-            kind: IndexedKind::File,
-            width: None,
-            height: None,
-            capture_secs: None,
-            capture_offset_min: None,
-            camera: None,
-            lens: None,
-            gps_lat: None,
-            gps_lon: None,
-            content_signature: None,
-        }
+        crate::segment::test_support::record(path, 1, 1)
     }
 
     #[test]

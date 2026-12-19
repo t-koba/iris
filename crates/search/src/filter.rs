@@ -411,24 +411,7 @@ mod tests {
     use crate::bloom::BloomSignature;
 
     fn record(path: &str) -> SegmentRecord {
-        SegmentRecord {
-            native_locator: None,
-            local_path_is_lossy: false,
-            path: path.to_string(),
-            name: path.rsplit('/').next().unwrap_or(path).to_string(),
-            size: 100,
-            mtime_secs: 1_700_000_000,
-            kind: IndexedKind::File,
-            width: None,
-            height: None,
-            capture_secs: None,
-            capture_offset_min: None,
-            camera: None,
-            lens: None,
-            gps_lat: None,
-            gps_lon: None,
-            content_signature: None,
-        }
+        crate::segment::test_support::record(path, 100, 1_700_000_000)
     }
 
     #[test]

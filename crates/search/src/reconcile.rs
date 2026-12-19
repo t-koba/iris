@@ -97,28 +97,8 @@ fn record_is_fresh(previous: &SegmentRecord, scanned: &SegmentRecord) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::segment::{IndexedKind, SegmentRecord};
 
-    fn record(path: &str, size: u64, mtime_secs: i64) -> SegmentRecord {
-        SegmentRecord {
-            native_locator: None,
-            local_path_is_lossy: false,
-            path: path.to_string(),
-            name: path.rsplit('/').next().unwrap_or(path).to_string(),
-            size,
-            mtime_secs,
-            kind: IndexedKind::File,
-            width: None,
-            height: None,
-            capture_secs: None,
-            capture_offset_min: None,
-            camera: None,
-            lens: None,
-            gps_lat: None,
-            gps_lon: None,
-            content_signature: None,
-        }
-    }
+    use crate::segment::test_support::record;
 
     #[test]
     fn reconcile_path_identity_preserves_original_records_with_byte_equality() {
