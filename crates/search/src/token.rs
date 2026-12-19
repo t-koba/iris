@@ -75,8 +75,6 @@ pub fn parse_filter_tokens(input: &str) -> ParsedFilter {
             match token.to_ascii_lowercase().as_str() {
                 "recursive" => model.scope = Scope::Recursive,
                 "content" => model.content = true,
-                "has:gps" => model.gps = GpsFilter::Present,
-                "no:gps" => model.gps = GpsFilter::Absent,
                 _ => text_terms.push(token),
             }
         }
@@ -146,11 +144,8 @@ fn split_tokens(input: &str) -> Vec<String> {
     let mut quote = None;
     while let Some(ch) = chars.next() {
         match (quote, ch) {
-            (Some(active), '\\') if chars.peek().is_some() => {
+            (Some(_), '\\') if chars.peek().is_some() => {
                 current.push(chars.next().unwrap_or('\\'));
-                if active == '\0' {
-                    quote = None;
-                }
             }
             (Some(active), value) if value == active => {
                 quote = None;
