@@ -326,15 +326,33 @@ fn fuzzy_score_normalized(candidate: &str, query: &str) -> Option<u32> {
     None
 }
 
+/// Case-insensitive byte range of `query` in `text`, in `text`'s own offsets.
+///
+/// Lowercasing can change a character's byte length (İ becomes "i" plus a
+/// combining dot, ẞ becomes ß), so an offset found in a lowercased copy does
+/// not address the original text. Fold character by character and keep the
+/// original character behind each folded one so the match maps back exactly.
 fn find_case_insensitive(text: &str, query: &str) -> Option<std::ops::Range<usize>> {
     if query.is_empty() {
         return None;
     }
-    let text_lower = text.to_lowercase();
-    let query_lower = query.to_lowercase();
-    text_lower
-        .find(&query_lower)
-        .map(|start| start..start + query_lower.len())
+    let query: Vec<char> = query.to_lowercase().chars().collect();
+    let mut folded = Vec::new();
+    let mut origins = Vec::new();
+    for (offset, ch) in text.char_indices() {
+        for lower in ch.to_lowercase() {
+            folded.push(lower);
+            origins.push((offset, ch.len_utf8()));
+        }
+    }
+    folded
+        .windows(query.len())
+        .position(|window| window == query.as_slice())
+        .map(|start| {
+            let (begin, _) = origins[start];
+            let (last, last_len) = origins[start + query.len() - 1];
+            begin..last + last_len
+        })
 }
 
 fn snippet_around(text: &str, range: std::ops::Range<usize>, context_chars: usize) -> String {
@@ -508,6 +526,17 @@ mod tests {
             verify_content_match("前文 日本語の請求書明細 後文", "請求書", 4).expect("snippet");
 
         assert_eq!(snippet.snippet, "…日本語の請求書明細 後…");
+    }
+
+    #[test]
+    fn verify_content_match_keeps_offsets_when_case_mapping_changes_length() {
+        // U+0130 İ (2 bytes) lowercases to "i" + U+0307 (3 bytes), and U+1E9E ẞ
+        // (3 bytes) to ß (2 bytes): byte offsets from a lowercased copy do not
+        // address the original text.
+        for text in ["İ 請求書明細", "ẞ 請求書明細"] {
+            let snippet = verify_content_match(text, "請求書", 2).expect("snippet");
+            assert_eq!(&text[snippet.match_byte_range.clone()], "請求書", "{text}");
+        }
     }
 
     #[test]
