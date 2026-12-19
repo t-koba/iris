@@ -139,3 +139,16 @@ fn schedule_directory_refresh(
 
     refresh_directory_task(state, pane_idx)
 }
+
+/// Re-lists both panes when the window regains focus.
+///
+/// Directory watches cannot see every change: Linux inotify reports only events
+/// triggered through this machine's filesystem API, so edits made by other clients
+/// on a mounted network share are missed, and virtual (SMB/cloud) paths have no
+/// watch at all. Regaining focus is a cheap moment to resynchronize.
+pub(crate) fn refresh_directories_on_focus(state: &mut AppState) -> Task<Message> {
+    Task::batch((0..2).map(|pane_idx| {
+        let path = state.pane(pane_idx).current_path.clone();
+        schedule_directory_refresh(state, pane_idx, path)
+    }))
+}

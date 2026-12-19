@@ -210,6 +210,9 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             {
                 state.dnd_state = DndState::Idle;
             }
+            window::Event::Focused => {
+                return super::directory::refresh_directories_on_focus(state);
+            }
             _ => {}
         },
         Message::CommitExternalDrop(token) => {
