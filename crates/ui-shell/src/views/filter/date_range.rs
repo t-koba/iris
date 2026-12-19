@@ -62,22 +62,32 @@ pub struct DayCell {
     pub has_data: bool,
 }
 
+/// The picker shows two months and their six-week grids around the anchor,
+/// and typed dates or the system clock can legally be near `NaiveDate`'s
+/// limits, so the anchor is clamped well inside the range before any
+/// calendar arithmetic.
+const PICKER_MIN_YEAR: i32 = 1;
+const PICKER_MAX_YEAR: i32 = 9998;
+
+fn picker_anchor(anchor: NaiveDate) -> NaiveDate {
+    let year = anchor.year().clamp(PICKER_MIN_YEAR, PICKER_MAX_YEAR);
+    NaiveDate::from_ymd_opt(year, anchor.month(), 1).unwrap_or(anchor)
+}
+
 pub fn two_month_grids(
     anchor: NaiveDate,
     selection: DateRangeSelection,
     marked_dates: &BTreeSet<NaiveDate>,
 ) -> [MonthGrid; 2] {
-    let first = first_day_of_month(anchor);
-    let second = first
-        .checked_add_months(Months::new(1))
-        .expect("next month should be representable");
+    let first = picker_anchor(anchor);
+    let second = first.checked_add_months(Months::new(1)).unwrap_or(first);
     [
         month_grid(first, selection, marked_dates),
         month_grid(second, selection, marked_dates),
     ]
 }
 
-pub fn month_grid(
+fn month_grid(
     month: NaiveDate,
     selection: DateRangeSelection,
     marked_dates: &BTreeSet<NaiveDate>,
@@ -193,5 +203,18 @@ mod tests {
         );
         assert_eq!((grids[0].year, grids[0].month), (2024, 12));
         assert_eq!((grids[1].year, grids[1].month), (2025, 1));
+    }
+
+    #[test]
+    fn two_month_grids_stays_representable_at_the_date_boundary() {
+        let grids = two_month_grids(
+            NaiveDate::MAX,
+            DateRangeSelection::default(),
+            &BTreeSet::new(),
+        );
+        assert_eq!((grids[0].year, grids[0].month), (PICKER_MAX_YEAR, 12));
+        assert_eq!((grids[1].year, grids[1].month), (PICKER_MAX_YEAR + 1, 1));
+        assert_eq!(grids[0].cells.len(), 42);
+        assert_eq!(grids[1].cells.len(), 42);
     }
 }
