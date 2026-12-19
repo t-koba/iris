@@ -137,8 +137,33 @@ impl ListEntry {
         list_entry
     }
 
+    /// Comparison key for name order: case-folded text whose digit runs are
+    /// encoded so that lexicographic order matches numeric order ("file2"
+    /// before "file10"). Each digit run starts with a marker below every text
+    /// character, then its significant-digit count as 20 fixed-width digits,
+    /// then the significant digits, so equal-length runs compare as numbers.
     pub fn sort_name_key_for(name: &str) -> String {
-        name.to_lowercase()
+        use std::fmt::Write;
+
+        let lower = name.to_lowercase();
+        let mut key = String::with_capacity(lower.len() + 8);
+        let mut chars = lower.chars().peekable();
+        while let Some(c) = chars.next() {
+            if !c.is_ascii_digit() {
+                key.push(c);
+                continue;
+            }
+            let mut run = String::new();
+            run.push(c);
+            while let Some(digit) = chars.next_if(char::is_ascii_digit) {
+                run.push(digit);
+            }
+            let significant = run.trim_start_matches('0');
+            key.push('\u{0}');
+            let _ = write!(key, "{:020}", significant.len());
+            key.push_str(significant);
+        }
+        key
     }
 
     pub fn sort_extension_key_for(name: &str) -> String {
@@ -236,5 +261,63 @@ mod tests {
         assert_eq!(entry.size, Some(42));
         assert_eq!(entry.mtime, Some(mtime));
         assert!(entry.is_dir);
+    }
+
+    fn ordered_by_name_key(names: &[&str]) -> Vec<String> {
+        let mut names = names.to_vec();
+        names.sort_by(|a, b| {
+            ListEntry::sort_name_key_for(a)
+                .cmp(&ListEntry::sort_name_key_for(b))
+                .then_with(|| a.cmp(b))
+        });
+        names.into_iter().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn sort_name_key_orders_digit_runs_numerically() {
+        assert_eq!(
+            ordered_by_name_key(&["file10", "file2", "file1", "file100"]),
+            ["file1", "file2", "file10", "file100"]
+        );
+        assert_eq!(
+            ordered_by_name_key(&["a007", "a8", "a08"]),
+            ["a007", "a08", "a8"]
+        );
+        assert_eq!(
+            ordered_by_name_key(&["img", "img2", "img10"]),
+            ["img", "img2", "img10"]
+        );
+    }
+
+    #[test]
+    fn sort_name_key_keeps_text_order_and_ignores_case() {
+        assert_eq!(
+            ordered_by_name_key(&["b1", "a2", "A1", "ab"]),
+            ["A1", "a2", "ab", "b1"]
+        );
+        assert_eq!(
+            ListEntry::sort_name_key_for("Photo2"),
+            ListEntry::sort_name_key_for("photo2")
+        );
+        assert_eq!(
+            ordered_by_name_key(&["写真10", "写真2"]),
+            ["写真2", "写真10"]
+        );
+    }
+
+    #[test]
+    fn sort_name_key_compares_huge_digit_runs_exactly() {
+        assert_eq!(
+            ordered_by_name_key(&[
+                "n18446744073709551616",
+                "n18446744073709551615",
+                "n99999999999999999999999999",
+            ]),
+            [
+                "n18446744073709551615",
+                "n18446744073709551616",
+                "n99999999999999999999999999",
+            ]
+        );
     }
 }
