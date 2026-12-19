@@ -1,22 +1,9 @@
 use iris_core_domain::types::error::BackendError;
-use iris_core_domain::types::list::ListCursor;
 use std::fs::OpenOptions;
 use std::path::Path;
 use std::pin::Pin;
 use tokio::fs;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
-
-pub fn parse_cursor_offset(cursor: Option<ListCursor>) -> Result<usize, BackendError> {
-    match cursor {
-        Some(c) => c.0.parse::<usize>().map_err(|e| {
-            BackendError::Internal(Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("invalid list cursor '{}': {}", c.0, e),
-            )))
-        }),
-        None => Ok(0),
-    }
-}
 
 pub fn open_file_for_read(path: &Path, sequential: bool) -> Result<fs::File, BackendError> {
     let std_file = open_std_file_for_read(path, sequential)

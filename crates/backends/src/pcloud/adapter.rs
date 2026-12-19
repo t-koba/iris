@@ -72,34 +72,6 @@ impl PCloudAdapter {
         }
     }
 
-    pub fn new_with_base(
-        access_token: String,
-        backend_id: BackendId,
-        api_base: String,
-    ) -> Result<Self, &'static str> {
-        Self::new_with_base_and_transfer_idle_timeout(
-            access_token,
-            backend_id,
-            api_base,
-            Duration::from_secs(DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS),
-        )
-    }
-
-    pub fn new_with_base_and_transfer_idle_timeout(
-        access_token: String,
-        backend_id: BackendId,
-        api_base: String,
-        transfer_idle_timeout: Duration,
-    ) -> Result<Self, &'static str> {
-        Self::new_with_base_and_limits(
-            access_token,
-            backend_id,
-            api_base,
-            transfer_idle_timeout,
-            DEFAULT_PCLOUD_MAX_LIST_FOLDER_JSON_BYTES,
-        )
-    }
-
     pub fn new_with_base_and_limits(
         access_token: String,
         backend_id: BackendId,
