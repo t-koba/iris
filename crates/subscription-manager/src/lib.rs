@@ -10,6 +10,10 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, Duration};
 use tokio_util::sync::CancellationToken;
 
+/// How often platforms without mount watch events re-read the mount list.
+#[cfg(not(target_os = "macos"))]
+const MOUNT_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
 pub struct WatchHandle {
     pub cancel: CancellationToken,
     task: Option<JoinHandle<()>>,
@@ -43,7 +47,10 @@ pub fn watch_mounted_volumes(sender: mpsc::Sender<Vec<MountedVolume>>) -> WatchH
     let cancel = CancellationToken::new();
     let watch_cancel = cancel.child_token();
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    // Only macOS reports changes under /Volumes as watch events. The Linux
+    // mount table (/proc/mounts) changes without inotify events, and Windows
+    // has no watchable mount path, so both poll the mount list instead.
+    #[cfg(target_os = "macos")]
     let (file_watch, mut mount_events) = {
         let (event_sender, event_receiver) = mpsc::channel(16);
         let file_watch = watch_path(mount_watch_path(), event_sender).ok();
@@ -57,58 +64,47 @@ pub fn watch_mounted_volumes(sender: mpsc::Sender<Vec<MountedVolume>>) -> WatchH
             return;
         }
 
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        {
-            while !watch_cancel.is_cancelled() {
-                tokio::select! {
-                    _ = watch_cancel.cancelled() => break,
-                    event = mount_events.recv() => {
-                        if event.is_none() {
-                            break;
-                        }
+        #[cfg(target_os = "macos")]
+        while !watch_cancel.is_cancelled() {
+            tokio::select! {
+                _ = watch_cancel.cancelled() => break,
+                event = mount_events.recv() => {
+                    if event.is_none() {
+                        break;
                     }
                 }
+            }
 
-                tokio::select! {
-                    _ = watch_cancel.cancelled() => break,
-                    _ = sleep(Duration::from_millis(250)) => {}
-                }
-                while mount_events.try_recv().is_ok() {}
+            tokio::select! {
+                _ = watch_cancel.cancelled() => break,
+                _ = sleep(Duration::from_millis(250)) => {}
+            }
+            while mount_events.try_recv().is_ok() {}
 
-                if !emit_mounted_volumes_if_changed(&sender, &mut last_volumes).await {
-                    break;
-                }
+            if !emit_mounted_volumes_if_changed(&sender, &mut last_volumes).await {
+                break;
             }
         }
 
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "macos"))]
         loop {
-            if watch_cancel.is_cancelled() {
-                break;
+            tokio::select! {
+                _ = watch_cancel.cancelled() => break,
+                _ = sleep(MOUNT_POLL_INTERVAL) => {}
             }
 
             if !emit_mounted_volumes_if_changed(&sender, &mut last_volumes).await {
                 break;
             }
-
-            tokio::select! {
-                _ = watch_cancel.cancelled() => break,
-                _ = sleep(Duration::from_secs(1)) => {}
-            }
-        }
-
-        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-        {
-            let _ = watch_cancel;
         }
     });
 
     WatchHandle {
         cancel,
         task: Some(task),
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         file_watch,
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(target_os = "macos"))]
         file_watch: None,
     }
 }
@@ -193,11 +189,6 @@ async fn emit_mounted_volumes_if_changed(
 #[cfg(target_os = "macos")]
 fn mount_watch_path() -> &'static Path {
     Path::new("/Volumes")
-}
-
-#[cfg(target_os = "linux")]
-fn mount_watch_path() -> &'static Path {
-    Path::new("/proc/mounts")
 }
 
 fn cloud_accounts_path() -> PathBuf {
