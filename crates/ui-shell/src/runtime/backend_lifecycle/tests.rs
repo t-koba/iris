@@ -575,3 +575,38 @@ async fn pcloud_reauth_rejects_settings_changed_during_validation() {
         }] if display_name == "Concurrent"
     ));
 }
+
+#[test]
+fn pcloud_authorization_state_is_random_and_in_the_url() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = AppRuntime::initialize_in(temp.path());
+    let first = runtime
+        .begin_pcloud_authorization("client-id", "http://127.0.0.1/iris-pcloud")
+        .unwrap();
+    let second = runtime
+        .begin_pcloud_authorization("client-id", "http://127.0.0.1/iris-pcloud")
+        .unwrap();
+
+    assert_eq!(first.state.len(), 32);
+    assert!(first.state.chars().all(|c| c.is_ascii_hexdigit()));
+    assert!(first.url.contains(&format!("state={}", first.state)));
+    assert_ne!(first.state, second.state);
+}
+
+#[tokio::test]
+async fn pcloud_connect_rejects_a_callback_from_another_attempt() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = AppRuntime::initialize_in(temp.path());
+    let result = runtime
+        .connect_pcloud_account(
+            "name".into(),
+            "http://127.0.0.1/iris-pcloud#access_token=token&uid=1&hostname=api.pcloud.com&state=other".into(),
+            "expected",
+            runtime.backend_error_guidance(),
+        )
+        .await;
+
+    assert!(result
+        .unwrap_err()
+        .contains("does not match this authorization"));
+}

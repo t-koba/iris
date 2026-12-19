@@ -10,6 +10,12 @@ use iris_backends::webdav::{WebDavAdapter, WebDavBaseUrl, WebDavCredentials};
 use iris_core_domain::types::error::AuthErrorDetail;
 use std::future::Future;
 
+/// A pCloud authorization URL and the state that binds its callback to this attempt.
+pub struct PCloudAuthorization {
+    pub url: String,
+    pub state: String,
+}
+
 impl AppRuntime {
     /// The GUI initializes the runtime on the UI thread before launching its startup tasks.
     pub(super) fn initialize() -> Arc<Self> {
@@ -477,31 +483,50 @@ impl AppRuntime {
         }
     }
 
+    /// Starts one pCloud authorization attempt. The returned state binds the
+    /// pasted callback to this attempt: the implicit flow has no client secret
+    /// or PKCE, so state is the only CSRF binding between them.
     pub fn begin_pcloud_authorization(
         &self,
         client_id: &str,
         redirect_url: &str,
-    ) -> Result<String, String> {
+    ) -> Result<PCloudAuthorization, String> {
         if client_id.trim().is_empty() {
             return Err("pCloud client_id is required".to_string());
         }
         if redirect_url.trim().is_empty() {
             return Err("redirect URL is required".to_string());
         }
-        Ok(format!(
-            "https://my.pcloud.com/oauth2/authorize?response_type=token&client_id={}&redirect_uri={}",
-            url_encode_component(client_id.trim()),
-            url_encode_component(redirect_url.trim())
-        ))
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(|error| error.to_string())?;
+        let state = random
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        Ok(PCloudAuthorization {
+            url: format!(
+                "https://my.pcloud.com/oauth2/authorize?response_type=token&client_id={}&redirect_uri={}&state={}",
+                url_encode_component(client_id.trim()),
+                url_encode_component(redirect_url.trim()),
+                url_encode_component(&state),
+            ),
+            state,
+        })
     }
 
     pub(crate) async fn connect_pcloud_account(
         self: &Arc<Self>,
         display_name: String,
         callback_url: String,
+        expected_state: &str,
         guidance: Arc<BackendErrorGuidance>,
     ) -> Result<CloudSidebarLocation, String> {
         let token_response = parse_pcloud_callback(&callback_url)?;
+        if token_response.state.as_deref() != Some(expected_state) {
+            return Err(
+                "pCloud callback does not match this authorization; authorize again".to_string(),
+            );
+        }
         let api_base = PCloudApiClient::canonical_api_base(&token_response.api_base)
             .map_err(str::to_owned)?
             .to_string();

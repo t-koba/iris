@@ -548,9 +548,10 @@ pub fn start_cloud_authorization(state: &mut AppState) {
             match app_runtime()
                 .begin_pcloud_authorization(&form.pcloud_client_id, &form.pcloud_redirect_url)
             {
-                Ok(url) => {
-                    form.pcloud_auth_url = Some(url.clone());
-                    form.error_message = default_app::open_url(&url)
+                Ok(authorization) => {
+                    form.pcloud_auth_url = Some(authorization.url.clone());
+                    form.pcloud_auth_state = Some(authorization.state);
+                    form.error_message = default_app::open_url(&authorization.url)
                         .err()
                         .map(|error| error.to_string());
                 }
@@ -696,10 +697,20 @@ pub fn perform_connect_cloud(state: &mut AppState) -> Task<Message> {
         CloudProvider::PCloud => {
             let guidance = app_runtime().backend_error_guidance();
             let callback_url = form.pcloud_callback_url.clone();
+            let Some(expected_state) = form.pcloud_auth_state.clone() else {
+                form.error_message =
+                    Some("Authorize in the browser first, then paste the callback URL".to_string());
+                return Task::none();
+            };
             Task::perform(
                 async move {
                     app_runtime()
-                        .connect_pcloud_account(display_name, callback_url, guidance)
+                        .connect_pcloud_account(
+                            display_name,
+                            callback_url,
+                            &expected_state,
+                            guidance,
+                        )
                         .await
                 },
                 single,

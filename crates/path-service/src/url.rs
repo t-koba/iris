@@ -18,6 +18,9 @@ pub struct PCloudTokenResponse {
     pub access_token: String,
     pub account_id: String,
     pub api_base: String,
+    /// Echoed OAuth state, when the callback carries one; callers bind it to
+    /// the authorization attempt they started.
+    pub state: Option<String>,
 }
 
 pub fn short_config_hash(parts: &[&str]) -> String {
@@ -76,11 +79,13 @@ pub fn parse_pcloud_callback(callback_url: &str) -> Result<PCloudTokenResponse, 
         format!("https://{}", hostname.trim_end_matches('/'))
     };
     let api_base = canonical_pcloud_api_base(&api_base)?.to_string();
+    let state = params.get("state").cloned();
 
     Ok(PCloudTokenResponse {
         access_token,
         account_id,
         api_base,
+        state,
     })
 }
 
@@ -140,12 +145,13 @@ mod tests {
     #[test]
     fn parse_pcloud_callback_fragment_extracts_token_uid_and_host() {
         let parsed = parse_pcloud_callback(
-            "http://127.0.0.1/iris-pcloud#access_token=token123&uid=42&hostname=eapi.pcloud.com",
+            "http://127.0.0.1/iris-pcloud#access_token=token123&uid=42&hostname=eapi.pcloud.com&state=abc123",
         )
         .expect("callback should parse");
         assert_eq!(parsed.access_token, "token123");
         assert_eq!(parsed.account_id, "42");
         assert_eq!(parsed.api_base, "https://eapi.pcloud.com");
+        assert_eq!(parsed.state.as_deref(), Some("abc123"));
     }
 
     #[test]
