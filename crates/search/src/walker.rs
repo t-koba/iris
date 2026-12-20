@@ -25,6 +25,8 @@ pub struct WalkStats {
     pub visited_dirs: usize,
     pub skipped_hidden: usize,
     pub skipped_symlinks: usize,
+    /// Entries or subdirectories that could not be read (permission denied, vanished mid-walk).
+    pub skipped_unreadable: usize,
     pub truncated: bool,
     pub cancelled: bool,
 }
@@ -74,7 +76,10 @@ where
             result.stats.cancelled = true;
             return Ok(());
         }
-        let entry = entry?;
+        let Ok(entry) = entry else {
+            result.stats.skipped_unreadable += 1;
+            continue;
+        };
         let path = entry.path();
         let file_name = entry.file_name();
         if !options.include_hidden && is_hidden(&file_name.to_string_lossy()) {
@@ -82,7 +87,10 @@ where
             continue;
         }
 
-        let metadata = fs::symlink_metadata(&path)?;
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            result.stats.skipped_unreadable += 1;
+            continue;
+        };
         if metadata.file_type().is_symlink() {
             result.stats.skipped_symlinks += 1;
             continue;
@@ -95,7 +103,12 @@ where
             return Ok(());
         }
         if is_dir && options.recursive {
-            walk_dir(&path, options, result, is_cancelled)?;
+            // A subdirectory that cannot be opened is skipped, not fatal: one unreadable
+            // folder must not discard the results of the whole tree. The root itself still
+            // fails the walk when it cannot be read.
+            if walk_dir(&path, options, result, is_cancelled).is_err() {
+                result.stats.skipped_unreadable += 1;
+            }
         }
     }
     Ok(())
@@ -532,6 +545,37 @@ mod tests {
         assert_eq!(result.stats.visited_dirs, 1);
         assert!(result.stats.cancelled);
         assert!(!result.stats.truncated);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_local_skips_unreadable_directories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("visible.txt"), b"v").expect("visible");
+        let locked = dir.path().join("locked");
+        fs::create_dir(&locked).expect("locked");
+        fs::write(locked.join("inside.txt"), b"i").expect("inside");
+        let readable = dir.path().join("readable");
+        fs::create_dir(&readable).expect("readable");
+        fs::write(readable.join("nested.txt"), b"n").expect("nested");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("chmod");
+        if fs::read_dir(&locked).is_ok() {
+            // A privileged runner can still read the directory; nothing to observe.
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("restore");
+            return;
+        }
+
+        let result = walk_local(dir.path(), &WalkOptions::default(), || false).expect("walk");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("restore");
+
+        assert_eq!(result.stats.skipped_unreadable, 1);
+        let names: Vec<&str> = result.records.iter().map(|r| r.name.as_str()).collect();
+        assert!(names.contains(&"visible.txt"));
+        assert!(names.contains(&"nested.txt"));
+        assert!(names.contains(&"locked"));
+        assert!(!names.contains(&"inside.txt"));
     }
 
     #[cfg(unix)]
