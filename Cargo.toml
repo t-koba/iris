@@ -100,8 +100,8 @@ heif-oxide = "0.2.0"
 kamadak-exif = "=0.6.2"
 jpeg-decoder = "0.3"
 
-# PDF
-pdfium-render = "0.9"
+# PDF: 0.9.8 changes decoded PDF output, which the parity rehearsal pins exactly.
+pdfium-render = "=0.9.5"
 
 # Video: only the codec, container and scaler APIs used by thumbnails.
 ffmpeg-next = { version = "9.0", default-features = false, features = ["codec", "format", "software-scaling"] }
