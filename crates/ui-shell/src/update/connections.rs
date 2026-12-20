@@ -698,8 +698,7 @@ pub fn perform_connect_cloud(state: &mut AppState) -> Task<Message> {
             let guidance = app_runtime().backend_error_guidance();
             let callback_url = form.pcloud_callback_url.clone();
             let Some(expected_state) = form.pcloud_auth_state.clone() else {
-                form.error_message =
-                    Some("Authorize in the browser first, then paste the callback URL".to_string());
+                form.error_message = Some(tr("connections-pcloud-authorize-first"));
                 return Task::none();
             };
             Task::perform(

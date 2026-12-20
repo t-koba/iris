@@ -538,6 +538,7 @@ connections-pcloud-redirect-label = Redirect URL:
 connections-pcloud-redirect-placeholder = Example: http://127.0.0.1/iris-pcloud
 connections-pcloud-callback-label = Callback URL:
 connections-pcloud-callback-placeholder = Paste the browser URL after authorization
+connections-pcloud-authorize-first = Authorize in the browser first, then paste the callback URL here.
 connections-oauth-client-id-label = Client ID:
 connections-drive-client-id-placeholder = Google OAuth desktop client ID
 connections-drive-client-id-note = In Google Cloud Console, create a Google OAuth client of type Desktop app (not Web application). Enter only its public client ID; never enter a client secret. Iris uses PKCE and stores a refresh token after Google consent.

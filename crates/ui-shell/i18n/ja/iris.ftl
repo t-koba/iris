@@ -534,6 +534,7 @@ connections-pcloud-redirect-label = Redirect URL:
 connections-pcloud-redirect-placeholder = 例: http://127.0.0.1/iris-pcloud
 connections-pcloud-callback-label = 戻りURL:
 connections-pcloud-callback-placeholder = 認証後にブラウザのURLを貼り付け
+connections-pcloud-authorize-first = 先にブラウザーで認可し、コールバック URL を貼り付けてください。
 connections-oauth-client-id-label = クライアント ID:
 connections-drive-client-id-placeholder = デスクトップ用 Google OAuth クライアント ID
 connections-drive-client-id-note = Google Cloud Console で Google OAuth クライアントを作成し、アプリケーションの種類に Desktop app（デスクトップ アプリ）を選んでください（Web application ではありません）。公開クライアント ID のみを入力し、クライアント シークレットは入力しないでください。Iris は PKCE を使い、Google の同意後に更新トークンを保管してアクセスを更新します。
