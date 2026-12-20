@@ -72,6 +72,10 @@ impl Loopback {
         ];
         key.extend([42; 32]);
         let leaf = CertificateDer::from_pem_slice(include_bytes!("fixtures/loopback.pem")).unwrap();
+        // Same reason as `ensure_tls_crypto_provider`: ring is the only linked provider, and
+        // rustls 0.23 cannot build it explicitly without private pieces. The deprecation is
+        // about post-quantum key exchange, which the fixture's Ed25519 certificate does not use.
+        #[allow(deprecated)]
         let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
