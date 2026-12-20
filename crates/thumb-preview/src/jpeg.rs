@@ -41,11 +41,13 @@ pub fn extract_jpeg_thumbnail_from_path(
 }
 
 pub fn extract_embedded_jpeg_thumbnail(data: &[u8], max_dimension: u32) -> Option<ThumbnailResult> {
-    if !has_exif_app1(data) {
-        return None;
-    }
+    // Exif offsets are relative to the TIFF header, which starts after the
+    // "Exif\0\0" identifier inside the APP1 segment.
+    let tiff_data = jpeg_segments(data).find_map(|(marker, payload)| {
+        (marker == 0xE1 && payload.starts_with(b"Exif\0\0")).then(|| &payload[6..])
+    })?;
 
-    extract_exif_thumbnail(data, max_dimension)
+    extract_exif_thumbnail(tiff_data, max_dimension)
 }
 
 /// Marker segments before the scan data, as `(marker, payload after the length field)`.
@@ -85,10 +87,6 @@ fn jpeg_segments(data: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
     })
 }
 
-fn has_exif_app1(data: &[u8]) -> bool {
-    jpeg_segments(data).any(|(marker, payload)| marker == 0xE1 && payload.starts_with(b"Exif\0\0"))
-}
-
 /// Reads the dimensions from the SOF marker.
 pub fn jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     jpeg_segments(data).find_map(|(marker, payload)| {
@@ -101,9 +99,9 @@ pub fn jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     })
 }
 
-fn extract_exif_thumbnail(data: &[u8], max_dimension: u32) -> Option<ThumbnailResult> {
+fn extract_exif_thumbnail(tiff_data: &[u8], max_dimension: u32) -> Option<ThumbnailResult> {
     let reader = exif::Reader::new();
-    let exif_data = reader.read_raw(data.to_vec()).ok()?;
+    let exif_data = reader.read_raw(tiff_data.to_vec()).ok()?;
 
     for field in exif_data.fields() {
         if field.tag == exif::Tag::JPEGInterchangeFormat {
@@ -114,9 +112,9 @@ fn extract_exif_thumbnail(data: &[u8], max_dimension: u32) -> Option<ThumbnailRe
                             if let exif::Value::Long(ref lengths) = len_field.value {
                                 if let Some(&length) = lengths.first() {
                                     let start = offset as usize;
-                                    let end = start + length as usize;
-                                    if end <= data.len() {
-                                        let thumb_data = &data[start..end];
+                                    let end = start.checked_add(length as usize)?;
+                                    if end <= tiff_data.len() {
+                                        let thumb_data = &tiff_data[start..end];
                                         if thumb_data.starts_with(&[0xFF, 0xD8]) {
                                             if let Some((w, h)) = jpeg_dimensions(thumb_data) {
                                                 return fit_existing_or_resize_jpeg(
@@ -313,4 +311,55 @@ fn read_head(path: &Path, max_len: usize) -> Option<Vec<u8>> {
     let n = file.read(&mut buf).ok()?;
     buf.truncate(n);
     Some(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A JPEG whose APP1 Exif segment carries `thumbnail` as its only IFD0 entry pair.
+    fn jpeg_with_exif_thumbnail(thumbnail: &[u8]) -> Vec<u8> {
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II\x2a\x00");
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        let thumbnail_offset = 8 + 2 + 2 * 12 + 4;
+        for (tag, value) in [
+            (0x0201u16, thumbnail_offset as u32),
+            (0x0202, thumbnail.len() as u32),
+        ] {
+            tiff.extend_from_slice(&tag.to_le_bytes());
+            tiff.extend_from_slice(&4u16.to_le_bytes());
+            tiff.extend_from_slice(&1u32.to_le_bytes());
+            tiff.extend_from_slice(&value.to_le_bytes());
+        }
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(thumbnail);
+
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        jpeg.extend_from_slice(&((2 + 6 + tiff.len()) as u16).to_be_bytes());
+        jpeg.extend_from_slice(b"Exif\0\0");
+        jpeg.extend_from_slice(&tiff);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        jpeg
+    }
+
+    fn encoded_jpeg(width: u32, height: u32) -> Vec<u8> {
+        let image = image::RgbImage::from_pixel(width, height, image::Rgb([200, 30, 30]));
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+            .encode_image(&image)
+            .expect("encode test JPEG");
+        bytes
+    }
+
+    #[test]
+    fn embedded_exif_thumbnail_is_read_through_the_tiff_slice() {
+        let thumbnail = encoded_jpeg(16, 16);
+        let result = extract_embedded_jpeg_thumbnail(&jpeg_with_exif_thumbnail(&thumbnail), 256)
+            .expect("embedded preview");
+        assert_eq!(result.source, ThumbnailSource::EmbeddedPreview);
+        assert_eq!((result.width, result.height), (16, 16));
+        assert_eq!(result.data, thumbnail);
+    }
 }
