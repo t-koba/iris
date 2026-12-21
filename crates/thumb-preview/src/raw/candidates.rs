@@ -134,6 +134,12 @@ pub(super) fn candidate_from_segments(
     if contiguous {
         return candidate_from_range(source, offsets[0], total);
     }
+    // Strips of one JPEG are disjoint file regions, so their total cannot
+    // exceed the file itself; overlapping ranges would otherwise reserve many
+    // times the file size from a crafted container.
+    if u64::try_from(total).ok()? > source.len() {
+        return None;
+    }
     let mut bytes = Vec::with_capacity(total);
     for (offset, len) in segments {
         bytes.extend_from_slice(&source.read_range(offset, len)?);
@@ -211,6 +217,24 @@ mod tests {
             .into_bytes(source)
             .expect("read selected JPEG range");
         assert_eq!(Sha256::digest(&extracted), expected);
+    }
+
+    #[test]
+    fn overlapping_strips_cannot_reserve_more_than_the_file() {
+        // Two strips covering the same bytes assemble to twice the file, which
+        // no real JPEG strip layout produces: reject it before reserving.
+        let mut jpeg = vec![0xFF, 0xD8];
+        jpeg.extend_from_slice(&sof0(16, 16));
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        jpeg.resize(MIN_JPEG_BYTES, 0);
+        let source = RecordingSource {
+            data: jpeg.clone(),
+            reads: RefCell::new(Vec::new()),
+        };
+        let len = jpeg.len() as u64;
+
+        assert!(candidate_from_segments(&source, &[0, 0], &[len, len]).is_none());
+        assert!(source.reads.borrow().is_empty());
     }
 
     #[test]
