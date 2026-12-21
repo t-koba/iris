@@ -142,6 +142,40 @@ async fn client_relay_copy_writes_destination_content() {
 }
 
 #[tokio::test]
+async fn unknown_length_relay_reports_exact_bytes() {
+    let mut source = MockBackend::new("webdav-source", false);
+    source.range_read_supported = false;
+    source.read_without_content_length = true;
+    source.metadata_has_size = false;
+    source.metadata_has_etag = false;
+    let payload = b"unknown-length-relay";
+    source.put("photo.bin", payload);
+    let destination = MockBackend::new("local-destination", false);
+    // Keep the receiver alive: a watch value is only stored while someone can read it.
+    let (progress, _rx) = watch::channel(ProgressInfo::single_file(0, None, false));
+
+    let result = client_relay_copy(
+        &source,
+        &make_ref("webdav-source", "photo.bin"),
+        &destination,
+        &make_ref("local-destination", "photo.bin"),
+        &progress,
+        CopyRelayOptions::default(),
+    )
+    .await
+    .expect("unknown length relay should succeed");
+
+    assert_eq!(result.bytes_transferred, payload.len() as u64);
+    assert_eq!(
+        destination.get("photo.bin").as_deref(),
+        Some(payload.as_slice())
+    );
+    let final_progress = progress.borrow().clone();
+    assert_eq!(final_progress.bytes_completed, payload.len() as u64);
+    assert_eq!(final_progress.files_completed, 1);
+}
+
+#[tokio::test]
 async fn conditional_headerless_relay_uses_validated_size_and_rejects_mismatches() {
     async fn transfer(
         body: &[u8],

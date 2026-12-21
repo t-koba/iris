@@ -19,6 +19,7 @@ use iris_jobstore::writer_task::JobStore;
 use std::future::Future;
 use std::mem::MaybeUninit;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::SystemTime;
@@ -62,6 +63,8 @@ struct ProgressReader {
     inner: Pin<Box<dyn AsyncRead + Send>>,
     progress_tx: watch::Sender<ProgressInfo>,
     bytes_read: u64,
+    /// Exact bytes read so far, shared with the caller after the reader is boxed.
+    bytes: Arc<AtomicU64>,
     /// Bytes at the last notification; notify only after a large enough change.
     bytes_last_notified: u64,
     last_notify_at: Instant,
@@ -102,6 +105,7 @@ impl ProgressReader {
             inner,
             progress_tx,
             bytes_read: 0,
+            bytes: Arc::new(AtomicU64::new(0)),
             bytes_last_notified: 0,
             last_notify_at: Instant::now(),
             bytes_total,
@@ -112,6 +116,10 @@ impl ProgressReader {
             cancel_token,
             wait_for_resume: None,
         }
+    }
+
+    fn byte_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.bytes)
     }
 
     fn notify_interval_bytes(&self, now: Instant) -> u64 {
@@ -231,6 +239,7 @@ impl AsyncRead for ProgressReader {
             )));
         };
         this.bytes_read = next_bytes_read;
+        this.bytes.store(next_bytes_read, Ordering::Relaxed);
         if bytes_just_read > 0 {
             let now = Instant::now();
             let delta = this.bytes_read - this.bytes_last_notified;
@@ -751,6 +760,7 @@ async fn write_relay_stream(
         control.pause_receiver(),
         control.cancel_token(),
     );
+    let bytes_read = reader.byte_counter();
 
     let write_result = match dst_backend
         .write_from_reader(dst, Box::pin(reader), total_bytes, on_conflict)
@@ -773,11 +783,13 @@ async fn write_relay_stream(
         destination
     });
 
-    let bytes_read = progress_tx.borrow().bytes_completed;
+    let bytes_read = bytes_read.load(Ordering::Relaxed);
 
     // Batched notifications may have skipped the final value, so send it on completion.
     if let Some(total) = total_bytes {
         let _ = progress_tx.send(ProgressInfo::single_file(total, Some(total), true));
+    } else {
+        let _ = progress_tx.send(ProgressInfo::single_file(bytes_read, None, true));
     }
 
     debug!("client relay copy completed: {} bytes", bytes_read);
