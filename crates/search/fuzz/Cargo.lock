@@ -662,6 +662,7 @@ dependencies = [
  "serde",
  "thiserror",
  "tokio",
+ "unicode-normalization",
 ]
 
 [[package]]
