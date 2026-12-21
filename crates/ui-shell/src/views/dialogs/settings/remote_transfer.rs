@@ -130,6 +130,9 @@ fn labeled_input<'a>(
     let mut input = text_input(placeholder, value)
         .on_input(move |updated| RemoteTransportMessage::EditField(field, updated).into())
         .size(11);
+    if field == crate::remote_transport::EditField::SshPassword {
+        input = input.secure(true);
+    }
     if let Some(width) = input_width {
         input = input.width(width);
     }
