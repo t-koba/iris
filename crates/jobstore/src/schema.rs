@@ -101,62 +101,54 @@ pub fn open(path: Option<&Path>, mmap_bytes: u64) -> rusqlite::Result<Connection
         SCHEMA,
         VersionMismatch::Refuse,
     )?;
-    // Additive migrations: rebuilding the store would orphan resumable uploads.
-    // Legacy completed tasks keep a null installed path: no durable proof exists
-    // of which sibling was installed.
-    let has_installed_path: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('persisted_tasks')
-         WHERE name = 'installed_path')",
-        [],
-        |row| row.get(0),
+    // Additive migrations: rebuilding the store would orphan resumable uploads
+    // and retained originals.
+    ensure_column(
+        &conn,
+        "persisted_tasks",
+        "installed_path",
+        "ALTER TABLE persisted_tasks ADD COLUMN installed_path TEXT;",
     )?;
-    if !has_installed_path {
-        conn.execute_batch("ALTER TABLE persisted_tasks ADD COLUMN installed_path TEXT;")?;
-    }
-    let has_cleanup_pending: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('persisted_multipart_uploads')
-         WHERE name = 'cleanup_pending')",
-        [],
-        |row| row.get(0),
+    ensure_column(
+        &conn,
+        "persisted_multipart_uploads",
+        "cleanup_pending",
+        "ALTER TABLE persisted_multipart_uploads
+         ADD COLUMN cleanup_pending INTEGER NOT NULL DEFAULT 0;",
     )?;
-    if !has_cleanup_pending {
-        conn.execute_batch(
-            "ALTER TABLE persisted_multipart_uploads
-             ADD COLUMN cleanup_pending INTEGER NOT NULL DEFAULT 0;",
-        )?;
-    }
-    let has_file_identity: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('persisted_range_sessions')
-         WHERE name = 'file_identity')",
-        [],
-        |row| row.get(0),
+    ensure_column(
+        &conn,
+        "persisted_range_sessions",
+        "file_identity",
+        "ALTER TABLE persisted_range_sessions ADD COLUMN file_identity TEXT;",
     )?;
-    if !has_file_identity {
-        conn.execute_batch("ALTER TABLE persisted_range_sessions ADD COLUMN file_identity TEXT;")?;
-    }
-    let has_checksum_barrier_generation: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('persisted_range_sessions')
-         WHERE name = 'checksum_barrier_generation')",
-        [],
-        |row| row.get(0),
+    ensure_column(
+        &conn,
+        "persisted_range_sessions",
+        "checksum_barrier_generation",
+        "ALTER TABLE persisted_range_sessions
+         ADD COLUMN checksum_barrier_generation INTEGER NOT NULL DEFAULT 0;",
     )?;
-    if !has_checksum_barrier_generation {
-        conn.execute_batch(
-            "ALTER TABLE persisted_range_sessions
-             ADD COLUMN checksum_barrier_generation INTEGER NOT NULL DEFAULT 0;",
-        )?;
-    }
-    let has_retained_move: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('persisted_jobs')
-         WHERE name = 'retained_move')",
-        [],
-        |row| row.get(0),
+    ensure_column(
+        &conn,
+        "persisted_jobs",
+        "retained_move",
+        "ALTER TABLE persisted_jobs
+         ADD COLUMN retained_move INTEGER NOT NULL DEFAULT 0;",
     )?;
-    if !has_retained_move {
-        conn.execute_batch(
-            "ALTER TABLE persisted_jobs
-             ADD COLUMN retained_move INTEGER NOT NULL DEFAULT 0;",
-        )?;
-    }
     Ok(conn)
+}
+
+/// Add a column that older stores lack. Legacy rows keep the column default:
+/// a completed task has no durable proof of which sibling was installed.
+fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) -> rusqlite::Result<()> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        [table, column],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        conn.execute_batch(ddl)?;
+    }
+    Ok(())
 }
