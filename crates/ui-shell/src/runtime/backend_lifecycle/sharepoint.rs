@@ -298,7 +298,7 @@ impl AppRuntime {
                 )])
             }
             Err(error) => {
-                self.unregister_cloud_root(&virtual_root_path(&id));
+                self.unregister_mount(&virtual_root_path(&id));
                 Err(error)
             }
         }

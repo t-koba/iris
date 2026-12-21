@@ -293,7 +293,7 @@ impl AppRuntime {
             .map(|backend| backend.root_path.clone())
             .collect::<Vec<_>>();
         for root_path in stale_cloud_roots {
-            self.unregister_cloud_root(&root_path);
+            self.unregister_mount(&root_path);
         }
         locations
     }
@@ -467,19 +467,9 @@ impl AppRuntime {
     }
 
     fn unregister_cloud_account_roots(&self, path: &Path) {
-        self.unregister_cloud_root(path);
-        if let Some(shared) = shared_drive_root_for_account(path) {
-            self.unregister_cloud_root(&shared);
-        }
-    }
-
-    fn unregister_cloud_root(&self, path: &Path) {
         self.unregister_mount(path);
-        if let Some(id) = cloud_backend_id_for_root(path) {
-            self.known_remote_paths
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .remove(&id);
+        if let Some(shared) = shared_drive_root_for_account(path) {
+            self.unregister_mount(&shared);
         }
     }
 
@@ -758,24 +748,37 @@ impl AppRuntime {
     }
 
     pub fn unregister_mount(&self, mount_path: &Path) {
-        let mut registered_backends = self
+        let index = self
             .registered_backends
             .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if let Some(index) = registered_backends
+            .unwrap_or_else(|error| error.into_inner())
             .iter()
-            .position(|backend| backend.root_path == mount_path)
-        {
-            let backend = registered_backends.remove(index);
-            let backend_id = backend.backend_id;
-            if let Some(revoker) = backend.oauth_token_revoker {
-                revoker.revoke();
-            }
-            self.registry
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .remove(&backend_id);
+            .position(|backend| backend.root_path == mount_path);
+        if let Some(index) = index {
+            self.take_registered_backend(index);
         }
+    }
+
+    /// Removes one registered backend with everything remembered for it: its adapter,
+    /// its OAuth token and its remote path index.
+    fn take_registered_backend(&self, index: usize) -> RegisteredBackend {
+        let backend = self
+            .registered_backends
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(index);
+        if let Some(revoker) = &backend.oauth_token_revoker {
+            revoker.revoke();
+        }
+        self.registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&backend.backend_id);
+        self.known_remote_paths
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&backend.backend_id);
+        backend
     }
 
     async fn register_cloud_account(

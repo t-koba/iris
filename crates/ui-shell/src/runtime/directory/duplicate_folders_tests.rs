@@ -766,11 +766,11 @@ async fn duplicate_folder_navigation_preserves_object_identity() {
         assert_listing(&state, "b", "leaf");
     }
     runtime.unregister_mount(&root);
-    runtime
+    assert!(!runtime
         .known_remote_paths
         .lock()
         .unwrap()
-        .remove(&backend_id);
+        .contains_key(&backend_id));
 }
 
 fn listing_active(runtime: &AppRuntime, dir: &ObjectRef) -> bool {

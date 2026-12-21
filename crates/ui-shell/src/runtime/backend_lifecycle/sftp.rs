@@ -111,22 +111,15 @@ impl AppRuntime {
             pending.cancel();
         }
         let backend_id = sftp_backend_id(location);
-        let mut backends = self
+        let backends = self
             .registered_backends
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let index = backends
             .iter()
             .position(|backend| backend.backend_id == backend_id)?;
-        let removed = backends.remove(index);
-        self.registry
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(&backend_id);
-        self.known_remote_paths
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(&backend_id);
+        drop(backends);
+        let removed = self.take_registered_backend(index);
         Some(removed.root_path)
     }
 

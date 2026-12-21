@@ -434,7 +434,7 @@ impl AppRuntime {
             vec![location, shared]
         } else {
             if let Some(path) = shared_drive_root_for_account(Path::new(&location.path)) {
-                self.unregister_cloud_root(&path);
+                self.unregister_mount(&path);
             }
             vec![location]
         }
