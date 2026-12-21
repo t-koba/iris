@@ -1264,8 +1264,23 @@ impl RangeWriteSession for PersistentLocalRangeWrite {
             use std::io::{Read, Seek};
             let mut file = stage.open_data()?;
             file.seek(std::io::SeekFrom::Start(range.offset))?;
-            let mut bytes = vec![0; range.length.unwrap_or(0) as usize];
-            file.read_exact(&mut bytes)?;
+            let mut bytes = Vec::new();
+            match range.length {
+                Some(length) => {
+                    let length = usize::try_from(length).map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "range length exceeds the address space",
+                        )
+                    })?;
+                    bytes.resize(length, 0);
+                    file.read_exact(&mut bytes)?;
+                }
+                // The range contract reads to the end when no length is given.
+                None => {
+                    file.read_to_end(&mut bytes)?;
+                }
+            }
             Ok::<_, std::io::Error>(bytes)
         })
         .await

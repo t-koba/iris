@@ -69,6 +69,16 @@ async fn persistent_range_installed_recovery_is_read_only_and_rechecks_identity(
         length: Some(4),
     };
     assert_eq!(session.read_range(range.clone()).await.unwrap(), b"data");
+    assert_eq!(
+        session
+            .read_range(ByteRange {
+                offset: 1,
+                length: None,
+            })
+            .await
+            .unwrap(),
+        b"ata"
+    );
     assert!(session
         .write_range(Box::pin(std::io::Cursor::new(b"oops".to_vec())), range)
         .await
