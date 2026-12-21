@@ -930,7 +930,7 @@ fn filter_chips(model: &FilterModel) -> Vec<String> {
     for kind in &model.kinds {
         chips.push(tr_with(
             "filter-chip-kind",
-            &[("kind", filter_kind_label(*kind).into())],
+            &[("kind", filter_kind_name(*kind).into())],
         ));
     }
     if let Some(size) = &model.size {
@@ -1013,11 +1013,11 @@ fn filter_facet_chips(pane_idx: usize, pane: &PaneState) -> Vec<FilterFacetChip>
         }
         let label = tr_with(
             "filter-chip-kind",
-            &[("kind", filter_kind_label(kind).into())],
+            &[("kind", filter_kind_name(kind).into())],
         );
         chips.push(FilterFacetChip {
             label: facet_label(&label, count),
-            token: format!("kind:{}", filter_kind_token(kind)),
+            token: format!("kind:{}", filter_kind_name(kind)),
         });
     }
 
@@ -1075,18 +1075,7 @@ fn facet_label(label: &str, count: usize) -> String {
     )
 }
 
-fn filter_kind_label(kind: IndexedKind) -> &'static str {
-    match kind {
-        IndexedKind::File => "file",
-        IndexedKind::Directory => "folder",
-        IndexedKind::Image => "image",
-        IndexedKind::Video => "video",
-        IndexedKind::Pdf => "pdf",
-        IndexedKind::Other => "other",
-    }
-}
-
-fn filter_kind_token(kind: IndexedKind) -> &'static str {
+fn filter_kind_name(kind: IndexedKind) -> &'static str {
     match kind {
         IndexedKind::File => "file",
         IndexedKind::Directory => "folder",
