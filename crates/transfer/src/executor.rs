@@ -343,6 +343,7 @@ impl RetainedMoveProposal {
             })?
         };
         let (dst_backend, dst) = self.reservation.relay_target();
+        let retention_cleanup = retention.clone();
         let result = move_via_copy_with_verify_and_control(
             &*self.source,
             &self.pinned,
@@ -357,9 +358,18 @@ impl RetainedMoveProposal {
             },
         )
         .await;
-        // On definite failure the relay itself discards the exact empty
-        // sibling this attempt created, before releasing the source pin
-        // (see execute_copy_delete_move).
+        if result.is_err() {
+            // A definite failure after taking the reservation is discarded by
+            // the relay itself (see execute_copy_delete_move). A relay that
+            // stops earlier, canceled or failed while capturing the source
+            // pin, never reaches that cleanup, so discard the exact empty
+            // sibling here while the source pin is still live. Anything
+            // recorded, drained, non-empty or replaced is preserved.
+            let object = self.pinned.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || retention_cleanup.discard_if_empty(&object))
+                    .await;
+        }
         result
     }
 }
