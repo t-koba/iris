@@ -887,44 +887,24 @@ impl BackendAdapter for LocalFsAdapter {
                 staged
                     .sync_all()
                     .map_err(|e| BackendError::Internal(Box::new(e)))?;
-                target.install(&dst_path, &options.on_conflict)
-            } else {
-                ensure_distinct_files(&src_path, target.path())
-                    .map_err(|error| BackendError::Internal(Box::new(error)))?;
-                let cloned = can_clone
-                    && try_reflink_copy(&src_path, target.path())
-                        .map_err(|e| BackendError::Internal(Box::new(e)))?;
-                if !cloned {
-                    match platform_copy_blocking(&src_path, target.path()) {
-                        Ok(_) => {}
-                        Err(error) if error.should_fallback_to_streaming() => {
-                            stream_file_copy_blocking(&src_path, target.path())
-                                .map_err(|error| BackendError::Internal(Box::new(error)))?;
-                        }
-                        Err(error) => return Err(BackendError::Internal(Box::new(error))),
-                    }
-                }
-                target.install(&dst_path, &options.on_conflict)
+                return target.install(&dst_path, &options.on_conflict);
             }
-            #[cfg(not(windows))]
-            {
-                ensure_distinct_files(&src_path, target.path())
-                    .map_err(|error| BackendError::Internal(Box::new(error)))?;
-                let cloned = can_clone
-                    && try_reflink_copy(&src_path, target.path())
-                        .map_err(|e| BackendError::Internal(Box::new(e)))?;
-                if !cloned {
-                    match platform_copy_blocking(&src_path, target.path()) {
-                        Ok(_) => {}
-                        Err(error) if error.should_fallback_to_streaming() => {
-                            stream_file_copy_blocking(&src_path, target.path())
-                                .map_err(|error| BackendError::Internal(Box::new(error)))?;
-                        }
-                        Err(error) => return Err(BackendError::Internal(Box::new(error))),
+            ensure_distinct_files(&src_path, target.path())
+                .map_err(|error| BackendError::Internal(Box::new(error)))?;
+            let cloned = can_clone
+                && try_reflink_copy(&src_path, target.path())
+                    .map_err(|e| BackendError::Internal(Box::new(e)))?;
+            if !cloned {
+                match platform_copy_blocking(&src_path, target.path()) {
+                    Ok(_) => {}
+                    Err(error) if error.should_fallback_to_streaming() => {
+                        stream_file_copy_blocking(&src_path, target.path())
+                            .map_err(|error| BackendError::Internal(Box::new(error)))?;
                     }
+                    Err(error) => return Err(BackendError::Internal(Box::new(error))),
                 }
-                target.install(&dst_path, &options.on_conflict)
             }
+            target.install(&dst_path, &options.on_conflict)
         })
         .await
         .map_err(|e| BackendError::Internal(Box::new(e)))??;
