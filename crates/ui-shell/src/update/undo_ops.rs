@@ -472,8 +472,14 @@ fn validate_undo_op(op: &UndoableOp, target: UndoValidationTarget) -> Result<(),
 }
 
 fn validate_undo_item_path(path: &Path, item: &UndoItem) -> Result<(), String> {
-    let metadata = std::fs::metadata(path)
-        .map_err(|error| format!("{} is no longer valid: {error}", path.display()))?;
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        // Nothing was recorded about an entry the local filesystem cannot see
+        // (a virtual backend path), so there is nothing to compare here; the
+        // backend reports a missing object when the operation runs.
+        Err(_) if item.size.is_none() && item.mtime.is_none() => return Ok(()),
+        Err(error) => return Err(format!("{} is no longer valid: {error}", path.display())),
+    };
     if let Some(expected_size) = item.size {
         if metadata.len() != expected_size {
             return Err(format!("{} changed since the operation", path.display()));
@@ -990,6 +996,32 @@ mod tests {
         fs::write(&path, "after-change").unwrap();
 
         assert!(validate_undo_op(&op, UndoValidationTarget::Destination).is_err());
+    }
+
+    #[tokio::test]
+    async fn undo_validation_accepts_a_path_without_local_metadata() {
+        // A copy to a virtual backend records no size or mtime (the path is not
+        // on the local filesystem), so validation must not demand local metadata.
+        let dir = TempDir::new().unwrap();
+        let op = UndoableOp {
+            kind: UndoOpKind::Copy,
+            items: vec![UndoItem {
+                source_path: dir.path().join("source.txt"),
+                destination_path: dir.path().join("remote-only.txt"),
+                size: None,
+                mtime: None,
+                trashed_path: None,
+                trash_id: None,
+                normalized_path: None,
+                deletion_instance: None,
+                drive_overwrite: None,
+                drive_transfer_move: None,
+                exact_move: None,
+            }],
+            performed_at: std::time::SystemTime::now(),
+        };
+
+        assert!(validate_undo_op(&op, UndoValidationTarget::Destination).is_ok());
     }
 
     #[tokio::test]
