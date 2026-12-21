@@ -496,14 +496,7 @@ impl BackendAdapter for LocalFsAdapter {
     }
 
     async fn stat(&self, object: &ObjectRef) -> Result<MetadataResult, BackendError> {
-        if let Some(pin) = self.move_source_pin(object)? {
-            return self.pinned_metadata(object, pin, MetadataLevel::L1).await;
-        }
-        let path = self.resolve(object)?;
-        let metadata = fs::metadata(&path)
-            .await
-            .map_err(|e| BackendError::Internal(Box::new(e)))?;
-        Ok(metadata_result(&path, &metadata, MetadataLevel::L1))
+        self.get_metadata(object, MetadataLevel::L1).await
     }
 
     async fn read(
