@@ -589,6 +589,7 @@ mod windows_wic {
     #[link(name = "ole32")]
     extern "system" {
         fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> HRESULT;
+        fn CoUninitialize();
         fn CoCreateInstance(
             rclsid: *const GUID,
             outer: *mut c_void,
@@ -596,6 +597,28 @@ mod windows_wic {
             riid: *const GUID,
             ppv: *mut *mut c_void,
         ) -> HRESULT;
+    }
+
+    /// Owns one COM apartment reference for the calling thread. `CoInitializeEx`
+    /// increments a per-thread count even when it reports `S_FALSE` (COM was already
+    /// initialized), so every non-failing call must be balanced by `CoUninitialize`.
+    struct ComApartment;
+
+    impl ComApartment {
+        fn init() -> Option<Self> {
+            let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED) };
+            if hr < 0 {
+                debug!("WIC: CoInitializeEx failed: 0x{:08x}", hr);
+                return None;
+            }
+            Some(Self)
+        }
+    }
+
+    impl Drop for ComApartment {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() }
+        }
     }
 
     /// RAII wrapper that releases the COM object.
@@ -618,14 +641,9 @@ mod windows_wic {
     }
 
     pub fn decode_with_wic(file_path: &Path, max_dimension: u32) -> Option<ThumbnailResult> {
+        // The apartment guard outlives every COM object created below.
+        let _apartment = ComApartment::init()?;
         unsafe {
-            // Returns S_FALSE (1) when COM is already initialized, which is fine.
-            let hr = CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED);
-            if hr < 0 && hr != 1 {
-                debug!("WIC: CoInitializeEx failed: 0x{:08x}", hr);
-                return None;
-            }
-
             let mut factory_raw: *mut c_void = std::ptr::null_mut();
             let hr = CoCreateInstance(
                 &CLSID_WIC_IMAGING_FACTORY,
