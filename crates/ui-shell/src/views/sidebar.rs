@@ -684,7 +684,7 @@ fn system_item_row<'a>(
 
 fn item_badge(item: &crate::state::SidebarItem) -> Element<'_, Message> {
     let [r, g, b, a] = item.badge_color;
-    theme::icon_badge_colored(&item.badge, Color::from_rgba(r, g, b, a))
+    theme::icon_badge(&item.badge, Color::from_rgba(r, g, b, a))
 }
 
 /// Only the drag handle starts a drag; clicking the name navigates.

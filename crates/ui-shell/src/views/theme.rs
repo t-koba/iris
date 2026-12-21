@@ -382,10 +382,6 @@ pub fn icon_badge<'a, M: 'a>(label: &str, bg: Color) -> Element<'a, M> {
         .into()
 }
 
-pub fn icon_badge_colored<'a, M: 'a>(label: &str, color: Color) -> Element<'a, M> {
-    icon_badge(label, color)
-}
-
 pub fn file_icon_ex<'a, M: 'a>(is_dir: bool, is_symlink: bool, theme: &Theme) -> Element<'a, M> {
     let palette = theme.extended_palette();
     let base_icon = if is_dir {
