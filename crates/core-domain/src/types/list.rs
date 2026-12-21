@@ -2,6 +2,7 @@ use crate::types::metadata::MetadataLevel;
 use crate::types::object::ObjectRef;
 use std::path::Path;
 use std::time::SystemTime;
+use unicode_normalization::{is_nfc, UnicodeNormalization};
 
 /// Opaque pagination cursor: a continuation token for cloud backends, an offset for LocalFS.
 #[derive(Clone, Debug)]
@@ -145,7 +146,7 @@ impl ListEntry {
     pub fn sort_name_key_for(name: &str) -> String {
         use std::fmt::Write;
 
-        let lower = name.to_lowercase();
+        let lower = Self::sort_fold(name);
         let mut key = String::with_capacity(lower.len() + 8);
         let mut chars = lower.chars().peekable();
         while let Some(c) = chars.next() {
@@ -170,8 +171,18 @@ impl ListEntry {
         Path::new(name)
             .extension()
             .and_then(|extension| extension.to_str())
-            .map(str::to_lowercase)
+            .map(Self::sort_fold)
             .unwrap_or_default()
+    }
+
+    /// Case-folded, composed form of `text`: one name has one sort position no
+    /// matter which spelling a backend hands out (APFS stores NFD, SMB NFC).
+    fn sort_fold(text: &str) -> String {
+        let mut folded = text.to_lowercase();
+        if !is_nfc(&folded) {
+            folded = folded.nfc().collect();
+        }
+        folded
     }
 
     pub fn metadata_pending(&self) -> bool {
@@ -302,6 +313,22 @@ mod tests {
         assert_eq!(
             ordered_by_name_key(&["写真10", "写真2"]),
             ["写真2", "写真10"]
+        );
+    }
+
+    #[test]
+    fn sort_name_key_gives_one_name_one_position_whatever_its_spelling() {
+        let nfc = "Caf\u{e9}.JPG";
+        let nfd = "Cafe\u{301}.jpg";
+
+        assert_eq!(ListEntry::sort_name_key_for(nfd), "caf\u{e9}.jpg");
+        assert_eq!(
+            ListEntry::sort_name_key_for(nfc),
+            ListEntry::sort_name_key_for(nfd)
+        );
+        assert_eq!(
+            ListEntry::sort_extension_key_for(nfc),
+            ListEntry::sort_extension_key_for(nfd)
         );
     }
 
