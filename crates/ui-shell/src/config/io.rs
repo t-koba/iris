@@ -112,7 +112,7 @@ async fn load_config_at(dir: Option<&Path>, store: &dyn CredentialStore) -> Layo
         window_y: layout.window_y.filter(|value| value.is_finite()),
         preview_position: layout.preview_position,
         dual_pane_enabled: layout.dual_pane_enabled,
-        pane_split_ratio: layout.pane_split_ratio,
+        pane_split_ratio: layout.pane_split_ratio.clamp(0.1, 0.9),
         sidebar_visible: layout.sidebar_visible,
         preview_panel_visible: layout.preview_panel_visible,
         properties_panel_visible: layout.properties_panel_visible,
