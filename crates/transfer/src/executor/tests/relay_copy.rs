@@ -1,4 +1,6 @@
 //! Relay and copy behavior tests: progress reporting, headerless relays,
+//! range and chunked copies, mtime preservation, and retry of transient
+//! read and write failures.
 use super::support::*;
 use super::*;
 

@@ -1,4 +1,6 @@
 //! Move-safety and pinned-move behavior tests: verification-gated deletes,
+//! cancellation before and at verification completion, pin release on
+//! failure, and retained-move recovery proposals.
 use super::support::*;
 use super::*;
 
