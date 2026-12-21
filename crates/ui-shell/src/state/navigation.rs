@@ -386,6 +386,13 @@ impl PaneState {
         if self.history_index < self.navigation_history.len() {
             self.navigation_history.truncate(self.history_index);
         }
+        // Re-entering the directory already at the top (clicking the current
+        // breadcrumb, resolving to the same place again) must not add a
+        // duplicate stop that makes Back appear to do nothing once.
+        if self.navigation_history.last() == Some(&target) {
+            self.history_index = self.navigation_history.len();
+            return;
+        }
         self.navigation_history.push(target);
         self.history_index = self.navigation_history.len();
     }

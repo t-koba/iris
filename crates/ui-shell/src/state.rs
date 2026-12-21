@@ -823,6 +823,24 @@ mod tests {
     }
 
     #[test]
+    fn reentering_the_current_directory_keeps_one_history_stop() {
+        let mut pane = PaneState::default();
+        let home = DirectoryTarget::Path("/home".into());
+        let documents = DirectoryTarget::Path("/home/documents".into());
+        pane.push_to_history(home.clone());
+        pane.push_to_history(documents.clone());
+        pane.push_to_history(documents.clone());
+
+        assert_eq!(
+            pane.navigation_history,
+            vec![home.clone(), documents.clone()]
+        );
+        assert_eq!(pane.history_index, 2);
+        assert_eq!(pane.go_back(), Some(home));
+        assert_eq!(pane.go_forward(), Some(documents));
+    }
+
+    #[test]
     fn tabs_close_adjusts_active_index_without_closing_last_tab() {
         let mut state = AppState::default();
         state.open_tab(0);
