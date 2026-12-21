@@ -720,35 +720,43 @@ impl BackendAdapter for LocalFsAdapter {
             &self.range_staging_path(dst, session_id)?,
         )
         .map_err(|e| BackendError::Internal(Box::new(e)))?;
-        std::fs::create_dir_all(dir.parent().expect("staging parent"))
-            .map_err(|e| BackendError::Internal(Box::new(e)))?;
-        use iris_platform_integration::staging::{InstalledStage, OwnedStage};
-        let stage = match OwnedStage::reopen(&dir, binding, final_size) {
-            Ok(stage) => {
-                if let Some(recorded) = file_identity {
-                    if stage
-                        .file_identity()
-                        .map_err(|e| BackendError::Internal(Box::new(e)))?
-                        != recorded
-                    {
-                        return Err(BackendError::Internal(Box::new(std::io::Error::other(
-                            "range file identity mismatch",
-                        ))));
+        let binding = binding.to_owned();
+        let file_identity = file_identity.map(str::to_owned);
+        let stage_path = dst_path.clone();
+        // Reopening a stage touches the file system; keep it off the async workers
+        // like every other staging operation in this adapter.
+        let stage = tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(dir.parent().expect("staging parent"))
+                .map_err(|e| BackendError::Internal(Box::new(e)))?;
+            use iris_platform_integration::staging::{InstalledStage, OwnedStage};
+            match OwnedStage::reopen(&dir, &binding, final_size) {
+                Ok(stage) => {
+                    if let Some(recorded) = file_identity.as_deref() {
+                        if stage
+                            .file_identity()
+                            .map_err(|e| BackendError::Internal(Box::new(e)))?
+                            != recorded
+                        {
+                            return Err(BackendError::Internal(Box::new(std::io::Error::other(
+                                "range file identity mismatch",
+                            ))));
+                        }
                     }
+                    Ok(PersistentRangeFile::Staged(stage))
                 }
-                PersistentRangeFile::Staged(stage)
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let Some(file_identity) = file_identity.as_deref() else {
+                        return Err(BackendError::Internal(Box::new(error)));
+                    };
+                    InstalledStage::reopen(&dir, &binding, final_size, &stage_path, file_identity)
+                        .map(PersistentRangeFile::Installed)
+                        .map_err(|e| BackendError::Internal(Box::new(e)))
+                }
+                Err(error) => Err(BackendError::Internal(Box::new(error))),
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let Some(file_identity) = file_identity else {
-                    return Err(BackendError::Internal(Box::new(error)));
-                };
-                PersistentRangeFile::Installed(
-                    InstalledStage::reopen(&dir, binding, final_size, &dst_path, file_identity)
-                        .map_err(|e| BackendError::Internal(Box::new(e)))?,
-                )
-            }
-            Err(error) => return Err(BackendError::Internal(Box::new(error))),
-        };
+        })
+        .await
+        .map_err(|e| BackendError::Internal(Box::new(e)))??;
         Ok(Box::new(PersistentLocalRangeWrite {
             stage: std::sync::Arc::new(stage),
             dst_path,
