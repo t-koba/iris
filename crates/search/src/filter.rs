@@ -115,6 +115,8 @@ pub struct FilterHit<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContentSnippet {
     pub snippet: String,
+    /// Byte range of the match inside the text the snippet was taken from:
+    /// the searched text itself, or its normalized form when only that matched.
     pub match_byte_range: std::ops::Range<usize>,
 }
 
@@ -263,18 +265,25 @@ pub fn verify_content_match(
         return None;
     }
 
-    find_case_insensitive(text, query)
+    if let Some(range) = find_case_insensitive(text, query)
         .or_else(|| find_case_insensitive(text, &normalized_query))
-        .or_else(|| {
-            let normalized_text = normalize_text(text);
-            normalized_text
-                .contains(&normalized_query)
-                .then_some(0..text.len().min(first_n_chars_end(text, context_chars * 2)))
-        })
-        .map(|range| ContentSnippet {
+    {
+        return Some(ContentSnippet {
             snippet: snippet_around(text, range.clone(), context_chars),
             match_byte_range: range,
-        })
+        });
+    }
+
+    // Only the normalized form matches. Its folds can change byte lengths
+    // across characters, so there is no exact range back in `text`; show the
+    // match where it is in the normalized text instead of the head of `text`,
+    // which may not contain it at all.
+    let normalized_text = normalize_text(text);
+    let range = find_case_insensitive(&normalized_text, &normalized_query)?;
+    Some(ContentSnippet {
+        snippet: snippet_around(&normalized_text, range.clone(), context_chars),
+        match_byte_range: range,
+    })
 }
 
 fn matches_gps_filter(record: &SegmentRecord, filter: &GpsFilter) -> bool {
@@ -383,13 +392,6 @@ fn next_char_boundary(text: &str, byte_index: usize, max_chars: usize) -> usize 
         .char_indices()
         .nth(max_chars)
         .map(|(index, _)| byte_index + index)
-        .unwrap_or(text.len())
-}
-
-fn first_n_chars_end(text: &str, max_chars: usize) -> usize {
-    text.char_indices()
-        .nth(max_chars)
-        .map(|(index, _)| index)
         .unwrap_or(text.len())
 }
 
@@ -520,6 +522,17 @@ mod tests {
             let snippet = verify_content_match(text, "請求書", 2).expect("snippet");
             assert_eq!(&text[snippet.match_byte_range.clone()], "請求書", "{text}");
         }
+    }
+
+    #[test]
+    fn verify_content_match_shows_a_match_found_only_after_normalization() {
+        // The text is NFD (as macOS stores it) and the query NFC: the direct
+        // match fails, so the snippet must come from the normalized text
+        // around the match, not from the head of the text.
+        let text = "前置き前置き前置き前置き Cafe\u{301} 明細";
+        let snippet = verify_content_match(text, "caf\u{e9}", 3).expect("snippet");
+
+        assert!(snippet.snippet.contains("caf\u{e9}"), "{}", snippet.snippet);
     }
 
     #[test]
