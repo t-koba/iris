@@ -19,7 +19,8 @@ use iris_smb_client::{
     stat_path, write_file_at, write_file_chunks_pipelined, Smb2CreateDisposition,
     Smb2CreateResponse, Smb2FileAttributes, Smb2FileBasicInformation, SmbClientError,
     SmbConnectionActor, SmbConnectionError, SmbDirectoryEntry, SmbDirectoryEnumeration, SmbHandle,
-    SmbNtStatus, SmbReadRange, DEFAULT_READ_CHUNK_LENGTH, DEFAULT_WRITE_CHUNK_LENGTH,
+    SmbNtStatus, SmbReadRange, SmbTransportError, DEFAULT_READ_CHUNK_LENGTH,
+    DEFAULT_WRITE_CHUNK_LENGTH,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use std::collections::HashMap;
@@ -1620,9 +1621,18 @@ fn smb_network_error(operation: &'static str, error: SmbConnectionError) -> Back
             "SMB native {operation} failed: {error}"
         ))));
     }
+    // The shell selects a timeout-specific message from this flag, so a
+    // request deadline or a socket timeout must not read as a generic failure.
+    let is_timeout = match &error {
+        SmbConnectionError::RequestTimedOut { .. } => true,
+        SmbConnectionError::Transport(SmbTransportError::Io(error)) => {
+            error.kind() == std::io::ErrorKind::TimedOut
+        }
+        _ => false,
+    };
     BackendError::Network(NetworkErrorDetail {
         message: format!("SMB native {operation} failed: {error}"),
-        is_timeout: false,
+        is_timeout,
     })
 }
 

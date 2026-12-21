@@ -94,3 +94,42 @@ fn smb_status_and_fsctl_errors_do_not_trigger_connection_retries() {
     assert!(matches!(fsctl_status, BackendError::Internal(_)));
     assert!(matches!(disconnect, BackendError::Network(_)));
 }
+
+#[test]
+fn smb_timeouts_are_reported_as_timeouts() {
+    let deadline = smb_network_error("read", SmbConnectionError::RequestTimedOut { seconds: 30 });
+    let socket = smb_network_error(
+        "read",
+        SmbConnectionError::Transport(SmbTransportError::Io(std::io::Error::from(
+            std::io::ErrorKind::TimedOut,
+        ))),
+    );
+    let refused = smb_network_error(
+        "read",
+        SmbConnectionError::Transport(SmbTransportError::Io(std::io::Error::from(
+            std::io::ErrorKind::ConnectionRefused,
+        ))),
+    );
+
+    assert!(matches!(
+        deadline,
+        BackendError::Network(NetworkErrorDetail {
+            is_timeout: true,
+            ..
+        })
+    ));
+    assert!(matches!(
+        socket,
+        BackendError::Network(NetworkErrorDetail {
+            is_timeout: true,
+            ..
+        })
+    ));
+    assert!(matches!(
+        refused,
+        BackendError::Network(NetworkErrorDetail {
+            is_timeout: false,
+            ..
+        })
+    ));
+}
