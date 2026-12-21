@@ -169,11 +169,11 @@ fn async_backend_errors_follow_ui_locale_at_startup_and_after_change() {
             runtime.set_ui_locale(changed_locale);
         }
         let guidance = runtime.backend_error_guidance();
-        let expected = tr("backend-error-internal");
+        let expected = tr("backend-error-not-found");
         let (runtime, path, object) = (runtime.clone(), path.clone(), object.clone());
         std::thread::spawn(move || {
             initialize(Some(worker_locale));
-            assert_ne!(tr("backend-error-internal"), expected);
+            assert_ne!(tr("backend-error-not-found"), expected);
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -213,7 +213,7 @@ fn backend_error_keeps_launch_locale_while_stat_is_in_flight() {
     let temp = tempfile::tempdir().unwrap();
     let runtime = AppRuntime::initialize_in(temp.path());
     let object = missing_backend_root(&runtime, temp.path());
-    let expected = tr("backend-error-internal");
+    let expected = tr("backend-error-not-found");
     let guidance = runtime.backend_error_guidance();
 
     tokio::runtime::Builder::new_current_thread()
@@ -229,7 +229,7 @@ fn backend_error_keeps_launch_locale_while_stat_is_in_flight() {
             assert!(iced::futures::poll!(&mut pending).is_pending());
 
             runtime.set_ui_locale(Some("en"));
-            let current = tr("backend-error-internal");
+            let current = tr("backend-error-not-found");
             assert_ne!(current, expected);
             release.send(()).unwrap();
             blocker.await.unwrap().unwrap();
