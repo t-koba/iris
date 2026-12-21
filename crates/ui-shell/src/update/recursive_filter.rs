@@ -161,24 +161,23 @@ pub(super) fn recursive_filter_task(request: RecursiveFilterRequest) -> Task<Mes
                     match event {
                         FilterEvent::Started { .. } => {}
                         FilterEvent::Hits(hits) => {
-                            let items = hits
-                                .into_iter()
-                                .map(|hit| {
-                                    let annotation = recursive_content_annotation(
-                                        hit.content_candidate,
-                                        hit.record,
-                                        &filter_text,
-                                        pdf_limits,
-                                        &pdf_scan_labels,
-                                    );
-                                    (
-                                        hit.record.path.clone(),
-                                        annotation,
-                                        hit.record.local_path_is_lossy,
-                                        hit.record.native_locator.clone(),
-                                    )
-                                })
-                                .collect::<Vec<_>>();
+                            let mut items = Vec::with_capacity(hits.len());
+                            for hit in hits {
+                                let annotation = recursive_content_annotation(
+                                    hit.content_candidate,
+                                    hit.record,
+                                    &filter_text,
+                                    pdf_limits,
+                                    &pdf_scan_labels,
+                                )
+                                .await;
+                                items.push((
+                                    hit.record.path.clone(),
+                                    annotation,
+                                    hit.record.local_path_is_lossy,
+                                    hit.record.native_locator.clone(),
+                                ));
+                            }
                             if cancellation_token.is_cancelled() {
                                 return;
                             }
@@ -463,6 +462,7 @@ async fn list_entries_for_paths_with_annotations(
     entries
 }
 
+#[derive(Clone)]
 struct PdfScanLabels {
     incomplete: String,
     unknown: String,
@@ -477,7 +477,7 @@ impl PdfScanLabels {
     }
 }
 
-fn recursive_content_annotation(
+async fn recursive_content_annotation(
     content_candidate: bool,
     record: &SegmentRecord,
     query: &str,
@@ -487,7 +487,15 @@ fn recursive_content_annotation(
     if record.local_path_is_lossy || !content_candidate || record.kind != IndexedKind::Pdf {
         return None;
     }
-    pdf_content_snippet(Path::new(&record.path), query, limits, labels)
+    // Parsing a PDF is blocking work with megabyte budgets; keep it off the
+    // async executor exactly like the signature extraction above.
+    let path = PathBuf::from(&record.path);
+    let query = query.to_string();
+    let labels = labels.clone();
+    tokio::task::spawn_blocking(move || pdf_content_snippet(&path, &query, limits, &labels))
+        .await
+        .ok()
+        .flatten()
 }
 
 fn pdf_content_snippet(
@@ -673,7 +681,7 @@ mod tests {
         };
         for record in &records {
             let annotation =
-                recursive_content_annotation(true, record, &model.text, limits, &labels);
+                recursive_content_annotation(true, record, &model.text, limits, &labels).await;
             if record.local_path_is_lossy {
                 assert!(
                     record.content_signature.is_none(),
@@ -857,8 +865,9 @@ mod tests {
         );
         crate::i18n::initialize(Some("en"));
         let labels = PdfScanLabels::localized();
-        let snippet =
-            recursive_content_annotation(true, &records[0], &model.text, limits, &labels).unwrap();
+        let snippet = recursive_content_annotation(true, &records[0], &model.text, limits, &labels)
+            .await
+            .unwrap();
         assert!(snippet.contains("incomplete") && snippet.contains("unknown"));
         let found = pdf_content_snippet(&path, "inv", limits, &labels).unwrap();
         assert!(found.contains("inv") && found.contains("incomplete"));
