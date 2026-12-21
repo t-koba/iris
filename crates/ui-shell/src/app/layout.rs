@@ -626,7 +626,7 @@ fn view_with_command_palette<'a>(
             .enumerate()
         {
             let selected = index == selected_index;
-            let shortcut = item.shortcut.unwrap_or_default().to_string();
+            let shortcut = item.shortcut.clone().unwrap_or_default();
             let row: Row<'_, Message> = Row::new()
                 .push(text(item.label.clone()).size(13).width(Length::Fill))
                 .push(

@@ -260,16 +260,8 @@ pub(super) fn build_shortcuts_settings_section<'a>(
     let overrides =
         serde_json::from_str::<Vec<crate::config::ShortcutOverride>>(shortcut_overrides_json_input)
             .unwrap_or_default();
-    let assignments =
-        crate::input::keyboard::shortcut_assignments(&overrides).unwrap_or_else(|_| {
-            crate::input::keyboard::default_shortcuts()
-                .iter()
-                .map(|shortcut| crate::input::keyboard::ShortcutAssignment {
-                    action: shortcut.action,
-                    combos: shortcut.combo.to_string(),
-                })
-                .collect()
-        });
+    let assignments = crate::input::keyboard::shortcut_assignments(&overrides)
+        .unwrap_or_else(|_| crate::input::keyboard::default_shortcuts());
     let mut shortcuts = column![].spacing(4);
     for shortcut in assignments {
         let is_recording = shortcut_recording_action == Some(shortcut.action);

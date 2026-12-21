@@ -8,7 +8,7 @@ pub const COMMAND_PALETTE_VISIBLE_LIMIT: usize = 8;
 pub struct CommandPaletteItem {
     pub id: &'static str,
     pub label: String,
-    pub shortcut: Option<&'static str>,
+    pub shortcut: Option<String>,
     pub message: Message,
 }
 
@@ -43,7 +43,7 @@ struct CommandSpec {
     id: &'static str,
     label_key: &'static str,
     keywords: &'static str,
-    shortcut: Option<&'static str>,
+    shortcut: Option<String>,
     message: Message,
 }
 
@@ -88,6 +88,13 @@ pub fn command_palette_results(state: &AppState) -> Vec<CommandPaletteItem> {
 }
 
 fn command_specs(state: &AppState) -> Vec<CommandSpec> {
+    let shortcuts = crate::input::keyboard::effective_shortcuts(state);
+    let shortcut = |action: &str| {
+        shortcuts
+            .iter()
+            .find(|assignment| assignment.action == action)
+            .map(|assignment| assignment.combos.clone())
+    };
     let pane_idx = state.active_pane;
     let pane = state.active_pane();
     let active_tab = state.pane_tabs(pane_idx).active_index();
@@ -101,14 +108,14 @@ fn command_specs(state: &AppState) -> Vec<CommandSpec> {
             "open_selected",
             "command-open-selected",
             "open selected item file folder",
-            Some("Enter / CmdOrCtrl+O"),
+            shortcut("open_selected"),
             Message::OpenSelected,
         ));
         commands.push(command(
             "copy_selected",
             "command-copy-selected",
             "copy selected items clipboard",
-            Some("CmdOrCtrl+C"),
+            shortcut("copy"),
             Message::CopySelected,
         ));
         if availability.can_mutate {
@@ -116,14 +123,14 @@ fn command_specs(state: &AppState) -> Vec<CommandSpec> {
                 "cut_selected",
                 "command-cut-selected",
                 "cut selected items clipboard",
-                Some("CmdOrCtrl+X"),
+                shortcut("cut"),
                 Message::CutSelected,
             ));
             commands.push(command(
                 "delete_selected",
                 "command-delete-selected",
                 "delete selected items trash",
-                Some("Delete"),
+                shortcut("delete"),
                 Message::DeleteSelected,
             ));
         }
@@ -134,7 +141,7 @@ fn command_specs(state: &AppState) -> Vec<CommandSpec> {
                 "rename",
                 "command-rename",
                 "rename focused item",
-                Some("F2"),
+                shortcut("rename"),
                 Message::Rename(index),
             ));
         }
@@ -153,7 +160,7 @@ fn command_specs(state: &AppState) -> Vec<CommandSpec> {
             "paste",
             "command-paste",
             "paste clipboard",
-            Some("CmdOrCtrl+V"),
+            shortcut("paste"),
             Message::Paste,
         ));
     }
@@ -162,7 +169,7 @@ fn command_specs(state: &AppState) -> Vec<CommandSpec> {
             "undo",
             "command-undo",
             "undo last operation",
-            Some("CmdOrCtrl+Z"),
+            shortcut("undo"),
             Message::Undo,
         ));
     }
@@ -171,7 +178,7 @@ fn command_specs(state: &AppState) -> Vec<CommandSpec> {
             "redo",
             "command-redo",
             "redo operation",
-            Some("CmdOrCtrl+Shift+Z"),
+            shortcut("redo"),
             Message::Redo,
         ));
     }
@@ -198,14 +205,14 @@ fn command_specs(state: &AppState) -> Vec<CommandSpec> {
             "quick_look",
             "command-quick-look",
             "quick look preview space",
-            Some("Space"),
+            shortcut("toggle_quick_look"),
             Message::ToggleQuickLook,
         ),
         command(
             "edit_path",
             "command-edit-path",
             "edit path location go",
-            Some(crate::input::keyboard::edit_path_display_combo()),
+            shortcut("edit_path"),
             NavigationMessage::EditPath {
                 pane: state.active_pane,
             }
@@ -215,7 +222,7 @@ fn command_specs(state: &AppState) -> Vec<CommandSpec> {
             "refresh",
             "command-refresh",
             "reload refresh",
-            Some("CmdOrCtrl+R / F5"),
+            shortcut("refresh"),
             Message::Refresh,
         ),
         command(
@@ -243,7 +250,7 @@ fn command_specs(state: &AppState) -> Vec<CommandSpec> {
             "toggle_hidden_files",
             "command-toggle-hidden-files",
             "hidden files dotfiles show hide",
-            Some("CmdOrCtrl+Shift+."),
+            shortcut("toggle_hidden_files"),
             Message::ToggleHiddenFiles,
         ),
         command(
@@ -257,35 +264,35 @@ fn command_specs(state: &AppState) -> Vec<CommandSpec> {
             "back",
             "command-back",
             "back navigation history",
-            Some("CmdOrCtrl+[ / Backspace"),
+            shortcut("back"),
             NavigationMessage::Back.into(),
         ),
         command(
             "forward",
             "command-forward",
             "forward navigation history",
-            Some("CmdOrCtrl+]"),
+            shortcut("forward"),
             NavigationMessage::Forward.into(),
         ),
         command(
             "up",
             "command-up",
             "parent folder up",
-            Some("CmdOrCtrl+Backspace"),
+            shortcut("up"),
             NavigationMessage::Up.into(),
         ),
         command(
             "new_tab",
             "command-new-tab",
             "new tab",
-            Some("CmdOrCtrl+T"),
+            shortcut("new_tab"),
             TabMessage::New { pane: pane_idx }.into(),
         ),
         command(
             "duplicate_tab",
             "command-duplicate-tab",
             "duplicate tab",
-            Some("CmdOrCtrl+Shift+T"),
+            shortcut("duplicate_tab"),
             TabMessage::Duplicate {
                 pane: pane_idx,
                 tab: active_tab,
@@ -296,7 +303,7 @@ fn command_specs(state: &AppState) -> Vec<CommandSpec> {
             "close_tab",
             "command-close-tab",
             "close tab",
-            Some("CmdOrCtrl+W"),
+            shortcut("close_tab"),
             TabMessage::Close {
                 pane: pane_idx,
                 tab: active_tab,
@@ -307,7 +314,7 @@ fn command_specs(state: &AppState) -> Vec<CommandSpec> {
             "next_tab",
             "command-next-tab",
             "next tab switch",
-            Some("Ctrl+Tab"),
+            shortcut("next_tab"),
             TabMessage::SwitchNext { pane: pane_idx }.into(),
         ),
         command(
@@ -321,7 +328,7 @@ fn command_specs(state: &AppState) -> Vec<CommandSpec> {
             "focus_filter",
             "command-focus-filter",
             "filter search focus",
-            Some("CmdOrCtrl+F"),
+            shortcut("focus_filter"),
             Message::FocusFilter,
         ),
         command(
@@ -337,7 +344,7 @@ fn command_specs(state: &AppState) -> Vec<CommandSpec> {
             "create_folder",
             "command-create-folder",
             "new folder directory",
-            Some(crate::input::keyboard::create_folder_display_combo()),
+            shortcut("create_folder"),
             Message::CreateFolder,
         ));
     }
@@ -349,7 +356,7 @@ fn command(
     id: &'static str,
     label_key: &'static str,
     keywords: &'static str,
-    shortcut: Option<&'static str>,
+    shortcut: Option<String>,
     message: Message,
 ) -> CommandSpec {
     CommandSpec {
@@ -405,6 +412,28 @@ mod tests {
         assert!(ids.contains(&"open_selected"));
         assert!(ids.contains(&"rename"));
         assert!(ids.contains(&"delete_selected"));
+    }
+
+    #[test]
+    fn command_palette_shows_the_effective_shortcut_after_an_override() {
+        let mut state = AppState::default();
+        {
+            let pane = state.pane_mut(0);
+            pane.entries = vec![local_entry("/tmp/report.pdf", false)];
+            pane.sort_entries();
+            pane.select_single(0);
+        }
+        state.shortcut_overrides = vec![crate::config::ShortcutOverride {
+            action: "copy".to_string(),
+            combo: "Shift+Y".to_string(),
+        }];
+
+        let shortcut = command_palette_results(&state)
+            .into_iter()
+            .find(|item| item.id == "copy_selected")
+            .and_then(|item| item.shortcut);
+
+        assert_eq!(shortcut.as_deref(), Some("Shift+Y"));
     }
 
     #[test]

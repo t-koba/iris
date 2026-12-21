@@ -89,129 +89,22 @@ impl ShortcutAction {
     }
 }
 
-pub struct ShortcutDescription {
-    pub action: &'static str,
-    pub combo: &'static str,
-}
-
 pub struct ShortcutAssignment {
     pub action: &'static str,
     pub combos: String,
 }
 
-pub fn default_shortcuts() -> &'static [ShortcutDescription] {
-    &[
-        ShortcutDescription {
-            action: "select_all",
-            combo: "CmdOrCtrl+A",
-        },
-        ShortcutDescription {
-            action: "copy",
-            combo: "CmdOrCtrl+C",
-        },
-        ShortcutDescription {
-            action: "cut",
-            combo: "CmdOrCtrl+X",
-        },
-        ShortcutDescription {
-            action: "paste",
-            combo: "CmdOrCtrl+V",
-        },
-        ShortcutDescription {
-            action: "refresh",
-            combo: "CmdOrCtrl+R / F5",
-        },
-        ShortcutDescription {
-            action: "open_selected",
-            combo: "Enter / CmdOrCtrl+O",
-        },
-        ShortcutDescription {
-            action: "open_command_palette",
-            combo: "CmdOrCtrl+P",
-        },
-        ShortcutDescription {
-            action: "toggle_quick_look",
-            combo: "Space",
-        },
-        ShortcutDescription {
-            action: "create_folder",
-            combo: CREATE_FOLDER_DISPLAY_COMBO,
-        },
-        ShortcutDescription {
-            action: "edit_path",
-            combo: EDIT_PATH_DISPLAY_COMBO,
-        },
-        ShortcutDescription {
-            action: "toggle_hidden_files",
-            combo: "CmdOrCtrl+Shift+.",
-        },
-        ShortcutDescription {
-            action: "rename",
-            combo: "F2",
-        },
-        ShortcutDescription {
-            action: "delete",
-            combo: "Delete",
-        },
-        ShortcutDescription {
-            action: "undo",
-            combo: "CmdOrCtrl+Z",
-        },
-        ShortcutDescription {
-            action: "redo",
-            combo: "CmdOrCtrl+Shift+Z",
-        },
-        ShortcutDescription {
-            action: "back",
-            combo: "CmdOrCtrl+[ / Backspace",
-        },
-        ShortcutDescription {
-            action: "forward",
-            combo: "CmdOrCtrl+]",
-        },
-        ShortcutDescription {
-            action: "up",
-            combo: "CmdOrCtrl+Backspace",
-        },
-        ShortcutDescription {
-            action: "new_tab",
-            combo: "CmdOrCtrl+T",
-        },
-        ShortcutDescription {
-            action: "close_tab",
-            combo: "CmdOrCtrl+W",
-        },
-        ShortcutDescription {
-            action: "next_tab",
-            combo: "Ctrl+Tab",
-        },
-        ShortcutDescription {
-            action: "focus_filter",
-            combo: "CmdOrCtrl+F",
-        },
-        ShortcutDescription {
-            action: "duplicate_tab",
-            combo: "CmdOrCtrl+Shift+T",
-        },
-    ]
+/// The shortcut list shown to users, derived from the bindings so the two
+/// cannot disagree.
+pub fn default_shortcuts() -> Vec<ShortcutAssignment> {
+    default_shortcut_specs()
+        .map(|shortcuts| aggregate_shortcuts(&shortcuts))
+        .unwrap_or_default()
 }
 
-#[cfg(target_os = "macos")]
-const CREATE_FOLDER_DISPLAY_COMBO: &str = "Cmd+Shift+N";
-#[cfg(not(target_os = "macos"))]
-const CREATE_FOLDER_DISPLAY_COMBO: &str = "Ctrl+N";
-
-#[cfg(target_os = "macos")]
-const EDIT_PATH_DISPLAY_COMBO: &str = "Cmd+L";
-#[cfg(not(target_os = "macos"))]
-const EDIT_PATH_DISPLAY_COMBO: &str = "Ctrl+L";
-
-pub fn create_folder_display_combo() -> &'static str {
-    CREATE_FOLDER_DISPLAY_COMBO
-}
-
-pub fn edit_path_display_combo() -> &'static str {
-    EDIT_PATH_DISPLAY_COMBO
+/// The shortcut text per action, honoring the user's overrides.
+pub fn effective_shortcuts(state: &AppState) -> Vec<ShortcutAssignment> {
+    shortcut_assignments(&state.shortcut_overrides).unwrap_or_else(|_| default_shortcuts())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -242,32 +135,27 @@ pub fn validate_shortcut_overrides(overrides: &[ShortcutOverride]) -> Result<(),
 pub fn shortcut_assignments(
     overrides: &[ShortcutOverride],
 ) -> Result<Vec<ShortcutAssignment>, String> {
-    let shortcuts = resolve_shortcuts(overrides)?;
-    let mut assignments = Vec::new();
+    resolve_shortcuts(overrides).map(|shortcuts| aggregate_shortcuts(&shortcuts))
+}
 
-    for description in default_shortcuts() {
-        if assignments
-            .iter()
-            .any(|assignment: &ShortcutAssignment| assignment.action == description.action)
+fn aggregate_shortcuts(shortcuts: &[ResolvedShortcut]) -> Vec<ShortcutAssignment> {
+    let mut assignments: Vec<ShortcutAssignment> = Vec::new();
+    for shortcut in shortcuts {
+        match assignments
+            .iter_mut()
+            .find(|assignment| assignment.action == shortcut.action.id())
         {
-            continue;
+            Some(assignment) => {
+                assignment.combos.push_str(" / ");
+                assignment.combos.push_str(&shortcut.combo.to_string());
+            }
+            None => assignments.push(ShortcutAssignment {
+                action: shortcut.action.id(),
+                combos: shortcut.combo.to_string(),
+            }),
         }
-        let Some(action) = ShortcutAction::from_id(description.action) else {
-            continue;
-        };
-        let combos = shortcuts
-            .iter()
-            .filter(|shortcut| shortcut.action == action)
-            .map(|shortcut| shortcut.combo.to_string())
-            .collect::<Vec<_>>()
-            .join(" / ");
-        assignments.push(ShortcutAssignment {
-            action: description.action,
-            combos,
-        });
     }
-
-    Ok(assignments)
+    assignments
 }
 
 pub fn combo_string_from_event(
@@ -610,6 +498,18 @@ impl KeyCombo {
 }
 
 impl ComboKey {
+    fn display(&self) -> String {
+        match self {
+            Self::Character(value) => value.to_ascii_uppercase(),
+            Self::Named("enter") => "Enter".to_string(),
+            Self::Named("space") => "Space".to_string(),
+            Self::Named("backspace") => "Backspace".to_string(),
+            Self::Named("delete") => "Delete".to_string(),
+            Self::Named("tab") => "Tab".to_string(),
+            Self::Named(value) => value.to_ascii_uppercase(),
+        }
+    }
+
     fn parse(value: &str) -> Result<Self, String> {
         match value {
             "enter" | "return" => Ok(Self::Named("enter")),
@@ -643,7 +543,16 @@ impl std::fmt::Display for KeyCombo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut parts = Vec::new();
         if self.command {
-            parts.push("CmdOrCtrl".to_string());
+            // `CmdOrCtrl` is the portable spelling in config files; readers see
+            // the name their platform actually uses.
+            parts.push(
+                if cfg!(target_os = "macos") {
+                    "Cmd"
+                } else {
+                    "Ctrl"
+                }
+                .to_string(),
+            );
         }
         if self.control {
             parts.push("Ctrl".to_string());
@@ -654,10 +563,7 @@ impl std::fmt::Display for KeyCombo {
         if self.alt {
             parts.push("Alt".to_string());
         }
-        parts.push(match &self.key {
-            ComboKey::Character(value) => value.to_ascii_uppercase(),
-            ComboKey::Named(value) => value.to_string(),
-        });
+        parts.push(self.key.display());
         write!(f, "{}", parts.join("+"))
     }
 }
@@ -692,7 +598,37 @@ mod tests {
             .iter()
             .find(|assignment| assignment.action == "copy")
             .unwrap();
-        assert_eq!(copy.combos, "CmdOrCtrl+Shift+C");
+        let expected = if cfg!(target_os = "macos") {
+            "Cmd+Shift+C"
+        } else {
+            "Ctrl+Shift+C"
+        };
+        assert_eq!(copy.combos, expected);
+    }
+
+    #[test]
+    fn documented_shortcuts_are_the_effective_bindings_without_overrides() {
+        let documented = default_shortcuts()
+            .into_iter()
+            .map(|assignment| (assignment.action, assignment.combos))
+            .collect::<Vec<_>>();
+        let effective = shortcut_assignments(&[])
+            .unwrap()
+            .into_iter()
+            .map(|assignment| (assignment.action, assignment.combos))
+            .collect::<Vec<_>>();
+
+        assert_eq!(documented, effective);
+        let back = documented
+            .iter()
+            .find(|(action, _)| *action == "back")
+            .unwrap();
+        let expected = if cfg!(target_os = "macos") {
+            "Cmd+[ / Backspace"
+        } else {
+            "Ctrl+[ / Backspace"
+        };
+        assert_eq!(back.1, expected);
     }
 
     #[test]
