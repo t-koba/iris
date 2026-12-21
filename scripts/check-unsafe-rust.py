@@ -36,8 +36,10 @@ ALLOWED_FILES = frozenset(
     }
 )
 # Includes unsafe attributes such as #[unsafe(no_mangle)]. This is the current
-# reviewed source-token baseline; growth needs explicit review.
-MAX_UNSAFE_TOKENS = 132
+# reviewed source-token baseline; growth needs explicit review. The Windows WIC
+# decoder owns its COM apartment reference (decode_with_wic), which needs one
+# unsafe call to CoInitializeEx and one to CoUninitialize in its guard's Drop.
+MAX_UNSAFE_TOKENS = 134
 UNSAFE_TOKEN = re.compile(r"(?<!r#)\bunsafe\b")
 UNSAFE_CODE_ALLOW = re.compile(
     r"#\s*!?\s*\[\s*(?:cfg_attr\s*\([^]]*?\b)?"
