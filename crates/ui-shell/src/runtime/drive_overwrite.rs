@@ -218,11 +218,6 @@ impl AppRuntime {
             .is_some_and(|saved| saved.transfer.as_ref() != Some(&transfer));
         let superseded = if owner_changed {
             if let Some(saved) = saved.as_ref().filter(|saved| saved.uncertain) {
-                if saved.overwrite.is_move() {
-                    return Err(recovery_error(
-                        "A pending Drive move still needs reconciliation",
-                    ));
-                }
                 if !same_target(&saved.overwrite.0.target, target) {
                     return Err(recovery_error(
                         "The previous Drive overwrite target identity changed",
