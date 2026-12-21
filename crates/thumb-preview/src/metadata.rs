@@ -280,16 +280,16 @@ fn parse_exif_datetime(value: String) -> Option<i64> {
 
 fn parse_offset_minutes(value: String) -> Option<i16> {
     let value = value.trim();
-    if value.len() < 6 {
-        return None;
-    }
-    let sign = match &value[0..1] {
-        "+" => 1,
-        "-" => -1,
+    let sign = match value.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
         _ => return None,
     };
-    let hours: i16 = value[1..3].parse().ok()?;
-    let minutes: i16 = value[4..6].parse().ok()?;
+    // Malformed EXIF text may contain multi-byte characters: an offset that is
+    // not exactly "+HH:MM"/"-HH:MM" must yield None, never panic on a byte slice
+    // that splits a character.
+    let hours: i16 = value.get(1..3)?.parse().ok()?;
+    let minutes: i16 = value.get(4..6)?.parse().ok()?;
     Some(sign * (hours * 60 + minutes))
 }
 

@@ -154,6 +154,9 @@ fn typed_exif_helpers_parse_capture_time_offset_and_gps() {
     );
     assert_eq!(parse_offset_minutes("+09:30".to_string()), Some(570));
     assert_eq!(parse_offset_minutes("-03:15".to_string()), Some(-195));
+    // Multi-byte EXIF text must fail the byte-range slices instead of panicking.
+    assert_eq!(parse_offset_minutes("+\u{20AC}\u{20AC}".to_string()), None);
+    assert_eq!(parse_offset_minutes("\u{20AC}12345".to_string()), None);
 
     let value = exif::Value::Rational(vec![
         exif::Rational { num: 35, denom: 1 },
