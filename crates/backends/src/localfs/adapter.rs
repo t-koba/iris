@@ -805,6 +805,17 @@ impl BackendAdapter for LocalFsAdapter {
 
     async fn mkdir(&self, parent: &ObjectRef, name: &str) -> Result<ObjectRef, BackendError> {
         reject_pinned_path_operation(parent)?;
+        // A name is one directory entry, never a path: joining "../x" or "a/b"
+        // would create outside the parent the caller resolved.
+        let mut components = Path::new(name).components();
+        if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+            || components.next().is_some()
+        {
+            return Err(BackendError::Internal(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "directory name must be a single path component",
+            ))));
+        }
         let parent_path = self.resolve(parent)?;
         let new_dir = parent_path.join(name);
         debug!(

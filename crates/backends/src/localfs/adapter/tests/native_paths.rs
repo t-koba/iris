@@ -170,3 +170,22 @@ async fn unicode_name_operations_round_trip() {
         .unwrap();
     assert!(!root.path().join("改名.txt").exists());
 }
+
+#[tokio::test]
+async fn mkdir_refuses_names_that_are_not_one_directory_entry() {
+    let root = TempDir::new().unwrap();
+    let id = BackendId("mkdir-containment".into());
+    let adapter = LocalFsAdapter::new(root.path().into(), id.clone());
+    let parent = root_ref(&id);
+
+    for name in ["../escape", "nested/child", "", ".", ".."] {
+        assert!(
+            adapter.mkdir(&parent, name).await.is_err(),
+            "mkdir must refuse {name:?}"
+        );
+    }
+
+    assert!(!root.path().parent().unwrap().join("escape").exists());
+    assert!(!root.path().join("nested").exists());
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+}
