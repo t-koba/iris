@@ -687,23 +687,20 @@ impl AppRuntime {
             .await
             .map_err(|error| error.to_string())?;
 
-        let mut local_path = open_dir.join(sanitize_file_name(
+        let base_path = open_dir.join(sanitize_file_name(
             Path::new(&object.display_path)
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or("download"),
         ));
-        if local_path.exists() {
-            local_path = unique_sibling_path(&local_path);
-        }
-        if let Some(parent) = local_path.parent() {
+        if let Some(parent) = base_path.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
                 .map_err(|error| error.to_string())?;
         }
         // Stream into the cache file: a remote video or archive must not be
         // held in memory whole before it can be opened.
-        let mut cached = tokio::fs::File::create(&local_path)
+        let (local_path, mut cached) = reserve_open_cache_file(&base_path)
             .await
             .map_err(|error| error.to_string())?;
         let copied = tokio::io::copy(&mut handle.stream, &mut cached).await;
@@ -898,6 +895,33 @@ impl AppRuntime {
             true,
         );
         Ok(entries)
+    }
+}
+
+/// Reserves a fresh name in the open cache and opens it for writing.
+///
+/// Creation is atomic (`create_new`), so a concurrent open of the same object
+/// can never truncate or interleave into this stream, and an existing entry of
+/// any kind - a regular file, a directory, or a dangling link - is skipped
+/// instead of being followed.
+async fn reserve_open_cache_file(base: &Path) -> std::io::Result<(PathBuf, tokio::fs::File)> {
+    let mut index = 0u64;
+    loop {
+        let candidate = if index == 0 {
+            base.to_path_buf()
+        } else {
+            numbered_sibling_path(base, index)
+        };
+        match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+            .await
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => index += 1,
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -1163,6 +1187,31 @@ mod tests {
             fs::read(temp.path().join("renamed.txt")).expect("read renamed source"),
             b"source"
         );
+    }
+
+    #[tokio::test]
+    async fn open_cache_reservation_skips_existing_entries_without_following_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("video.mp4");
+        fs::write(&base, b"already open").unwrap();
+        #[cfg(unix)]
+        let dangling = {
+            let path = temp.path().join("video (1).mp4");
+            std::os::unix::fs::symlink(temp.path().join("missing-target"), &path).unwrap();
+            path
+        };
+
+        let (reserved, _file) = reserve_open_cache_file(&base).await.unwrap();
+
+        let expected = if cfg!(unix) {
+            "video (2).mp4"
+        } else {
+            "video (1).mp4"
+        };
+        assert_eq!(reserved, temp.path().join(expected));
+        assert_eq!(fs::read(&base).unwrap(), b"already open");
+        #[cfg(unix)]
+        assert!(fs::symlink_metadata(&dangling).unwrap().is_symlink());
     }
 
     #[tokio::test]

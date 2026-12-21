@@ -86,7 +86,7 @@ use iris_platform_integration::default_app;
 use iris_platform_integration::mount::{
     list_mounted_volumes, MountedVolume, NetworkMountProtocol, VolumeKind,
 };
-use iris_platform_integration::path::{numbered_sibling_path, unique_sibling_path};
+use iris_platform_integration::path::numbered_sibling_path;
 use iris_thumb_preview::encoded::probe_encoded_image_bytes;
 use iris_thumb_preview::metadata::ImageMetadata;
 use iris_thumb_preview::pipeline::{DirectThumbnailLimits, ThumbnailPipeline};
