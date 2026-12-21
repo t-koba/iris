@@ -363,7 +363,7 @@ pub fn list_row_alt_style(theme: &Theme) -> container::Style {
 pub fn icon_badge<'a, M: 'a>(label: &str, bg: Color) -> Element<'a, M> {
     let label_text = iced::widget::text(label.to_string())
         .size(9)
-        .color(Color::WHITE)
+        .color(readable_text_on(bg))
         .center();
 
     iced::widget::container(label_text)
@@ -430,7 +430,7 @@ pub fn severity_badge<'a, M: 'a>(severity: &crate::state::NotificationSeverity) 
         NotificationSeverity::Warning => "!",
         NotificationSeverity::Error => "×",
     };
-    container(text(label).size(10).color(Color::WHITE).center())
+    container(text(label).size(10).center())
         .width(Length::Fixed(22.0))
         .height(Length::Fixed(22.0))
         .center(Length::Fixed(22.0))
@@ -442,6 +442,7 @@ pub fn severity_badge<'a, M: 'a>(severity: &crate::state::NotificationSeverity) 
                 NotificationSeverity::Error => palette.danger.base.color,
             };
             container::Style {
+                text_color: Some(readable_text_on(background)),
                 background: Some(iced::Background::Color(background)),
                 border: Border {
                     radius: 7.0.into(),
@@ -467,5 +468,76 @@ pub fn muted_color(theme: &Theme) -> Color {
 pub fn muted_text_style(theme: &Theme) -> iced::widget::text::Style {
     iced::widget::text::Style {
         color: Some(muted_color(theme)),
+    }
+}
+
+/// WCAG relative luminance of an opaque color.
+fn relative_luminance(color: Color) -> f32 {
+    fn channel(value: f32) -> f32 {
+        if value <= 0.03928 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b)
+}
+
+/// WCAG contrast ratio between two opaque colors.
+fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let (la, lb) = (relative_luminance(a), relative_luminance(b));
+    let (lighter, darker) = if la > lb { (la, lb) } else { (lb, la) };
+    (lighter + 0.05) / (darker + 0.05)
+}
+
+/// White or black, whichever reads better on `background`. The better of the
+/// two always reaches at least 4.58:1, so a badge stays legible whatever
+/// color the palette gives it.
+fn readable_text_on(background: Color) -> Color {
+    if contrast_ratio(Color::WHITE, background) >= contrast_ratio(Color::BLACK, background) {
+        Color::WHITE
+    } else {
+        Color::BLACK
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contrast_ratio_bounds() {
+        assert!((contrast_ratio(Color::BLACK, Color::WHITE) - 21.0).abs() < 0.01);
+        assert!((contrast_ratio(Color::WHITE, Color::WHITE) - 1.0).abs() < 0.001);
+        // Symmetric.
+        assert_eq!(
+            contrast_ratio(Color::BLACK, Color::WHITE),
+            contrast_ratio(Color::WHITE, Color::BLACK)
+        );
+    }
+
+    #[test]
+    fn badge_text_reaches_small_text_contrast_on_any_background() {
+        // WCAG asks 4.5:1 for small text; picking the better of white and
+        // black guarantees it for every opaque background.
+        for r in 0..=10 {
+            for g in 0..=10 {
+                for b in 0..=10 {
+                    let background =
+                        Color::from_rgb(r as f32 / 10.0, g as f32 / 10.0, b as f32 / 10.0);
+                    let ratio = contrast_ratio(readable_text_on(background), background);
+                    assert!(
+                        ratio >= 4.5,
+                        "rgb({}, {}, {}) only reached {ratio}",
+                        r * 25,
+                        g * 25,
+                        b * 25
+                    );
+                }
+            }
+        }
+        // Both branches are exercised by real palette colors.
+        assert_eq!(readable_text_on(Color::WHITE), Color::BLACK);
+        assert_eq!(readable_text_on(Color::BLACK), Color::WHITE);
     }
 }
