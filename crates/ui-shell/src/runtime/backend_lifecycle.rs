@@ -748,25 +748,26 @@ impl AppRuntime {
     }
 
     pub fn unregister_mount(&self, mount_path: &Path) {
-        let index = self
-            .registered_backends
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .iter()
-            .position(|backend| backend.root_path == mount_path);
-        if let Some(index) = index {
-            self.take_registered_backend(index);
-        }
+        self.take_registered_backend(|backend| backend.root_path == mount_path);
     }
 
-    /// Removes one registered backend with everything remembered for it: its adapter,
-    /// its OAuth token and its remote path index.
-    fn take_registered_backend(&self, index: usize) -> RegisteredBackend {
-        let backend = self
-            .registered_backends
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(index);
+    /// Removes the first registered backend matching `matches` with everything remembered
+    /// for it: its adapter, its OAuth token and its remote path index.
+    ///
+    /// The lookup and removal happen in one critical section, so a concurrent removal
+    /// cannot make the selected entry stale.
+    fn take_registered_backend(
+        &self,
+        matches: impl FnMut(&RegisteredBackend) -> bool,
+    ) -> Option<RegisteredBackend> {
+        let backend = {
+            let mut backends = self
+                .registered_backends
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let index = backends.iter().position(matches)?;
+            backends.remove(index)
+        };
         if let Some(revoker) = &backend.oauth_token_revoker {
             revoker.revoke();
         }
@@ -778,7 +779,7 @@ impl AppRuntime {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .remove(&backend.backend_id);
-        backend
+        Some(backend)
     }
 
     async fn register_cloud_account(
