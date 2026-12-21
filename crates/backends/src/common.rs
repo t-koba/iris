@@ -5,9 +5,8 @@ use std::pin::Pin;
 use tokio::fs;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
 
-pub fn open_file_for_read(path: &Path, sequential: bool) -> Result<fs::File, BackendError> {
-    let std_file = open_std_file_for_read(path, sequential)
-        .map_err(|e| BackendError::Internal(Box::new(e)))?;
+pub fn open_file_for_read(path: &Path, sequential: bool) -> std::io::Result<fs::File> {
+    let std_file = open_std_file_for_read(path, sequential)?;
     apply_platform_read_hints(&std_file, sequential);
     Ok(fs::File::from_std(std_file))
 }

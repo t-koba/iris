@@ -189,3 +189,24 @@ async fn mkdir_refuses_names_that_are_not_one_directory_entry() {
     assert!(!root.path().join("nested").exists());
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
 }
+
+#[tokio::test]
+async fn missing_objects_are_reported_as_not_found() {
+    let root = TempDir::new().unwrap();
+    let id = BackendId("localfs-not-found".into());
+    let adapter = LocalFsAdapter::new(root.path().into(), id.clone());
+    let missing = file_ref(&id, "missing.txt");
+
+    assert!(matches!(
+        adapter.stat(&missing).await,
+        Err(BackendError::NotFound { .. })
+    ));
+    assert!(matches!(
+        adapter.read(&missing, None).await,
+        Err(BackendError::NotFound { .. })
+    ));
+    assert!(matches!(
+        adapter.delete(&missing, DeleteMode::Permanent).await,
+        Err(BackendError::NotFound { .. })
+    ));
+}

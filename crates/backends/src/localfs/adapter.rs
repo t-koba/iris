@@ -200,6 +200,25 @@ impl LocalFsAdapter {
         )
     }
 
+    /// Classifies a filesystem error for `object`: a missing path or a denied
+    /// one reaches the UI as itself instead of as an internal failure.
+    fn object_error(
+        object: &ObjectRef,
+        operation: &'static str,
+        error: std::io::Error,
+    ) -> BackendError {
+        match error.kind() {
+            std::io::ErrorKind::NotFound => BackendError::NotFound {
+                object: Box::new(object.clone()),
+            },
+            std::io::ErrorKind::PermissionDenied => BackendError::PermissionDenied {
+                object: Box::new(object.clone()),
+                operation,
+            },
+            _ => BackendError::Internal(Box::new(error)),
+        }
+    }
+
     fn resolve(&self, object: &ObjectRef) -> Result<PathBuf, BackendError> {
         object.ensure_operable()?;
         let relative = Path::new(&object.display_path);
@@ -302,7 +321,7 @@ impl LocalFsAdapter {
         let dir_path = self.resolve(dir)?;
         let read_dir = fs::read_dir(&dir_path)
             .await
-            .map_err(|e| BackendError::Internal(Box::new(e)))?;
+            .map_err(|e| Self::object_error(dir, "list directory", e))?;
 
         Ok(LocalListCursorState {
             read_dir,
@@ -562,12 +581,13 @@ impl BackendAdapter for LocalFsAdapter {
             range_length = range.as_ref().and_then(|range| range.length),
             "backend.localfs.read"
         );
-        let mut file = open_file_for_read(&path, range.is_none())?;
+        let mut file = open_file_for_read(&path, range.is_none())
+            .map_err(|e| Self::object_error(object, "open for read", e))?;
 
         let metadata = file
             .metadata()
             .await
-            .map_err(|e| BackendError::Internal(Box::new(e)))?;
+            .map_err(|e| Self::object_error(object, "read metadata", e))?;
         let total_size = metadata.len();
 
         match &range {
@@ -834,7 +854,7 @@ impl BackendAdapter for LocalFsAdapter {
         );
         fs::create_dir(&new_dir)
             .await
-            .map_err(|e| BackendError::Internal(Box::new(e)))?;
+            .map_err(|e| Self::object_error(parent, "create directory", e))?;
 
         self.make_object_ref(&new_dir, Some(parent.key.stable_id.clone()))
     }
@@ -852,7 +872,7 @@ impl BackendAdapter for LocalFsAdapter {
         .await
         .map_err(|e| BackendError::Internal(Box::new(e)))?
         .map(|_| ())
-        .map_err(|e| BackendError::Internal(Box::new(e)))
+        .map_err(|e| Self::object_error(object, "set modification time", e))
     }
 
     async fn copy(
@@ -976,15 +996,20 @@ impl BackendAdapter for LocalFsAdapter {
                 });
             }
             DeleteMode::Trash => {
-                iris_platform_integration::trash::trash_file(&path)
-                    .map_err(|e| BackendError::Internal(Box::new(e)))?;
+                let trash_path = path.clone();
+                tokio::task::spawn_blocking(move || {
+                    iris_platform_integration::trash::trash_file(&trash_path)
+                })
+                .await
+                .map_err(|e| BackendError::Internal(Box::new(e)))?
+                .map_err(|e| BackendError::Internal(Box::new(e)))?;
             }
             DeleteMode::Permanent => {
                 // `symlink_metadata`: a link (even a dangling one) is removed itself, never the
                 // directory it points to.
                 let metadata = fs::symlink_metadata(&path)
                     .await
-                    .map_err(|e| BackendError::Internal(Box::new(e)))?;
+                    .map_err(|e| Self::object_error(object, "read metadata", e))?;
                 let result = if metadata.is_dir() {
                     fs::remove_dir_all(&path).await
                 } else {
@@ -996,7 +1021,7 @@ impl BackendAdapter for LocalFsAdapter {
                         result => result,
                     }
                 };
-                result.map_err(|e| BackendError::Internal(Box::new(e)))?;
+                result.map_err(|e| Self::object_error(object, "delete", e))?;
             }
         }
 
@@ -1014,7 +1039,7 @@ impl BackendAdapter for LocalFsAdapter {
         let path = self.resolve(object)?;
         let metadata = fs::metadata(&path)
             .await
-            .map_err(|e| BackendError::Internal(Box::new(e)))?;
+            .map_err(|e| Self::object_error(object, "read metadata", e))?;
         // Beyond L1 only the content type is guessed; EXIF and the like come from thumb-preview.
         Ok(metadata_result(&path, &metadata, level))
     }
@@ -1253,13 +1278,15 @@ impl RangeWriteSession for PersistentLocalRangeWrite {
         // The task retains the lock even if the caller's future is dropped while
         // Tokio has filesystem work in flight. No new owner can race that work.
         tokio::spawn(async move {
-            let file = stage
-                .open_data()
+            let open_stage = std::sync::Arc::clone(&stage);
+            let file = tokio::task::spawn_blocking(move || open_stage.open_data())
+                .await
+                .map_err(|e| BackendError::Internal(Box::new(e)))?
                 .map_err(|e| BackendError::Internal(Box::new(e)))?;
             write_range_to_file(file, reader, range, final_size).await?;
-            stage
-                .open_data()
-                .and_then(|file| file.sync_data())
+            tokio::task::spawn_blocking(move || stage.open_data().and_then(|file| file.sync_data()))
+                .await
+                .map_err(|e| BackendError::Internal(Box::new(e)))?
                 .map_err(|e| BackendError::Internal(Box::new(e)))
         })
         .await
