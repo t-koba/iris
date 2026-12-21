@@ -170,12 +170,15 @@ fn build_bundle(locale: &str, source: &str) -> FluentBundle<FluentResource> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
 
+    /// Both catalogs must define the same messages with the same placeholders:
+    /// a key present in one locale only, or a message that lost a `$variable`
+    /// in translation, silently renders unformatted text at runtime.
     #[test]
-    fn bundled_ftl_key_sets_match() {
-        assert_eq!(ftl_keys(EN_FTL), ftl_keys(JA_FTL));
+    fn bundled_ftl_messages_match_in_keys_and_variables() {
+        assert_eq!(ftl_messages(EN_FTL), ftl_messages(JA_FTL));
     }
 
     #[test]
@@ -267,18 +270,44 @@ mod tests {
         );
     }
 
-    fn ftl_keys(source: &str) -> HashSet<String> {
-        source
-            .lines()
-            .filter_map(|line| {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') || line.starts_with('.') {
-                    return None;
+    /// Message key to the set of `$variables` its value and attributes use.
+    fn ftl_messages(source: &str) -> BTreeMap<String, BTreeSet<String>> {
+        let mut messages: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut current: Option<String> = None;
+        for line in source.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                current = None;
+                continue;
+            }
+            if !line.starts_with(char::is_whitespace) {
+                if let Some((key, value)) = line.split_once('=') {
+                    let key = key.trim().to_string();
+                    collect_ftl_variables(value, messages.entry(key.clone()).or_default());
+                    current = Some(key);
+                    continue;
                 }
-                let (key, _) = line.split_once('=')?;
-                Some(key.trim().to_string())
-            })
-            .collect()
+            }
+            if let Some(variables) = current.as_ref().and_then(|key| messages.get_mut(key)) {
+                collect_ftl_variables(line, variables);
+            }
+        }
+        messages
+    }
+
+    fn collect_ftl_variables(text: &str, variables: &mut BTreeSet<String>) {
+        for (index, ch) in text.char_indices() {
+            if ch != '$' {
+                continue;
+            }
+            let name: String = text[index + 1..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            if name.starts_with(|c: char| c.is_ascii_alphabetic()) {
+                variables.insert(name);
+            }
+        }
     }
 
     fn collect_japanese_string_literals(path: &Path, violations: &mut Vec<String>) {
