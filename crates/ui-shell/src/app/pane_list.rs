@@ -198,8 +198,6 @@ fn build_list_rows<'a>(
 struct ListWindow {
     start: usize,
     end: usize,
-    top_spacer: f32,
-    bottom_spacer: f32,
 }
 
 #[cfg(test)]
@@ -221,12 +219,7 @@ fn list_window_at(
     measured_viewport_height: f32,
 ) -> ListWindow {
     if total_visible == 0 {
-        return ListWindow {
-            start: 0,
-            end: 0,
-            top_spacer: 0.0,
-            bottom_spacer: 0.0,
-        };
+        return ListWindow { start: 0, end: 0 };
     }
 
     let viewport_height = if measured_viewport_height > 1.0 {
@@ -253,8 +246,6 @@ fn list_window_at(
     ListWindow {
         start,
         end: end.max(start + 1).min(total_visible),
-        top_spacer: pane.list_row_offset(start),
-        bottom_spacer: pane.list_rows_height() - pane.list_row_offset(end),
     }
 }
 
@@ -951,8 +942,6 @@ fn build_grid_rows(
 struct FixedRowWindow {
     start: usize,
     end: usize,
-    top_spacer: f32,
-    bottom_spacer: f32,
 }
 
 fn fixed_row_window(
@@ -965,12 +954,7 @@ fn fixed_row_window(
     overscan_rows: usize,
 ) -> FixedRowWindow {
     if total_rows == 0 {
-        return FixedRowWindow {
-            start: 0,
-            end: 0,
-            top_spacer: 0.0,
-            bottom_spacer: 0.0,
-        };
+        return FixedRowWindow { start: 0, end: 0 };
     }
 
     let viewport_height = if viewport_height > 1.0 {
@@ -984,20 +968,10 @@ fn fixed_row_window(
     let viewport_end = viewport_start + viewport_height;
 
     if viewport_end + overscan_px < section_top {
-        return FixedRowWindow {
-            start: 0,
-            end: 0,
-            top_spacer: 0.0,
-            bottom_spacer: section_height,
-        };
+        return FixedRowWindow { start: 0, end: 0 };
     }
     if viewport_start > section_top + section_height + overscan_px {
-        return FixedRowWindow {
-            start: 0,
-            end: 0,
-            top_spacer: section_height,
-            bottom_spacer: 0.0,
-        };
+        return FixedRowWindow { start: 0, end: 0 };
     }
 
     let local_scroll = (viewport_start - section_top).max(0.0);
@@ -1011,8 +985,6 @@ fn fixed_row_window(
     FixedRowWindow {
         start,
         end: end.max(start + 1).min(total_rows),
-        top_spacer: start as f32 * row_height,
-        bottom_spacer: total_rows.saturating_sub(end) as f32 * row_height,
     }
 }
 
@@ -1055,28 +1027,21 @@ mod tests {
 
         assert_eq!(window.start, 88);
         assert_eq!(window.end, 122);
-        assert_eq!(window.top_spacer, 88.0 * LIST_ROW_HEIGHT);
-        assert_eq!(window.bottom_spacer, (1_000 - 122) as f32 * LIST_ROW_HEIGHT);
 
         pane.scroll_y = 0.0;
         let top = list_window(&pane, 900.0, 1_000);
         assert_eq!(top.start, 0);
         assert!(top.end > 0);
-        assert_eq!(top.top_spacer, 0.0);
     }
 
     #[test]
-    fn fixed_row_window_preserves_offscreen_section_height() {
+    fn fixed_row_window_skips_sections_off_screen() {
         let before_viewport = fixed_row_window(0.0, 300.0, 900.0, 100, 50.0, 1_000.0, 2);
         assert_eq!(before_viewport.start, 0);
         assert_eq!(before_viewport.end, 0);
-        assert_eq!(before_viewport.top_spacer, 0.0);
-        assert_eq!(before_viewport.bottom_spacer, 5_000.0);
 
         let after_viewport = fixed_row_window(8_000.0, 300.0, 900.0, 100, 50.0, 1_000.0, 2);
         assert_eq!(after_viewport.start, 0);
         assert_eq!(after_viewport.end, 0);
-        assert_eq!(after_viewport.top_spacer, 5_000.0);
-        assert_eq!(after_viewport.bottom_spacer, 0.0);
     }
 }
