@@ -15,13 +15,13 @@ use crate::views::filter::map_panel::{visible_tiles, MapViewport, TileCoord};
 use crate::widgets::metrics::{
     GRID_FILE_ROW_HEIGHT, GRID_FOLDER_ROW_HEIGHT, GRID_SECTION_SEPARATOR_HEIGHT, LIST_HEADER_HEIGHT,
 };
-use chrono::{Datelike, Months, NaiveDate, TimeZone, Utc};
+use chrono::{Datelike, Months, NaiveDate};
 use iced::Task;
 use iris_core_domain::types::list::ListEntry;
 use iris_core_domain::types::object::ObjectRef;
 use iris_search::filter::Scope;
 use iris_search::filter::{GpsBounds, GpsFilter, RangeFilter};
-use iris_search::token::format_filter_tokens;
+use iris_search::token::{format_date, format_filter_tokens, parse_date_end, parse_date_start};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -964,14 +964,8 @@ fn schedule_map_tile_fetches(
 
 fn sync_date_picker_inputs_from_model(pane: &mut crate::state::PaneState) {
     if let Some(date) = &pane.filter_model.date {
-        pane.filter_date_start_input = date
-            .min
-            .and_then(format_date_input_from_timestamp)
-            .unwrap_or_default();
-        pane.filter_date_end_input = date
-            .max
-            .and_then(format_date_input_from_timestamp)
-            .unwrap_or_default();
+        pane.filter_date_start_input = date.min.map(format_date).unwrap_or_default();
+        pane.filter_date_end_input = date.max.map(format_date).unwrap_or_default();
     } else {
         pane.filter_date_start_input.clear();
         pane.filter_date_end_input.clear();
@@ -1020,12 +1014,12 @@ fn apply_date_range_query(pane: &crate::state::PaneState) -> Option<String> {
     let min = if start.is_empty() {
         None
     } else {
-        Some(parse_date_start_input(start)?)
+        Some(parse_date_start(start)?)
     };
     let max = if end.is_empty() {
         None
     } else {
-        Some(parse_date_end_input(end)?)
+        Some(parse_date_end(end)?)
     };
 
     let mut model = pane.filter_model.clone();
@@ -1079,28 +1073,6 @@ fn format_gps_input(value: f32) -> String {
         text.pop();
     }
     text
-}
-
-fn parse_date_start_input(value: &str) -> Option<i64> {
-    let date = NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()?;
-    Some(
-        Utc.from_utc_datetime(&date.and_hms_opt(0, 0, 0)?)
-            .timestamp(),
-    )
-}
-
-fn parse_date_end_input(value: &str) -> Option<i64> {
-    let date = NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()?;
-    Some(
-        Utc.from_utc_datetime(&date.and_hms_opt(23, 59, 59)?)
-            .timestamp(),
-    )
-}
-
-fn format_date_input_from_timestamp(timestamp: i64) -> Option<String> {
-    Utc.timestamp_opt(timestamp, 0)
-        .single()
-        .map(|datetime| datetime.date_naive().format("%Y-%m-%d").to_string())
 }
 
 fn apply_directory_entries(

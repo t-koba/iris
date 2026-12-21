@@ -970,17 +970,17 @@ fn filter_chips(model: &FilterModel) -> Vec<String> {
             (Some(min), Some(max)) => chips.push(tr_with(
                 "filter-chip-date-range",
                 &[
-                    ("start", format_filter_date(min).into()),
-                    ("end", format_filter_date(max).into()),
+                    ("start", iris_search::token::format_date(min).into()),
+                    ("end", iris_search::token::format_date(max).into()),
                 ],
             )),
             (Some(min), None) => chips.push(tr_with(
                 "filter-chip-date-after",
-                &[("date", format_filter_date(min).into())],
+                &[("date", iris_search::token::format_date(min).into())],
             )),
             (None, Some(max)) => chips.push(tr_with(
                 "filter-chip-date-before",
-                &[("date", format_filter_date(max).into())],
+                &[("date", iris_search::token::format_date(max).into())],
             )),
             (None, None) => {}
         }
@@ -1095,12 +1095,6 @@ fn filter_kind_token(kind: IndexedKind) -> &'static str {
         IndexedKind::Pdf => "pdf",
         IndexedKind::Other => "other",
     }
-}
-
-fn format_filter_date(timestamp: i64) -> String {
-    chrono::DateTime::from_timestamp(timestamp, 0)
-        .map(|date| date.date_naive().format("%Y-%m-%d").to_string())
-        .unwrap_or_else(|| timestamp.to_string())
 }
 
 fn retry_directory_message(pane_idx: usize) -> Message {

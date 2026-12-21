@@ -1,6 +1,6 @@
 use crate::filter::{FilterModel, GpsBounds, GpsFilter, RangeFilter, Scope};
 use crate::segment::IndexedKind;
-use chrono::{NaiveDate, TimeZone, Utc};
+use chrono::{Local, NaiveDate, TimeZone};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParseWarning {
@@ -188,20 +188,30 @@ fn format_kind(kind: IndexedKind) -> &'static str {
     }
 }
 
-fn parse_date_start(value: &str) -> Option<i64> {
-    let date = NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()?;
-    Some(
-        Utc.from_utc_datetime(&date.and_hms_opt(0, 0, 0)?)
-            .timestamp(),
-    )
+/// The local day a date token names, as inclusive epoch-second bounds. The list,
+/// the calendar and the date picker all show local dates, so the filter's day is
+/// the user's day: from local midnight to one second before the next one.
+fn local_day_bounds(date: NaiveDate) -> Option<(i64, i64)> {
+    let start = Local
+        .from_local_datetime(&date.and_hms_opt(0, 0, 0)?)
+        .earliest()?;
+    let next = date.succ_opt()?;
+    let end = Local
+        .from_local_datetime(&next.and_hms_opt(0, 0, 0)?)
+        .earliest()?;
+    Some((start.timestamp(), end.timestamp() - 1))
 }
 
-fn parse_date_end(value: &str) -> Option<i64> {
+/// First second of the local day named by a `YYYY-MM-DD` date token.
+pub fn parse_date_start(value: &str) -> Option<i64> {
     let date = NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()?;
-    Some(
-        Utc.from_utc_datetime(&date.and_hms_opt(23, 59, 59)?)
-            .timestamp(),
-    )
+    local_day_bounds(date).map(|(start, _)| start)
+}
+
+/// Last second of the local day named by a `YYYY-MM-DD` date token.
+pub fn parse_date_end(value: &str) -> Option<i64> {
+    let date = NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()?;
+    local_day_bounds(date).map(|(_, end)| end)
 }
 
 fn parse_date_range(value: &str) -> Option<RangeFilter<i64>> {
@@ -215,8 +225,10 @@ fn parse_date_range(value: &str) -> Option<RangeFilter<i64>> {
     .filter(|range| range.min.is_some() || range.max.is_some())
 }
 
-fn format_date(timestamp: i64) -> String {
-    Utc.timestamp_opt(timestamp, 0)
+/// The local `YYYY-MM-DD` date shown for an epoch-second timestamp.
+pub fn format_date(timestamp: i64) -> String {
+    Local
+        .timestamp_opt(timestamp, 0)
         .single()
         .map(|datetime| datetime.date_naive().format("%Y-%m-%d").to_string())
         .unwrap_or_else(|| timestamp.to_string())
@@ -453,6 +465,31 @@ mod tests {
 
         assert!(reparsed.warnings.is_empty(), "{:?}", reparsed.warnings);
         assert_eq!(reparsed.model, model);
+    }
+
+    #[test]
+    fn date_tokens_name_the_local_day() {
+        use chrono::NaiveTime;
+
+        for value in ["2024-02-03", "2026-12-31", "2024-02-29"] {
+            let date = NaiveDate::parse_from_str(value, "%Y-%m-%d").unwrap();
+            let start = parse_date_start(value).expect("start");
+            let end = parse_date_end(value).expect("end");
+            let start_dt = Local.timestamp_opt(start, 0).unwrap();
+            assert_eq!(start_dt.date_naive(), date);
+            assert_eq!(start_dt.time(), NaiveTime::MIN);
+            assert_eq!(format_date(start), value);
+            assert_eq!(format_date(end), value);
+            let next = date.succ_opt().unwrap();
+            let next_start = Local
+                .from_local_datetime(&next.and_hms_opt(0, 0, 0).unwrap())
+                .earliest()
+                .unwrap()
+                .timestamp();
+            assert_eq!(end + 1, next_start);
+        }
+        assert_eq!(parse_date_start("2026-13-01"), None);
+        assert_eq!(parse_date_end("not a date"), None);
     }
 
     #[test]

@@ -165,6 +165,8 @@ fn append_filter_token_preserves_text_and_applies_structured_filter() {
 
 #[test]
 fn date_range_picker_replaces_existing_date_tokens() {
+    use chrono::TimeZone;
+
     let mut state = AppState::default();
     {
         let pane = state.pane_mut(0);
@@ -181,7 +183,23 @@ fn date_range_picker_replaces_existing_date_tokens() {
         "text:photo kind:image after:2024-02-03 before:2024-02-05"
     );
     assert_eq!(pane.filter_model.text, "photo");
-    assert!(pane.filter_model.date.is_some());
+    // The applied bounds are the local days the picker names, not UTC ones: the
+    // query is reparsed, so the token layer must interpret the dates the same way.
+    let date = pane.filter_model.date.as_ref().expect("date range");
+    let start = chrono::Local.timestamp_opt(date.min.unwrap(), 0).unwrap();
+    assert_eq!(
+        start.date_naive(),
+        chrono::NaiveDate::from_ymd_opt(2024, 2, 3).unwrap()
+    );
+    assert_eq!(start.time(), chrono::NaiveTime::MIN);
+    let after_end = chrono::Local
+        .timestamp_opt(date.max.unwrap() + 1, 0)
+        .unwrap();
+    assert_eq!(
+        after_end.date_naive(),
+        chrono::NaiveDate::from_ymd_opt(2024, 2, 6).unwrap()
+    );
+    assert_eq!(after_end.time(), chrono::NaiveTime::MIN);
 }
 
 #[test]
