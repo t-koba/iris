@@ -4,6 +4,7 @@ use iris_backends::google_drive::GoogleDriveAdapter;
 use iris_backends::localfs::adapter::metadata_result;
 use iris_backends::localfs::stable_id::get_stable_id_from_metadata;
 use iris_core_domain::types::list::ListEntry;
+use tokio::io::AsyncWriteExt;
 
 pub(super) fn drive_directory_transfer_error(
     guidance: &BackendErrorGuidance,
@@ -705,9 +706,15 @@ impl AppRuntime {
         let mut cached = tokio::fs::File::create(&local_path)
             .await
             .map_err(|error| error.to_string())?;
-        tokio::io::copy(&mut handle.stream, &mut cached)
-            .await
-            .map_err(|error| error.to_string())?;
+        let copied = tokio::io::copy(&mut handle.stream, &mut cached).await;
+        // A tokio file hands its writes to a blocking worker: flush awaits the
+        // last one and reports its error, which dropping the file would lose.
+        let flushed = cached.flush().await;
+        drop(cached);
+        if let Err(error) = copied.and(flushed) {
+            let _ = tokio::fs::remove_file(&local_path).await;
+            return Err(error.to_string());
+        }
         Ok(local_path)
     }
 
