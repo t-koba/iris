@@ -711,12 +711,16 @@ fn upload_directory_tree<'a>(
                 )
             })? {
                 let child_local = entry.path();
-                let metadata = tokio::fs::metadata(&child_local).await.map_err(|error| {
-                    format!(
-                        "failed to stat local path {}: {error}",
-                        child_local.display()
-                    )
-                })?;
+                // Never descend through a symlink: a cycle would recurse forever.
+                let metadata =
+                    tokio::fs::symlink_metadata(&child_local)
+                        .await
+                        .map_err(|error| {
+                            format!(
+                                "failed to stat local path {}: {error}",
+                                child_local.display()
+                            )
+                        })?;
                 let child_name = entry.file_name();
                 let child_name = child_name.to_string_lossy();
                 let child_remote = join_remote_path(&remote_dir, &child_name);

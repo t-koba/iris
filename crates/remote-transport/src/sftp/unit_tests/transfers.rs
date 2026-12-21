@@ -625,6 +625,43 @@ async fn recursive_transfers_stage_siblings_and_publish_individual_files() {
     session.close_session().unwrap();
 }
 
+#[tokio::test]
+async fn recursive_upload_does_not_follow_symlinked_directories() {
+    let (session, server) = memory_sftp_session().await;
+    let control = memory_control_session(&server).await;
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    tokio::fs::create_dir_all(source.join("nested"))
+        .await
+        .unwrap();
+    tokio::fs::write(source.join("nested/payload"), b"data")
+        .await
+        .unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&source, source.join("nested/loop")).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&source, source.join("nested/loop")).unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        upload_directory_tree(
+            &control,
+            Arc::clone(&session),
+            1,
+            &source,
+            "/tree",
+            &mut RemoteDirCreateCache::default(),
+        ),
+    )
+    .await
+    .expect("a symlink cycle must not recurse forever");
+    assert!(
+        result.is_err(),
+        "a symlinked directory is not uploaded recursively: {result:?}"
+    );
+    control.close().await.unwrap();
+    session.close_session().unwrap();
+}
+
 #[test]
 fn download_entry_name_accepts_only_single_safe_components() {
     for valid in [
