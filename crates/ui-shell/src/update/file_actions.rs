@@ -842,16 +842,12 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                     // A partial Rename replay reports the moved items in the
                     // opposite slot and keeps failed/unattempted items in `op`.
                     if op.kind == UndoOpKind::Rename {
-                        if let Some(moved) = redo_op {
-                            if !moved.items.is_empty() {
-                                state.undo_journal.push_redo(moved);
-                            }
-                            state.undo_journal.push_undo_from_redo(op);
+                        if let Some(moved) = redo_op.filter(|moved| !moved.items.is_empty()) {
+                            state.undo_journal.push_redo(moved);
                         }
-                    } else {
-                        // The failed undo did not happen; keep it available for a retry.
-                        state.undo_journal.push_undo_from_redo(op);
                     }
+                    // The failed undo did not happen; keep it available for a retry.
+                    state.undo_journal.push_undo_from_redo(op);
                     state.add_notification(
                         NotificationSeverity::Warning,
                         failure_title,
@@ -885,16 +881,12 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                     // A partial Rename replay reports the moved items in the
                     // opposite slot and keeps failed/unattempted items in `op`.
                     if op.kind == UndoOpKind::Rename {
-                        if let Some(moved) = undo_op {
-                            if !moved.items.is_empty() {
-                                state.undo_journal.push_undo_from_redo(moved);
-                            }
-                            state.undo_journal.push_redo(op);
+                        if let Some(moved) = undo_op.filter(|moved| !moved.items.is_empty()) {
+                            state.undo_journal.push_undo_from_redo(moved);
                         }
-                    } else {
-                        // The failed redo did not happen; keep it available for a retry.
-                        state.undo_journal.push_redo(op);
                     }
+                    // The failed redo did not happen; keep it available for a retry.
+                    state.undo_journal.push_redo(op);
                     state.add_notification(
                         NotificationSeverity::Warning,
                         failure_title,
