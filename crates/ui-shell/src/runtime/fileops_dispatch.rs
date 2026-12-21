@@ -685,12 +685,6 @@ impl AppRuntime {
             .read(&source, None)
             .await
             .map_err(|error| error.to_string())?;
-        let mut bytes = Vec::new();
-        handle
-            .stream
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(|error| error.to_string())?;
 
         let mut local_path = open_dir.join(sanitize_file_name(
             Path::new(&object.display_path)
@@ -702,9 +696,18 @@ impl AppRuntime {
             local_path = unique_sibling_path(&local_path);
         }
         if let Some(parent) = local_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|error| error.to_string())?;
         }
-        std::fs::write(&local_path, bytes).map_err(|error| error.to_string())?;
+        // Stream into the cache file: a remote video or archive must not be
+        // held in memory whole before it can be opened.
+        let mut cached = tokio::fs::File::create(&local_path)
+            .await
+            .map_err(|error| error.to_string())?;
+        tokio::io::copy(&mut handle.stream, &mut cached)
+            .await
+            .map_err(|error| error.to_string())?;
         Ok(local_path)
     }
 
