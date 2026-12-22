@@ -104,7 +104,7 @@ pub use storage::*;
 
 #[cfg(test)]
 mod tests {
-    use super::directory::{build_local_l0_entry_safe, folder_open_error};
+    use super::directory::folder_open_error;
     use super::storage::clear_disk_cache_dirs;
     use super::*;
 
@@ -275,6 +275,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn local_l0_entry_does_not_stat_symlink_target_kind() {
+        use super::directory::build_local_l0_entry_safe;
+
         let temp = tempfile::tempdir().expect("tempdir");
         tokio::fs::create_dir(temp.path().join("target-dir"))
             .await
