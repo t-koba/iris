@@ -133,7 +133,7 @@ cargo machete
 
 - 警告を `#[allow(...)]` で黙らせません。CI はこの属性を見つけると失敗します。
 - ライブラリのコードでは `unwrap()` を使いません（テストは使えます）。
-- `unsafe` は OS の API を呼ぶ一部のファイル（`ci.yml` の一覧）だけに置き、総数は 73 を上限にしています。
+- `unsafe` は OS の API を呼ぶ一部のファイル（`scripts/check-unsafe-rust.py` の一覧）だけに置き、総数はその上限値を超えません。
 - 使っていない依存クレートは残しません。
 - ソースコードのコメントは英語で書きます。名前を言い直すだけのコメントは書かず、理由や制約など、読んでも分からないことだけを書きます。
 - 古い形式のデータを読むための互換処理は書きません。形式を変えるときは版を上げ、古いデータは作り直します（[保存するデータ](architecture.md#保存するデータ)）。
@@ -453,7 +453,7 @@ synthetic positive regression は到達可能な PASS を確認するだけで�
 
 | ワークフロー | いつ | 内容 |
 |---|---|---|
-| `ci.yml` | push・プルリクエスト・週 1 回 | 整形、lint、依存の監査、ビルド、バイナリサイズの上限、テスト、SFTP / SMB の結合テスト、fuzz の短時間実行。CI の Windows ビルドは minimal 構成だが、リリースは検証済み product stage を使用 |
+| `ci.yml` | push・プルリクエスト・週 1 回 | 整形、lint、テスト、依存の監査、ビルド、バイナリサイズの上限、SFTP / SMB の結合テスト、fuzz の短時間実行。CI の Windows ビルドは minimal 構成だが、リリースは検証済み product stage を使用 |
 | `release.yml` | `main` 上の version 一致 `v<version>` タグ / 選択した run ref での手動監査 | 3 OS のパッケージ・チェックサムと別 artifact の監査レポート。Windows は検証用 reusable workflow の成果物を検証して stage し、インストール済みペイロードを product inventory と照合。Release 公開はタグ push のみ |
 | `fuzz-long.yml` | 週 1 回 | fuzz を長時間実行 |
 
