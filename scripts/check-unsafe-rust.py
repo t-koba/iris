@@ -22,7 +22,7 @@ ALLOWED_FILES = frozenset(
         "crates/backends/src/common/windows.rs",
         "crates/backends/src/localfs/reflink.rs",
         "crates/backends/src/localfs/stable_id.rs",
-        "crates/backends/src/localfs/move_pin.rs",
+        "crates/backends/src/localfs/move_pin/windows.rs",
         "crates/backends/src/localfs/windows_handle_tests.rs",
         "crates/platform-integration/src/mount.rs",
         "crates/thumb-preview/src/image_generic.rs",
