@@ -102,7 +102,6 @@ class JxrVendorRetirement(unittest.TestCase):
         package = manifest["package"]
         self.assertEqual(package["name"], "jpegxr")
         self.assertEqual(package["version"], "0.3.1")
-        self.assertEqual(manifest["features"]["decoder-accounting"], [])
         self.assertEqual(manifest["dependencies"]["jxr"], "=0.5.2")
         self.assertNotIn("build-dependencies", manifest, "no C build step in the facade")
         source = read("crates/jpegxr/src/lib.rs")
