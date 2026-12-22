@@ -271,20 +271,343 @@ pub(super) async fn build_local_l0_entry_safe(
     }
 }
 
+async fn stream_object_directory(
+    mut output: iced::futures::channel::mpsc::Sender<Message>,
+    pane_idx: usize,
+    target: DirectoryTarget,
+    request: Arc<()>,
+    cached_entries: Vec<ListEntry>,
+    recent_complete_snapshot: bool,
+    show_hidden: bool,
+) {
+    let runtime = app_runtime();
+    let backend_guidance = runtime.backend_error_guidance();
+    let DirectoryTarget::Object(object) = &target else {
+        return;
+    };
+    if recent_complete_snapshot {
+        let _ = output
+            .send(directory_result_message(
+                pane_idx,
+                target,
+                request,
+                Ok(cached_entries),
+            ))
+            .await;
+        return;
+    }
+
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+    let object = object.as_ref().clone();
+    let listing = tokio::spawn(async move {
+        runtime
+            .stream_directory_object(
+                &object,
+                show_hidden,
+                &backend_guidance,
+                sender,
+                DIRECTORY_HEAD_LIMIT,
+                DIRECTORY_BATCH_LIMIT,
+            )
+            .await
+    });
+    let mut head_sent = false;
+    let mut pending = ProjectionBatch::default();
+    loop {
+        let deadline = pending.deadline();
+        let entries = tokio::select! {
+            entries = receiver.recv() => match entries {
+                Some(entries) => entries,
+                None => break,
+            },
+            _ = tokio::time::sleep_until(
+                deadline.unwrap_or_else(tokio::time::Instant::now)
+            ), if deadline.is_some() => {
+                if !send_directory_batch(
+                    &mut output,
+                    pane_idx,
+                    &target,
+                    &request,
+                    pending.take(),
+                ).await {
+                    listing.abort();
+                    return;
+                }
+                continue;
+            }
+        };
+        if head_sent {
+            pending.extend(entries);
+            if pending.is_due()
+                && !send_directory_batch(&mut output, pane_idx, &target, &request, pending.take())
+                    .await
+            {
+                listing.abort();
+                return;
+            }
+            continue;
+        }
+        head_sent = true;
+        if output
+            .send(Message::Pane(
+                pane_idx,
+                PaneMessage::DirectoryHeadLoaded {
+                    target: target.clone(),
+                    request: request.clone(),
+                    entries,
+                },
+            ))
+            .await
+            .is_err()
+        {
+            listing.abort();
+            return;
+        }
+    }
+
+    if !pending.is_empty()
+        && !send_directory_batch(&mut output, pane_idx, &target, &request, pending.take()).await
+    {
+        listing.abort();
+        return;
+    }
+    let result = listing.await.unwrap_or_else(|error| Err(error.to_string()));
+    match result {
+        Ok(()) => {
+            if !head_sent
+                && output
+                    .send(Message::Pane(
+                        pane_idx,
+                        PaneMessage::DirectoryHeadLoaded {
+                            target: target.clone(),
+                            request: request.clone(),
+                            entries: Vec::new(),
+                        },
+                    ))
+                    .await
+                    .is_err()
+            {
+                return;
+            }
+            let _ = output
+                .send(Message::Pane(
+                    pane_idx,
+                    PaneMessage::DirectoryBatchLoaded {
+                        target,
+                        request,
+                        entries: Vec::new(),
+                        done: true,
+                    },
+                ))
+                .await;
+        }
+        Err(error) => {
+            let _ = output
+                .send(Message::Pane(
+                    pane_idx,
+                    PaneMessage::DirectoryLoadFailed {
+                        target,
+                        request,
+                        error,
+                        preserve_entries: head_sent,
+                    },
+                ))
+                .await;
+        }
+    }
+}
+
+async fn stream_path_directory(
+    mut output: iced::futures::channel::mpsc::Sender<Message>,
+    pane_idx: usize,
+    target: DirectoryTarget,
+    request: Arc<()>,
+    show_hidden: bool,
+) {
+    let path = target.display_path();
+    let folder_open_guidance = FolderOpenGuidance::localized();
+    let local_path = PathBuf::from(path);
+    let mut rd = match tokio::fs::read_dir(&local_path).await {
+        Ok(rd) => rd,
+        Err(error) => {
+            let message = folder_open_error(&error, &folder_open_guidance);
+            let _ = output
+                .send(Message::Pane(
+                    pane_idx,
+                    PaneMessage::DirectoryLoadFailed {
+                        target: target.clone(),
+                        request: request.clone(),
+                        error: message,
+                        preserve_entries: false,
+                    },
+                ))
+                .await;
+            return;
+        }
+    };
+
+    let backend_id = app_runtime().backend_id_for_path(&local_path);
+    let parent_stable_id = app_runtime().stable_id_for_path(&local_path);
+    let mut snapshot_write = app_runtime().begin_directory_snapshot_for_path(path);
+    let mut snapshot_batch = Vec::with_capacity(DIRECTORY_BATCH_LIMIT);
+    let mut batch = Vec::with_capacity(DIRECTORY_HEAD_LIMIT);
+    let mut pending = ProjectionBatch::default();
+    let mut head_sent = false;
+    loop {
+        let deadline = pending.deadline();
+        let next_entry = tokio::select! {
+            entry = rd.next_entry() => entry,
+            _ = tokio::time::sleep_until(
+                deadline.unwrap_or_else(tokio::time::Instant::now)
+            ), if deadline.is_some() => {
+                if !send_directory_batch(
+                    &mut output,
+                    pane_idx,
+                    &target,
+                    &request,
+                    pending.take(),
+                ).await {
+                    return;
+                }
+                continue;
+            }
+        };
+        let entry = match next_entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                if !pending.is_empty()
+                    && !send_directory_batch(
+                        &mut output,
+                        pane_idx,
+                        &target,
+                        &request,
+                        pending.take(),
+                    )
+                    .await
+                {
+                    return;
+                }
+                let _ = output
+                    .send(Message::Pane(
+                        pane_idx,
+                        PaneMessage::DirectoryLoadFailed {
+                            target: target.clone(),
+                            request: request.clone(),
+                            error: error.to_string(),
+                            preserve_entries: head_sent,
+                        },
+                    ))
+                    .await;
+                return;
+            }
+        };
+        let Some(de) = entry else {
+            break;
+        };
+
+        let name = de.file_name().to_string_lossy().to_string();
+        let hidden = name.starts_with('.');
+        let entry = build_local_l0_entry_safe(de, name, &backend_id, &parent_stable_id).await;
+        snapshot_batch.push(entry.clone());
+        if snapshot_batch.len() >= DIRECTORY_BATCH_LIMIT {
+            if snapshot_write.as_ref().is_some_and(|write| {
+                !app_runtime().append_directory_snapshot_entries(write, &snapshot_batch)
+            }) {
+                snapshot_write = None;
+            }
+            snapshot_batch.clear();
+        }
+        if !show_hidden && hidden {
+            continue;
+        }
+
+        if head_sent {
+            pending.push(entry);
+            if pending.is_due()
+                && !send_directory_batch(&mut output, pane_idx, &target, &request, pending.take())
+                    .await
+            {
+                return;
+            }
+        } else {
+            batch.push(entry);
+            if batch.len() >= DIRECTORY_HEAD_LIMIT {
+                head_sent = true;
+                let entries = std::mem::take(&mut batch);
+                if output
+                    .send(Message::Pane(
+                        pane_idx,
+                        PaneMessage::DirectoryHeadLoaded {
+                            target: target.clone(),
+                            request: request.clone(),
+                            entries,
+                        },
+                    ))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+    }
+
+    if !snapshot_batch.is_empty()
+        && snapshot_write.as_ref().is_some_and(|write| {
+            !app_runtime().append_directory_snapshot_entries(write, &snapshot_batch)
+        })
+    {
+        snapshot_write = None;
+    }
+    if let Some(write) = snapshot_write {
+        let _ = app_runtime().complete_directory_snapshot(write);
+    }
+
+    if !head_sent {
+        if output
+            .send(Message::Pane(
+                pane_idx,
+                PaneMessage::DirectoryHeadLoaded {
+                    target: target.clone(),
+                    request: request.clone(),
+                    entries: std::mem::take(&mut batch),
+                },
+            ))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    } else if !pending.is_empty()
+        && !send_directory_batch(&mut output, pane_idx, &target, &request, pending.take()).await
+    {
+        return;
+    }
+
+    let _ = output
+        .send(Message::Pane(
+            pane_idx,
+            PaneMessage::DirectoryBatchLoaded {
+                target,
+                request,
+                entries: Vec::new(),
+                done: true,
+            },
+        ))
+        .await;
+}
+
 fn load_pane_directory(
     pane_idx: usize,
     target: DirectoryTarget,
     show_hidden: bool,
     request: Arc<()>,
 ) -> Task<Message> {
-    let folder_open_guidance = FolderOpenGuidance::localized();
-    let backend_guidance = app_runtime().backend_error_guidance();
     Task::run(
         stream::channel::<Message>(
             2,
             move |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
                 let runtime = app_runtime();
-                let path = target.display_path();
                 let (cached_entries, recent_complete_snapshot) = match &target {
                     DirectoryTarget::Object(object) => (
                         runtime.cached_entries_for_object(object, show_hidden),
@@ -311,336 +634,20 @@ fn load_pane_directory(
                     return;
                 }
 
-                if let DirectoryTarget::Object(object) = &target {
-                    if recent_complete_snapshot {
-                        let _ = output
-                            .send(directory_result_message(
-                                pane_idx,
-                                target,
-                                request,
-                                Ok(cached_entries),
-                            ))
-                            .await;
-                        return;
-                    }
-
-                    let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
-                    let object = object.as_ref().clone();
-                    let listing = tokio::spawn(async move {
-                        runtime
-                            .stream_directory_object(
-                                &object,
-                                show_hidden,
-                                &backend_guidance,
-                                sender,
-                                DIRECTORY_HEAD_LIMIT,
-                                DIRECTORY_BATCH_LIMIT,
-                            )
-                            .await
-                    });
-                    let mut head_sent = false;
-                    let mut pending = ProjectionBatch::default();
-                    loop {
-                        let deadline = pending.deadline();
-                        let entries = tokio::select! {
-                            entries = receiver.recv() => match entries {
-                                Some(entries) => entries,
-                                None => break,
-                            },
-                            _ = tokio::time::sleep_until(
-                                deadline.unwrap_or_else(tokio::time::Instant::now)
-                            ), if deadline.is_some() => {
-                                if !send_directory_batch(
-                                    &mut output,
-                                    pane_idx,
-                                    &target,
-                                    &request,
-                                    pending.take(),
-                                ).await {
-                                    listing.abort();
-                                    return;
-                                }
-                                continue;
-                            }
-                        };
-                        if head_sent {
-                            pending.extend(entries);
-                            if pending.is_due()
-                                && !send_directory_batch(
-                                    &mut output,
-                                    pane_idx,
-                                    &target,
-                                    &request,
-                                    pending.take(),
-                                )
-                                .await
-                            {
-                                listing.abort();
-                                return;
-                            }
-                            continue;
-                        }
-                        head_sent = true;
-                        if output
-                            .send(Message::Pane(
-                                pane_idx,
-                                PaneMessage::DirectoryHeadLoaded {
-                                    target: target.clone(),
-                                    request: request.clone(),
-                                    entries,
-                                },
-                            ))
-                            .await
-                            .is_err()
-                        {
-                            listing.abort();
-                            return;
-                        }
-                    }
-
-                    if !pending.is_empty()
-                        && !send_directory_batch(
-                            &mut output,
-                            pane_idx,
-                            &target,
-                            &request,
-                            pending.take(),
-                        )
-                        .await
-                    {
-                        listing.abort();
-                        return;
-                    }
-                    let result = listing.await.unwrap_or_else(|error| Err(error.to_string()));
-                    match result {
-                        Ok(()) => {
-                            if !head_sent
-                                && output
-                                    .send(Message::Pane(
-                                        pane_idx,
-                                        PaneMessage::DirectoryHeadLoaded {
-                                            target: target.clone(),
-                                            request: request.clone(),
-                                            entries: Vec::new(),
-                                        },
-                                    ))
-                                    .await
-                                    .is_err()
-                            {
-                                return;
-                            }
-                            let _ = output
-                                .send(Message::Pane(
-                                    pane_idx,
-                                    PaneMessage::DirectoryBatchLoaded {
-                                        target,
-                                        request,
-                                        entries: Vec::new(),
-                                        done: true,
-                                    },
-                                ))
-                                .await;
-                        }
-                        Err(error) => {
-                            let _ = output
-                                .send(Message::Pane(
-                                    pane_idx,
-                                    PaneMessage::DirectoryLoadFailed {
-                                        target,
-                                        request,
-                                        error,
-                                        preserve_entries: head_sent,
-                                    },
-                                ))
-                                .await;
-                        }
-                    }
-                    return;
-                }
-
-                let local_path = PathBuf::from(path);
-                let mut rd = match tokio::fs::read_dir(&local_path).await {
-                    Ok(rd) => rd,
-                    Err(error) => {
-                        let message = folder_open_error(&error, &folder_open_guidance);
-                        let _ = output
-                            .send(Message::Pane(
-                                pane_idx,
-                                PaneMessage::DirectoryLoadFailed {
-                                    target: target.clone(),
-                                    request: request.clone(),
-                                    error: message,
-                                    preserve_entries: false,
-                                },
-                            ))
-                            .await;
-                        return;
-                    }
-                };
-
-                let backend_id = app_runtime().backend_id_for_path(&local_path);
-                let parent_stable_id = app_runtime().stable_id_for_path(&local_path);
-                let mut snapshot_write = app_runtime().begin_directory_snapshot_for_path(path);
-                let mut snapshot_batch = Vec::with_capacity(DIRECTORY_BATCH_LIMIT);
-                let mut batch = Vec::with_capacity(DIRECTORY_HEAD_LIMIT);
-                let mut pending = ProjectionBatch::default();
-                let mut head_sent = false;
-                loop {
-                    let deadline = pending.deadline();
-                    let next_entry = tokio::select! {
-                        entry = rd.next_entry() => entry,
-                        _ = tokio::time::sleep_until(
-                            deadline.unwrap_or_else(tokio::time::Instant::now)
-                        ), if deadline.is_some() => {
-                            if !send_directory_batch(
-                                &mut output,
-                                pane_idx,
-                                &target,
-                                &request,
-                                pending.take(),
-                            ).await {
-                                return;
-                            }
-                            continue;
-                        }
-                    };
-                    let entry = match next_entry {
-                        Ok(entry) => entry,
-                        Err(error) => {
-                            if !pending.is_empty()
-                                && !send_directory_batch(
-                                    &mut output,
-                                    pane_idx,
-                                    &target,
-                                    &request,
-                                    pending.take(),
-                                )
-                                .await
-                            {
-                                return;
-                            }
-                            let _ = output
-                                .send(Message::Pane(
-                                    pane_idx,
-                                    PaneMessage::DirectoryLoadFailed {
-                                        target: target.clone(),
-                                        request: request.clone(),
-                                        error: error.to_string(),
-                                        preserve_entries: head_sent,
-                                    },
-                                ))
-                                .await;
-                            return;
-                        }
-                    };
-                    let Some(de) = entry else {
-                        break;
-                    };
-
-                    let name = de.file_name().to_string_lossy().to_string();
-                    let hidden = name.starts_with('.');
-                    let entry =
-                        build_local_l0_entry_safe(de, name, &backend_id, &parent_stable_id).await;
-                    snapshot_batch.push(entry.clone());
-                    if snapshot_batch.len() >= DIRECTORY_BATCH_LIMIT {
-                        if snapshot_write.as_ref().is_some_and(|write| {
-                            !app_runtime().append_directory_snapshot_entries(write, &snapshot_batch)
-                        }) {
-                            snapshot_write = None;
-                        }
-                        snapshot_batch.clear();
-                    }
-                    if !show_hidden && hidden {
-                        continue;
-                    }
-
-                    if head_sent {
-                        pending.push(entry);
-                        if pending.is_due()
-                            && !send_directory_batch(
-                                &mut output,
-                                pane_idx,
-                                &target,
-                                &request,
-                                pending.take(),
-                            )
-                            .await
-                        {
-                            return;
-                        }
-                    } else {
-                        batch.push(entry);
-                        if batch.len() >= DIRECTORY_HEAD_LIMIT {
-                            head_sent = true;
-                            let entries = std::mem::take(&mut batch);
-                            if output
-                                .send(Message::Pane(
-                                    pane_idx,
-                                    PaneMessage::DirectoryHeadLoaded {
-                                        target: target.clone(),
-                                        request: request.clone(),
-                                        entries,
-                                    },
-                                ))
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
-                    }
-                }
-
-                if !snapshot_batch.is_empty()
-                    && snapshot_write.as_ref().is_some_and(|write| {
-                        !app_runtime().append_directory_snapshot_entries(write, &snapshot_batch)
-                    })
-                {
-                    snapshot_write = None;
-                }
-                if let Some(write) = snapshot_write {
-                    let _ = app_runtime().complete_directory_snapshot(write);
-                }
-
-                if !head_sent {
-                    if output
-                        .send(Message::Pane(
-                            pane_idx,
-                            PaneMessage::DirectoryHeadLoaded {
-                                target: target.clone(),
-                                request: request.clone(),
-                                entries: std::mem::take(&mut batch),
-                            },
-                        ))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                } else if !pending.is_empty()
-                    && !send_directory_batch(
-                        &mut output,
+                if matches!(target, DirectoryTarget::Object(_)) {
+                    stream_object_directory(
+                        output,
                         pane_idx,
-                        &target,
-                        &request,
-                        pending.take(),
+                        target,
+                        request,
+                        cached_entries,
+                        recent_complete_snapshot,
+                        show_hidden,
                     )
-                    .await
-                {
+                    .await;
                     return;
                 }
-
-                let _ = output
-                    .send(Message::Pane(
-                        pane_idx,
-                        PaneMessage::DirectoryBatchLoaded {
-                            target,
-                            request,
-                            entries: Vec::new(),
-                            done: true,
-                        },
-                    ))
-                    .await;
+                stream_path_directory(output, pane_idx, target, request, show_hidden).await;
             },
         ),
         |message| message,
