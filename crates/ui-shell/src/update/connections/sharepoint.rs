@@ -1,4 +1,5 @@
-use super::{active_cloud_form_mut, oauth_connect_completed, open_oauth_browser};
+use super::active_cloud_form_mut;
+use super::oauth::{oauth_connect_completed, open_oauth_browser};
 use crate::i18n::tr;
 use crate::messages::{ConnectionMessage, Message, SharePointMessage};
 use crate::runtime::{app_runtime, SharePointDiscovery, SharePointPage, SharePointPickerSession};
