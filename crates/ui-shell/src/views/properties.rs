@@ -7,9 +7,20 @@ use crate::state::AppState;
 use crate::views::theme;
 use iced::widget::{column, container, row, scrollable, text};
 use iced::{Element, Length};
+use iris_core_domain::types::list::ListEntry;
 use iris_core_domain::types::metadata::MediaMetadata;
 
 const PROPERTY_LABEL_WIDTH: f32 = 76.0;
+
+type PanelColumn = iced::widget::Column<'static, Message>;
+
+/// Starts a titled block in the panel: some space, a rule, then the header.
+fn section_break(content: PanelColumn, title: String) -> PanelColumn {
+    content
+        .push(iced::widget::Space::new().height(4.0))
+        .push(iced::widget::rule::horizontal(1))
+        .push(section_header(title))
+}
 
 pub fn view_properties_panel(state: &AppState) -> Element<'_, Message> {
     let muted = theme::muted_color(&crate::app::theme(state));
@@ -25,171 +36,13 @@ pub fn view_properties_panel(state: &AppState) -> Element<'_, Message> {
                 .padding(16),
         );
     } else if pane.selected_indices.len() == 1 {
-        if let Some(index) = pane.selected_indices.iter().next().copied() {
-            if let Some(entry) = pane.entry(index) {
-                content = content.push(
-                    container(text(truncate_with_ellipsis(&entry.name, 36)).size(13))
-                        .height(Length::Fixed(theme::PANEL_HEADER_HEIGHT))
-                        .width(Length::Fill)
-                        .clip(true),
-                );
-                content = content.push(iced::widget::rule::horizontal(1));
-
-                content = content.push(section_header(tr("properties-section-basic")));
-
-                if entry.is_dir {
-                    content = content.push(info_row(
-                        tr("properties-kind"),
-                        tr("properties-kind-folder"),
-                    ));
-                } else {
-                    let ext = std::path::Path::new(&entry.name)
-                        .extension()
-                        .map(|e| e.to_string_lossy().to_uppercase())
-                        .unwrap_or_default();
-                    content = content.push(info_row(
-                        tr("properties-kind"),
-                        if ext.is_empty() {
-                            tr("properties-kind-file")
-                        } else {
-                            tr_with(
-                                "properties-kind-extension-file",
-                                &[("extension", (&ext).into())],
-                            )
-                        },
-                    ));
-                }
-
-                content = content.push(info_row_owned(
-                    tr("properties-location"),
-                    entry.object_ref.display_path.clone(),
-                ));
-
-                if let Some(size) = entry.size {
-                    content = content.push(info_row_owned(
-                        tr("properties-size"),
-                        tr_with(
-                            "properties-size-with-bytes",
-                            &[("size", format_size(size).into()), ("bytes", size.into())],
-                        ),
-                    ));
-                }
-
-                if let Some(mtime) = entry.mtime {
-                    content = content.push(info_row_owned(
-                        tr("properties-modified-at"),
-                        format_time(mtime),
-                    ));
-                }
-
-                if let Some(ctime) = entry.ctime {
-                    content = content.push(info_row_owned(
-                        tr("properties-created-at"),
-                        format_time(ctime),
-                    ));
-                }
-
-                if let Some(data) = state
-                    .preview_data
-                    .as_ref()
-                    .filter(|_| state.preview_target_key.as_ref() == Some(&entry.object_ref.key))
-                {
-                    match data {
-                        crate::state::PreviewData::Image {
-                            width,
-                            height,
-                            media,
-                            exif_data,
-                            ..
-                        } => {
-                            content = content.push(iced::widget::Space::new().height(4.0));
-                            content = content.push(iced::widget::rule::horizontal(1));
-                            content = content.push(section_header(tr("properties-section-image")));
-
-                            if let (Some(width), Some(height)) = (*width, *height) {
-                                content = content.push(info_row_owned(
-                                    tr("properties-dimensions"),
-                                    tr_with(
-                                        "properties-dimensions-pixels",
-                                        &[("width", width.into()), ("height", height.into())],
-                                    ),
-                                ));
-                                let gcd = gcd(width, height);
-                                if let (Some(ratio_width), Some(ratio_height)) =
-                                    (width.checked_div(gcd), height.checked_div(gcd))
-                                {
-                                    content = content.push(info_row_owned(
-                                        tr("properties-aspect-ratio"),
-                                        format!("{ratio_width}:{ratio_height}"),
-                                    ));
-                                }
-                                let megapixels = (width as f64 * height as f64) / 1_000_000.0;
-                                if megapixels >= 0.1 {
-                                    content = content.push(info_row_owned(
-                                        tr("properties-megapixels"),
-                                        format!("{:.1} MP", megapixels),
-                                    ));
-                                }
-                            }
-
-                            for (label, value) in typed_media_rows(media) {
-                                content = content.push(info_row_owned(label, value));
-                            }
-
-                            if !exif_data.is_empty() {
-                                content = content.push(iced::widget::Space::new().height(4.0));
-                                content = content.push(iced::widget::rule::horizontal(1));
-                                content = content.push(section_header("EXIF".to_string()));
-
-                                for (tag, value) in exif_data {
-                                    content =
-                                        content.push(info_row_owned(tag.clone(), value.clone()));
-                                }
-                            }
-                        }
-                        crate::state::PreviewData::Video {
-                            duration_secs: Some(secs),
-                            ..
-                        } => {
-                            content = content.push(iced::widget::Space::new().height(4.0));
-                            content = content.push(iced::widget::rule::horizontal(1));
-                            content = content.push(section_header(tr("properties-section-video")));
-                            content = content.push(info_row_owned(
-                                tr("properties-duration"),
-                                format_duration(*secs),
-                            ));
-                        }
-                        crate::state::PreviewData::Pdf {
-                            page_count: Some(pages),
-                            ..
-                        } => {
-                            content = content.push(iced::widget::Space::new().height(4.0));
-                            content = content.push(iced::widget::rule::horizontal(1));
-                            content = content.push(section_header(tr("properties-section-pdf")));
-                            content = content
-                                .push(info_row_owned(tr("properties-pages"), format!("{}", pages)));
-                        }
-                        crate::state::PreviewData::Text {
-                            content: text_content,
-                        } => {
-                            content = content.push(iced::widget::Space::new().height(4.0));
-                            content = content.push(iced::widget::rule::horizontal(1));
-                            content = content.push(section_header(tr("properties-section-text")));
-                            let line_count = text_content.lines().count();
-                            let char_count = text_content.chars().count();
-                            content = content.push(info_row_owned(
-                                tr("properties-line-count"),
-                                format!("{}", line_count),
-                            ));
-                            content = content.push(info_row_owned(
-                                tr("properties-character-count"),
-                                format!("{}", char_count),
-                            ));
-                        }
-                        _ => {}
-                    }
-                }
-            }
+        if let Some(entry) = pane
+            .selected_indices
+            .iter()
+            .next()
+            .and_then(|index| pane.entry(*index))
+        {
+            content = entry_section(content, entry, state);
         }
     } else {
         let count = pane.selected_indices.len();
@@ -219,19 +72,19 @@ pub fn view_properties_panel(state: &AppState) -> Element<'_, Message> {
         let file_count = count - dir_count;
 
         if file_count > 0 {
-            content = content.push(info_row_owned(
+            content = content.push(info_row(
                 tr("properties-file-count"),
                 format!("{}", file_count),
             ));
         }
         if dir_count > 0 {
-            content = content.push(info_row_owned(
+            content = content.push(info_row(
                 tr("properties-folder-count"),
                 format!("{}", dir_count),
             ));
         }
         if total_size > 0 {
-            content = content.push(info_row_owned(
+            content = content.push(info_row(
                 tr("properties-total-size"),
                 tr_with(
                     "properties-size-with-bytes",
@@ -267,10 +120,6 @@ fn info_row(label: String, value: String) -> Element<'static, Message> {
     .into()
 }
 
-fn info_row_owned(label: String, value: String) -> Element<'static, Message> {
-    info_row(label, value)
-}
-
 fn selectable_property_text(
     value: String,
     width: Length,
@@ -283,6 +132,159 @@ fn selectable_property_text(
     } else {
         content.into()
     }
+}
+
+fn entry_section(content: PanelColumn, entry: &ListEntry, state: &AppState) -> PanelColumn {
+    let mut content = content;
+    content = content.push(
+        container(text(truncate_with_ellipsis(&entry.name, 36)).size(13))
+            .height(Length::Fixed(theme::PANEL_HEADER_HEIGHT))
+            .width(Length::Fill)
+            .clip(true),
+    );
+    content = content.push(iced::widget::rule::horizontal(1));
+
+    content = content.push(section_header(tr("properties-section-basic")));
+
+    if entry.is_dir {
+        content = content.push(info_row(
+            tr("properties-kind"),
+            tr("properties-kind-folder"),
+        ));
+    } else {
+        let ext = std::path::Path::new(&entry.name)
+            .extension()
+            .map(|e| e.to_string_lossy().to_uppercase())
+            .unwrap_or_default();
+        content = content.push(info_row(
+            tr("properties-kind"),
+            if ext.is_empty() {
+                tr("properties-kind-file")
+            } else {
+                tr_with(
+                    "properties-kind-extension-file",
+                    &[("extension", (&ext).into())],
+                )
+            },
+        ));
+    }
+
+    content = content.push(info_row(
+        tr("properties-location"),
+        entry.object_ref.display_path.clone(),
+    ));
+
+    if let Some(size) = entry.size {
+        content = content.push(info_row(
+            tr("properties-size"),
+            tr_with(
+                "properties-size-with-bytes",
+                &[("size", format_size(size).into()), ("bytes", size.into())],
+            ),
+        ));
+    }
+
+    if let Some(mtime) = entry.mtime {
+        content = content.push(info_row(tr("properties-modified-at"), format_time(mtime)));
+    }
+
+    if let Some(ctime) = entry.ctime {
+        content = content.push(info_row(tr("properties-created-at"), format_time(ctime)));
+    }
+
+    if let Some(data) = state
+        .preview_data
+        .as_ref()
+        .filter(|_| state.preview_target_key.as_ref() == Some(&entry.object_ref.key))
+    {
+        match data {
+            crate::state::PreviewData::Image {
+                width,
+                height,
+                media,
+                exif_data,
+                ..
+            } => {
+                content = image_section(content, *width, *height, media, exif_data);
+            }
+            crate::state::PreviewData::Video {
+                duration_secs: Some(secs),
+                ..
+            } => {
+                content = section_break(content, tr("properties-section-video"));
+                content = content.push(info_row(tr("properties-duration"), format_duration(*secs)));
+            }
+            crate::state::PreviewData::Pdf {
+                page_count: Some(pages),
+                ..
+            } => {
+                content = section_break(content, tr("properties-section-pdf"));
+                content = content.push(info_row(tr("properties-pages"), format!("{}", pages)));
+            }
+            crate::state::PreviewData::Text {
+                content: text_content,
+            } => {
+                content = section_break(content, tr("properties-section-text"));
+                let line_count = text_content.lines().count();
+                let char_count = text_content.chars().count();
+                content = content.push(info_row(
+                    tr("properties-line-count"),
+                    format!("{}", line_count),
+                ));
+                content = content.push(info_row(
+                    tr("properties-character-count"),
+                    format!("{}", char_count),
+                ));
+            }
+            _ => {}
+        }
+    }
+    content
+}
+
+fn image_section(
+    content: PanelColumn,
+    width: Option<u32>,
+    height: Option<u32>,
+    media: &MediaMetadata,
+    exif_data: &[(String, String)],
+) -> PanelColumn {
+    let mut content = section_break(content, tr("properties-section-image"));
+    if let (Some(width), Some(height)) = (width, height) {
+        content = content.push(info_row(
+            tr("properties-dimensions"),
+            tr_with(
+                "properties-dimensions-pixels",
+                &[("width", width.into()), ("height", height.into())],
+            ),
+        ));
+        let gcd = gcd(width, height);
+        if let (Some(ratio_width), Some(ratio_height)) =
+            (width.checked_div(gcd), height.checked_div(gcd))
+        {
+            content = content.push(info_row(
+                tr("properties-aspect-ratio"),
+                format!("{ratio_width}:{ratio_height}"),
+            ));
+        }
+        let megapixels = (width as f64 * height as f64) / 1_000_000.0;
+        if megapixels >= 0.1 {
+            content = content.push(info_row(
+                tr("properties-megapixels"),
+                format!("{:.1} MP", megapixels),
+            ));
+        }
+    }
+    for (label, value) in typed_media_rows(media) {
+        content = content.push(info_row(label, value));
+    }
+    if !exif_data.is_empty() {
+        content = section_break(content, "EXIF".to_string());
+        for (tag, value) in exif_data {
+            content = content.push(info_row(tag.clone(), value.clone()));
+        }
+    }
+    content
 }
 
 fn typed_media_rows(media: &MediaMetadata) -> Vec<(String, String)> {
