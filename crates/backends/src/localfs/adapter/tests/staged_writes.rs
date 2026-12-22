@@ -64,10 +64,26 @@ async fn persistent_range_installed_recovery_is_read_only_and_rechecks_identity(
         .open_range_write(&dst, 4, "a-1", "binding", Some("[0,0]"))
         .await
         .is_err());
-    let session = adapter
-        .open_range_write(&dst, 4, "a-1", "binding", Some(&identity))
-        .await
-        .unwrap();
+    // Advisory lock release is synchronous on every supported platform, but some
+    // filesystems expose the unlocked state to another opener a moment late.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let session = loop {
+        match adapter
+            .open_range_write(&dst, 4, "a-1", "binding", Some(&identity))
+            .await
+        {
+            Ok(session) => break session,
+            Err(BackendError::Internal(error))
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
+                    && std::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Err(error) => panic!("reopen failed: {error}"),
+        }
+    };
     assert!(session.is_installed());
     let range = ByteRange {
         offset: 0,
