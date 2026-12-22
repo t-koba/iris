@@ -301,48 +301,8 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                 None => Task::none(),
             });
         }
-        Message::AppMenuCommand(command) => {
-            return match command {
-                AppMenuCommand::OpenSelected => update(state, Message::OpenSelected),
-                AppMenuCommand::CreateFolder => update(state, Message::CreateFolder),
-                AppMenuCommand::EditPath => update(
-                    state,
-                    NavigationMessage::EditPath {
-                        pane: state.active_pane,
-                    }
-                    .into(),
-                ),
-                AppMenuCommand::NavigateBack => update(state, NavigationMessage::Back.into()),
-                AppMenuCommand::NavigateForward => update(state, NavigationMessage::Forward.into()),
-                AppMenuCommand::NavigateUp => update(state, NavigationMessage::Up.into()),
-                AppMenuCommand::CutSelected => update(state, Message::CutSelected),
-                AppMenuCommand::CopySelected => update(state, Message::CopySelected),
-                AppMenuCommand::Paste => update(state, Message::Paste),
-                AppMenuCommand::Undo => update(state, Message::Undo),
-                AppMenuCommand::Redo => update(state, Message::Redo),
-                AppMenuCommand::DeleteSelected => update(state, Message::DeleteSelected),
-                AppMenuCommand::SelectAll => update(
-                    state,
-                    Message::Pane(state.active_pane, PaneMessage::SelectAll),
-                ),
-                AppMenuCommand::OpenSettings => update(state, SettingsMessage::Open.into()),
-                AppMenuCommand::Refresh => update(state, Message::Refresh),
-                AppMenuCommand::ToggleSidebar => {
-                    update(state, SidebarMessage::ToggleVisibility.into())
-                }
-                AppMenuCommand::TogglePreviewPanel => update(state, Message::TogglePreviewPanel),
-                AppMenuCommand::TogglePropertiesPanel => {
-                    update(state, Message::TogglePropertiesPanel)
-                }
-                AppMenuCommand::ToggleHiddenFiles => update(state, Message::ToggleHiddenFiles),
-                AppMenuCommand::OpenHelp => {
-                    let locale = crate::i18n::capture_locale();
-                    Task::perform(
-                        async move { super::open_help_document(locale) },
-                        Message::OpenHelpCompleted,
-                    )
-                }
-            };
+        m @ Message::AppMenuCommand(..) => {
+            return handle_app_menu_command(state, m);
         }
         Message::OpenHelpCompleted(Err(error)) => {
             state.add_notification(
@@ -365,225 +325,290 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                 return Task::perform(crate::config::load_config(), Message::LayoutConfigLoaded);
             }
         }
-        Message::ResizeStart(target) => {
-            let pos = state.mouse_position.unwrap_or(iced::Point::ORIGIN);
-            let (start_value, start_value2) = match target {
-                ResizeTarget::Sidebar => (state.sidebar_width, 0.0),
-                ResizeTarget::RightPanel => (state.right_panel_width, 0.0),
-                ResizeTarget::PreviewPanel => (state.preview_panel_height, 0.0),
-                ResizeTarget::PaneDivider => {
-                    let layout = crate::app::resolved_layout::ResolvedLayout::resolve(state);
-                    let handle_w = crate::views::theme::RESIZE_HANDLE_WIDTH;
-                    (layout.main_left, (layout.main_width - handle_w).max(1.0))
-                }
-                ResizeTarget::PropertiesDivider => {
-                    let layout = crate::app::resolved_layout::ResolvedLayout::resolve(state);
-                    let handle_w = crate::views::theme::RESIZE_HANDLE_WIDTH;
-                    let properties_position = state.properties_position;
-                    if properties_position.is_horizontal() {
-                        let container_w = match state.preview_position {
-                            PreviewPosition::Top | PreviewPosition::Bottom
-                                if state.preview_panel_visible =>
-                            {
-                                layout.main_width
-                            }
-                            _ => layout.right_panel_width,
-                        };
-                        let available = (container_w - handle_w).max(1.0);
-                        (state.properties_split_ratio, available)
-                    } else {
-                        let container_h = match state.preview_position {
-                            PreviewPosition::Top | PreviewPosition::Bottom
-                                if state.preview_panel_visible =>
-                            {
-                                state.preview_panel_height
-                            }
-                            _ => state.window_height,
-                        };
-                        let available = (container_h - handle_w).max(1.0);
-                        (state.properties_split_ratio, available)
-                    }
-                }
-                ResizeTarget::ListColumnBoundary { pane, left, right } => (
-                    state.pane(pane).list_column_width(left),
-                    state.pane(pane).list_column_width(right),
-                ),
-            };
-            state.resize_state = Some(ResizeState {
-                target,
-                start_mouse_x: pos.x,
-                start_mouse_y: pos.y,
-                start_value,
-                start_value2,
-            });
+        m @ Message::ResizeStart(..) => {
+            return handle_resize_start(state, m);
         }
-        Message::MouseMoved(position) => {
-            state.mouse_position = Some(position);
-
-            if let Some(resize) = state.resize_state.clone() {
-                let dx = position.x - resize.start_mouse_x;
-                let dy = position.y - resize.start_mouse_y;
-                match resize.target {
-                    ResizeTarget::Sidebar => {
-                        let minimum_main = if state.dual_pane_enabled {
-                            crate::app::resolved_layout::MIN_DUAL_PANE_WIDTH * 2.0
-                                + crate::views::theme::RESIZE_HANDLE_WIDTH
-                        } else {
-                            crate::app::resolved_layout::MIN_SINGLE_PANE_WIDTH
-                        };
-                        let maximum = (state.window_width
-                            - minimum_main
-                            - crate::views::theme::RESIZE_HANDLE_WIDTH)
-                            .clamp(
-                                crate::views::theme::SIDEBAR_MIN_WIDTH,
-                                crate::views::theme::SIDEBAR_MAX_WIDTH,
-                            );
-                        state.sidebar_width = (resize.start_value + dx)
-                            .clamp(crate::views::theme::SIDEBAR_MIN_WIDTH, maximum);
-                    }
-                    ResizeTarget::RightPanel => {
-                        let delta = if state.preview_position == PreviewPosition::Left {
-                            dx
-                        } else {
-                            -dx
-                        };
-                        let layout = crate::app::resolved_layout::ResolvedLayout::resolve(state);
-                        let minimum_main = if state.dual_pane_enabled {
-                            crate::app::resolved_layout::MIN_DUAL_PANE_WIDTH * 2.0
-                                + crate::views::theme::RESIZE_HANDLE_WIDTH
-                        } else {
-                            crate::app::resolved_layout::MIN_SINGLE_PANE_WIDTH
-                        };
-                        let sidebar_span = if layout.sidebar_inline {
-                            layout.sidebar_width + crate::views::theme::RESIZE_HANDLE_WIDTH
-                        } else {
-                            0.0
-                        };
-                        let maximum = (state.window_width
-                            - sidebar_span
-                            - minimum_main
-                            - crate::views::theme::RESIZE_HANDLE_WIDTH)
-                            .clamp(
-                                crate::views::theme::RIGHT_PANEL_MIN_WIDTH,
-                                crate::views::theme::RIGHT_PANEL_MAX_WIDTH,
-                            );
-                        state.right_panel_width = (resize.start_value + delta)
-                            .clamp(crate::views::theme::RIGHT_PANEL_MIN_WIDTH, maximum);
-                    }
-                    ResizeTarget::PreviewPanel => {
-                        let new_height = if state.preview_position == PreviewPosition::Top {
-                            resize.start_value + dy
-                        } else {
-                            resize.start_value - dy
-                        };
-                        state.preview_panel_height = new_height.clamp(
-                            crate::views::theme::PREVIEW_PANEL_MIN_HEIGHT,
-                            (state.window_height - 240.0)
-                                .max(crate::views::theme::PREVIEW_PANEL_MIN_HEIGHT),
-                        );
-                    }
-                    ResizeTarget::PaneDivider => {
-                        let available = resize.start_value2;
-                        if available > 0.0 {
-                            let rel = (position.x - resize.start_value) / available;
-                            let minimum_ratio = (crate::app::resolved_layout::MIN_DUAL_PANE_WIDTH
-                                / available)
-                                .min(0.5);
-                            state.pane_split_ratio = rel.clamp(minimum_ratio, 1.0 - minimum_ratio);
-                        }
-                    }
-                    ResizeTarget::PropertiesDivider => {
-                        let available = resize.start_value2;
-                        if available > 0.0 {
-                            let properties_position = state.properties_position;
-                            let delta = if properties_position.is_horizontal() {
-                                dx
-                            } else {
-                                dy
-                            };
-                            let next_ratio = if properties_position.properties_first() {
-                                resize.start_value - (delta / available)
-                            } else {
-                                resize.start_value + (delta / available)
-                            };
-                            state.properties_split_ratio = next_ratio.clamp(0.15, 0.85);
-                        }
-                    }
-                    ResizeTarget::ListColumnBoundary { pane, left, right } => {
-                        let pane = state.pane_mut(pane);
-                        if left.is_flexible() && !right.is_flexible() {
-                            pane.set_list_column_width(
-                                right,
-                                list_column_resized_width(right, resize.start_value2 - dx),
-                            );
-                        } else if right.is_flexible() && !left.is_flexible() {
-                            pane.set_list_column_width(
-                                left,
-                                list_column_resized_width(left, resize.start_value + dx),
-                            );
-                        } else {
-                            pane.set_list_column_width(
-                                left,
-                                list_column_resized_width(left, resize.start_value + dx),
-                            );
-                            pane.set_list_column_width(
-                                right,
-                                list_column_resized_width(right, resize.start_value2 - dx),
-                            );
-                        }
-                    }
-                }
-            }
-
-            if let DndState::Pressed {
-                source_pane,
-                source_indices,
-                origin,
-                target,
-            } = &state.dnd_state
-            {
-                let dx = position.x - origin.x;
-                let dy = position.y - origin.y;
-                if (dx * dx + dy * dy).sqrt() >= crate::input::dnd::DRAG_THRESHOLD_PX {
-                    state.dnd_state = DndState::Dragging {
-                        source_pane: *source_pane,
-                        source_indices: source_indices.clone(),
-                        target: *target,
-                    };
-                }
-            } else if matches!(state.dnd_state, DndState::ExternalDragging { .. }) {
-                state.dnd_state.set_target(external_dnd_target(state));
-            }
+        m @ Message::MouseMoved(..) => {
+            return handle_mouse_moved(state, m);
         }
-        Message::ResizeEnd => {
-            let mut tasks = Vec::new();
-            state.context_menu = None;
-
-            if state.resize_state.is_some() {
-                state.resize_state = None;
-                tasks.push(Task::done(Message::FlushLayoutConfig(u64::MAX)));
-            }
-
-            if state.tab_drag_state.is_some() {
-                tasks.push(tabs::finish_tab_drag(state));
-            }
-
-            match state.dnd_state {
-                DndState::Dragging { .. } => {
-                    tasks.push(perform_dnd_drop(state));
-                }
-                DndState::Pressed { .. } => {
-                    state.dnd_state = DndState::Idle;
-                }
-                DndState::ExternalDragging { .. } | DndState::Idle => {}
-            }
-
-            if !tasks.is_empty() {
-                return Task::batch(tasks);
-            }
+        m @ Message::ResizeEnd => {
+            return handle_resize_end(state, m);
         }
         _ => {}
     }
 
+    Task::none()
+}
+
+fn handle_app_menu_command(state: &mut AppState, message: Message) -> Task<Message> {
+    let Message::AppMenuCommand(command) = message else {
+        return Task::none();
+    };
+    match command {
+        AppMenuCommand::OpenSelected => update(state, Message::OpenSelected),
+        AppMenuCommand::CreateFolder => update(state, Message::CreateFolder),
+        AppMenuCommand::EditPath => update(
+            state,
+            NavigationMessage::EditPath {
+                pane: state.active_pane,
+            }
+            .into(),
+        ),
+        AppMenuCommand::NavigateBack => update(state, NavigationMessage::Back.into()),
+        AppMenuCommand::NavigateForward => update(state, NavigationMessage::Forward.into()),
+        AppMenuCommand::NavigateUp => update(state, NavigationMessage::Up.into()),
+        AppMenuCommand::CutSelected => update(state, Message::CutSelected),
+        AppMenuCommand::CopySelected => update(state, Message::CopySelected),
+        AppMenuCommand::Paste => update(state, Message::Paste),
+        AppMenuCommand::Undo => update(state, Message::Undo),
+        AppMenuCommand::Redo => update(state, Message::Redo),
+        AppMenuCommand::DeleteSelected => update(state, Message::DeleteSelected),
+        AppMenuCommand::SelectAll => update(
+            state,
+            Message::Pane(state.active_pane, PaneMessage::SelectAll),
+        ),
+        AppMenuCommand::OpenSettings => update(state, SettingsMessage::Open.into()),
+        AppMenuCommand::Refresh => update(state, Message::Refresh),
+        AppMenuCommand::ToggleSidebar => update(state, SidebarMessage::ToggleVisibility.into()),
+        AppMenuCommand::TogglePreviewPanel => update(state, Message::TogglePreviewPanel),
+        AppMenuCommand::TogglePropertiesPanel => update(state, Message::TogglePropertiesPanel),
+        AppMenuCommand::ToggleHiddenFiles => update(state, Message::ToggleHiddenFiles),
+        AppMenuCommand::OpenHelp => {
+            let locale = crate::i18n::capture_locale();
+            Task::perform(
+                async move { super::open_help_document(locale) },
+                Message::OpenHelpCompleted,
+            )
+        }
+    }
+}
+
+fn handle_resize_start(state: &mut AppState, message: Message) -> Task<Message> {
+    let Message::ResizeStart(target) = message else {
+        return Task::none();
+    };
+    let pos = state.mouse_position.unwrap_or(iced::Point::ORIGIN);
+    let (start_value, start_value2) = match target {
+        ResizeTarget::Sidebar => (state.sidebar_width, 0.0),
+        ResizeTarget::RightPanel => (state.right_panel_width, 0.0),
+        ResizeTarget::PreviewPanel => (state.preview_panel_height, 0.0),
+        ResizeTarget::PaneDivider => {
+            let layout = crate::app::resolved_layout::ResolvedLayout::resolve(state);
+            let handle_w = crate::views::theme::RESIZE_HANDLE_WIDTH;
+            (layout.main_left, (layout.main_width - handle_w).max(1.0))
+        }
+        ResizeTarget::PropertiesDivider => {
+            let layout = crate::app::resolved_layout::ResolvedLayout::resolve(state);
+            let handle_w = crate::views::theme::RESIZE_HANDLE_WIDTH;
+            let properties_position = state.properties_position;
+            if properties_position.is_horizontal() {
+                let container_w = match state.preview_position {
+                    PreviewPosition::Top | PreviewPosition::Bottom
+                        if state.preview_panel_visible =>
+                    {
+                        layout.main_width
+                    }
+                    _ => layout.right_panel_width,
+                };
+                let available = (container_w - handle_w).max(1.0);
+                (state.properties_split_ratio, available)
+            } else {
+                let container_h = match state.preview_position {
+                    PreviewPosition::Top | PreviewPosition::Bottom
+                        if state.preview_panel_visible =>
+                    {
+                        state.preview_panel_height
+                    }
+                    _ => state.window_height,
+                };
+                let available = (container_h - handle_w).max(1.0);
+                (state.properties_split_ratio, available)
+            }
+        }
+        ResizeTarget::ListColumnBoundary { pane, left, right } => (
+            state.pane(pane).list_column_width(left),
+            state.pane(pane).list_column_width(right),
+        ),
+    };
+    state.resize_state = Some(ResizeState {
+        target,
+        start_mouse_x: pos.x,
+        start_mouse_y: pos.y,
+        start_value,
+        start_value2,
+    });
+    Task::none()
+}
+
+fn handle_mouse_moved(state: &mut AppState, message: Message) -> Task<Message> {
+    let Message::MouseMoved(position) = message else {
+        return Task::none();
+    };
+    state.mouse_position = Some(position);
+
+    if let Some(resize) = state.resize_state.clone() {
+        let dx = position.x - resize.start_mouse_x;
+        let dy = position.y - resize.start_mouse_y;
+        match resize.target {
+            ResizeTarget::Sidebar => {
+                let minimum_main = if state.dual_pane_enabled {
+                    crate::app::resolved_layout::MIN_DUAL_PANE_WIDTH * 2.0
+                        + crate::views::theme::RESIZE_HANDLE_WIDTH
+                } else {
+                    crate::app::resolved_layout::MIN_SINGLE_PANE_WIDTH
+                };
+                let maximum =
+                    (state.window_width - minimum_main - crate::views::theme::RESIZE_HANDLE_WIDTH)
+                        .clamp(
+                            crate::views::theme::SIDEBAR_MIN_WIDTH,
+                            crate::views::theme::SIDEBAR_MAX_WIDTH,
+                        );
+                state.sidebar_width = (resize.start_value + dx)
+                    .clamp(crate::views::theme::SIDEBAR_MIN_WIDTH, maximum);
+            }
+            ResizeTarget::RightPanel => {
+                let delta = if state.preview_position == PreviewPosition::Left {
+                    dx
+                } else {
+                    -dx
+                };
+                let layout = crate::app::resolved_layout::ResolvedLayout::resolve(state);
+                let minimum_main = if state.dual_pane_enabled {
+                    crate::app::resolved_layout::MIN_DUAL_PANE_WIDTH * 2.0
+                        + crate::views::theme::RESIZE_HANDLE_WIDTH
+                } else {
+                    crate::app::resolved_layout::MIN_SINGLE_PANE_WIDTH
+                };
+                let sidebar_span = if layout.sidebar_inline {
+                    layout.sidebar_width + crate::views::theme::RESIZE_HANDLE_WIDTH
+                } else {
+                    0.0
+                };
+                let maximum = (state.window_width
+                    - sidebar_span
+                    - minimum_main
+                    - crate::views::theme::RESIZE_HANDLE_WIDTH)
+                    .clamp(
+                        crate::views::theme::RIGHT_PANEL_MIN_WIDTH,
+                        crate::views::theme::RIGHT_PANEL_MAX_WIDTH,
+                    );
+                state.right_panel_width = (resize.start_value + delta)
+                    .clamp(crate::views::theme::RIGHT_PANEL_MIN_WIDTH, maximum);
+            }
+            ResizeTarget::PreviewPanel => {
+                let new_height = if state.preview_position == PreviewPosition::Top {
+                    resize.start_value + dy
+                } else {
+                    resize.start_value - dy
+                };
+                state.preview_panel_height = new_height.clamp(
+                    crate::views::theme::PREVIEW_PANEL_MIN_HEIGHT,
+                    (state.window_height - 240.0)
+                        .max(crate::views::theme::PREVIEW_PANEL_MIN_HEIGHT),
+                );
+            }
+            ResizeTarget::PaneDivider => {
+                let available = resize.start_value2;
+                if available > 0.0 {
+                    let rel = (position.x - resize.start_value) / available;
+                    let minimum_ratio =
+                        (crate::app::resolved_layout::MIN_DUAL_PANE_WIDTH / available).min(0.5);
+                    state.pane_split_ratio = rel.clamp(minimum_ratio, 1.0 - minimum_ratio);
+                }
+            }
+            ResizeTarget::PropertiesDivider => {
+                let available = resize.start_value2;
+                if available > 0.0 {
+                    let properties_position = state.properties_position;
+                    let delta = if properties_position.is_horizontal() {
+                        dx
+                    } else {
+                        dy
+                    };
+                    let next_ratio = if properties_position.properties_first() {
+                        resize.start_value - (delta / available)
+                    } else {
+                        resize.start_value + (delta / available)
+                    };
+                    state.properties_split_ratio = next_ratio.clamp(0.15, 0.85);
+                }
+            }
+            ResizeTarget::ListColumnBoundary { pane, left, right } => {
+                let pane = state.pane_mut(pane);
+                if left.is_flexible() && !right.is_flexible() {
+                    pane.set_list_column_width(
+                        right,
+                        list_column_resized_width(right, resize.start_value2 - dx),
+                    );
+                } else if right.is_flexible() && !left.is_flexible() {
+                    pane.set_list_column_width(
+                        left,
+                        list_column_resized_width(left, resize.start_value + dx),
+                    );
+                } else {
+                    pane.set_list_column_width(
+                        left,
+                        list_column_resized_width(left, resize.start_value + dx),
+                    );
+                    pane.set_list_column_width(
+                        right,
+                        list_column_resized_width(right, resize.start_value2 - dx),
+                    );
+                }
+            }
+        }
+    }
+
+    if let DndState::Pressed {
+        source_pane,
+        source_indices,
+        origin,
+        target,
+    } = &state.dnd_state
+    {
+        let dx = position.x - origin.x;
+        let dy = position.y - origin.y;
+        if (dx * dx + dy * dy).sqrt() >= crate::input::dnd::DRAG_THRESHOLD_PX {
+            state.dnd_state = DndState::Dragging {
+                source_pane: *source_pane,
+                source_indices: source_indices.clone(),
+                target: *target,
+            };
+        }
+    } else if matches!(state.dnd_state, DndState::ExternalDragging { .. }) {
+        state.dnd_state.set_target(external_dnd_target(state));
+    }
+    Task::none()
+}
+
+fn handle_resize_end(state: &mut AppState, message: Message) -> Task<Message> {
+    let Message::ResizeEnd = message else {
+        return Task::none();
+    };
+    let mut tasks = Vec::new();
+    state.context_menu = None;
+
+    if state.resize_state.is_some() {
+        state.resize_state = None;
+        tasks.push(Task::done(Message::FlushLayoutConfig(u64::MAX)));
+    }
+
+    if state.tab_drag_state.is_some() {
+        tasks.push(tabs::finish_tab_drag(state));
+    }
+
+    match state.dnd_state {
+        DndState::Dragging { .. } => {
+            tasks.push(perform_dnd_drop(state));
+        }
+        DndState::Pressed { .. } => {
+            state.dnd_state = DndState::Idle;
+        }
+        DndState::ExternalDragging { .. } | DndState::Idle => {}
+    }
+
+    if !tasks.is_empty() {
+        return Task::batch(tasks);
+    }
     Task::none()
 }
