@@ -1,10 +1,12 @@
 use super::{
     jobstore_error_to_backend_error, plan_chunked_transfer, range_checksum, read_range_chunk,
     request_budget, require_exact_chunked_destination, retry_backend_operation,
-    wait_for_resume_or_cancel, ChunkFuture, ChunkRetryControls, ChunkedRangeWriteRequest,
-    CHUNKED_RANGE_CHUNK_BYTES, TRANSFER_MEMORY_BUDGET_EXCEEDED_OPERATION,
+    wait_for_resume_or_cancel, ChunkFuture, ChunkRetryControls, ChunkStateRecorder,
+    ChunkedRangeWriteRequest, ChunkedTransferPlan, CHUNKED_RANGE_CHUNK_BYTES,
+    TRANSFER_MEMORY_BUDGET_EXCEEDED_OPERATION,
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
+use iris_core_domain::backend_adapter::RangeWriteSession;
 use iris_core_domain::memory_budget::MemoryBudget;
 use iris_core_domain::types::error::BackendError;
 use iris_core_domain::types::object::ObjectRef;
@@ -62,6 +64,66 @@ fn range_session_source_version_changed(
         && saved_destination_display_path == dst.display_path
         && saved_total_len == session.total_len
         && saved_chunk_size == CHUNKED_RANGE_CHUNK_BYTES)
+}
+
+/// Verify a resumed session's persisted chunk rows against the staging bytes:
+/// mark every reusable range in `resumed` and return the ranges whose checksum
+/// no longer matches, so the caller can discard and reopen the stage.
+async fn seed_resumed_ranges(
+    staging: &dyn RangeWriteSession,
+    recorder: &mut ChunkStateRecorder,
+    session_id: &str,
+    plan: &ChunkedTransferPlan,
+    resumed: &mut [bool],
+) -> Result<Vec<usize>, BackendError> {
+    // The nonce in each range row binds it to this stage, not to similarly
+    // shaped ranges left by an earlier attempt or bytes at the public path.
+    recorder.etag = Some(format!("stage:{session_id}"));
+    recorder
+        .job_store
+        .flush()
+        .map_err(jobstore_error_to_backend_error)?;
+    let rows = recorder
+        .job_store
+        .load_chunk_states(&recorder.job_id)
+        .map_err(jobstore_error_to_backend_error)?;
+    let rows: HashMap<_, _> = rows
+        .into_iter()
+        .filter(|row| row.entry_index == recorder.entry_index)
+        .map(|row| (row.offset, row))
+        .collect();
+    let mut invalid_ranges = Vec::new();
+    for (index, range) in plan.ranges.iter().enumerate() {
+        if let Some(row) = rows.get(&range.offset).filter(|row| {
+            row.len == range.length.unwrap_or(0)
+                && row.etag == recorder.etag
+                && row.state == PersistedChunkState::Completed
+        }) {
+            if let Some(checksum) = &row.checksum {
+                let _permit = MemoryBudget::global()
+                    .acquire(row.len as usize)
+                    .await
+                    .ok_or(BackendError::Unsupported {
+                        operation: TRANSFER_MEMORY_BUDGET_EXCEEDED_OPERATION,
+                    })?;
+                let bytes = staging.read_range(range.clone()).await?;
+                if range_checksum(&bytes) != *checksum {
+                    recorder.record(range, PersistedChunkState::Pending, None)?;
+                    invalid_ranges.push(index);
+                    continue;
+                }
+                resumed[index] = true;
+                continue;
+            }
+        }
+        recorder.record(range, PersistedChunkState::Pending, None)?;
+    }
+    if staging.is_installed() && (!invalid_ranges.is_empty() || resumed.iter().any(|done| !done)) {
+        return Err(BackendError::Internal(Box::new(std::io::Error::other(
+            "installed range session requires every completed chunk checksum",
+        ))));
+    }
+    Ok(invalid_ranges)
 }
 
 pub(crate) async fn copy_chunked_with_range_writes(
@@ -238,55 +300,14 @@ pub(crate) async fn copy_chunked_with_range_writes(
                     session.file_identity = Some(identity);
                 }
             }
-            // The nonce in each range row binds it to this stage, not to similarly
-            // shaped ranges left by an earlier attempt or bytes at the public path.
-            recorder.etag = Some(format!("stage:{}", session.session_id));
-            recorder
-                .job_store
-                .flush()
-                .map_err(jobstore_error_to_backend_error)?;
-            let rows = recorder
-                .job_store
-                .load_chunk_states(&recorder.job_id)
-                .map_err(jobstore_error_to_backend_error)?;
-            let rows: HashMap<_, _> = rows
-                .into_iter()
-                .filter(|row| row.entry_index == recorder.entry_index)
-                .map(|row| (row.offset, row))
-                .collect();
-            let mut invalid_ranges = Vec::new();
-            for (index, range) in plan.ranges.iter().enumerate() {
-                if let Some(row) = rows.get(&range.offset).filter(|row| {
-                    row.len == range.length.unwrap_or(0)
-                        && row.etag == recorder.etag
-                        && row.state == PersistedChunkState::Completed
-                }) {
-                    if let Some(checksum) = &row.checksum {
-                        let _permit = MemoryBudget::global()
-                            .acquire(row.len as usize)
-                            .await
-                            .ok_or(BackendError::Unsupported {
-                                operation: TRANSFER_MEMORY_BUDGET_EXCEEDED_OPERATION,
-                            })?;
-                        let bytes = staging.read_range(range.clone()).await?;
-                        if range_checksum(&bytes) != *checksum {
-                            recorder.record(range, PersistedChunkState::Pending, None)?;
-                            invalid_ranges.push(index);
-                            continue;
-                        }
-                        resumed[index] = true;
-                        continue;
-                    }
-                }
-                recorder.record(range, PersistedChunkState::Pending, None)?;
-            }
-            if staging.is_installed()
-                && (!invalid_ranges.is_empty() || resumed.iter().any(|done| !done))
-            {
-                return Err(BackendError::Internal(Box::new(std::io::Error::other(
-                    "installed range session requires every completed chunk checksum",
-                ))));
-            }
+            let invalid_ranges = seed_resumed_ranges(
+                staging.as_ref(),
+                recorder,
+                &session.session_id,
+                &plan,
+                &mut resumed,
+            )
+            .await?;
             if !invalid_ranges.is_empty() {
                 drop(staging);
                 if retried_stage {
