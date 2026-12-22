@@ -652,16 +652,19 @@ mod tests {
                 .await
                 .expect("write upload response");
         });
+        // The upload (4 chunks) must outlast the API request deadline while each
+        // chunk stays well inside the idle timeout; the margins are wide so a
+        // loaded CI runner cannot turn scheduling delay into a false timeout.
         let api = PCloudApiClient::with_test_base_url_and_timeouts(
             TOKEN.to_owned(),
             format!("http://{address}"),
-            Duration::from_millis(100),
-            Duration::from_millis(200),
+            Duration::from_millis(500),
+            Duration::from_secs(1),
         );
         let (mut source, reader) = tokio::io::duplex(64);
         let producer = tokio::spawn(async move {
             for chunk in [b"abc".as_slice(), b"def", b"ghi", b"jkl"] {
-                sleep(Duration::from_millis(40)).await;
+                sleep(Duration::from_millis(200)).await;
                 source.write_all(chunk).await.expect("write upload source");
             }
         });
@@ -674,7 +677,7 @@ mod tests {
         .await
         .expect("bounded progressing upload")
         .expect("upload beyond API request deadline");
-        assert!(started.elapsed() > Duration::from_millis(100));
+        assert!(started.elapsed() > Duration::from_millis(500));
         assert_eq!(metadata.name, "slow.bin");
         producer.await.expect("upload producer");
         server.await.expect("mock server task");
