@@ -99,45 +99,39 @@ pub fn jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     })
 }
 
+/// First `Long` value of the first field carrying `tag`, skipping fields whose
+/// value is not a Long (malformed EXIF may repeat a tag with another type).
+fn exif_long_value<'a>(
+    fields: impl Iterator<Item = &'a exif::Field>,
+    tag: exif::Tag,
+) -> Option<u32> {
+    fields
+        .filter(|field| field.tag == tag)
+        .find_map(|field| match field.value {
+            exif::Value::Long(ref values) => values.first().copied(),
+            _ => None,
+        })
+}
+
 fn extract_exif_thumbnail(tiff_data: &[u8], max_dimension: u32) -> Option<ThumbnailResult> {
-    let reader = exif::Reader::new();
-    let exif_data = reader.read_raw(tiff_data.to_vec()).ok()?;
-
-    for field in exif_data.fields() {
-        if field.tag == exif::Tag::JPEGInterchangeFormat {
-            if let exif::Value::Long(ref offsets) = field.value {
-                if let Some(&offset) = offsets.first() {
-                    for len_field in exif_data.fields() {
-                        if len_field.tag == exif::Tag::JPEGInterchangeFormatLength {
-                            if let exif::Value::Long(ref lengths) = len_field.value {
-                                if let Some(&length) = lengths.first() {
-                                    let start = offset as usize;
-                                    let end = start.checked_add(length as usize)?;
-                                    if end <= tiff_data.len() {
-                                        let thumb_data = &tiff_data[start..end];
-                                        if thumb_data.starts_with(&[0xFF, 0xD8]) {
-                                            if let Some((w, h)) = jpeg_dimensions(thumb_data) {
-                                                return fit_existing_or_resize_jpeg(
-                                                    thumb_data.to_vec(),
-                                                    w,
-                                                    h,
-                                                    max_dimension,
-                                                    ThumbnailSource::EmbeddedPreview,
-                                                    ThumbnailSource::EmbeddedPreview,
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    let exif_data = exif::Reader::new().read_raw(tiff_data.to_vec()).ok()?;
+    let offset = exif_long_value(exif_data.fields(), exif::Tag::JPEGInterchangeFormat)?;
+    let length = exif_long_value(exif_data.fields(), exif::Tag::JPEGInterchangeFormatLength)?;
+    let start = offset as usize;
+    let end = start.checked_add(length as usize)?;
+    let thumb_data = tiff_data.get(start..end)?;
+    if !thumb_data.starts_with(&[0xFF, 0xD8]) {
+        return None;
     }
-
-    None
+    let (width, height) = jpeg_dimensions(thumb_data)?;
+    fit_existing_or_resize_jpeg(
+        thumb_data.to_vec(),
+        width,
+        height,
+        max_dimension,
+        ThumbnailSource::EmbeddedPreview,
+        ThumbnailSource::EmbeddedPreview,
+    )
 }
 
 fn existing_jpeg_thumbnail(
