@@ -46,6 +46,7 @@ struct OwnedStagingFile {
 
 impl OwnedStagingFile {
     /// Call only after this operation has created the staging file exclusively.
+    #[cfg(any(target_os = "macos", target_os = "linux", test))]
     fn new(path: &Path) -> Self {
         Self {
             path: path.to_path_buf(),
