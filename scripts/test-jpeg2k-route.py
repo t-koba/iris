@@ -169,7 +169,10 @@ class Jpeg2kRegistryRoute(unittest.TestCase):
             )
 
     def test_rust_guard_and_ci_wiring_present(self):
-        modern_image = read("crates/thumb-preview/src/modern_image.rs")
+        modern_image = read("crates/thumb-preview/src/modern_image.rs") + "".join(
+            path.read_text(encoding="utf-8")
+            for path in sorted((root / "crates/thumb-preview/src/modern_image").rglob("*.rs"))
+        )
         for name in (
             "fn j2k_tlm_sot_consistent",
             "fn read_tlm",
