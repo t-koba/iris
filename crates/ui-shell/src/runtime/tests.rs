@@ -48,7 +48,8 @@ mod credential_error_guidance_tests {
         assert_eq!(messages.len(), 2);
         assert!(messages[0].contains("Refresh the source folder"));
         assert!(messages[0].contains("listing may be out of date"));
-        assert!(messages[1].contains("\u{30d5}\u{30a9}\u{30eb}\u{30c0}\u{30fc}\u{3092}\u{66f4}\u{65b0}"));
+        assert!(messages[1]
+            .contains("\u{30d5}\u{30a9}\u{30eb}\u{30c0}\u{30fc}\u{3092}\u{66f4}\u{65b0}"));
 
         for (index, (ui_locale, worker_locale)) in
             [("en", "ja"), ("ja", "en")].into_iter().enumerate()
