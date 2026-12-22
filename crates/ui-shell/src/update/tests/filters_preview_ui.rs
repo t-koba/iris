@@ -1173,3 +1173,103 @@ fn gps_failed_tile_is_retried_after_backoff() {
     assert!(state.pane(0).filter_map_tiles_loading.contains(&tile));
     assert!(!state.pane(0).filter_map_tiles_failed.contains_key(&tile));
 }
+
+#[test]
+fn sidebar_drop_reorders_items_and_groups_into_user_groups_only() {
+    fn sidebar_item(path: &str) -> SidebarItem {
+        SidebarItem {
+            name: path.to_string(),
+            path: path.to_string(),
+            badge: "*".to_string(),
+            badge_color: [0.5, 0.5, 0.5, 1.0],
+            ejectable: false,
+        }
+    }
+    fn sidebar_group(kind: crate::state::SidebarGroupKind, paths: &[&str]) -> SidebarGroup {
+        let mut group = SidebarGroup::new(kind);
+        group.items = paths.iter().map(|path| sidebar_item(path)).collect();
+        group
+    }
+    fn sidebar_paths(state: &AppState) -> Vec<Vec<String>> {
+        state
+            .sidebar_groups
+            .iter()
+            .map(|group| group.items.iter().map(|item| item.path.clone()).collect())
+            .collect()
+    }
+
+    // An item dropped inside its own group moves to the requested position.
+    let mut state = AppState::default();
+    state.sidebar_groups = vec![sidebar_group(
+        crate::state::SidebarGroupKind::Custom,
+        &["/a", "/b", "/c"],
+    )];
+    state.sidebar_dragging_item = Some((0, 0));
+    state.sidebar_drop_target = Some(crate::state::SidebarDropTarget::ItemPosition {
+        group: 0,
+        position: 2,
+    });
+    let _ = update(&mut state, Message::Sidebar(SidebarMessage::Drop));
+    assert_eq!(sidebar_paths(&state), vec![vec!["/b", "/c", "/a"]]);
+
+    // An item dropped on another user group moves into it.
+    let mut state = AppState::default();
+    state.sidebar_groups = vec![
+        sidebar_group(crate::state::SidebarGroupKind::Custom, &["/a"]),
+        sidebar_group(crate::state::SidebarGroupKind::Custom, &["/x"]),
+    ];
+    state.sidebar_dragging_item = Some((0, 0));
+    state.sidebar_drop_target = Some(crate::state::SidebarDropTarget::ItemPosition {
+        group: 1,
+        position: 0,
+    });
+    let _ = update(&mut state, Message::Sidebar(SidebarMessage::Drop));
+    assert_eq!(
+        sidebar_paths(&state),
+        vec![
+            Vec::<String>::new(),
+            vec!["/a".to_string(), "/x".to_string()]
+        ]
+    );
+
+    // A system group is not a drop target.
+    let mut state = AppState::default();
+    state.sidebar_groups = vec![
+        sidebar_group(crate::state::SidebarGroupKind::Custom, &["/a"]),
+        sidebar_group(crate::state::SidebarGroupKind::Places, &["/home"]),
+    ];
+    state.sidebar_dragging_item = Some((0, 0));
+    state.sidebar_drop_target = Some(crate::state::SidebarDropTarget::ItemPosition {
+        group: 1,
+        position: 0,
+    });
+    let _ = update(&mut state, Message::Sidebar(SidebarMessage::Drop));
+    assert_eq!(
+        sidebar_paths(&state),
+        vec![vec!["/a".to_string()], vec!["/home".to_string()]]
+    );
+    assert!(state.sidebar_drop_target.is_none());
+
+    // A group dropped before an earlier group moves ahead of it.
+    let mut state = AppState::default();
+    state.sidebar_groups = vec![
+        sidebar_group(crate::state::SidebarGroupKind::Custom, &[]),
+        sidebar_group(crate::state::SidebarGroupKind::Favorites, &[]),
+        sidebar_group(crate::state::SidebarGroupKind::Custom, &[]),
+    ];
+    state.sidebar_dragging_group = Some(2);
+    state.sidebar_drop_target = Some(crate::state::SidebarDropTarget::BeforeGroup(0));
+    let _ = update(&mut state, Message::Sidebar(SidebarMessage::Drop));
+    assert_eq!(
+        state
+            .sidebar_groups
+            .iter()
+            .map(|group| group.kind)
+            .collect::<Vec<_>>(),
+        vec![
+            crate::state::SidebarGroupKind::Custom,
+            crate::state::SidebarGroupKind::Custom,
+            crate::state::SidebarGroupKind::Favorites,
+        ]
+    );
+}
