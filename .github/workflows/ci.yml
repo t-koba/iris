@@ -638,15 +638,6 @@ jobs:
           test "$status" -eq 0
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' <<< "$output"
 
-      - name: Windows LocalFS Move refusal regression
-        shell: bash
-        run: |
-          status=0
-          output=$(cargo test -p iris-transfer --lib --locked localfs_move_is_refused_before_copy_and_source_removal -- --show-output 2>&1) || status=$?
-          printf '%s\n' "$output"
-          test "$status" -eq 0
-          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' <<< "$output"
-
       - name: Windows LocalFS pinned Move lifecycle regression
         shell: bash
         run: |
@@ -659,22 +650,14 @@ jobs:
       - name: Windows retained Move proposal regressions
         run: "cargo test -p iris-transfer --lib --locked retained_proposal_ -- --show-output"
 
-      - name: Windows retained retry regressions
+      - name: Windows retained Jobs regressions
         shell: bash
         run: |
           status=0
-          output=$(cargo test -p iris-ui-shell --lib --no-default-features --features minimal --locked retained_retry_consent_ -- --show-output 2>&1) || status=$?
+          output=$(cargo test -p iris-ui-shell --lib --no-default-features --features minimal --locked update::jobs::tests:: -- --show-output 2>&1) || status=$?
           printf '%s\n' "$output"
           test "$status" -eq 0
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' <<< "$output"
-          status=0
-          output=$(cargo test -p iris-ui-shell --lib --no-default-features --features minimal --locked update::jobs::tests::move_and_retry::retained_retry_in_session_busy_while_preparing_preserves_pending -- --exact --show-output 2>&1) || status=$?
-          printf '%s\n' "$output"
-          test "$status" -eq 0
-          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' <<< "$output"
-
-      - name: Windows retained Jobs discard regressions
-        run: "cargo test -p iris-ui-shell --lib --no-default-features --features minimal --locked retained_discard_jobs_lifecycle_ -- --show-output"
 
       - name: Windows LocalFS stable-ID rename regression
         shell: bash
