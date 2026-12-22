@@ -6,6 +6,101 @@ use iris_core_domain::types::transfer::JobId;
 use crate::state::{MoveCheck, MoveInspection, NotificationAction, NotificationSeverity};
 use std::sync::Arc;
 
+/// Applies one move-inspector action to the selected recovery record.
+fn handle_selected_move(
+    state: &mut AppState,
+    request: Arc<()>,
+    action: crate::messages::MoveAction,
+) -> Task<Message> {
+    use crate::messages::MoveAction::*;
+    use crate::messages::MoveOperation::{ClearRecord, DiscardRetained};
+    let visible = inspector_visible(state);
+    let MoveInspection::Record {
+        record,
+        token,
+        check,
+    } = &mut state.move_inspection
+    else {
+        return Task::none();
+    };
+    if !Arc::ptr_eq(token, &request) {
+        return Task::none();
+    }
+    // Rotate on every transition, including dispatch, cancellation and completion.
+    let next = Arc::new(());
+    match action {
+        Finished(op, ok) if matches!(check, MoveCheck::Running(active) if *active == op) => {
+            state.move_flush_required = (op == ClearRecord || op == DiscardRetained) && !ok;
+            *check = MoveCheck::Outcome(op, ok)
+        }
+        Checked(result) if matches!(check, MoveCheck::Checking) => {
+            *check = MoveCheck::Checked(result)
+        }
+        _ if !visible || matches!(check, MoveCheck::Running(_)) => return Task::none(),
+        Close => {
+            state.move_inspection = MoveInspection::Closed;
+            return Task::none();
+        }
+        Refresh => return load_move(state, None),
+        _ if matches!(check, MoveCheck::Outcome(ClearRecord, _)) => return Task::none(),
+        Next if record.has_next => {
+            let after = record.selected.recovery_id.clone();
+            return load_move(state, Some(after));
+        }
+        Ask(op)
+            if matches!(check, MoveCheck::Checked(Some(at)) if *at == op.location())
+                || (op == DiscardRetained && matches!(check, MoveCheck::Checked(None))) =>
+        {
+            *check = MoveCheck::Confirming(op)
+        }
+        CancelPrompt => {
+            let MoveCheck::Confirming(op) = check else {
+                return Task::none();
+            };
+            // DiscardRetained may originate from Checked(None); never
+            // claim Retained without a fresh check.
+            *check = if *op == DiscardRetained {
+                MoveCheck::Checked(None)
+            } else {
+                MoveCheck::Checked(Some(op.location()))
+            }
+        }
+        Confirm(op) if matches!(check, MoveCheck::Confirming(active) if *active == op) => {
+            *check = MoveCheck::Running(op);
+            *token = next.clone();
+            let record = record.clone();
+            let runtime = jobs_runtime();
+            return Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        runtime.execute_move_recovery(op, &record.selected)
+                    })
+                    .await
+                    .unwrap_or(false)
+                },
+                move |ok| JobMessage::SelectedMove(next.clone(), Finished(op, ok)).into(),
+            );
+        }
+        Check if !matches!(check, MoveCheck::Checking | MoveCheck::Confirming(_)) => {
+            *check = MoveCheck::Checking;
+            *token = next.clone();
+            let record = record.clone();
+            let runtime = jobs_runtime();
+            return Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || runtime.check_move(&record.selected))
+                        .await
+                        .unwrap_or(None)
+                },
+                move |result| JobMessage::SelectedMove(next.clone(), Checked(result)).into(),
+            );
+        }
+        _ => return Task::none(),
+    }
+    *token = next;
+    reset_move_scroll()
+}
+
 fn reset_move_scroll() -> Task<Message> {
     iced::widget::operation::scroll_to(
         crate::app::ids::move_inspector_scroll_id(),
@@ -82,97 +177,7 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
             }
         }
         JobMessage::SelectedMove(request, action) => {
-            use crate::messages::MoveAction::*;
-            use crate::messages::MoveOperation::{ClearRecord, DiscardRetained};
-            let visible = inspector_visible(state);
-            let MoveInspection::Record {
-                record,
-                token,
-                check,
-            } = &mut state.move_inspection
-            else {
-                return Task::none();
-            };
-            if !Arc::ptr_eq(token, &request) {
-                return Task::none();
-            }
-            // Rotate on every transition, including dispatch, cancellation and completion.
-            let next = Arc::new(());
-            match action {
-                Finished(op, ok) if matches!(check, MoveCheck::Running(active) if *active == op) => {
-                    state.move_flush_required = (op == ClearRecord || op == DiscardRetained) && !ok;
-                    *check = MoveCheck::Outcome(op, ok)
-                }
-                Checked(result) if matches!(check, MoveCheck::Checking) => {
-                    *check = MoveCheck::Checked(result)
-                }
-                _ if !visible || matches!(check, MoveCheck::Running(_)) => return Task::none(),
-                Close => {
-                    state.move_inspection = MoveInspection::Closed;
-                    return Task::none();
-                }
-                Refresh => return load_move(state, None),
-                _ if matches!(check, MoveCheck::Outcome(ClearRecord, _)) => return Task::none(),
-                Next if record.has_next => {
-                    let after = record.selected.recovery_id.clone();
-                    return load_move(state, Some(after));
-                }
-                Ask(op)
-                    if matches!(check, MoveCheck::Checked(Some(at)) if *at == op.location())
-                        || (op == DiscardRetained && matches!(check, MoveCheck::Checked(None))) =>
-                {
-                    *check = MoveCheck::Confirming(op)
-                }
-                CancelPrompt => {
-                    let MoveCheck::Confirming(op) = check else {
-                        return Task::none();
-                    };
-                    // DiscardRetained may originate from Checked(None); never
-                    // claim Retained without a fresh check.
-                    *check = if *op == DiscardRetained {
-                        MoveCheck::Checked(None)
-                    } else {
-                        MoveCheck::Checked(Some(op.location()))
-                    }
-                }
-                Confirm(op) if matches!(check, MoveCheck::Confirming(active) if *active == op) => {
-                    *check = MoveCheck::Running(op);
-                    *token = next.clone();
-                    let record = record.clone();
-                    let runtime = jobs_runtime();
-                    return Task::perform(
-                        async move {
-                            tokio::task::spawn_blocking(move || {
-                                runtime.execute_move_recovery(op, &record.selected)
-                            })
-                            .await
-                            .unwrap_or(false)
-                        },
-                        move |ok| JobMessage::SelectedMove(next.clone(), Finished(op, ok)).into(),
-                    );
-                }
-                Check if !matches!(check, MoveCheck::Checking | MoveCheck::Confirming(_)) => {
-                    *check = MoveCheck::Checking;
-                    *token = next.clone();
-                    let record = record.clone();
-                    let runtime = jobs_runtime();
-                    return Task::perform(
-                        async move {
-                            tokio::task::spawn_blocking(move || {
-                                runtime.check_move(&record.selected)
-                            })
-                            .await
-                            .unwrap_or(None)
-                        },
-                        move |result| {
-                            JobMessage::SelectedMove(next.clone(), Checked(result)).into()
-                        },
-                    );
-                }
-                _ => return Task::none(),
-            }
-            *token = next;
-            return reset_move_scroll();
+            return handle_selected_move(state, request, action);
         }
         JobMessage::Persisted(job_id) => {
             return apply_persisted_job(state, &job_id);
