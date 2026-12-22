@@ -14,8 +14,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::state::{PendingFileItem, PendingFileOperation, PendingUndoAction, ThumbnailCacheKey};
 use crate::undo::{UndoItem, UndoOpKind, UndoableOp};
 
-mod filters_preview_ui;
+mod filters_and_gps;
 mod navigation;
+mod palettes_and_menus;
+mod preview_and_rename;
+mod settings_and_connections;
 mod transfers;
 mod undo_replay;
 

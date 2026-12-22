@@ -1,0 +1,243 @@
+use super::*;
+
+#[test]
+fn thumbnail_completion_clears_inflight_backend_metadata() {
+    let mut state = AppState::default();
+    let entry = local_entry("/tmp/photo.jpg", false);
+    let key = ThumbnailCacheKey::from_entry(&entry);
+    state.thumbnail_inflight.insert(key.clone());
+    state
+        .thumbnail_inflight_backends
+        .insert(key.clone(), "local".to_string());
+
+    let _ = update(&mut state, Message::ThumbnailFailed(key.clone()));
+
+    assert!(!state.thumbnail_inflight.contains(&key));
+    assert!(!state.thumbnail_inflight_backends.contains_key(&key));
+}
+
+#[test]
+fn rename_message_starts_inline_rename_for_focused_row() {
+    let mut state = AppState::default();
+    state
+        .pane_mut(0)
+        .replace_entries(vec![local_entry("/tmp/old.txt", false)]);
+
+    let _ = update(&mut state, Message::Rename(0));
+
+    let pane = state.pane(0);
+    let rename = pane.inline_rename.as_ref().expect("inline rename");
+    assert_eq!(rename.original_name, "old.txt");
+    assert_eq!(rename.input_value, "old.txt");
+    assert_eq!(rename.target.display_path, "/tmp/old.txt");
+    assert!(pane.selected_indices.contains(&0));
+    assert_eq!(pane.focused_index, Some(0));
+    assert!(state.active_dialog.is_none());
+}
+
+#[test]
+fn inline_rename_validation_error_stays_inline() {
+    let mut state = AppState::default();
+    state
+        .pane_mut(0)
+        .replace_entries(vec![local_entry("/tmp/old.txt", false)]);
+
+    let _ = update(&mut state, Message::Rename(0));
+    let _ = update(
+        &mut state,
+        Message::Pane(
+            0,
+            PaneMessage::InlineRenameInputChanged {
+                index: 0,
+                value: String::new(),
+            },
+        ),
+    );
+    let _ = update(
+        &mut state,
+        Message::Pane(0, PaneMessage::CommitInlineRename(0)),
+    );
+
+    let rename = state
+        .pane(0)
+        .inline_rename
+        .as_ref()
+        .expect("inline rename remains open");
+    assert_eq!(rename.input_value, "");
+    assert!(rename.error_message.is_some());
+}
+
+#[test]
+fn inline_rename_rejects_parent_directory_name() {
+    let mut state = AppState::default();
+    state
+        .pane_mut(0)
+        .replace_entries(vec![local_entry("/tmp/old.txt", false)]);
+
+    let _ = update(&mut state, Message::Rename(0));
+    let _ = update(
+        &mut state,
+        Message::Pane(
+            0,
+            PaneMessage::InlineRenameInputChanged {
+                index: 0,
+                value: "..".to_string(),
+            },
+        ),
+    );
+    let _ = update(
+        &mut state,
+        Message::Pane(0, PaneMessage::CommitInlineRename(0)),
+    );
+
+    let rename = state
+        .pane(0)
+        .inline_rename
+        .as_ref()
+        .expect("inline rename remains open");
+    assert_eq!(
+        rename.error_message.as_deref(),
+        Some(tr("rename-reserved-name-error").as_str())
+    );
+}
+
+#[test]
+fn create_folder_with_invalid_name_keeps_the_dialog_open() {
+    let mut state = AppState::default();
+    state.active_dialog = Some(DialogState::CreateFolder {
+        input_value: "a/b".to_string(),
+    });
+
+    let _ = update(&mut state, Message::PerformCreateFolder("a/b".to_string()));
+
+    assert!(matches!(
+        state.active_dialog,
+        Some(DialogState::CreateFolder { .. })
+    ));
+}
+
+#[test]
+fn escape_cancels_inline_rename_before_selection_clear() {
+    let mut state = AppState::default();
+    state
+        .pane_mut(0)
+        .replace_entries(vec![local_entry("/tmp/old.txt", false)]);
+    let _ = update(&mut state, Message::Rename(0));
+
+    let _ = update(
+        &mut state,
+        Message::KeyPressed(
+            iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+            iced::keyboard::Modifiers::default(),
+        ),
+    );
+
+    assert!(state.pane(0).inline_rename.is_none());
+    assert!(state.pane(0).selected_indices.contains(&0));
+}
+
+#[tokio::test]
+async fn preview_loads_exact_same_name_object_and_ignores_stale_results() {
+    let mut state = AppState::default();
+    state.preview_panel_visible = true;
+    let path = "remote:/current/same.mp4";
+    let first = synthetic_remote_entry(path, "first");
+    let second = synthetic_remote_entry(path, "second");
+    let first_key = first.object_ref.key.clone();
+    let second_key = second.object_ref.key.clone();
+    let first_thumb = iced::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]);
+    let second_thumb = iced::widget::image::Handle::from_rgba(1, 1, vec![255, 0, 0, 255]);
+    for (entry, handle) in [(&first, &first_thumb), (&second, &second_thumb)] {
+        insert_thumbnail_cache(
+            &mut state,
+            ThumbnailCacheKey::from_entry(entry),
+            crate::messages::ThumbnailData {
+                handle: handle.clone(),
+                memory_len: 4,
+            },
+        );
+    }
+    state.pane_mut(0).replace_entries(vec![first, second]);
+    let _ = update(&mut state, Message::Pane(0, PaneMessage::SelectItem(0)));
+    let old_version = state.preview_request_version;
+    let _ = update(&mut state, Message::Pane(0, PaneMessage::SelectItem(1)));
+    let version = state.preview_request_version;
+    assert_ne!(version, old_version);
+    assert_eq!(state.preview_target_key.as_ref(), Some(&second_key));
+
+    // The version and full key independently guard completion.
+    for (version, key) in [(old_version, second_key), (version, first_key)] {
+        let _ = update(&mut state, Message::PreviewLoaded(version, key, None));
+        assert!(state.preview_loading);
+        assert!(!state.preview_failed);
+    }
+
+    // The real load uses the cache for video, so no backend or IO is needed.
+    let load = update(&mut state, Message::PreviewDebounced(version));
+    let mut messages = collect_task_messages(load).await;
+    assert_eq!(messages.len(), 1);
+    let _ = update(&mut state, messages.pop().unwrap());
+    assert!(!state.preview_loading);
+    assert!(matches!(state.preview_data,
+        Some(crate::state::PreviewData::Video { thumbnail: Some(handle), .. }) if handle == second_thumb
+    ));
+}
+
+#[test]
+fn quick_look_toggle_opens_and_requests_preview() {
+    let mut state = AppState::default();
+    state.active_pane = 0;
+    {
+        let pane = state.pane_mut(0);
+        pane.entries = vec![local_entry("/tmp/report.pdf", false)];
+        pane.sort_entries();
+        pane.select_single(0);
+    }
+
+    let _ = update(&mut state, Message::ToggleQuickLook);
+
+    assert!(state.quick_look_open);
+    assert_eq!(
+        state.preview_target_key.as_ref(),
+        state.pane(0).entry_object_key(0)
+    );
+    assert!(state.preview_loading);
+}
+
+#[test]
+fn quick_look_close_clears_private_preview_state() {
+    let mut state = AppState::default();
+    state.quick_look_open = true;
+    state.preview_target_key = Some(local_entry("/tmp/report.pdf", false).object_ref.key);
+    state.preview_loading = true;
+
+    let _ = update(&mut state, Message::CloseQuickLook);
+
+    assert!(!state.quick_look_open);
+    assert!(state.preview_target_key.is_none());
+    assert!(!state.preview_loading);
+}
+
+#[test]
+fn quick_look_next_moves_single_selection_and_refreshes_preview() {
+    let mut state = AppState::default();
+    state.quick_look_open = true;
+    state.keyboard_modifiers = iced::keyboard::Modifiers::SHIFT;
+    {
+        let pane = state.pane_mut(0);
+        pane.entries = vec![
+            local_entry("/tmp/alpha.txt", false),
+            local_entry("/tmp/bravo.txt", false),
+        ];
+        pane.sort_entries();
+        pane.select_single(0);
+    }
+
+    let _ = update(&mut state, Message::QuickLookSelectNext);
+
+    let pane = state.pane(0);
+    assert_eq!(pane.focused_index, Some(1));
+    assert_eq!(pane.selected_indices, [1].into_iter().collect());
+    assert_eq!(state.preview_target_key.as_ref(), pane.entry_object_key(1));
+    assert!(state.preview_loading);
+}
