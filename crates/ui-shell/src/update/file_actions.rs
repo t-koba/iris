@@ -729,64 +729,8 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                 return update(state, Message::Refresh);
             }
         },
-        Message::PerformDelete => {
-            let delete_info = if let Some(DialogState::DeleteConfirmation {
-                targets,
-                use_trash,
-                can_use_trash,
-                ..
-            }) = &state.active_dialog
-            {
-                Some((targets.clone(), *use_trash, *can_use_trash))
-            } else {
-                None
-            };
-
-            state.active_dialog = None;
-            if let Some((targets, use_trash, can_use_trash)) = delete_info {
-                let failure_title = tr("notification-delete-failed-title");
-                state.active_pane_mut().clear_selection();
-                // Trash bypasses the adapter and flattens refs into paths for undo.
-                if let Some(error) = targets
-                    .iter()
-                    .find_map(|target| target.ensure_operable().err())
-                {
-                    return Task::done(Message::DeleteCompleted {
-                        trashed_items: Vec::new(),
-                        failure_title,
-                        result: Err(error.to_string()),
-                    });
-                }
-                if use_trash && can_use_trash {
-                    let paths = targets
-                        .iter()
-                        .map(|target| PathBuf::from(&target.display_path))
-                        .collect();
-                    return Task::perform(trash_paths_for_undo(paths), move |result| {
-                        let trashed_items = result.clone().unwrap_or_default();
-                        Message::DeleteCompleted {
-                            trashed_items,
-                            failure_title,
-                            result: result.map(|_| ()),
-                        }
-                    });
-                }
-                let guidance = app_runtime().backend_error_guidance();
-                return Task::perform(
-                    async move {
-                        app_runtime()
-                            .delete_objects(&targets, use_trash, &guidance)
-                            .await
-                    },
-                    move |result| Message::DeleteCompleted {
-                        trashed_items: Vec::new(),
-                        failure_title,
-                        result,
-                    },
-                );
-            }
-            state.active_pane_mut().clear_selection();
-            return update(state, Message::Refresh);
+        m @ Message::PerformDelete => {
+            return handle_perform_delete(state, m);
         }
         Message::OpenObjectCompleted(Err(error)) => {
             state.add_notification(
@@ -897,229 +841,17 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             }
             return refresh;
         }
-        Message::RsyncBatchCompleted(job_id, item_count, dispatch_generation, result) => {
-            // A batch task dispatched before cancellation must not update the resumed job.
-            if app_runtime().cancel_generation(&job_id) != dispatch_generation {
-                return Task::none();
-            }
-            match result {
-                Ok(item_result) if item_result.files_completed > 0 => {
-                    // rsync transferred everything.
-                    if let Some(job) = state.jobs.iter_mut().find(|j| j.id == job_id) {
-                        job.progress.files_completed += item_result.files_completed;
-                        job.progress.bytes_completed += item_result.bytes_completed;
-                        update_job_speed(job);
-                    }
-                    if let Some(pending) = &mut state.pending_operation {
-                        if pending.job_id == job_id {
-                            pending.in_flight = pending.in_flight.saturating_sub(1);
-                            // The batch branch of `process_pending_operation` excludes Rename
-                            // and Skip for undoable jobs, so every item it sent is installed
-                            // at exactly its requested destination. Per-item results and
-                            // restored completions still need an authoritative installed path.
-                            if let Some(first) = pending.current_index.checked_sub(item_count) {
-                                if let Some(batch) =
-                                    pending.items.get_mut(first..pending.current_index)
-                                {
-                                    for item in batch {
-                                        item.installed_path = Some(item.destination_path.clone());
-                                        item.undoable = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    return process_pending_operation(state);
-                }
-                _ => {
-                    // rsync unavailable or failed: rewind current_index and fall back to the normal path.
-                    if let Some(pending) = &mut state.pending_operation {
-                        if pending.job_id == job_id {
-                            pending.current_index -= item_count;
-                            pending.in_flight = pending.in_flight.saturating_sub(1);
-                            pending.rsync_failed = true; // do not retry rsync
-                        }
-                    }
-                    return process_pending_operation(state);
-                }
-            }
+        m @ Message::RsyncBatchCompleted(..) => {
+            return handle_rsync_batch_completed(state, m);
         }
-        Message::DriveTransferReceiptsCompleted(items, completion) => {
-            // Record even when a later directory child failed or the enclosing job was canceled.
-            for item in items {
-                let kind = if let Some(receipt) = &item.drive_transfer_move {
-                    if let Message::PendingItemCompleted(job_id, index, generation, Err(_)) =
-                        completion.as_ref()
-                    {
-                        if let Some(pending) = state.pending_operation.as_mut().filter(|pending| {
-                            pending.job_id == *job_id
-                                && app_runtime().cancel_generation(job_id) == *generation
-                        }) {
-                            pending.drive_move_retries.insert(*index, receipt.clone());
-                        }
-                    }
-                    UndoOpKind::DriveTransferMove
-                } else if item
-                    .drive_overwrite
-                    .as_ref()
-                    .is_some_and(crate::runtime::drive_overwrite::DriveOverwrite::is_move)
-                {
-                    UndoOpKind::DriveMoveOverwrite
-                } else {
-                    UndoOpKind::DriveOverwrite
-                };
-                record_undo_op(state, kind, vec![item]);
-            }
-            return handle(state, *completion);
+        m @ Message::DriveTransferReceiptsCompleted(..) => {
+            return handle_drive_transfer_receipts_completed(state, m);
         }
-        Message::PendingItemCompleted(job_id, index, dispatch_generation, result) => {
-            // A completion can be queued before Cancel/Resume but applied after it.
-            let superseded = app_runtime().cancel_generation(&job_id) != dispatch_generation;
-            let currently_canceled = state
-                .jobs
-                .iter()
-                .any(|job| job.id == job_id && job.state == JobState::Canceled);
-            if superseded && !currently_canceled {
-                return Task::none();
-            }
-
-            let is_current_job = state
-                .pending_operation
-                .as_ref()
-                .is_some_and(|pending| pending.job_id == job_id);
-            match result {
-                Ok(item_result) => {
-                    if let Some(job) = state.jobs.iter_mut().find(|j| j.id == job_id) {
-                        // Skipped files are done too, so progress still reaches the total.
-                        job.progress.files_completed += 1;
-                        job.progress.bytes_completed += item_result.bytes_completed;
-                        // Estimate bytes_total from the average of the completed files.
-                        if job.progress.bytes_total.is_none() && job.progress.files_completed > 0 {
-                            if let Some(files_total) = job.progress.files_total {
-                                let avg_per_file =
-                                    job.progress.bytes_completed / job.progress.files_completed;
-                                job.progress.bytes_total = Some(avg_per_file * files_total);
-                            }
-                        }
-                        update_job_speed(job);
-                    }
-                    if !is_current_job {
-                        return Task::none();
-                    }
-                    if let Some(pending) = &mut state.pending_operation {
-                        pending.failure_titles.remove(&index);
-                        pending.drive_move_retries.remove(&index);
-                        if !item_result.applied {
-                            pending.mark_skipped(index);
-                        } else if let Some(item) = pending.items.get_mut(index) {
-                            item.installed_path = item_result.installed_path.clone();
-                            item.undoable = item_result.undoable;
-                            if let Some(receipt) = item_result.exact_move {
-                                pending.exact_moves.insert(index, receipt);
-                            }
-                        }
-                        pending.in_flight = pending.in_flight.saturating_sub(1);
-                    }
-                    return process_pending_operation(state);
-                }
-                Err(failure) if failure.is_cancellation() => {
-                    if let Some(job) = state.jobs.iter_mut().find(|j| j.id == job_id) {
-                        job.state = JobState::Canceled;
-                        reset_job_speed(job);
-                    }
-                    if is_current_job {
-                        // A cancellation reported by the runtime bypasses cancel_job_state.
-                        // This item's outcome is settled; siblings may still be outstanding.
-                        if let Some(pending) = &mut state.pending_operation {
-                            pending.in_flight = pending.in_flight.saturating_sub(1);
-                        }
-                        // Settling a cancelled item says nothing about its destination. Only an
-                        // explicit no-write proof may restore a popped replay entry; a write or
-                        // an ambiguous destination leaves the journal untouched.
-                        if matches!(
-                            &failure,
-                            TransferFailure::Canceled(TransferWriteOutcome::NoWrite)
-                        ) {
-                            let replay = state
-                                .pending_operation
-                                .as_ref()
-                                .map(replay_entry_to_restore)
-                                .unwrap_or_default();
-                            restore_replay_entry(state, replay);
-                        }
-                        state.pending_operation = None;
-                    }
-                    return Task::none();
-                }
-                Err(failure) if failure.message() == STALE_TRANSFER_DISPATCH => {
-                    // This dispatch was never admitted to the resumed operation.
-                    return Task::none();
-                }
-                Err(failure) => {
-                    let Some(pending) = state
-                        .pending_operation
-                        .as_mut()
-                        .filter(|pending| pending.job_id == job_id)
-                    else {
-                        return Task::none();
-                    };
-                    let failure_title = pending
-                        .failure_titles
-                        .remove(&index)
-                        .unwrap_or_else(|| tr("file-operation-failed-title"));
-                    pending.in_flight = pending.in_flight.saturating_sub(1);
-                    pending.failed.push(index);
-                    // Transfers already running finish; nothing new starts until the user
-                    // decides. One notification covers every failure of the job.
-                    if pending.failed.len() == 1 {
-                        fail_pending_job(state, &job_id, failure_title, failure.message());
-                    }
-                }
-            }
+        m @ Message::PendingItemCompleted(..) => {
+            return handle_pending_item_completed(state, m);
         }
-        Message::ConflictCheckCompleted(job_id, task_index, result) => {
-            let Some(pending) = &mut state.pending_operation else {
-                return Task::none();
-            };
-            if pending.job_id != job_id || pending.next_index() != Some(task_index) {
-                return Task::none();
-            }
-            let failure_title = pending
-                .failure_titles
-                .remove(&task_index)
-                .unwrap_or_else(|| tr("file-operation-failed-title"));
-            if result.is_err() {
-                // The file cannot even be checked: it fails like a transfer, so Retry checks it
-                // again and Skip moves past it.
-                let _ = pending.take_next_index();
-                pending.failed.push(task_index);
-                pending.conflict_check_pending = false;
-            }
-            match result {
-                Ok(Some(conflict)) => {
-                    if let Some(target) = conflict.drive_target {
-                        pending.drive_targets.entry(task_index).or_insert(target);
-                    }
-                    state.active_dialog = Some(DialogState::Conflict {
-                        source: conflict.source,
-                        destination_path: conflict.destination_path,
-                        source_size: conflict.source_size,
-                        destination_size: conflict.destination_size,
-                        source_mtime: conflict.source_mtime,
-                        destination_mtime: conflict.destination_mtime,
-                        remember_choice: false,
-                    });
-                }
-                Ok(None) => {
-                    return file_ops::apply_conflict_resolution(
-                        state,
-                        ConflictResolution::Overwrite,
-                    );
-                }
-                Err(error) => {
-                    fail_pending_job(state, &job_id, failure_title, &error);
-                }
-            }
+        m @ Message::ConflictCheckCompleted(..) => {
+            return handle_conflict_check_completed(state, m);
         }
         Message::SetDeleteUseTrash(use_trash) => {
             if let Some(DialogState::DeleteConfirmation {
@@ -1242,6 +974,310 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
         }
         _ => {}
     };
+    Task::none()
+}
+
+fn handle_perform_delete(state: &mut AppState, message: Message) -> Task<Message> {
+    let Message::PerformDelete = message else {
+        return Task::none();
+    };
+    let delete_info = if let Some(DialogState::DeleteConfirmation {
+        targets,
+        use_trash,
+        can_use_trash,
+        ..
+    }) = &state.active_dialog
+    {
+        Some((targets.clone(), *use_trash, *can_use_trash))
+    } else {
+        None
+    };
+
+    state.active_dialog = None;
+    if let Some((targets, use_trash, can_use_trash)) = delete_info {
+        let failure_title = tr("notification-delete-failed-title");
+        state.active_pane_mut().clear_selection();
+        // Trash bypasses the adapter and flattens refs into paths for undo.
+        if let Some(error) = targets
+            .iter()
+            .find_map(|target| target.ensure_operable().err())
+        {
+            return Task::done(Message::DeleteCompleted {
+                trashed_items: Vec::new(),
+                failure_title,
+                result: Err(error.to_string()),
+            });
+        }
+        if use_trash && can_use_trash {
+            let paths = targets
+                .iter()
+                .map(|target| PathBuf::from(&target.display_path))
+                .collect();
+            return Task::perform(trash_paths_for_undo(paths), move |result| {
+                let trashed_items = result.clone().unwrap_or_default();
+                Message::DeleteCompleted {
+                    trashed_items,
+                    failure_title,
+                    result: result.map(|_| ()),
+                }
+            });
+        }
+        let guidance = app_runtime().backend_error_guidance();
+        return Task::perform(
+            async move {
+                app_runtime()
+                    .delete_objects(&targets, use_trash, &guidance)
+                    .await
+            },
+            move |result| Message::DeleteCompleted {
+                trashed_items: Vec::new(),
+                failure_title,
+                result,
+            },
+        );
+    }
+    state.active_pane_mut().clear_selection();
+    update(state, Message::Refresh)
+}
+
+fn handle_rsync_batch_completed(state: &mut AppState, message: Message) -> Task<Message> {
+    let Message::RsyncBatchCompleted(job_id, item_count, dispatch_generation, result) = message
+    else {
+        return Task::none();
+    };
+    // A batch task dispatched before cancellation must not update the resumed job.
+    if app_runtime().cancel_generation(&job_id) != dispatch_generation {
+        return Task::none();
+    }
+    match result {
+        Ok(item_result) if item_result.files_completed > 0 => {
+            // rsync transferred everything.
+            if let Some(job) = state.jobs.iter_mut().find(|j| j.id == job_id) {
+                job.progress.files_completed += item_result.files_completed;
+                job.progress.bytes_completed += item_result.bytes_completed;
+                update_job_speed(job);
+            }
+            if let Some(pending) = &mut state.pending_operation {
+                if pending.job_id == job_id {
+                    pending.in_flight = pending.in_flight.saturating_sub(1);
+                    // The batch branch of `process_pending_operation` excludes Rename
+                    // and Skip for undoable jobs, so every item it sent is installed
+                    // at exactly its requested destination. Per-item results and
+                    // restored completions still need an authoritative installed path.
+                    if let Some(first) = pending.current_index.checked_sub(item_count) {
+                        if let Some(batch) = pending.items.get_mut(first..pending.current_index) {
+                            for item in batch {
+                                item.installed_path = Some(item.destination_path.clone());
+                                item.undoable = true;
+                            }
+                        }
+                    }
+                }
+            }
+            process_pending_operation(state)
+        }
+        _ => {
+            // rsync unavailable or failed: rewind current_index and fall back to the normal path.
+            if let Some(pending) = &mut state.pending_operation {
+                if pending.job_id == job_id {
+                    pending.current_index -= item_count;
+                    pending.in_flight = pending.in_flight.saturating_sub(1);
+                    pending.rsync_failed = true; // do not retry rsync
+                }
+            }
+            process_pending_operation(state)
+        }
+    }
+}
+
+fn handle_drive_transfer_receipts_completed(
+    state: &mut AppState,
+    message: Message,
+) -> Task<Message> {
+    let Message::DriveTransferReceiptsCompleted(items, completion) = message else {
+        return Task::none();
+    };
+    // Record even when a later directory child failed or the enclosing job was canceled.
+    for item in items {
+        let kind = if let Some(receipt) = &item.drive_transfer_move {
+            if let Message::PendingItemCompleted(job_id, index, generation, Err(_)) =
+                completion.as_ref()
+            {
+                if let Some(pending) = state.pending_operation.as_mut().filter(|pending| {
+                    pending.job_id == *job_id
+                        && app_runtime().cancel_generation(job_id) == *generation
+                }) {
+                    pending.drive_move_retries.insert(*index, receipt.clone());
+                }
+            }
+            UndoOpKind::DriveTransferMove
+        } else if item
+            .drive_overwrite
+            .as_ref()
+            .is_some_and(crate::runtime::drive_overwrite::DriveOverwrite::is_move)
+        {
+            UndoOpKind::DriveMoveOverwrite
+        } else {
+            UndoOpKind::DriveOverwrite
+        };
+        record_undo_op(state, kind, vec![item]);
+    }
+    handle(state, *completion)
+}
+
+fn handle_pending_item_completed(state: &mut AppState, message: Message) -> Task<Message> {
+    let Message::PendingItemCompleted(job_id, index, dispatch_generation, result) = message else {
+        return Task::none();
+    };
+    // A completion can be queued before Cancel/Resume but applied after it.
+    let superseded = app_runtime().cancel_generation(&job_id) != dispatch_generation;
+    let currently_canceled = state
+        .jobs
+        .iter()
+        .any(|job| job.id == job_id && job.state == JobState::Canceled);
+    if superseded && !currently_canceled {
+        return Task::none();
+    }
+
+    let is_current_job = state
+        .pending_operation
+        .as_ref()
+        .is_some_and(|pending| pending.job_id == job_id);
+    match result {
+        Ok(item_result) => {
+            if let Some(job) = state.jobs.iter_mut().find(|j| j.id == job_id) {
+                // Skipped files are done too, so progress still reaches the total.
+                job.progress.files_completed += 1;
+                job.progress.bytes_completed += item_result.bytes_completed;
+                // Estimate bytes_total from the average of the completed files.
+                if job.progress.bytes_total.is_none() && job.progress.files_completed > 0 {
+                    if let Some(files_total) = job.progress.files_total {
+                        let avg_per_file =
+                            job.progress.bytes_completed / job.progress.files_completed;
+                        job.progress.bytes_total = Some(avg_per_file * files_total);
+                    }
+                }
+                update_job_speed(job);
+            }
+            if !is_current_job {
+                return Task::none();
+            }
+            if let Some(pending) = &mut state.pending_operation {
+                pending.failure_titles.remove(&index);
+                pending.drive_move_retries.remove(&index);
+                if !item_result.applied {
+                    pending.mark_skipped(index);
+                } else if let Some(item) = pending.items.get_mut(index) {
+                    item.installed_path = item_result.installed_path.clone();
+                    item.undoable = item_result.undoable;
+                    if let Some(receipt) = item_result.exact_move {
+                        pending.exact_moves.insert(index, receipt);
+                    }
+                }
+                pending.in_flight = pending.in_flight.saturating_sub(1);
+            }
+            return process_pending_operation(state);
+        }
+        Err(failure) if failure.is_cancellation() => {
+            if let Some(job) = state.jobs.iter_mut().find(|j| j.id == job_id) {
+                job.state = JobState::Canceled;
+                reset_job_speed(job);
+            }
+            if is_current_job {
+                // A cancellation reported by the runtime bypasses cancel_job_state.
+                // This item's outcome is settled; siblings may still be outstanding.
+                if let Some(pending) = &mut state.pending_operation {
+                    pending.in_flight = pending.in_flight.saturating_sub(1);
+                }
+                // Settling a cancelled item says nothing about its destination. Only an
+                // explicit no-write proof may restore a popped replay entry; a write or
+                // an ambiguous destination leaves the journal untouched.
+                if matches!(
+                    &failure,
+                    TransferFailure::Canceled(TransferWriteOutcome::NoWrite)
+                ) {
+                    let replay = state
+                        .pending_operation
+                        .as_ref()
+                        .map(replay_entry_to_restore)
+                        .unwrap_or_default();
+                    restore_replay_entry(state, replay);
+                }
+                state.pending_operation = None;
+            }
+            return Task::none();
+        }
+        Err(failure) if failure.message() == STALE_TRANSFER_DISPATCH => {
+            // This dispatch was never admitted to the resumed operation.
+            return Task::none();
+        }
+        Err(failure) => {
+            let Some(pending) = state
+                .pending_operation
+                .as_mut()
+                .filter(|pending| pending.job_id == job_id)
+            else {
+                return Task::none();
+            };
+            let failure_title = pending
+                .failure_titles
+                .remove(&index)
+                .unwrap_or_else(|| tr("file-operation-failed-title"));
+            pending.in_flight = pending.in_flight.saturating_sub(1);
+            pending.failed.push(index);
+            // Transfers already running finish; nothing new starts until the user
+            // decides. One notification covers every failure of the job.
+            if pending.failed.len() == 1 {
+                fail_pending_job(state, &job_id, failure_title, failure.message());
+            }
+        }
+    }
+    Task::none()
+}
+
+fn handle_conflict_check_completed(state: &mut AppState, message: Message) -> Task<Message> {
+    let Message::ConflictCheckCompleted(job_id, task_index, result) = message else {
+        return Task::none();
+    };
+    let Some(pending) = &mut state.pending_operation else {
+        return Task::none();
+    };
+    if pending.job_id != job_id || pending.next_index() != Some(task_index) {
+        return Task::none();
+    }
+    let failure_title = pending
+        .failure_titles
+        .remove(&task_index)
+        .unwrap_or_else(|| tr("file-operation-failed-title"));
+    if result.is_err() {
+        // The file cannot even be checked: it fails like a transfer, so Retry checks it
+        // again and Skip moves past it.
+        let _ = pending.take_next_index();
+        pending.failed.push(task_index);
+        pending.conflict_check_pending = false;
+    }
+    match result {
+        Ok(Some(conflict)) => {
+            if let Some(target) = conflict.drive_target {
+                pending.drive_targets.entry(task_index).or_insert(target);
+            }
+            state.active_dialog = Some(DialogState::Conflict {
+                source: conflict.source,
+                destination_path: conflict.destination_path,
+                source_size: conflict.source_size,
+                destination_size: conflict.destination_size,
+                source_mtime: conflict.source_mtime,
+                destination_mtime: conflict.destination_mtime,
+                remember_choice: false,
+            });
+        }
+        Ok(None) => {
+            return file_ops::apply_conflict_resolution(state, ConflictResolution::Overwrite);
+        }
+        Err(error) => {
+            fail_pending_job(state, &job_id, failure_title, &error);
+        }
+    }
     Task::none()
 }
 
