@@ -630,7 +630,11 @@ def windows_path_regression_contract():
     drive_test = "runtime::directory::tests::local_breadcrumbs_start_at_the_drive -- --exact"
     root_test = "runtime::directory::tests::local_breadcrumbs_merges_root_into_the_drive_crumb -- --exact"
     normalize_source = (root / "crates/path-service/src/normalize.rs").read_text(encoding="utf-8")
-    directory_source = (root / "crates/ui-shell/src/runtime/directory.rs").read_text(encoding="utf-8")
+    directory_source = "".join(
+        path.read_text(encoding="utf-8")
+        for path in [root / "crates/ui-shell/src/runtime/directory.rs",
+                     *sorted((root / "crates/ui-shell/src/runtime/directory").rglob("*.rs"))]
+    )
     job = ci_job_block("windows-minimal", workflow=ci)
     ui_test = "cargo test -p iris-ui-shell --lib --no-default-features --features minimal --locked "
     commands = (
