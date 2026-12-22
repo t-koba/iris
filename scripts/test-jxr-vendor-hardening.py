@@ -37,6 +37,13 @@ def read(relative):
     return (root / relative).read_text(encoding="utf-8")
 
 
+def read_tree(relative):
+    path = root / relative
+    sources = [path.with_suffix(".rs")] if path.with_suffix(".rs").is_file() else []
+    sources += sorted(path.rglob("*.rs"))
+    return "".join(source.read_text(encoding="utf-8") for source in sources)
+
+
 def module(relative):
     spec = importlib.util.spec_from_file_location(relative, root / relative)
     loaded = importlib.util.module_from_spec(spec)
@@ -188,14 +195,14 @@ class JxrVendorRetirement(unittest.TestCase):
         self.assertTrue(fixture.is_file(), "stable JPEG XR fixture is missing")
         self.assertEqual(len(fixture.read_bytes()), 17_287)
         self.assertEqual(hashlib.sha256(fixture.read_bytes()).hexdigest(), fixture_sha256)
-        modern = read("crates/thumb-preview/src/modern_image.rs")
+        modern = read_tree("crates/thumb-preview/src/modern_image")
         for marker in (
             "preview_dimensions_supported", "JXR_MAX_DIMENSION: u32 = 65_535",
             "JXR_MAX_PIXELS: u64 = 128_000_000", "jpegxr::DecodeLimits",
             "jpegxr::Preview::parse", "decoder_counts()",
             "fn jpeg_xr_decoder_releases_after_failed_initialization",
             "fn jxr_sample_fixture_decodes_to_pinned_thumbnails",
-            'include_bytes!("../tests/fixtures/panel-hdr.jxr")',
+            'include_bytes!("../../tests/fixtures/panel-hdr.jxr")',
         ):
             self.assertIn(marker, modern, f"preview guard lost {marker}")
         self.assertNotIn("vendor/jpegxr", modern)
