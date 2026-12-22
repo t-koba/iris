@@ -1,0 +1,771 @@
+use super::*;
+use crate::pcloud::api_client::DEFAULT_PCLOUD_MAX_LIST_FOLDER_JSON_BYTES;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::time::{sleep, Duration};
+
+const TOKEN: &str = "synthetic-pcloud-test-token";
+
+fn assert_token_redacted(error: &BackendError) {
+    let display = error.to_string();
+    let debug = format!("{error:?}");
+    assert!(
+        !display.contains(TOKEN),
+        "token leaked through Display: {display}"
+    );
+    assert!(
+        !debug.contains(TOKEN),
+        "token leaked through Debug: {debug}"
+    );
+}
+
+async fn read_request_line(stream: &mut tokio::net::TcpStream) {
+    let mut request_line = Vec::new();
+    loop {
+        let byte = stream.read_u8().await.expect("read request line");
+        request_line.push(byte);
+        if request_line.ends_with(b"\r\n") {
+            break;
+        }
+    }
+    assert!(
+        String::from_utf8_lossy(&request_line).contains(TOKEN),
+        "mock request must carry the synthetic token in its URL"
+    );
+}
+
+async fn read_request_headers(stream: &mut tokio::net::TcpStream) -> Option<usize> {
+    let mut content_length = None;
+    loop {
+        let mut line = Vec::new();
+        loop {
+            let byte = stream.read_u8().await.expect("read HTTP headers");
+            line.push(byte);
+            assert!(line.len() <= 8192, "bounded HTTP header line");
+            if line.ends_with(b"\r\n") {
+                break;
+            }
+        }
+        if line == b"\r\n" {
+            break;
+        }
+        if let Ok(line) = std::str::from_utf8(&line) {
+            if let Some((name, value)) = line.trim_end().split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    content_length = value.trim().parse::<usize>().ok();
+                }
+            }
+        }
+    }
+    content_length
+}
+
+async fn read_content_length(stream: &mut tokio::net::TcpStream) -> usize {
+    read_request_headers(stream)
+        .await
+        .expect("known multipart content length")
+}
+
+async fn response_server(
+    body: Vec<u8>,
+    content_length: usize,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock pCloud server");
+    let address = listener.local_addr().expect("mock server address");
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept request");
+        read_request_line(&mut stream).await;
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n"
+        );
+        stream
+            .write_all(headers.as_bytes())
+            .await
+            .expect("write response headers");
+        stream.write_all(&body).await.expect("write response body");
+    });
+    (format!("http://{address}"), server)
+}
+
+#[tokio::test]
+async fn send_timeout_redacts_url_and_preserves_timeout_classification() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock pCloud server");
+    let address = listener.local_addr().expect("mock server address");
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept request");
+        read_request_line(&mut stream).await;
+        sleep(Duration::from_millis(250)).await;
+    });
+    let api = PCloudApiClient::with_test_base_url_and_timeouts(
+        TOKEN.to_owned(),
+        format!("http://{address}"),
+        Duration::from_millis(50),
+        Duration::from_millis(100),
+    );
+
+    let error = api
+        .list_folder(0)
+        .await
+        .expect_err("request should time out");
+    assert_token_redacted(&error);
+    assert!(error.to_string().contains("listfolder"));
+    assert!(matches!(
+        &error,
+        BackendError::Network(detail) if detail.is_timeout
+    ));
+    server.abort();
+}
+
+#[tokio::test]
+async fn api_request_deadline_covers_a_slow_response_body() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock pCloud server");
+    let address = listener.local_addr().expect("mock server address");
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept API request");
+        read_request_line(&mut stream).await;
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 128\r\nConnection: close\r\n\r\n{",
+            )
+            .await
+            .expect("write partial API response");
+        sleep(Duration::from_millis(250)).await;
+    });
+    let api = PCloudApiClient::with_test_base_url_and_timeouts(
+        TOKEN.to_owned(),
+        format!("http://{address}"),
+        Duration::from_millis(50),
+        Duration::from_millis(200),
+    );
+    let result = tokio::time::timeout(Duration::from_millis(150), api.list_folder(0)).await;
+    let error = result
+        .expect("API request deadline applies while reading the response body")
+        .expect_err("incomplete API response should fail");
+    assert_token_redacted(&error);
+    assert!(matches!(
+        &error,
+        BackendError::Network(detail) if detail.is_timeout
+            && detail.message.contains("pCloud listfolder failed")
+    ));
+    server.abort();
+}
+
+#[tokio::test]
+async fn progressing_stream_upload_can_outlive_the_api_request_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock pCloud server");
+    let address = listener.local_addr().expect("mock server address");
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept upload");
+        read_request_line(&mut stream).await;
+        let content_length = read_content_length(&mut stream).await;
+        let mut body = vec![0; content_length];
+        stream
+            .read_exact(&mut body)
+            .await
+            .expect("read multipart upload");
+        let metadata = serde_json::json!({
+            "result": 0,
+            "metadata": {"name": "slow.bin", "fileid": 7, "isfolder": false, "size": 12}
+        })
+        .to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            metadata.len(), metadata
+        );
+        stream
+            .write_all(response.as_bytes())
+            .await
+            .expect("write upload response");
+    });
+    // The upload (4 chunks) must outlast the API request deadline while each
+    // chunk stays well inside the idle timeout; the margins are wide so a
+    // loaded CI runner cannot turn scheduling delay into a false timeout.
+    let api = PCloudApiClient::with_test_base_url_and_timeouts(
+        TOKEN.to_owned(),
+        format!("http://{address}"),
+        Duration::from_millis(500),
+        Duration::from_secs(1),
+    );
+    let (mut source, reader) = tokio::io::duplex(64);
+    let producer = tokio::spawn(async move {
+        for chunk in [b"abc".as_slice(), b"def", b"ghi", b"jkl"] {
+            sleep(Duration::from_millis(200)).await;
+            source.write_all(chunk).await.expect("write upload source");
+        }
+    });
+
+    let started = tokio::time::Instant::now();
+    let metadata = tokio::time::timeout(
+        Duration::from_secs(2),
+        api.upload_stream_to_folder(1, "slow.bin", Box::pin(reader), Some(12)),
+    )
+    .await
+    .expect("bounded progressing upload")
+    .expect("upload beyond API request deadline");
+    assert!(started.elapsed() > Duration::from_millis(500));
+    assert_eq!(metadata.name, "slow.bin");
+    producer.await.expect("upload producer");
+    server.await.expect("mock server task");
+}
+
+#[tokio::test]
+async fn buffered_upload_response_progress_resets_idle_watchdog_after_request_eof() {
+    let idle_timeout = Duration::from_secs(1);
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock pCloud server");
+    let address = listener.local_addr().expect("mock server address");
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept buffered upload");
+        stream
+            .set_nodelay(true)
+            .expect("disable response coalescing");
+        read_request_line(&mut stream).await;
+        let content_length = read_content_length(&mut stream).await;
+        let mut body = vec![0; content_length];
+        stream
+            .read_exact(&mut body)
+            .await
+            .expect("consume complete multipart request before responding");
+        let response = serde_json::json!({
+            "result": 0,
+            "metadata": {"name": "buffered.bin", "fileid": 7, "isfolder": false, "size": 10}
+        })
+        .to_string();
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            response.len()
+        );
+        stream
+            .write_all(headers.as_bytes())
+            .await
+            .expect("write upload response headers");
+        // Leave generous scheduling slack between chunks while the
+        // complete response still exceeds the idle budget after request EOF.
+        for chunk in response.as_bytes().chunks(10) {
+            sleep(Duration::from_millis(150)).await;
+            stream.write_all(chunk).await.expect("write response chunk");
+        }
+    });
+    let api = PCloudApiClient::with_test_base_url_and_timeouts(
+        TOKEN.to_owned(),
+        format!("http://{address}"),
+        Duration::from_millis(50),
+        idle_timeout,
+    );
+    let started = tokio::time::Instant::now();
+    let metadata = tokio::time::timeout(
+        Duration::from_secs(5),
+        api.upload_file_to_folder(1, "buffered.bin", b"small body".to_vec()),
+    )
+    .await
+    .expect("bounded progressing response")
+    .expect("response progress keeps buffered upload alive");
+    assert!(started.elapsed() > idle_timeout);
+    assert_eq!(metadata.name, "buffered.bin");
+    assert_eq!(metadata.file_id, Some(7));
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .expect("bounded mock response server")
+        .expect("mock server task");
+}
+
+#[tokio::test]
+async fn stalled_upload_response_expires_after_request_eof() {
+    let idle_timeout = Duration::from_millis(200);
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock pCloud server");
+    let address = listener.local_addr().expect("mock server address");
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept buffered upload");
+        read_request_line(&mut stream).await;
+        let content_length = read_content_length(&mut stream).await;
+        let mut body = vec![0; content_length];
+        stream
+            .read_exact(&mut body)
+            .await
+            .expect("consume complete multipart request before responding");
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 128\r\nConnection: close\r\n\r\n{",
+            )
+            .await
+            .expect("write partial upload response");
+        assert_eq!(
+            stream
+                .read_u8()
+                .await
+                .expect_err("client closes idle response")
+                .kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+    });
+    let mut api = PCloudApiClient::with_test_base_url_and_timeouts(
+        TOKEN.to_owned(),
+        format!("http://{address}"),
+        Duration::from_millis(50),
+        idle_timeout,
+    );
+    // Isolate the upload watchdog from reqwest's separate read timeout.
+    api.transfer_http = super::super::build_http_client(None);
+    let started = tokio::time::Instant::now();
+    let error = tokio::time::timeout(
+        Duration::from_secs(1),
+        api.upload_file_to_folder(1, "stalled.bin", b"small body".to_vec()),
+    )
+    .await
+    .expect("idle budget bounds response wait")
+    .expect_err("incomplete response must not wait indefinitely after request EOF");
+    assert!(started.elapsed() >= idle_timeout);
+    assert!(matches!(
+        &error,
+        BackendError::Network(detail) if detail.is_timeout
+            && detail.message.contains("stalled without transfer progress")
+    ));
+    assert_token_redacted(&error);
+    drop(api);
+    tokio::time::timeout(Duration::from_secs(1), server)
+        .await
+        .expect("server observes idle response cancellation")
+        .expect("mock server task");
+}
+
+#[tokio::test]
+async fn stalled_upload_body_write_expires_when_progress_stops() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock pCloud server");
+    let address = listener.local_addr().expect("mock server address");
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept stalled body");
+        read_request_line(&mut stream).await;
+        let content_length = read_content_length(&mut stream).await;
+        assert!(content_length > 1_000_000_000);
+        // Do not consume the upload body until the client-side progress guard cancels it.
+        sleep(Duration::from_millis(400)).await;
+        let mut buffer = [0; 16 * 1024];
+        loop {
+            if stream
+                .read(&mut buffer)
+                .await
+                .expect("drain canceled request")
+                == 0
+            {
+                break;
+            }
+        }
+    });
+    let api = PCloudApiClient::with_test_base_url_and_timeouts(
+        TOKEN.to_owned(),
+        format!("http://{address}"),
+        Duration::from_millis(50),
+        Duration::from_millis(80),
+    );
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        api.upload_stream_to_folder(
+            1,
+            "large.bin",
+            Box::pin(tokio::io::repeat(0_u8)),
+            Some(1_000_000_000),
+        ),
+    )
+    .await
+    .expect("bounded stalled upload");
+    let error = result.expect_err("body write should stop after idle timeout");
+    assert!(matches!(
+        &error,
+        BackendError::Network(detail) if detail.is_timeout
+    ));
+    assert_token_redacted(&error);
+    drop(api);
+    tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .expect("server observes canceled body request")
+        .expect("mock server task");
+}
+
+#[tokio::test]
+async fn stalled_upload_remains_cancellable_after_the_api_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock pCloud server");
+    let address = listener.local_addr().expect("mock server address");
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept stalled upload");
+        read_request_line(&mut stream).await;
+        let content_length = read_content_length(&mut stream).await;
+        let mut body = vec![0; content_length];
+        stream
+            .read_exact(&mut body)
+            .await
+            .expect("read stalled upload body");
+        let mut byte = [0; 1];
+        assert_eq!(
+            stream
+                .read(&mut byte)
+                .await
+                .expect("observe client cancellation"),
+            0,
+            "canceling the request closes its HTTP connection"
+        );
+    });
+    let api = PCloudApiClient::with_test_base_url_and_timeouts(
+        TOKEN.to_owned(),
+        format!("http://{address}"),
+        Duration::from_millis(50),
+        Duration::from_secs(1),
+    );
+    let started = tokio::time::Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_millis(150),
+        api.upload_file_to_folder(1, "stalled.bin", b"small body".to_vec()),
+    )
+    .await;
+    assert!(
+        result.is_err(),
+        "external cancellation, not API timeout, ends upload"
+    );
+    assert!(started.elapsed() >= Duration::from_millis(150));
+    drop(api);
+    tokio::time::timeout(Duration::from_secs(1), server)
+        .await
+        .expect("server observes request cancellation")
+        .expect("mock server task");
+}
+
+#[test]
+fn default_json_limits_are_four_mib_for_general_responses_and_sixteen_for_folders() {
+    let api =
+        PCloudApiClient::with_test_base_url(TOKEN.to_owned(), "http://127.0.0.1:9".to_owned());
+    assert_eq!(api.max_json_bytes, 4 * 1024 * 1024);
+    assert_eq!(
+        api.max_list_folder_json_bytes,
+        DEFAULT_PCLOUD_MAX_LIST_FOLDER_JSON_BYTES
+    );
+    assert_eq!(api.max_list_folder_json_bytes, 16 * 1024 * 1024);
+}
+
+fn client_with_json_limit(api_base: String, max_json_bytes: usize) -> PCloudApiClient {
+    let mut api = PCloudApiClient::with_test_base_url(TOKEN.to_owned(), api_base);
+    api.max_json_bytes = max_json_bytes;
+    api
+}
+
+fn client_with_list_folder_limit(
+    api_base: String,
+    max_list_folder_json_bytes: usize,
+) -> PCloudApiClient {
+    let mut api = PCloudApiClient::with_test_base_url(TOKEN.to_owned(), api_base);
+    api.max_list_folder_json_bytes = max_list_folder_json_bytes;
+    api
+}
+
+fn assert_body_too_large(error: &BackendError, method: &str) {
+    assert_token_redacted(error);
+    let display = error.to_string();
+    assert!(display.contains(&format!("pCloud {method} response failed")));
+    assert!(display.contains("exceeds limit"));
+    assert!(matches!(error, BackendError::Internal(_)));
+}
+
+fn json_response_body(padding_bytes: usize) -> Vec<u8> {
+    serde_json::json!({
+        "result": 0,
+        "metadata": {
+            "name": "entry.bin",
+            "folderid": 0,
+            "fileid": 7,
+            "isfolder": false,
+            "size": 10,
+        },
+        "padding": "p".repeat(padding_bytes),
+    })
+    .to_string()
+    .into_bytes()
+}
+
+fn synthetic_folder_response_body(entry_count: usize) -> Vec<u8> {
+    let mut body = br#"{"result":0,"metadata":{"name":"/photos/2026/annual-roll","folderid":123456,"isfolder":true,"contents":["#.to_vec();
+    let timestamp = "Tue, 10 Dec 2026 14:00:00 +0000";
+    for index in 0..entry_count {
+        if index != 0 {
+            body.push(b',');
+        }
+        let entry = serde_json::json!({
+            "parentfolderid": 123456,
+            "id": format!("f{}", index + 1_000_000),
+            "modified": timestamp,
+            "path": format!("/photos/2026/annual-roll/camera-{index:08}.jpg"),
+            "thumb": false,
+            "created": timestamp,
+            "fileid": index + 1_000_000,
+            "isfolder": false,
+            "ismine": true,
+            "name": format!("camera-{index:08}-annual-roll.jpg"),
+            "size": 12_345_678,
+            "contenttype": "image/jpeg",
+            "hash": index + 987_654_321,
+        });
+        serde_json::to_writer(&mut body, &entry).expect("serialize synthetic metadata");
+    }
+    body.extend_from_slice(b"]}}");
+    body
+}
+
+#[derive(Clone, Copy)]
+enum ResponseFraming {
+    ContentLength,
+    Chunked,
+}
+
+async fn json_response_server(
+    response_body: Vec<u8>,
+    upload: bool,
+    framing: ResponseFraming,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock pCloud server");
+    let address = listener.local_addr().expect("mock server address");
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept request");
+        read_request_line(&mut stream).await;
+        if upload {
+            let content_length = read_content_length(&mut stream).await;
+            let mut request_body = vec![0; content_length];
+            stream
+                .read_exact(&mut request_body)
+                .await
+                .expect("read multipart upload");
+        } else {
+            read_request_headers(&mut stream).await;
+        }
+        let headers = match framing {
+            ResponseFraming::ContentLength => format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                response_body.len()
+            ),
+            ResponseFraming::Chunked => "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_owned(),
+        };
+        stream
+            .write_all(headers.as_bytes())
+            .await
+            .expect("write response headers");
+        match framing {
+            ResponseFraming::ContentLength => stream
+                .write_all(&response_body)
+                .await
+                .expect("write response body"),
+            ResponseFraming::Chunked => {
+                for chunk in response_body.chunks(512) {
+                    let header = format!("{:X}\r\n", chunk.len());
+                    stream
+                        .write_all(header.as_bytes())
+                        .await
+                        .expect("write chunk header");
+                    stream.write_all(chunk).await.expect("write chunk");
+                    stream.write_all(b"\r\n").await.expect("write chunk end");
+                }
+                stream
+                    .write_all(b"0\r\n\r\n")
+                    .await
+                    .expect("write chunk terminator");
+            }
+        }
+    });
+    (format!("http://{address}"), server)
+}
+
+#[tokio::test]
+async fn api_json_body_within_limit_succeeds() {
+    let body = json_response_body(0);
+    let (api_base, server) =
+        json_response_server(body.clone(), false, ResponseFraming::ContentLength).await;
+    let api = client_with_json_limit(api_base, body.len());
+    let metadata = api.stat_file(7).await.expect("in-limit body succeeds");
+    assert_eq!(metadata.name, "entry.bin");
+    assert!(!metadata.is_folder);
+    server.await.expect("mock server task");
+}
+
+#[tokio::test]
+async fn api_json_body_rejects_oversized_content_length() {
+    let body = json_response_body(2048);
+    assert!(body.len() > 1024);
+    let (api_base, server) =
+        json_response_server(body.clone(), false, ResponseFraming::ContentLength).await;
+    let api = client_with_json_limit(api_base, 1024);
+    let error = api
+        .stat_file(7)
+        .await
+        .expect_err("oversized body must fail");
+    assert_body_too_large(&error, "stat");
+    server.await.expect("mock server task");
+}
+
+#[tokio::test]
+async fn api_json_body_rejects_oversized_chunked_body() {
+    let body = json_response_body(2048);
+    assert!(body.len() > 1024);
+    let (api_base, server) = json_response_server(body, false, ResponseFraming::Chunked).await;
+    let api = client_with_json_limit(api_base, 1024);
+    let error = api
+        .stat_file(7)
+        .await
+        .expect_err("oversized chunked body must fail on the stream bound");
+    assert_body_too_large(&error, "stat");
+    server.await.expect("mock server task");
+}
+
+#[tokio::test]
+async fn large_folder_metadata_above_old_limit_succeeds_with_default_cap() {
+    let body = synthetic_folder_response_body(20_000);
+    assert!(body.len() > 4 * 1024 * 1024);
+    assert!(body.len() <= DEFAULT_PCLOUD_MAX_LIST_FOLDER_JSON_BYTES);
+    let (api_base, server) =
+        json_response_server(body, false, ResponseFraming::ContentLength).await;
+    let api = PCloudApiClient::with_test_base_url(TOKEN.to_owned(), api_base);
+    let metadata = api
+        .list_folder(123456)
+        .await
+        .expect("large metadata.contents response fits the documented default");
+    assert_eq!(metadata.contents.as_ref().map(Vec::len), Some(20_000));
+    server.await.expect("mock server task");
+}
+
+#[tokio::test]
+async fn very_large_folder_metadata_uses_a_higher_configured_cap() {
+    let body = synthetic_folder_response_body(50_000);
+    assert!(body.len() > DEFAULT_PCLOUD_MAX_LIST_FOLDER_JSON_BYTES);
+    let configured_limit = body.len();
+    let (api_base, server) =
+        json_response_server(body, false, ResponseFraming::ContentLength).await;
+    let api = client_with_list_folder_limit(api_base, configured_limit);
+    let metadata = api
+        .list_folder(123456)
+        .await
+        .expect("a larger per-account limit accommodates this folder");
+    assert_eq!(metadata.contents.as_ref().map(Vec::len), Some(50_000));
+    server.await.expect("mock server task");
+}
+
+#[tokio::test]
+async fn folder_metadata_over_configured_cap_fails_for_both_response_framings() {
+    for framing in [ResponseFraming::ContentLength, ResponseFraming::Chunked] {
+        let body = synthetic_folder_response_body(100);
+        assert!(body.len() > 1024);
+        let (api_base, server) = json_response_server(body, false, framing).await;
+        let api = client_with_list_folder_limit(api_base, 1024);
+        let error = api
+            .list_folder(123456)
+            .await
+            .expect_err("folder response over configured cap must fail");
+        assert_body_too_large(&error, "listfolder");
+        server.await.expect("mock server task");
+    }
+}
+
+#[tokio::test]
+async fn upload_json_body_within_limit_succeeds() {
+    let response_body = json_response_body(0);
+    let limit = response_body.len();
+    let (api_base, server) =
+        json_response_server(response_body, true, ResponseFraming::ContentLength).await;
+    let api = client_with_json_limit(api_base, limit);
+    let metadata = api
+        .upload_file_to_folder(1, "entry.bin", b"small body".to_vec())
+        .await
+        .expect("in-limit upload response succeeds");
+    assert_eq!(metadata.name, "entry.bin");
+    assert_eq!(metadata.file_id, Some(7));
+    server.await.expect("mock server task");
+}
+
+#[tokio::test]
+async fn upload_json_body_rejects_oversized_content_length() {
+    let response_body = json_response_body(2048);
+    assert!(response_body.len() > 1024);
+    let (api_base, server) =
+        json_response_server(response_body, true, ResponseFraming::ContentLength).await;
+    let api = client_with_json_limit(api_base, 1024);
+    let error = api
+        .upload_file_to_folder(1, "entry.bin", b"small body".to_vec())
+        .await
+        .expect_err("oversized upload body must fail");
+    assert_body_too_large(&error, "uploadfile");
+    server.await.expect("mock server task");
+}
+
+#[tokio::test]
+async fn upload_json_body_rejects_oversized_chunked_body() {
+    let response_body = json_response_body(2048);
+    assert!(response_body.len() > 1024);
+    let (api_base, server) =
+        json_response_server(response_body, true, ResponseFraming::Chunked).await;
+    let api = client_with_json_limit(api_base, 1024);
+    let error = api
+        .upload_file_to_folder(1, "entry.bin", b"small body".to_vec())
+        .await
+        .expect_err("oversized chunked upload body must fail on the stream bound");
+    assert_body_too_large(&error, "uploadfile");
+    server.await.expect("mock server task");
+}
+
+#[tokio::test]
+async fn malformed_json_response_redacts_url_and_keeps_endpoint_context() {
+    let body = b"not-json".to_vec();
+    let (api_base, server) = response_server(body.clone(), body.len()).await;
+    let api = PCloudApiClient::with_test_base_url(TOKEN.to_owned(), api_base);
+
+    let error = api
+        .list_folder(0)
+        .await
+        .expect_err("invalid JSON should fail");
+    assert_token_redacted(&error);
+    assert!(error
+        .to_string()
+        .contains("pCloud listfolder response failed"));
+    assert!(matches!(error, BackendError::Internal(_)));
+    server.await.expect("mock server task");
+}
+
+#[tokio::test]
+async fn thumbnail_body_limit_applies_to_declared_and_chunked_lengths() {
+    for framing in [ResponseFraming::ContentLength, ResponseFraming::Chunked] {
+        let (base, server) = json_response_server(vec![0; 513], false, framing).await;
+        let error = client_with_json_limit(base, 512)
+            .get_thumb(1, 64, 64)
+            .await
+            .unwrap_err();
+        assert_body_too_large(&error, "getthumb");
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn thumbnail_body_error_redacts_url_and_keeps_endpoint_context() {
+    let body = b"x".to_vec();
+    let (api_base, server) = response_server(body.clone(), body.len() + 10).await;
+    let api = PCloudApiClient::with_test_base_url(TOKEN.to_owned(), api_base);
+
+    let error = api
+        .get_thumb(1, 64, 64)
+        .await
+        .expect_err("truncated body should fail");
+    assert_token_redacted(&error);
+    assert!(error
+        .to_string()
+        .contains("pCloud getthumb response failed"));
+    assert!(matches!(error, BackendError::Internal(_)));
+    server.await.expect("mock server task");
+}
