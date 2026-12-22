@@ -282,46 +282,8 @@ pub fn handle_pane_message(
             }
         }
 
-        PaneMessage::SelectItem(index) => {
-            state.active_pane = pane_idx;
-            let now = std::time::Instant::now();
-            let is_double_click = state.pane(pane_idx).last_click_index == Some(index)
-                && state
-                    .pane(pane_idx)
-                    .last_click_at
-                    .map(|t| {
-                        now.duration_since(t) <= Duration::from_millis(DOUBLE_CLICK_THRESHOLD_MS)
-                    })
-                    .unwrap_or(false);
-
-            let shift = state.keyboard_modifiers.shift();
-            let command = state.keyboard_modifiers.command();
-            {
-                let pane = state.pane_mut(pane_idx);
-                pane.last_click_index = Some(index);
-                pane.last_click_at = Some(now);
-
-                if shift {
-                    pane.select_range_to(index, command);
-                } else if command {
-                    pane.toggle_selection(index);
-                } else {
-                    pane.select_single(index);
-                }
-            }
-
-            let preview_task = refresh_preview_for_selection(state);
-
-            if is_double_click {
-                if let Some(entry) = state.pane(pane_idx).entry(index) {
-                    if entry.is_dir {
-                        return navigate_to_folder(state, pane_idx, entry.object_ref.clone());
-                    }
-                    return Task::batch([preview_task, open_object_task(entry.object_ref.clone())]);
-                }
-            }
-
-            return preview_task;
+        m @ PaneMessage::SelectItem(..) => {
+            return handle_select_item(state, pane_idx, m);
         }
 
         PaneMessage::ToggleSelection(index) => {
@@ -420,68 +382,8 @@ pub fn handle_pane_message(
             return schedule_visible_metadata_hydration(state, pane_idx);
         }
 
-        PaneMessage::SetFilter(query) => {
-            let (
-                path,
-                show_hidden,
-                model,
-                run_id,
-                cancellation_token,
-                should_run_recursive,
-                collect_gps_points,
-            ) = {
-                let show_hidden = state.show_hidden_files;
-                let pane = state.pane_mut(pane_idx);
-                pane.set_filter_query(query);
-                pane.scroll_y = 0.0;
-                let should_run_recursive = pane.is_filter_active()
-                    && pane.filter_model.scope == Scope::Recursive
-                    && !app_runtime().is_virtual_display_path(&pane.current_path);
-                let collect_gps_points = pane.filter_gps_picker_open;
-                if should_run_recursive {
-                    let (run_id, cancellation_token) = pane.begin_recursive_filter();
-                    (
-                        pane.current_path.clone(),
-                        show_hidden,
-                        pane.filter_model.clone(),
-                        run_id,
-                        Some(cancellation_token),
-                        true,
-                        collect_gps_points,
-                    )
-                } else {
-                    pane.stop_recursive_filter();
-                    (
-                        String::new(),
-                        show_hidden,
-                        pane.filter_model.clone(),
-                        pane.filter_run_id,
-                        None,
-                        false,
-                        false,
-                    )
-                }
-            };
-            if should_run_recursive {
-                let cancellation_token =
-                    cancellation_token.expect("recursive filter has a cancellation token");
-                return Task::batch([
-                    refresh_preview_for_selection(state),
-                    recursive_filter_task(RecursiveFilterRequest {
-                        pane_idx,
-                        run_id,
-                        path,
-                        show_hidden,
-                        model,
-                        cancellation_token,
-                        collect_gps_points,
-                        pdf_limits: state.pdf_text_search.limits(),
-                    }),
-                ]);
-            }
-            let preview_task = refresh_preview_for_selection(state);
-            let metadata_task = schedule_visible_metadata_hydration(state, pane_idx);
-            return Task::batch([preview_task, metadata_task]);
+        m @ PaneMessage::SetFilter(..) => {
+            return handle_set_filter(state, pane_idx, m);
         }
 
         PaneMessage::PathInputChanged(value) => {
@@ -874,6 +776,120 @@ pub fn handle_pane_message(
         }
     }
     Task::none()
+}
+
+fn handle_select_item(
+    state: &mut AppState,
+    pane_idx: usize,
+    message: PaneMessage,
+) -> Task<Message> {
+    let PaneMessage::SelectItem(index) = message else {
+        return Task::none();
+    };
+    state.active_pane = pane_idx;
+    let now = std::time::Instant::now();
+    let is_double_click = state.pane(pane_idx).last_click_index == Some(index)
+        && state
+            .pane(pane_idx)
+            .last_click_at
+            .map(|t| now.duration_since(t) <= Duration::from_millis(DOUBLE_CLICK_THRESHOLD_MS))
+            .unwrap_or(false);
+
+    let shift = state.keyboard_modifiers.shift();
+    let command = state.keyboard_modifiers.command();
+    {
+        let pane = state.pane_mut(pane_idx);
+        pane.last_click_index = Some(index);
+        pane.last_click_at = Some(now);
+
+        if shift {
+            pane.select_range_to(index, command);
+        } else if command {
+            pane.toggle_selection(index);
+        } else {
+            pane.select_single(index);
+        }
+    }
+
+    let preview_task = refresh_preview_for_selection(state);
+
+    if is_double_click {
+        if let Some(entry) = state.pane(pane_idx).entry(index) {
+            if entry.is_dir {
+                return navigate_to_folder(state, pane_idx, entry.object_ref.clone());
+            }
+            return Task::batch([preview_task, open_object_task(entry.object_ref.clone())]);
+        }
+    }
+
+    preview_task
+}
+
+fn handle_set_filter(state: &mut AppState, pane_idx: usize, message: PaneMessage) -> Task<Message> {
+    let PaneMessage::SetFilter(query) = message else {
+        return Task::none();
+    };
+    let (
+        path,
+        show_hidden,
+        model,
+        run_id,
+        cancellation_token,
+        should_run_recursive,
+        collect_gps_points,
+    ) = {
+        let show_hidden = state.show_hidden_files;
+        let pane = state.pane_mut(pane_idx);
+        pane.set_filter_query(query);
+        pane.scroll_y = 0.0;
+        let should_run_recursive = pane.is_filter_active()
+            && pane.filter_model.scope == Scope::Recursive
+            && !app_runtime().is_virtual_display_path(&pane.current_path);
+        let collect_gps_points = pane.filter_gps_picker_open;
+        if should_run_recursive {
+            let (run_id, cancellation_token) = pane.begin_recursive_filter();
+            (
+                pane.current_path.clone(),
+                show_hidden,
+                pane.filter_model.clone(),
+                run_id,
+                Some(cancellation_token),
+                true,
+                collect_gps_points,
+            )
+        } else {
+            pane.stop_recursive_filter();
+            (
+                String::new(),
+                show_hidden,
+                pane.filter_model.clone(),
+                pane.filter_run_id,
+                None,
+                false,
+                false,
+            )
+        }
+    };
+    if should_run_recursive {
+        let cancellation_token =
+            cancellation_token.expect("recursive filter has a cancellation token");
+        return Task::batch([
+            refresh_preview_for_selection(state),
+            recursive_filter_task(RecursiveFilterRequest {
+                pane_idx,
+                run_id,
+                path,
+                show_hidden,
+                model,
+                cancellation_token,
+                collect_gps_points,
+                pdf_limits: state.pdf_text_search.limits(),
+            }),
+        ]);
+    }
+    let preview_task = refresh_preview_for_selection(state);
+    let metadata_task = schedule_visible_metadata_hydration(state, pane_idx);
+    Task::batch([preview_task, metadata_task])
 }
 
 fn rename_object_task(target: ObjectRef, new_name: String) -> Task<Message> {
