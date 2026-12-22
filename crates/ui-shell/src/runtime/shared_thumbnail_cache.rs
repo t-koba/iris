@@ -216,17 +216,7 @@ fn natural_source_max(
 /// [`load_verified`] with an explicit base directory (see
 /// [`shared_thumbnail_path_in`]).
 ///
-/// No-hydration policy: on Windows, Cloud Files placeholders with a
-/// recall-on-open or recall-on-data-access flag in enumeration data miss
-/// without opening the source. Stat-visible recall-on-data-access remains a
-/// fallback; pinned intent does not clear either recall signal. Explicit opens
-/// still use the backend adapter read path.
 pub(crate) fn load_verified_in(base: &Path, source: &Path, max_dimension: u32) -> Option<Vec<u8>> {
-    // Skip recognized Cloud Files placeholders before opening source bytes.
-    #[cfg(windows)]
-    if super::thumbnail_bridge::source_is_cloud_placeholder(source) {
-        return None;
-    }
     let file = open_source_nonblocking(source)?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() {

@@ -47,8 +47,8 @@ fn local_source_may_be_opened(path: &Path, is_placeholder: impl FnOnce(&Path) ->
 }
 
 /// Runs an automatic local media probe only when its source is not a recognized
-/// Cloud Files placeholder. The classifier is injectable so the suppression
-/// path can be tested without a provider or Windows host.
+/// cloud placeholder. The classifier is injectable so the suppression path can
+/// be tested without a provider or a placeholder-capable host.
 fn run_local_preview_probe<T>(
     path: &Path,
     is_placeholder: impl FnOnce(&Path) -> bool,
@@ -185,11 +185,11 @@ fn local_source_is_cloud_placeholder(path: &Path) -> bool {
     if let Some(overrides) = test_local_media_probe_overrides_for(path) {
         return overrides.placeholder_verdict;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         cloud_files::source_is_cloud_placeholder(path)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = path;
         false
@@ -305,15 +305,16 @@ impl AppRuntime {
         }
 
         // Keep synchronous local filesystem checks and decodes off async workers.
-        // Windows Cloud Files placeholders are rejected before even the local
-        // existence check, so a recall-on-open path is never opened by browse.
+        // Cloud placeholders (Windows Cloud Files, macOS dataless files) are
+        // rejected before even the local existence check, so a path the
+        // platform would hydrate is never opened by browse.
         let local_generated = if resolved.kind == VolumeKind::Local {
             let path = path.to_path_buf();
             let hint = hint.clone();
             let content_type = content_type.map(str::to_owned);
             let cancel_token = cancel_token.clone();
             let generated = tokio::task::spawn_blocking(move || {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 if !local_source_may_be_opened(&path, local_source_is_cloud_placeholder) {
                     return Err(ThumbnailGenerationError::Unsupported(
                         "cloud placeholder or unresolved symbolic link",

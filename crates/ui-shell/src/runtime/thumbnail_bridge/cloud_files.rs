@@ -1,9 +1,17 @@
-//! Cloud Files placeholder classification used by the local preview-source guard.
+//! Cloud placeholder classification used by the local preview-source guard.
+//!
+//! Windows Cloud Files placeholders are classified from recall attributes and
+//! placeholder state; macOS dataless files are classified from the BSD
+//! `SF_DATALESS` flag that APFS sets while a File Provider holds the content.
+//! Both answer the same question for the preview guard: would opening this
+//! path force a download?
 
 #[cfg(windows)]
 use std::io;
+#[cfg(any(windows, target_os = "macos"))]
+use std::path::Path;
 #[cfg(windows)]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 // Win32 file-attribute flags for Cloud Files placeholders. Recall-on-open
 // overlaps FILE_ATTRIBUTE_EA outside directory-enumeration information, so it
@@ -377,6 +385,33 @@ fn source_is_cloud_placeholder_with(
     true
 }
 
+/// BSD file flag `SF_DATALESS` (`sys/stat.h`): an APFS file whose content a
+/// File Provider stores remotely and the kernel fetches on access. `stat`
+/// reports the flag without materializing the file.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const SF_DATALESS: u32 = 0x4000_0000;
+
+/// Classifies the BSD file flags of a `stat` result. Only `SF_DATALESS` marks
+/// a placeholder; flags such as immutable, append-only or archived say
+/// nothing about where the content lives.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn dataless_hydration_risk(st_flags: u32) -> bool {
+    st_flags & SF_DATALESS != 0
+}
+
+/// Classifies a path from `stat`, following symbolic links so the target's
+/// flags decide, as the Windows guard follows reparse points. Unreadable
+/// metadata is not a placeholder verdict; the content open reports its own
+/// error.
+#[cfg(target_os = "macos")]
+pub(super) fn source_is_cloud_placeholder(path: &Path) -> bool {
+    use std::os::macos::fs::MetadataExt as _;
+
+    std::fs::metadata(path)
+        .map(|metadata| dataless_hydration_risk(metadata.st_flags()))
+        .unwrap_or(false)
+}
+
 #[cfg(windows)]
 pub(super) fn source_is_cloud_placeholder(path: &Path) -> bool {
     source_is_cloud_placeholder_with(
@@ -631,6 +666,28 @@ mod tests {
         assert!(cloud_placeholder_enumeration_hydration_risk_with_state(
             FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
             None,
+        ));
+    }
+
+    #[test]
+    fn thumbnail_dataless_flag_classification() {
+        assert!(!dataless_hydration_risk(0));
+        assert!(dataless_hydration_risk(SF_DATALESS));
+        assert!(dataless_hydration_risk(SF_DATALESS | 0x0000_0001));
+        // SF_SNAPSHOT and other BSD flags do not imply remote content.
+        assert!(!dataless_hydration_risk(0x0020_0000));
+        assert!(!dataless_hydration_risk(0x8000_0000));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_regular_local_file_is_not_a_cloud_placeholder() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("photo.jpg");
+        std::fs::write(&path, b"content").unwrap();
+        assert!(!source_is_cloud_placeholder(&path));
+        assert!(!source_is_cloud_placeholder(
+            &directory.path().join("missing.jpg")
         ));
     }
 }
