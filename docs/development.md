@@ -449,6 +449,17 @@ synthetic positive regression は到達可能な PASS を確認するだけで�
 
 `scripts/parity_source_compare.py` は baseline/candidate を (B/C, C/B)×8 の順に 16 round 交互に測定し、各 round で corpus と J2K の入力・出力を再検証します。片側 15 サンプル × 16 round = 240 サンプルを時刻順に残し、各 timing に 16 個の block median（各 round の 15 サンプルの median）、round 差 (`round_deltas_ns`)、隣り合う逆順ペアの和 8 件 (`balanced_delta_sums_ns = [d0+d1, d2+d3, d4+d5, d6+d7, d8+d9, d10+d11, d12+d13, d14+d15]`) を記録します。pooled median 差は監査用で、gate には使いません。`scripts/release-parity.py` は block median と和を再計算し、8 個の order-balanced 推定値（各和/2）の両側 equivalence interval を設定された 2% margin（`min_relative_effect` × baseline median）と比較します。directional lower bound が margin を上回る demonstrated slowdown のみが gate を reject します。upper bound が margin を上回り lower bound が margin 以下の場合（高分散による幅広 bound や round 不足を含む）は inconclusive timing として報告し、parity として主張せず、exit code 0 で受け入れます。逆順化が相殺するのは、逆順の 2 round 間で共通ドリフトの増分がほぼ等しい場合だけです（計測間隔が対称なら局所線形ドリフトがこれに当たります）。任意の単調ドリフトや曲線ドリフトは除去できず、曲率が 2% margin を超える系統残差を生み、candidate 効果を割り当てていなくても gate が equivalence 非成立と判定する場合があります。margin は policy threshold であり、runner noise や false-positive rate を測った境界ではありません。inconclusive は equivalence が示されなかったことであり、candidate が slowdown を引き起こした証明ではなく、実 runner 上の判定信頼性は paired controls なしでは不明です。release gate は既定の preview coverage（photo、full RAW、video、HEVC、PDF の 5 operation と `required_features` の video、pdf、raw_full）を要求し、J2K を含む全 section で correctness 成功と timing 出力の一致を再検証し、単一 workflow run の 3 platform 報告と一致した source、build 設定、FFmpeg/PDFium の実 runtime を要求します。`status`、`verdict`、`result` が `passed` 以外の場合や `unknown`、`unavailable` の runtime 表示がある報告は parity 不明として release を block します。一般 CI の green や report-only diagnostic は acceptance になりません。この same-source preview diagnostic は release readiness や絶対性能を保証しません。
 
+#### 反復 A/A 計測の結論
+
+同一 binary・同一 runner で A/A を 3 回測った 2026-12-16 の run（b0dd413）では、各 report の
+equivalence upper bound はすべて 2% margin 内でしたが、report 間の effect は
+`image_generic::extract_image_thumbnail` で -0.19 / -0.30 / -6.59 ms、
+`raw::extract_raw_thumbnail` で -0.10 / -0.21 / -0.89 ms と変動し、これら 2 operation の
+report 内 sd は 0.11–0.45 ms でした。単一 report の sd は run 間の揺らぎを見積もらないため、
+gate に反復測定は加えません。margin は設定された equivalence 閾値のままで、rejection は
+equivalence 非成立として再実行してから regression と読みます。反復 diagnostic は目的を
+果たしたため削除し、証拠は同じ run の `aa-parity-linux-repeated` artifact に残っています。
+
 ## CI
 
 | ワークフロー | いつ | 内容 |

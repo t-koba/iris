@@ -1550,10 +1550,6 @@ permissions:
         description: Run report-only Windows A/A, positive-control and 32-round schedule diagnostics
         type: boolean
         default: false
-      parity_aa_repeated_linux:
-        description: Run report-only repeated Linux A/A diagnostics
-        type: boolean
-        default: false
       native_validation:
         description: Run optional native/PDFium diagnostics; production FFmpeg checks also run on manual mizu CI
         type: boolean
