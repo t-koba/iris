@@ -38,6 +38,19 @@ async fn abandoned_list_cursors_are_bounded() {
     assert!(registry.states.len() <= MAX_ACTIVE_LIST_CURSORS);
 }
 
+#[tokio::test]
+async fn list_page_exactly_full_ends_without_a_next_cursor() {
+    let temp_dir = TempDir::new().expect("temp dir");
+    create_flat_files(temp_dir.path(), LOCAL_LIST_PAGE_SIZE).await;
+    let backend_id = BackendId("localfs-page-boundary-test".to_string());
+    let adapter = LocalFsAdapter::new(temp_dir.path().to_path_buf(), backend_id.clone());
+    let root = root_ref(&backend_id);
+
+    let page = adapter.list_names(&root, None).await.expect("only page");
+    assert_eq!(page.entries.len(), LOCAL_LIST_PAGE_SIZE);
+    assert!(page.next_cursor.is_none());
+}
+
 #[test]
 fn failed_local_file_type_lookup_is_inaccessible_and_unknown() {
     let backend_id = BackendId("localfs-unknown-type-test".to_string());

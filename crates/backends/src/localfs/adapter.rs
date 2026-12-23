@@ -31,7 +31,7 @@ use iris_platform_integration::copy::{
     ensure_distinct_files, platform_copy_blocking, stream_file_copy_blocking,
 };
 use iris_platform_integration::path::ensure_within;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -88,10 +88,18 @@ mod range_write;
 
 use range_write::*;
 
+/// One directory entry read in a blocking batch, before it becomes a
+/// `ListedEntry`.
+struct RawListEntry {
+    path: PathBuf,
+    name: String,
+    file_type: std::io::Result<std::fs::FileType>,
+}
+
 struct LocalListCursorState {
-    read_dir: fs::ReadDir,
+    read_dir: Option<std::fs::ReadDir>,
     parent_stable_id: StableId,
-    pending_entry: Option<ListedEntry>,
+    ready: VecDeque<ListedEntry>,
     last_used: Instant,
 }
 
@@ -324,14 +332,15 @@ impl LocalFsAdapter {
         dir: &ObjectRef,
     ) -> Result<LocalListCursorState, BackendError> {
         let dir_path = self.resolve(dir)?;
-        let read_dir = fs::read_dir(&dir_path)
+        let read_dir = tokio::task::spawn_blocking(move || std::fs::read_dir(dir_path))
             .await
+            .map_err(|e| BackendError::Internal(Box::new(e)))?
             .map_err(|e| Self::object_error(dir, "list directory", e))?;
 
         Ok(LocalListCursorState {
-            read_dir,
+            read_dir: Some(read_dir),
             parent_stable_id: dir.key.stable_id.clone(),
-            pending_entry: None,
+            ready: VecDeque::new(),
             last_used: Instant::now(),
         })
     }
@@ -350,57 +359,86 @@ impl LocalFsAdapter {
     ) -> Result<(Vec<ListedEntry>, Option<LocalListCursorState>), BackendError> {
         let mut entries = Vec::with_capacity(LOCAL_LIST_PAGE_SIZE);
 
-        if let Some(entry) = state.pending_entry.take() {
-            entries.push(entry);
-        }
-
         while entries.len() < LOCAL_LIST_PAGE_SIZE {
-            let Some(entry) = self.next_list_entry(&mut state).await? else {
-                return Ok((entries, None));
-            };
-            entries.push(entry);
-        }
-
-        state.pending_entry = self.next_list_entry(&mut state).await?;
-        if state.pending_entry.is_some() {
-            state.last_used = Instant::now();
-            Ok((entries, Some(state)))
-        } else {
-            Ok((entries, None))
-        }
-    }
-
-    async fn next_list_entry(
-        &self,
-        state: &mut LocalListCursorState,
-    ) -> Result<Option<ListedEntry>, BackendError> {
-        loop {
-            let Some(entry) = state
-                .read_dir
-                .next_entry()
-                .await
-                .map_err(|e| BackendError::Internal(Box::new(e)))?
-            else {
-                return Ok(None);
-            };
-
-            if let Some(entry) = self
-                .list_entry_from_dir_entry(entry, &state.parent_stable_id)
-                .await
-            {
-                return Ok(Some(entry));
+            if state.ready.is_empty() {
+                self.fill_list_batch(&mut state, LOCAL_LIST_PAGE_SIZE - entries.len())
+                    .await?;
+                if state.ready.is_empty() {
+                    return Ok((entries, None));
+                }
+            }
+            if let Some(entry) = state.ready.pop_front() {
+                entries.push(entry);
             }
         }
+
+        // One entry is read ahead so a full page knows whether a next page
+        // exists.
+        if state.ready.is_empty() {
+            self.fill_list_batch(&mut state, 1).await?;
+        }
+        if state.ready.is_empty() {
+            Ok((entries, None))
+        } else {
+            state.last_used = Instant::now();
+            Ok((entries, Some(state)))
+        }
     }
 
-    async fn list_entry_from_dir_entry(
+    /// Reads up to `want` directory entries in one blocking task.
+    ///
+    /// Entry types come from the same directory read where the platform
+    /// provides them, so a page costs one blocking round trip instead of two
+    /// per entry.
+    async fn fill_list_batch(
         &self,
-        entry: fs::DirEntry,
+        state: &mut LocalListCursorState,
+        want: usize,
+    ) -> Result<(), BackendError> {
+        let Some(read_dir) = state.read_dir.take() else {
+            return Ok(());
+        };
+        let (read_dir, raw, error) = tokio::task::spawn_blocking(move || {
+            let mut read_dir = read_dir;
+            let mut raw = Vec::with_capacity(want);
+            let mut error = None;
+            for _ in 0..want {
+                match read_dir.next() {
+                    Some(Ok(entry)) => raw.push(RawListEntry {
+                        path: entry.path(),
+                        name: entry.file_name().to_string_lossy().into_owned(),
+                        file_type: entry.file_type(),
+                    }),
+                    Some(Err(e)) => {
+                        error = Some(e);
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            (read_dir, raw, error)
+        })
+        .await
+        .map_err(|e| BackendError::Internal(Box::new(e)))?;
+        state.read_dir = Some(read_dir);
+        if let Some(error) = error {
+            return Err(BackendError::Internal(Box::new(error)));
+        }
+        for entry in raw {
+            if let Some(entry) = self.list_entry_from_raw(entry, &state.parent_stable_id) {
+                state.ready.push_back(entry);
+            }
+        }
+        Ok(())
+    }
+
+    fn list_entry_from_raw(
+        &self,
+        entry: RawListEntry,
         parent_stable_id: &StableId,
     ) -> Option<ListedEntry> {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        let display_path = path
+        let display_path = entry
+            .path
             .strip_prefix(&self.root)
             .ok()?
             .to_string_lossy()
@@ -411,11 +449,11 @@ impl LocalFsAdapter {
         // leaves native identity for `pin_move_source` to capture later.
         Some(local_name_entry(
             &self.backend_id,
-            &path,
+            &entry.path,
             display_path,
             parent_stable_id,
-            name,
-            entry.file_type().await,
+            entry.name,
+            entry.file_type,
         ))
     }
     /// The immutable move pin attached to `object`, provided it belongs to
