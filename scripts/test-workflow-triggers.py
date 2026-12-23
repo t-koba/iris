@@ -673,6 +673,7 @@ def windows_localfs_move_probes_contract():
     names = (
         "Windows LocalFS adapter lifecycle regressions",
         "Windows LocalFS handle probes",
+        "Windows LocalFS Move refusal regression",
         "Windows LocalFS pinned Move lifecycle regression",
         "Windows LocalFS stable-ID rename regression",
     )

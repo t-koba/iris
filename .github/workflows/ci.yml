@@ -634,6 +634,15 @@ jobs:
           test "$status" -eq 0
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' <<< "$output"
 
+      - name: Windows LocalFS Move refusal regression
+        shell: bash
+        run: |
+          status=0
+          output=$(cargo test -p iris-transfer --lib --locked localfs_move_is_refused_before_copy_and_source_removal -- --show-output 2>&1) || status=$?
+          printf '%s\n' "$output"
+          test "$status" -eq 0
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' <<< "$output"
+
       - name: Windows LocalFS pinned Move lifecycle regression
         shell: bash
         run: |
