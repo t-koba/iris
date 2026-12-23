@@ -131,7 +131,12 @@ class BlockDependency(unittest.TestCase):
                 self.assertEqual(block["version"], "0.1.6")
                 self.assertNotIn("source", block, "block must resolve from the local patch")
                 self.assertNotIn("checksum", block)
-                self.assertEqual(block["dependencies"], ["block2 0.6.2"])
+                # The test-only union crate is merged into the facade's lock entry.
+                dependencies = [
+                    dependency for dependency in block["dependencies"]
+                    if dependency != "iris-test-support"
+                ]
+                self.assertEqual(dependencies, ["block2 0.6.2"])
 
                 matches = [
                     package for package in packages
@@ -186,7 +191,12 @@ class FuzzCompatibilityPatches(unittest.TestCase):
         self.assertEqual(block["version"], "0.1.6")
         self.assertNotIn("source", block, "local block facade is not used in the fuzz graph")
         self.assertNotIn("checksum", block)
-        self.assertEqual(block["dependencies"], ["block2 0.6.2"])
+        # The test-only union crate is merged into the facade's lock entry.
+        dependencies = [
+            dependency for dependency in block["dependencies"]
+            if dependency != "iris-test-support"
+        ]
+        self.assertEqual(dependencies, ["block2 0.6.2"])
 
         paste = self.locked(packages, "paste", "1.0.15")
         self.assertNotIn("source", paste, "paste no longer resolves from the local patch")

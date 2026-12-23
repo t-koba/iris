@@ -110,7 +110,12 @@ class BlockFacade(unittest.TestCase):
                     continue
                 self.assertEqual(len(blocks), 1)
                 self.assertNotIn("source", blocks[0])
-                self.assertEqual(blocks[0]["dependencies"], ["block2 0.6.2"])
+                # The test-only union crate is merged into the facade's lock entry.
+                dependencies = [
+                    dependency for dependency in blocks[0]["dependencies"]
+                    if dependency != "iris-test-support"
+                ]
+                self.assertEqual(dependencies, ["block2 0.6.2"])
                 block2 = [
                     package for package in packages
                     if package.get("name") == "block2" and package.get("version") == "0.6.2"
