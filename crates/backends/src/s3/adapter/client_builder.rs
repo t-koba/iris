@@ -1,4 +1,5 @@
 use super::{S3Adapter, S3Config};
+use aws_sdk_s3::config::{RequestChecksumCalculation, ResponseChecksumValidation};
 use aws_sdk_s3::Client as S3Client;
 use aws_smithy_http_client::{tls, Builder as HttpClientBuilder};
 use iris_core_domain::types::error::BackendError;
@@ -34,11 +35,31 @@ pub(super) async fn build_client(config: &S3Config) -> Result<S3Client, BackendE
 
     let sdk_config = sdk_config_loader.load().await;
     let mut s3_config = aws_sdk_s3::config::Builder::from(&sdk_config);
-    // The connection's endpoint is authoritative. Otherwise the AWS SDK may
-    // inherit an environment/profile endpoint that bypasses per-connection
-    // custom-endpoint conditional-write confirmation.
-    s3_config.set_endpoint_url(config.endpoint_url.clone());
+    apply_connection_endpoint(&mut s3_config, config);
     Ok(S3Client::from_conf(s3_config.build()))
+}
+
+/// Shape the per-connection endpoint on the SDK builder.
+///
+/// The connection's endpoint is authoritative: without this the AWS SDK may
+/// inherit an environment/profile endpoint, bypassing per-connection
+/// custom-endpoint conditional-write confirmation.
+///
+/// A custom endpoint targets an S3-compatible service, where two AWS-oriented
+/// SDK defaults break writes that otherwise work: `WhenSupported` request
+/// checksums add an `x-amz-checksum-crc32` header to PutObject/UploadPart
+/// that older or niche implementations reject, and virtual-hosted addressing
+/// turns a hostname endpoint into `bucket.<host>`, which fails DNS/TLS
+/// without wildcard bucket-subdomain records. Custom endpoints therefore use
+/// path-style addressing and checksums only when required; the AWS endpoint
+/// keeps the SDK defaults.
+fn apply_connection_endpoint(builder: &mut aws_sdk_s3::config::Builder, config: &S3Config) {
+    builder.set_endpoint_url(config.endpoint_url.clone());
+    if config.endpoint_url.is_some() {
+        builder.set_force_path_style(Some(true));
+        builder.set_request_checksum_calculation(Some(RequestChecksumCalculation::WhenRequired));
+        builder.set_response_checksum_validation(Some(ResponseChecksumValidation::WhenRequired));
+    }
 }
 
 fn build_tuned_http_client() -> aws_sdk_s3::config::SharedHttpClient {
@@ -69,6 +90,76 @@ impl S3Adapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn connection(endpoint_url: Option<String>) -> S3Config {
+        S3Config {
+            bucket: "archive".into(),
+            prefix: None,
+            endpoint_url,
+            custom_endpoint_conditional_writes_confirmed: false,
+            region: "us-east-1".into(),
+        }
+    }
+
+    fn shaped_config(config: &S3Config) -> aws_sdk_s3::Config {
+        let mut builder = aws_sdk_s3::Config::builder()
+            .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest());
+        apply_connection_endpoint(&mut builder, config);
+        builder.build()
+    }
+
+    #[test]
+    fn custom_endpoint_limits_checksums_to_when_required() {
+        let custom = shaped_config(&connection(Some("https://s3.example.test".into())));
+        assert_eq!(
+            custom.request_checksum_calculation(),
+            Some(&RequestChecksumCalculation::WhenRequired)
+        );
+        assert_eq!(
+            custom.response_checksum_validation(),
+            Some(&ResponseChecksumValidation::WhenRequired)
+        );
+
+        let aws = shaped_config(&connection(None));
+        assert_eq!(aws.request_checksum_calculation(), None);
+        assert_eq!(aws.response_checksum_validation(), None);
+    }
+
+    #[tokio::test]
+    async fn custom_endpoint_addresses_requests_path_style() {
+        use crate::s3::test_support::{mock_http, response};
+
+        let mock = mock_http(vec![response(200, "")]);
+        let mut builder = aws_sdk_s3::Config::builder()
+            .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+            .region(aws_sdk_s3::config::Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                "synthetic-key",
+                "synthetic-secret",
+                None,
+                None,
+                "test",
+            ))
+            .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
+            .http_client(mock.clone());
+        apply_connection_endpoint(
+            &mut builder,
+            &connection(Some("https://s3.example.test".into())),
+        );
+        let client = S3Client::from_conf(builder.build());
+        client
+            .head_object()
+            .bucket("archive")
+            .key("file.bin")
+            .send()
+            .await
+            .unwrap();
+
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, "HEAD");
+        assert_eq!(requests[0].1, "https://s3.example.test/archive/file.bin");
+    }
 
     #[test]
     fn adapter_construction_does_not_initialize_aws_client() {
