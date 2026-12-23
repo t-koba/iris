@@ -1,10 +1,12 @@
 mod batch_rename;
+mod context_menu;
+mod undo;
 use super::file_ops;
 use super::file_ops::*;
 use super::undo_ops::*;
 use super::update;
 use crate::i18n::{capture_locale, tr, tr_with, tr_with_locale, LocaleSnapshot};
-use crate::messages::{Message, PaneMessage, SidebarMessage};
+use crate::messages::Message;
 use crate::runtime::{
     app_runtime, is_google_drive_backend_id, BackendErrorGuidance, CreatedFolder, TransferFailure,
     TransferWriteOutcome, STALE_TRANSFER_DISPATCH,
@@ -56,7 +58,7 @@ fn refresh_created_folder_parent(state: &mut AppState, path: &Path) -> Task<Mess
     Task::batch(tasks)
 }
 
-fn refresh_after_replay(state: &mut AppState, op: &UndoableOp) -> Task<Message> {
+pub(super) fn refresh_after_replay(state: &mut AppState, op: &UndoableOp) -> Task<Message> {
     if let (UndoOpKind::CreateDriveFolder { .. }, [item]) = (&op.kind, op.items.as_slice()) {
         return refresh_created_folder_parent(state, &item.destination_path);
     }
@@ -117,55 +119,12 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                 });
             }
         }
-        Message::Undo => {
-            let Some(op) = state.undo_journal.peek_undo().cloned() else {
-                return Task::none();
-            };
-            if undo_requires_remote_confirmation(&op) {
-                if !state.remote_copy_undo_enabled {
-                    state.add_notification(
-                        NotificationSeverity::Warning,
-                        tr("notification-remote-undo-disabled-title"),
-                        tr("notification-remote-undo-disabled-body"),
-                        vec![NotificationAction::Dismiss],
-                    );
-                    return Task::none();
-                }
-                state.active_dialog = Some(DialogState::RemoteUndoConfirmation {
-                    item_count: op.items.len(),
-                    op,
-                });
-                return Task::none();
-            }
-            let Some(op) = state.undo_journal.pop_undo() else {
-                return Task::none();
-            };
-            return perform_undo(state, op);
-        }
-        Message::ConfirmRemoteUndo => {
-            let expected_op = match &state.active_dialog {
-                Some(DialogState::RemoteUndoConfirmation { op, .. }) => Some(op.clone()),
-                _ => None,
-            };
-            state.active_dialog = None;
-            let Some(expected_op) = expected_op else {
-                return Task::none();
-            };
-            let Some(op) = state.undo_journal.pop_undo() else {
-                return Task::none();
-            };
-            if op != expected_op {
-                state.undo_journal.push_undo_from_redo(op);
-                return Task::none();
-            }
-            return perform_undo(state, expected_op);
-        }
-        Message::Redo => {
-            let Some(op) = state.undo_journal.pop_redo() else {
-                return Task::none();
-            };
-            return perform_redo(state, op);
-        }
+        m @ (Message::Undo
+        | Message::ConfirmRemoteUndo
+        | Message::Redo
+        | Message::RecordUndoOp { .. }
+        | Message::UndoCompleted { .. }
+        | Message::RedoCompleted { .. }) => return undo::handle(state, m),
         Message::OpenSelected => {
             let pi = state.active_pane;
             let refs = state.pane(pi).selected_object_refs();
@@ -367,87 +326,6 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             }
             return update(state, Message::Refresh);
         }
-        Message::RecordUndoOp { kind, items } => {
-            record_undo_op(state, kind, items);
-        }
-        Message::UndoCompleted {
-            op,
-            redo_op,
-            failure_title,
-            result,
-        } => {
-            let refresh = refresh_after_replay(state, &op);
-            match result {
-                Ok(()) => {
-                    if let Some(redo_op) = redo_op {
-                        state.undo_journal.push_redo(redo_op);
-                    }
-                    state.add_notification(
-                        NotificationSeverity::Info,
-                        tr("notification-undo-completed-title"),
-                        undo_success_message(&op),
-                        vec![NotificationAction::Dismiss],
-                    );
-                }
-                Err(error) => {
-                    // A partial Rename replay reports the moved items in the
-                    // opposite slot and keeps failed/unattempted items in `op`.
-                    if op.kind == UndoOpKind::Rename {
-                        if let Some(moved) = redo_op.filter(|moved| !moved.items.is_empty()) {
-                            state.undo_journal.push_redo(moved);
-                        }
-                    }
-                    // The failed undo did not happen; keep it available for a retry.
-                    state.undo_journal.push_undo_from_redo(op);
-                    state.add_notification(
-                        NotificationSeverity::Warning,
-                        failure_title,
-                        error,
-                        vec![NotificationAction::Dismiss],
-                    );
-                }
-            }
-            return refresh;
-        }
-        Message::RedoCompleted {
-            op,
-            undo_op,
-            failure_title,
-            result,
-        } => {
-            let refresh = refresh_after_replay(state, undo_op.as_ref().unwrap_or(&op));
-            match result {
-                Ok(()) => {
-                    if let Some(undo_op) = undo_op {
-                        state.undo_journal.push_undo_from_redo(undo_op);
-                    }
-                    state.add_notification(
-                        NotificationSeverity::Info,
-                        tr("notification-redo-completed-title"),
-                        redo_success_message(&op),
-                        vec![NotificationAction::Dismiss],
-                    );
-                }
-                Err(error) => {
-                    // A partial Rename replay reports the moved items in the
-                    // opposite slot and keeps failed/unattempted items in `op`.
-                    if op.kind == UndoOpKind::Rename {
-                        if let Some(moved) = undo_op.filter(|moved| !moved.items.is_empty()) {
-                            state.undo_journal.push_undo_from_redo(moved);
-                        }
-                    }
-                    // The failed redo did not happen; keep it available for a retry.
-                    state.undo_journal.push_redo(op);
-                    state.add_notification(
-                        NotificationSeverity::Warning,
-                        failure_title,
-                        error,
-                        vec![NotificationAction::Dismiss],
-                    );
-                }
-            }
-            return refresh;
-        }
         m @ Message::RsyncBatchCompleted(..) => {
             return handle_rsync_batch_completed(state, m);
         }
@@ -472,105 +350,17 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                 }
             }
         }
-        Message::OpenItemContextMenu { pane: pi, index } => {
-            if let Some(entry) = state.pane(pi).entry(index) {
-                let target_name = entry.name.clone();
-                let position = state.mouse_position.unwrap_or(iced::Point::ORIGIN);
-                state.active_pane = pi;
-                state.pane_mut(pi).select_single(index);
-                state.active_dialog = None;
-                state.context_menu = Some(ContextMenuState {
-                    kind: ContextMenuKind::Item { pane: pi, index },
-                    target_name,
-                    position,
-                });
-            }
-        }
-        Message::OpenSidebarContextMenu { group, item } => {
-            if let Some(sidebar_group) = state.sidebar_groups.get(group) {
-                if let Some(sidebar_item) = sidebar_group.items.get(item) {
-                    let position = state.mouse_position.unwrap_or(iced::Point::ORIGIN);
-                    state.active_dialog = None;
-                    state.context_menu = Some(ContextMenuState {
-                        kind: ContextMenuKind::SidebarItem {
-                            group,
-                            item,
-                            removable: !sidebar_group.is_system(),
-                        },
-                        target_name: sidebar_item.name.clone(),
-                        position,
-                    });
-                }
-            }
-        }
-        Message::OpenTabContextMenu { pane, tab } => {
-            if state.pane_checked(pane).is_some() && tab < state.pane_tabs(pane).tabs().len() {
-                let tab_count = state.pane_tabs(pane).tabs().len();
-                let target_name = tab_context_target_name(state, pane, tab);
-                let position = state.mouse_position.unwrap_or(iced::Point::ORIGIN);
-                state.active_dialog = None;
-                state.context_menu = Some(ContextMenuState {
-                    kind: ContextMenuKind::Tab {
-                        pane,
-                        tab,
-                        can_close: tab_count > 1,
-                        can_move_left: tab > 0,
-                        can_move_right: tab + 1 < tab_count,
-                    },
-                    target_name,
-                    position,
-                });
-            }
-        }
-        Message::CloseContextMenu => {
-            state.context_menu = None;
-        }
-        Message::ItemActionOpen => {
-            state.context_menu = None;
-            return update(state, Message::OpenSelected);
-        }
-        Message::ItemActionCopy => {
-            state.context_menu = None;
-            return update(state, Message::CopySelected);
-        }
-        Message::ItemActionCut => {
-            state.context_menu = None;
-            return update(state, Message::CutSelected);
-        }
-        Message::ItemActionRename => {
-            let target_index = match &state.context_menu {
-                Some(ContextMenuState {
-                    kind: ContextMenuKind::Item { index, .. },
-                    ..
-                }) => Some(*index),
-                _ => state.active_pane().selected_indices.iter().copied().next(),
-            };
-            state.context_menu = None;
-            if let Some(index) = target_index {
-                return update(state, Message::Rename(index));
-            }
-        }
-        Message::ItemActionDelete => {
-            state.context_menu = None;
-            return update(state, Message::DeleteSelected);
-        }
-        Message::SidebarContextOpen => {
-            let target = sidebar_context_target_path(state);
-            state.context_menu = None;
-            if let Some(path) = target {
-                return update(
-                    state,
-                    Message::Pane(state.active_pane, PaneMessage::NavigateToPath(path)),
-                );
-            }
-        }
-        Message::SidebarContextOpenInNewWindow => {
-            let target = sidebar_context_target_path(state);
-            state.context_menu = None;
-            if let Some(path) = target {
-                return update(state, SidebarMessage::OpenInNewWindow(path).into());
-            }
-        }
+        m @ (Message::OpenItemContextMenu { .. }
+        | Message::OpenSidebarContextMenu { .. }
+        | Message::OpenTabContextMenu { .. }
+        | Message::CloseContextMenu
+        | Message::ItemActionOpen
+        | Message::ItemActionCopy
+        | Message::ItemActionCut
+        | Message::ItemActionRename
+        | Message::ItemActionDelete
+        | Message::SidebarContextOpen
+        | Message::SidebarContextOpenInNewWindow) => return context_menu::handle(state, m),
         #[cfg(windows)]
         Message::RetainedMoveReady(job_id, item, result, supersedes) => {
             return handle_retained_move_ready(state, job_id, item, result, supersedes);
@@ -1087,7 +877,7 @@ fn handle_retained_move_confirm(
     )
 }
 
-fn sidebar_context_target_path(state: &AppState) -> Option<String> {
+pub(super) fn sidebar_context_target_path(state: &AppState) -> Option<String> {
     match state.context_menu.as_ref() {
         Some(ContextMenuState {
             kind: ContextMenuKind::SidebarItem { group, item, .. },
@@ -1101,7 +891,7 @@ fn sidebar_context_target_path(state: &AppState) -> Option<String> {
     }
 }
 
-fn tab_context_target_name(state: &AppState, pane: usize, tab: usize) -> String {
+pub(super) fn tab_context_target_name(state: &AppState, pane: usize, tab: usize) -> String {
     let Some(path) = state
         .pane_tabs(pane)
         .tabs()
