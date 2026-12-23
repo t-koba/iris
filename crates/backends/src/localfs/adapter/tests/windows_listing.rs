@@ -54,6 +54,26 @@ fn bulk_listing_matches_std_read_dir() {
     std::fs::create_dir(root.path().join("subdir")).expect("subdir");
     std::fs::write(root.path().join("subdir").join("nested.txt"), b"x").expect("nested");
     std::fs::create_dir(root.path().join("empty")).expect("empty dir");
+    // A junction needs no privilege and exercises the reparse-tag path:
+    // std reports it as a symlinked directory, and so must the bulk reader.
+    let junction = root.path().join("dir-link");
+    let target = root.path().join("subdir");
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&junction)
+        .arg(&target)
+        .status()
+        .expect("mklink");
+    assert!(status.success(), "create junction");
+    let junction_facts = std_entries(root.path())
+        .into_iter()
+        .find(|(name, _, _)| name == "dir-link")
+        .expect("junction listed by std");
+    assert_eq!(
+        (junction_facts.1, junction_facts.2),
+        (true, true),
+        "std reports the junction as a symlinked directory"
+    );
     // A name that is not valid Unicode keeps its exact UTF-16 units.
     let native = OsString::from_wide(&[
         0x6e, 0x61, 0x74, 0x69, 0x76, 0x65, 0xd800, 0x2e, 0x74, 0x78, 0x74,

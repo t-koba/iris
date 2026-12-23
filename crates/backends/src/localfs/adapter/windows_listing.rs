@@ -6,6 +6,12 @@
 //! costs a few calls instead of one per entry. Records carry metadata only:
 //! nothing here opens a listed file, so cloud placeholders are never
 //! hydrated.
+//!
+//! The query class is `FileIdExtdDirectoryInformation`: it is the directory
+//! record that carries the reparse-point tag `std::fs::DirEntry` reports
+//! link-ness from (`FileFullDirectoryInformation` has no tag field at all).
+//! A filesystem that does not answer the class falls back to
+//! `std::fs::read_dir`, which reports the same entry facts.
 
 /// The stable Win32 ABI values, repeated so the buffer parser is testable
 /// without a Windows target.
@@ -14,12 +20,12 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xa000_0003;
 const IO_REPARSE_TAG_SYMLINK: u32 = 0xa000_000c;
 
-/// Offsets inside one `FILE_FULL_DIR_INFORMATION` record.
+/// Offsets inside one `FILE_ID_EXTD_DIR_INFORMATION` record.
 const NEXT_ENTRY_OFFSET: usize = 0;
 const FILE_ATTRIBUTES_OFFSET: usize = 56;
 const FILE_NAME_LENGTH_OFFSET: usize = 60;
-const EA_SIZE_OFFSET: usize = 64;
-const FILE_NAME_OFFSET: usize = 68;
+const REPARSE_TAG_OFFSET: usize = 68;
+const FILE_NAME_OFFSET: usize = 88;
 
 /// One directory record read from a buffer.
 struct Record {
@@ -63,7 +69,7 @@ fn parse_records(buffer: &[u8], written: usize) -> Vec<Record> {
             read_u32(record, NEXT_ENTRY_OFFSET),
             read_u32(record, FILE_ATTRIBUTES_OFFSET),
             read_u32(record, FILE_NAME_LENGTH_OFFSET),
-            read_u32(record, EA_SIZE_OFFSET),
+            read_u32(record, REPARSE_TAG_OFFSET),
         ) else {
             break;
         };
@@ -103,11 +109,11 @@ use std::{
 };
 #[cfg(windows)]
 use windows_sys::{
-    Wdk::Storage::FileSystem::{FileFullDirectoryInformation, NtQueryDirectoryFile},
+    Wdk::Storage::FileSystem::{FileIdExtdDirectoryInformation, NtQueryDirectoryFile},
     Win32::{
         Foundation::{
             RtlNtStatusToDosError, ERROR_FILE_NOT_FOUND, STATUS_BUFFER_OVERFLOW,
-            STATUS_NO_MORE_FILES, STATUS_SUCCESS,
+            STATUS_INVALID_INFO_CLASS, STATUS_NOT_SUPPORTED, STATUS_NO_MORE_FILES, STATUS_SUCCESS,
         },
         Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS,
         System::IO::IO_STATUS_BLOCK,
@@ -131,6 +137,9 @@ pub(super) struct BulkDir {
     pending: VecDeque<RawListEntry>,
     done: bool,
     restart: bool,
+    /// Set when the filesystem rejects the bulk query class; enumeration
+    /// then continues through `std::fs::read_dir` for this directory.
+    std_fallback: Option<std::fs::ReadDir>,
 }
 
 #[cfg(windows)]
@@ -147,6 +156,7 @@ impl BulkDir {
             pending: VecDeque::new(),
             done: false,
             restart: true,
+            std_fallback: None,
         })
     }
 
@@ -169,6 +179,9 @@ impl BulkDir {
     }
 
     fn fill(&mut self) -> std::io::Result<()> {
+        if self.std_fallback.is_some() {
+            return self.fill_std();
+        }
         let mut io_status = unsafe { std::mem::zeroed::<IO_STATUS_BLOCK>() };
         let status = unsafe {
             NtQueryDirectoryFile(
@@ -179,13 +192,20 @@ impl BulkDir {
                 &mut io_status,
                 self.buffer.as_mut_ptr().cast(),
                 (self.buffer.len() * std::mem::size_of::<u64>()) as u32,
-                FileFullDirectoryInformation,
+                FileIdExtdDirectoryInformation,
                 false,
                 std::ptr::null(),
                 self.restart,
             )
         };
         self.restart = false;
+        if status == STATUS_INVALID_INFO_CLASS || status == STATUS_NOT_SUPPORTED {
+            // This filesystem does not answer the FileIdExtd query class.
+            // std's per-entry enumeration reports the same entry facts, so
+            // it is the fallback rather than an error or a wrong record.
+            self.std_fallback = Some(std::fs::read_dir(&self.dir)?);
+            return self.fill_std();
+        }
         if status == STATUS_NO_MORE_FILES {
             self.done = true;
             return Ok(());
@@ -225,13 +245,41 @@ impl BulkDir {
         }
         Ok(())
     }
+
+    /// Drains one bounded batch from the std fallback iterator.
+    fn fill_std(&mut self) -> std::io::Result<()> {
+        let Some(read_dir) = self.std_fallback.as_mut() else {
+            return Ok(());
+        };
+        loop {
+            match read_dir.next() {
+                Some(Ok(entry)) => {
+                    let name = entry.file_name();
+                    self.pending.push_back(RawListEntry {
+                        path: entry.path(),
+                        name: name.to_string_lossy().into_owned(),
+                        entry_type: entry.file_type().into(),
+                    });
+                    if self.pending.len() >= 256 {
+                        break;
+                    }
+                }
+                Some(Err(error)) => return Err(error),
+                None => {
+                    self.done = true;
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// One `FILE_FULL_DIR_INFORMATION` image with `name` as its file name.
+    /// One `FILE_ID_EXTD_DIR_INFORMATION` image with `name` as its file name.
     fn record(name: &[u16], attributes: u32, reparse_tag: u32) -> Vec<u8> {
         let mut record = vec![0u8; FILE_NAME_OFFSET + name.len() * 2];
         for (index, unit) in name.iter().enumerate() {
@@ -241,7 +289,7 @@ mod tests {
         record[FILE_ATTRIBUTES_OFFSET..][..4].copy_from_slice(&attributes.to_ne_bytes());
         record[FILE_NAME_LENGTH_OFFSET..][..4]
             .copy_from_slice(&((name.len() * 2) as u32).to_ne_bytes());
-        record[EA_SIZE_OFFSET..][..4].copy_from_slice(&reparse_tag.to_ne_bytes());
+        record[REPARSE_TAG_OFFSET..][..4].copy_from_slice(&reparse_tag.to_ne_bytes());
         record
     }
 
@@ -350,11 +398,11 @@ mod tests {
     #[test]
     fn record_offsets_match_the_windows_abi() {
         use std::mem::offset_of;
-        use windows_sys::Wdk::Storage::FileSystem::FILE_FULL_DIR_INFORMATION as Info;
+        use windows_sys::Wdk::Storage::FileSystem::FILE_ID_EXTD_DIR_INFORMATION as Info;
         assert_eq!(NEXT_ENTRY_OFFSET, offset_of!(Info, NextEntryOffset));
         assert_eq!(FILE_ATTRIBUTES_OFFSET, offset_of!(Info, FileAttributes));
         assert_eq!(FILE_NAME_LENGTH_OFFSET, offset_of!(Info, FileNameLength));
-        assert_eq!(EA_SIZE_OFFSET, offset_of!(Info, EaSize));
+        assert_eq!(REPARSE_TAG_OFFSET, offset_of!(Info, ReparsePointTag));
         assert_eq!(FILE_NAME_OFFSET, offset_of!(Info, FileName));
     }
 }
