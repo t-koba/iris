@@ -72,6 +72,8 @@ FFmpeg の security ページは CVE の修正を主に major release ごとに�
 
 `test-support` はすべてのメンバーの dev-dependency で、出荷するバイナリには入りません。cargo は同じクレートでも、コマンドが選んだパッケージによって有効な feature 集合が変われば別々にビルドするため、`cargo test -p A` と `cargo test -p B` の間で共有依存を作り直さずに済むよう、各メンバーが使う feature の和をここで一度に指定します。共有依存を足すときは、ここにも同じクレートと feature を足してください。抜けていても失敗はせず、共有が行われないだけです。一覧は各メンバーの解決結果（`cargo tree -p <member> -e features`）から作り直せます。
 
+このクレートはコードを持たないため、依存は使われていないものとして `cargo machete` に報告されます。`crates/test-support/Cargo.toml` の `[package.metadata.cargo-machete]` の `ignored` に列挙してあるので、依存を足すときは `[dependencies]` と `ignored` の両方に足してください。
+
 ### SFTP / SMB の結合テスト
 
 Docker で SFTP サーバーと Samba を立ち上げ、実際に転送します（数分かかります）。
