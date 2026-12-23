@@ -131,6 +131,9 @@ fn has_ftyp_brand(data: &[u8], expected: &[[u8; 4]]) -> bool {
 #[cold]
 #[inline(never)]
 fn decode_avif(data: &[u8]) -> Option<DynamicImage> {
+    // The bounded native parser accepts one still av01 item. AVIS movie
+    // containers are refused here; `image_generic` then falls back to ffmpeg
+    // (via the still-detected `avif` extension) or the OS API for them.
     avif_rust::parse_native_info(data, &avif_limits(data.len())).ok()?;
     let decoded = avif_rust::image_from_bytes(data).ok()?;
     let width = u32::try_from(decoded.width).ok()?;
