@@ -131,6 +131,7 @@ fn has_ftyp_brand(data: &[u8], expected: &[[u8; 4]]) -> bool {
 #[cold]
 #[inline(never)]
 fn decode_avif(data: &[u8]) -> Option<DynamicImage> {
+    avif_rust::parse_native_info(data, &avif_limits(data.len())).ok()?;
     let decoded = avif_rust::image_from_bytes(data).ok()?;
     let width = u32::try_from(decoded.width).ok()?;
     let height = u32::try_from(decoded.height).ok()?;
@@ -170,11 +171,11 @@ fn decode_heic(data: &[u8]) -> Option<DynamicImage> {
     Some(DynamicImage::ImageRgba8(rgba))
 }
 
-// jxrlib computes intermediate buffers with 32-bit arithmetic and truncates
-// dimensions to 16 bits. Both JPEG XR and JPEG XL share these preview caps:
-// check declared dimensions before either decode path allocates for them.
-const JXR_MAX_DIMENSION: u32 = 65_535;
-const JXR_MAX_PIXELS: u64 = 128_000_000;
+// Preview policy ceilings shared by the modern-format decoders: check the
+// declared dimensions before a decode path allocates for them. The dimension
+// cap is also jxrlib's intrinsic 16-bit truncation limit.
+const PREVIEW_MAX_DIMENSION: u32 = 65_535;
+const PREVIEW_MAX_PIXELS: u64 = 128_000_000;
 
 // 1 GiB bounds the JXL output buffer regardless of the pixel format declared
 // by the header. jxl-oxide scratch is limited separately below; neither limit
@@ -208,11 +209,32 @@ fn jxl_preallocation_allowed(
 fn preview_dimensions_supported(width: u32, height: u32) -> bool {
     width != 0
         && height != 0
-        && width <= JXR_MAX_DIMENSION
-        && height <= JXR_MAX_DIMENSION
+        && width <= PREVIEW_MAX_DIMENSION
+        && height <= PREVIEW_MAX_DIMENSION
         && u64::from(width)
             .checked_mul(u64::from(height))
-            .is_some_and(|pixels| pixels <= JXR_MAX_PIXELS)
+            .is_some_and(|pixels| pixels <= PREVIEW_MAX_PIXELS)
+}
+
+/// AVIF preview ceilings: the shared geometry caps plus HEIF-sized metadata
+/// budgets, because the container parser reads untrusted box sizes. The bounded
+/// parse checks the `ispe` declaration, so oversized images are rejected before
+/// the decoder allocates pixel buffers.
+fn avif_limits(input_bytes: usize) -> avif_rust::NativeDecodeLimits {
+    avif_rust::NativeDecodeLimits::new(
+        input_bytes,
+        PREVIEW_MAX_DIMENSION as usize,
+        PREVIEW_MAX_DIMENSION as usize,
+        PREVIEW_MAX_PIXELS as usize,
+        (PREVIEW_MAX_PIXELS as usize).saturating_mul(16),
+        256 * 1024 * 1024,
+        32 * 1024 * 1024,
+        4096,
+        4096,
+        1024,
+        8,
+        1024,
+    )
 }
 
 #[cold]
@@ -229,9 +251,9 @@ fn decode_jpeg_xr(data: &[u8]) -> Option<DynamicImage> {
         return None;
     }
     let limits = jpegxr::DecodeLimits {
-        max_width: JXR_MAX_DIMENSION,
-        max_height: JXR_MAX_DIMENSION,
-        max_pixels: JXR_MAX_PIXELS,
+        max_width: PREVIEW_MAX_DIMENSION,
+        max_height: PREVIEW_MAX_DIMENSION,
+        max_pixels: PREVIEW_MAX_PIXELS,
         ..jpegxr::DecodeLimits::default()
     };
     let decoded = preview.decode(limits).ok()?;

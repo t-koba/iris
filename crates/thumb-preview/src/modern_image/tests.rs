@@ -584,12 +584,12 @@ fn jxr_sample_fixture_decodes_to_pinned_thumbnails() {
 #[test]
 fn preview_dimension_cap_rejects_oversized_declarations() {
     assert!(preview_dimensions_supported(1, 1));
-    assert!(preview_dimensions_supported(JXR_MAX_DIMENSION, 1));
+    assert!(preview_dimensions_supported(PREVIEW_MAX_DIMENSION, 1));
     assert!(preview_dimensions_supported(12_000, 10_000)); // exactly 120M pixels
     assert!(!preview_dimensions_supported(0, 1));
     assert!(!preview_dimensions_supported(1, 0));
-    assert!(!preview_dimensions_supported(JXR_MAX_DIMENSION + 1, 1));
-    assert!(!preview_dimensions_supported(1, JXR_MAX_DIMENSION + 1));
+    assert!(!preview_dimensions_supported(PREVIEW_MAX_DIMENSION + 1, 1));
+    assert!(!preview_dimensions_supported(1, PREVIEW_MAX_DIMENSION + 1));
     assert!(!preview_dimensions_supported(u32::MAX, u32::MAX));
     assert!(!preview_dimensions_supported(12_000, 11_000)); // 132M pixels
 }
@@ -644,7 +644,7 @@ fn jxl_alloc_cap_is_finite_and_nonzero() {
     const {
         assert!(JXL_MAX_ALLOC_BYTES > 0);
         assert!(JXL_MAX_ALLOC_BYTES < u64::MAX);
-        assert!(JXL_MAX_ALLOC_BYTES >= JXR_MAX_PIXELS * 4);
+        assert!(JXL_MAX_ALLOC_BYTES >= PREVIEW_MAX_PIXELS * 4);
     }
     let usable_alloc = usize::try_from(JXL_MAX_ALLOC_BYTES).unwrap();
     assert!(usable_alloc > 0 && usable_alloc < usize::MAX);
@@ -812,4 +812,35 @@ fn bounded_jpeg2000_parity_matrix_pins_decoder_outputs() {
         // Lossless 5-3: production output must equal the source pixels.
         assert_eq!(decoded.as_bytes(), original.as_bytes(), "{name} pixels");
     }
+}
+
+/// Rewrites the first `ispe` box's width and height, keeping the rest intact.
+fn with_ispe_dimensions(bytes: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let mut patched = bytes.to_vec();
+    let position = patched
+        .windows(4)
+        .position(|window| window == b"ispe")
+        .expect("encoded avif has an ispe box");
+    patched[position + 8..position + 12].copy_from_slice(&width.to_be_bytes());
+    patched[position + 12..position + 16].copy_from_slice(&height.to_be_bytes());
+    patched
+}
+
+#[test]
+fn avif_declared_geometry_is_bounded_before_decode() {
+    let image = image::DynamicImage::new_rgb8(18, 12);
+    let mut bytes = Vec::new();
+    image
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Avif,
+        )
+        .expect("encode avif");
+    assert!(avif_rust::parse_native_info(&bytes, &avif_limits(bytes.len())).is_ok());
+
+    // One past the shared dimension cap: still a legal AV1 dimension, so only
+    // the bounded parse rejects it before the decoder can allocate for it.
+    let patched = with_ispe_dimensions(&bytes, PREVIEW_MAX_DIMENSION + 1, 12);
+    assert!(avif_rust::parse_native_info(&patched, &avif_limits(patched.len())).is_err());
+    assert!(decode_bytes(&patched).is_none());
 }
