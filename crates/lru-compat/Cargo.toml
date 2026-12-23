@@ -7,6 +7,3 @@ publish = false
 
 [dependencies]
 lru_fixed = { package = "lru", version = "=0.18.5", default-features = false }
-
-[dev-dependencies]
-iris-test-support.workspace = true

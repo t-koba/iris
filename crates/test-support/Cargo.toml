@@ -8,8 +8,9 @@ publish = false
 # Cargo compiles a dependency once per distinct feature set, and the set comes
 # from the packages named in the command: `cargo test -p a` and `cargo test -p b`
 # enable slightly different features in the same shared dependency, so every
-# crate above it is compiled again. Every workspace member uses this crate as a
-# dev-dependency, which gives all test builds one shared union instead. Product
+# crate above it is compiled again. Every workspace member that builds tests
+# uses this crate as a dev-dependency, which gives all test builds one shared
+# union instead. Product
 # builds are unaffected: dev-dependencies are not part of them.
 [dependencies]
 aead = { version = "0.6", features = ["alloc", "getrandom", "rand_core"] }

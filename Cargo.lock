@@ -4421,7 +4421,6 @@ dependencies = [
 name = "lru"
 version = "0.16.4"
 dependencies = [
- "iris-test-support",
  "lru 0.18.5",
 ]
 
