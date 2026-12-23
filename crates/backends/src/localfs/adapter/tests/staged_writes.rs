@@ -109,7 +109,22 @@ async fn persistent_range_installed_recovery_is_read_only_and_rechecks_identity(
     std::fs::write(root.path().join("final"), b"data").unwrap();
     assert!(session.complete().await.is_err());
     assert_eq!(std::fs::read(root.path().join("final")).unwrap(), b"data");
-    remove(&dir, "binding", 4).unwrap();
+    // The completed session's lock release may reach another opener a moment
+    // late, as above: retry within the same bound and fail if it never arrives.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match remove(&dir, "binding", 4) {
+            Ok(()) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the owner lock was never released"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Err(error) => panic!("remove failed: {error}"),
+        }
+    }
 }
 
 #[tokio::test]
