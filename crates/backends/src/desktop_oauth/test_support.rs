@@ -6,13 +6,18 @@ use tokio::{
     time::timeout,
 };
 
+/// Runs a client operation and its loopback server together under one deadline,
+/// naming the side that is still pending when it expires.
 pub(crate) async fn bounded<A, B>(
-    a: impl Future<Output = A>,
-    b: impl Future<Output = B>,
+    client: impl Future<Output = A>,
+    server: impl Future<Output = B>,
 ) -> (A, B) {
-    timeout(Duration::from_secs(15), async { tokio::join!(a, b) })
-        .await
-        .expect("loopback fixture exceeded its deadline")
+    let deadline = Duration::from_secs(15);
+    let (client, server) = tokio::join!(timeout(deadline, client), timeout(deadline, server));
+    (
+        client.expect("loopback fixture: the client side exceeded its deadline"),
+        server.expect("loopback fixture: the server side exceeded its deadline"),
+    )
 }
 
 pub(crate) async fn token_request(
