@@ -197,8 +197,8 @@ class JxrVendorRetirement(unittest.TestCase):
         self.assertEqual(hashlib.sha256(fixture.read_bytes()).hexdigest(), fixture_sha256)
         modern = read_tree("crates/thumb-preview/src/modern_image")
         for marker in (
-            "preview_dimensions_supported", "JXR_MAX_DIMENSION: u32 = 65_535",
-            "JXR_MAX_PIXELS: u64 = 128_000_000", "jpegxr::DecodeLimits",
+            "preview_dimensions_supported", "PREVIEW_MAX_DIMENSION: u32 = 65_535",
+            "PREVIEW_MAX_PIXELS: u64 = 128_000_000", "jpegxr::DecodeLimits",
             "jpegxr::Preview::parse", "decoder_counts()",
             "fn jpeg_xr_decoder_releases_after_failed_initialization",
             "fn jxr_sample_fixture_decodes_to_pinned_thumbnails",
