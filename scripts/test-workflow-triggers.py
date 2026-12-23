@@ -355,6 +355,7 @@ smoke_step = "Generate built-in codec clip and smoke AppDir"
 macos_product_step = workflow_step(macos, "Audit pinned production package")
 macos_baseline_step = workflow_step(macos, "Audit report-only Homebrew baseline")
 ci_triggers = ci.split("on:\n", 1)[1].split("\nconcurrency:", 1)[0]
+ci_concurrency = ci.split("\nconcurrency:\n", 1)[1].split("\nenv:\n", 1)[0]
 pdfium_candidate_step = ci_step_block(
     "Verify date-later PDFium candidate under the production gate", "test"
 )
@@ -1528,6 +1529,10 @@ permissions:
         fuzz_long_uses_asan_compatible_target(),
     "CI manual, pull-request, and scheduled triggers": all(
         trigger in ci for trigger in ("  workflow_dispatch:\n", "  pull_request:\n", "  schedule:\n")
+    ),
+    "CI lets a run finish and replaces only the waiting request": (
+        "  group: ${{ github.workflow }}-${{ github.ref }}\n" in ci_concurrency
+        and "  cancel-in-progress: false\n" in ci_concurrency
     ),
     "PDFium 8193 runtime compatibility requires explicit dispatch and retains no artifacts":
         pdfium_8193_compatibility_contract(),
