@@ -33,8 +33,10 @@ on:
     - cron: "17 3 * * 1"
 
 concurrency:
+  # One run per workflow and ref proceeds: a new request waits for it instead of
+  # discarding it, and a still newer request replaces only the waiting one.
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
