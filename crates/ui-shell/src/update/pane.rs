@@ -5,9 +5,7 @@ use crate::state::{
 };
 use crate::update::file_ops::open_object_task;
 use crate::update::helpers::*;
-use crate::update::metadata_hydration::{
-    apply_metadata_hydration, schedule_visible_metadata_hydration,
-};
+use crate::update::metadata_hydration::schedule_visible_metadata_hydration;
 use crate::update::preview::refresh_preview_for_selection;
 use crate::update::recursive_filter::{recursive_filter_task, RecursiveFilterRequest};
 use crate::update::thumbnail::*;
@@ -31,6 +29,8 @@ const DOUBLE_CLICK_THRESHOLD_MS: u64 = 400;
 const PATH_SUGGESTION_LIMIT: usize = 8;
 pub(super) const MAP_TILE_RETRY_BACKOFF: Duration = Duration::from_secs(15);
 
+mod directory;
+mod filter;
 mod helpers;
 mod path_suggestions;
 
@@ -190,103 +190,12 @@ pub fn handle_pane_message(
             }
         }
 
-        PaneMessage::DirectoryHeadLoaded {
-            target,
-            request,
-            entries,
-        } => {
-            if state.pane(pane_idx).directory_target() != target
-                || !state
-                    .pane(pane_idx)
-                    .directory_load_request
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, &request))
-            {
-                return Task::none();
-            }
-            return apply_directory_entries(state, pane_idx, target, entries, true);
-        }
-
-        PaneMessage::DirectoryLoaded {
-            target,
-            request,
-            entries,
-        } => {
-            if state.pane(pane_idx).directory_target() != target
-                || !state
-                    .pane(pane_idx)
-                    .directory_load_request
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, &request))
-            {
-                return Task::none();
-            }
-            let task = apply_directory_entries(state, pane_idx, target, entries, false);
-            state.pane_mut(pane_idx).directory_load_request = None;
-            return task;
-        }
-
-        PaneMessage::DirectoryBatchLoaded {
-            target,
-            request,
-            entries,
-            done,
-        } => {
-            if state.pane(pane_idx).directory_target() != target
-                || !state
-                    .pane(pane_idx)
-                    .directory_load_request
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, &request))
-            {
-                return Task::none();
-            }
-            let task = apply_directory_entry_batch(state, pane_idx, target, entries, done);
-            if done {
-                state.pane_mut(pane_idx).directory_load_request = None;
-            }
-            return task;
-        }
-
-        PaneMessage::MetadataHydrated(updates) => {
-            return apply_metadata_hydration(state, pane_idx, updates);
-        }
-
-        PaneMessage::DirectoryLoadFailed {
-            target,
-            request,
-            error,
-            preserve_entries,
-        } => {
-            if state.pane(pane_idx).directory_target() != target
-                || !state
-                    .pane(pane_idx)
-                    .directory_load_request
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, &request))
-            {
-                return Task::none();
-            }
-            let pane = state.pane_mut(pane_idx);
-            let has_partial_remote_results = preserve_entries
-                && matches!(&target, DirectoryTarget::Object(_))
-                && matches!(&pane.load_state, PaneLoadState::LoadingMore)
-                && !pane.entries.is_empty();
-            if !preserve_entries {
-                pane.clear_entries();
-                pane.metadata_hydration_inflight.clear();
-                pane.selected_indices.clear();
-                pane.focused_index = None;
-            }
-            pane.directory_load_request = None;
-            pane.load_state = if has_partial_remote_results {
-                PaneLoadState::PartialFailure { message: error }
-            } else {
-                PaneLoadState::Failed { message: error }
-            };
-            if pane_idx == state.active_pane {
-                return refresh_preview_and_reveal(state, pane_idx);
-            }
+        m @ (PaneMessage::DirectoryHeadLoaded { .. }
+        | PaneMessage::DirectoryLoaded { .. }
+        | PaneMessage::DirectoryBatchLoaded { .. }
+        | PaneMessage::MetadataHydrated(..)
+        | PaneMessage::DirectoryLoadFailed { .. }) => {
+            return directory::handle(state, pane_idx, m);
         }
 
         m @ PaneMessage::SelectItem(..) => {
@@ -451,268 +360,34 @@ pub fn handle_pane_message(
             return navigate_pane_to_path(state, pane_idx, path);
         }
 
-        PaneMessage::AppendFilterToken(token) => {
-            let query = {
-                let current = state.pane(pane_idx).filter_query.trim();
-                if current.is_empty() {
-                    token
-                } else {
-                    format!("{current} {token}")
-                }
-            };
-            return handle_pane_message(state, pane_idx, PaneMessage::SetFilter(query));
-        }
-
-        PaneMessage::ToggleDateRangePicker => {
-            let pane = state.pane_mut(pane_idx);
-            pane.filter_date_picker_open = !pane.filter_date_picker_open;
-            if pane.filter_date_picker_open {
-                sync_date_picker_inputs_from_model(pane);
-                sync_date_anchor_from_inputs(pane);
-            }
-            return Task::none();
-        }
-
-        PaneMessage::SetDateRangeStart(value) => {
-            state.pane_mut(pane_idx).filter_date_start_input = value;
-            return Task::none();
-        }
-
-        PaneMessage::SetDateRangeEnd(value) => {
-            state.pane_mut(pane_idx).filter_date_end_input = value;
-            return Task::none();
-        }
-
-        PaneMessage::ApplyDateRange => {
-            let Some(query) = apply_date_range_query(state.pane(pane_idx)) else {
-                return Task::none();
-            };
-            return handle_pane_message(state, pane_idx, PaneMessage::SetFilter(query));
-        }
-
-        PaneMessage::ClearDateRange => {
-            let query = {
-                let pane = state.pane_mut(pane_idx);
-                pane.filter_date_start_input.clear();
-                pane.filter_date_end_input.clear();
-                pane.filter_date_anchor = Some(today_date());
-                let mut model = pane.filter_model.clone();
-                model.date = None;
-                format_filter_tokens(&model)
-            };
-            return handle_pane_message(state, pane_idx, PaneMessage::SetFilter(query));
-        }
-
-        PaneMessage::SelectDateRangeDay(value) => {
-            let Some(date) = parse_date_only(&value) else {
-                return Task::none();
-            };
-            let pane = state.pane_mut(pane_idx);
-            let selection = date_selection_from_inputs(pane).click(date).normalized();
-            apply_date_selection_to_inputs(pane, selection);
-            return Task::none();
-        }
-
-        PaneMessage::PreviousDateRangeMonth => {
-            shift_date_anchor(state.pane_mut(pane_idx), -1);
-            return Task::none();
-        }
-
-        PaneMessage::NextDateRangeMonth => {
-            shift_date_anchor(state.pane_mut(pane_idx), 1);
-            return Task::none();
-        }
-
-        PaneMessage::PresetDateToday => {
-            let pane = state.pane_mut(pane_idx);
-            let today = today_date();
-            pane.filter_date_anchor = Some(today);
-            apply_date_selection_to_inputs(
-                pane,
-                crate::views::filter::date_range::preset_today(today),
-            );
-            return Task::none();
-        }
-
-        PaneMessage::PresetDateMonth => {
-            let pane = state.pane_mut(pane_idx);
-            let today = today_date();
-            pane.filter_date_anchor = Some(today);
-            apply_date_selection_to_inputs(
-                pane,
-                crate::views::filter::date_range::preset_month(today),
-            );
-            return Task::none();
-        }
-
-        PaneMessage::PresetDateYear => {
-            let pane = state.pane_mut(pane_idx);
-            let today = today_date();
-            pane.filter_date_anchor = Some(today);
-            apply_date_selection_to_inputs(
-                pane,
-                crate::views::filter::date_range::preset_year(today),
-            );
-            return Task::none();
-        }
-
-        PaneMessage::ToggleGpsBoundsPicker => {
-            let pane = state.pane_mut(pane_idx);
-            pane.filter_gps_picker_open = !pane.filter_gps_picker_open;
-            if pane.filter_gps_picker_open {
-                sync_gps_picker_inputs_from_model(pane);
-            }
-            return schedule_initial_map_tile_fetches(state, pane_idx);
-        }
-
-        PaneMessage::SetGpsMinLat(value) => {
-            state.pane_mut(pane_idx).filter_gps_min_lat_input = value;
-            return Task::none();
-        }
-
-        PaneMessage::SetGpsMaxLat(value) => {
-            state.pane_mut(pane_idx).filter_gps_max_lat_input = value;
-            return Task::none();
-        }
-
-        PaneMessage::SetGpsMinLon(value) => {
-            state.pane_mut(pane_idx).filter_gps_min_lon_input = value;
-            return Task::none();
-        }
-
-        PaneMessage::SetGpsMaxLon(value) => {
-            state.pane_mut(pane_idx).filter_gps_max_lon_input = value;
-            return Task::none();
-        }
-
-        PaneMessage::ApplyGpsBounds => {
-            let Some(query) = apply_gps_bounds_query(state.pane(pane_idx)) else {
-                return Task::none();
-            };
-            return handle_pane_message(state, pane_idx, PaneMessage::SetFilter(query));
-        }
-
-        PaneMessage::ApplyGpsBoundsFromMap {
-            min_lat,
-            max_lat,
-            min_lon,
-            max_lon,
-        } => {
-            let pane = state.pane_mut(pane_idx);
-            pane.filter_gps_min_lat_input = format_gps_input(min_lat);
-            pane.filter_gps_max_lat_input = format_gps_input(max_lat);
-            pane.filter_gps_min_lon_input = format_gps_input(min_lon);
-            pane.filter_gps_max_lon_input = format_gps_input(max_lon);
-            let Some(query) = apply_gps_bounds_query(state.pane(pane_idx)) else {
-                return Task::none();
-            };
-            return handle_pane_message(state, pane_idx, PaneMessage::SetFilter(query));
-        }
-
-        PaneMessage::GpsMapVisibleTiles(tiles) => {
-            return schedule_map_tile_fetches(state, pane_idx, tiles);
-        }
-
-        PaneMessage::GpsMapTileLoaded { tile, result } => {
-            let pane = state.pane_mut(pane_idx);
-            pane.filter_map_tiles_loading.remove(&tile);
-            match result {
-                Ok(bytes) => {
-                    pane.filter_map_tiles_failed.remove(&tile);
-                    pane.filter_map_tiles
-                        .insert(tile, iced::advanced::image::Handle::from_bytes(bytes));
-                }
-                Err(_) => {
-                    pane.filter_map_tiles_failed
-                        .insert(tile, std::time::Instant::now());
-                }
-            }
-        }
-
-        PaneMessage::ClearGpsBounds => {
-            let query = {
-                let pane = state.pane_mut(pane_idx);
-                clear_gps_picker_inputs(pane);
-                let mut model = pane.filter_model.clone();
-                model.gps = GpsFilter::Any;
-                format_filter_tokens(&model)
-            };
-            return handle_pane_message(state, pane_idx, PaneMessage::SetFilter(query));
-        }
-
-        PaneMessage::RecursiveFilterBatch {
-            run_id,
-            entries,
-            scanned,
-            matched,
-            done,
-        } => {
-            if state.pane(pane_idx).filter_run_id != run_id {
-                return Task::none();
-            }
-            {
-                let pane = state.pane_mut(pane_idx);
-                pane.filter_recursive_scanned = scanned;
-                pane.filter_recursive_matched = matched;
-                pane.append_entries(entries);
-                pane.load_state = if done {
-                    PaneLoadState::Loaded
-                } else {
-                    PaneLoadState::LoadingMore
-                };
-                pane.filter_recursive_running = !done;
-                if done {
-                    pane.filter_cancellation_token = None;
-                }
-                pane.focused_index = pane.first_visible_index();
-            }
-            prune_thumbnail_cache(state);
-            seed_thumbnail_generation_queue(state);
-            let thumbnail_task = generate_thumbnails(state);
-            let preview_task = if pane_idx == state.active_pane {
-                refresh_preview_for_selection(state)
-            } else {
-                Task::none()
-            };
-            return Task::batch([thumbnail_task, preview_task]);
-        }
-
-        PaneMessage::RecursiveFilterProgress {
-            run_id,
-            scanned,
-            matched,
-        } => {
-            if state.pane(pane_idx).filter_run_id == run_id {
-                let pane = state.pane_mut(pane_idx);
-                pane.filter_recursive_scanned = scanned;
-                pane.filter_recursive_matched = matched;
-            }
-        }
-
-        PaneMessage::RecursiveFilterGpsPoints { run_id, points } => {
-            if state.pane(pane_idx).filter_run_id == run_id {
-                state.pane_mut(pane_idx).filter_gps_points = points;
-            }
-        }
-
-        PaneMessage::RecursiveFilterFailed { run_id, error } => {
-            if state.pane(pane_idx).filter_run_id == run_id {
-                let pane = state.pane_mut(pane_idx);
-                pane.clear_entries();
-                pane.selected_indices.clear();
-                pane.focused_index = None;
-                pane.filter_recursive_running = false;
-                pane.filter_cancellation_token = None;
-                pane.filter_gps_points.clear();
-                pane.load_state = PaneLoadState::Failed { message: error };
-                if pane_idx == state.active_pane {
-                    return refresh_preview_and_reveal(state, pane_idx);
-                }
-            }
-        }
-
-        PaneMessage::CancelRecursiveFilter => {
-            state.pane_mut(pane_idx).stop_recursive_filter();
+        m @ (PaneMessage::AppendFilterToken(..)
+        | PaneMessage::ToggleDateRangePicker
+        | PaneMessage::SetDateRangeStart(..)
+        | PaneMessage::SetDateRangeEnd(..)
+        | PaneMessage::ApplyDateRange
+        | PaneMessage::ClearDateRange
+        | PaneMessage::SelectDateRangeDay(..)
+        | PaneMessage::PreviousDateRangeMonth
+        | PaneMessage::NextDateRangeMonth
+        | PaneMessage::PresetDateToday
+        | PaneMessage::PresetDateMonth
+        | PaneMessage::PresetDateYear
+        | PaneMessage::ToggleGpsBoundsPicker
+        | PaneMessage::SetGpsMinLat(..)
+        | PaneMessage::SetGpsMaxLat(..)
+        | PaneMessage::SetGpsMinLon(..)
+        | PaneMessage::SetGpsMaxLon(..)
+        | PaneMessage::ApplyGpsBounds
+        | PaneMessage::ApplyGpsBoundsFromMap { .. }
+        | PaneMessage::GpsMapVisibleTiles(..)
+        | PaneMessage::GpsMapTileLoaded { .. }
+        | PaneMessage::RecursiveFilterGpsPoints { .. }
+        | PaneMessage::RecursiveFilterFailed { .. }
+        | PaneMessage::CancelRecursiveFilter
+        | PaneMessage::ClearGpsBounds
+        | PaneMessage::RecursiveFilterBatch { .. }
+        | PaneMessage::RecursiveFilterProgress { .. }) => {
+            return filter::handle(state, pane_idx, m);
         }
 
         PaneMessage::LoadMoreItems => {}
