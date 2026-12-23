@@ -1,0 +1,80 @@
+//! The bulk enumerator must report exactly what `std::fs::read_dir` reports.
+
+use super::super::{windows_listing, RawEntryType};
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
+use std::path::Path;
+use std::time::Instant;
+use tempfile::TempDir;
+
+type EntryFacts = (OsString, bool, bool);
+
+fn std_entries(path: &Path) -> BTreeSet<EntryFacts> {
+    std::fs::read_dir(path)
+        .expect("std read_dir")
+        .map(|entry| {
+            let entry = entry.expect("std entry");
+            let file_type = entry.file_type().expect("std file type");
+            (
+                entry.file_name(),
+                file_type.is_dir(),
+                file_type.is_symlink(),
+            )
+        })
+        .collect()
+}
+
+fn bulk_entries(path: &Path) -> BTreeSet<EntryFacts> {
+    let mut dir = windows_listing::BulkDir::open(path.to_path_buf()).expect("bulk open");
+    let mut entries = BTreeSet::new();
+    loop {
+        let mut batch = Vec::new();
+        assert!(dir.read_batch(7, &mut batch).is_none(), "bulk read");
+        if batch.is_empty() {
+            break;
+        }
+        for entry in batch {
+            let RawEntryType::Known { is_dir, is_symlink } = entry.entry_type else {
+                panic!("bulk entry type is unknown");
+            };
+            let name = entry.path.file_name().expect("entry name").to_os_string();
+            entries.insert((name, is_dir, is_symlink));
+        }
+    }
+    entries
+}
+
+#[test]
+fn bulk_listing_matches_std_read_dir() {
+    let root = TempDir::new().expect("temp dir");
+    for name in ["plain.txt", "sp ace #1.bin", "naïve-目录.txt", ".hidden"] {
+        std::fs::write(root.path().join(name), b"x").expect("write");
+    }
+    std::fs::create_dir(root.path().join("subdir")).expect("subdir");
+    std::fs::write(root.path().join("subdir").join("nested.txt"), b"x").expect("nested");
+    std::fs::create_dir(root.path().join("empty")).expect("empty dir");
+    // A name that is not valid Unicode keeps its exact UTF-16 units.
+    let native = OsString::from_wide(&[
+        0x6e, 0x61, 0x74, 0x69, 0x76, 0x65, 0xd800, 0x2e, 0x74, 0x78, 0x74,
+    ]);
+    std::fs::write(root.path().join(&native), b"x").expect("native name");
+    // More entries than one buffer holds, so several record calls run.
+    for index in 0..1024 {
+        std::fs::write(root.path().join(format!("bulk-{index:04}.dat")), b"x").expect("bulk file");
+    }
+
+    assert_eq!(bulk_entries(root.path()), std_entries(root.path()));
+    assert!(std_entries(&root.path().join("empty")).is_empty());
+    assert!(bulk_entries(&root.path().join("empty")).is_empty());
+
+    // Evidence for the item, not a gate: the same directory through both.
+    let started = Instant::now();
+    let std_count = std_entries(root.path()).len();
+    let std_time = started.elapsed();
+    let started = Instant::now();
+    let bulk_count = bulk_entries(root.path()).len();
+    let bulk_time = started.elapsed();
+    assert_eq!(std_count, bulk_count);
+    println!("listing {std_count} entries: std {std_time:?}, bulk {bulk_time:?}");
+}

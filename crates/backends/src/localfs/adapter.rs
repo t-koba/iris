@@ -1,3 +1,6 @@
+#[cfg(any(windows, test))]
+mod windows_listing;
+
 #[cfg(test)]
 use super::staged_write::install_with_conflict_using;
 #[cfg(windows)]
@@ -93,11 +96,35 @@ use range_write::*;
 struct RawListEntry {
     path: PathBuf,
     name: String,
-    file_type: std::io::Result<std::fs::FileType>,
+    entry_type: RawEntryType,
 }
 
+/// A directory entry's type as far as listing needs it.
+#[derive(Clone, Copy)]
+enum RawEntryType {
+    Known { is_dir: bool, is_symlink: bool },
+    Unknown,
+}
+
+impl From<std::io::Result<std::fs::FileType>> for RawEntryType {
+    fn from(file_type: std::io::Result<std::fs::FileType>) -> Self {
+        match file_type {
+            Ok(file_type) => Self::Known {
+                is_dir: file_type.is_dir(),
+                is_symlink: file_type.is_symlink(),
+            },
+            Err(_) => Self::Unknown,
+        }
+    }
+}
+
+#[cfg(not(windows))]
+type DirectoryReader = std::fs::ReadDir;
+#[cfg(windows)]
+type DirectoryReader = windows_listing::BulkDir;
+
 struct LocalListCursorState {
-    read_dir: Option<std::fs::ReadDir>,
+    read_dir: Option<DirectoryReader>,
     parent_stable_id: StableId,
     ready: VecDeque<ListedEntry>,
     last_used: Instant,
@@ -332,7 +359,7 @@ impl LocalFsAdapter {
         dir: &ObjectRef,
     ) -> Result<LocalListCursorState, BackendError> {
         let dir_path = self.resolve(dir)?;
-        let read_dir = tokio::task::spawn_blocking(move || std::fs::read_dir(dir_path))
+        let read_dir = tokio::task::spawn_blocking(move || open_directory(dir_path))
             .await
             .map_err(|e| BackendError::Internal(Box::new(e)))?
             .map_err(|e| Self::object_error(dir, "list directory", e))?;
@@ -401,21 +428,7 @@ impl LocalFsAdapter {
         let (read_dir, raw, error) = tokio::task::spawn_blocking(move || {
             let mut read_dir = read_dir;
             let mut raw = Vec::with_capacity(want);
-            let mut error = None;
-            for _ in 0..want {
-                match read_dir.next() {
-                    Some(Ok(entry)) => raw.push(RawListEntry {
-                        path: entry.path(),
-                        name: entry.file_name().to_string_lossy().into_owned(),
-                        file_type: entry.file_type(),
-                    }),
-                    Some(Err(e)) => {
-                        error = Some(e);
-                        break;
-                    }
-                    None => break,
-                }
-            }
+            let error = read_directory_batch(&mut read_dir, want, &mut raw);
             (read_dir, raw, error)
         })
         .await
@@ -453,7 +466,7 @@ impl LocalFsAdapter {
             display_path,
             parent_stable_id,
             entry.name,
-            entry.file_type,
+            entry.entry_type,
         ))
     }
     /// The immutable move pin attached to `object`, provided it belongs to
@@ -502,11 +515,11 @@ fn local_name_entry(
     display_path: String,
     parent_stable_id: &StableId,
     name: String,
-    file_type: std::io::Result<std::fs::FileType>,
+    entry_type: RawEntryType,
 ) -> ListedEntry {
-    let (is_dir, is_symlink, is_type_known, is_inaccessible) = match file_type {
-        Ok(file_type) => (file_type.is_dir(), file_type.is_symlink(), true, false),
-        Err(_) => (false, false, false, true),
+    let (is_dir, is_symlink, is_type_known, is_inaccessible) = match entry_type {
+        RawEntryType::Known { is_dir, is_symlink } => (is_dir, is_symlink, true, false),
+        RawEntryType::Unknown => (false, false, false, true),
     };
     let stable_id = StableId(iris_platform_integration::staging::encode_path(path));
 
@@ -527,6 +540,43 @@ fn local_name_entry(
         is_type_known,
         is_inaccessible,
     })
+}
+
+#[cfg(not(windows))]
+fn open_directory(path: PathBuf) -> std::io::Result<DirectoryReader> {
+    std::fs::read_dir(path)
+}
+#[cfg(windows)]
+fn open_directory(path: PathBuf) -> std::io::Result<DirectoryReader> {
+    windows_listing::BulkDir::open(path)
+}
+
+#[cfg(not(windows))]
+fn read_directory_batch(
+    read_dir: &mut DirectoryReader,
+    want: usize,
+    raw: &mut Vec<RawListEntry>,
+) -> Option<std::io::Error> {
+    for _ in 0..want {
+        match read_dir.next() {
+            Some(Ok(entry)) => raw.push(RawListEntry {
+                path: entry.path(),
+                name: entry.file_name().to_string_lossy().into_owned(),
+                entry_type: entry.file_type().into(),
+            }),
+            Some(Err(error)) => return Some(error),
+            None => break,
+        }
+    }
+    None
+}
+#[cfg(windows)]
+fn read_directory_batch(
+    read_dir: &mut DirectoryReader,
+    want: usize,
+    raw: &mut Vec<RawListEntry>,
+) -> Option<std::io::Error> {
+    read_dir.read_batch(want, raw)
 }
 
 fn parse_local_list_cursor(cursor: &ListCursor) -> Result<u64, BackendError> {

@@ -65,7 +65,8 @@ fn failed_local_file_type_lookup_is_inaccessible_and_unknown() {
         Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "file type unavailable",
-        )),
+        ))
+        .into(),
     );
     let name = entry.name();
 
