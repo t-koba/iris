@@ -22,7 +22,13 @@ const MARKER: &str = "synthetic-do-not-disclose";
 async fn fixture(limits: OAuthLimits) -> (DriveOAuth, TcpListener) {
     let endpoint = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let url = format!("http://{}/token", endpoint.local_addr().unwrap());
-    let oauth = DriveOAuth::build(CLIENT_ID, limits, &url, Client::builder().no_proxy()).unwrap();
+    let oauth = DriveOAuth::build(
+        CLIENT_ID,
+        limits,
+        &url,
+        Client::builder().no_proxy().pool_max_idle_per_host(0),
+    )
+    .unwrap();
     (oauth, endpoint)
 }
 
