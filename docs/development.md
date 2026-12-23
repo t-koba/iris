@@ -66,8 +66,11 @@ FFmpeg の security ページは CVE の修正を主に major release ごとに�
 | `thumb-preview` の `test_fixtures`（`test-fixtures` フィーチャー） | 合成した RAW（TIFF・BigTIFF・CR3・RW2・RAF・X3F）、JPEG、範囲読み込みを記録するメモリ上のストレージ |
 | `smb-client` の `test_support`（`test-support` フィーチャー） | SMB の応答パケットと各コマンドの応答本体、16 進変換 |
 | `ui-shell` の `test_support` | 一覧項目とオブジェクト参照 |
+| `test-support`（`crates/test-support`） | ワークスペース全体で共有するサードパーティ依存の feature union |
 
 ベンチマークや結合テストからは、`[dev-dependencies]` でフィーチャーを有効にして使います。
+
+`test-support` はすべてのメンバーの dev-dependency で、出荷するバイナリには入りません。cargo は同じクレートでも、コマンドが選んだパッケージによって有効な feature 集合が変われば別々にビルドするため、`cargo test -p A` と `cargo test -p B` の間で共有依存を作り直さずに済むよう、各メンバーが使う feature の和をここで一度に指定します。共有依存を足すときは、ここにも同じクレートと feature を足してください。抜けていても失敗はせず、共有が行われないだけです。一覧は各メンバーの解決結果（`cargo tree -p <member> -e features`）から作り直せます。
 
 ### SFTP / SMB の結合テスト
 
