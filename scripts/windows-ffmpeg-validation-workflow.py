@@ -358,7 +358,6 @@ REQUIRED_MARKERS = (
     "persist-credentials: false",
     "git -C $vcpkgRoot rev-parse HEAD",
     BASELINE,
-    "scripts/windows-ffmpeg-source.py stage",
     "scripts/windows-ffmpeg-overlay.py derive",
     'Join-Path $env:IRIS_VALIDATION_SOURCE "ffmpeg-8.1.4"',
     'Join-Path $overlay "ffmpeg"',
@@ -376,9 +375,7 @@ REQUIRED_MARKERS = (
     "ev.mkdir(parents=True, exist_ok=True)",
     NATIVE_EVIDENCE_PREPARE_MARKER,
     "python3 scripts/windows-release-source-bundle.py build",
-    "$gpgDir = \"build/validation/gpg\"",
-    "& gpg --homedir $gpgHome --batch --import $key",
-    "$gpgHome = \"$gpgDir/home\"",
+    "./scripts/fetch-pinned-ffmpeg-source.ps1 -Destination $env:IRIS_VALIDATION_SOURCE",
     '$manifestRoot = Join-Path $env:GITHUB_WORKSPACE "packaging/windows/validation"',
     '$installRoot = Join-Path $env:IRIS_VALIDATION_VCPKG_ROOT "installed"',
     '"--x-manifest-root=$manifestRoot"',
@@ -448,6 +445,44 @@ TAG_KEY_RE = re.compile(r"^\s*(?:-\s*)?!")
 HOME_VARIABLE_RE = re.compile(r"\$\{?\s*(?:[A-Za-z_][\w-]*:)?\s*home\b", re.IGNORECASE)
 HOME_TOKEN_RE = re.compile(r"(?<![\w])home(?![\w])", re.IGNORECASE)
 ALLOWED_GPG_HOME_PATH = '"$gpgDir/home"'
+
+# The pinned FFmpeg source is downloaded, signature-verified and staged by one
+# shared script that every workflow calls, so its fail-closed shape is checked
+# once here instead of in each workflow copy.
+SOURCE_FETCH = ROOT / "scripts/fetch-pinned-ffmpeg-source.ps1"
+SOURCE_FETCH_MARKERS = (
+    "$gpgDir = \"build/validation/gpg\"",
+    "$gpgHome = \"$gpgDir/home\"",
+    "Get-PinnedFile $pin.url $archive",
+    "Get-PinnedFile $pin.signature_url $asc",
+    "Get-PinnedFile $pin.key_url $key",
+    "& gpg --homedir $gpgHome --batch --import $key",
+    "& gpg --homedir $gpgHome --batch --status-file $status --verify $gpgAsc $gpgArchive",
+    "windows-ffmpeg-source.py') stage $archive $status $Destination",
+    "if ($pin.version -ne '8.1.4') { throw",
+    "Start-Sleep -Seconds ($retryDelay * $attempt)",
+)
+
+
+def validate_source_fetch(text):
+    """Return the shared FFmpeg acquisition script contract; raise on violation."""
+    checks = {}
+    for marker in SOURCE_FETCH_MARKERS:
+        require(marker in text, f"required FFmpeg source fetch marker missing: {marker}")
+    checks["source_fetch_markers"] = list(SOURCE_FETCH_MARKERS)
+    for line in text.splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        require(not home_forbidden(line),
+                f"reference to read-only PowerShell $HOME is not permitted: {line.strip()}")
+    checks["source_fetch_no_home_reference"] = True
+    require("--keyring" not in text,
+            "explicit gpg keyring is not permitted; gpg uses the relative home directory")
+    require(text.index("& gpg --homedir $gpgHome --batch --import $key")
+            < text.index("& gpg --homedir $gpgHome --batch --status-file $status --verify"),
+            "the signing key must be imported before the signature is verified")
+    checks["source_fetch_gpg_order"] = True
+    return checks
 
 
 def home_forbidden(line):
@@ -703,7 +738,7 @@ def boolean_input_declared(text, name):
     return False
 
 
-def validate(text):
+def validate(text, source_fetch=None):
     """Return a dict of checks; raise ValueError on the first fail-closed violation."""
     checks = {}
     trigger_block = text.split("on:\n", 1)[1].split("\npermissions:", 1)[0]
@@ -731,6 +766,8 @@ def validate(text):
     for marker in REQUIRED_MARKERS:
         require(marker in text, f"required fail-closed marker missing: {marker}")
     checks["required_markers"] = list(REQUIRED_MARKERS)
+    checks.update(validate_source_fetch(
+        SOURCE_FETCH.read_text(encoding="utf-8") if source_fetch is None else source_fetch))
 
     # Scan executable (non-comment) lines only; explanatory comments may name
     # the things the workflow refuses to do.

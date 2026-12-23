@@ -126,36 +126,7 @@ jobs:
       # Acquire the signature-verified 8.1.4 source and stage it locally.
       - name: Acquire and stage verified FFmpeg source
         shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $pin = python3 scripts/windows-ffmpeg-source.py plan | ConvertFrom-Json
-          if ($pin.version -ne "8.1.4") { throw "unapproved FFmpeg version" }
-          $dest = $env:IRIS_VALIDATION_SOURCE
-          New-Item -ItemType Directory -Force -Path $dest | Out-Null
-          # GnuPG reads a drive-qualified path as a key resource URL on
-          # Windows, so every path it sees is workspace-relative.
-          $gpgDir = "build/validation/gpg"
-          New-Item -ItemType Directory -Force -Path $gpgDir | Out-Null
-          $archive = Join-Path $env:RUNNER_TEMP "ffmpeg-8.1.4.tar.xz"
-          $asc = Join-Path $env:RUNNER_TEMP "ffmpeg-8.1.4.tar.xz.asc"
-          $gpgArchive = "$gpgDir/ffmpeg-8.1.4.tar.xz"
-          $gpgAsc = "$gpgDir/ffmpeg-8.1.4.tar.xz.asc"
-          $key = "$gpgDir/ffmpeg-key.asc"
-          $gpgHome = "$gpgDir/home"
-          New-Item -ItemType Directory -Force -Path $gpgHome | Out-Null
-          Invoke-WebRequest -Uri $pin.url -OutFile $archive -UseBasicParsing
-          Invoke-WebRequest -Uri $pin.signature_url -OutFile $asc -UseBasicParsing
-          Invoke-WebRequest -Uri $pin.key_url -OutFile $key -UseBasicParsing
-          Copy-Item -LiteralPath $archive -Destination $gpgArchive -Force
-          Copy-Item -LiteralPath $asc -Destination $gpgAsc -Force
-          # gpg produces a machine-readable status file consumed by the shared verifier.
-          $status = "$gpgDir/status.txt"
-          & gpg --homedir $gpgHome --batch --import $key
-          if ($LASTEXITCODE -ne 0) { throw "FFmpeg signing key import failed" }
-          & gpg --homedir $gpgHome --batch --status-file $status --verify $gpgAsc $gpgArchive
-          if ($LASTEXITCODE -ne 0) { throw "FFmpeg signature verification failed" }
-          python3 scripts/windows-ffmpeg-source.py stage $archive $status $dest
-          if ($LASTEXITCODE -ne 0) { throw "FFmpeg source staging failed" }
+        run: ./scripts/fetch-pinned-ffmpeg-source.ps1 -Destination $env:IRIS_VALIDATION_SOURCE -Retries 3 -RetryDelaySeconds 10
 
       # Derive an overlay portfile that points vcpkg at the verified local source.
       - name: Derive local-source vcpkg overlay

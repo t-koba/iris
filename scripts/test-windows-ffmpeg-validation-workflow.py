@@ -247,9 +247,12 @@ class FailClosedContracts(unittest.TestCase):
             self.mod.validate(mutated)
 
     def test_rejects_unsigned_source_marker(self):
-        mutated = self.text.replace('if ($pin.version -ne "8.1.4")', 'if ($pin.version -ne "9.1.0")', 1)
+        script = read_utf8("scripts/fetch-pinned-ffmpeg-source.ps1")
+        mutated = script.replace("if ($pin.version -ne '8.1.4')",
+                                 "if ($pin.version -ne '9.1.0')", 1)
+        self.assertNotEqual(mutated, script)
         with self.assertRaises(ValueError):
-            self.mod.validate(mutated)
+            self.mod.validate_source_fetch(mutated)
 
     def test_rejects_missing_offline_gate(self):
         mutated = self.text.replace(
@@ -503,20 +506,22 @@ class FailClosedContracts(unittest.TestCase):
 
     def test_requires_relative_gpg_paths(self):
         # GnuPG on Windows reads a drive-qualified path as a key resource URL.
-        # Both the explicit keyring and drive-letter paths must be absent.
+        # The acquisition lives in one shared script, so its gpg contract is
+        # checked there instead of in three workflow copies.
+        script = read_utf8("scripts/fetch-pinned-ffmpeg-source.ps1")
         marker = "& gpg --homedir $gpgHome --batch --import $key"
-        self.assertIn(marker, self.text)
-        mutated = self.text.replace(marker, "& gpg --batch --import $key", 1)
+        self.assertIn(marker, script)
+        mutated = script.replace(marker, "& gpg --batch --import $key", 1)
         with self.assertRaises(ValueError):
-            self.mod.validate(mutated)
-        self.assertIn('$gpgDir = "build/validation/gpg"', self.text)
+            self.mod.validate_source_fetch(mutated)
+        self.assertIn('$gpgDir = "build/validation/gpg"', script)
         self.assertIn(
             'New-Item -ItemType Directory -Force -Path $gpgHome | Out-Null',
-            self.text)
-        self.assertNotIn("--keyring", self.text)
+            script)
+        self.assertNotIn("--keyring", script)
         # PowerShell variable names are case-insensitive: assigning to $home
         # would overwrite the read-only automatic $HOME variable.
-        self.assertNotRegex(self.text, r"\$\{?\s*(?:[A-Za-z_][\w-]*:)?\s*home\b")
+        self.assertNotRegex(script, r"\$\{?\s*(?:[A-Za-z_][\w-]*:)?\s*home\b")
         for mutation in ('$home = "x"', '$HOME = "x"',
                          '${HOME} = "x"', '$HOME += "x"',
                          'Set-Variable -Name HOME -Value x',
@@ -529,11 +534,11 @@ class FailClosedContracts(unittest.TestCase):
                          'Set-`Variable HOME x', 'Set-Item variable:HOME x',
                          'New-Variable -Name HOME -Value x',
                          'Get-Variable HOME'):
-            mutated = self.text.replace(
+            mutated = script.replace(
                 '$gpgHome = "$gpgDir/home"',
-                '$gpgHome = "$gpgDir/home"\n          ' + mutation, 1)
+                '$gpgHome = "$gpgDir/home"\n' + mutation, 1)
             with self.assertRaisesRegex(ValueError, r"read-only PowerShell \$HOME"):
-                self.mod.validate(mutated)
+                self.mod.validate_source_fetch(mutated)
 
     def test_rejects_bare_where_collection_coercion(self):
         # One empty path yields a one-element Collection[psobject], which
