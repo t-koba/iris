@@ -41,6 +41,7 @@ flate2 = { workspace = true }
 pdfium-render = { workspace = true, optional = true }
 
 [dev-dependencies]
+iris-test-support.workspace = true
 # Only the fixture generator encodes JP2; product decodes through openjp2.
 jpeg2k = { workspace = true }
 jpegxr = { workspace = true }

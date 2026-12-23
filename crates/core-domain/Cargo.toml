@@ -15,3 +15,6 @@ tokio = { workspace = true }
 serde = { workspace = true }
 rusqlite = { workspace = true, optional = true, features = ["collation"] }
 unicode-normalization = { workspace = true }
+
+[dev-dependencies]
+iris-test-support.workspace = true

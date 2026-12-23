@@ -11,3 +11,6 @@ publish = false
 # type-checks the workspace on Linux as well.
 [target.'cfg(target_vendor = "apple")'.dependencies]
 block2 = "=0.6.2"
+
+[dev-dependencies]
+iris-test-support.workspace = true

@@ -7,3 +7,6 @@ publish = false
 
 [dependencies]
 jxr = "=0.5.2"
+
+[dev-dependencies]
+iris-test-support.workspace = true

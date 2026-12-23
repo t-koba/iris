@@ -18,6 +18,7 @@ keyring = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+iris-test-support.workspace = true
 tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]

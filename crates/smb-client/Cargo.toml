@@ -23,4 +23,5 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+iris-test-support.workspace = true
 proptest = { workspace = true }

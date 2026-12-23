@@ -991,6 +991,7 @@ name = "block"
 version = "0.1.6"
 dependencies = [
  "block2 0.6.2",
+ "iris-test-support",
 ]
 
 [[package]]
@@ -3421,6 +3422,7 @@ name = "iris-auth"
 version = "0.4.0"
 dependencies = [
  "iris-platform-integration",
+ "iris-test-support",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -3445,6 +3447,7 @@ dependencies = [
  "iris-path-service",
  "iris-platform-integration",
  "iris-smb-client",
+ "iris-test-support",
  "mime_guess",
  "proptest",
  "reqwest",
@@ -3468,6 +3471,7 @@ name = "iris-catalog"
 version = "0.4.0"
 dependencies = [
  "iris-core-domain",
+ "iris-test-support",
  "ring",
  "rusqlite",
  "tempfile",
@@ -3480,6 +3484,7 @@ name = "iris-core-domain"
 version = "0.4.0"
 dependencies = [
  "async-trait",
+ "iris-test-support",
  "rusqlite",
  "serde",
  "thiserror 2.0.21",
@@ -3493,6 +3498,7 @@ version = "0.4.0"
 dependencies = [
  "iris-core-domain",
  "iris-platform-integration",
+ "iris-test-support",
  "rusqlite",
  "tempfile",
  "thiserror 2.0.21",
@@ -3504,6 +3510,7 @@ name = "iris-path-service"
 version = "0.4.0"
 dependencies = [
  "dirs-next",
+ "iris-test-support",
  "sha2",
 ]
 
@@ -3512,6 +3519,7 @@ name = "iris-platform-integration"
 version = "0.4.0"
 dependencies = [
  "getrandom 0.4.4",
+ "iris-test-support",
  "keyring",
  "notify",
  "objc2 0.6.5",
@@ -3538,6 +3546,7 @@ dependencies = [
  "getrandom 0.4.4",
  "iris-core-domain",
  "iris-platform-integration",
+ "iris-test-support",
  "russh",
  "russh-sftp",
  "tempfile",
@@ -3553,6 +3562,7 @@ dependencies = [
  "criterion",
  "iris-core-domain",
  "iris-platform-integration",
+ "iris-test-support",
  "proptest",
  "tempfile",
  "unicode-normalization",
@@ -3566,6 +3576,7 @@ dependencies = [
  "aes-gcm",
  "getrandom 0.4.4",
  "hmac",
+ "iris-test-support",
  "md-5",
  "proptest",
  "sha2",
@@ -3580,9 +3591,78 @@ version = "0.4.0"
 dependencies = [
  "dirs-next",
  "iris-platform-integration",
+ "iris-test-support",
  "tokio",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "iris-test-support"
+version = "0.4.0"
+dependencies = [
+ "aead",
+ "aes",
+ "aes-gcm",
+ "arrayvec",
+ "bitflags 2.13.2",
+ "block-buffer",
+ "bytemuck",
+ "cc",
+ "chacha20",
+ "chrono",
+ "cipher",
+ "crc32fast",
+ "crossbeam-utils",
+ "ctutils",
+ "digest 0.11.3",
+ "either",
+ "futures",
+ "futures-channel",
+ "futures-executor",
+ "futures-io",
+ "futures-util",
+ "getrandom 0.4.4",
+ "ghash",
+ "half",
+ "hashbrown 0.17.2",
+ "hybrid-array",
+ "inout",
+ "libc",
+ "log",
+ "memchr",
+ "mio",
+ "num-rational",
+ "num-traits",
+ "once_cell",
+ "profiling",
+ "rand 0.10.5",
+ "regex",
+ "regex-automata",
+ "regex-syntax",
+ "rustix 1.1.6",
+ "serde",
+ "serde_core",
+ "sha2",
+ "simd-adler32",
+ "slab",
+ "smallvec",
+ "stable_deref_trait",
+ "subtle",
+ "syn 2.0.119",
+ "syn 3.0.10",
+ "thiserror 2.0.21",
+ "time",
+ "tinystr",
+ "tokio",
+ "tokio-util",
+ "toml_datetime",
+ "tracing",
+ "tracing-core",
+ "yoke",
+ "zerofrom",
+ "zeroize",
+ "zerovec",
 ]
 
 [[package]]
@@ -3599,6 +3679,7 @@ dependencies = [
  "heif-oxide",
  "image",
  "iris-core-domain",
+ "iris-test-support",
  "iris-thumb-preview",
  "jpeg-decoder",
  "jpeg2k",
@@ -3626,6 +3707,7 @@ dependencies = [
  "iris-core-domain",
  "iris-jobstore",
  "iris-platform-integration",
+ "iris-test-support",
  "serde_json",
  "sha2",
  "tempfile",
@@ -3660,6 +3742,7 @@ dependencies = [
  "iris-remote-transport",
  "iris-search",
  "iris-subscription-manager",
+ "iris-test-support",
  "iris-thumb-preview",
  "iris-transfer",
  "libc",
@@ -3871,6 +3954,7 @@ dependencies = [
 name = "jpegxr"
 version = "0.3.1"
 dependencies = [
+ "iris-test-support",
  "jxr",
 ]
 
@@ -4337,6 +4421,7 @@ dependencies = [
 name = "lru"
 version = "0.16.4"
 dependencies = [
+ "iris-test-support",
  "lru 0.18.5",
 ]
 
@@ -5498,6 +5583,7 @@ dependencies = [
 name = "paste"
 version = "1.0.15"
 dependencies = [
+ "iris-test-support",
  "pastey",
 ]
 

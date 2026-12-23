@@ -11,3 +11,6 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 dirs-next = "2"
+
+[dev-dependencies]
+iris-test-support.workspace = true

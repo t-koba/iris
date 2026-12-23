@@ -8,3 +8,6 @@ publish = false
 [dependencies]
 dirs-next = "2"
 sha2 = { workspace = true }
+
+[dev-dependencies]
+iris-test-support.workspace = true

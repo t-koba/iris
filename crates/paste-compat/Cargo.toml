@@ -7,3 +7,6 @@ publish = false
 
 [dependencies]
 pastey = "0.1.1"
+
+[dev-dependencies]
+iris-test-support.workspace = true

@@ -1,0 +1,83 @@
+[package]
+name = "iris-test-support"
+version.workspace = true
+edition = "2021"
+description = "Unifies the feature sets of shared dependencies in Iris test builds."
+publish = false
+
+# Cargo compiles a dependency once per distinct feature set, and the set comes
+# from the packages named in the command: `cargo test -p a` and `cargo test -p b`
+# enable slightly different features in the same shared dependency, so every
+# crate above it is compiled again. Every workspace member uses this crate as a
+# dev-dependency, which gives all test builds one shared union instead. Product
+# builds are unaffected: dev-dependencies are not part of them.
+[dependencies]
+aead = { version = "0.6", features = ["alloc", "getrandom", "rand_core"] }
+aes = { version = "0.9", features = ["zeroize"] }
+aes-gcm = { version = "0.11", features = ["aes", "alloc", "default", "getrandom", "zeroize"] }
+arrayvec = { version = "0.7", features = ["default", "std"] }
+bitflags = { version = "2", features = ["serde", "serde_core", "std"] }
+block-buffer = { version = "0.12", features = ["zeroize"] }
+bytemuck = { version = "1", features = ["aarch64_simd", "bytemuck_derive", "derive", "extern_crate_alloc", "min_const_generics"] }
+cc = "1"
+chacha20 = { version = "0.10", features = ["cipher", "legacy", "rng", "zeroize"] }
+chrono = { version = "0.4", features = ["alloc", "clock", "default", "iana-time-zone", "js-sys", "now", "oldtime", "serde", "std", "wasm-bindgen", "wasmbind", "winapi", "windows-link"] }
+cipher = { version = "0.5", features = ["alloc", "block-buffer", "block-padding", "rand_core", "stream-wrapper"] }
+crc32fast = { version = "1", features = ["default", "std"] }
+crossbeam-utils = { version = "0.8", features = ["default", "std"] }
+ctutils = { version = "0.4", features = ["subtle"] }
+digest = { version = "0.11", features = ["alloc", "block-api", "default", "mac", "oid", "rand_core", "zeroize"] }
+either = { version = "1", features = ["std", "use_std"] }
+futures = { version = "0.3", features = ["alloc", "async-await", "default", "executor", "futures-executor", "std", "thread-pool"] }
+futures-channel = { version = "0.3", features = ["alloc", "default", "futures-sink", "sink", "std"] }
+futures-executor = { version = "0.3", features = ["std", "thread-pool"] }
+futures-io = "0.3"
+futures-util = { version = "0.3", features = ["alloc", "async-await", "async-await-macro", "channel", "default", "futures-channel", "futures-io", "futures-macro", "futures-sink", "io", "memchr", "sink", "slab", "std"] }
+getrandom = { version = "0.4", features = ["std", "sys_rng", "wasm_js"] }
+ghash = "0.6"
+half = { version = "2", features = ["alloc", "default", "num-traits", "std"] }
+hashbrown = { version = "0.17", default-features = false, features = ["default-hasher", "inline-more"] }
+hybrid-array = { version = "0.4", features = ["alloc", "ctutils", "extra-sizes", "subtle", "zeroize"] }
+inout = { version = "0.2", features = ["block-padding"] }
+libc = { version = "0.2", features = ["default", "extra_traits", "std"] }
+log = { version = "0.4", features = ["alloc", "std"] }
+memchr = { version = "2", features = ["alloc", "default", "std"] }
+mio = { version = "1", features = ["default", "log", "net", "os-ext", "os-poll"] }
+num-rational = { version = "0.4", features = ["default", "num-bigint", "num-bigint-std", "std"] }
+num-traits = { version = "0.2", features = ["default", "i128", "libm", "std"] }
+once_cell = { version = "1", features = ["alloc", "default", "race", "std"] }
+profiling = { version = "1", features = ["default", "procmacros", "profiling-procmacros"] }
+rand = { version = "0.10", features = ["alloc", "default", "std", "std_rng", "sys_rng", "thread_rng"] }
+regex = { version = "1", features = ["default", "perf", "perf-backtrack", "perf-cache", "perf-dfa", "perf-inline", "perf-literal", "perf-onepass", "std", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment"] }
+regex-automata = { version = "0.4", features = ["alloc", "dfa-build", "dfa-onepass", "dfa-search", "hybrid", "meta", "nfa-backtrack", "nfa-pikevm", "nfa-thompson", "perf-inline", "perf-literal", "perf-literal-multisubstring", "perf-literal-substring", "std", "syntax", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment", "unicode-word-boundary"] }
+regex-syntax = { version = "0.8", features = ["default", "std", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment"] }
+rustix = { version = "1", features = ["alloc", "default", "event", "fs", "mm", "net", "pipe", "process", "shm", "std", "system", "termios", "time"] }
+serde = { version = "1", features = ["alloc", "default", "derive", "serde_derive", "std"] }
+serde_core = { version = "1", features = ["alloc", "result", "std"] }
+sha2 = { version = "0.11", features = ["alloc", "default", "oid", "zeroize"] }
+simd-adler32 = { version = "0.3", features = ["const-generics", "default", "std"] }
+slab = "0.4"
+smallvec = { version = "1", features = ["const_generics", "const_new", "union"] }
+stable_deref_trait = { version = "1", features = ["alloc"] }
+subtle = { version = "2", features = ["const-generics", "default", "i128", "std"] }
+syn = { version = "2", features = ["clone-impls", "default", "derive", "extra-traits", "full", "parsing", "printing", "proc-macro", "visit", "visit-mut"] }
+"syn3" = { package = "syn", version = "3", features = ["clone-impls", "default", "derive", "extra-traits", "fold", "full", "parsing", "printing", "proc-macro", "visit", "visit-mut"] }
+thiserror = { version = "2", features = ["std"] }
+time = { version = "0.3", features = ["alloc", "default", "formatting", "parsing", "std"] }
+tinystr = { version = "0.8", features = ["alloc", "default", "zerovec"] }
+tokio = { version = "1", features = ["bytes", "default", "fs", "io-util", "libc", "macros", "mio", "net", "process", "rt", "rt-multi-thread", "signal-hook-registry", "socket2", "sync", "test-util", "time", "tokio-macros"] }
+tokio-util = { version = "0.7", features = ["codec", "default", "futures-util", "io", "libc", "rt"] }
+toml_datetime = { version = "1", features = ["alloc", "default", "serde", "std"] }
+tracing = { version = "0.1", features = ["attributes", "default", "log", "std", "tracing-attributes"] }
+tracing-core = { version = "0.1", features = ["default", "std"] }
+yoke = { version = "0.8", features = ["alloc", "default", "derive", "zerofrom"] }
+zerofrom = { version = "0.1", features = ["alloc", "derive"] }
+zeroize = { version = "1", features = ["alloc", "default", "zeroize_derive"] }
+zerovec = { version = "0.11", features = ["alloc", "derive", "yoke"] }
+
+# Deliberately not unified:
+# - image: its avif codec is enabled only where AVIF is tested (iris-thumb-preview);
+#   enabling it in every test build compiles the decoder into builds that never use it.
+# - iced_tiny_skia: its union would enable both the x11 and wayland backends at once.
+# - the iris-* crates themselves: their test-support features are chosen per command on
+#   purpose, and a member cannot depend on itself.

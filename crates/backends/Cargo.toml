@@ -39,6 +39,7 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 xml = { package = "xml-rs", version = "0.8" }
 
 [dev-dependencies]
+iris-test-support.workspace = true
 # The SDK transport traits let S3 tests inject responses without network access.
 aws-smithy-runtime-api = { version = "1", features = ["client"] }
 iris-smb-client = { workspace = true, features = ["test-support"] }

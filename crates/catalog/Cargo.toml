@@ -14,4 +14,5 @@ tempfile = { workspace = true }
 ring = { workspace = true }
 
 [dev-dependencies]
+iris-test-support.workspace = true
 tempfile = { workspace = true }

@@ -38,6 +38,7 @@ members = [
     "crates/thumb-preview",
     "crates/transfer",
     "crates/ui-shell",
+    "crates/test-support",
 ]
 resolver = "2"
 
@@ -151,6 +152,7 @@ iris-smb-client = { path = "crates/smb-client" }
 iris-search = { path = "crates/search" }
 iris-thumb-preview = { path = "crates/thumb-preview", default-features = false }
 iris-transfer = { path = "crates/transfer" }
+iris-test-support = { path = "crates/test-support" }
 
 # Preserve 0.65.4 SFTP algorithms, including ML-KEM/X25519, now gated by 0.66.
 [workspace.dependencies.russh]
