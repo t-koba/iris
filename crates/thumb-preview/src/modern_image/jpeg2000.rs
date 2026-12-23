@@ -7,6 +7,13 @@ pub(super) fn decode_jpeg2000(data: &[u8]) -> Option<DynamicImage> {
         return None;
     }
     let format = openjp2::Format::detect(data).unwrap_or(openjp2::Format::J2k);
+    // Header-only geometry check: sample buffers are sized from the SIZ
+    // declaration (tiles are clipped to the image bounds), so an oversized
+    // declaration must be rejected before decoding.
+    let info = openjp2::Decoder::inspect(data, format).ok()?;
+    if !preview_dimensions_supported(info.width, info.height) {
+        return None;
+    }
     let decoded = openjp2::Decoder::new(format)
         .ok()?
         .decode_slice(data)

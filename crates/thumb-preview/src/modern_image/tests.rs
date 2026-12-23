@@ -221,6 +221,23 @@ fn decodes_jpeg2000_preview() {
 }
 
 #[test]
+fn declared_jpeg2000_geometry_is_bounded_before_decode() {
+    let mut oversized = fixture_j2k().to_vec();
+    let siz = oversized
+        .windows(2)
+        .position(|bytes| bytes == [0xff, 0x51])
+        .expect("fixture has no SIZ");
+    // marker(2) Lsiz(2) Rsiz(2) Xsiz(4) Ysiz(4) XOsiz(4) YOsiz(4) XTsiz(4):
+    // the fixture origin is (0, 0) and one tile spans the image.
+    let width = (PREVIEW_MAX_DIMENSION + 1).to_be_bytes();
+    oversized[siz + 6..siz + 10].copy_from_slice(&width);
+    oversized[siz + 22..siz + 26].copy_from_slice(&width);
+    let info = openjp2::Decoder::inspect(&oversized, openjp2::Format::J2k).expect("header");
+    assert_eq!(info.width, PREVIEW_MAX_DIMENSION + 1);
+    assert!(decode_bytes(&oversized).is_none());
+}
+
+#[test]
 fn rejects_truncated_jpeg2000_codestream() {
     // Recognizable SOC and SIZ markers, but the SIZ segment is missing.
     assert!(decode_bytes(&[0xff, 0x4f, 0xff, 0x51]).is_none());
