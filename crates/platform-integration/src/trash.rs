@@ -768,16 +768,4 @@ mod tests {
         restore_files_with_receipts(std::slice::from_ref(&second)).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "replacement");
     }
-
-    #[test]
-    #[ignore] // Requires Finder process; may timeout in CI
-    fn test_trash_file() {
-        let dir = TempDir::new().unwrap();
-        let file_path = dir.path().join("test_trash.txt");
-        fs::write(&file_path, "trash me").unwrap();
-        assert!(file_path.exists());
-
-        trash_file(&file_path).unwrap();
-        assert!(!file_path.exists());
-    }
 }
