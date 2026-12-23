@@ -174,11 +174,12 @@ fn decode_heic(data: &[u8]) -> Option<DynamicImage> {
     Some(DynamicImage::ImageRgba8(rgba))
 }
 
-// Preview policy ceilings shared by the modern-format decoders: check the
-// declared dimensions before a decode path allocates for them. The dimension
-// cap is also jxrlib's intrinsic 16-bit truncation limit.
-const PREVIEW_MAX_DIMENSION: u32 = 65_535;
-const PREVIEW_MAX_PIXELS: u64 = 128_000_000;
+// Preview policy ceilings shared by the preview decoders (modern formats and
+// the ffmpeg keyframe fallback): check the declared dimensions before a decode
+// path allocates for them. The dimension cap is also jxrlib's intrinsic 16-bit
+// truncation limit.
+pub(crate) const PREVIEW_MAX_DIMENSION: u32 = 65_535;
+pub(crate) const PREVIEW_MAX_PIXELS: u64 = 128_000_000;
 
 // 1 GiB bounds the JXL output buffer regardless of the pixel format declared
 // by the header. jxl-oxide scratch is limited separately below; neither limit
@@ -209,7 +210,7 @@ fn jxl_preallocation_allowed(
     Ok(())
 }
 
-fn preview_dimensions_supported(width: u32, height: u32) -> bool {
+pub(crate) fn preview_dimensions_supported(width: u32, height: u32) -> bool {
     width != 0
         && height != 0
         && width <= PREVIEW_MAX_DIMENSION

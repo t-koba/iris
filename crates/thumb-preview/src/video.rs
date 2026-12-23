@@ -54,6 +54,14 @@ fn ensure_ffmpeg_init() -> bool {
     FFMPEG_INIT_OK.get().copied().unwrap_or(false)
 }
 
+/// Preview policy for a decoded keyframe: a frame whose header declares more
+/// than the shared ceilings is refused before the decoder allocates it.
+/// Undeclared (0) dimensions are left to the decoder.
+#[cfg(feature = "video")]
+fn keyframe_dimensions_supported(width: u32, height: u32) -> bool {
+    width == 0 || height == 0 || crate::modern_image::preview_dimensions_supported(width, height)
+}
+
 /// Largest size within `max_dim` that keeps the aspect ratio.
 #[cfg(feature = "video")]
 fn fit_dimensions(src_w: u32, src_h: u32, max_dim: u32) -> (u32, u32) {
@@ -396,6 +404,13 @@ fn extract_keyframe(
         }
     };
 
+    // The shared decoders reject oversized declarations; the fallback must not
+    // allocate the frame they refused. Header dimensions are known once the
+    // decoder is open, and 0 means the stream has not declared them yet.
+    if !keyframe_dimensions_supported(decoder.width(), decoder.height()) {
+        return None;
+    }
+
     let mut frame = DECODED_FRAME_CACHE
         .try_with(|cache| cache.borrow_mut().take())
         .ok()
@@ -698,6 +713,17 @@ mod tests {
                 previous = vec![first, second];
             }
         }
+    }
+
+    #[test]
+    fn keyframe_dimensions_follow_the_preview_policy() {
+        assert!(keyframe_dimensions_supported(1920, 1080));
+        assert!(keyframe_dimensions_supported(0, 0));
+        assert!(!keyframe_dimensions_supported(
+            crate::modern_image::PREVIEW_MAX_DIMENSION + 1,
+            1
+        ));
+        assert!(!keyframe_dimensions_supported(65_535, 65_535));
     }
 
     #[test]
