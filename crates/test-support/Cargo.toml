@@ -75,6 +75,10 @@ zerofrom = { version = "0.1", features = ["alloc", "derive"] }
 zeroize = { version = "1", features = ["alloc", "default", "zeroize_derive"] }
 zerovec = { version = "0.11", features = ["alloc", "derive", "yoke"] }
 
+[package.metadata.cargo-machete]
+# The dependencies are listed only to unify features; the crate has no code that uses them.
+ignored = ["aead", "aes", "aes-gcm", "arrayvec", "bitflags", "block-buffer", "bytemuck", "cc", "chacha20", "chrono", "cipher", "crc32fast", "crossbeam-utils", "ctutils", "digest", "either", "futures", "futures-channel", "futures-executor", "futures-io", "futures-util", "getrandom", "ghash", "half", "hashbrown", "hybrid-array", "inout", "libc", "log", "memchr", "mio", "num-rational", "num-traits", "once_cell", "profiling", "rand", "regex", "regex-automata", "regex-syntax", "rustix", "serde", "serde_core", "sha2", "simd-adler32", "slab", "smallvec", "stable_deref_trait", "subtle", "syn", "syn3", "thiserror", "time", "tinystr", "tokio", "tokio-util", "toml_datetime", "tracing", "tracing-core", "yoke", "zerofrom", "zeroize", "zerovec"]
+
 # Deliberately not unified:
 # - image: its avif codec is enabled only where AVIF is tested (iris-thumb-preview);
 #   enabling it in every test build compiles the decoder into builds that never use it.
