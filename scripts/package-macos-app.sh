@@ -171,10 +171,18 @@ cat > "$contents_dir/Info.plist" <<EOF
     <string>$deployment_target</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>Iris accesses files on your Desktop when you browse that folder.</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>Iris accesses files in your Documents folder when you browse it.</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>Iris accesses files in your Downloads folder when you browse it.</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Iris accesses file servers and shares on your local network when you connect to them.</string>
     <key>NSNetworkVolumesUsageDescription</key>
     <string>Iris accesses files on mounted network volumes when you browse them.</string>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>Iris accesses files on removable volumes, such as USB drives, when you browse them.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
 </dict>
