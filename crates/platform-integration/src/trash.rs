@@ -701,7 +701,13 @@ pub fn restore_files_with_receipts(receipts: &[TrashReceipt]) -> Result<(), Plat
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    unix,
+    not(target_os = "macos"),
+    not(target_os = "ios"),
+    not(target_os = "android")
+))]
 mod tests {
     use super::*;
     use std::fs;
@@ -710,12 +716,6 @@ mod tests {
     // A Freedesktop Trash name is freed and reused when its item is purged.
     // Without a per-deletion nonce, the old undo receipt would restore whatever
     // content later occupied the same `.trashinfo` slot.
-    #[cfg(all(
-        unix,
-        not(target_os = "macos"),
-        not(target_os = "ios"),
-        not(target_os = "android")
-    ))]
     #[test]
     fn reused_trash_slot_does_not_restore_stale_receipt() {
         static XDG_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
