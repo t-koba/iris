@@ -674,11 +674,19 @@ def windows_localfs_move_probes_contract():
     names = (
         "Windows LocalFS adapter lifecycle regressions",
         "Windows LocalFS handle probes",
-        "Windows LocalFS Move refusal regression",
+        "Windows LocalFS destination content verification regression",
         "Windows LocalFS pinned Move lifecycle regression",
         "Windows LocalFS stable-ID rename regression",
     )
-    if not re.search(r"(?m)^    runs-on: windows-latest$", job):
+    move_probe = "conditional_remote_move_to_localfs_destination_verifies_content"
+    move_source = (
+        root / "crates/transfer/src/executor/tests/move_safety.rs"
+    ).read_text(encoding="utf-8")
+    if (
+        not re.search(r"(?m)^    runs-on: windows-latest$", job)
+        or job.count(move_probe) != 1
+        or move_source.count(f"async fn {move_probe}()") != 1
+    ):
         return False
     steps = iter(ci_step_blocks(job))
     for name in names:
