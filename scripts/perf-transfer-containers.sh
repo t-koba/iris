@@ -55,7 +55,7 @@ Environment:
   IRIS_PERF_SMALL_BYTES      Small-file size in bytes (default: 16384).
   IRIS_PERF_SFTP_IMAGE       SFTP container image (default: atmoz/sftp:alpine).
   IRIS_PERF_SFTP_PORT        Host SFTP port (default: 2222).
-  IRIS_PERF_SFTP_SECURITY_SMOKE=1 force group15 and 128 KiB rekeys for compatibility coverage.
+  IRIS_PERF_SFTP_SECURITY_SMOKE=1 force group14-sha256 and 128 KiB rekeys.
   IRIS_PERF_READY_TIMEOUT_SECONDS Readiness deadline (default: 60).
   IRIS_PERF_SSH_KEYSCAN_TIMEOUT_SECONDS Per-scan timeout (default: 5).
   IRIS_PERF_SAMBA_IMAGE      Local Samba sha256 image ID (never a registry tag).
@@ -161,7 +161,7 @@ set -eu
 config=/etc/ssh/sshd_config
 temporary="${config}.iris-security-smoke"
 {
-  printf '%s\n' 'KexAlgorithms diffie-hellman-group15-sha512' 'RekeyLimit 128K'
+  printf '%s\n' 'KexAlgorithms diffie-hellman-group14-sha256' 'RekeyLimit 128K'
   cat "$config"
 } > "$temporary"
 chmod 644 "$temporary"
@@ -169,7 +169,7 @@ mv "$temporary" "$config"
 /usr/sbin/sshd -t
 SH
     then
-      echo "Could not configure the SFTP test server's group15/rekey settings" >&2
+      echo "Could not configure the SFTP test server's group14/rekey settings" >&2
       return 1
     fi
     docker restart "$sftp_container" >/dev/null || {
@@ -178,15 +178,15 @@ SH
     }
     wait_for_port 127.0.0.1 "$sftp_port" "SFTP security smoke container"
 
-    # Pin the configured host key directly because host ssh-keyscan may omit group15.
+    # Pin the configured host key directly because ssh-keyscan may not negotiate the forced KEX.
     # Derive its public half: some atmoz images ship the private key without a .pub sidecar.
     local effective_config host_key key_type key_data effective_kex effective_rekey
     effective_config="$(docker exec "$sftp_container" /usr/sbin/sshd -T)" || {
       echo "Could not inspect the SFTP test server's effective sshd configuration" >&2
       return 1
     }
-    effective_kex="$(grep -Fx 'kexalgorithms diffie-hellman-group15-sha512' <<<"$effective_config")" || {
-      echo "SFTP test server did not apply the group15-only KEX setting" >&2
+    effective_kex="$(grep -Fx 'kexalgorithms diffie-hellman-group14-sha256' <<<"$effective_config")" || {
+      echo "SFTP test server did not apply the group14-only KEX setting" >&2
       return 1
     }
     effective_rekey="$(grep -Fx 'rekeylimit 131072 0' <<<"$effective_config")" || {
