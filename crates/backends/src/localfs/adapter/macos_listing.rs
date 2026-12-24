@@ -244,7 +244,7 @@ use super::RawListEntry;
 use std::{
     collections::VecDeque,
     ffi::{c_int, c_void, OsString},
-    os::fd::AsFd,
+    os::fd::{AsFd, AsRawFd},
     os::unix::ffi::OsStringExt,
     path::PathBuf,
 };
