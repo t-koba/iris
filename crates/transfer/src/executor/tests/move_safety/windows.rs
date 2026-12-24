@@ -738,14 +738,9 @@ async fn check_localfs_retention(case: RetentionCase) {
                 before, after,
                 "in-place destination content mutation must preserve its native file identity"
             );
-            let BackendError::Internal(error) = result.unwrap_err() else {
-                panic!("expected a strong verification failure");
-            };
             assert!(
-                error
-                    .to_string()
-                    .starts_with("verify strong failed: hash mismatch:"),
-                "{error}"
+                matches!(&result, Err(BackendError::Conflict { .. })),
+                "a changed committed destination must block source removal: {result:?}"
             );
         }
         InvalidDirectory | MovedDirectory => assert!(matches!(
