@@ -1,6 +1,6 @@
 use super::*;
 use crate::test_fixtures::{
-    bigtiff_with_jpeg, cr3_with_jpeg, jpeg, temp_path, tiff, tiff_with_inline_strips,
+    bigtiff_with_jpeg, cr3_with_jpeg, ifd_entry, jpeg, temp_path, tiff, tiff_with_inline_strips,
     tiff_with_jpeg,
 };
 
@@ -22,6 +22,25 @@ fn size(result: Option<ThumbnailResult>) -> (u32, u32) {
 fn extracts_embedded_jpeg_from_structured_tiff_ifd() {
     let tiff = tiff_with_jpeg(64, &jpeg(48, 32));
     assert_eq!(size(thumbnail_of("dng", &tiff, 256)), (48, 32));
+}
+
+#[test]
+fn tiff_container_orientation_rotates_embedded_preview() {
+    // Primary IFD declares Orientation 6; the embedded 48x32 preview is
+    // stored unrotated, so the thumbnail must come out portrait (32x48)
+    // instead of passing the stored bytes through sideways.
+    let preview = jpeg(48, 32);
+    let tiff = tiff(
+        42,
+        &[
+            ifd_entry(0x0112, 3, 1, 6),
+            ifd_entry(0x0201, 4, 1, 64),
+            ifd_entry(0x0202, 4, 1, preview.len() as u32),
+        ],
+        64,
+        &preview,
+    );
+    assert_eq!(size(thumbnail_of("dng", &tiff, 256)), (32, 48));
 }
 
 #[test]

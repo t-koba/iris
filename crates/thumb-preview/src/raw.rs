@@ -165,14 +165,17 @@ pub fn extract_raw_thumbnail_with_hint(
     let ext = supported_raw_extension(file_path, extension_hint)?;
 
     let source = SourceFile::open(file_path)?;
-    let candidate = match ext.as_str() {
-        "cr3" => extract_cr3_embedded_jpeg(&source, max_dimension),
+    let (candidate, container_orientation) = match ext.as_str() {
+        "cr3" => (extract_cr3_embedded_jpeg(&source, max_dimension)?, None),
         #[cfg(feature = "raw-full")]
-        "raf" => extract_raf_embedded_jpeg(&source, max_dimension),
+        "raf" => (extract_raf_embedded_jpeg(&source, max_dimension)?, None),
         #[cfg(feature = "raw-full")]
-        "x3f" => extract_x3f_embedded_jpeg(&source, max_dimension),
-        _ => extract_tiff_embedded_jpeg(&source, max_dimension),
-    }?;
+        "x3f" => (extract_x3f_embedded_jpeg(&source, max_dimension)?, None),
+        _ => (
+            extract_tiff_embedded_jpeg(&source, max_dimension)?,
+            extract_tiff_orientation(&source),
+        ),
+    };
     if cancel_token.is_cancelled() {
         return None;
     }
@@ -192,6 +195,7 @@ pub fn extract_raw_thumbnail_with_hint(
         max_dimension,
         ThumbnailSource::EmbeddedPreview,
         ThumbnailSource::EmbeddedPreview,
+        container_orientation,
     )
 }
 
@@ -230,11 +234,17 @@ pub async fn extract_raw_thumbnail_from_backend(
                 _ => extract_tiff_embedded_jpeg(source, max_dimension),
             }?;
             let (width, height) = (candidate.width, candidate.height);
-            Some((candidate.into_bytes(source)?, width, height))
+            let orientation = match ext.as_str() {
+                "cr3" => None,
+                #[cfg(feature = "raw-full")]
+                "raf" | "x3f" => None,
+                _ => extract_tiff_orientation(source),
+            };
+            Some((candidate.into_bytes(source)?, width, height, orientation))
         },
         cancel_token,
     )?;
-    let Some((jpeg, width, height)) = found else {
+    let Some((jpeg, width, height, container_orientation)) = found else {
         return Ok(None);
     };
     ensure_not_cancelled(cancel_token)?;
@@ -251,6 +261,7 @@ pub async fn extract_raw_thumbnail_from_backend(
         max_dimension,
         ThumbnailSource::EmbeddedPreview,
         ThumbnailSource::EmbeddedPreview,
+        container_orientation,
     ))
 }
 

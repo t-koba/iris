@@ -270,6 +270,21 @@ fn tiff_type_size(field_type: u16) -> Option<usize> {
 
 /// Picks the best embedded JPEG among the IFD JPEG ranges, JPEG-compressed strips and tiles,
 /// and Panasonic JpgFromRaw tags.
+/// Orientation declared by the primary IFD of a TIFF-based RAW container;
+/// its embedded JPEG previews are stored unrotated.
+pub(super) fn extract_tiff_orientation(
+    source: &impl BlockingBinaryReader,
+) -> Option<image::metadata::Orientation> {
+    let tiff = Tiff::parse(source)?;
+    let (entries, _) = tiff.read_ifd(source, tiff.first_ifd)?;
+    let value = entries
+        .iter()
+        .find(|entry| entry.tag == TAG_ORIENTATION)
+        .and_then(|entry| tiff.first_value(source, entry))?;
+    let value = u8::try_from(value).ok()?;
+    image::metadata::Orientation::from_exif(value)
+}
+
 pub(super) fn extract_tiff_embedded_jpeg(
     source: &impl BlockingBinaryReader,
     max_dimension: u32,

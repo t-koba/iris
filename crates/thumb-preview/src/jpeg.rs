@@ -115,6 +115,9 @@ fn exif_long_value<'a>(
 
 fn extract_exif_thumbnail(tiff_data: &[u8], max_dimension: u32) -> Option<ThumbnailResult> {
     let exif_data = exif::Reader::new().read_raw(tiff_data.to_vec()).ok()?;
+    // The embedded preview is stored unrotated; the primary IFD's Orientation
+    // describes how it must be displayed.
+    let container_orientation = exif_field_orientation(&exif_data);
     let offset = exif_long_value(exif_data.fields(), exif::Tag::JPEGInterchangeFormat)?;
     let length = exif_long_value(exif_data.fields(), exif::Tag::JPEGInterchangeFormatLength)?;
     let start = offset as usize;
@@ -131,6 +134,7 @@ fn extract_exif_thumbnail(tiff_data: &[u8], max_dimension: u32) -> Option<Thumbn
         max_dimension,
         ThumbnailSource::EmbeddedPreview,
         ThumbnailSource::EmbeddedPreview,
+        container_orientation,
     )
 }
 
@@ -158,8 +162,20 @@ pub(crate) fn fit_existing_or_resize_jpeg(
     max_dimension: u32,
     passthrough_source: ThumbnailSource,
     resize_source: ThumbnailSource,
+    container_orientation: Option<image::metadata::Orientation>,
 ) -> Option<ThumbnailResult> {
-    if width <= max_dimension && height <= max_dimension {
+    // Passthrough keeps the encoded bytes: safe only when no rotation is
+    // needed, i.e. the bytes' own EXIF (if any, which the viewer honors) or
+    // the container declares no transform. A bare embedded preview under a
+    // rotated container must be decoded and re-encoded upright instead.
+    let effective_orientation = jpeg_bytes_orientation(&data).or(container_orientation);
+    if width <= max_dimension
+        && height <= max_dimension
+        && matches!(
+            effective_orientation,
+            None | Some(image::metadata::Orientation::NoTransforms)
+        )
+    {
         return Some(existing_jpeg_thumbnail(
             data,
             width,
@@ -168,9 +184,18 @@ pub(crate) fn fit_existing_or_resize_jpeg(
         ));
     }
 
-    let mut resized = decode_and_resize_fast_jpeg(&data, max_dimension)?;
+    let mut resized = decode_and_resize_fast_jpeg(&data, max_dimension, container_orientation)?;
     resized.source = resize_source;
     Some(resized)
+}
+
+/// Orientation declared by a JPEG's own APP1 EXIF segment, if present.
+fn jpeg_bytes_orientation(data: &[u8]) -> Option<image::metadata::Orientation> {
+    let tiff_data = jpeg_segments(data).find_map(|(marker, payload)| {
+        (marker == 0xE1 && payload.starts_with(b"Exif\0\0")).then(|| &payload[6..])
+    })?;
+    let exif = exif::Reader::new().read_raw(tiff_data.to_vec()).ok()?;
+    exif_field_orientation(&exif)
 }
 
 fn is_sof_marker(marker: u8) -> bool {
@@ -180,41 +205,51 @@ fn is_sof_marker(marker: u8) -> bool {
     )
 }
 
-fn decode_and_resize_fast_jpeg(data: &[u8], max_dimension: u32) -> Option<ThumbnailResult> {
-    decode_and_resize_fast(Cursor::new(data), max_dimension)
+fn decode_and_resize_fast_jpeg(
+    data: &[u8],
+    max_dimension: u32,
+    container_orientation: Option<image::metadata::Orientation>,
+) -> Option<ThumbnailResult> {
+    decode_and_resize_fast(Cursor::new(data), max_dimension, container_orientation)
 }
 
 fn decode_and_resize_from_path_fast_jpeg(
     file_path: &Path,
     max_dimension: u32,
 ) -> Option<ThumbnailResult> {
-    decode_and_resize_fast(BufReader::new(File::open(file_path).ok()?), max_dimension)
+    decode_and_resize_fast(
+        BufReader::new(File::open(file_path).ok()?),
+        max_dimension,
+        None,
+    )
 }
 
-/// Decodes at the smallest DCT scale that still covers `max_dimension`, then resizes.
-/// EXIF orientation recorded in the decoder's APP1 segment, if any.
-fn exif_orientation<R: std::io::Read>(
-    decoder: &JpegFastDecoder<R>,
-) -> image::metadata::Orientation {
-    let Some(exif_data) = decoder.exif_data() else {
-        return image::metadata::Orientation::NoTransforms;
-    };
-    let Ok(exif) = exif::Reader::new().read_raw(exif_data.to_vec()) else {
-        return image::metadata::Orientation::NoTransforms;
-    };
+/// Orientation tag of parsed EXIF fields, if present and valid.
+fn exif_field_orientation(exif: &exif::Exif) -> Option<image::metadata::Orientation> {
     let value = exif
         .fields()
         .find(|field| field.tag == exif::Tag::Orientation)
-        .and_then(|field| field.value.get_uint(0));
-    value
-        .and_then(|value| u8::try_from(value).ok())
-        .and_then(image::metadata::Orientation::from_exif)
-        .unwrap_or(image::metadata::Orientation::NoTransforms)
+        .and_then(|field| field.value.get_uint(0))?;
+    let value = u8::try_from(value).ok()?;
+    image::metadata::Orientation::from_exif(value)
 }
 
+/// Orientation recorded in the decoder's APP1 segment, if any.
+fn exif_orientation<R: std::io::Read>(
+    decoder: &JpegFastDecoder<R>,
+) -> Option<image::metadata::Orientation> {
+    let exif = exif::Reader::new()
+        .read_raw(decoder.exif_data()?.to_vec())
+        .ok()?;
+    exif_field_orientation(&exif)
+}
+
+/// Decodes at the smallest DCT scale that still covers `max_dimension`, then resizes and
+/// applies the effective orientation (the bytes' own EXIF wins over the container's).
 fn decode_and_resize_fast(
     reader: impl std::io::Read,
     max_dimension: u32,
+    container_orientation: Option<image::metadata::Orientation>,
 ) -> Option<ThumbnailResult> {
     let mut decoder = JpegFastDecoder::new(reader);
     // Refuse declared geometry past the shared preview ceiling before any
@@ -246,7 +281,11 @@ fn decode_and_resize_fast(
     )?;
     // Bake the EXIF orientation into the pixels: the re-encoded thumbnail
     // carries no EXIF, so portrait photos would otherwise display sideways.
-    decoded.apply_orientation(exif_orientation(&decoder));
+    decoded.apply_orientation(
+        exif_orientation(&decoder)
+            .or(container_orientation)
+            .unwrap_or(image::metadata::Orientation::NoTransforms),
+    );
     finalize_fast_decoded_image(decoded, max_dimension)
 }
 
@@ -352,14 +391,15 @@ mod tests {
     use super::*;
 
     /// A JPEG whose APP1 Exif segment carries `thumbnail` as its only IFD0 entry pair.
-    fn jpeg_with_exif_thumbnail(thumbnail: &[u8]) -> Vec<u8> {
+    fn jpeg_with_exif_thumbnail(thumbnail: &[u8], orientation: u16) -> Vec<u8> {
         let mut tiff = Vec::new();
         tiff.extend_from_slice(b"II\x2a\x00");
         tiff.extend_from_slice(&8u32.to_le_bytes());
-        tiff.extend_from_slice(&2u16.to_le_bytes());
-        let thumbnail_offset = 8 + 2 + 2 * 12 + 4;
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        let thumbnail_offset = 8 + 2 + 3 * 12 + 4;
         for (tag, value) in [
-            (0x0201u16, thumbnail_offset as u32),
+            (0x0112u16, u32::from(orientation)),
+            (0x0201, thumbnail_offset as u32),
             (0x0202, thumbnail.len() as u32),
         ] {
             tiff.extend_from_slice(&tag.to_le_bytes());
@@ -390,7 +430,7 @@ mod tests {
     #[test]
     fn embedded_exif_thumbnail_is_read_through_the_tiff_slice() {
         let thumbnail = encoded_jpeg(16, 16);
-        let result = extract_embedded_jpeg_thumbnail(&jpeg_with_exif_thumbnail(&thumbnail), 256)
+        let result = extract_embedded_jpeg_thumbnail(&jpeg_with_exif_thumbnail(&thumbnail, 1), 256)
             .expect("embedded preview");
         assert_eq!(result.source, ThumbnailSource::EmbeddedPreview);
         assert_eq!((result.width, result.height), (16, 16));
@@ -445,7 +485,7 @@ mod tests {
             inner: std::io::Cursor::new(header),
             exceeded: exceeded.clone(),
         };
-        let result = decode_and_resize_fast(reader, 512);
+        let result = decode_and_resize_fast(reader, 512, None);
         (result, exceeded.get())
     }
 
@@ -459,6 +499,18 @@ mod tests {
         let (result, exceeded) = decode_header_only(65535, 65535);
         assert!(result.is_none());
         assert!(!exceeded, "decoder read past the SOF header");
+    }
+
+    #[test]
+    fn embedded_thumbnail_applies_container_orientation() {
+        // Outer JPEG carries Orientation 6 in its primary IFD; the embedded
+        // 24x16 preview is stored unrotated and has no EXIF of its own. Even
+        // though it fits the requested size, passthrough would display it
+        // sideways, so extraction must return the rotated (16x24) preview.
+        let outer = jpeg_with_exif_thumbnail(&encoded_jpeg(24, 16), 6);
+        let result = extract_embedded_jpeg_thumbnail(&outer, 512).expect("embedded preview");
+        assert_eq!((result.width, result.height), (16, 24));
+        assert_eq!(result.source, ThumbnailSource::EmbeddedPreview);
     }
 
     #[test]
@@ -481,7 +533,7 @@ mod tests {
 
         // Orientation 2 (flip horizontal): the halves swap sides.
         let flipped = crate::test_fixtures::jpeg_with_orientation(bytes.clone(), 2);
-        let result = decode_and_resize_fast_jpeg(&flipped, 512).expect("flipped decode");
+        let result = decode_and_resize_fast_jpeg(&flipped, 512, None).expect("flipped decode");
         let decoded = image::load_from_memory(&result.data)
             .expect("decode flipped result")
             .to_rgb8();
@@ -498,7 +550,7 @@ mod tests {
 
         // Orientation 6 (rotate 90 clockwise): dimensions swap.
         let rotated = crate::test_fixtures::jpeg_with_orientation(bytes, 6);
-        let result = decode_and_resize_fast_jpeg(&rotated, 512).expect("rotated decode");
+        let result = decode_and_resize_fast_jpeg(&rotated, 512, None).expect("rotated decode");
         assert_eq!((result.width, result.height), (16, 32));
     }
 
