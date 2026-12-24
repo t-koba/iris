@@ -154,6 +154,27 @@ prepare_known_hosts() {
   mkdir -p "$home_dir/.ssh"
   chmod 700 "$home_dir/.ssh"
   if [[ "$sftp_security_smoke" == "1" ]]; then
+    # The published port can be open before the image finishes generating keys.
+    # Wait for a parseable host key before validating the forced sshd config.
+    if ! docker exec -i "$sftp_container" /bin/sh -s -- "$ready_timeout" <<'SH'
+set -eu
+timeout="$1"
+attempt=0
+while [ "$attempt" -lt "$timeout" ]; do
+  if [ -s /etc/ssh/ssh_host_ed25519_key ] &&
+      ssh-keygen -y -f /etc/ssh/ssh_host_ed25519_key >/dev/null 2>&1; then
+    exit 0
+  fi
+  attempt=$((attempt + 1))
+  sleep 1
+done
+echo "SFTP test server host key did not become ready" >&2
+exit 1
+SH
+    then
+      echo "SFTP test server did not finish generating its host key" >&2
+      return 1
+    fi
     # Configure the ephemeral server before any SSH connection. Prepending these
     # directives makes them win over the image's default sshd_config and includes.
     if ! docker exec -i "$sftp_container" /bin/sh -s <<'SH'
