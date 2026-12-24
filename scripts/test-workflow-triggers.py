@@ -679,13 +679,18 @@ def windows_localfs_move_probes_contract():
         "Windows LocalFS stable-ID rename regression",
     )
     move_probe = "conditional_remote_move_to_localfs_destination_verifies_content"
+    mutation_probe = f"{move_probe}_after_same_id_in_place_mutation"
     move_source = (
         root / "crates/transfer/src/executor/tests/move_safety.rs"
+    ).read_text(encoding="utf-8")
+    windows_move_source = (
+        root / "crates/transfer/src/executor/tests/move_safety/windows.rs"
     ).read_text(encoding="utf-8")
     if (
         not re.search(r"(?m)^    runs-on: windows-latest$", job)
         or job.count(move_probe) != 1
         or move_source.count(f"async fn {move_probe}()") != 1
+        or len(re.findall(rf"async fn {re.escape(mutation_probe)}\s*\(\s*\)", windows_move_source)) != 1
     ):
         return False
     steps = iter(ci_step_blocks(job))

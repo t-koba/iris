@@ -13,6 +13,7 @@ struct LocalFsPinMoveAdapter {
     delete_calls: AtomicU32,
     mid_copy_fault: Option<MidCopyFault>,
     corrupt_after_write: Option<std::path::PathBuf>,
+    corrupted_destination_ids: Arc<Mutex<Option<(StableId, StableId)>>>,
 }
 
 impl LocalFsPinMoveAdapter {
@@ -24,6 +25,7 @@ impl LocalFsPinMoveAdapter {
             delete_calls: AtomicU32::new(0),
             mid_copy_fault: None,
             corrupt_after_write: None,
+            corrupted_destination_ids: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -107,9 +109,12 @@ impl BackendAdapter for LocalFsPinMoveAdapter {
             .await?;
         if let Some(path) = &self.corrupt_after_write {
             // The real write has committed, but the relay cannot start verification yet.
+            let before = self.inner.get_stable_id(dst).await?;
             let mut bytes = fs::read(path).await.unwrap();
             bytes[0] ^= 1;
             fs::write(path, bytes).await.unwrap();
+            let after = self.inner.get_stable_id(dst).await?;
+            *self.corrupted_destination_ids.lock().unwrap() = Some((before, after));
         }
         Ok(outcome)
     }
@@ -284,7 +289,8 @@ async fn localfs_pinned_move_conflict_keeps_source_and_releases_pin() {
 }
 
 #[tokio::test]
-async fn localfs_pinned_move_destination_hash_mismatch_keeps_source_and_releases_pin() {
+async fn conditional_remote_move_to_localfs_destination_verifies_content_after_same_id_in_place_mutation(
+) {
     check_localfs_retention(RetentionCase::Mismatch).await;
 }
 
@@ -566,6 +572,7 @@ async fn check_localfs_retention(case: RetentionCase) {
     assert!(!src_backend.inner.capabilities().can_pin_move_source);
     assert!(!src_backend.inner.capabilities().can_conditional_trash);
     let (real, dst) = held.relay_target();
+    let observed_ids: Arc<Mutex<Option<(StableId, StableId)>>> = Arc::new(Mutex::new(None));
     let mut wrapped;
     let destination_backend: &dyn BackendAdapter = if case == Mismatch {
         // The fault adapter must own its inner backend, not borrow it.
@@ -575,6 +582,7 @@ async fn check_localfs_retention(case: RetentionCase) {
             dst.key.backend_id.clone(),
         ));
         wrapped.corrupt_after_write = Some(path.to_owned());
+        wrapped.corrupted_destination_ids = Arc::clone(&observed_ids);
         &wrapped
     } else {
         real
@@ -721,6 +729,15 @@ async fn check_localfs_retention(case: RetentionCase) {
             assert_eq!(error.to_string(), "transfer canceled");
         }
         Mismatch => {
+            let (before, after) = observed_ids
+                .lock()
+                .unwrap()
+                .take()
+                .expect("in-place mutation must record the committed destination identity");
+            assert_eq!(
+                before, after,
+                "in-place destination content mutation must preserve its native file identity"
+            );
             let BackendError::Internal(error) = result.unwrap_err() else {
                 panic!("expected a strong verification failure");
             };
