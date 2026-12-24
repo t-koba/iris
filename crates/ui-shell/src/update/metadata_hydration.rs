@@ -48,28 +48,40 @@ pub(crate) fn apply_metadata_hydration(
     pane_idx: usize,
     updates: Vec<EntryMetadataUpdate>,
 ) -> Task<Message> {
-    let mut changed = false;
-    let mut kind_changed = false;
+    let mut updated_indices = Vec::new();
+    let mut has_updates = false;
 
     {
         let pane = state.pane_mut(pane_idx);
+        let metadata_sort = metadata_affects_sort_order(pane.sort_key);
+        let metadata_filter = metadata_affects_visible_projection(pane);
         for update in updates {
             pane.metadata_hydration_inflight
                 .remove(&update.object_ref.key);
+            let Some(index) = pane.entry_index_by_object_key(&update.object_ref.key) else {
+                continue;
+            };
             let Some(entry) = pane.entry_mut_by_object_key(&update.object_ref.key) else {
                 continue;
             };
+            has_updates = true;
 
             match update.result {
                 Ok(metadata) => {
                     let old_kind = list_entry_kind(entry);
                     let old_is_dir = entry.is_dir || !entry.is_type_known;
                     let old_size = entry.size;
-                    let was_dir = entry.is_dir;
                     apply_metadata_to_entry(entry, metadata);
                     let new_kind = list_entry_kind(entry);
                     let new_is_dir = entry.is_dir || !entry.is_type_known;
                     let new_size = entry.size;
+                    if metadata_sort
+                        || metadata_filter
+                        || old_is_dir != new_is_dir
+                        || old_kind != new_kind
+                    {
+                        updated_indices.push(index);
+                    }
                     app_runtime().cache_list_entry_metadata(
                         &entry.object_ref,
                         if entry.is_dir && entry.is_type_known {
@@ -80,31 +92,20 @@ pub(crate) fn apply_metadata_hydration(
                         entry.mtime,
                         None,
                     );
-                    if was_dir != entry.is_dir || old_kind != new_kind {
-                        kind_changed = true;
-                    }
-                    changed = true;
                     pane.facet_counts
                         .remove_values(old_kind, old_is_dir, old_size);
                     pane.facet_counts.add_values(new_kind, new_is_dir, new_size);
                 }
                 Err(_) => {
                     entry.is_inaccessible = true;
-                    changed = true;
                 }
             }
         }
 
-        if changed {
-            if kind_changed || metadata_affects_sort_order(pane.sort_key) {
-                pane.sort_entries();
-            } else if metadata_affects_visible_projection(pane) {
-                pane.rebuild_visible_indices();
-            }
-        }
+        pane.update_visible_entries(&updated_indices);
     }
 
-    if changed {
+    if has_updates {
         return schedule_visible_metadata_hydration(state, pane_idx);
     }
 
@@ -210,6 +211,75 @@ mod tests {
                 name,
                 false,
             )
+        }
+    }
+
+    #[test]
+    fn metadata_projection_updates_match_full_rebuild() {
+        fn state_with_filtered_sizes() -> AppState {
+            let mut state = AppState::default();
+            let pane = state.pane_mut(0);
+            pane.sort_key = SortKey::Size;
+            let mut entries = (0..4)
+                .map(|index| entry("/remote", index, MetadataLevel::L0))
+                .collect::<Vec<_>>();
+            entries[0].metadata_level = MetadataLevel::L1;
+            entries[0].size = Some(10);
+            entries[2].metadata_level = MetadataLevel::L1;
+            entries[2].size = Some(30);
+            pane.replace_entries(entries);
+            pane.set_filter_query("size:>20".to_string());
+            pane.selected_indices.insert(2);
+            pane.focused_index = Some(2);
+            pane.selection_anchor_key = pane.entry_object_key(2).cloned();
+            state
+        }
+
+        fn apply_size(pane: &mut crate::state::PaneState, index: usize, size: u64) {
+            let key = pane.entries[index].object_ref.key.clone();
+            apply_metadata_to_entry(
+                pane.entry_mut_by_object_key(&key).unwrap(),
+                MetadataResult {
+                    level: MetadataLevel::L1,
+                    is_dir: false,
+                    is_type_known: true,
+                    size: Some(size),
+                    mtime: None,
+                    ctime: None,
+                    content_type: None,
+                    etag: None,
+                },
+            );
+        }
+
+        let mut incremental = state_with_filtered_sizes();
+        let mut reference = state_with_filtered_sizes();
+        let changed_indices = [3, 1, 2, 1];
+        for (size, index) in [(25, 1), (5, 2), (25, 3)] {
+            apply_size(incremental.pane_mut(0), index, size);
+            apply_size(reference.pane_mut(0), index, size);
+        }
+
+        incremental
+            .pane_mut(0)
+            .update_visible_entries(&changed_indices);
+        reference.pane_mut(0).rebuild_visible_indices();
+
+        let incremental = incremental.pane(0);
+        let reference = reference.pane(0);
+        assert_eq!(incremental.visible_indices(), reference.visible_indices());
+        assert_eq!(incremental.visible_indices(), &[1, 3]);
+        assert_eq!(incremental.selected_indices, reference.selected_indices);
+        assert_eq!(incremental.focused_index, reference.focused_index);
+        assert_eq!(
+            incremental.selection_anchor_key,
+            reference.selection_anchor_key
+        );
+        for index in 0..4 {
+            assert_eq!(
+                incremental.visible_position(index),
+                reference.visible_position(index)
+            );
         }
     }
 

@@ -736,6 +736,41 @@ impl PaneState {
         };
         sort_visible_indices_by(&self.entries, &mut indices, self.sort_key, self.sort_order);
         self.visible_entry_indices = indices;
+        self.finish_visible_projection();
+    }
+
+    pub(crate) fn update_visible_entries(&mut self, changed_indices: &[EntryIndex]) {
+        let mut changed_indices = changed_indices.to_vec();
+        changed_indices.sort_unstable();
+        changed_indices.dedup();
+        if changed_indices.is_empty() {
+            return;
+        }
+        let changed_set: HashSet<_> = changed_indices.iter().copied().collect();
+
+        self.visible_entry_indices
+            .retain(|index| !changed_set.contains(index));
+        let mut incoming_indices: Vec<_> = changed_indices
+            .into_iter()
+            .filter(|index| self.entry_matches_filter(entry_offset(*index)))
+            .collect();
+        sort_visible_indices_by(
+            &self.entries,
+            &mut incoming_indices,
+            self.sort_key,
+            self.sort_order,
+        );
+        merge_visible_indices_by(
+            &self.entries,
+            &mut self.visible_entry_indices,
+            incoming_indices,
+            self.sort_key,
+            self.sort_order,
+        );
+        self.finish_visible_projection();
+    }
+
+    fn finish_visible_projection(&mut self) {
         self.rebuild_visible_entry_positions();
         self.rebuild_visible_grid_sections();
         self.rebuild_list_row_offsets();
