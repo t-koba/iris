@@ -155,7 +155,7 @@ fn is_local_macos_mount(path: &Path, table: &str) -> bool {
             path.starts_with(&mount).then_some((mount, local))
         })
         .collect();
-    is_longest_mount_local(candidates)
+    is_longest_mount_allowed(candidates)
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -164,7 +164,7 @@ fn is_local_windows_drive_type(drive_type: u32) -> bool {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
-fn is_longest_mount_local(candidates: Vec<(PathBuf, bool)>) -> bool {
+fn is_longest_mount_allowed(candidates: Vec<(PathBuf, bool)>) -> bool {
     let Some(longest) = candidates
         .iter()
         .map(|(mount, _)| mount.as_os_str().len())
@@ -208,7 +208,11 @@ fn is_known_local_linux_filesystem(fs: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn is_local_linux_mount(path: &Path, table: &str) -> bool {
+fn is_linux_mount_allowed(
+    path: &Path,
+    table: &str,
+    filesystem_is_allowed: fn(&str) -> bool,
+) -> bool {
     let candidates = table
         .lines()
         .filter_map(|line| {
@@ -217,10 +221,69 @@ fn is_local_linux_mount(path: &Path, table: &str) -> bool {
             let mount = PathBuf::from(unescape_proc_mount_path(fields.next()?));
             let fs = fields.next()?;
             path.starts_with(&mount)
-                .then_some((mount, is_known_local_linux_filesystem(fs)))
+                .then_some((mount, filesystem_is_allowed(fs)))
         })
         .collect();
-    is_longest_mount_local(candidates)
+    is_longest_mount_allowed(candidates)
+}
+
+#[cfg(target_os = "linux")]
+fn is_local_linux_mount(path: &Path, table: &str) -> bool {
+    is_linux_mount_allowed(path, table, is_known_local_linux_filesystem)
+}
+
+#[cfg(target_os = "linux")]
+fn is_known_local_or_network_linux_filesystem(fs: &str) -> bool {
+    is_known_local_linux_filesystem(fs)
+        || matches!(
+            linux_volume_kind(fs),
+            VolumeKind::Smb | VolumeKind::Nfs | VolumeKind::OtherNetwork
+        )
+}
+
+#[cfg(target_os = "linux")]
+fn is_known_local_or_network_linux_mount(path: &Path, table: &str) -> bool {
+    is_linux_mount_allowed(path, table, is_known_local_or_network_linux_filesystem)
+}
+
+/// Whether an absolute, canonical Linux path is on a recognized local or
+/// network filesystem. Unknown mounts, including unrecognized FUSE filesystems,
+/// are not proof of an expected content-read path.
+#[cfg(target_os = "linux")]
+pub fn is_known_local_or_network_filesystem(path: &Path) -> bool {
+    if let Some(known_network_mount) = known_gvfs_network_path(path) {
+        return known_network_mount;
+    }
+    let Ok(table) = std::fs::read_to_string("/proc/mounts") else {
+        return false;
+    };
+    is_known_local_or_network_linux_mount(path, &table)
+}
+
+#[cfg(target_os = "linux")]
+fn known_gvfs_network_path(path: &Path) -> Option<bool> {
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")?;
+    known_gvfs_network_path_under(path, &PathBuf::from(runtime_dir).join("gvfs"))
+}
+
+#[cfg(target_os = "linux")]
+fn known_gvfs_network_path_under(path: &Path, gvfs_root: &Path) -> Option<bool> {
+    let relative = match path.strip_prefix(gvfs_root) {
+        Ok(relative) => relative,
+        Err(_) => return None,
+    };
+    let Some(mount_name) = relative.components().next() else {
+        return Some(false);
+    };
+    let Some(mount_name) = mount_name.as_os_str().to_str() else {
+        return Some(false);
+    };
+    Some(parse_gvfs_mount_name(mount_name).is_some_and(|(kind, _)| {
+        matches!(
+            kind,
+            VolumeKind::Smb | VolumeKind::Nfs | VolumeKind::OtherNetwork
+        )
+    }))
 }
 
 fn sort_mounted_volumes(volumes: &mut [MountedVolume]) {
@@ -1035,16 +1098,16 @@ mod tests {
     fn drive_move_fails_closed_on_ambiguous_mounts() {
         let root = PathBuf::from("/");
         let mount = PathBuf::from("/mnt/share");
-        assert!(is_longest_mount_local(vec![
+        assert!(is_longest_mount_allowed(vec![
             (root.clone(), true),
             (mount.clone(), true),
         ]));
-        assert!(!is_longest_mount_local(vec![
+        assert!(!is_longest_mount_allowed(vec![
             (root, true),
             (mount.clone(), true),
             (mount, false),
         ]));
-        assert!(!is_longest_mount_local(Vec::new()));
+        assert!(!is_longest_mount_allowed(Vec::new()));
     }
 
     #[cfg(target_os = "linux")]
@@ -1070,6 +1133,56 @@ mod tests {
             Path::new("/mnt/cloud/photo.jpg"),
             table
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn preview_mount_policy_allows_recognized_network_but_blocks_unknown_fuse() {
+        let table = concat!(
+            "disk / ext4 rw 0 0\n",
+            "server:/photos /mnt/nfs nfs4 rw 0 0\n",
+            "//server/photos /mnt/smb cifs rw 0 0\n",
+            "server:/photos /mnt/sshfs fuse.sshfs rw 0 0\n",
+            "server /mnt/dav davfs rw 0 0\n",
+            "cloud /mnt/cloud fuse.rclone rw 0 0\n",
+        );
+        for path in [
+            "/home/user/photo.jpg",
+            "/mnt/nfs/photo.jpg",
+            "/mnt/smb/photo.jpg",
+            "/mnt/sshfs/photo.jpg",
+            "/mnt/dav/photo.jpg",
+        ] {
+            assert!(is_known_local_or_network_linux_mount(
+                Path::new(path),
+                table
+            ));
+        }
+        assert!(!is_known_local_or_network_linux_mount(
+            Path::new("/mnt/cloud/photo.jpg"),
+            table
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gvfs_network_paths_are_recognized_without_allowing_unknown_entries() {
+        let root = Path::new("/run/user/1000/gvfs");
+        assert_eq!(
+            known_gvfs_network_path_under(
+                &root.join("smb-share:server=nas,share=photos/photo.jpg"),
+                root
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            known_gvfs_network_path_under(&root.join("unknown:mount=file/photo.jpg"), root),
+            Some(false)
+        );
+        assert_eq!(
+            known_gvfs_network_path_under(Path::new("/home/user/photo.jpg"), root),
+            None
+        );
     }
 
     #[test]

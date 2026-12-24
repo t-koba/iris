@@ -432,8 +432,8 @@ fn stat_has_hydration_risk(path: &Path) -> bool {
 
 /// Whether automatic local media probes may hydrate or fetch this source.
 /// Windows and macOS expose per-file cloud-placeholder state. Linux has no
-/// generic FUSE placeholder protocol, so only a positively known local mount
-/// is opened; remote and unknown mounts are skipped before reading contents.
+/// generic FUSE placeholder protocol, so recognized local and network mounts
+/// are opened; unknown mounts are skipped before reading contents.
 /// This pre-open observation cannot prevent a mount from changing before open.
 pub(super) fn source_may_hydrate(path: &Path) -> bool {
     #[cfg(any(windows, target_os = "macos"))]
@@ -443,7 +443,9 @@ pub(super) fn source_may_hydrate(path: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {
         std::fs::canonicalize(path)
-            .map(|canonical| !iris_platform_integration::mount::is_local_filesystem(&canonical))
+            .map(|canonical| {
+                !iris_platform_integration::mount::is_known_local_or_network_filesystem(&canonical)
+            })
             .unwrap_or(true)
     }
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]

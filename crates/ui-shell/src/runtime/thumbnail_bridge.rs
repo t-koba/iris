@@ -314,7 +314,7 @@ impl AppRuntime {
         // Keep synchronous local filesystem checks and decodes off async workers.
         // Hydration-risk sources are rejected before even the local existence
         // check: Windows/macOS use placeholder flags, while Linux requires a
-        // positively known local filesystem before automatic content reads.
+        // recognized local or network filesystem before automatic content reads.
         let local_generated = if resolved.kind == VolumeKind::Local {
             let path = path.to_path_buf();
             let hint = hint.clone();
