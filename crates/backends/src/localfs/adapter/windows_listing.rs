@@ -76,7 +76,10 @@ fn parse_records(buffer: &[u8], written: usize) -> Vec<Record> {
         if !name_length.is_multiple_of(2) {
             break;
         }
-        let Some(name_bytes) = record.get(FILE_NAME_OFFSET..FILE_NAME_OFFSET + name_length) else {
+        let Some(name_end) = FILE_NAME_OFFSET.checked_add(name_length) else {
+            break;
+        };
+        let Some(name_bytes) = record.get(FILE_NAME_OFFSET..name_end) else {
             break;
         };
         let mut name = Vec::with_capacity(name_length / 2);
@@ -94,7 +97,14 @@ fn parse_records(buffer: &[u8], written: usize) -> Vec<Record> {
         if next == 0 {
             break;
         }
-        offset += next as usize;
+        let next = next as usize;
+        if next < name_end {
+            break;
+        }
+        let Some(next_offset) = offset.checked_add(next) else {
+            break;
+        };
+        offset = next_offset;
     }
     records
 }
@@ -359,6 +369,23 @@ mod tests {
             1
         );
         assert_eq!(parse_records(&buffer, 0).len(), 0);
+    }
+
+    #[test]
+    fn stops_before_an_overlapping_record() {
+        // The invalid offset lands in the first name; the next record's
+        // unused bytes would otherwise look like a second name, "x".
+        let mut second = record(&[], 0x0002_0000, 0);
+        second[FILE_NAME_OFFSET - 2..FILE_NAME_OFFSET].copy_from_slice(&[b'x', 0]);
+        let mut buffer = chain(vec![record(&[b'a' as u16], 0, 0), second]);
+        buffer[NEXT_ENTRY_OFFSET..NEXT_ENTRY_OFFSET + 4]
+            .copy_from_slice(&(FILE_NAME_OFFSET as u32).to_ne_bytes());
+
+        let names: Vec<Vec<u16>> = parse_records(&buffer, buffer.len())
+            .into_iter()
+            .map(|record| record.name)
+            .collect();
+        assert_eq!(names, vec![vec![b'a' as u16]]);
     }
 
     #[test]
