@@ -127,6 +127,27 @@ fn generic_image_limits() -> image::Limits {
     limits
 }
 
+/// Decodes with the container's declared EXIF orientation baked into the
+/// pixels. Re-encoded thumbnails carry no EXIF, so without this portrait
+/// phone/camera photos would display sideways even though passthrough
+/// originals (which keep their EXIF) rotate correctly in the viewer.
+fn decode_applied_orientation<R: std::io::BufRead + std::io::Seek>(
+    reader: image::ImageReader<R>,
+    limits: &mut image::Limits,
+) -> Option<image::DynamicImage> {
+    use image::ImageDecoder as _;
+    let mut decoder = reader.into_decoder().ok()?;
+    // `ImageReader::decode` refuses buffers past the allocation budget
+    // before decoding; `into_decoder` alone does not, so keep that check.
+    limits.reserve(decoder.total_bytes()).ok()?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
+    image.apply_orientation(orientation);
+    Some(image)
+}
+
 /// Decodes a generic image from a path only when its declared geometry fits
 /// the shared preview ceiling (`modern_image::preview_dimensions_supported`).
 /// The header probe runs first because some decoders size their output buffer
@@ -140,8 +161,9 @@ fn decode_generic_image_path(file_path: &Path) -> Option<image::DynamicImage> {
         return None;
     }
     let mut reader = image::ImageReader::open(file_path).ok()?;
-    reader.limits(generic_image_limits());
-    reader.decode().ok()
+    let mut limits = generic_image_limits();
+    reader.limits(limits.clone());
+    decode_applied_orientation(reader, &mut limits)
 }
 
 fn decode_generic_image_bytes(data: &[u8]) -> Option<image::DynamicImage> {
@@ -156,8 +178,9 @@ fn decode_generic_image_bytes(data: &[u8]) -> Option<image::DynamicImage> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(data))
         .with_guessed_format()
         .ok()?;
-    reader.limits(generic_image_limits());
-    reader.decode().ok()
+    let mut limits = generic_image_limits();
+    reader.limits(limits.clone());
+    decode_applied_orientation(reader, &mut limits)
 }
 
 /// Service renditions are untrusted: never pass encoded bytes straight to the cache.
@@ -179,8 +202,12 @@ pub(crate) fn decode_direct(
     limits.max_image_width = Some(policy.max_edge_px);
     limits.max_image_height = Some(policy.max_edge_px);
     limits.max_alloc = Some(policy.max_alloc_bytes);
-    reader.limits(limits);
-    let mut result = encode_resized_image(reader.decode().ok()?, max_dimension, None)?;
+    reader.limits(limits.clone());
+    let mut result = encode_resized_image(
+        decode_applied_orientation(reader, &mut limits)?,
+        max_dimension,
+        None,
+    )?;
     result.source = ThumbnailSource::DirectApi;
     Some(result)
 }
@@ -874,6 +901,29 @@ mod tests {
         assert_eq!(result.format, ImageFormat::Jpeg);
         assert_eq!(result.source, ThumbnailSource::FullDecode);
         assert_eq!((result.width, result.height), (18, 12));
+    }
+
+    #[test]
+    fn generic_jpeg_thumbnail_applies_exif_orientation() {
+        // 24x16 stored pixels with Orientation 6 (rotate 90 clockwise): the
+        // re-encoded thumbnail must come out portrait, not landscape.
+        let bytes =
+            crate::test_fixtures::jpeg_with_orientation(crate::test_fixtures::jpeg(24, 16), 6);
+        let result = extract_image_thumbnail_from_bytes(
+            &bytes,
+            &ThumbnailHint {
+                max_dimension: 8,
+                preferred_formats: vec![ImageFormat::Jpeg],
+            },
+        )
+        .expect("decode oriented jpeg thumbnail");
+        assert_eq!(result.width.max(result.height), 8);
+        assert!(
+            result.height > result.width,
+            "orientation 6 not applied: {}x{}",
+            result.width,
+            result.height
+        );
     }
 
     #[test]

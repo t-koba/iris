@@ -34,6 +34,29 @@ pub fn jpeg(width: u32, height: u32) -> Vec<u8> {
     output.into_inner()
 }
 
+/// `jpeg` with an EXIF Orientation tag (value 1-8) inserted as an APP1
+/// segment right after the SOI marker.
+pub fn jpeg_with_orientation(mut jpeg: Vec<u8>, orientation: u16) -> Vec<u8> {
+    assert_eq!(&jpeg[..2], b"\xFF\xD8", "fixture must be a JPEG");
+    let tiff = tiff(
+        42,
+        &[ifd_entry(
+            0x0112,
+            TIFF_TYPE_SHORT,
+            1,
+            u32::from(orientation),
+        )],
+        0,
+        &[],
+    );
+    let mut app1 = vec![0xFF, 0xE1];
+    app1.extend_from_slice(&((2 + 6 + tiff.len()) as u16).to_be_bytes());
+    app1.extend_from_slice(b"Exif\0\0");
+    app1.extend_from_slice(&tiff);
+    jpeg.splice(2..2, app1);
+    jpeg
+}
+
 /// A path in the temp directory that no other test uses.
 pub fn temp_path(extension: &str) -> PathBuf {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

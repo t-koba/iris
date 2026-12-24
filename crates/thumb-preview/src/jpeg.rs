@@ -192,6 +192,26 @@ fn decode_and_resize_from_path_fast_jpeg(
 }
 
 /// Decodes at the smallest DCT scale that still covers `max_dimension`, then resizes.
+/// EXIF orientation recorded in the decoder's APP1 segment, if any.
+fn exif_orientation<R: std::io::Read>(
+    decoder: &JpegFastDecoder<R>,
+) -> image::metadata::Orientation {
+    let Some(exif_data) = decoder.exif_data() else {
+        return image::metadata::Orientation::NoTransforms;
+    };
+    let Ok(exif) = exif::Reader::new().read_raw(exif_data.to_vec()) else {
+        return image::metadata::Orientation::NoTransforms;
+    };
+    let value = exif
+        .fields()
+        .find(|field| field.tag == exif::Tag::Orientation)
+        .and_then(|field| field.value.get_uint(0));
+    value
+        .and_then(|value| u8::try_from(value).ok())
+        .and_then(image::metadata::Orientation::from_exif)
+        .unwrap_or(image::metadata::Orientation::NoTransforms)
+}
+
 fn decode_and_resize_fast(
     reader: impl std::io::Read,
     max_dimension: u32,
@@ -218,12 +238,15 @@ fn decode_and_resize_fast(
     let _ = decoder.scale(req, req).ok()?;
     let pixels = decoder.decode().ok()?;
     let info = decoder.info()?;
-    let decoded = dynamic_from_fast_pixels(
+    let mut decoded = dynamic_from_fast_pixels(
         info.width as u32,
         info.height as u32,
         info.pixel_format,
         pixels,
     )?;
+    // Bake the EXIF orientation into the pixels: the re-encoded thumbnail
+    // carries no EXIF, so portrait photos would otherwise display sideways.
+    decoded.apply_orientation(exif_orientation(&decoder));
     finalize_fast_decoded_image(decoded, max_dimension)
 }
 
@@ -436,6 +459,47 @@ mod tests {
         let (result, exceeded) = decode_header_only(65535, 65535);
         assert!(result.is_none());
         assert!(!exceeded, "decoder read past the SOF header");
+    }
+
+    #[test]
+    fn fast_jpeg_applies_exif_orientation() {
+        // Stored pixels: left half red, right half blue.
+        let image = image::RgbImage::from_fn(32, 16, |x, _| {
+            if x < 16 {
+                image::Rgb([255, 0, 0])
+            } else {
+                image::Rgb([0, 0, 255])
+            }
+        });
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Jpeg,
+            )
+            .expect("encode halves jpeg");
+
+        // Orientation 2 (flip horizontal): the halves swap sides.
+        let flipped = crate::test_fixtures::jpeg_with_orientation(bytes.clone(), 2);
+        let result = decode_and_resize_fast_jpeg(&flipped, 512).expect("flipped decode");
+        let decoded = image::load_from_memory(&result.data)
+            .expect("decode flipped result")
+            .to_rgb8();
+        let left = decoded.get_pixel(2, 8);
+        let right = decoded.get_pixel(29, 8);
+        assert!(
+            left[2] > left[0],
+            "left half should be blue after flip: {left:?}"
+        );
+        assert!(
+            right[0] > right[2],
+            "right half should be red after flip: {right:?}"
+        );
+
+        // Orientation 6 (rotate 90 clockwise): dimensions swap.
+        let rotated = crate::test_fixtures::jpeg_with_orientation(bytes, 6);
+        let result = decode_and_resize_fast_jpeg(&rotated, 512).expect("rotated decode");
+        assert_eq!((result.width, result.height), (16, 32));
     }
 
     #[test]
