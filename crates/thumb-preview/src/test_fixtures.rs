@@ -334,6 +334,8 @@ pub struct MemoryBackend {
     pub content_length: Option<Option<u64>>,
     pub bytes_read: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub disable_range_reads: bool,
+    /// Ignore requested ranges to exercise bounded consumers of invalid backend responses.
+    pub ignore_range_reads: bool,
     pub range_read_error: Option<&'static str>,
     pub mismatch_range_response: bool,
     /// Cancel a range request from within the backend, then simulate pending I/O.
@@ -408,15 +410,19 @@ impl BackendAdapter for MemoryBackend {
             }
         }
         let len = self.bytes.len();
-        let (start, end) = match &range {
-            Some(range) => {
-                let start = (range.offset as usize).min(len);
-                let end = range
-                    .length
-                    .map_or(len, |length| start.saturating_add(length as usize).min(len));
-                (start, end)
+        let (start, end) = if range.is_some() && self.ignore_range_reads {
+            (0, len)
+        } else {
+            match &range {
+                Some(range) => {
+                    let start = (range.offset as usize).min(len);
+                    let end = range
+                        .length
+                        .map_or(len, |length| start.saturating_add(length as usize).min(len));
+                    (start, end)
+                }
+                None => (0, len),
             }
-            None => (0, len),
         };
         let data = self.bytes[start..end].to_vec();
         Ok(ReadHandle {

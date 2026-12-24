@@ -314,6 +314,43 @@ async fn remote_pdf_with_no_thumbnail_does_not_fall_back_to_full_download() {
 }
 
 #[tokio::test]
+async fn read_partial_rejects_inconsistent_or_oversized_ranges() {
+    let token = CancellationToken::new();
+    let object = object("image.png");
+
+    let truncated = MemoryBackend {
+        bytes: vec![1, 2, 3],
+        content_length: Some(Some(4)),
+        ..MemoryBackend::default()
+    };
+    assert!(read_partial(&truncated, &object, 0, 8, &token)
+        .await
+        .is_err());
+
+    let mismatched = MemoryBackend {
+        bytes: vec![1; 8],
+        mismatch_range_response: true,
+        ..MemoryBackend::default()
+    };
+    assert!(read_partial(&mismatched, &object, 0, 8, &token)
+        .await
+        .is_err());
+
+    let bytes_read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ignores_range = MemoryBackend {
+        bytes: vec![1; 1024],
+        bytes_read: bytes_read.clone(),
+        content_length: Some(None),
+        ignore_range_reads: true,
+        ..MemoryBackend::default()
+    };
+    assert!(read_partial(&ignores_range, &object, 0, 8, &token)
+        .await
+        .is_err());
+    assert_eq!(bytes_read.load(std::sync::atomic::Ordering::Relaxed), 9);
+}
+
+#[tokio::test]
 async fn generate_does_not_redownload_a_complete_short_remote_probe() {
     let image = image::DynamicImage::new_rgba8(1, 1);
     let mut png_bytes = Vec::new();

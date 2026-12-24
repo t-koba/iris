@@ -623,13 +623,38 @@ async fn read_partial(
         )
         .await?;
 
-    let mut data = Vec::with_capacity(length as usize);
-    let mut reader = handle.stream;
+    let invalid_range = || {
+        BackendError::Internal(Box::new(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "backend returned an unexpected thumbnail range",
+        )))
+    };
+    let declared_length = handle.content_length;
+    if handle.content_range.as_ref().is_some_and(|range| {
+        range.offset != offset
+            || range
+                .length
+                .is_some_and(|range_length| range_length > length)
+    }) || declared_length.is_some_and(|range_length| range_length > length)
+    {
+        return Err(invalid_range());
+    }
+
+    let capacity =
+        usize::try_from(length).map_err(|error| BackendError::Internal(Box::new(error)))?;
+    let mut data = Vec::with_capacity(capacity);
+    let reader = handle.stream;
     reader
+        .take(length.saturating_add(1))
         .read_to_end(&mut data)
         .await
         .map_err(|e| BackendError::Internal(Box::new(e)))?;
     ensure_not_cancelled(cancel_token)?;
+
+    let actual_length = data.len() as u64;
+    if actual_length > length || declared_length.is_some_and(|expected| expected != actual_length) {
+        return Err(invalid_range());
+    }
 
     Ok(data)
 }
