@@ -58,8 +58,7 @@ fn system_time(sec: i64, nsec: i64) -> Option<SystemTime> {
     if !(0..1_000_000_000).contains(&nsec) || (sec == 0 && nsec == 0) {
         return None;
     }
-    let nanos =
-        i128::try_from(sec).ok()?.checked_mul(1_000_000_000)? + i128::try_from(nsec).ok()?;
+    let nanos = i128::from(sec).checked_mul(1_000_000_000)? + i128::from(nsec);
     let duration = Duration::from_nanos(u64::try_from(nanos.unsigned_abs()).ok()?);
     if nanos >= 0 {
         UNIX_EPOCH.checked_add(duration)
