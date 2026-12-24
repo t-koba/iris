@@ -6,8 +6,6 @@ mod listing_paths;
 mod macos_listing;
 mod native_paths;
 mod staged_writes;
-#[cfg(windows)]
-mod windows_listing;
 
 fn root_ref(backend_id: &BackendId) -> ObjectRef {
     ObjectRef {

@@ -1,7 +1,5 @@
 #[cfg(any(target_os = "macos", test))]
 mod macos_listing;
-#[cfg(any(windows, test))]
-mod windows_listing;
 
 #[cfg(test)]
 use super::staged_write::install_with_conflict_using;
@@ -132,10 +130,8 @@ impl From<std::io::Result<std::fs::FileType>> for RawEntryType {
     }
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(target_os = "macos"))]
 type DirectoryReader = std::fs::ReadDir;
-#[cfg(windows)]
-type DirectoryReader = windows_listing::BulkDir;
 #[cfg(target_os = "macos")]
 type DirectoryReader = macos_listing::BulkDir;
 
@@ -573,20 +569,16 @@ fn local_name_entry(
     }
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(target_os = "macos"))]
 fn open_directory(path: PathBuf) -> std::io::Result<DirectoryReader> {
     std::fs::read_dir(path)
-}
-#[cfg(windows)]
-fn open_directory(path: PathBuf) -> std::io::Result<DirectoryReader> {
-    windows_listing::BulkDir::open(path)
 }
 #[cfg(target_os = "macos")]
 fn open_directory(path: PathBuf) -> std::io::Result<DirectoryReader> {
     macos_listing::BulkDir::open(path)
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(target_os = "macos"))]
 fn read_directory_batch(
     read_dir: &mut DirectoryReader,
     want: usize,
@@ -606,7 +598,7 @@ fn read_directory_batch(
     }
     None
 }
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn read_directory_batch(
     read_dir: &mut DirectoryReader,
     want: usize,

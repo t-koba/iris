@@ -20,7 +20,6 @@ ALLOWED_FILES = frozenset(
     {
         "crates/backends/src/common.rs",
         "crates/backends/src/common/windows.rs",
-        "crates/backends/src/localfs/adapter/windows_listing.rs",
         "crates/backends/src/localfs/adapter/macos_listing.rs",
         "crates/backends/src/localfs/reflink.rs",
         "crates/backends/src/localfs/stable_id.rs",
