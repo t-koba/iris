@@ -516,23 +516,20 @@ impl ThumbnailPipeline {
 }
 
 fn classify_content_type(content_type: Option<&str>) -> Option<MediaFormat> {
-    let ct = content_type?.to_lowercase();
-    if ct.contains("jpeg") || ct.contains("jpg") {
-        Some(MediaFormat::Jpeg)
-    } else if ct.contains("pdf") {
-        Some(MediaFormat::Pdf)
-    } else if ct.contains("video") {
-        Some(MediaFormat::Video)
-    } else if is_raw_content_type(&ct) {
-        Some(MediaFormat::Raw)
-    } else if ct.starts_with("image/")
-        || ct.contains("vnd.ms-photo")
-        || ct.contains("jpeg-xr")
-        || ct.contains("jpegxl")
-    {
-        Some(MediaFormat::Image)
-    } else {
-        None
+    let media_type = content_type?.split(';').next()?.trim().to_ascii_lowercase();
+    match media_type.as_str() {
+        "image/jpeg" | "image/jpg" | "image/pjpeg" | "image/x-jpeg" | "application/x-jpg"
+        | "application/x-jpeg" => Some(MediaFormat::Jpeg),
+        "application/pdf"
+        | "application/x-pdf"
+        | "application/acrobat"
+        | "text/pdf"
+        | "text/x-pdf" => Some(MediaFormat::Pdf),
+        "application/vnd.ms-photo" | "application/x-jpeg-xr" => Some(MediaFormat::Image),
+        _ if is_raw_content_type(&media_type) => Some(MediaFormat::Raw),
+        _ if media_type.starts_with("video/") => Some(MediaFormat::Video),
+        _ if media_type.starts_with("image/") => Some(MediaFormat::Image),
+        _ => None,
     }
 }
 
@@ -545,18 +542,27 @@ fn classify_for_local_path(file_path: &Path, content_type: Option<&str>) -> Opti
     classify_content_type(content_type).or(by_extension)
 }
 
-fn is_raw_content_type(ct: &str) -> bool {
-    ct.contains("x-canon-cr2")
-        || ct.contains("x-canon-cr3")
-        || ct.contains("x-nikon-nef")
-        || ct.contains("x-nikon-nrw")
-        || ct.contains("x-sony-arw")
-        || ct.contains("x-fuji-raf")
-        || ct.contains("x-olympus-orf")
-        || ct.contains("x-panasonic-rw2")
-        || ct.contains("x-adobe-dng")
-        || ct.contains("x-sigma-x3f")
-        || ct.contains("x-raw")
+fn is_raw_content_type(media_type: &str) -> bool {
+    let Some(subtype) = media_type
+        .strip_prefix("image/")
+        .or_else(|| media_type.strip_prefix("application/"))
+    else {
+        return false;
+    };
+    matches!(
+        subtype,
+        "x-canon-cr2"
+            | "x-canon-cr3"
+            | "x-nikon-nef"
+            | "x-nikon-nrw"
+            | "x-sony-arw"
+            | "x-fuji-raf"
+            | "x-olympus-orf"
+            | "x-panasonic-rw2"
+            | "x-adobe-dng"
+            | "x-sigma-x3f"
+            | "x-raw"
+    )
 }
 
 enum CompleteImageInput {

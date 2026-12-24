@@ -130,6 +130,33 @@ fn classify_jpeg_xr_vendor_mime_as_image() {
 }
 
 #[test]
+fn classify_content_types_by_media_type_token() {
+    for (content_type, expected) in [
+        ("IMAGE/JPEG; charset=binary", Some(MediaFormat::Jpeg)),
+        ("Application/PDF; charset=utf-8", Some(MediaFormat::Pdf)),
+        ("VIDEO/MP4; codecs=avc1", Some(MediaFormat::Video)),
+        ("IMAGE/X-NIKON-NEF; name=raw", Some(MediaFormat::Raw)),
+        ("application/vnd.ms-photo", Some(MediaFormat::Image)),
+        ("application/not-jpeg", None),
+        ("application/not-pdf", None),
+        ("application/not-video", None),
+        ("application/x-not-raw", None),
+        ("application/octet-stream; name=photo.jpg", None),
+    ] {
+        assert_eq!(
+            classify_content_type(Some(content_type)),
+            expected,
+            "unexpected classification for {content_type}"
+        );
+    }
+    assert_eq!(
+        classify_for_local_path(Path::new("/tmp/photo.png"), Some("application/not-jpeg"),),
+        Some(MediaFormat::Image),
+        "an unrelated content type must not override the path extension"
+    );
+}
+
+#[test]
 fn classify_drive_media_mime_types_without_extensions() {
     for (content_type, expected) in [
         ("image/jpeg", MediaFormat::Jpeg),
