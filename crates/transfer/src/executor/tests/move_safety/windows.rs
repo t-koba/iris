@@ -276,6 +276,59 @@ async fn localfs_pinned_move_success_deletes_only_the_pinned_source() {
 }
 
 #[tokio::test]
+async fn localfs_pinned_move_to_remote_rechecks_committed_etag_before_source_delete() {
+    for (current_etag, should_delete) in [("\"committed\"", true), ("\"replacement\"", false)] {
+        let source_root = tempdir().expect("create source tempdir");
+        let payload = b"pinned local source to remote object";
+        let source_path = source_root.path().join("source.bin");
+        fs::write(&source_path, payload)
+            .await
+            .expect("write synthetic source");
+        let src_id = BackendId("local-remote-src".to_string());
+        let src_backend = LocalFsPinMoveAdapter::new(LocalFsAdapter::new(
+            source_root.path().to_path_buf(),
+            src_id.clone(),
+        ));
+        assert!(src_backend.capabilities().can_pin_move_source);
+        let src = localfs_pinned_entry(&src_backend.inner, &src_id, "source.bin").await;
+
+        let committed_etag = "\"committed\"";
+        let mut dst_backend = MockBackend::new("s3-default-aws", false);
+        dst_backend.can_verify_move_destination_current = true;
+        dst_backend.write_outcome_etag = Some(committed_etag.into());
+        dst_backend.metadata_etag_override = Some(current_etag.into());
+        let dst = make_ref("s3-default-aws", "moved.bin");
+        let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+
+        let result = move_via_copy_with_verify_and_control(
+            &src_backend,
+            &src,
+            &dst_backend,
+            &dst,
+            &tx,
+            MoveCopyOptions::default(),
+        )
+        .await;
+
+        if should_delete {
+            let result = result.expect("unchanged remote write identity permits source removal");
+            assert!(result.removed_pinned_source);
+            assert!(!source_path.exists());
+            assert_eq!(src_backend.delete_calls.load(Ordering::Relaxed), 1);
+        } else {
+            assert!(matches!(result, Err(BackendError::Conflict { .. })));
+            assert!(source_path.exists(), "superseded remote write keeps source");
+            assert_eq!(src_backend.delete_calls.load(Ordering::Relaxed), 0);
+        }
+        assert_eq!(
+            dst_backend.get("moved.bin").as_deref(),
+            Some(payload.as_slice())
+        );
+        assert_eq!(src_backend.release_calls.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[tokio::test]
 async fn localfs_pinned_move_invalid_retention_prevents_overwrite() {
     check_localfs_retention(RetentionCase::InvalidDirectory).await;
     check_localfs_retention(RetentionCase::MovedDirectory).await;
