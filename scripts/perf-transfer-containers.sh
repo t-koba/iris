@@ -187,7 +187,7 @@ temporary="${config}.iris-security-smoke"
 } > "$temporary"
 chmod 644 "$temporary"
 mv "$temporary" "$config"
-/usr/sbin/sshd -t
+/usr/sbin/sshd -t -f "$config"
 SH
     then
       echo "Could not configure the SFTP test server's group14/rekey settings" >&2
@@ -202,18 +202,20 @@ SH
     # Pin the configured host key directly because ssh-keyscan may not negotiate the forced KEX.
     # Derive its public half: some atmoz images ship the private key without a .pub sidecar.
     local effective_config host_key key_type key_data effective_kex effective_rekey
-    effective_config="$(docker exec "$sftp_container" /usr/sbin/sshd -T)" || {
+    effective_config="$(docker exec "$sftp_container" /usr/sbin/sshd -T -f /etc/ssh/sshd_config)" || {
       echo "Could not inspect the SFTP test server's effective sshd configuration" >&2
       return 1
     }
-    effective_kex="$(grep -Fx 'kexalgorithms diffie-hellman-group14-sha256' <<<"$effective_config")" || {
-      echo "SFTP test server did not apply the group14-only KEX setting" >&2
+    effective_kex="$(grep -i '^kexalgorithms ' <<<"$effective_config" || true)"
+    if [[ "$effective_kex" != 'kexalgorithms diffie-hellman-group14-sha256' ]]; then
+      echo "SFTP test server effective KEX was '${effective_kex:-<missing>}', expected group14-only" >&2
       return 1
-    }
-    effective_rekey="$(grep -Fx 'rekeylimit 131072 0' <<<"$effective_config")" || {
-      echo "SFTP test server did not apply the 128 KiB rekey limit" >&2
+    fi
+    effective_rekey="$(grep -i '^rekeylimit ' <<<"$effective_config" || true)"
+    if [[ "$effective_rekey" != 'rekeylimit 131072 0' ]]; then
+      echo "SFTP test server effective rekey limit was '${effective_rekey:-<missing>}', expected 128 KiB" >&2
       return 1
-    }
+    fi
     printf 'SFTP security smoke: %s; %s\n' "$effective_kex" "$effective_rekey" >&2
     host_key="$(docker exec "$sftp_container" ssh-keygen -y -f /etc/ssh/ssh_host_ed25519_key)" || {
       echo "Could not derive the SFTP test server's public host key" >&2
