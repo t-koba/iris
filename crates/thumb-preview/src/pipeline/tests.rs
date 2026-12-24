@@ -424,6 +424,43 @@ async fn generate_does_not_redownload_a_complete_short_remote_probe() {
 }
 
 #[tokio::test]
+async fn short_jpeg_probe_with_unknown_response_length_is_complete() {
+    let bytes = jpeg(1, 1);
+    assert!(bytes.len() < JPEG_HEADER_PROBE_BYTES as usize);
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let backend = MemoryBackend {
+        bytes: bytes.clone(),
+        reads: reads.clone(),
+        content_length: Some(None),
+        ..MemoryBackend::default()
+    };
+    let result = ThumbnailPipeline::generate(
+        Arc::new(backend),
+        &object("image.jpg"),
+        SourceSize::Unavailable,
+        Default::default(),
+        &ThumbnailHint {
+            max_dimension: 32,
+            preferred_formats: vec![iris_core_domain::types::thumbnail::ImageFormat::Jpeg],
+        },
+        Some("image/jpeg"),
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("a short JPEG is complete at EOF despite unknown STAT size");
+
+    assert_eq!((result.width, result.height), (1, 1));
+    assert_eq!(result.data, bytes);
+    assert_eq!(result.source, ThumbnailSource::OriginalEncoded);
+    let reads = reads.lock().expect("lock reads");
+    assert!(matches!(
+        reads.as_slice(),
+        [Some(ByteRange { offset: 0, length: Some(length) })]
+            if *length == JPEG_HEADER_PROBE_BYTES
+    ));
+}
+
+#[tokio::test]
 async fn generate_requests_only_the_tail_after_a_large_remote_probe() {
     let image = image::DynamicImage::new_rgb8(512, 512);
     let mut image_bytes = Vec::new();

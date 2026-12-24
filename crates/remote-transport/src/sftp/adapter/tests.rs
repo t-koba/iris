@@ -501,19 +501,33 @@ async fn ranges_are_streamed_at_the_requested_offset_and_stop_at_eof() {
         .read(
             &omitted,
             Some(ByteRange {
-                offset: 2,
-                length: Some(4),
+                offset: 8,
+                length: Some(10),
             }),
         )
         .await
         .unwrap();
-    assert_eq!(handle.content_length, Some(4));
+    assert_eq!(handle.content_length, None);
     let mut bytes = Vec::new();
     handle.stream.read_to_end(&mut bytes).await.unwrap();
-    assert_eq!(bytes, b"2345");
-    assert_eq!(wire.next().await, Request::Read(2, 4));
-    assert_eq!(wire.next().await, Request::Read(5, 1));
+    assert_eq!(bytes, b"89");
+    assert_eq!(wire.next().await, Request::Read(8, 10));
+    assert_eq!(wire.next().await, Request::Read(10, 8));
     wire.closed(7).await;
+
+    let mut empty = adapter
+        .read(
+            &omitted,
+            Some(ByteRange {
+                offset: 10,
+                length: Some(0),
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty.content_length, Some(0));
+    assert_eq!(empty.stream.read_to_end(&mut Vec::new()).await.unwrap(), 0);
+    wire.closed(8).await;
 }
 
 #[tokio::test]

@@ -523,8 +523,10 @@ impl BackendAdapter for SftpAdapter {
                         let available = size.saturating_sub(offset);
                         Some(available.min(requested.unwrap_or(available)))
                     }
-                    (None, Some(requested)) => Some(requested),
-                    (None, None) => None,
+                    // A positive requested length bounds the stream; it does not prove
+                    // that the server has that many bytes when STAT omits size.
+                    (None, Some(0)) => Some(0),
+                    (None, _) => None,
                 },
                 content_range: range,
             })
