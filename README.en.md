@@ -19,6 +19,9 @@ of photos, RAW images, video, and PDFs.
 - **Previews:** JPEG, PNG, GIF, BMP, TIFF, WebP, ICO, AVIF, JPEG 2000, JPEG XR, JPEG XL, and
   HEIC/HEIF; embedded RAW previews for ARW, CR3, DNG, NEF, and NRW (CR2, ORF, RAF, RW2, and X3F are
   also available with `raw-full`); video thumbnails through FFmpeg; and PDFs.
+  On Linux, Iris skips automatic previews on filesystems that are not positively identified as local,
+  including unrecognized FUSE mounts, to avoid reads that may silently download cloud files. Use a built-in remote
+  connection for previews from supported services.
 - **Filters:** fuzzy name matching, type, size, date, camera and lens, GPS bounds on a map, PDF
   text, and recursive subfolder search.
 - **File operations:** copy and move (move is copy, verify, then delete the source),

@@ -1,4 +1,4 @@
-//! Cloud placeholder classification used by the local preview-source guard.
+//! Hydration-risk classification used by the automatic local preview guard.
 //!
 //! Windows Cloud Files placeholders are classified from recall attributes and
 //! placeholder state; macOS dataless files are classified from the BSD
@@ -8,7 +8,6 @@
 
 #[cfg(windows)]
 use std::io;
-#[cfg(any(windows, target_os = "macos"))]
 use std::path::Path;
 #[cfg(windows)]
 use std::path::PathBuf;
@@ -431,8 +430,37 @@ fn stat_has_hydration_risk(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether automatic local media probes may hydrate or fetch this source.
+/// Windows and macOS expose per-file cloud-placeholder state. Linux has no
+/// generic FUSE placeholder protocol, so only a positively known local mount
+/// is opened; remote and unknown mounts are skipped before reading contents.
+/// This pre-open observation cannot prevent a mount from changing before open.
+pub(super) fn source_may_hydrate(path: &Path) -> bool {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        source_is_cloud_placeholder(path)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::canonicalize(path)
+            .map(|canonical| !iris_platform_integration::mount::is_local_filesystem(&canonical))
+            .unwrap_or(true)
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_nonlocal_mounts_are_hydration_risks() {
+        assert!(source_may_hydrate(Path::new("/proc/self/status")));
+    }
+
     #[cfg(windows)]
     use super::super::local_source_may_be_opened;
     use super::*;

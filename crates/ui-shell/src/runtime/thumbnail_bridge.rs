@@ -48,19 +48,19 @@ impl ThumbnailGenerationError {
     }
 }
 
-fn local_source_may_be_opened(path: &Path, is_placeholder: impl FnOnce(&Path) -> bool) -> bool {
-    !is_placeholder(path)
+fn local_source_may_be_opened(path: &Path, has_hydration_risk: impl FnOnce(&Path) -> bool) -> bool {
+    !has_hydration_risk(path)
 }
 
-/// Runs an automatic local media probe only when its source is not a recognized
-/// cloud placeholder. The classifier is injectable so the suppression path can
-/// be tested without a provider or a placeholder-capable host.
+/// Runs an automatic local media probe only when its source is not known to
+/// hydrate on access. The classifier is injectable so the suppression path can
+/// be tested without a provider or a remote filesystem mount.
 fn run_local_preview_probe<T>(
     path: &Path,
-    is_placeholder: impl FnOnce(&Path) -> bool,
+    has_hydration_risk: impl FnOnce(&Path) -> bool,
     probe: impl FnOnce() -> T,
 ) -> Option<T> {
-    if local_source_may_be_opened(path, is_placeholder) {
+    if local_source_may_be_opened(path, has_hydration_risk) {
         Some(probe())
     } else {
         None
@@ -69,13 +69,14 @@ fn run_local_preview_probe<T>(
 
 async fn run_local_preview_probe_blocking<T>(
     path: PathBuf,
-    is_placeholder: impl FnOnce(&Path) -> bool + Send + 'static,
+    has_hydration_risk: impl FnOnce(&Path) -> bool + Send + 'static,
     probe: impl FnOnce() -> T + Send + 'static,
 ) -> Result<Option<T>, tokio::task::JoinError>
 where
     T: Send + 'static,
 {
-    tokio::task::spawn_blocking(move || run_local_preview_probe(&path, is_placeholder, probe)).await
+    tokio::task::spawn_blocking(move || run_local_preview_probe(&path, has_hydration_risk, probe))
+        .await
 }
 
 /// Test-only overrides for the automatic local media probes
@@ -91,7 +92,7 @@ where
 ///   video/PDF decoders and the entry points would otherwise return before
 ///   reaching the guard;
 /// - the classifier verdict is answered inside
-///   `local_source_is_cloud_placeholder` itself, so naming a different
+///   `local_source_may_hydrate` itself, so naming a different
 ///   classifier at an entry-point call site ignores the installed verdict;
 /// - the opener stand-ins run only inside the guarded probe closures, so
 ///   calling an opener without the guard ignores them too.
@@ -103,7 +104,7 @@ where
 #[cfg(test)]
 struct TestLocalMediaProbeOverrides {
     paths: Vec<PathBuf>,
-    placeholder_verdict: bool,
+    hydration_risk: bool,
     video_started: Arc<std::sync::atomic::AtomicBool>,
     video_result: Option<u64>,
     pdf_started: Arc<std::sync::atomic::AtomicBool>,
@@ -186,16 +187,16 @@ fn local_pdf_page_count_probe_supported_for(path: &Path) -> bool {
     iris_thumb_preview::pdf::supports_pdf_thumbnails()
 }
 
-fn local_source_is_cloud_placeholder(path: &Path) -> bool {
+fn local_source_may_hydrate(path: &Path) -> bool {
     #[cfg(test)]
     if let Some(overrides) = test_local_media_probe_overrides_for(path) {
-        return overrides.placeholder_verdict;
+        return overrides.hydration_risk;
     }
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     {
-        cloud_files::source_is_cloud_placeholder(path)
+        cloud_files::source_may_hydrate(path)
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         let _ = path;
         false
@@ -311,19 +312,19 @@ impl AppRuntime {
         }
 
         // Keep synchronous local filesystem checks and decodes off async workers.
-        // Cloud placeholders (Windows Cloud Files, macOS dataless files) are
-        // rejected before even the local existence check, so a path the
-        // platform would hydrate is never opened by browse.
+        // Hydration-risk sources are rejected before even the local existence
+        // check: Windows/macOS use placeholder flags, while Linux requires a
+        // positively known local filesystem before automatic content reads.
         let local_generated = if resolved.kind == VolumeKind::Local {
             let path = path.to_path_buf();
             let hint = hint.clone();
             let content_type = content_type.map(str::to_owned);
             let cancel_token = cancel_token.clone();
             let generated = tokio::task::spawn_blocking(move || {
-                #[cfg(any(windows, target_os = "macos"))]
-                if !local_source_may_be_opened(&path, local_source_is_cloud_placeholder) {
+                #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+                if !local_source_may_be_opened(&path, local_source_may_hydrate) {
                     return Err(ThumbnailGenerationError::Unsupported(
-                        "cloud placeholder or unresolved symbolic link",
+                        "cloud-backed or non-local filesystem",
                     ));
                 }
                 if !path.exists() {
@@ -423,7 +424,7 @@ impl AppRuntime {
             let token = cancel_token.clone();
             return run_local_preview_probe_blocking(
                 path.clone(),
-                local_source_is_cloud_placeholder,
+                local_source_may_hydrate,
                 move || {
                     if token.is_cancelled() {
                         return None;
@@ -486,7 +487,7 @@ impl AppRuntime {
             let token = cancel_token.clone();
             let probe = run_local_preview_probe_blocking(
                 path.clone(),
-                local_source_is_cloud_placeholder,
+                local_source_may_hydrate,
                 move || {
                     if token.is_cancelled() {
                         None

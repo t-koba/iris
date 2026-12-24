@@ -1,30 +1,28 @@
 use super::*;
 use std::time::{Duration, SystemTime};
 
-/// Guards the automatic metadata probe entry points behind the Cloud Files
-/// placeholder check: the real `extract_video_duration` and
+/// Guards the automatic metadata probe entry points behind the hydration-risk
+/// check: the real `extract_video_duration` and
 /// `extract_pdf_page_count` must route local files through
 /// `run_local_preview_probe_blocking` with the production classifier and
-/// openers, so a placeholder verdict keeps both local content openers from
+/// openers, so a hydration-risk verdict keeps both local content openers from
 /// running, while an ordinary file still runs its opener and uses the
-/// result. The verdicts come from the production Cloud Files composition
-/// over synthetic enumeration data, so a broken classifier cannot hide
-/// behind a hardcoded stub; the support and opener overrides are consulted
+/// result. Synthetic risk verdicts exercise both safe and suppressed routes;
+/// platform classifier behavior is tested by its own tests. The support and
+/// opener overrides are consulted
 /// at the exact production call sites, so bypassing the classifier or an
 /// opener there fails this test.
 #[tokio::test]
-async fn cloud_placeholder_guard_skips_blocking_local_metadata_probes() {
+async fn hydration_guard_skips_blocking_local_metadata_probes() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    // Synthetic directory-enumeration attributes: a set
-    // recall-on-data-access bit means the content is not fully local
-    // (placeholder), while clean attributes with no placeholder state mean
-    // an ordinary file.
-    let placeholder_verdict = cloud_files::cloud_placeholder_enumeration_hydration_risk_with_state(
+    // Synthetic directory-enumeration attributes produce a hydration-risk
+    // verdict for the guard; the clean case models an ordinary local file.
+    let hydration_risk = cloud_files::cloud_placeholder_enumeration_hydration_risk_with_state(
         cloud_files::FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
         None,
     );
-    assert!(placeholder_verdict);
+    assert!(hydration_risk);
     let ordinary_verdict =
         cloud_files::cloud_placeholder_enumeration_hydration_risk_with_state(0, None);
     assert!(!ordinary_verdict);
@@ -54,7 +52,7 @@ async fn cloud_placeholder_guard_skips_blocking_local_metadata_probes() {
     let cancel_token = CancellationToken::new();
 
     for (label, verdict, expect_probe) in [
-        ("placeholder", placeholder_verdict, false),
+        ("hydration risk", hydration_risk, false),
         ("ordinary file", ordinary_verdict, true),
     ] {
         let video_started = Arc::new(AtomicBool::new(false));
@@ -65,7 +63,7 @@ async fn cloud_placeholder_guard_skips_blocking_local_metadata_probes() {
                     PathBuf::from(&video_object.display_path),
                     PathBuf::from(&pdf_object.display_path),
                 ],
-                placeholder_verdict: verdict,
+                hydration_risk: verdict,
                 video_started: Arc::clone(&video_started),
                 video_result: Some(42),
                 pdf_started: Arc::clone(&pdf_started),
@@ -96,12 +94,12 @@ async fn cloud_placeholder_guard_skips_blocking_local_metadata_probes() {
             assert!(video.is_none(), "{label}: video probe must be skipped");
             assert!(
                 !video_started.load(Ordering::SeqCst),
-                "{label}: video probe must not start for a placeholder"
+                "{label}: video probe must not start for a hydration-risk source"
             );
             assert!(pdf.is_none(), "{label}: PDF probe must be skipped");
             assert!(
                 !pdf_started.load(Ordering::SeqCst),
-                "{label}: PDF probe must not start for a placeholder"
+                "{label}: PDF probe must not start for a hydration-risk source"
             );
         }
     }
@@ -118,7 +116,7 @@ async fn local_preview_classifier_runs_on_blocking_pool() {
             tx.send(std::thread::current().id()).unwrap();
             true
         },
-        || panic!("recognized placeholders must not start probes"),
+        || panic!("hydration-risk sources must not start probes"),
     )
     .await
     .expect("blocking classifier task");

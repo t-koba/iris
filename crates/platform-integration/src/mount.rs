@@ -115,18 +115,7 @@ pub fn is_local_filesystem(path: &Path) -> bool {
         let Ok(table) = std::fs::read_to_string("/proc/mounts") else {
             return false;
         };
-        let candidates = table
-            .lines()
-            .filter_map(|line| {
-                let mut fields = line.split_whitespace();
-                fields.next()?;
-                let mount = PathBuf::from(unescape_proc_mount_path(fields.next()?));
-                let fs = fields.next()?;
-                path.starts_with(&mount)
-                    .then_some((mount, is_known_local_linux_filesystem(fs)))
-            })
-            .collect();
-        is_longest_mount_local(candidates)
+        is_local_linux_mount(path, &table)
     }
     #[cfg(target_os = "macos")]
     {
@@ -216,6 +205,22 @@ fn is_known_local_linux_filesystem(fs: &str) -> bool {
             | "xfs"
             | "zfs"
     )
+}
+
+#[cfg(target_os = "linux")]
+fn is_local_linux_mount(path: &Path, table: &str) -> bool {
+    let candidates = table
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            fields.next()?;
+            let mount = PathBuf::from(unescape_proc_mount_path(fields.next()?));
+            let fs = fields.next()?;
+            path.starts_with(&mount)
+                .then_some((mount, is_known_local_linux_filesystem(fs)))
+        })
+        .collect();
+    is_longest_mount_local(candidates)
 }
 
 fn sort_mounted_volumes(volumes: &mut [MountedVolume]) {
@@ -1044,13 +1049,27 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn drive_move_accepts_only_known_local_linux_filesystems() {
+    fn only_known_local_linux_filesystems_are_accepted() {
         assert!(is_known_local_linux_filesystem("ext4"));
         assert!(is_known_local_linux_filesystem("fuseblk"));
         assert!(is_known_local_linux_filesystem("tmpfs"));
         for remote_or_unknown in ["cifs", "nfs4", "fuse.sshfs", "fuse.rclone", "unknown"] {
             assert!(!is_known_local_linux_filesystem(remote_or_unknown));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cloud_fuse_mounts_are_not_confirmed_local() {
+        let table = "disk / ext4 rw 0 0\ncloud /mnt/cloud fuse.rclone rw 0 0\n";
+        assert!(is_local_linux_mount(
+            Path::new("/home/user/photo.jpg"),
+            table
+        ));
+        assert!(!is_local_linux_mount(
+            Path::new("/mnt/cloud/photo.jpg"),
+            table
+        ));
     }
 
     #[test]
