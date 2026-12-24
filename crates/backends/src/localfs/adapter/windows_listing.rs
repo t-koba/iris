@@ -17,8 +17,7 @@
 /// without a Windows target.
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xa000_0003;
-const IO_REPARSE_TAG_SYMLINK: u32 = 0xa000_000c;
+const IO_REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
 
 /// Offsets inside one `FILE_ID_EXTD_DIR_INFORMATION` record.
 const NEXT_ENTRY_OFFSET: usize = 0;
@@ -39,10 +38,7 @@ impl Record {
     /// The directory-entry facts `std::fs::DirEntry` reports for this record.
     fn entry_type(&self) -> (bool, bool) {
         let is_symlink = self.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-            && matches!(
-                self.reparse_tag,
-                IO_REPARSE_TAG_MOUNT_POINT | IO_REPARSE_TAG_SYMLINK
-            );
+            && self.reparse_tag & IO_REPARSE_TAG_NAME_SURROGATE != 0;
         // std's DirEntry::file_type describes the entry itself, never its
         // target: a junction or symlink to a directory carries a symlink
         // type (and the directory attribute), but is not reported as a dir.
@@ -379,13 +375,23 @@ mod tests {
         assert_eq!(
             record(
                 FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY,
-                IO_REPARSE_TAG_MOUNT_POINT
+                0xa000_0003
             )
             .entry_type(),
             (false, true)
         );
         assert_eq!(
-            record(FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_SYMLINK).entry_type(),
+            record(FILE_ATTRIBUTE_REPARSE_POINT, 0xa000_000c).entry_type(),
+            (false, true)
+        );
+        // The name-surrogate flag, not a closed list of known tags, defines
+        // symlink semantics in std's Windows FileType.
+        assert_eq!(
+            record(
+                FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY,
+                0xa000_1234
+            )
+            .entry_type(),
             (false, true)
         );
         // Another reparse tag is not a symlink for std.
