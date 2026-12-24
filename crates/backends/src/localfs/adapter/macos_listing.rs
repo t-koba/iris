@@ -28,7 +28,7 @@ const CMN_CRTIME: u32 = 0x0000_0200;
 const CMN_MODTIME: u32 = 0x0000_0400;
 const CMN_ERROR: u32 = 0x2000_0000;
 const CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
-const FILE_TOTALSIZE: u32 = 0x0000_0002;
+const FILE_DATALENGTH: u32 = 0x0000_0200;
 
 /// Every common attribute this listing asks for, returned-attrs and the
 /// per-entry error slot included.
@@ -49,7 +49,7 @@ struct ParsedEntry<'a> {
     obj_type: Option<u32>,
     crtime: Option<SystemTime>,
     modtime: Option<SystemTime>,
-    total_size: Option<u64>,
+    data_length: Option<u64>,
 }
 
 /// A kernel `timespec` as a `SystemTime`. The all-zero time means "no
@@ -111,7 +111,7 @@ fn parse_entry(entry: &[u8]) -> Option<ParsedEntry<'_>> {
     let mut fields = Fields { entry, at: 4 };
     let common = fields.u32()?;
     let (volume, dir, file, fork) = (fields.u32()?, fields.u32()?, fields.u32()?, fields.u32()?);
-    if common & !REQUESTED_COMMON != 0 || file & !FILE_TOTALSIZE != 0 || (volume | dir | fork) != 0
+    if common & !REQUESTED_COMMON != 0 || file & !FILE_DATALENGTH != 0 || (volume | dir | fork) != 0
     {
         return None;
     }
@@ -147,7 +147,7 @@ fn parse_entry(entry: &[u8]) -> Option<ParsedEntry<'_>> {
     } else {
         None
     };
-    let total_size = if file & FILE_TOTALSIZE != 0 {
+    let data_length = if file & FILE_DATALENGTH != 0 {
         u64::try_from(fields.i64()?).ok()
     } else {
         None
@@ -158,7 +158,7 @@ fn parse_entry(entry: &[u8]) -> Option<ParsedEntry<'_>> {
         obj_type,
         crtime,
         modtime,
-        total_size,
+        data_length,
     })
 }
 
@@ -228,11 +228,11 @@ fn bulk_attrs(entry: &ParsedEntry<'_>) -> Option<super::BulkAttrs> {
     }
     // A regular file without its logical size still needs the stat
     // fallback; every other kind reports no size there either.
-    if obj_type == VREG && entry.total_size.is_none() {
+    if obj_type == VREG && entry.data_length.is_none() {
         return None;
     }
     Some(super::BulkAttrs {
-        size: (obj_type == VREG).then_some(entry.total_size).flatten(),
+        size: (obj_type == VREG).then_some(entry.data_length).flatten(),
         mtime: entry.modtime?,
         ctime: entry.crtime,
     })
@@ -270,7 +270,7 @@ const ATTRLIST: AttrList = AttrList {
     commonattr: REQUESTED_COMMON,
     volattr: 0,
     dirattr: 0,
-    fileattr: FILE_TOTALSIZE,
+    fileattr: FILE_DATALENGTH,
     forkattr: 0,
 };
 
@@ -437,7 +437,7 @@ mod tests {
         obj_type: Option<u32>,
         crtime: Option<(i64, i64)>,
         modtime: Option<(i64, i64)>,
-        total_size: Option<u64>,
+        data_length: Option<u64>,
     }
 
     /// Packs one entry the way the kernel does: fixed fields, then the
@@ -463,8 +463,8 @@ mod tests {
                 fixed.extend_from_slice(&nsec.to_le_bytes());
             }
         }
-        if let Some(size) = spec.total_size {
-            file |= FILE_TOTALSIZE;
+        if let Some(size) = spec.data_length {
+            file |= FILE_DATALENGTH;
             fixed.extend_from_slice(&size.to_le_bytes());
         }
         let mut out = vec![0u8; 4];
@@ -497,7 +497,7 @@ mod tests {
             obj_type: Some(VREG),
             crtime: Some((1_700_000_000, 250_000_000)),
             modtime: Some((1_700_100_000, 0)),
-            total_size: Some(4096),
+            data_length: Some(4096),
         }
     }
 
@@ -514,14 +514,14 @@ mod tests {
         buffer.extend(entry(&Spec {
             name: "link",
             obj_type: Some(VLNK),
-            total_size: Some(9),
+            data_length: Some(9),
             ..Spec::default()
         }));
         let parsed = parse_entries(&buffer, 3);
         assert_eq!(parsed.len(), 3);
         assert_eq!(parsed[0].name, b"plain.txt");
         assert_eq!(parsed[0].obj_type, Some(VREG));
-        assert_eq!(parsed[0].total_size, Some(4096));
+        assert_eq!(parsed[0].data_length, Some(4096));
         assert_eq!(
             parsed[0].modtime,
             Some(UNIX_EPOCH + Duration::from_secs(1_700_100_000))
@@ -531,7 +531,7 @@ mod tests {
             Some(UNIX_EPOCH + Duration::new(1_700_000_000, 250_000_000))
         );
         assert_eq!(parsed[1].obj_type, Some(VDIR));
-        assert_eq!(parsed[1].total_size, None);
+        assert_eq!(parsed[1].data_length, None);
         assert_eq!(parsed[2].obj_type, Some(VLNK));
     }
 
@@ -574,7 +574,7 @@ mod tests {
             name: "link",
             obj_type: Some(VLNK),
             modtime: Some((1_699_000_000, 0)),
-            total_size: Some(9),
+            data_length: Some(9),
             ..Spec::default()
         });
         let parsed = parse_entries(&link_buffer, 1);
@@ -584,7 +584,7 @@ mod tests {
         );
 
         let bare_buffer = entry(&Spec {
-            total_size: None,
+            data_length: None,
             ..file("bare")
         });
         let parsed = parse_entries(&bare_buffer, 1);

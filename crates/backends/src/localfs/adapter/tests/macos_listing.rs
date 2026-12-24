@@ -59,6 +59,10 @@ fn bulk_listing_matches_std_read_dir() {
     for name in ["plain.txt", "sp ace #1.bin", "naïve-目录.txt", ".hidden"] {
         std::fs::write(root.path().join(name), b"xx").expect("write");
     }
+    let resource_fork_file = root.path().join("resource-fork.txt");
+    std::fs::write(&resource_fork_file, b"data fork").expect("write data fork");
+    let resource_fork = resource_fork_file.join("..namedfork").join("rsrc");
+    std::fs::write(&resource_fork, b"resource fork bytes").expect("write resource fork");
     std::fs::create_dir(root.path().join("subdir")).expect("subdir");
     std::fs::write(root.path().join("subdir").join("nested.txt"), b"x").expect("nested");
     std::fs::create_dir(root.path().join("empty")).expect("empty dir");
@@ -89,6 +93,24 @@ fn bulk_listing_matches_std_read_dir() {
         .expect("plain file carries bulk facts");
     assert_eq!(attrs.size, Some(metadata.len()));
     assert_eq!(Some(attrs.mtime), metadata.modified().ok());
+
+    let resource_fork_entry = &entries[&OsString::from("resource-fork.txt")];
+    let resource_fork_attrs = resource_fork_entry
+        .bulk_attrs
+        .as_ref()
+        .expect("resource-fork file carries bulk facts");
+    let metadata = std::fs::metadata(&resource_fork_file).expect("data-fork metadata");
+    assert!(
+        std::fs::metadata(&resource_fork)
+            .expect("resource-fork metadata")
+            .len()
+            > 0
+    );
+    assert_eq!(
+        resource_fork_attrs.size,
+        Some(metadata.len()),
+        "bulk size matches the readable data fork, not data plus resource fork"
+    );
 
     let subdir = &entries[&OsString::from("subdir")];
     let metadata = std::fs::metadata(root.path().join("subdir")).expect("dir metadata");
