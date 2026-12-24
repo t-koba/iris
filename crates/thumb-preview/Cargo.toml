@@ -30,6 +30,7 @@ jxl-oxide = { workspace = true }
 heif-oxide = { workspace = true }
 kamadak-exif = { workspace = true }
 jpeg-decoder = { workspace = true }
+moxcms = { workspace = true }
 ffmpeg-next = { workspace = true, optional = true }
 
 tempfile = { workspace = true }

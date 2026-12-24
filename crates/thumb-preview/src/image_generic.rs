@@ -22,8 +22,13 @@ pub fn extract_image_thumbnail(file_path: &Path, hint: &ThumbnailHint) -> Option
         }
     }
 
-    if let Some(img) = decode_generic_image_path(file_path) {
-        return encode_resized_image(img, hint.max_dimension, Some(file_path));
+    if let Some((img, icc_profile)) = decode_generic_image_path(file_path) {
+        return encode_resized_image(
+            img,
+            icc_profile.as_deref(),
+            hint.max_dimension,
+            Some(file_path),
+        );
     }
     debug!(
         "generic image decode failed for {:?}, trying modern image decoders",
@@ -31,7 +36,7 @@ pub fn extract_image_thumbnail(file_path: &Path, hint: &ThumbnailHint) -> Option
     );
 
     if let Some(img) = crate::modern_image::decode_path(file_path) {
-        return encode_resized_image(img, hint.max_dimension, Some(file_path));
+        return encode_resized_image(img, None, hint.max_dimension, Some(file_path));
     }
 
     if let Some(thumbnail) = crate::video::extract_still_thumbnail(file_path, hint.max_dimension) {
@@ -71,10 +76,10 @@ pub fn extract_image_thumbnail_from_bytes(
         ));
     }
 
-    if let Some(img) =
-        decode_generic_image_bytes(data).or_else(|| crate::modern_image::decode_bytes(data))
+    if let Some((img, icc_profile)) = decode_generic_image_bytes(data)
+        .or_else(|| crate::modern_image::decode_bytes(data).map(|img| (img, None)))
     {
-        return encode_resized_image(img, hint.max_dimension, None);
+        return encode_resized_image(img, icc_profile.as_deref(), hint.max_dimension, None);
     }
 
     let extension = crate::modern_image::ffmpeg_extension(data)?;
@@ -134,7 +139,7 @@ fn generic_image_limits() -> image::Limits {
 fn decode_applied_orientation<R: std::io::BufRead + std::io::Seek>(
     reader: image::ImageReader<R>,
     limits: &mut image::Limits,
-) -> Option<image::DynamicImage> {
+) -> Option<(image::DynamicImage, Option<Vec<u8>>)> {
     use image::ImageDecoder as _;
     let mut decoder = reader.into_decoder().ok()?;
     // `ImageReader::decode` refuses buffers past the allocation budget
@@ -143,16 +148,56 @@ fn decode_applied_orientation<R: std::io::BufRead + std::io::Seek>(
     let orientation = decoder
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let icc_profile = decoder.icc_profile().ok().flatten();
     let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
     image.apply_orientation(orientation);
-    Some(image)
+    Some((image, icc_profile))
+}
+
+/// Upper bound on embedded ICC profiles parsed for preview rendering.
+/// Display profiles are far smaller; the cap bounds parse cost on
+/// untrusted renditions before `moxcms` sees the bytes.
+const MAX_EMBEDDED_ICC_BYTES: usize = 1024 * 1024;
+
+/// Re-expresses `rgb` from its embedded ICC profile as sRGB, the untagged
+/// space every downstream consumer assumes. Absent, oversized or unparsable
+/// profiles (and any transform failure) leave the pixels untouched, so a
+/// malformed profile degrades to today's untagged rendering.
+pub(crate) fn apply_embedded_icc_to_srgb(rgb: &mut image::RgbImage, profile: Option<&[u8]>) {
+    let Some(profile) = profile.filter(|p| !p.is_empty() && p.len() <= MAX_EMBEDDED_ICC_BYTES)
+    else {
+        return;
+    };
+    let Ok(source) = moxcms::ColorProfile::new_from_slice(profile) else {
+        return;
+    };
+    transform_rgb_profile_to_srgb(rgb, &source);
+}
+
+fn transform_rgb_profile_to_srgb(rgb: &mut image::RgbImage, source: &moxcms::ColorProfile) {
+    let Ok(transform) = source.create_transform_8bit(
+        moxcms::Layout::Rgb,
+        &moxcms::ColorProfile::new_srgb(),
+        moxcms::Layout::Rgb,
+        moxcms::TransformOptions::default(),
+    ) else {
+        return;
+    };
+    let src = rgb.as_raw().clone();
+    let mut dst = vec![0u8; src.len()];
+    if transform.transform(&src, &mut dst).is_err() {
+        return;
+    }
+    for (pixel, converted) in rgb.pixels_mut().zip(dst.as_chunks::<3>().0) {
+        pixel.0 = [converted[0], converted[1], converted[2]];
+    }
 }
 
 /// Decodes a generic image from a path only when its declared geometry fits
 /// the shared preview ceiling (`modern_image::preview_dimensions_supported`).
 /// The header probe runs first because some decoders size their output buffer
 /// from the declaration without consulting `Limits`.
-fn decode_generic_image_path(file_path: &Path) -> Option<image::DynamicImage> {
+fn decode_generic_image_path(file_path: &Path) -> Option<(image::DynamicImage, Option<Vec<u8>>)> {
     let (width, height) = image::ImageReader::open(file_path)
         .ok()?
         .into_dimensions()
@@ -166,7 +211,7 @@ fn decode_generic_image_path(file_path: &Path) -> Option<image::DynamicImage> {
     decode_applied_orientation(reader, &mut limits)
 }
 
-fn decode_generic_image_bytes(data: &[u8]) -> Option<image::DynamicImage> {
+fn decode_generic_image_bytes(data: &[u8]) -> Option<(image::DynamicImage, Option<Vec<u8>>)> {
     let (width, height) = image::ImageReader::new(std::io::Cursor::new(data))
         .with_guessed_format()
         .ok()?
@@ -203,17 +248,15 @@ pub(crate) fn decode_direct(
     limits.max_image_height = Some(policy.max_edge_px);
     limits.max_alloc = Some(policy.max_alloc_bytes);
     reader.limits(limits.clone());
-    let mut result = encode_resized_image(
-        decode_applied_orientation(reader, &mut limits)?,
-        max_dimension,
-        None,
-    )?;
+    let (decoded, icc_profile) = decode_applied_orientation(reader, &mut limits)?;
+    let mut result = encode_resized_image(decoded, icc_profile.as_deref(), max_dimension, None)?;
     result.source = ThumbnailSource::DirectApi;
     Some(result)
 }
 
 fn encode_resized_image(
     img: image::DynamicImage,
+    icc_profile: Option<&[u8]>,
     max_dimension: u32,
     file_path: Option<&Path>,
 ) -> Option<ThumbnailResult> {
@@ -223,7 +266,8 @@ fn encode_resized_image(
         img
     };
 
-    let resized = resized.to_rgb8();
+    let mut resized = resized.to_rgb8();
+    apply_embedded_icc_to_srgb(&mut resized, icc_profile);
     let (w, h) = resized.dimensions();
     let mut buf = Vec::new();
     let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 70);
@@ -901,6 +945,81 @@ mod tests {
         assert_eq!(result.format, ImageFormat::Jpeg);
         assert_eq!(result.source, ThumbnailSource::FullDecode);
         assert_eq!((result.width, result.height), (18, 12));
+    }
+
+    fn solid_color_jpeg(pixel: [u8; 3], width: u32, height: u32) -> Vec<u8> {
+        let image = image::RgbImage::from_pixel(width, height, image::Rgb(pixel));
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Jpeg,
+            )
+            .expect("encode solid jpeg");
+        bytes
+    }
+
+    fn center_pixel(data: &[u8]) -> image::Rgb<u8> {
+        let decoded = image::load_from_memory(data)
+            .expect("decode thumbnail")
+            .to_rgb8();
+        *decoded.get_pixel(decoded.width() / 2, decoded.height() / 2)
+    }
+
+    #[test]
+    fn embedded_display_p3_profile_remaps_pixel_to_srgb() {
+        // A saturated Display P3 red must move when re-expressed in sRGB:
+        // the same encoded values decode measurably brighter/redder.
+        let mut rgb = image::RgbImage::from_pixel(1, 1, image::Rgb([200, 50, 50]));
+        apply_embedded_icc_to_srgb(
+            &mut rgb,
+            Some(&crate::test_fixtures::display_p3_icc_profile()),
+        );
+        let converted = rgb.get_pixel(0, 0);
+        assert!(
+            converted[0] > 200 && converted[1] < 50 && converted[2] < 55,
+            "P3 pixel not remapped to sRGB: {converted:?}"
+        );
+    }
+
+    #[test]
+    fn embedded_icc_application_noops_without_a_usable_profile() {
+        for profile in [
+            None,
+            Some(&b"not an icc profile"[..]),
+            Some(&vec![0u8; MAX_EMBEDDED_ICC_BYTES + 1][..]),
+        ] {
+            let mut rgb = image::RgbImage::from_pixel(1, 1, image::Rgb([200, 50, 50]));
+            apply_embedded_icc_to_srgb(&mut rgb, profile);
+            assert_eq!(
+                rgb.get_pixel(0, 0),
+                &image::Rgb([200, 50, 50]),
+                "unusable profile changed pixels"
+            );
+        }
+    }
+
+    #[test]
+    fn generic_jpeg_thumbnail_applies_embedded_icc_profile() {
+        let untagged = solid_color_jpeg([200, 50, 50], 24, 16);
+        let tagged = crate::test_fixtures::jpeg_with_icc_profile(
+            untagged.clone(),
+            &crate::test_fixtures::display_p3_icc_profile(),
+        );
+        let hint = ThumbnailHint {
+            max_dimension: 8,
+            preferred_formats: vec![ImageFormat::Jpeg],
+        };
+        let control = extract_image_thumbnail_from_bytes(&untagged, &hint)
+            .expect("decode untagged jpeg thumbnail");
+        let result = extract_image_thumbnail_from_bytes(&tagged, &hint)
+            .expect("decode tagged jpeg thumbnail");
+        let control_pixel = center_pixel(&control.data);
+        let tagged_pixel = center_pixel(&result.data);
+        assert!(
+            tagged_pixel[0] > control_pixel[0] + 5 && tagged_pixel[1] < control_pixel[1],
+            "embedded P3 profile not applied: tagged {tagged_pixel:?} vs control {control_pixel:?}"
+        );
     }
 
     #[test]

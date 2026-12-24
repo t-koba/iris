@@ -100,6 +100,7 @@ jxl-oxide = { version = "0.12.6", default-features = false, features = ["image"]
 heif-oxide = "0.2.0"
 kamadak-exif = "=0.6.2"
 jpeg-decoder = "0.3"
+moxcms = "=0.8.2"
 
 # PDF: 0.9.8 changes decoded PDF output, which the parity rehearsal pins exactly.
 pdfium-render = "=0.9.5"

@@ -286,12 +286,14 @@ fn decode_and_resize_fast(
             .or(container_orientation)
             .unwrap_or(image::metadata::Orientation::NoTransforms),
     );
-    finalize_fast_decoded_image(decoded, max_dimension)
+    let icc_profile = decoder.icc_profile();
+    finalize_fast_decoded_image(decoded, max_dimension, icc_profile.as_deref())
 }
 
 fn finalize_fast_decoded_image(
     decoded: image::DynamicImage,
     max_dimension: u32,
+    icc_profile: Option<&[u8]>,
 ) -> Option<ThumbnailResult> {
     let resized = if decoded.width() > max_dimension || decoded.height() > max_dimension {
         decoded.thumbnail(max_dimension, max_dimension)
@@ -300,7 +302,14 @@ fn finalize_fast_decoded_image(
     };
 
     let (w, h) = (resized.width(), resized.height());
-    let encoded = encode_thumbnail_jpeg_fast(&resized)?;
+    let encoded = match icc_profile {
+        Some(profile) if !profile.is_empty() => {
+            let mut rgb = resized.to_rgb8();
+            crate::image_generic::apply_embedded_icc_to_srgb(&mut rgb, Some(profile));
+            encode_thumbnail_jpeg_fast(&image::DynamicImage::ImageRgb8(rgb))?
+        }
+        _ => encode_thumbnail_jpeg_fast(&resized)?,
+    };
 
     Some(ThumbnailResult {
         data: encoded,
@@ -511,6 +520,42 @@ mod tests {
         let result = extract_embedded_jpeg_thumbnail(&outer, 512).expect("embedded preview");
         assert_eq!((result.width, result.height), (16, 24));
         assert_eq!(result.source, ThumbnailSource::EmbeddedPreview);
+    }
+
+    #[test]
+    fn fast_jpeg_applies_embedded_icc_profile() {
+        let image = image::RgbImage::from_pixel(32, 16, image::Rgb([200, 50, 50]));
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Jpeg,
+            )
+            .expect("encode solid jpeg");
+        let tagged = crate::test_fixtures::jpeg_with_icc_profile(
+            bytes.clone(),
+            &crate::test_fixtures::display_p3_icc_profile(),
+        );
+        let center = |data: &[u8]| {
+            let decoded = image::load_from_memory(data)
+                .expect("decode fast result")
+                .to_rgb8();
+            *decoded.get_pixel(decoded.width() / 2, decoded.height() / 2)
+        };
+        let control = center(
+            &decode_and_resize_fast_jpeg(&bytes, 512, None)
+                .expect("untagged fast decode")
+                .data,
+        );
+        let result = center(
+            &decode_and_resize_fast_jpeg(&tagged, 512, None)
+                .expect("tagged fast decode")
+                .data,
+        );
+        assert!(
+            result[0] > control[0] + 5 && result[1] < control[1],
+            "embedded P3 profile not applied on fast path: tagged {result:?} vs control {control:?}"
+        );
     }
 
     #[test]

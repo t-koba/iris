@@ -3686,6 +3686,7 @@ dependencies = [
  "jpegxr",
  "jxl-oxide",
  "kamadak-exif",
+ "moxcms",
  "openjpeg2-pure-rs",
  "pdfium-render",
  "serde_json",
