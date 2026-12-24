@@ -9,7 +9,7 @@ use crate::method_selector::recommended_workers_for_backend;
 use crate::verify::verify_copy;
 use iris_core_domain::backend_adapter::{BackendAdapter, CopyControl};
 use iris_core_domain::types::error::BackendError;
-use iris_core_domain::types::metadata::{is_strong_http_etag, MetadataResult};
+use iris_core_domain::types::metadata::{is_strong_http_etag, MetadataLevel, MetadataResult};
 use iris_core_domain::types::object::ObjectRef;
 use iris_core_domain::types::options::{ConflictResolution, CopyOptions};
 use iris_core_domain::types::progress::ProgressInfo;
@@ -542,6 +542,43 @@ pub async fn move_via_copy_with_verify_and_control(
     execute_copy_delete_move(src_backend, src, dst_backend, dst, progress_tx, options).await
 }
 
+async fn verify_relay_move_destination_current(
+    backend: &dyn BackendAdapter,
+    requested: &ObjectRef,
+    result: &TransferResult,
+) -> Result<(), BackendError> {
+    let destination = result.destination.as_ref().unwrap_or(requested);
+    if let Some(expected) = result
+        .destination_etag
+        .as_deref()
+        .filter(|etag| is_strong_http_etag(etag))
+    {
+        let metadata = backend.get_metadata(destination, MetadataLevel::L1).await?;
+        if !metadata
+            .etag
+            .as_deref()
+            .is_some_and(|actual| is_strong_http_etag(actual) && actual == expected)
+        {
+            return Err(BackendError::Conflict {
+                object: Box::new(destination.clone()),
+            });
+        }
+        return Ok(());
+    }
+
+    let Some(destination) = result.destination.as_ref() else {
+        return Err(BackendError::Unsupported {
+            operation: "move destination write did not return an exact identity",
+        });
+    };
+    if backend.get_stable_id(destination).await? != destination.key.stable_id {
+        return Err(BackendError::Conflict {
+            object: Box::new(destination.clone()),
+        });
+    }
+    Ok(())
+}
+
 #[tracing::instrument(
     skip(src_backend, dst_backend, progress_tx, options),
     fields(
@@ -559,6 +596,17 @@ async fn execute_copy_delete_move(
 ) -> Result<TransferResult, BackendError> {
     let caps = src_backend.capabilities();
     let use_pin = options.uses_pin(caps.can_pin_move_source);
+    let source_removal_is_conditional = use_pin || (caps.can_etag && caps.can_conditional_trash);
+    if source_removal_is_conditional
+        && !options.server_side
+        && !dst_backend
+            .capabilities()
+            .can_verify_move_destination_current
+    {
+        return Err(BackendError::Unsupported {
+            operation: "move destination cannot verify committed write identity",
+        });
+    }
     let MoveCopyOptions {
         #[cfg(windows)]
         retention,
@@ -742,6 +790,9 @@ async fn execute_copy_delete_move(
         // copies unless deletion has already begun; never interrupt an issued delete.
         if let Some(control) = control {
             control.check_cancelled()?;
+        }
+        if !server_side {
+            verify_relay_move_destination_current(dst_backend, dst, &copy_result).await?;
         }
         if let Some(source_pin) = pinned.as_ref() {
             // Same-backend destination currentness after exact verification: the

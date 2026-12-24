@@ -1,6 +1,10 @@
 use iris_core_domain::types::capability::CapabilitySet;
 
-pub fn localfs_capabilities(can_clone: bool) -> CapabilitySet {
+pub fn localfs_capabilities(
+    can_clone: bool,
+    network_mount: bool,
+    has_trusted_root: bool,
+) -> CapabilitySet {
     CapabilitySet {
         can_range_read: true,
         can_range_write: true,
@@ -13,7 +17,10 @@ pub fn localfs_capabilities(can_clone: bool) -> CapabilitySet {
         can_permanently_delete: true,
         can_trash: true,
         can_conditional_trash: false,
-        can_pin_move_source: false,
+        can_pin_move_source: cfg!(windows) && !network_mount && has_trusted_root,
+        can_verify_move_destination_current: cfg!(any(unix, windows))
+            && !network_mount
+            && has_trusted_root,
         can_etag: false,
     }
 }
@@ -23,11 +30,23 @@ mod tests {
     use super::localfs_capabilities;
 
     #[test]
-    fn cross_backend_move_stays_disabled_without_identity_bound_removal() {
+    fn local_move_capabilities_follow_native_identity_support() {
         for can_clone in [false, true] {
-            let capabilities = localfs_capabilities(can_clone);
-            assert!(!capabilities.can_pin_move_source);
-            assert!(!capabilities.can_conditional_trash);
+            let local = localfs_capabilities(can_clone, false, true);
+            assert_eq!(local.can_pin_move_source, cfg!(windows));
+            assert_eq!(
+                local.can_verify_move_destination_current,
+                cfg!(any(unix, windows))
+            );
+            assert!(!local.can_conditional_trash);
+
+            let network = localfs_capabilities(can_clone, true, true);
+            assert!(!network.can_pin_move_source);
+            assert!(!network.can_verify_move_destination_current);
+
+            let missing_root = localfs_capabilities(can_clone, false, false);
+            assert!(!missing_root.can_pin_move_source);
+            assert!(!missing_root.can_verify_move_destination_current);
         }
     }
 }

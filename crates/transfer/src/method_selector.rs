@@ -155,10 +155,10 @@ pub fn select_copy_method(
 }
 
 /// Prefer native rename. Copy-delete needs an immutable source revision or ETag-conditional
-/// trash; verifying a copy alone does not authorize deleting the live source name.
+/// trash; a relay additionally needs a re-checkable destination write identity.
 pub fn select_move_method(
     src_capabilities: &CapabilitySet,
-    _dst_capabilities: &CapabilitySet,
+    dst_capabilities: &CapabilitySet,
     same_backend: bool,
 ) -> Option<MoveMethod> {
     if same_backend && src_capabilities.can_rename {
@@ -166,14 +166,17 @@ pub fn select_move_method(
     }
 
     if src_capabilities.can_pin_move_source {
-        return Some(if same_backend && src_capabilities.can_server_side_copy {
-            MoveMethod::ServerSideCopyThenDelete
-        } else {
-            MoveMethod::ClientRelayThenDelete
-        });
+        if same_backend && src_capabilities.can_server_side_copy {
+            return Some(MoveMethod::ServerSideCopyThenDelete);
+        }
+        return dst_capabilities
+            .can_verify_move_destination_current
+            .then_some(MoveMethod::ClientRelayThenDelete);
     }
 
-    (src_capabilities.can_etag && src_capabilities.can_conditional_trash)
+    (src_capabilities.can_etag
+        && src_capabilities.can_conditional_trash
+        && dst_capabilities.can_verify_move_destination_current)
         .then_some(MoveMethod::ClientRelayThenDelete)
 }
 
@@ -209,6 +212,7 @@ mod tests {
             can_verify_by_checksum: true,
             can_permanently_delete: true,
             can_trash: true,
+            can_verify_move_destination_current: true,
             ..CapabilitySet::default()
         }
     }
@@ -220,6 +224,7 @@ mod tests {
             can_verify_by_checksum: true,
             can_permanently_delete: true,
             can_etag: true,
+            can_verify_move_destination_current: true,
             ..CapabilitySet::default()
         }
     }
@@ -264,6 +269,7 @@ mod tests {
         let mut source = CapabilitySet {
             can_pin_move_source: true,
             can_server_side_copy: true,
+            can_verify_move_destination_current: true,
             ..CapabilitySet::default()
         };
         assert_eq!(
@@ -273,6 +279,10 @@ mod tests {
         assert_eq!(
             select_move_method(&source, &local_caps(), false),
             Some(MoveMethod::ClientRelayThenDelete)
+        );
+        assert_eq!(
+            select_move_method(&source, &CapabilitySet::default(), false),
+            None
         );
         source.can_server_side_copy = false;
         assert_eq!(
@@ -292,6 +302,7 @@ mod tests {
             can_server_side_copy: true,
             can_etag: true,
             can_conditional_trash: true,
+            can_verify_move_destination_current: true,
             ..CapabilitySet::default()
         };
         assert_eq!(
@@ -301,6 +312,10 @@ mod tests {
         assert_eq!(
             select_move_method(&source, &local_caps(), false),
             Some(MoveMethod::ClientRelayThenDelete)
+        );
+        assert_eq!(
+            select_move_method(&source, &CapabilitySet::default(), false),
+            None
         );
     }
 

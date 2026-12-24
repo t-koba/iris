@@ -120,6 +120,8 @@ pub(super) struct MockBackend {
     pub(super) metadata_has_etag: bool,
     pub(super) metadata_etag_override: Option<String>,
     pub(super) can_etag: bool,
+    pub(super) can_verify_move_destination_current: bool,
+    pub(super) write_outcome_etag: Option<String>,
     pub(super) conditional_trash_etag: Option<Mutex<Option<String>>>,
     pub(super) versioned: bool,
     pub(super) cancel_during_server_copy: Option<TransferControl>,
@@ -181,6 +183,8 @@ impl MockBackend {
             metadata_has_etag: true,
             metadata_etag_override: None,
             can_etag: true,
+            can_verify_move_destination_current: false,
+            write_outcome_etag: None,
             conditional_trash_etag: None,
             versioned: false,
             cancel_during_server_copy: None,
@@ -573,11 +577,14 @@ impl BackendAdapter for MockBackend {
             .expect("files lock")
             .insert(dst.display_path.clone(), bytes);
         *self.stream_writes.lock().expect("stream_writes lock") += 1;
-        Ok(OperationTicket {
-            id: TicketId(1),
-            kind: OperationKind::Copy,
-        }
-        .into())
+        Ok(WriteOutcome {
+            ticket: OperationTicket {
+                id: TicketId(1),
+                kind: OperationKind::Copy,
+            },
+            stable_id: None,
+            etag: self.write_outcome_etag.clone(),
+        })
     }
 
     async fn begin_range_write(
@@ -1059,6 +1066,7 @@ impl BackendAdapter for MockBackend {
             can_provide_progress: true,
             can_verify_by_checksum: true,
             can_etag: self.can_etag,
+            can_verify_move_destination_current: self.can_verify_move_destination_current,
             can_conditional_trash: self.conditional_trash_etag.is_some(),
             ..CapabilitySet::default()
         }

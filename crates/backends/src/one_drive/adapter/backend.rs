@@ -81,8 +81,20 @@ impl BackendAdapter for OneDriveAdapter {
     }
 
     async fn get_stable_id(&self, object: &ObjectRef) -> Result<StableId, BackendError> {
-        self.object_id(object)?;
-        Ok(object.key.stable_id.clone())
+        if object.parent_stable_id.is_none() {
+            self.object_id(object)?;
+            return Ok(object.key.stable_id.clone());
+        }
+        let parent = parent_id(object)?;
+        let item = self
+            .exact_child(
+                object,
+                parent,
+                basename(&object.display_path),
+                "stable identity",
+            )
+            .await?;
+        Ok(StableId(item.id))
     }
 
     async fn read(
@@ -135,6 +147,7 @@ impl BackendAdapter for OneDriveAdapter {
             can_trash: true,
             can_conditional_trash: true,
             can_pin_move_source: false,
+            can_verify_move_destination_current: true,
             can_etag: true,
             can_permanently_delete: true,
             ..CapabilitySet::default()

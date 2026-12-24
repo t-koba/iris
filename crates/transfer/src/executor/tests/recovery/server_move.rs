@@ -471,6 +471,107 @@ async fn server_move_destination_currentness_permits_deletion_for_both_proofs() 
 }
 
 #[tokio::test]
+async fn cross_backend_pinned_move_requires_current_write_identity_before_source_delete() {
+    for (current_etag, should_delete) in [("\"written\"", true), ("\"replacement\"", false)] {
+        let mut source = MockBackend::new("source", false);
+        source.versioned = true;
+        source.metadata_has_etag = false;
+        source.put("a.bin", b"pinned bytes");
+        let mut destination = MockBackend::new("destination", false);
+        destination.can_verify_move_destination_current = true;
+        destination.write_outcome_etag = Some("\"written\"".into());
+        destination.metadata_etag_override = Some(current_etag.into());
+        let src = make_ref("source", "a.bin");
+        let dst = make_ref("destination", "b.bin");
+        let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+
+        let result = move_via_copy_with_verify_and_control(
+            &source,
+            &src,
+            &destination,
+            &dst,
+            &tx,
+            MoveCopyOptions::default(),
+        )
+        .await;
+
+        if should_delete {
+            result.expect("unchanged write identity permits source deletion");
+            assert!(source.removed_revision.lock().unwrap().is_some());
+        } else {
+            assert!(matches!(result, Err(BackendError::Conflict { .. })));
+            assert!(
+                source.removed_revision.lock().unwrap().is_none(),
+                "superseded destination keeps pinned source"
+            );
+        }
+        assert_eq!(destination.stream_write_count(), 1);
+        assert_eq!(source.pin_release_calls.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[tokio::test]
+async fn conditional_trash_move_rechecks_destination_before_source_removal() {
+    for (current_etag, should_delete) in [("\"written\"", true), ("\"replacement\"", false)] {
+        let mut source = MockBackend::new("conditional-source", false);
+        source.conditional_trash_etag = Some(std::sync::Mutex::new(Some("\"source\"".into())));
+        source.put("a.bin", b"same bytes");
+        let mut destination = MockBackend::new("destination", false);
+        destination.can_verify_move_destination_current = true;
+        destination.write_outcome_etag = Some("\"written\"".into());
+        destination.metadata_etag_override = Some(current_etag.into());
+        let src = make_ref("conditional-source", "a.bin");
+        let dst = make_ref("destination", "b.bin");
+        let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+
+        let result = move_via_copy_with_verify_and_control(
+            &source,
+            &src,
+            &destination,
+            &dst,
+            &tx,
+            MoveCopyOptions::default(),
+        )
+        .await;
+
+        if should_delete {
+            result.expect("current destination permits conditional source trash");
+            assert!(source.get("a.bin").is_none());
+        } else {
+            assert!(matches!(result, Err(BackendError::Conflict { .. })));
+            assert!(source.get("a.bin").is_some());
+        }
+        assert_eq!(destination.stream_write_count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn pinned_relay_refuses_destinations_without_current_write_identity() {
+    let mut source = MockBackend::new("source", false);
+    source.versioned = true;
+    source.put("a.bin", b"pinned bytes");
+    let destination = MockBackend::new("destination", false);
+    let src = make_ref("source", "a.bin");
+    let dst = make_ref("destination", "b.bin");
+    let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+
+    assert!(matches!(
+        move_via_copy_with_verify_and_control(
+            &source,
+            &src,
+            &destination,
+            &dst,
+            &tx,
+            MoveCopyOptions::default(),
+        )
+        .await,
+        Err(BackendError::Unsupported { .. })
+    ));
+    assert_eq!(destination.stream_write_count(), 0);
+    assert!(source.removed_revision.lock().unwrap().is_none());
+}
+
+#[tokio::test]
 async fn server_move_cancellation_during_destination_currentness_keeps_source() {
     let control = TransferControl::new();
     let mut backend = MockBackend::new("versioned", false);

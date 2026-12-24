@@ -14,6 +14,7 @@ pub fn s3_capabilities(default_aws_endpoint: bool) -> CapabilitySet {
         can_trash: false,
         can_conditional_trash: false,
         can_pin_move_source: default_aws_endpoint,
+        can_verify_move_destination_current: default_aws_endpoint,
         can_etag: true,
     }
 }

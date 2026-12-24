@@ -71,6 +71,43 @@ async fn definitive_404_allows_non_overwrite_writes() {
 }
 
 #[tokio::test]
+async fn streamed_writes_return_the_committed_etag_for_both_upload_paths() {
+    let mut put = response(200, "").unwrap();
+    put.headers_mut().insert("etag", "\"single-write\"");
+    let (s3, _) = adapter(vec![Ok(put)]);
+    let outcome = s3
+        .write_from_reader(
+            &object("file.txt"),
+            Box::pin(std::io::Cursor::new(b"small".to_vec())),
+            Some(5),
+            ConflictResolution::Overwrite,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.etag.as_deref(), Some("\"single-write\""));
+
+    let (s3, _) = adapter(vec![
+        start_upload(1),
+        response(200, ""),
+        response(
+            200,
+            "<CompleteMultipartUploadResult><ETag>\"multipart-write\"</ETag></CompleteMultipartUploadResult>",
+        ),
+    ]);
+    let data = vec![7; SINGLE_PART_UPLOAD_MAX_BYTES + 1];
+    let outcome = s3
+        .write_from_reader(
+            &object("file.txt"),
+            Box::pin(std::io::Cursor::new(data.clone())),
+            Some(data.len() as u64),
+            ConflictResolution::Overwrite,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.etag.as_deref(), Some("\"multipart-write\""));
+}
+
+#[tokio::test]
 async fn existing_objects_keep_conflict_and_rename_behavior() {
     for write in WRITES {
         for policy in [ConflictResolution::Fail, ConflictResolution::Skip] {

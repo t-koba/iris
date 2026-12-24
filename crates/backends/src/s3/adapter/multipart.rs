@@ -524,7 +524,7 @@ impl S3Adapter {
         key: &str,
         data: Vec<u8>,
         on_conflict: &ConflictResolution,
-    ) -> Result<(), BackendError> {
+    ) -> Result<Option<String>, BackendError> {
         self.require_conditional_writes(on_conflict)?;
         let conditional = !matches!(on_conflict, ConflictResolution::Overwrite);
         // ByteStream clones share these buffered bytes; no stream is re-read.
@@ -542,7 +542,7 @@ impl S3Adapter {
                 .send()
                 .await
             {
-                Ok(_) => return Ok(()),
+                Ok(output) => return Ok(output.e_tag().map(str::to_owned)),
                 Err(error) => error,
             };
             let status = error
@@ -599,7 +599,7 @@ impl S3Adapter {
         upload_id: &str,
         parts: Vec<CompletedPart>,
         on_conflict: &ConflictResolution,
-    ) -> Result<(), BackendError> {
+    ) -> Result<Option<String>, BackendError> {
         self.complete_multipart_upload_attempt(key, upload_id, parts, on_conflict)
             .await
             .map_err(|failure| *failure.error)
@@ -700,10 +700,11 @@ impl S3Adapter {
         upload_id: &str,
         parts: Vec<CompletedPart>,
         on_conflict: &ConflictResolution,
-    ) -> Result<(), MultipartFailure> {
+    ) -> Result<Option<String>, MultipartFailure> {
         self.require_conditional_writes(on_conflict)?;
         let conditional = !matches!(on_conflict, ConflictResolution::Overwrite);
-        self.complete_request(self.client().await?, key, upload_id, parts, conditional)
+        let output = self
+            .complete_request(self.client().await?, key, upload_id, parts, conditional)
             .send()
             .await
             .map_err(|error| {
@@ -721,7 +722,7 @@ impl S3Adapter {
                     )),
                 }
             })?;
-        Ok(())
+        Ok(output.e_tag().map(str::to_owned))
     }
 
     pub(super) async fn start_multipart_upload(&self, key: &str) -> Result<String, BackendError> {
@@ -740,6 +741,7 @@ impl S3Adapter {
             .ok_or_else(|| self.network_error("create_multipart_upload", "missing upload id"))
     }
 
+    #[cfg(test)]
     pub(super) async fn upload_multipart_chunks(
         &self,
         key: &str,
@@ -749,6 +751,7 @@ impl S3Adapter {
     ) -> Result<(), BackendError> {
         self.upload_multipart_attempt(key, chunks, reader, on_conflict)
             .await
+            .map(|_| ())
             .map_err(|failure| *failure.error)
     }
 
@@ -758,7 +761,7 @@ impl S3Adapter {
         mut chunks: Vec<Vec<u8>>,
         mut reader: Pin<Box<dyn AsyncRead + Send>>,
         on_conflict: &ConflictResolution,
-    ) -> Result<(), MultipartFailure> {
+    ) -> Result<Option<String>, MultipartFailure> {
         self.require_conditional_writes(on_conflict)?;
         let upload_id = self.start_multipart_upload(key).await?;
 
@@ -828,7 +831,7 @@ impl S3Adapter {
                 .upload_multipart_attempt(&key, chunks, Box::pin(tokio::io::empty()), on_conflict)
                 .await
             {
-                Ok(()) => return Ok(()),
+                Ok(_) => return Ok(()),
                 Err(failure) => failure,
             };
             match self
@@ -874,7 +877,7 @@ impl S3Adapter {
         mut reader: Pin<Box<dyn AsyncRead + Send>>,
         content_length: Option<u64>,
         on_conflict: &ConflictResolution,
-    ) -> Result<(), BackendError> {
+    ) -> Result<Option<String>, BackendError> {
         if content_length.is_some_and(|len| len <= SINGLE_PART_UPLOAD_MAX_BYTES as u64) {
             let small = read_chunk(&mut reader, SINGLE_PART_UPLOAD_MAX_BYTES).await?;
             return self
@@ -897,12 +900,14 @@ impl S3Adapter {
                     .await;
             }
             return self
-                .upload_multipart_chunks(key, vec![first_chunk, second_chunk], reader, on_conflict)
-                .await;
+                .upload_multipart_attempt(key, vec![first_chunk, second_chunk], reader, on_conflict)
+                .await
+                .map_err(|failure| *failure.error);
         }
 
-        self.upload_multipart_chunks(key, vec![first_chunk], reader, on_conflict)
+        self.upload_multipart_attempt(key, vec![first_chunk], reader, on_conflict)
             .await
+            .map_err(|failure| *failure.error)
     }
 }
 

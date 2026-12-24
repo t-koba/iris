@@ -21,6 +21,30 @@ fn dir_entry_names(dir: &std::path::Path) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn streamed_write_returns_native_identity_for_the_committed_file() {
+    let temp = TempDir::new().expect("tempdir");
+    let backend_id = BackendId("write-identity".into());
+    let adapter = LocalFsAdapter::new(temp.path().into(), backend_id.clone());
+    let dst = file_ref(&backend_id, "committed.txt");
+
+    let outcome = adapter
+        .write_from_reader(
+            &dst,
+            Box::pin(std::io::Cursor::new(b"committed")),
+            Some(9),
+            ConflictResolution::Fail,
+        )
+        .await
+        .expect("write");
+
+    let committed_id = outcome
+        .stable_id
+        .expect("native local write returns the committed file identity");
+    assert_eq!(adapter.get_stable_id(&dst).await.unwrap(), committed_id);
+    assert!(outcome.etag.is_none());
+}
+
+#[tokio::test]
 async fn persistent_range_installed_recovery_is_read_only_and_rechecks_identity() {
     use iris_platform_integration::staging::{decode_path, remove, OwnedStage};
     let root = TempDir::new().unwrap();

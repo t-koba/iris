@@ -353,15 +353,20 @@ impl BackendAdapter for S3Adapter {
         let final_key = self
             .resolve_write_key(requested_key.clone(), &on_conflict)
             .await?;
-        self.upload_from_reader(
-            &requested_key,
-            &final_key,
-            reader,
-            content_length,
-            &on_conflict,
-        )
-        .await?;
-        Ok(self.next_ticket(OperationKind::Copy).into())
+        let etag = self
+            .upload_from_reader(
+                &requested_key,
+                &final_key,
+                reader,
+                content_length,
+                &on_conflict,
+            )
+            .await?;
+        Ok(WriteOutcome {
+            ticket: self.next_ticket(OperationKind::Copy),
+            stable_id: None,
+            etag,
+        })
     }
 
     fn multipart_part_size(&self) -> Option<u64> {

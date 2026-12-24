@@ -298,6 +298,7 @@ fn adapter_retains_trusted_root_identity_at_selection() {
     assert_eq!(adapter_missing.pinned_root_id, None);
 }
 
+#[cfg(not(windows))]
 #[tokio::test]
 async fn move_source_pin_stays_disabled_and_fails_closed_off_ntfs() {
     use crate::localfs::move_pin::native_file_context;

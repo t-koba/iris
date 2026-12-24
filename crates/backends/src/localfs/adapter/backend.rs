@@ -243,10 +243,20 @@ impl BackendAdapter for LocalFsAdapter {
         .await
         .map_err(|e| BackendError::Internal(Box::new(e)))??;
         write_stream_to_open_file(file, reader, content_length).await?;
-        tokio::task::spawn_blocking(move || target.install(&dst_path, &on_conflict))
+        let install_path = dst_path.clone();
+        tokio::task::spawn_blocking(move || target.install(&install_path, &on_conflict))
             .await
             .map_err(|e| BackendError::Internal(Box::new(e)))??;
-        Ok(self.next_ticket(OperationKind::Copy).into())
+        let stable_id = if !self.network_mount && cfg!(any(unix, windows)) {
+            Some(get_stable_id(&dst_path)?)
+        } else {
+            None
+        };
+        Ok(WriteOutcome {
+            ticket: self.next_ticket(OperationKind::Copy),
+            stable_id,
+            etag: None,
+        })
     }
 
     fn range_staging_path(
@@ -713,7 +723,11 @@ impl BackendAdapter for LocalFsAdapter {
     }
 
     fn capabilities(&self) -> CapabilitySet {
-        let capabilities = localfs_capabilities(self.can_clone);
+        let capabilities = localfs_capabilities(
+            self.can_clone,
+            self.network_mount,
+            self.pinned_root_id.is_some(),
+        );
         if self.network_mount {
             CapabilitySet {
                 can_range_write: false,

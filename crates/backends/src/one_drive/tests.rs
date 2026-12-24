@@ -145,6 +145,37 @@ fn object(id: &str) -> ObjectRef {
     }
 }
 
+#[tokio::test]
+async fn stable_identity_rechecks_the_live_parent_and_name() {
+    let mut file = object("disk!file");
+    file.display_path = "file.txt".into();
+    file.parent_stable_id = Some(StableId("disk!parent".into()));
+
+    let mock = Mock::bind().await;
+    let tokens = Tokens::default();
+    let adapter = mock.adapter(&tokens, 4096);
+    let server = mock.serve(vec![json(
+        r#"{"id":"disk!file","name":"file.txt","parentReference":{"id":"disk!parent"},"file":{}}"#,
+    )]);
+    assert_eq!(
+        adapter.get_stable_id(&file).await.unwrap(),
+        StableId("disk!file".into())
+    );
+    let requests = server.await.unwrap();
+    assert!(requests[0].starts_with("GET /v1.0/me/drive/items/disk!file?"));
+
+    let mock = Mock::bind().await;
+    let adapter = mock.adapter(&tokens, 4096);
+    let server = mock.serve(vec![json(
+        r#"{"id":"disk!file","name":"file.txt","parentReference":{"id":"disk!other-parent"},"file":{}}"#,
+    )]);
+    assert!(matches!(
+        adapter.get_stable_id(&file).await,
+        Err(BackendError::Conflict { .. })
+    ));
+    let _ = server.await.unwrap();
+}
+
 fn target(request: &str) -> &str {
     let mut line = request.lines().next().unwrap().split(' ');
     assert_eq!(line.next(), Some("GET"));
@@ -287,6 +318,7 @@ async fn discovers_root_and_pages_with_unmodified_next_link() {
         json(ROOT), json(ROOT),
         json(&format!(r#"{{"value":[{{"id":"disk!dir","name":"Photos","folder":{{"childCount":1}}}},{{"id":"disk!special","name":"OneNote","package":{{}}}}],"@odata.nextLink":"{next}"}}"#)),
         json(&format!(r#"{{"value":[{FILE}]}}"#)),
+        json(r#"{"id":"disk!file","name":"雪 #1.raw","parentReference":{"id":"disk!root"}}"#),
     ]);
     assert_eq!(adapter.connect().await.unwrap().display_name, "OneDrive");
     let root = adapter.root().await.unwrap();
@@ -315,10 +347,11 @@ async fn discovers_root_and_pages_with_unmodified_next_link() {
     assert!(target(&requests[0]).starts_with("/v1.0/me/drive/root?"));
     assert!(target(&requests[2]).starts_with("/v1.0/me/drive/items/disk!root/children?"));
     assert_eq!(target(&requests[3]), path);
+    assert!(target(&requests[4]).starts_with("/v1.0/me/drive/items/disk!file?"));
     assert!(requests
         .iter()
         .all(|request| header_value(request, "authorization") == Some("Bearer mock-graph-token")));
-    assert_eq!(tokens.calls(), 4);
+    assert_eq!(tokens.calls(), 5);
 }
 
 #[tokio::test]

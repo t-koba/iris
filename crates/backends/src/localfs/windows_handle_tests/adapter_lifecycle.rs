@@ -89,8 +89,8 @@ async fn move_source_pin_captures_contextless_identity_through_lifecycle() {
     let backend_id = BackendId("pin-capture-lifecycle".into());
     let adapter = LocalFsAdapter::new(temp.path().into(), backend_id.clone());
 
-    // Capabilities stay disabled even though the pin lifecycle is exercised.
-    assert!(!adapter.capabilities().can_pin_move_source);
+    // NTFS roots expose the pin lifecycle to cross-backend Move.
+    assert!(adapter.capabilities().can_pin_move_source);
     assert!(!adapter.capabilities().can_conditional_trash);
 
     // Use the actual name-only listing ref: no native identity is present.
@@ -328,7 +328,7 @@ fn production_pin_rejects_intermediate_symlink_and_releases_chain() {
 }
 
 // ---------------------------------------------------------------------------
-// Adapter lifecycle over the production pin (capabilities stay disabled).
+// Adapter lifecycle over the production pin exposed to local NTFS moves.
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -569,8 +569,8 @@ async fn adapter_pin_lifecycle_serves_reads_and_blocks_mutations() {
         adapter.delete_pinned_move_source(&repinned).await.unwrap();
         assert!(!temp.path().join(name).try_exists().unwrap());
     }
-    // Capabilities remain disabled: no cross-backend Move is claimed.
-    assert!(!adapter.capabilities().can_pin_move_source);
+    // NTFS roots expose the pin lifecycle to cross-backend Move.
+    assert!(adapter.capabilities().can_pin_move_source);
     assert!(!adapter.capabilities().can_conditional_trash);
 }
 
@@ -618,7 +618,7 @@ async fn adapter_pin_rejects_traversal_directories_and_wrong_backend() {
     let mut lossy = mk("file", file_id);
     lossy.local_path_is_lossy = true;
     assert!(adapter.pin_move_source(&lossy).await.is_err());
-    assert!(!adapter.capabilities().can_pin_move_source);
+    assert!(adapter.capabilities().can_pin_move_source);
 }
 
 #[tokio::test]
@@ -638,7 +638,7 @@ async fn adapter_pin_drop_releases_handles_without_explicit_release() {
 
     let backend_id = BackendId("adapter-pin-drop-cleanup".to_string());
     let adapter = LocalFsAdapter::new(root.clone(), backend_id.clone());
-    assert!(!adapter.capabilities().can_pin_move_source);
+    assert!(adapter.capabilities().can_pin_move_source);
     assert!(!adapter.capabilities().can_conditional_trash);
 
     let native = super::stable_id::get_stable_id(&file).unwrap();
@@ -656,7 +656,7 @@ async fn adapter_pin_drop_releases_handles_without_explicit_release() {
     };
 
     let pinned = adapter.pin_move_source(&source).await.expect("pin");
-    assert!(!adapter.capabilities().can_pin_move_source);
+    assert!(adapter.capabilities().can_pin_move_source);
     assert!(!adapter.capabilities().can_conditional_trash);
 
     let file_moved = mid.join("file-moved.txt");
@@ -716,6 +716,6 @@ async fn adapter_pin_drop_releases_handles_without_explicit_release() {
     assert!(!mid_moved.try_exists().unwrap());
     assert!(!moved_root.try_exists().unwrap());
     assert!(!parent_moved.try_exists().unwrap());
-    assert!(!adapter.capabilities().can_pin_move_source);
+    assert!(adapter.capabilities().can_pin_move_source);
     assert!(!adapter.capabilities().can_conditional_trash);
 }

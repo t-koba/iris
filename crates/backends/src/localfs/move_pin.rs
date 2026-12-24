@@ -3,10 +3,9 @@
 //! The pin binds to a validated root and a selected file identity, blocks
 //! unnamed stream writers while held, serves stat/full/range reads from the pinned
 //! handle via positional reads, and deletes only the pinned link by handle
-//! after the caller has verified the copy. Capabilities stay disabled
-//! (`can_pin_move_source` and `can_conditional_trash` remain false) until a
-//! later step enables the cross-backend Move path; this module only provides
-//! the lifecycle.
+//! after the caller has verified the copy. Local NTFS adapters advertise the
+//! source pin capability on local Windows roots; per-file pinning still validates NTFS and every
+//! identity-bound path component before it can authorize deletion.
 //!
 //! Race safety comes from retained ancestry plus component-wise
 //! open-then-validate: the configured root is established through a
