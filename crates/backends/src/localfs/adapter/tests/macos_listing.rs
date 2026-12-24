@@ -5,7 +5,6 @@ use super::super::{macos_listing, RawEntryType};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::Path;
-use std::time::Instant;
 use tempfile::TempDir;
 
 type EntryFacts = (OsString, bool, bool);
@@ -76,16 +75,6 @@ fn bulk_listing_matches_std_read_dir() {
     for index in 0..300 {
         std::fs::write(root.path().join(format!("bulk-{index:04}.dat")), b"x").expect("bulk file");
     }
-
-    // Evidence for the item, not a gate: the same directory through both.
-    let started = Instant::now();
-    let std_count = std_entries(root.path()).len();
-    let std_time = started.elapsed();
-    let started = Instant::now();
-    let bulk_count = bulk_facts(root.path()).len();
-    let bulk_time = started.elapsed();
-    assert_eq!(std_count, bulk_count);
-    println!("listing {std_count} entries: std {std_time:?}, bulk {bulk_time:?}");
 
     assert_eq!(bulk_facts(root.path()), std_entries(root.path()));
     assert!(std_entries(&root.path().join("empty")).is_empty());
