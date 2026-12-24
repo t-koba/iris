@@ -22,17 +22,13 @@ pub fn extract_image_thumbnail(file_path: &Path, hint: &ThumbnailHint) -> Option
         }
     }
 
-    match image::open(file_path) {
-        Ok(img) => {
-            return encode_resized_image(img, hint.max_dimension, Some(file_path));
-        }
-        Err(e) => {
-            debug!(
-                "image::open failed for {:?}: {}, trying modern image decoders",
-                file_path, e
-            );
-        }
+    if let Some(img) = decode_generic_image_path(file_path) {
+        return encode_resized_image(img, hint.max_dimension, Some(file_path));
     }
+    debug!(
+        "generic image decode failed for {:?}, trying modern image decoders",
+        file_path
+    );
 
     if let Some(img) = crate::modern_image::decode_path(file_path) {
         return encode_resized_image(img, hint.max_dimension, Some(file_path));
@@ -75,9 +71,8 @@ pub fn extract_image_thumbnail_from_bytes(
         ));
     }
 
-    if let Some(img) = image::load_from_memory(data)
-        .ok()
-        .or_else(|| crate::modern_image::decode_bytes(data))
+    if let Some(img) =
+        decode_generic_image_bytes(data).or_else(|| crate::modern_image::decode_bytes(data))
     {
         return encode_resized_image(img, hint.max_dimension, None);
     }
@@ -120,6 +115,49 @@ pub fn probe_passthrough_candidate(data: &[u8], hint: &ThumbnailHint) -> Option<
     let info = probe_encoded_image_bytes(data)?;
     can_passthrough_encoded_image(&info, hint.max_dimension, &hint.preferred_formats)
         .then_some(info)
+}
+
+/// Reader limits for the generic `image` decoders: the crate-default allocation
+/// budget plus the shared preview per-edge ceiling, so a decoder that consults
+/// its limits refuses oversized declarations before allocating pixel buffers.
+fn generic_image_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(crate::modern_image::PREVIEW_MAX_DIMENSION);
+    limits.max_image_height = Some(crate::modern_image::PREVIEW_MAX_DIMENSION);
+    limits
+}
+
+/// Decodes a generic image from a path only when its declared geometry fits
+/// the shared preview ceiling (`modern_image::preview_dimensions_supported`).
+/// The header probe runs first because some decoders size their output buffer
+/// from the declaration without consulting `Limits`.
+fn decode_generic_image_path(file_path: &Path) -> Option<image::DynamicImage> {
+    let (width, height) = image::ImageReader::open(file_path)
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    if !crate::modern_image::preview_dimensions_supported(width, height) {
+        return None;
+    }
+    let mut reader = image::ImageReader::open(file_path).ok()?;
+    reader.limits(generic_image_limits());
+    reader.decode().ok()
+}
+
+fn decode_generic_image_bytes(data: &[u8]) -> Option<image::DynamicImage> {
+    let (width, height) = image::ImageReader::new(std::io::Cursor::new(data))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    if !crate::modern_image::preview_dimensions_supported(width, height) {
+        return None;
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(data))
+        .with_guessed_format()
+        .ok()?;
+    reader.limits(generic_image_limits());
+    reader.decode().ok()
 }
 
 /// Service renditions are untrusted: never pass encoded bytes straight to the cache.
@@ -836,5 +874,57 @@ mod tests {
         assert_eq!(result.format, ImageFormat::Jpeg);
         assert_eq!(result.source, ThumbnailSource::FullDecode);
         assert_eq!((result.width, result.height), (18, 12));
+    }
+
+    #[test]
+    fn decodes_png_from_bytes_when_passthrough_does_not_apply() {
+        let image = image::DynamicImage::new_rgba8(24, 16);
+        let mut bytes = Vec::new();
+        image
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode png");
+
+        let result = extract_image_thumbnail_from_bytes(
+            &bytes,
+            &ThumbnailHint {
+                max_dimension: 8,
+                preferred_formats: vec![ImageFormat::Jpeg],
+            },
+        )
+        .expect("decode png thumbnail");
+
+        assert_eq!(result.format, ImageFormat::Jpeg);
+        assert_eq!(result.source, ThumbnailSource::FullDecode);
+        assert!(result.width <= 8 && result.height <= 8);
+    }
+
+    /// Past the shared preview edge ceiling the generic decoder refuses the
+    /// declared geometry instead of allocating for it. Gated to platforms
+    /// without the OS-native fallback, which bounds decoding on its own terms.
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[test]
+    fn oversized_declared_png_is_not_decoded_from_bytes() {
+        let image =
+            image::DynamicImage::new_rgba8(crate::modern_image::PREVIEW_MAX_DIMENSION + 1, 1);
+        let mut bytes = Vec::new();
+        image
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode png");
+
+        let result = extract_image_thumbnail_from_bytes(
+            &bytes,
+            &ThumbnailHint {
+                max_dimension: 64,
+                preferred_formats: vec![ImageFormat::Jpeg],
+            },
+        );
+
+        assert!(result.is_none());
     }
 }
