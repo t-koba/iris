@@ -138,28 +138,11 @@ make_payloads() {
 
 start_sftp() {
   docker rm -f "$sftp_container" >/dev/null 2>&1 || true
-  if [[ "$sftp_security_smoke" == "1" ]]; then
-    local sshd_config_script="$work_root/sftp-security-smoke.sh"
-    cat >"$sshd_config_script" <<'SH'
-#!/bin/sh
-set -eu
-printf '\nKexAlgorithms diffie-hellman-group15-sha512\nRekeyLimit 128K\n' >> /etc/ssh/sshd_config
-/usr/sbin/sshd -t
-SH
-    chmod 700 "$sshd_config_script"
-    docker run -d \
-      --name "$sftp_container" \
-      -p "$sftp_port:22" \
-      -v "$sshd_config_script:/etc/sftp.d/99-iris-security-smoke:ro" \
-      "$sftp_image" \
-      "iris:iris:1000:1000:upload" >/dev/null
-  else
-    docker run -d \
-      --name "$sftp_container" \
-      -p "$sftp_port:22" \
-      "$sftp_image" \
-      "iris:iris:1000:1000:upload" >/dev/null
-  fi
+  docker run -d \
+    --name "$sftp_container" \
+    -p "$sftp_port:22" \
+    "$sftp_image" \
+    "iris:iris:1000:1000:upload" >/dev/null
   wait_for_port 127.0.0.1 "$sftp_port" "SFTP container"
 }
 
@@ -171,10 +154,48 @@ prepare_known_hosts() {
   mkdir -p "$home_dir/.ssh"
   chmod 700 "$home_dir/.ssh"
   if [[ "$sftp_security_smoke" == "1" ]]; then
-    # Pin the container key directly because host ssh-keyscan may omit group15.
-    local host_key key_type key_data
-    host_key="$(docker exec "$sftp_container" cat /etc/ssh/ssh_host_ed25519_key.pub)" || {
-      echo "Could not read the SFTP test server's public host key" >&2
+    # Configure the ephemeral server before any SSH connection. Prepending these
+    # directives makes them win over the image's default sshd_config and includes.
+    if ! docker exec -i "$sftp_container" /bin/sh -s <<'SH'
+set -eu
+config=/etc/ssh/sshd_config
+temporary="${config}.iris-security-smoke"
+{
+  printf '%s\n' 'KexAlgorithms diffie-hellman-group15-sha512' 'RekeyLimit 128K'
+  cat "$config"
+} > "$temporary"
+chmod 644 "$temporary"
+mv "$temporary" "$config"
+/usr/sbin/sshd -t
+SH
+    then
+      echo "Could not configure the SFTP test server's group15/rekey settings" >&2
+      return 1
+    fi
+    docker restart "$sftp_container" >/dev/null || {
+      echo "Could not restart the SFTP test server with the security smoke settings" >&2
+      return 1
+    }
+    wait_for_port 127.0.0.1 "$sftp_port" "SFTP security smoke container"
+
+    # Pin the configured host key directly because host ssh-keyscan may omit group15.
+    # Derive its public half: some atmoz images ship the private key without a .pub sidecar.
+    local effective_config host_key key_type key_data effective_kex effective_rekey
+    effective_config="$(docker exec "$sftp_container" /usr/sbin/sshd -T)" || {
+      echo "Could not inspect the SFTP test server's effective sshd configuration" >&2
+      return 1
+    }
+    effective_kex="$(grep -Fx 'kexalgorithms diffie-hellman-group15-sha512' <<<"$effective_config")" || {
+      echo "SFTP test server did not apply the group15-only KEX setting" >&2
+      return 1
+    }
+    effective_rekey="$(grep -Fx 'rekeylimit 131072 0' <<<"$effective_config")" || {
+      echo "SFTP test server did not apply the 128 KiB rekey limit" >&2
+      return 1
+    }
+    printf 'SFTP security smoke: %s; %s\n' "$effective_kex" "$effective_rekey" >&2
+    host_key="$(docker exec "$sftp_container" ssh-keygen -y -f /etc/ssh/ssh_host_ed25519_key)" || {
+      echo "Could not derive the SFTP test server's public host key" >&2
       return 1
     }
     read -r key_type key_data _ <<<"$host_key"
