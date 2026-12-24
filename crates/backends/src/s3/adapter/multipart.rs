@@ -525,6 +525,18 @@ impl S3Adapter {
         data: Vec<u8>,
         on_conflict: &ConflictResolution,
     ) -> Result<Option<String>, BackendError> {
+        self.put_object_bytes_with_key(requested_key, key, data, on_conflict)
+            .await
+            .map(|(_, etag)| etag)
+    }
+
+    async fn put_object_bytes_with_key(
+        &self,
+        requested_key: &str,
+        key: &str,
+        data: Vec<u8>,
+        on_conflict: &ConflictResolution,
+    ) -> Result<(String, Option<String>), BackendError> {
         self.require_conditional_writes(on_conflict)?;
         let conditional = !matches!(on_conflict, ConflictResolution::Overwrite);
         // ByteStream clones share these buffered bytes; no stream is re-read.
@@ -542,7 +554,7 @@ impl S3Adapter {
                 .send()
                 .await
             {
-                Ok(output) => return Ok(output.e_tag().map(str::to_owned)),
+                Ok(output) => return Ok((key, output.e_tag().map(str::to_owned))),
                 Err(error) => error,
             };
             let status = error
@@ -877,18 +889,18 @@ impl S3Adapter {
         mut reader: Pin<Box<dyn AsyncRead + Send>>,
         content_length: Option<u64>,
         on_conflict: &ConflictResolution,
-    ) -> Result<Option<String>, BackendError> {
+    ) -> Result<(String, Option<String>), BackendError> {
         if content_length.is_some_and(|len| len <= SINGLE_PART_UPLOAD_MAX_BYTES as u64) {
             let small = read_chunk(&mut reader, SINGLE_PART_UPLOAD_MAX_BYTES).await?;
             return self
-                .put_object_bytes(requested_key, key, small, on_conflict)
+                .put_object_bytes_with_key(requested_key, key, small, on_conflict)
                 .await;
         }
 
         let first_chunk = read_chunk(&mut reader, MULTIPART_CHUNK_BYTES).await?;
         if first_chunk.is_empty() {
             return self
-                .put_object_bytes(requested_key, key, Vec::new(), on_conflict)
+                .put_object_bytes_with_key(requested_key, key, Vec::new(), on_conflict)
                 .await;
         }
 
@@ -896,18 +908,21 @@ impl S3Adapter {
             let second_chunk = read_chunk(&mut reader, MULTIPART_CHUNK_BYTES).await?;
             if second_chunk.is_empty() {
                 return self
-                    .put_object_bytes(requested_key, key, first_chunk, on_conflict)
+                    .put_object_bytes_with_key(requested_key, key, first_chunk, on_conflict)
                     .await;
             }
-            return self
+            let etag = self
                 .upload_multipart_attempt(key, vec![first_chunk, second_chunk], reader, on_conflict)
                 .await
-                .map_err(|failure| *failure.error);
+                .map_err(|failure| *failure.error)?;
+            return Ok((key.to_owned(), etag));
         }
 
-        self.upload_multipart_attempt(key, vec![first_chunk], reader, on_conflict)
+        let etag = self
+            .upload_multipart_attempt(key, vec![first_chunk], reader, on_conflict)
             .await
-            .map_err(|failure| *failure.error)
+            .map_err(|failure| *failure.error)?;
+        Ok((key.to_owned(), etag))
     }
 }
 

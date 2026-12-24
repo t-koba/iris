@@ -316,11 +316,17 @@ impl BackendAdapter for GoogleDriveAdapter {
                 "Google Drive returned invalid uploaded file metadata",
             ));
         }
+        let mut destination = dst.clone();
+        destination.display_path =
+            child_display_path(parent_path(&dst.display_path), &drive_path_component(&name));
+        destination.parent_stable_id = Some(StableId(parent.to_owned()));
+        destination.key.stable_id = StableId(file.id.clone());
         Ok(WriteOutcome {
             ticket: OperationTicket {
                 id: TicketId(self.ticket_counter.fetch_add(1, Ordering::Relaxed)),
                 kind: OperationKind::Copy,
             },
+            destination: Some(destination),
             stable_id: Some(StableId(file.id)),
             etag: None,
         })

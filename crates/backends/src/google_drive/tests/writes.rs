@@ -397,7 +397,14 @@ async fn pending_conflicts_never_replace_by_name_and_rename_uses_a_free_candidat
         assert!(matches!(result, Err(BackendError::Conflict { object }) if object.key == dst.key));
         no_connection(&listener);
     }
-    let (result, ()) = bounded(adapter.write_object(&dst, vec![7], ConflictResolution::Rename), async {
+    let (result, ()) = bounded(
+        adapter.write_from_reader(
+            &dst,
+            Box::pin(std::io::Cursor::new(vec![7])),
+            Some(1),
+            ConflictResolution::Rename,
+        ),
+        async {
         ordinary_folder(&listener, "parent-id").await;
         children(&listener, STANDARD_Q, None, serde_json::json!({"files": [occupied]})).await;
         children(&listener, "'parent-id' in parents and trashed = false and name = 'sample (1).bin'", None,
@@ -411,7 +418,16 @@ async fn pending_conflicts_never_replace_by_name_and_rename_uses_a_free_candidat
         metadata["size"] = serde_json::json!("1");
         reply_json(socket, 200, metadata).await;
     }).await;
-    assert!(result.is_ok());
+    let outcome = result.expect("renamed upload");
+    let destination = outcome.destination.expect("exact committed object");
+    assert_eq!(destination.display_path, "elsewhere/sample (2).bin");
+    assert_eq!(
+        destination
+            .parent_stable_id
+            .as_ref()
+            .map(|id| id.0.as_str()),
+        Some("parent-id")
+    );
 }
 
 #[tokio::test]

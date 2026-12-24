@@ -3,7 +3,8 @@ use reqwest::{header, StatusCode, Url};
 use serde::Deserialize;
 use serde_json::json;
 
-const WRITE_FIELDS: &str = "id,name,parentReference,eTag,file,folder";
+const WRITE_FIELDS: &str =
+    "id,name,parentReference,eTag,size,lastModifiedDateTime,createdDateTime,file,folder";
 
 impl GraphClient {
     pub(super) async fn mutation_metadata(&self, id: &str) -> Result<DriveItem, GraphError> {

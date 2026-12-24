@@ -45,6 +45,40 @@ async fn streamed_write_returns_native_identity_for_the_committed_file() {
 }
 
 #[tokio::test]
+async fn streamed_rename_returns_the_installed_destination_not_the_occupied_request() {
+    let temp = TempDir::new().expect("tempdir");
+    let backend_id = BackendId("write-rename-destination".into());
+    let adapter = LocalFsAdapter::new(temp.path().into(), backend_id.clone());
+    let requested = file_ref(&backend_id, "report.txt");
+    std::fs::write(temp.path().join("report.txt"), b"existing").expect("existing target");
+
+    let outcome = adapter
+        .write_from_reader(
+            &requested,
+            Box::pin(std::io::Cursor::new(b"committed")),
+            Some(9),
+            ConflictResolution::Rename,
+        )
+        .await
+        .expect("rename write");
+
+    let destination = outcome.destination.expect("exact committed destination");
+    assert_eq!(destination.display_path, "report (1).txt");
+    assert_eq!(
+        std::fs::read(temp.path().join("report.txt")).expect("existing target remains"),
+        b"existing"
+    );
+    assert_eq!(
+        std::fs::read(temp.path().join("report (1).txt")).expect("renamed result"),
+        b"committed"
+    );
+    assert_eq!(
+        outcome.stable_id,
+        Some(adapter.get_stable_id(&destination).await.expect("exact ID"))
+    );
+}
+
+#[tokio::test]
 async fn persistent_range_installed_recovery_is_read_only_and_rechecks_identity() {
     use iris_platform_integration::staging::{decode_path, remove, OwnedStage};
     let root = TempDir::new().unwrap();

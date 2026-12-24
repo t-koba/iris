@@ -18,9 +18,9 @@ pub fn localfs_capabilities(
         can_trash: true,
         can_conditional_trash: false,
         can_pin_move_source: cfg!(windows) && !network_mount && has_trusted_root,
-        can_verify_move_destination_current: cfg!(any(unix, windows))
-            && !network_mount
-            && has_trusted_root,
+        // A native file ID is stable across in-place content changes, so it cannot
+        // prove that a relay destination still contains the committed bytes.
+        can_verify_move_destination_current: false,
         can_etag: false,
     }
 }
@@ -34,10 +34,7 @@ mod tests {
         for can_clone in [false, true] {
             let local = localfs_capabilities(can_clone, false, true);
             assert_eq!(local.can_pin_move_source, cfg!(windows));
-            assert_eq!(
-                local.can_verify_move_destination_current,
-                cfg!(any(unix, windows))
-            );
+            assert!(!local.can_verify_move_destination_current);
             assert!(!local.can_conditional_trash);
 
             let network = localfs_capabilities(can_clone, true, true);

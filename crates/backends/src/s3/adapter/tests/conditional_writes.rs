@@ -108,6 +108,32 @@ async fn streamed_writes_return_the_committed_etag_for_both_upload_paths() {
 }
 
 #[tokio::test]
+async fn streamed_rename_reports_the_key_selected_by_conflict_resolution() {
+    let mut written = response(200, "").unwrap();
+    written.headers_mut().insert("etag", "\"renamed-write\"");
+    let (s3, _) = adapter(vec![
+        response(200, ""),
+        response(200, ""),
+        response(404, ""),
+        Ok(written),
+    ]);
+    let outcome = s3
+        .write_from_reader(
+            &object("file.txt"),
+            Box::pin(std::io::Cursor::new(b"new data".to_vec())),
+            Some(8),
+            ConflictResolution::Rename,
+        )
+        .await
+        .expect("renamed write");
+
+    let destination = outcome.destination.expect("exact committed key");
+    assert_eq!(destination.display_path, "file (2).txt");
+    assert_eq!(destination.key.stable_id.0, "file (2).txt");
+    assert_eq!(outcome.etag.as_deref(), Some("\"renamed-write\""));
+}
+
+#[tokio::test]
 async fn existing_objects_keep_conflict_and_rename_behavior() {
     for write in WRITES {
         for policy in [ConflictResolution::Fail, ConflictResolution::Skip] {

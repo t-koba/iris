@@ -196,65 +196,64 @@ impl WriteDestination {
         self,
         dst: &Path,
         resolution: &ConflictResolution,
-    ) -> Result<(), BackendError> {
-        if self.staging_dir.is_some() {
-            if matches!(resolution, ConflictResolution::Overwrite) {
-                #[cfg(windows)]
-                {
-                    let expected_stage = self.stage_identity.as_ref().ok_or_else(|| {
-                        BackendError::Internal(Box::new(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "staged overwrite lacks bound stage identity",
-                        )))
-                    })?;
-                    let expected_parent = self.parent_identity.as_ref().ok_or_else(|| {
-                        BackendError::Internal(Box::new(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "staged overwrite lacks bound parent identity",
-                        )))
-                    })?;
-                    commit_staged_overwrite(
-                        &self.path,
-                        dst,
-                        self.overwrite_identity.as_ref(),
-                        Some(expected_stage),
-                        Some(expected_parent),
-                    )?;
-                }
-                #[cfg(not(windows))]
-                {
-                    commit_staged_overwrite(&self.path, dst, self.overwrite_identity.as_ref())?;
-                }
-            } else {
-                #[cfg(windows)]
-                {
-                    let expected_stage = self.stage_identity.as_ref().ok_or_else(|| {
-                        BackendError::Internal(Box::new(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "staged install lacks bound stage identity",
-                        )))
-                    })?;
-                    let expected_parent = self.parent_identity.as_ref().ok_or_else(|| {
-                        BackendError::Internal(Box::new(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "staged install lacks bound parent identity",
-                        )))
-                    })?;
-                    install_staged_with_conflict(
-                        &self.path,
-                        dst,
-                        resolution,
-                        expected_stage,
-                        expected_parent,
-                    )?;
-                }
-                #[cfg(not(windows))]
-                {
-                    install_staged_with_conflict(&self.path, dst, resolution)?;
-                }
-            }
+    ) -> Result<PathBuf, BackendError> {
+        if self.staging_dir.is_none() {
+            return Ok(self.path.clone());
         }
-        Ok(())
+        if matches!(resolution, ConflictResolution::Overwrite) {
+            #[cfg(windows)]
+            {
+                let expected_stage = self.stage_identity.as_ref().ok_or_else(|| {
+                    BackendError::Internal(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "staged overwrite lacks bound stage identity",
+                    )))
+                })?;
+                let expected_parent = self.parent_identity.as_ref().ok_or_else(|| {
+                    BackendError::Internal(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "staged overwrite lacks bound parent identity",
+                    )))
+                })?;
+                commit_staged_overwrite(
+                    &self.path,
+                    dst,
+                    self.overwrite_identity.as_ref(),
+                    Some(expected_stage),
+                    Some(expected_parent),
+                )?;
+            }
+            #[cfg(not(windows))]
+            commit_staged_overwrite(&self.path, dst, self.overwrite_identity.as_ref())?;
+            return Ok(dst.to_path_buf());
+        }
+
+        #[cfg(windows)]
+        {
+            let expected_stage = self.stage_identity.as_ref().ok_or_else(|| {
+                BackendError::Internal(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "staged install lacks bound stage identity",
+                )))
+            })?;
+            let expected_parent = self.parent_identity.as_ref().ok_or_else(|| {
+                BackendError::Internal(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "staged install lacks bound parent identity",
+                )))
+            })?;
+            install_staged_with_conflict(
+                &self.path,
+                dst,
+                resolution,
+                expected_stage,
+                expected_parent,
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            install_staged_with_conflict(&self.path, dst, resolution)
+        }
     }
 }
 
@@ -424,13 +423,13 @@ fn commit_staged_overwrite(
 /// no-replace rename fast path
 /// with no second copy. Existing entries keep conflict/skip/rename behavior
 /// with no-replace races as the authority.
-/// `install_with_conflict` itself is unchanged for identity-bound Move sources.
+/// Identity-bound Move sources retain the same no-replace conflict handling.
 #[cfg(not(windows))]
 fn install_staged_with_conflict(
     src: &Path,
     dst: &Path,
     resolution: &ConflictResolution,
-) -> Result<(), BackendError> {
+) -> Result<PathBuf, BackendError> {
     install_with_conflict(src, dst, resolution)
 }
 
@@ -441,15 +440,10 @@ fn install_staged_with_conflict(
     resolution: &ConflictResolution,
     expected_stage: &StableId,
     expected_parent: &StableId,
-) -> Result<(), BackendError> {
+) -> Result<PathBuf, BackendError> {
     if matches!(resolution, ConflictResolution::Overwrite) {
-        return commit_staged_overwrite(
-            src,
-            dst,
-            None,
-            Some(expected_stage),
-            Some(expected_parent),
-        );
+        commit_staged_overwrite(src, dst, None, Some(expected_stage), Some(expected_parent))?;
+        return Ok(dst.to_path_buf());
     }
     let mut candidate = dst.to_path_buf();
     let mut suffixes = 1u64..=u64::MAX;
@@ -462,7 +456,7 @@ fn install_staged_with_conflict(
                     &expected_stage.to_string(),
                     &expected_parent.to_string(),
                 ) {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => return Ok(candidate),
                     Err(error)
                         if error.kind() == std::io::ErrorKind::AlreadyExists
                             || is_occupied(&candidate) =>
@@ -730,7 +724,7 @@ pub(super) fn install_with_conflict(
     src: &Path,
     dst: &Path,
     resolution: &ConflictResolution,
-) -> Result<(), BackendError> {
+) -> Result<PathBuf, BackendError> {
     install_with_conflict_using(src, dst, resolution, rename_no_replace)
 }
 
@@ -759,15 +753,16 @@ pub(super) fn install_with_conflict_using(
     dst: &Path,
     resolution: &ConflictResolution,
     mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
-) -> Result<(), BackendError> {
+) -> Result<PathBuf, BackendError> {
     if matches!(resolution, ConflictResolution::Overwrite) {
-        return std::fs::rename(src, dst).map_err(|e| BackendError::Internal(Box::new(e)));
+        std::fs::rename(src, dst).map_err(|e| BackendError::Internal(Box::new(e)))?;
+        return Ok(dst.to_path_buf());
     }
     let mut candidate = dst.to_path_buf();
     let mut suffixes = 1u64..=u64::MAX;
     loop {
         match rename(src, &candidate) {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(candidate),
             Err(e) => {
                 // Normalize every destination-type collision: files, directories and
                 // dangling links must classify as Conflict (or retry for Rename).

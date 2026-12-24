@@ -2,6 +2,23 @@
 
 use super::*;
 
+fn metadata_result(item: DriveItem) -> Result<MetadataResult, BackendError> {
+    let is_dir = item.folder.is_some();
+    if !is_dir && item.file.is_none() {
+        return unsupported("stat OneDrive item without a file or folder facet");
+    }
+    Ok(MetadataResult {
+        level: MetadataLevel::L1,
+        is_dir,
+        is_type_known: true,
+        size: item.size,
+        mtime: timestamp(item.last_modified_date_time.as_deref())?,
+        ctime: timestamp(item.created_date_time.as_deref())?,
+        content_type: item.file.and_then(|file| file.mime_type),
+        etag: item.etag.filter(|tag| is_strong_http_etag(tag)),
+    })
+}
+
 #[async_trait]
 impl BackendAdapter for OneDriveAdapter {
     async fn connect(&self) -> Result<BackendSession, BackendError> {
@@ -56,20 +73,7 @@ impl BackendAdapter for OneDriveAdapter {
             .metadata(self.object_id(object)?)
             .await
             .map_err(|error| object_error(error, object, "stat"))?;
-        let is_dir = item.folder.is_some();
-        if !is_dir && item.file.is_none() {
-            return unsupported("stat OneDrive item without a file or folder facet");
-        }
-        Ok(MetadataResult {
-            level: MetadataLevel::L1,
-            is_dir,
-            is_type_known: true,
-            size: item.size,
-            mtime: timestamp(item.last_modified_date_time.as_deref())?,
-            ctime: timestamp(item.created_date_time.as_deref())?,
-            content_type: item.file.and_then(|file| file.mime_type),
-            etag: item.etag.filter(|tag| is_strong_http_etag(tag)),
-        })
+        metadata_result(item)
     }
 
     async fn get_metadata(
@@ -77,7 +81,18 @@ impl BackendAdapter for OneDriveAdapter {
         object: &ObjectRef,
         _level: MetadataLevel,
     ) -> Result<MetadataResult, BackendError> {
-        self.stat(object).await
+        let Some(parent) = object.parent_stable_id.as_ref() else {
+            return self.stat(object).await;
+        };
+        let item = self
+            .exact_child(
+                object,
+                &parent.0,
+                basename(&object.display_path),
+                "get_metadata",
+            )
+            .await?;
+        metadata_result(item)
     }
 
     async fn get_stable_id(&self, object: &ObjectRef) -> Result<StableId, BackendError> {
@@ -213,9 +228,17 @@ impl BackendAdapter for OneDriveAdapter {
             .upload(UploadTarget { parent, name, kind }, reader, length)
             .await
             .map_err(|error| object_error(error, dst, "write"))?;
+        item.validate_child(parent, Some(&item.name))?;
+        let stable_id = StableId(item.id.clone());
+        let destination = self.object_ref(
+            item.id,
+            Some(StableId(parent.to_owned())),
+            child_path(display_parent(&dst.display_path), &item.name),
+        );
         Ok(WriteOutcome {
             ticket: self.ticket(OperationKind::Copy),
-            stable_id: Some(StableId(item.id)),
+            destination: Some(destination),
+            stable_id: Some(stable_id),
             etag: item.etag.filter(|tag| is_strong_http_etag(tag)),
         })
     }

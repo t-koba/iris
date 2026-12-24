@@ -244,16 +244,23 @@ impl BackendAdapter for LocalFsAdapter {
         .map_err(|e| BackendError::Internal(Box::new(e)))??;
         write_stream_to_open_file(file, reader, content_length).await?;
         let install_path = dst_path.clone();
-        tokio::task::spawn_blocking(move || target.install(&install_path, &on_conflict))
-            .await
-            .map_err(|e| BackendError::Internal(Box::new(e)))??;
+        let installed_path =
+            tokio::task::spawn_blocking(move || target.install(&install_path, &on_conflict))
+                .await
+                .map_err(|e| BackendError::Internal(Box::new(e)))??;
         let stable_id = if !self.network_mount && cfg!(any(unix, windows)) {
-            Some(get_stable_id(&dst_path)?)
+            Some(get_stable_id(&installed_path)?)
         } else {
             None
         };
+        let mut destination =
+            self.make_object_ref(&installed_path, dst.parent_stable_id.clone())?;
+        if let Some(id) = stable_id.as_ref() {
+            destination.key.stable_id = id.clone();
+        }
         Ok(WriteOutcome {
             ticket: self.next_ticket(OperationKind::Copy),
+            destination: Some(destination),
             stable_id,
             etag: None,
         })

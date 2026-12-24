@@ -311,10 +311,12 @@ pub(super) async fn write_relay_stream(
         result => result?,
     };
     let destination_etag = write_result.etag;
-    let destination = write_result.stable_id.map(|id| {
-        let mut destination = dst.clone();
-        destination.key.stable_id = id;
-        destination
+    let destination = write_result.destination.or_else(|| {
+        write_result.stable_id.map(|id| {
+            let mut destination = dst.clone();
+            destination.key.stable_id = id;
+            destination
+        })
     });
 
     let bytes_read = bytes_read.load(Ordering::Relaxed);

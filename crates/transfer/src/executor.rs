@@ -544,34 +544,28 @@ pub async fn move_via_copy_with_verify_and_control(
 
 async fn verify_relay_move_destination_current(
     backend: &dyn BackendAdapter,
-    requested: &ObjectRef,
     result: &TransferResult,
 ) -> Result<(), BackendError> {
-    let destination = result.destination.as_ref().unwrap_or(requested);
-    if let Some(expected) = result
+    let Some(destination) = result.destination.as_ref() else {
+        return Err(BackendError::Unsupported {
+            operation: "move destination write did not return an exact object reference",
+        });
+    };
+    let Some(expected) = result
         .destination_etag
         .as_deref()
         .filter(|etag| is_strong_http_etag(etag))
-    {
-        let metadata = backend.get_metadata(destination, MetadataLevel::L1).await?;
-        if !metadata
-            .etag
-            .as_deref()
-            .is_some_and(|actual| is_strong_http_etag(actual) && actual == expected)
-        {
-            return Err(BackendError::Conflict {
-                object: Box::new(destination.clone()),
-            });
-        }
-        return Ok(());
-    }
-
-    let Some(destination) = result.destination.as_ref() else {
+    else {
         return Err(BackendError::Unsupported {
-            operation: "move destination write did not return an exact identity",
+            operation: "move destination write did not return a strong revision",
         });
     };
-    if backend.get_stable_id(destination).await? != destination.key.stable_id {
+    let metadata = backend.get_metadata(destination, MetadataLevel::L1).await?;
+    if !metadata
+        .etag
+        .as_deref()
+        .is_some_and(|actual| is_strong_http_etag(actual) && actual == expected)
+    {
         return Err(BackendError::Conflict {
             object: Box::new(destination.clone()),
         });
@@ -792,7 +786,7 @@ async fn execute_copy_delete_move(
             control.check_cancelled()?;
         }
         if !server_side {
-            verify_relay_move_destination_current(dst_backend, dst, &copy_result).await?;
+            verify_relay_move_destination_current(dst_backend, &copy_result).await?;
         }
         if let Some(source_pin) = pinned.as_ref() {
             // Same-backend destination currentness after exact verification: the

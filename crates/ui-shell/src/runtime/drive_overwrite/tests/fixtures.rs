@@ -58,6 +58,7 @@ pub(super) const NEWER_REVISION: &str = r#""newer""#;
 pub(super) struct DriveState {
     pub(super) source: File,
     pub(super) target: File,
+    pub(super) target_etag: String,
     pub(super) created_files: Vec<File>,
     pub(super) created_file_etags: HashMap<StableId, String>,
     pub(super) created_folder: Option<ObjectRef>,
@@ -219,6 +220,13 @@ impl BackendAdapter for MemoryDrive {
                 object: Box::new(object.clone()),
             });
         }
+        if (is_target && object.display_path != drive.target.object.display_path)
+            || created.is_some_and(|file| object.display_path != file.object.display_path)
+        {
+            return Err(BackendError::Conflict {
+                object: Box::new(object.clone()),
+            });
+        }
         let size = if is_dir {
             None
         } else if is_source {
@@ -233,6 +241,21 @@ impl BackendAdapter for MemoryDrive {
         } else {
             "application/octet-stream".into()
         };
+        let etag = if is_source || object.key.backend_id.0 == TEST_REMOTE_SOURCE_BACKEND {
+            drive
+                .conditional_trash
+                .as_ref()
+                .and_then(|conditional| conditional.etag.map(str::to_owned))
+        } else if is_target {
+            Some(drive.target_etag.clone())
+        } else {
+            created.and_then(|file| {
+                drive
+                    .created_file_etags
+                    .get(&file.object.key.stable_id)
+                    .cloned()
+            })
+        };
         Ok(MetadataResult {
             level,
             is_dir,
@@ -241,9 +264,7 @@ impl BackendAdapter for MemoryDrive {
             mtime: None,
             ctime: None,
             content_type: Some(content_type),
-            etag: (is_source || object.key.backend_id.0 == TEST_REMOTE_SOURCE_BACKEND)
-                .then(|| drive.conditional_trash.as_ref()?.etag.map(str::to_owned))
-                .flatten(),
+            etag,
         })
     }
 
@@ -271,6 +292,7 @@ impl BackendAdapter for MemoryDrive {
         if is_source && drive.mutate_target_after_source_read {
             drive.mutate_target_after_source_read = false;
             drive.target.bytes = RACED.to_vec();
+            drive.target_etag = format!("\"target-mutated-{}\"", drive.writes);
             drive.target_read_fault = None;
         }
         if is_source && drive.source_read_blocks {
@@ -402,6 +424,7 @@ impl BackendAdapter for MemoryDrive {
                             id: TicketId(drive.writes as u64),
                             kind: OperationKind::Copy,
                         },
+                        destination: Some(drive.source.object.clone()),
                         stable_id: Some(drive.source.object.key.stable_id.clone()),
                         etag: None,
                     });
@@ -429,6 +452,7 @@ impl BackendAdapter for MemoryDrive {
                     id: TicketId(drive.writes as u64),
                     kind: OperationKind::Copy,
                 },
+                destination: Some(drive.source.object.clone()),
                 stable_id: Some(new_id),
                 etag,
             });
@@ -466,12 +490,14 @@ impl BackendAdapter for MemoryDrive {
                     .created_file_etags
                     .insert(object.key.stable_id.clone(), etag.clone());
             }
+            let destination = id.as_ref().map(|_| object.clone());
             drive.created_files.push(File { object, bytes });
             return Ok(WriteOutcome {
                 ticket: OperationTicket {
                     id: TicketId(drive.writes as u64),
                     kind: OperationKind::Copy,
                 },
+                destination,
                 stable_id: id,
                 etag,
             });
@@ -487,6 +513,7 @@ impl BackendAdapter for MemoryDrive {
             WriteFault::BeforeCommit | WriteFault::BeforeCommitUnreadable
         ) {
             drive.target.bytes = bytes;
+            drive.target_etag = format!("\"target-write-{}\"", drive.writes);
         }
         match fault {
             WriteFault::AfterCommitUnreadable | WriteFault::BeforeCommitUnreadable => {
@@ -517,8 +544,9 @@ impl BackendAdapter for MemoryDrive {
                 id: TicketId(drive.writes as u64),
                 kind: OperationKind::Copy,
             },
+            destination: Some(drive.target.object.clone()),
             stable_id: Some(drive.target.object.key.stable_id.clone()),
-            etag: None,
+            etag: Some(drive.target_etag.clone()),
         })
     }
 
@@ -903,6 +931,7 @@ impl BackendAdapter for MemoryDrive {
             can_permanently_delete: drive.supports_delete,
             can_conditional_trash: drive.conditional_trash.is_some(),
             can_pin_move_source: drive.can_pin_move_source,
+            can_verify_move_destination_current: true,
             can_etag: drive.conditional_trash.is_some(),
             ..CapabilitySet::default()
         }

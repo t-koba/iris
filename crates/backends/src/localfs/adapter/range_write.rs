@@ -160,6 +160,7 @@ impl RangeWriteSession for LocalRangeWrite {
     async fn complete(self: Box<Self>) -> Result<(), BackendError> {
         tokio::task::spawn_blocking(move || self.target.install(&self.dst_path, &self.on_conflict))
             .await
-            .map_err(|e| BackendError::Internal(Box::new(e)))?
+            .map_err(|e| BackendError::Internal(Box::new(e)))??;
+        Ok(())
     }
 }

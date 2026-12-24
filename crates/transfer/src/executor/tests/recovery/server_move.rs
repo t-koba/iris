@@ -511,6 +511,69 @@ async fn cross_backend_pinned_move_requires_current_write_identity_before_source
 }
 
 #[tokio::test]
+async fn conditional_trash_move_refuses_a_write_without_exact_destination() {
+    let mut source = MockBackend::new("conditional-source", false);
+    source.conditional_trash_etag = Some(std::sync::Mutex::new(Some("\"source\"".into())));
+    source.put("a.bin", b"same bytes");
+    let mut destination = MockBackend::new("destination", false);
+    destination.can_verify_move_destination_current = true;
+    destination.write_outcome_etag = Some("\"written\"".into());
+    destination.metadata_etag_override = Some("\"written\"".into());
+    destination.write_outcome_destination = false;
+    let src = make_ref("conditional-source", "a.bin");
+    let dst = make_ref("destination", "b.bin");
+    let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+
+    let result = move_via_copy_with_verify_and_control(
+        &source,
+        &src,
+        &destination,
+        &dst,
+        &tx,
+        MoveCopyOptions::default(),
+    )
+    .await;
+
+    assert!(matches!(
+        result,
+        Err(BackendError::Unsupported {
+            operation: "move destination write did not return an exact object reference"
+        })
+    ));
+    assert!(source.get("a.bin").is_some());
+}
+
+#[tokio::test]
+async fn conditional_trash_move_refuses_native_identity_without_revision() {
+    let mut source = MockBackend::new("conditional-source", false);
+    source.conditional_trash_etag = Some(std::sync::Mutex::new(Some("\"source\"".into())));
+    source.put("a.bin", b"same bytes");
+    let mut destination = MockBackend::new("destination", false);
+    destination.can_verify_move_destination_current = true;
+    let src = make_ref("conditional-source", "a.bin");
+    let dst = make_ref("destination", "b.bin");
+    let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+
+    let result = move_via_copy_with_verify_and_control(
+        &source,
+        &src,
+        &destination,
+        &dst,
+        &tx,
+        MoveCopyOptions::default(),
+    )
+    .await;
+
+    assert!(matches!(
+        result,
+        Err(BackendError::Unsupported {
+            operation: "move destination write did not return a strong revision"
+        })
+    ));
+    assert!(source.get("a.bin").is_some());
+}
+
+#[tokio::test]
 async fn conditional_trash_move_rechecks_destination_before_source_removal() {
     for (current_etag, should_delete) in [("\"written\"", true), ("\"replacement\"", false)] {
         let mut source = MockBackend::new("conditional-source", false);

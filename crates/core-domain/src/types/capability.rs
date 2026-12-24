@@ -20,8 +20,8 @@ pub struct CapabilitySet {
     /// Whether the adapter supports pinning and deleting an immutable move source.
     /// It must still establish that a particular source has a usable revision before copying.
     pub can_pin_move_source: bool,
-    /// Whether a committed write returns an exact identity that can be rechecked
-    /// before a copy-delete Move removes its source.
+    /// Whether a committed write returns an exact destination and a revision proof
+    /// that can be rechecked before a copy-delete Move removes its source.
     pub can_verify_move_destination_current: bool,
     /// Whether the backend returns an ETag, letting VerifyLight compare it.
     pub can_etag: bool,

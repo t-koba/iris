@@ -353,7 +353,7 @@ impl BackendAdapter for S3Adapter {
         let final_key = self
             .resolve_write_key(requested_key.clone(), &on_conflict)
             .await?;
-        let etag = self
+        let (final_key, etag) = self
             .upload_from_reader(
                 &requested_key,
                 &final_key,
@@ -362,8 +362,10 @@ impl BackendAdapter for S3Adapter {
                 &on_conflict,
             )
             .await?;
+        let destination = self.pinned_destination_ref(dst, &final_key, None)?;
         Ok(WriteOutcome {
             ticket: self.next_ticket(OperationKind::Copy),
+            destination: Some(destination),
             stable_id: None,
             etag,
         })

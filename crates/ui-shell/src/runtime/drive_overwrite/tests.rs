@@ -68,6 +68,7 @@ impl Fixture {
         let drive = Arc::new(MemoryDrive(Mutex::new(DriveState {
             source: source_file,
             target: target_file,
+            target_etag: r#""target-original""#.into(),
             created_files: Vec::new(),
             created_file_etags: HashMap::new(),
             created_folder: None,

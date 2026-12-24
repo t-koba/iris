@@ -122,6 +122,7 @@ pub(super) struct MockBackend {
     pub(super) can_etag: bool,
     pub(super) can_verify_move_destination_current: bool,
     pub(super) write_outcome_etag: Option<String>,
+    pub(super) write_outcome_destination: bool,
     pub(super) conditional_trash_etag: Option<Mutex<Option<String>>>,
     pub(super) versioned: bool,
     pub(super) cancel_during_server_copy: Option<TransferControl>,
@@ -185,6 +186,7 @@ impl MockBackend {
             can_etag: true,
             can_verify_move_destination_current: false,
             write_outcome_etag: None,
+            write_outcome_destination: true,
             conditional_trash_etag: None,
             versioned: false,
             cancel_during_server_copy: None,
@@ -582,6 +584,7 @@ impl BackendAdapter for MockBackend {
                 id: TicketId(1),
                 kind: OperationKind::Copy,
             },
+            destination: self.write_outcome_destination.then(|| dst.clone()),
             stable_id: None,
             etag: self.write_outcome_etag.clone(),
         })

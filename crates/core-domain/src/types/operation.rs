@@ -14,6 +14,9 @@ pub struct OperationTicket {
 #[derive(Clone, Debug)]
 pub struct WriteOutcome {
     pub ticket: OperationTicket,
+    /// Exact object reference returned by the commit, when the backend can establish it.
+    /// This may differ from the requested destination after conflict resolution.
+    pub destination: Option<ObjectRef>,
     /// Exact identity confirmed by the backend, when available.
     pub stable_id: Option<StableId>,
     /// Strong ETag of the committed revision, from the write response itself.
@@ -24,6 +27,7 @@ impl From<OperationTicket> for WriteOutcome {
     fn from(ticket: OperationTicket) -> Self {
         Self {
             ticket,
+            destination: None,
             stable_id: None,
             etag: None,
         }

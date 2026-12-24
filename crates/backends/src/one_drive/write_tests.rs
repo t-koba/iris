@@ -168,6 +168,32 @@ async fn mkdir_sends_conflict_fail_and_checks_folder_identity() {
 }
 
 #[tokio::test]
+async fn metadata_rejects_a_same_etag_item_that_left_its_committed_parent() {
+    let graph = Mock::bind().await;
+    let tokens = Tokens::default();
+    let adapter = graph.adapter(&tokens, 4096);
+    let destination = child(FILE_ID, PARENT, NAME);
+    let mut moved = file(FILE_ID, "another-parent", NAME, 4);
+    moved["eTag"] = value!(ETAG);
+    let server = graph.serve(vec![json(&moved.to_string())]);
+
+    assert!(matches!(
+        adapter.get_metadata(&destination, MetadataLevel::L1).await,
+        Err(BackendError::Conflict { .. })
+    ));
+    let requests = server.await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        method_target(&requests[0]).starts_with(
+            "GET /v1.0/me/drive/items/disk!file?%24select=id%2Cname%2CparentReference%2CeTag%2Csize%2ClastModifiedDateTime%2CcreatedDateTime%2Cfile%2Cfolder"
+        ),
+        "unexpected request: {}",
+        method_target(&requests[0])
+    );
+    assert_eq!(tokens.calls(), 1);
+}
+
+#[tokio::test]
 async fn simple_create_and_empty_writes_are_length_checked_and_never_replace_by_name() {
     let graph = Mock::bind().await;
     let tokens = Tokens::default();
@@ -211,12 +237,16 @@ async fn simple_create_and_empty_writes_are_length_checked_and_never_replace_by_
             Err(BackendError::Conflict { .. })
         ));
     }
+    let renamed = write(&adapter, &existing, vec![], ConflictResolution::Rename)
+        .await
+        .unwrap();
+    assert_eq!(renamed.stable_id, Some(StableId("renamed".into())));
     assert_eq!(
-        write(&adapter, &existing, vec![], ConflictResolution::Rename)
-            .await
-            .unwrap()
-            .stable_id,
-        Some(StableId("renamed".into()))
+        renamed
+            .destination
+            .expect("exact renamed location")
+            .display_path,
+        "ignored/display/雪 #100%2F (1).bin"
     );
     graph_error(
         write(&adapter, &existing, vec![], ConflictResolution::Rename).await,
