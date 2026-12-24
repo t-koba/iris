@@ -252,10 +252,10 @@ def fuzz_long_uses_asan_compatible_target():
 
 def ci_fuzz_cache_contract():
     """Cache detached smoke dependencies with the nightly toolchain in the key."""
-    job = ci_job_block("test")
-    cache = ci_step_block("Cache Rust dependencies and fuzz workspaces", "test")
-    setup = ci_step_block("Install fuzz toolchain", "test")
-    smoke = ci_step_block("Fuzz smoke", "test")
+    job = ci_job_block("linux-containers-fuzz")
+    cache = ci_step_block("Cache Rust dependencies and fuzz workspaces", "linux-containers-fuzz")
+    setup = ci_step_block("Install fuzz toolchain", "linux-containers-fuzz")
+    smoke = ci_step_block("Fuzz smoke", "linux-containers-fuzz")
     actual = re.findall(r"(?m)^            ([^\n]+ -> target)$", cache)
     expected = {". -> target"} | {
         f"{path.parent.relative_to(root).as_posix()} -> target"
@@ -265,7 +265,7 @@ def ci_fuzz_cache_contract():
         cache and setup and smoke
         and set(actual) == expected
         and len(actual) == len(expected)
-        and "key: ${{ matrix.os == 'ubuntu-latest' && 'fuzz-nightly-2026-07-11-x86_64-unknown-linux-gnu' || '' }}" in cache
+        and "key: 'fuzz-nightly-2026-07-11-x86_64-unknown-linux-gnu'" in cache
         and "toolchain: nightly-2026-07-11" in setup
         and job.index(setup) < job.index(cache) < job.index(smoke)
         and "run: FUZZ_RUNS=10000 bash ./scripts/fuzz-all.sh" in smoke
@@ -357,10 +357,10 @@ macos_baseline_step = workflow_step(macos, "Audit report-only Homebrew baseline"
 ci_triggers = ci.split("on:\n", 1)[1].split("\nconcurrency:", 1)[0]
 ci_concurrency = ci.split("\nconcurrency:\n", 1)[1].split("\nenv:\n", 1)[0]
 pdfium_candidate_step = ci_step_block(
-    "Verify date-later PDFium candidate under the production gate", "test"
+    "Verify date-later PDFium candidate under the production gate", "linux-release"
 )
 pdfium_candidate_gate = (
-    "        if: matrix.os == 'ubuntu-latest' && github.event_name == 'workflow_dispatch' "
+    "        if: github.event_name == 'workflow_dispatch' "
     "&& inputs.validate_pdfium_candidate\n"
 )
 linux_upload = """        with:
@@ -1369,17 +1369,20 @@ permissions:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
 """ in macos,
-    "preview corpus network smoke follows local and native integration tests": all(
-        ci.index(f"      - name: {step}")
-        < ci.index("      - name: Default-feature preview corpus correctness and bounded latency smoke")
-        for step in (
-            "Samba failure log selection regression",
-            "Darwin native Samba startup regression",
-            "Samba test-server policy regression",
-            "Native SFTP and SMB container integration",
-            "Native SMB 3.0 AES-CCM compatibility",
-            "Native SMB 2.1 signed compatibility",
-            "Fuzz smoke",
+    "preview corpus network smoke follows packaging (Linux) and native regressions (macOS)": (
+        ci_job_block("linux-release").index("      - name: Package Linux AppDir and Debian installer")
+        < ci_job_block("linux-release").index(
+            "      - name: Default-feature preview corpus correctness and bounded latency smoke"
+        )
+        and ci_job_block("test").index("      - name: Darwin native Samba startup regression")
+        < ci_job_block("test").index(
+            "      - name: Default-feature preview corpus correctness and bounded latency smoke"
+        )
+        and "if: matrix.os == 'macos-latest'" in ci_step_block(
+            "Default-feature preview corpus correctness and bounded latency smoke", "test"
+        )
+        and "matrix.os" not in ci_step_block(
+            "Default-feature preview corpus correctness and bounded latency smoke", "linux-release"
         )
     ),
     "Release workflow pins external actions to commit SHAs": release_actions_are_pinned(),
@@ -1570,8 +1573,10 @@ permissions:
     "Unshipped PDFium candidate step runs only on explicit dispatch opt-in": (
         pdfium_candidate_gate in pdfium_candidate_step
         and 'IRIS_PDFIUM_PROFILE: "8179"' in pdfium_candidate_step
+        and "runs-on: ubuntu-latest" in ci_job_block("linux-release")
         and all(
-            "        if: matrix.os == 'ubuntu-latest'\n" in ci_step_block(step, "test")
+            ci_step_block(step, "linux-release")
+            and "matrix.os" not in ci_step_block(step, "linux-release")
             for step in (
                 "Package Linux AppDir and Debian installer",
                 "Build PDFium smoke test",
