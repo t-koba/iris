@@ -420,6 +420,7 @@ async fn pending_conflicts_never_replace_by_name_and_rename_uses_a_free_candidat
     }).await;
     let outcome = result.expect("renamed upload");
     let destination = outcome.destination.expect("exact committed object");
+    assert_eq!(destination.key.stable_id.0, "new");
     assert_eq!(destination.display_path, "elsewhere/sample (2).bin");
     assert_eq!(
         destination
