@@ -186,7 +186,9 @@ pub(super) async fn relay_copy_data(
                 retry: retry_controls(),
             })
             .await?;
-            return Ok(finish_file(progress_tx, total_len));
+            // Chunked sessions refuse automatic rename, so the requested reference
+            // is the exact installed destination for the final checksum check.
+            return Ok(finish_file(progress_tx, total_len, Some(dst.clone())));
         }
     }
     if should_use_chunked_range_write(
@@ -221,7 +223,7 @@ pub(super) async fn relay_copy_data(
             retry_policy,
         })
         .await?;
-        return Ok(finish_file(progress_tx, total_bytes));
+        return Ok(finish_file(progress_tx, total_bytes, Some(dst.clone())));
     }
     if let Some(context) = resumable {
         reconcile_multipart_before_stream(
@@ -339,14 +341,18 @@ pub(super) async fn write_relay_stream(
     })
 }
 
-/// Reports a single-file transfer of `bytes` as complete.
-pub fn finish_file(progress_tx: &watch::Sender<ProgressInfo>, bytes: u64) -> TransferResult {
+/// Reports a single-file transfer as complete, with the exact destination when known.
+pub fn finish_file(
+    progress_tx: &watch::Sender<ProgressInfo>,
+    bytes: u64,
+    destination: Option<ObjectRef>,
+) -> TransferResult {
     let _ = progress_tx.send(ProgressInfo::single_file(bytes, Some(bytes), true));
     TransferResult {
         source_etag: None,
         removed_pinned_source: false,
         bytes_transferred: bytes,
-        destination: None,
+        destination,
         destination_etag: None,
     }
 }

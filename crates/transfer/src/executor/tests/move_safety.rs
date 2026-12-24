@@ -133,7 +133,8 @@ async fn pinned_move_releases_source_after_copy_failure() {
     source.versioned = true;
     source.read_failures_remaining.store(1, Ordering::Relaxed);
     let source = Arc::new(source);
-    let destination = MockBackend::new("destination", false);
+    let mut destination = MockBackend::new("destination", false);
+    destination.can_verify_move_destination_current = true;
     let src = make_ref("versioned", "a.bin");
     let dst = make_ref("destination", "b.bin");
     source.put(&src.display_path, b"source revision");
@@ -169,6 +170,7 @@ async fn aborted_relay_move_drops_pinned_source_without_explicit_release() {
     source.pin_drop_counter = Some(Arc::clone(&pin_drops));
     let source = Arc::new(source);
     let mut destination = MockBackend::new("destination", false);
+    destination.can_verify_move_destination_current = true;
     let gate = Arc::new(StreamWriteGate::new(Arc::clone(&source.source_bytes_read)));
     destination.stream_write_gate = Some(Arc::clone(&gate));
     let destination = Arc::new(destination);
@@ -280,7 +282,44 @@ async fn pinned_move_releases_source_after_verification_cancellation() {
 }
 
 #[tokio::test]
-async fn localfs_move_is_refused_before_copy_and_source_removal() {
+async fn conditional_remote_move_to_localfs_destination_verifies_content() {
+    let destination_root = tempdir().expect("create destination tempdir");
+    let destination_path = destination_root.path().join("destination.bin");
+    let mut source = MockBackend::new("conditional-source", false);
+    source.conditional_trash_etag = Some(Mutex::new(Some(r#""source""#.into())));
+    source.put("source.bin", b"verified local destination");
+    let destination = LocalFsAdapter::new(
+        destination_root.path().to_path_buf(),
+        BackendId("local-destination".into()),
+    );
+    assert!(
+        destination
+            .capabilities()
+            .can_verify_move_destination_current
+    );
+    let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+
+    move_via_copy_with_verify_and_control(
+        &source,
+        &make_ref("conditional-source", "source.bin"),
+        &destination,
+        &make_ref("local-destination", "destination.bin"),
+        &tx,
+        MoveCopyOptions::default(),
+    )
+    .await
+    .expect("LocalFS destination checksum must permit a safe conditional Move");
+
+    assert!(source.get("source.bin").is_none());
+    assert_eq!(
+        fs::read(destination_path).await.unwrap(),
+        b"verified local destination"
+    );
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn localfs_move_without_conditional_source_removal_is_refused() {
     let source_root = tempdir().expect("create source tempdir");
     let destination_root = tempdir().expect("create destination tempdir");
     let source_path = source_root.path().join("source.bin");
@@ -412,6 +451,7 @@ async fn relay_move_trashes_only_a_matching_revision_captured_before_the_copy() 
         source.conditional_trash_etag = Some(Mutex::new(Some(old.into())));
         source.put("a.bin", payload);
         let mut destination = MockBackend::new("dst", false);
+        destination.can_verify_move_destination_current = true;
         let gate = Arc::new(VerificationReadGate {
             started: tokio::sync::Notify::new(),
             release: tokio::sync::Notify::new(),

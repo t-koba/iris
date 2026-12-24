@@ -511,6 +511,55 @@ async fn cancel_during_multipart_recovery_probes_keeps_the_journal() {
 }
 
 #[tokio::test]
+async fn conditional_multipart_move_rechecks_the_committed_destination() {
+    let mut source = MockBackend::new("s3:source", false);
+    source.conditional_trash_etag = Some(std::sync::Mutex::new(Some(r#""source""#.into())));
+    let contents = vec![5; crate::chunked::CHUNKED_RANGE_MIN_BYTES as usize];
+    source.put("source.bin", &contents);
+    let mut destination = MockBackend::new("s3-multipart:destination", false);
+    destination.can_verify_move_destination_current = true;
+    let (src, dst, _directory, store) = multipart_setup();
+    let job_id = JobId(97);
+    save_running_job(&store, job_id.clone(), "conditional multipart move");
+    let (progress_tx, _progress_rx) = watch::channel(ProgressInfo::single_file(
+        0,
+        Some(contents.len() as u64),
+        false,
+    ));
+    let context = ResumableTransferContext {
+        job_store: Arc::clone(&store),
+        job_id,
+        entry_index: 0,
+    };
+
+    let result = execute_copy_delete_move(
+        &source,
+        &src,
+        &destination,
+        &dst,
+        &progress_tx,
+        MoveCopyOptions {
+            resumable: Some(&context),
+            ..MoveCopyOptions::default()
+        },
+    )
+    .await
+    .expect("multipart Move verifies the exact destination before cleanup");
+
+    assert!(source.get("source.bin").is_none());
+    assert_eq!(destination.get("destination.bin"), Some(contents));
+    assert_eq!(destination.created_multipart_uploads(), 1);
+    assert_eq!(destination.stream_write_count(), 0);
+    assert_eq!(
+        result
+            .destination
+            .as_ref()
+            .map(|object| object.display_path.as_str()),
+        Some("destination.bin")
+    );
+}
+
+#[tokio::test]
 async fn multipart_move_never_deletes_source_without_byte_identical_recovery() {
     // A same-size competitor behind a completion error must keep the source.
     {

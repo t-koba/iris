@@ -18,9 +18,9 @@ pub fn localfs_capabilities(
         can_trash: true,
         can_conditional_trash: false,
         can_pin_move_source: cfg!(windows) && !network_mount && has_trusted_root,
-        // A native file ID is stable across in-place content changes, so it cannot
-        // prove that a relay destination still contains the committed bytes.
-        can_verify_move_destination_current: false,
+        // A trusted local destination can be re-read and checked against the
+        // verified source checksum; native IDs alone are not revision proofs.
+        can_verify_move_destination_current: !network_mount && has_trusted_root,
         can_etag: false,
     }
 }
@@ -30,11 +30,11 @@ mod tests {
     use super::localfs_capabilities;
 
     #[test]
-    fn local_move_capabilities_follow_native_identity_support() {
+    fn local_move_capabilities_require_trusted_local_root() {
         for can_clone in [false, true] {
             let local = localfs_capabilities(can_clone, false, true);
             assert_eq!(local.can_pin_move_source, cfg!(windows));
-            assert!(!local.can_verify_move_destination_current);
+            assert!(local.can_verify_move_destination_current);
             assert!(!local.can_conditional_trash);
 
             let network = localfs_capabilities(can_clone, true, true);

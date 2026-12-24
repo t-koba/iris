@@ -544,11 +544,40 @@ async fn conditional_trash_move_refuses_a_write_without_exact_destination() {
 }
 
 #[tokio::test]
-async fn conditional_trash_move_refuses_native_identity_without_revision() {
+async fn conditional_trash_move_rechecks_destination_content_without_etag() {
     let mut source = MockBackend::new("conditional-source", false);
     source.conditional_trash_etag = Some(std::sync::Mutex::new(Some("\"source\"".into())));
     source.put("a.bin", b"same bytes");
     let mut destination = MockBackend::new("destination", false);
+    destination.can_verify_move_destination_current = true;
+    let src = make_ref("conditional-source", "a.bin");
+    let dst = make_ref("destination", "b.bin");
+    let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+
+    move_via_copy_with_verify_and_control(
+        &source,
+        &src,
+        &destination,
+        &dst,
+        &tx,
+        MoveCopyOptions::default(),
+    )
+    .await
+    .expect("verified destination checksum permits conditional source trash");
+
+    assert!(source.get("a.bin").is_none());
+    assert_eq!(
+        destination.get("b.bin").as_deref(),
+        Some(&b"same bytes"[..])
+    );
+}
+
+#[tokio::test]
+async fn conditional_trash_move_keeps_source_when_destination_content_changes() {
+    let mut source = MockBackend::new("conditional-source", false);
+    source.conditional_trash_etag = Some(std::sync::Mutex::new(Some("\"source\"".into())));
+    source.put("a.bin", b"same bytes");
+    let mut destination = MockBackend::new("destination", true);
     destination.can_verify_move_destination_current = true;
     let src = make_ref("conditional-source", "a.bin");
     let dst = make_ref("destination", "b.bin");
@@ -564,13 +593,45 @@ async fn conditional_trash_move_refuses_native_identity_without_revision() {
     )
     .await;
 
-    assert!(matches!(
-        result,
-        Err(BackendError::Unsupported {
-            operation: "move destination write did not return a strong revision"
-        })
-    ));
+    assert!(matches!(result, Err(BackendError::Conflict { .. })));
     assert!(source.get("a.bin").is_some());
+}
+
+#[tokio::test]
+async fn relay_move_rechecks_exact_destination_after_large_range_write() {
+    let mut source = MockBackend::new("conditional-source", false);
+    source.conditional_trash_etag = Some(std::sync::Mutex::new(Some("\"source\"".into())));
+    source.generate_source("a.bin", crate::chunked::CHUNKED_RANGE_MIN_BYTES);
+    let mut destination = MockBackend::new("destination", false);
+    destination.can_verify_move_destination_current = true;
+    let src = make_ref("conditional-source", "a.bin");
+    let dst = make_ref("destination", "b.bin");
+    let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
+
+    let result = move_via_copy_with_verify_and_control(
+        &source,
+        &src,
+        &destination,
+        &dst,
+        &tx,
+        MoveCopyOptions::default(),
+    )
+    .await
+    .expect("large Moves must verify the exact committed destination");
+
+    assert_eq!(destination.stream_write_count(), 0);
+    assert!(destination.range_write_count() > 0);
+    assert_eq!(
+        result
+            .destination
+            .as_ref()
+            .map(|object| object.display_path.as_str()),
+        Some("b.bin")
+    );
+    assert_eq!(
+        destination.get("b.bin").map(|bytes| bytes.len() as u64),
+        Some(crate::chunked::CHUNKED_RANGE_MIN_BYTES)
+    );
 }
 
 #[tokio::test]

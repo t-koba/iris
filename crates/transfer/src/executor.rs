@@ -6,7 +6,7 @@ use crate::chunked::{
 };
 use crate::error_handler::RetryPolicy;
 use crate::method_selector::recommended_workers_for_backend;
-use crate::verify::verify_copy;
+use crate::verify::{read_sha256, verify_copy};
 use iris_core_domain::backend_adapter::{BackendAdapter, CopyControl};
 use iris_core_domain::types::error::BackendError;
 use iris_core_domain::types::metadata::{is_strong_http_etag, MetadataLevel, MetadataResult};
@@ -545,27 +545,40 @@ pub async fn move_via_copy_with_verify_and_control(
 async fn verify_relay_move_destination_current(
     backend: &dyn BackendAdapter,
     result: &TransferResult,
+    source_checksum: Option<[u8; 32]>,
 ) -> Result<(), BackendError> {
     let Some(destination) = result.destination.as_ref() else {
         return Err(BackendError::Unsupported {
             operation: "move destination write did not return an exact object reference",
         });
     };
-    let Some(expected) = result
+    if let Some(expected) = result
         .destination_etag
         .as_deref()
         .filter(|etag| is_strong_http_etag(etag))
-    else {
+    {
+        let metadata = backend.get_metadata(destination, MetadataLevel::L1).await?;
+        if !metadata
+            .etag
+            .as_deref()
+            .is_some_and(|actual| is_strong_http_etag(actual) && actual == expected)
+        {
+            return Err(BackendError::Conflict {
+                object: Box::new(destination.clone()),
+            });
+        }
+        return Ok(());
+    }
+    let Some(expected) = source_checksum else {
         return Err(BackendError::Unsupported {
-            operation: "move destination write did not return a strong revision",
+            operation: "move destination write has no recheckable revision or checksum",
         });
     };
-    let metadata = backend.get_metadata(destination, MetadataLevel::L1).await?;
-    if !metadata
-        .etag
-        .as_deref()
-        .is_some_and(|actual| is_strong_http_etag(actual) && actual == expected)
-    {
+    let handle = backend.read(destination, None).await?;
+    let actual = read_sha256(handle.stream)
+        .await
+        .map_err(|error| BackendError::Internal(Box::new(error)))?;
+    if actual != expected {
         return Err(BackendError::Conflict {
             object: Box::new(destination.clone()),
         });
@@ -751,17 +764,30 @@ async fn execute_copy_delete_move(
             .await?
         };
 
+        let checksum_destination = !server_side
+            && !copy_result
+                .destination_etag
+                .as_deref()
+                .is_some_and(is_strong_http_etag);
         let verify_span = info_span!("transfer.verify");
         let verification = async {
-            verify_copy(
-                src_backend,
-                source,
-                dst_backend,
-                copy_result.destination.as_ref().unwrap_or(dst),
-                user_requested_strong_verify || pinned.is_some(),
-                high_risk_path,
-            )
-            .await
+            if checksum_destination {
+                let handle = src_backend.read(source, None).await?;
+                let checksum = read_sha256(handle.stream)
+                    .await
+                    .map_err(|error| BackendError::Internal(Box::new(error)))?;
+                Ok(Ok(Some(checksum)))
+            } else {
+                verify_copy(
+                    src_backend,
+                    source,
+                    dst_backend,
+                    copy_result.destination.as_ref().unwrap_or(dst),
+                    user_requested_strong_verify || pinned.is_some() || !server_side,
+                    high_risk_path,
+                )
+                .await
+            }
         }
         .instrument(verify_span);
         let verdict = if let Some(control) = control {
@@ -774,11 +800,14 @@ async fn execute_copy_delete_move(
         } else {
             verification.await?
         };
-        if let Err(reason) = verdict {
-            return Err(BackendError::Internal(Box::new(std::io::Error::other(
-                reason,
-            ))));
-        }
+        let verified_checksum = match verdict {
+            Ok(checksum) => checksum,
+            Err(reason) => {
+                return Err(BackendError::Internal(Box::new(std::io::Error::other(
+                    reason,
+                ))));
+            }
+        };
 
         // Cancellation can arrive in the same poll that completes verification. Keep both
         // copies unless deletion has already begun; never interrupt an issued delete.
@@ -786,7 +815,19 @@ async fn execute_copy_delete_move(
             control.check_cancelled()?;
         }
         if !server_side {
-            verify_relay_move_destination_current(dst_backend, &copy_result).await?;
+            let currentness =
+                verify_relay_move_destination_current(dst_backend, &copy_result, verified_checksum);
+            if let Some(control) = control {
+                let cancel_token = control.cancel_token();
+                tokio::select! {
+                    biased;
+                    () = cancel_token.cancelled() => return transfer_canceled(),
+                    result = currentness => result?,
+                }
+                control.check_cancelled()?;
+            } else {
+                currentness.await?;
+            }
         }
         if let Some(source_pin) = pinned.as_ref() {
             // Same-backend destination currentness after exact verification: the

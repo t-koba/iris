@@ -759,7 +759,7 @@ impl Reservation<'_> {
                     lock(&self.state.recovery).remove(&self.key);
                 }
                 return Ok(
-                    iris_transfer::executor::finish_file(progress, replacement.len())
+                    iris_transfer::executor::finish_file(progress, replacement.len(), None)
                         .bytes_transferred,
                 );
             }
@@ -845,7 +845,7 @@ impl Reservation<'_> {
                     recovery.uncertain = false;
                 }
                 Ok(
-                    iris_transfer::executor::finish_file(progress, replacement.len())
+                    iris_transfer::executor::finish_file(progress, replacement.len(), None)
                         .bytes_transferred,
                 )
             }

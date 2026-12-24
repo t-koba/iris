@@ -962,6 +962,7 @@ impl AppRuntime {
         Ok(iris_transfer::executor::finish_file(
             context.progress_tx,
             total_bytes,
+            None,
         ))
     }
 
