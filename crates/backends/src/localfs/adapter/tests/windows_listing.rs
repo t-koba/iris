@@ -1,6 +1,6 @@
 //! The bulk enumerator must report exactly what `std::fs::read_dir` reports.
 
-use super::super::{windows_listing, RawEntryType};
+use super::super::{windows_listing, RawEntryType, LOCAL_LIST_PAGE_SIZE};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
@@ -25,12 +25,15 @@ fn std_entries(path: &Path) -> BTreeSet<EntryFacts> {
         .collect()
 }
 
-fn bulk_entries(path: &Path) -> BTreeSet<EntryFacts> {
+fn bulk_entries(path: &Path, batch_size: usize) -> BTreeSet<EntryFacts> {
     let mut dir = windows_listing::BulkDir::open(path.to_path_buf()).expect("bulk open");
     let mut entries = BTreeSet::new();
     loop {
         let mut batch = Vec::new();
-        assert!(dir.read_batch(7, &mut batch).is_none(), "bulk read");
+        assert!(
+            dir.read_batch(batch_size, &mut batch).is_none(),
+            "bulk read"
+        );
         if batch.is_empty() {
             break;
         }
@@ -84,16 +87,16 @@ fn bulk_listing_matches_std_read_dir() {
         std::fs::write(root.path().join(format!("bulk-{index:04}.dat")), b"x").expect("bulk file");
     }
 
-    assert_eq!(bulk_entries(root.path()), std_entries(root.path()));
+    assert_eq!(bulk_entries(root.path(), 7), std_entries(root.path()));
     assert!(std_entries(&root.path().join("empty")).is_empty());
-    assert!(bulk_entries(&root.path().join("empty")).is_empty());
+    assert!(bulk_entries(&root.path().join("empty"), 7).is_empty());
 
     // Evidence for the item, not a gate: the same directory through both.
     let started = Instant::now();
     let std_count = std_entries(root.path()).len();
     let std_time = started.elapsed();
     let started = Instant::now();
-    let bulk_count = bulk_entries(root.path()).len();
+    let bulk_count = bulk_entries(root.path(), LOCAL_LIST_PAGE_SIZE).len();
     let bulk_time = started.elapsed();
     assert_eq!(std_count, bulk_count);
     println!("listing {std_count} entries: std {std_time:?}, bulk {bulk_time:?}");
