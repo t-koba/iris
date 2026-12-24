@@ -316,10 +316,10 @@ impl BackendAdapter for GoogleDriveAdapter {
                 "Google Drive returned invalid uploaded file metadata",
             ));
         }
+        // Keep the logical parent ID: the resolved Drive folder can be a root or shortcut alias.
         let mut destination = dst.clone();
         destination.display_path =
             child_display_path(parent_path(&dst.display_path), &drive_path_component(&name));
-        destination.parent_stable_id = Some(StableId(parent.to_owned()));
         destination.key.stable_id = StableId(file.id.clone());
         Ok(WriteOutcome {
             ticket: OperationTicket {
