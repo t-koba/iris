@@ -570,10 +570,15 @@ exit "${PDFIUM_TEST_GH_EXIT:-0}"
 
     def test_ci_reuses_only_the_validated_ffmpeg_prefix(self):
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
-        step = ci.split("      - name: Restore validated Linux FFmpeg runtime\n", 1)[1]
+        # The packaging job owns the FFmpeg cache: it must save (actions/cache,
+        # not restore-only) the prefix its packaging step builds, and no other
+        # job may carry the step.
+        linux_release = ci.split("  linux-release:\n", 1)[1].split("\n  linux-containers-fuzz:", 1)[0]
+        step = linux_release.split("      - name: Cache validated Linux FFmpeg runtime\n", 1)[1]
         step = step.split("      - name: Install system dependencies (Ubuntu)", 1)[0]
-        self.assertIn("        if: matrix.os == 'ubuntu-latest'\n", step)
         self.assertIn("        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4\n", step)
+        self.assertNotIn("actions/cache/restore@", step)
+        self.assertNotIn("Cache validated Linux FFmpeg runtime", ci.split("  linux-release:\n", 1)[0])
         self.assertIn("          path: build/linux-ffmpeg\n", step)
         self.assertIn("packaging/linux/ffmpeg.json", step)
         self.assertIn("scripts/build-linux-ffmpeg.sh", step)
