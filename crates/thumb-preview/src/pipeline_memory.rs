@@ -133,12 +133,20 @@ async fn read_reserved_bytes(
     data: &mut Vec<u8>,
     remaining_length: u64,
 ) -> Result<(), BackendError> {
+    let initial_len = data.len();
     reader
         .as_mut()
         .take(remaining_length)
         .read_to_end(data)
         .await
         .map_err(|error| BackendError::Internal(Box::new(error)))?;
+    let received = data.len() - initial_len;
+    if u64::try_from(received).ok() != Some(remaining_length) {
+        return Err(BackendError::Internal(Box::new(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("thumbnail stream ended after {received} of {remaining_length} declared bytes"),
+        ))));
+    }
     if reader
         .read(&mut [0; 1])
         .await
@@ -214,6 +222,23 @@ mod tests {
                     (prefix_len != 0).then_some(prefix_len as u64)
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn overstated_lengths_reject_short_streams() {
+        for prefix_len in [0, 2] {
+            let backend = MemoryBackend {
+                bytes: b"abcdef".to_vec(),
+                content_length: Some(Some(10)),
+                ..MemoryBackend::default()
+            };
+            let error = read(&backend, prefix_len)
+                .await
+                .expect_err("short stream must not become a complete thumbnail input");
+            assert!(matches!(error, BackendError::Internal(_)));
+            assert!(!should_fallback_to_temp_file(&error));
+            assert_eq!(backend.bytes_read.load(Ordering::Relaxed), 6 - prefix_len);
         }
     }
 
