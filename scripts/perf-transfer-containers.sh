@@ -206,12 +206,12 @@ SH
       echo "Could not inspect the SFTP test server's effective sshd configuration" >&2
       return 1
     }
-    effective_kex="$(grep -i '^kexalgorithms ' <<<"$effective_config" || true)"
+    effective_kex="$(grep -i '^kexalgorithms ' <<<"$effective_config" | tr '[:upper:]' '[:lower:]' || true)"
     if [[ "$effective_kex" != 'kexalgorithms diffie-hellman-group14-sha256' ]]; then
       echo "SFTP test server effective KEX was '${effective_kex:-<missing>}', expected group14-only" >&2
       return 1
     fi
-    effective_rekey="$(grep -i '^rekeylimit ' <<<"$effective_config" || true)"
+    effective_rekey="$(grep -i '^rekeylimit ' <<<"$effective_config" | tr '[:upper:]' '[:lower:]' || true)"
     if [[ "$effective_rekey" != 'rekeylimit 131072 0' ]]; then
       echo "SFTP test server effective rekey limit was '${effective_rekey:-<missing>}', expected 128 KiB" >&2
       return 1
