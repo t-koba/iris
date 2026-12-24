@@ -38,12 +38,15 @@ struct Record {
 impl Record {
     /// The directory-entry facts `std::fs::DirEntry` reports for this record.
     fn entry_type(&self) -> (bool, bool) {
-        let is_dir = self.attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
         let is_symlink = self.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
             && matches!(
                 self.reparse_tag,
                 IO_REPARSE_TAG_MOUNT_POINT | IO_REPARSE_TAG_SYMLINK
             );
+        // std's DirEntry::file_type describes the entry itself, never its
+        // target: a junction or symlink to a directory carries a symlink
+        // type (and the directory attribute), but is not reported as a dir.
+        let is_dir = self.attributes & FILE_ATTRIBUTE_DIRECTORY != 0 && !is_symlink;
         (is_dir, is_symlink)
     }
 }
@@ -377,7 +380,7 @@ mod tests {
                 IO_REPARSE_TAG_MOUNT_POINT
             )
             .entry_type(),
-            (true, true)
+            (false, true)
         );
         assert_eq!(
             record(FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_SYMLINK).entry_type(),
