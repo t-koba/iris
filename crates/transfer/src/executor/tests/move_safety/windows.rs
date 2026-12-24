@@ -214,8 +214,8 @@ async fn localfs_pinned_move_success_deletes_only_the_pinned_source() {
         source_root.path().to_path_buf(),
         src_id.clone(),
     ));
-    // Production LocalFS never advertises identity-bound source removal.
-    assert!(!src_backend.inner.capabilities().can_pin_move_source);
+    // Eligible trusted Windows LocalFS roots support identity-bound source pinning.
+    assert!(src_backend.inner.capabilities().can_pin_move_source);
     assert!(!src_backend.inner.capabilities().can_conditional_trash);
     assert!(src_backend.capabilities().can_pin_move_source);
     assert!(!src_backend.capabilities().can_conditional_trash);
@@ -569,7 +569,7 @@ async fn check_localfs_retention(case: RetentionCase) {
         source_root.path().to_path_buf(),
         src_id.clone(),
     ));
-    assert!(!src_backend.inner.capabilities().can_pin_move_source);
+    assert!(src_backend.inner.capabilities().can_pin_move_source);
     assert!(!src_backend.inner.capabilities().can_conditional_trash);
     let (real, dst) = held.relay_target();
     let observed_ids: Arc<Mutex<Option<(StableId, StableId)>>> = Arc::new(Mutex::new(None));
@@ -807,8 +807,8 @@ async fn aborted_localfs_pinned_move(fault: MidCopyFault) -> Option<BackendError
         mid_copy_fault: Some(fault.clone()),
         ..LocalFsPinMoveAdapter::new(LocalFsAdapter::new(source_root.clone(), src_id.clone()))
     };
-    // Production LocalFS never advertises identity-bound source removal.
-    assert!(!src_backend.inner.capabilities().can_pin_move_source);
+    // Eligible trusted Windows LocalFS roots support identity-bound source pinning.
+    assert!(src_backend.inner.capabilities().can_pin_move_source);
     assert!(!src_backend.inner.capabilities().can_conditional_trash);
     assert!(src_backend.capabilities().can_pin_move_source);
     assert!(!src_backend.capabilities().can_conditional_trash);
