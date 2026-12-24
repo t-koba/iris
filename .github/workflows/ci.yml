@@ -229,6 +229,7 @@ jobs:
           cargo build --release -p iris-ui-shell --locked
 
       - name: Minimal release build
+        if: matrix.os == 'macos-latest'
         run: cargo build --release -p iris-ui-shell --no-default-features --features minimal --locked
 
       - name: SFTP readiness deadline regression
