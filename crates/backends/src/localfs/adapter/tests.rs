@@ -92,3 +92,30 @@ async fn create_flat_files(root: &Path, count: usize) {
         fs::write(path, b"x").await.expect("write synthetic file");
     }
 }
+
+#[tokio::test]
+async fn range_read_reports_only_bytes_available_at_eof() {
+    use iris_core_domain::types::progress::ByteRange;
+    use tokio::io::AsyncReadExt;
+
+    let temp = TempDir::new().unwrap();
+    std::fs::write(temp.path().join("short.bin"), b"short").unwrap();
+    let id = BackendId("range-eof".into());
+    let adapter = LocalFsAdapter::new(temp.path().to_path_buf(), id.clone());
+    let object = file_ref(&id, "short.bin");
+
+    let mut handle = adapter
+        .read(
+            &object,
+            Some(ByteRange {
+                offset: 3,
+                length: Some(8),
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(handle.content_length, Some(2));
+    let mut bytes = Vec::new();
+    handle.stream.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes, b"rt");
+}

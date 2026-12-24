@@ -452,6 +452,23 @@ async fn adapter_pin_lifecycle_serves_reads_and_blocks_mutations() {
     }
     {
         use tokio::io::AsyncReadExt;
+        let mut tail = adapter
+            .read(
+                &pinned,
+                Some(iris_core_domain::types::progress::ByteRange {
+                    offset: 10,
+                    length: Some(8),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tail.content_length, Some(2));
+        let mut tail_bytes = Vec::new();
+        tail.stream.read_to_end(&mut tail_bytes).await.unwrap();
+        assert_eq!(tail_bytes, b"es");
+    }
+    {
+        use tokio::io::AsyncReadExt;
         // The same pin shares a cursor, but its lock preserves independent offsets.
         let mut first = adapter.read(&pinned, None).await.unwrap();
         let mut second = adapter

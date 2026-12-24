@@ -102,10 +102,10 @@ impl BackendAdapter for LocalFsAdapter {
             .await
             .map_err(|e| BackendError::Internal(Box::new(e)))??;
             let (offset, content_length) = match &range {
-                Some(r) => (
-                    r.offset,
-                    r.length.unwrap_or(total_size.saturating_sub(r.offset)),
-                ),
+                Some(r) => {
+                    let available = total_size.saturating_sub(r.offset);
+                    (r.offset, r.length.unwrap_or(available).min(available))
+                }
                 None => (0, total_size),
             };
             let reader = move_pin::PinnedPositionalReader::new(
@@ -143,7 +143,8 @@ impl BackendAdapter for LocalFsAdapter {
                     .await
                     .map_err(|e| BackendError::Internal(Box::new(e)))?;
 
-                let content_length = r.length.unwrap_or(total_size.saturating_sub(r.offset));
+                let available = total_size.saturating_sub(r.offset);
+                let content_length = r.length.unwrap_or(available).min(available);
 
                 let limited = file.take(content_length);
                 let buffered = tokio::io::BufReader::with_capacity(READ_BUFFER_SIZE, limited);
