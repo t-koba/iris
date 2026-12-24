@@ -197,6 +197,23 @@ fn decode_and_resize_fast(
     max_dimension: u32,
 ) -> Option<ThumbnailResult> {
     let mut decoder = JpegFastDecoder::new(reader);
+    // Refuse declared geometry past the shared preview ceiling before any
+    // scaled decoding, like the other preview decoders. `read_info` parses
+    // headers only, and before `scale` the reported size is the declared
+    // size; the buffer limit then bounds the scaled output itself.
+    decoder.read_info().ok()?;
+    let declared = decoder.info()?;
+    if !crate::modern_image::preview_dimensions_supported(
+        u32::from(declared.width),
+        u32::from(declared.height),
+    ) {
+        return None;
+    }
+    decoder.set_max_decoding_buffer_size(
+        usize::try_from(crate::modern_image::PREVIEW_MAX_PIXELS)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(4),
+    );
     let req = max_dimension.min(u16::MAX as u32) as u16;
     let _ = decoder.scale(req, req).ok()?;
     let pixels = decoder.decode().ok()?;
@@ -355,5 +372,28 @@ mod tests {
         assert_eq!(result.source, ThumbnailSource::EmbeddedPreview);
         assert_eq!((result.width, result.height), (16, 16));
         assert_eq!(result.data, thumbnail);
+    }
+
+    /// SOF8 segment declaring `width`x`height` with three 1x1 components and
+    /// no scan data: enough for the header-only `read_info` probe.
+    fn jpeg_declaring(width: u16, height: u16) -> Vec<u8> {
+        let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xC0];
+        bytes.extend_from_slice(&17u16.to_be_bytes());
+        bytes.push(8);
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.push(3);
+        for id in [1u8, 2, 3] {
+            bytes.extend_from_slice(&[id, 0x11, 0]);
+        }
+        bytes
+    }
+
+    #[test]
+    fn oversized_declared_jpeg_is_not_decoded() {
+        // 65535x65535 exceeds the shared 128M-pixel preview ceiling despite
+        // fitting each edge; the scaled decode must be refused up front.
+        let bytes = jpeg_declaring(65535, 65535);
+        assert!(decode_and_resize_fast_jpeg(&bytes, 512).is_none());
     }
 }
