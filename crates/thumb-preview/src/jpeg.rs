@@ -389,11 +389,62 @@ mod tests {
         bytes
     }
 
+    /// Reader that records any read starting at or past `limit` bytes and
+    /// fails it, so a test can prove decoding stopped at the header instead
+    /// of merely failing later on missing scan data.
+    struct HeaderBoundedReader {
+        inner: std::io::Cursor<Vec<u8>>,
+        limit: u64,
+        exceeded: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+
+    impl std::io::Read for HeaderBoundedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let position = self.inner.position();
+            if position >= self.limit {
+                self.exceeded.set(true);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "read past header",
+                ));
+            }
+            let allowed = (self.limit - position) as usize;
+            let take = buf.len().min(allowed);
+            self.inner.read(&mut buf[..take])
+        }
+    }
+
+    fn decode_header_only(width: u16, height: u16) -> (Option<ThumbnailResult>, bool) {
+        let header = jpeg_declaring(width, height);
+        let exceeded = std::rc::Rc::new(std::cell::Cell::new(false));
+        let reader = HeaderBoundedReader {
+            limit: header.len() as u64,
+            inner: std::io::Cursor::new(header),
+            exceeded: exceeded.clone(),
+        };
+        let result = decode_and_resize_fast(reader, 512);
+        (result, exceeded.get())
+    }
+
     #[test]
-    fn oversized_declared_jpeg_is_not_decoded() {
+    fn oversized_declared_jpeg_is_refused_before_scan_decode() {
         // 65535x65535 exceeds the shared 128M-pixel preview ceiling despite
-        // fitting each edge; the scaled decode must be refused up front.
-        let bytes = jpeg_declaring(65535, 65535);
-        assert!(decode_and_resize_fast_jpeg(&bytes, 512).is_none());
+        // fitting each edge. Both outcomes are `None` (the fixture has no
+        // scan), so the reader bound is what proves up-front refusal: with
+        // the guard removed the decoder proceeds into scan decoding and
+        // reads past the header.
+        let (result, exceeded) = decode_header_only(65535, 65535);
+        assert!(result.is_none());
+        assert!(!exceeded, "decoder read past the SOF header");
+    }
+
+    #[test]
+    fn within_ceiling_declared_jpeg_reaches_scan_decode() {
+        // Control for the bound above: the same header shape within the
+        // ceiling passes the guard and only fails when scan decoding reads
+        // past the header for data that is not there.
+        let (result, exceeded) = decode_header_only(64, 64);
+        assert!(result.is_none());
+        assert!(exceeded, "decoder did not reach scan decoding");
     }
 }
