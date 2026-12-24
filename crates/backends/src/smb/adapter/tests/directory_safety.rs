@@ -81,6 +81,28 @@ async fn native_recursive_delete_never_enumerates_a_swapped_link_target() {
 }
 
 #[tokio::test]
+async fn native_recursive_delete_does_not_descend_into_a_replaced_directory() {
+    let error = check_recursive_delete(RecursiveDeleteCase::ReplacedChild)
+        .await
+        .expect_err("a directory rebound to a different file ID must not be traversed");
+    assert!(
+        format!("{error:?}").contains("changed file identity"),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn native_recursive_delete_refuses_children_without_file_ids() {
+    let error = check_recursive_delete(RecursiveDeleteCase::MissingChildId)
+        .await
+        .expect_err("a directory entry without a file ID cannot be safely rebound");
+    assert!(
+        format!("{error:?}").contains("cannot verify file identity"),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
 async fn native_recursive_delete_of_missing_path_remains_not_found() {
     let error = check_recursive_delete(RecursiveDeleteCase::MissingTarget)
         .await

@@ -1,13 +1,17 @@
 use crate::dir::query_directory_page;
 use crate::file::{close, mark_for_deletion, open_guarded, HandleGuard, SmbHandle};
+use crate::packet::header::{Smb2Command, SmbNtStatus};
 use crate::{
-    Smb2CreateDisposition, Smb2CreateOptions, Smb2CreateRequest, Smb2DesiredAccess,
-    Smb2FileAttributes, Smb2ShareAccess, SmbClientError, SmbConnectionActor, SmbConnectionError,
+    decode_file_internal_information, Smb2CreateDisposition, Smb2CreateOptions, Smb2CreateRequest,
+    Smb2DesiredAccess, Smb2FileAttributes, Smb2FileInfoClass, Smb2InfoType, Smb2QueryInfoRequest,
+    Smb2QueryInfoResponse, Smb2ShareAccess, SmbClientError, SmbConnectionActor, SmbConnectionError,
 };
 
 /// Recursively delete a nonempty, backslash-separated path relative to the connected share.
 /// Reparse points in the subtree are deleted as links; reparse points above it are refused.
-/// A conflicting open stops traversal. Deletions already performed are not rolled back.
+/// Each listed child is checked against its opened handle's server-reported file ID; missing
+/// or ambiguous IDs are refused. This does not make directory membership an atomic snapshot;
+/// a conflicting open still stops traversal, and deletions already performed are not rolled back.
 pub async fn delete_tree(
     connection: &SmbConnectionActor,
     path: &str,
@@ -33,7 +37,13 @@ pub async fn delete_tree(
 struct Frame {
     handle: SmbHandle,
     path_len: usize,
-    children: std::vec::IntoIter<String>,
+    children: std::vec::IntoIter<DeleteChild>,
+}
+
+#[derive(Clone, Debug)]
+struct DeleteChild {
+    name: String,
+    file_id: u64,
 }
 
 async fn traverse(
@@ -55,13 +65,13 @@ async fn traverse(
     }
 
     let ancestors = held.len();
-    open_subtree_node(connection, &path, held).await?;
+    open_subtree_node(connection, &path, None, held).await?;
     while held.len() > ancestors {
         let frame = held.last_mut().expect("open subtree node");
         path.truncate(frame.path_len);
         if let Some(child) = frame.children.next() {
-            push_component(&mut path, &child);
-            open_subtree_node(connection, &path, held).await?;
+            push_component(&mut path, &child.name);
+            open_subtree_node(connection, &path, Some(child.file_id), held).await?;
         } else {
             mark_for_deletion(connection, &frame.handle).await?;
             let frame = held.pop().expect("open subtree node");
@@ -112,8 +122,12 @@ async fn lock_with_access(
 async fn open_subtree_node(
     connection: &SmbConnectionActor,
     path: &str,
+    expected_file_id: Option<u64>,
     held: &mut Vec<Frame>,
 ) -> Result<(), SmbConnectionError> {
+    if let Some(file_id) = expected_file_id {
+        validate_file_id(file_id)?;
+    }
     let frame = match lock(connection, path, true).await {
         Err(
             error @ SmbConnectionError::UnexpectedStatus {
@@ -132,6 +146,24 @@ async fn open_subtree_node(
         }
         result => result?,
     };
+    if let Some(expected) = expected_file_id {
+        let identity_result: Result<(), SmbConnectionError> = async {
+            let actual = query_file_id(connection, &frame.handle).await?;
+            validate_file_id(actual)?;
+            if actual != expected {
+                return Err(SmbClientError::DeleteFileIdMismatch { expected, actual }.into());
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = identity_result {
+            if let Err(close_error) = close(connection, frame.handle).await {
+                connection.shutdown();
+                return Err(close_error);
+            }
+            return Err(error);
+        }
+    }
     held.push(frame);
     let node = held.last_mut().expect("open subtree node");
     if is_plain_directory(&node.handle) {
@@ -148,7 +180,11 @@ async fn open_subtree_node(
                 if !is_component(&entry.file_name) {
                     return Err(SmbClientError::InvalidDeletePath.into());
                 }
-                children.push(entry.file_name);
+                validate_file_id(entry.file_id)?;
+                children.push(DeleteChild {
+                    name: entry.file_name,
+                    file_id: entry.file_id,
+                });
             }
         }
         node.children = children.into_iter();
@@ -176,4 +212,37 @@ fn push_component(path: &mut String, name: &str) {
         path.push('\\');
     }
     path.push_str(name);
+}
+
+fn validate_file_id(file_id: u64) -> Result<(), SmbClientError> {
+    if file_id == 0 || file_id == u64::MAX {
+        return Err(SmbClientError::InvalidDeleteFileId { file_id });
+    }
+    Ok(())
+}
+
+async fn query_file_id(
+    connection: &SmbConnectionActor,
+    handle: &SmbHandle,
+) -> Result<u64, SmbConnectionError> {
+    let request = Smb2QueryInfoRequest {
+        info_type: Smb2InfoType::File,
+        file_info_class: Smb2FileInfoClass::FILE_INTERNAL_INFORMATION,
+        output_buffer_length: 8,
+        additional_information: 0,
+        flags: 0,
+        file_id: handle.file_id,
+        input_buffer: Vec::new(),
+    };
+    let response = connection
+        .request(Smb2Command::QueryInfo, request.encode()?)
+        .await?;
+    if response.status() != SmbNtStatus::SUCCESS {
+        return Err(SmbConnectionError::UnexpectedStatus {
+            command: Smb2Command::QueryInfo,
+            status: response.status().0,
+        });
+    }
+    let response = Smb2QueryInfoResponse::decode_packet(&response.to_packet())?;
+    Ok(decode_file_internal_information(&response.output_buffer)?)
 }

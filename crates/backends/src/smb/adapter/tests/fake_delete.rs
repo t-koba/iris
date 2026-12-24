@@ -4,6 +4,8 @@ use super::*;
 pub(super) enum RecursiveDeleteCase {
     Normal,
     SwappedTarget,
+    ReplacedChild,
+    MissingChildId,
     MissingTarget,
     UnreadableTarget,
     ReparseAncestor,
@@ -20,6 +22,7 @@ pub(super) async fn handle_delete_tree<T>(
     let file = Smb2FileAttributes::ARCHIVE;
     let junction = Smb2FileAttributes(directory.0 | Smb2FileAttributes::REPARSE_POINT.0);
     let swapped = matches!(case, RecursiveDeleteCase::SwappedTarget);
+    let replaced_child = matches!(case, RecursiveDeleteCase::ReplacedChild);
     if swapped {
         // The old split stat/list path saw an ordinary directory. As soon
         // as the stat handle closes, the fixture swaps that name to a junction.
@@ -100,15 +103,60 @@ pub(super) async fn handle_delete_tree<T>(
         locked_queries(
             transport,
             tree,
-            &[("branch", directory), (".", directory), ("sibling", file)],
+            &[
+                ("branch", directory, file_id_for_name("branch")),
+                (".", directory, file_id_for_name(".")),
+                (
+                    "sibling",
+                    file,
+                    if matches!(case, RecursiveDeleteCase::MissingChildId) {
+                        0
+                    } else {
+                        file_id_for_name("sibling")
+                    },
+                ),
+            ],
         )
         .await;
+        if matches!(case, RecursiveDeleteCase::MissingChildId) {
+            // An unavailable ID is rejected during enumeration, before any child opens.
+            locked_finish(transport, tree, false).await;
+            locked_finish(transport, parent, false).await;
+            locked_finish(transport, root, false).await;
+            return;
+        }
         let branch = locked_create(transport, r"parent\tree\branch", true, Ok(directory)).await;
-        locked_queries(transport, branch, &[("child", file)]).await;
+        locked_file_id_query(
+            transport,
+            branch,
+            if replaced_child {
+                file_id_for_name("replacement")
+            } else {
+                file_id_for_name("branch")
+            },
+        )
+        .await;
+        if replaced_child {
+            // A rebound directory is closed without enumeration or disposition;
+            // traversal then releases its still-held parent handles.
+            locked_finish(transport, branch, false).await;
+            locked_finish(transport, tree, false).await;
+            locked_finish(transport, parent, false).await;
+            locked_finish(transport, root, false).await;
+            return;
+        }
+        locked_queries(
+            transport,
+            branch,
+            &[("child", file, file_id_for_name("child"))],
+        )
+        .await;
         let child = locked_create(transport, r"parent\tree\branch\child", true, Ok(file)).await;
+        locked_file_id_query(transport, child, file_id_for_name("child")).await;
         locked_finish(transport, child, true).await;
         locked_finish(transport, branch, true).await;
         let sibling = locked_create(transport, r"parent\tree\sibling", true, Ok(file)).await;
+        locked_file_id_query(transport, sibling, file_id_for_name("sibling")).await;
         locked_finish(transport, sibling, true).await;
     }
     // For the swap, SET_INFO on the exact junction FID must follow CREATE;
@@ -198,19 +246,19 @@ where
 pub(super) async fn locked_queries<T>(
     transport: &mut DirectTcpTransport<T>,
     handle: Smb2FileId,
-    entries: &[(&str, Smb2FileAttributes)],
+    entries: &[(&str, Smb2FileAttributes, u64)],
 ) where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     for index in 0..=entries.len() {
         let (status, body) = match entries.get(index) {
-            Some(&(name, attributes)) => (
+            Some(&(name, attributes, file_id)) => (
                 0,
                 query_directory_response_body(&directory_entry_record(
                     index as u32,
                     name,
                     0,
-                    0,
+                    file_id,
                     attributes,
                 )),
             ),
@@ -231,6 +279,13 @@ pub(super) async fn locked_queries<T>(
             },
         )
         .await;
+        if entries
+            .get(index)
+            .is_some_and(|(_, _, file_id)| *file_id == 0)
+        {
+            // The client rejects the unsupported ID without requesting another page.
+            return;
+        }
     }
 }
 
@@ -270,4 +325,37 @@ pub(super) async fn locked_finish<T>(
         },
     )
     .await;
+}
+
+pub(super) async fn locked_file_id_query<T>(
+    transport: &mut DirectTcpTransport<T>,
+    handle: Smb2FileId,
+    file_id: u64,
+) where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut body = vec![9, 0, (SMB2_HEADER_BYTES + 8) as u8, 0, 8, 0, 0, 0];
+    body.extend_from_slice(&file_id.to_le_bytes());
+    delete_exchange(transport, Smb2Command::QueryInfo, 0, &body, |body| {
+        let query = Smb2QueryInfoRequest::decode(body).unwrap();
+        assert_eq!(query.info_type, Smb2InfoType::File);
+        assert_eq!(
+            query.file_info_class,
+            Smb2FileInfoClass::FILE_INTERNAL_INFORMATION
+        );
+        assert_eq!(query.output_buffer_length, 8);
+        assert_eq!(query.additional_information, 0);
+        assert_eq!(query.flags, 0);
+        assert_eq!(query.file_id, handle);
+        assert!(query.input_buffer.is_empty());
+    })
+    .await;
+}
+
+fn file_id_for_name(name: &str) -> u64 {
+    name.bytes()
+        .fold(0_u64, |id, byte| {
+            id.wrapping_mul(31).wrapping_add(u64::from(byte))
+        })
+        .max(1)
 }

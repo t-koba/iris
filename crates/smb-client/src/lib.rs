@@ -85,6 +85,9 @@ pub use packet::query_directory::{
     Smb2FileInformationClass, Smb2QueryDirectoryFlags, Smb2QueryDirectoryRequest,
     Smb2QueryDirectoryResponse,
 };
+pub use packet::query_info::{
+    decode_file_internal_information, Smb2QueryInfoRequest, Smb2QueryInfoResponse,
+};
 pub use packet::read::{Smb2ReadChannel, Smb2ReadFlags, Smb2ReadRequest, Smb2ReadResponse};
 pub use packet::session_setup::{
     Smb2SessionSetupRequest, Smb2SessionSetupResponse, Smb2SessionSetupSecurityMode,
@@ -198,6 +201,15 @@ pub enum SmbClientError {
 
     #[error("SMB2 QUERY_DIRECTORY succeeded with an empty entry buffer")]
     EmptyQueryDirectoryResponse,
+
+    #[error("SMB FILE_INTERNAL_INFORMATION returned {length} bytes; expected 8")]
+    InvalidFileInternalInformationLength { length: usize },
+
+    #[error("SMB recursive delete cannot verify file identity 0x{file_id:016x}")]
+    InvalidDeleteFileId { file_id: u64 },
+
+    #[error("SMB recursive delete found a changed file identity: listed 0x{expected:016x}, opened 0x{actual:016x}")]
+    DeleteFileIdMismatch { expected: u64, actual: u64 },
 
     #[error("SMB2 compound request must contain at least one operation")]
     EmptyCompoundRequest,

@@ -4,6 +4,7 @@ pub mod header;
 pub mod ioctl;
 pub mod negotiate;
 pub mod query_directory;
+pub mod query_info;
 pub mod read;
 pub mod session_setup;
 pub mod set_info;

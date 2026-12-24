@@ -43,6 +43,7 @@ pub struct Smb2FileInfoClass(pub u8);
 
 impl Smb2FileInfoClass {
     pub const FILE_BASIC_INFORMATION: Self = Self(0x04);
+    pub const FILE_INTERNAL_INFORMATION: Self = Self(0x06);
     pub const FILE_RENAME_INFORMATION: Self = Self(0x0a);
     pub const FILE_DISPOSITION_INFORMATION: Self = Self(0x0d);
 }
