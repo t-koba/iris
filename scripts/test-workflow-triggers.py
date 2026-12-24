@@ -1385,6 +1385,12 @@ permissions:
             "Default-feature preview corpus correctness and bounded latency smoke", "linux-release"
         )
     ),
+    "Linux release job fetches locked inputs before the offline dependency audit": (
+        ci_job_block("linux-release").index(
+            "      - name: Fetch locked Rust inputs before offline dependency audit"
+        )
+        < ci_job_block("linux-release").index("      - name: Dependency security audit")
+    ),
     "Release workflow pins external actions to commit SHAs": release_actions_are_pinned(),
     "Dispatch and v-tag pushes share read-only release verification before tag-only publication":
         release_verification_contract(),

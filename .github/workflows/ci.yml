@@ -307,6 +307,12 @@ jobs:
         with:
           tool: cargo-audit
 
+      # This job's own rust-cache starts cold, and the audit resolves the
+      # graph offline; fetch the locked inputs first (as the parity jobs do)
+      # or the offline query cannot confirm the rsa absence.
+      - name: Fetch locked Rust inputs before offline dependency audit
+        run: cargo fetch --locked
+
       - name: Dependency security audit
         run: bash ./scripts/audit-dependencies.sh
 
