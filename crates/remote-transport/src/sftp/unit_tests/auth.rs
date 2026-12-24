@@ -155,12 +155,11 @@ async fn start_loopback_ssh(
         .await
         .expect("bind loopback SSH");
     let port = listener.local_addr().expect("loopback port").port();
-    let config = Arc::new(russh::server::Config {
-        auth_rejection_time: Duration::ZERO,
-        auth_rejection_time_initial: Some(Duration::ZERO),
-        keys: vec![host_key],
-        ..Default::default()
-    });
+    let mut server_config = russh::server::Config::default();
+    server_config.auth_rejection_time = Duration::ZERO;
+    server_config.auth_rejection_time_initial = Some(Duration::ZERO);
+    server_config.keys = vec![host_key];
+    let config = Arc::new(server_config);
     let task = tokio::spawn(async move {
         loop {
             let Ok((socket, _)) = listener.accept().await else {

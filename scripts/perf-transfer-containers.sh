@@ -11,6 +11,7 @@ work_root="${IRIS_PERF_WORK_ROOT:-}"
 keep="${IRIS_PERF_KEEP_CONTAINERS:-0}"
 sftp_image="${IRIS_PERF_SFTP_IMAGE:-atmoz/sftp:alpine}"
 sftp_port="${IRIS_PERF_SFTP_PORT:-2222}"
+sftp_security_smoke="${IRIS_PERF_SFTP_SECURITY_SMOKE:-0}"
 ready_timeout="${IRIS_PERF_READY_TIMEOUT_SECONDS:-60}"
 ssh_keyscan_timeout="${IRIS_PERF_SSH_KEYSCAN_TIMEOUT_SECONDS:-5}"
 smb_image="${IRIS_PERF_SAMBA_IMAGE:-}"
@@ -54,6 +55,7 @@ Environment:
   IRIS_PERF_SMALL_BYTES      Small-file size in bytes (default: 16384).
   IRIS_PERF_SFTP_IMAGE       SFTP container image (default: atmoz/sftp:alpine).
   IRIS_PERF_SFTP_PORT        Host SFTP port (default: 2222).
+  IRIS_PERF_SFTP_SECURITY_SMOKE=1 force group15 and 128 KiB rekeys for compatibility coverage.
   IRIS_PERF_READY_TIMEOUT_SECONDS Readiness deadline (default: 60).
   IRIS_PERF_SSH_KEYSCAN_TIMEOUT_SECONDS Per-scan timeout (default: 5).
   IRIS_PERF_SAMBA_IMAGE      Local Samba sha256 image ID (never a registry tag).
@@ -136,11 +138,28 @@ make_payloads() {
 
 start_sftp() {
   docker rm -f "$sftp_container" >/dev/null 2>&1 || true
-  docker run -d \
-    --name "$sftp_container" \
-    -p "$sftp_port:22" \
-    "$sftp_image" \
-    "iris:iris:1000:1000:upload" >/dev/null
+  if [[ "$sftp_security_smoke" == "1" ]]; then
+    local sshd_config_script="$work_root/sftp-security-smoke.sh"
+    cat >"$sshd_config_script" <<'SH'
+#!/bin/sh
+set -eu
+printf '\nKexAlgorithms diffie-hellman-group15-sha512\nRekeyLimit 128K\n' >> /etc/ssh/sshd_config
+/usr/sbin/sshd -t
+SH
+    chmod 700 "$sshd_config_script"
+    docker run -d \
+      --name "$sftp_container" \
+      -p "$sftp_port:22" \
+      -v "$sshd_config_script:/etc/sftp.d/99-iris-security-smoke:ro" \
+      "$sftp_image" \
+      "iris:iris:1000:1000:upload" >/dev/null
+  else
+    docker run -d \
+      --name "$sftp_container" \
+      -p "$sftp_port:22" \
+      "$sftp_image" \
+      "iris:iris:1000:1000:upload" >/dev/null
+  fi
   wait_for_port 127.0.0.1 "$sftp_port" "SFTP container"
 }
 
@@ -151,6 +170,23 @@ prepare_known_hosts() {
   local scan_error="$work_root/ssh-keyscan.err"
   mkdir -p "$home_dir/.ssh"
   chmod 700 "$home_dir/.ssh"
+  if [[ "$sftp_security_smoke" == "1" ]]; then
+    # Pin the container key directly because host ssh-keyscan may omit group15.
+    local host_key key_type key_data
+    host_key="$(docker exec "$sftp_container" cat /etc/ssh/ssh_host_ed25519_key.pub)" || {
+      echo "Could not read the SFTP test server's public host key" >&2
+      return 1
+    }
+    read -r key_type key_data _ <<<"$host_key"
+    if [[ -z "$key_type" || -z "$key_data" ]]; then
+      echo "SFTP test server returned an invalid public host key" >&2
+      return 1
+    fi
+    printf '[127.0.0.1]:%s %s %s\n' "$sftp_port" "$key_type" "$key_data" > "$known_hosts"
+    chmod 600 "$known_hosts"
+    export HOME="$home_dir"
+    return 0
+  fi
   if python3 - "$ready_timeout" "$ssh_keyscan_timeout" "$sftp_port" "$scan_output" "$scan_error" <<'PY'
 import os
 import subprocess
@@ -558,6 +594,10 @@ cleanup() {
 
 validate_timeout IRIS_PERF_READY_TIMEOUT_SECONDS "$ready_timeout"
 validate_timeout IRIS_PERF_SSH_KEYSCAN_TIMEOUT_SECONDS "$ssh_keyscan_timeout"
+if [[ "$sftp_security_smoke" != "0" && "$sftp_security_smoke" != "1" ]]; then
+  echo "IRIS_PERF_SFTP_SECURITY_SMOKE must be 0 or 1" >&2
+  exit 2
+fi
 if [[ "$skip_smb" != "1" && ! "$smb_log_level" =~ ^(10|[0-9])$ ]]; then
   echo "IRIS_PERF_SMB_LOG_LEVEL must be an integer from 0 to 10" >&2
   exit 2

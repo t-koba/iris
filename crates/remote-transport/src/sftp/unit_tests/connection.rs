@@ -81,12 +81,31 @@ fn ssh_client_config_enables_keepalive_and_nodelay() {
 }
 
 #[test]
-fn ssh_default_preferences_keep_existing_sftp_algorithms() {
+fn ssh_client_config_preserves_current_and_legacy_sftp_algorithms() {
     let preferred = ssh_client_config().preferred;
 
     assert!(preferred.kex.contains(&russh::kex::MLKEM768X25519_SHA256));
     assert!(preferred.kex.contains(&russh::kex::CURVE25519));
     assert!(preferred.kex.contains(&russh::kex::DH_G14_SHA256));
+    for legacy_group in [
+        russh::kex::DH_G15_SHA512,
+        russh::kex::DH_G16_SHA512,
+        russh::kex::DH_G17_SHA512,
+        russh::kex::DH_G18_SHA512,
+    ] {
+        assert!(preferred.kex.contains(&legacy_group));
+    }
+    let fast_group_position = preferred
+        .kex
+        .iter()
+        .position(|algorithm| *algorithm == russh::kex::DH_G14_SHA256)
+        .expect("current fast group");
+    let legacy_group_position = preferred
+        .kex
+        .iter()
+        .position(|algorithm| *algorithm == russh::kex::DH_G15_SHA512)
+        .expect("legacy fallback group");
+    assert!(fast_group_position < legacy_group_position);
     assert!(preferred.key.contains(&Algorithm::Ed25519));
     assert!(preferred
         .key
@@ -94,6 +113,29 @@ fn ssh_default_preferences_keep_existing_sftp_algorithms() {
         .any(|algorithm| matches!(algorithm, Algorithm::Ecdsa { .. })));
     assert!(preferred.cipher.contains(&russh::cipher::AES_256_GCM));
     assert!(preferred.cipher.contains(&russh::cipher::AES_256_CTR));
+}
+
+#[test]
+fn ssh_rekey_rejects_a_changed_server_key() {
+    let trusted = russh::keys::PrivateKey::new(
+        russh::keys::ssh_key::private::KeypairData::Ed25519(
+            russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[0x11; 32]),
+        ),
+        "trusted-host",
+    )
+    .expect("trusted host key");
+    let changed = russh::keys::PrivateKey::new(
+        russh::keys::ssh_key::private::KeypairData::Ed25519(
+            russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[0x22; 32]),
+        ),
+        "changed-host",
+    )
+    .expect("changed host key");
+    let trusted = russh::keys::PublicKeyOrCertificate::from(trusted.public_key().clone());
+    let changed = russh::keys::PublicKeyOrCertificate::from(changed.public_key().clone());
+
+    assert!(rekey_server_key_matches(&trusted, &trusted));
+    assert!(!rekey_server_key_matches(&changed, &trusted));
 }
 
 #[test]

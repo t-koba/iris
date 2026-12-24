@@ -82,7 +82,14 @@ Docker で SFTP サーバーと Samba を立ち上げ、実際に転送します
 ./scripts/perf-transfer-containers.sh
 ```
 
-SMB のプロトコル版や署名・暗号化の有無は環境変数（`IRIS_PERF_SMB_MIN_PROTOCOL` など）で切り替えます。CI では SMB 3.1.1（暗号化）、3.0（AES-CCM）、2.1（署名）の 3 通りを流しています。
+SMB のプロトコル版や署名・暗号化の有無は環境変数（`IRIS_PERF_SMB_MIN_PROTOCOL` など）で切り替えます。CI では通常の SFTP 転送に加えて、OpenSSH のテストサーバーで DH group15 と 128 KiB ごとの再鍵を強制した 1 MiB 転送も行います。この短い互換性スモークは次のコマンドで再現できます。
+
+```bash
+IRIS_PERF_SKIP_SMB=1 IRIS_PERF_SFTP_SECURITY_SMOKE=1 IRIS_PERF_BYTES=1048576 \
+  IRIS_PERF_SMALL_FILES=1 IRIS_PERF_SMALL_BYTES=1024 ./scripts/perf-transfer-containers.sh
+```
+
+SMB は 3.1.1（暗号化）、3.0（AES-CCM）、2.1（署名）の 3 通りです。
 
 ### fuzz
 

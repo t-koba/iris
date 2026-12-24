@@ -551,6 +551,15 @@ jobs:
           fi
           exit "$status"
 
+      - name: SFTP legacy DH and rekey compatibility
+        env:
+          IRIS_PERF_SKIP_SMB: "1"
+          IRIS_PERF_SFTP_SECURITY_SMOKE: "1"
+          IRIS_PERF_BYTES: "1048576"
+          IRIS_PERF_SMALL_FILES: "1"
+          IRIS_PERF_SMALL_BYTES: "1024"
+        run: bash ./scripts/perf-transfer-containers.sh
+
       - name: Native SMB 3.0 AES-CCM compatibility
         env:
           IRIS_PERF_SKIP_SFTP: "1"

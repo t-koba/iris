@@ -260,6 +260,13 @@ impl client::Handler for KnownHostsHandler {
         })
     }
 
+    async fn check_server_key_rekey(
+        &mut self,
+        rekey: client::RekeyServerKey<'_>,
+    ) -> Result<bool, Self::Error> {
+        Ok(rekey_server_key_matches(rekey.presented, rekey.previous))
+    }
+
     // Iris opens the channels it needs and never serves one the server opens
     // (remote forwarding, agent or X11 forwarding). Accepting one retains its
     // buffers until the server closes it, so every server-opened channel is
@@ -339,6 +346,13 @@ impl client::Handler for KnownHostsHandler {
     ) -> Result<(), Self::Error> {
         refuse_server_channel(reply).await
     }
+}
+
+pub(super) fn rekey_server_key_matches(
+    presented: &russh::keys::PublicKeyOrCertificate,
+    previous: &russh::keys::PublicKeyOrCertificate,
+) -> bool {
+    presented == previous
 }
 
 async fn refuse_server_channel(reply: client::ChannelOpenHandle) -> Result<(), SftpHandlerError> {
@@ -436,13 +450,22 @@ async fn connect_sftp(
 }
 
 pub(super) fn ssh_client_config() -> client::Config {
-    client::Config {
-        keepalive_interval: Some(Duration::from_secs(KEEPALIVE_SECS)),
-        nodelay: true,
-        window_size: 2 * 1024 * 1024,
-        maximum_packet_size: SFTP_PIPELINE_CHUNK_BYTES as u32,
-        ..Default::default()
-    }
+    let mut config = client::Config::default();
+    config.keepalive_interval = Some(Duration::from_secs(KEEPALIVE_SECS));
+    config.nodelay = true;
+    config.window_size = 2 * 1024 * 1024;
+    config.maximum_packet_size = SFTP_PIPELINE_CHUNK_BYTES as u32;
+    // Keep 0.66's fixed-group compatibility for older NAS, but only after
+    // russh's current fast defaults so ordinary servers do not select them.
+    let mut kex = config.preferred.kex.to_vec();
+    kex.extend([
+        russh::kex::DH_G15_SHA512,
+        russh::kex::DH_G16_SHA512,
+        russh::kex::DH_G17_SHA512,
+        russh::kex::DH_G18_SHA512,
+    ]);
+    config.preferred.kex = std::borrow::Cow::Owned(kex);
+    config
 }
 
 impl SftpConnectionLease {
