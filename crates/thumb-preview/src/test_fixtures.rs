@@ -57,112 +57,12 @@ pub fn jpeg_with_orientation(mut jpeg: Vec<u8>, orientation: u16) -> Vec<u8> {
     jpeg
 }
 
-/// A minimal Display P3 ICC profile (matrix/TRC form, gamma 2.2 curves)
-/// with Bradford-adapted D50 colorants for the P3 primaries, for tests that
-/// need a real embedded profile without shipping a binary asset.
+/// The Display P3 ICC profile encoded by moxcms, for tests that need a
+/// real embedded profile without shipping a binary asset.
 pub fn display_p3_icc_profile() -> Vec<u8> {
-    fn fixed(value: f32) -> [u8; 4] {
-        ((value * 65536.0).round() as i32).to_be_bytes()
-    }
-    fn xyz_tag(x: f32, y: f32, z: f32) -> Vec<u8> {
-        let mut tag = Vec::with_capacity(20);
-        tag.extend_from_slice(b"XYZ ");
-        tag.extend_from_slice(&[0; 4]);
-        for value in [x, y, z] {
-            tag.extend_from_slice(&fixed(value));
-        }
-        tag
-    }
-    fn gamma_curve_tag() -> Vec<u8> {
-        let mut tag = Vec::with_capacity(16);
-        tag.extend_from_slice(b"curv");
-        tag.extend_from_slice(&[0; 4]);
-        tag.extend_from_slice(&1u32.to_be_bytes());
-        // u8Fixed8Number 2.2
-        tag.extend_from_slice(&0x0233u16.to_be_bytes());
-        tag.extend_from_slice(&[0, 0]);
-        tag
-    }
-    fn description_tag(text: &str) -> Vec<u8> {
-        let mut tag = Vec::new();
-        tag.extend_from_slice(b"desc");
-        tag.extend_from_slice(&[0; 4]);
-        tag.extend_from_slice(&((text.len() + 1) as u32).to_be_bytes());
-        tag.extend_from_slice(text.as_bytes());
-        tag.push(0);
-        tag.extend_from_slice(&0u32.to_be_bytes()); // Unicode code
-        tag.extend_from_slice(&0u32.to_be_bytes()); // Unicode count
-        tag.extend_from_slice(&0u16.to_be_bytes()); // ScriptCode code
-        tag.push(0); // ScriptCode count
-        tag.extend_from_slice(&[0; 67]);
-        tag
-    }
-    fn text_tag(text: &str) -> Vec<u8> {
-        let mut tag = Vec::new();
-        tag.extend_from_slice(b"text");
-        tag.extend_from_slice(&[0; 4]);
-        tag.extend_from_slice(text.as_bytes());
-        tag.push(0);
-        tag
-    }
-
-    let curve = gamma_curve_tag();
-    let tags: [(&[u8; 4], Vec<u8>); 9] = [
-        (b"desc", description_tag("Display P3 test fixture")),
-        (b"cprt", text_tag("Iris test fixture")),
-        (b"wtpt", xyz_tag(0.9642, 1.0, 0.8249)),
-        (b"rXYZ", xyz_tag(0.5151, 0.2412, -0.0011)),
-        (b"gXYZ", xyz_tag(0.2920, 0.6922, 0.0419)),
-        (b"bXYZ", xyz_tag(0.1571, 0.0666, 0.7843)),
-        (b"rTRC", curve.clone()),
-        (b"gTRC", curve.clone()),
-        (b"bTRC", curve),
-    ];
-
-    let header_len = 128usize;
-    let table_len = 4 + tags.len() * 12;
-    let mut offsets = Vec::with_capacity(tags.len());
-    let mut cursor = header_len + table_len;
-    for (_, data) in &tags {
-        offsets.push((cursor, data.len()));
-        cursor += data.len();
-        cursor = cursor.div_ceil(4) * 4;
-    }
-    let total = cursor;
-
-    let mut profile = vec![0u8; header_len];
-    profile[0..4].copy_from_slice(&(total as u32).to_be_bytes());
-    profile[4..8].copy_from_slice(b"iris");
-    profile[8..12].copy_from_slice(&0x0210_0000u32.to_be_bytes());
-    profile[12..16].copy_from_slice(b"mntr");
-    profile[16..20].copy_from_slice(b"RGB ");
-    profile[20..24].copy_from_slice(b"XYZ ");
-    for (offset, value) in [(24, 2026u16), (26, 12), (28, 24), (30, 0), (32, 0), (34, 0)] {
-        profile[offset..offset + 2].copy_from_slice(&value.to_be_bytes());
-    }
-    profile[36..40].copy_from_slice(b"acsp");
-    // Rendering intent 0 (perceptual) at 64; D50 illuminant at 68.
-    profile[68..72].copy_from_slice(&fixed(0.9642));
-    profile[72..76].copy_from_slice(&fixed(1.0));
-    profile[76..80].copy_from_slice(&fixed(0.8249));
-
-    let mut table = Vec::with_capacity(table_len);
-    table.extend_from_slice(&(tags.len() as u32).to_be_bytes());
-    for (index, (signature, _)) in tags.iter().enumerate() {
-        let (offset, len) = offsets[index];
-        table.extend_from_slice(*signature);
-        table.extend_from_slice(&(offset as u32).to_be_bytes());
-        table.extend_from_slice(&(len as u32).to_be_bytes());
-    }
-    profile.extend_from_slice(&table);
-    for (index, (_, data)) in tags.iter().enumerate() {
-        while profile.len() < offsets[index].0 {
-            profile.push(0);
-        }
-        profile.extend_from_slice(data);
-    }
-    profile.resize(total, 0);
-    profile
+    moxcms::ColorProfile::new_display_p3()
+        .encode()
+        .expect("encode Display P3 profile")
 }
 
 /// `jpeg` with `profile` embedded as an APP2 `ICC_PROFILE` segment right
