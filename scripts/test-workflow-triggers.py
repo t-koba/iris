@@ -668,6 +668,37 @@ def windows_path_regression_contract():
     )
 
 
+def windows_listing_diagnostic_contract():
+    """The 100k directory timing is an explicit one-commit manual diagnostic."""
+    workflow = ci
+    source = (root / "crates/backends/src/localfs/adapter/tests/windows_listing.rs").read_text(
+        encoding="utf-8"
+    )
+    job = ci_job_block("windows-minimal", workflow=workflow)
+    step = ci_step_block("Windows 100k LocalFS listing diagnostic", "windows-minimal", workflow)
+    regular_test = source.split("fn bulk_listing_matches_std_read_dir()", 1)[1]
+    regular = regular_test.split("\n#[test]", 1)[0]
+    diagnostic = re.search(
+        r"#\[test\]\n#\[ignore[^\n]*\]\nfn bulk_listing_100k_diagnostic\(\)", source
+    )
+    command = (
+        "cargo test -p iris-backends --lib --locked "
+        "localfs::adapter::tests::windows_listing::bulk_listing_100k_diagnostic "
+        "-- --ignored --show-output"
+    )
+    return (
+        "fetch-depth: 2" in job
+        and "runs-on: windows-latest" in job
+        and "if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu'" in step
+        and "git diff-tree --no-commit-id --name-only -r HEAD^ HEAD | grep -Fxq windows-listing-benchmark.request" in step
+        and command in step
+        and diagnostic is not None
+        and "for index in 0..1024 {" in regular
+        and "100_000" not in regular
+        and "for index in 0..100_000 {" in source[diagnostic.end():]
+    )
+
+
 def windows_localfs_move_probes_contract():
     """Each Windows LocalFS safety probe must run and pass at least one test."""
     job = ci_job_block("windows-minimal")
@@ -1461,6 +1492,8 @@ permissions:
     "Windows vcpkg retries are opt-in and limited to download timeouts":
         windows_vcpkg_timeout_contract(),
     "Windows path regressions execute exact Windows-only lib tests": windows_path_regression_contract(),
+    "100k Windows listing timing is manually invoked, not part of routine parity tests":
+        windows_listing_diagnostic_contract(),
     "Windows LocalFS safety probes require passing tests": windows_localfs_move_probes_contract(),
     "Windows SFTP named-pipe tests execute in windows-minimal": windows_sftp_agent_contract(),
     "Pinned actionlint findings are baseline-compared without ignored rules": pinned_actionlint_contract(),

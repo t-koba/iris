@@ -101,3 +101,25 @@ fn bulk_listing_matches_std_read_dir() {
     assert_eq!(std_count, bulk_count);
     println!("listing {std_count} entries: std {std_time:?}, bulk {bulk_time:?}");
 }
+
+#[test]
+#[ignore = "manual 100k-entry Windows listing diagnostic; run via the dedicated workflow"]
+fn bulk_listing_100k_diagnostic() {
+    let root = TempDir::new().expect("temp dir");
+    for index in 0..100_000 {
+        std::fs::write(root.path().join(format!("entry-{index:06}.dat")), b"x")
+            .expect("write benchmark entry");
+    }
+
+    let expected = std_entries(root.path());
+    assert_eq!(bulk_entries(root.path(), LOCAL_LIST_PAGE_SIZE), expected);
+
+    let started = Instant::now();
+    let std_count = std_entries(root.path()).len();
+    let std_time = started.elapsed();
+    let started = Instant::now();
+    let bulk_count = bulk_entries(root.path(), LOCAL_LIST_PAGE_SIZE).len();
+    let bulk_time = started.elapsed();
+    assert_eq!(std_count, bulk_count);
+    println!("listing {std_count} entries: std {std_time:?}, bulk {bulk_time:?}");
+}
