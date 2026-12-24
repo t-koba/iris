@@ -244,6 +244,7 @@ impl BulkDir {
                 path,
                 name: name.to_string_lossy().into_owned(),
                 entry_type: RawEntryType::Known { is_dir, is_symlink },
+                bulk_attrs: None,
             });
         }
         Ok(())
@@ -262,6 +263,7 @@ impl BulkDir {
                         path: entry.path(),
                         name: name.to_string_lossy().into_owned(),
                         entry_type: entry.file_type().into(),
+                        bulk_attrs: None,
                     });
                     if self.pending.len() >= 256 {
                         break;

@@ -2,6 +2,8 @@ use super::*;
 use tempfile::TempDir;
 
 mod listing_paths;
+#[cfg(target_os = "macos")]
+mod macos_listing;
 mod native_paths;
 mod staged_writes;
 #[cfg(windows)]

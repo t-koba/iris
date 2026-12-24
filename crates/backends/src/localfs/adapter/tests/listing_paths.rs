@@ -67,6 +67,7 @@ fn failed_local_file_type_lookup_is_inaccessible_and_unknown() {
             "file type unavailable",
         ))
         .into(),
+        None,
     );
     let name = entry.name();
 

@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "macos", test))]
+mod macos_listing;
 #[cfg(any(windows, test))]
 mod windows_listing;
 
@@ -22,7 +24,9 @@ use async_trait::async_trait;
 use iris_core_domain::backend_adapter::{BackendAdapter, RangeWriteSession};
 use iris_core_domain::types::capability::CapabilitySet;
 use iris_core_domain::types::error::BackendError;
-use iris_core_domain::types::list::{EntryNameOnly, ListCursor, ListPage, ListedEntry};
+use iris_core_domain::types::list::{
+    EntryNameOnly, EntryWithMeta, ListCursor, ListPage, ListedEntry,
+};
 use iris_core_domain::types::metadata::{MetadataLevel, MetadataResult};
 use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef, StableId};
 use iris_core_domain::types::operation::{OperationKind, OperationTicket, TicketId, WriteOutcome};
@@ -38,7 +42,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::fs;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt};
 use tokio::sync::Mutex;
@@ -97,6 +101,16 @@ struct RawListEntry {
     path: PathBuf,
     name: String,
     entry_type: RawEntryType,
+    /// Size and times the directory read itself already returned, when it
+    /// returns any (the macOS bulk reader). `None` on every other path.
+    bulk_attrs: Option<BulkAttrs>,
+}
+
+/// Level-L1 facts a bulk directory read carries with the entry name.
+struct BulkAttrs {
+    size: Option<u64>,
+    mtime: SystemTime,
+    ctime: Option<SystemTime>,
 }
 
 /// A directory entry's type as far as listing needs it.
@@ -118,10 +132,12 @@ impl From<std::io::Result<std::fs::FileType>> for RawEntryType {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 type DirectoryReader = std::fs::ReadDir;
 #[cfg(windows)]
 type DirectoryReader = windows_listing::BulkDir;
+#[cfg(target_os = "macos")]
+type DirectoryReader = macos_listing::BulkDir;
 
 struct LocalListCursorState {
     read_dir: Option<DirectoryReader>,
@@ -467,6 +483,7 @@ impl LocalFsAdapter {
             parent_stable_id,
             entry.name,
             entry.entry_type,
+            entry.bulk_attrs,
         ))
     }
     /// The immutable move pin attached to `object`, provided it belongs to
@@ -516,14 +533,14 @@ fn local_name_entry(
     parent_stable_id: &StableId,
     name: String,
     entry_type: RawEntryType,
+    bulk_attrs: Option<BulkAttrs>,
 ) -> ListedEntry {
     let (is_dir, is_symlink, is_type_known, is_inaccessible) = match entry_type {
         RawEntryType::Known { is_dir, is_symlink } => (is_dir, is_symlink, true, false),
         RawEntryType::Unknown => (false, false, false, true),
     };
     let stable_id = StableId(iris_platform_integration::staging::encode_path(path));
-
-    ListedEntry::NameOnly(EntryNameOnly {
+    let name_only = EntryNameOnly {
         object_ref: ObjectRef {
             context: None,
             local_path_is_lossy: path.to_str().is_none(),
@@ -539,10 +556,24 @@ fn local_name_entry(
         is_symlink,
         is_type_known,
         is_inaccessible,
-    })
+    };
+    // Bulk facts describe the entry itself, while hydration's stat follows
+    // symlinks. A symlink therefore never becomes level L1 from bulk
+    // facts: it stays pending for the stat fallback, unchanged.
+    match bulk_attrs {
+        Some(BulkAttrs { size, mtime, ctime }) if is_type_known && !is_symlink => {
+            ListedEntry::WithMeta(EntryWithMeta {
+                name: name_only,
+                size,
+                mtime: Some(mtime),
+                ctime,
+            })
+        }
+        _ => ListedEntry::NameOnly(name_only),
+    }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn open_directory(path: PathBuf) -> std::io::Result<DirectoryReader> {
     std::fs::read_dir(path)
 }
@@ -550,8 +581,12 @@ fn open_directory(path: PathBuf) -> std::io::Result<DirectoryReader> {
 fn open_directory(path: PathBuf) -> std::io::Result<DirectoryReader> {
     windows_listing::BulkDir::open(path)
 }
+#[cfg(target_os = "macos")]
+fn open_directory(path: PathBuf) -> std::io::Result<DirectoryReader> {
+    macos_listing::BulkDir::open(path)
+}
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn read_directory_batch(
     read_dir: &mut DirectoryReader,
     want: usize,
@@ -563,6 +598,7 @@ fn read_directory_batch(
                 path: entry.path(),
                 name: entry.file_name().to_string_lossy().into_owned(),
                 entry_type: entry.file_type().into(),
+                bulk_attrs: None,
             }),
             Some(Err(error)) => return Some(error),
             None => break,
@@ -570,7 +606,7 @@ fn read_directory_batch(
     }
     None
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn read_directory_batch(
     read_dir: &mut DirectoryReader,
     want: usize,
