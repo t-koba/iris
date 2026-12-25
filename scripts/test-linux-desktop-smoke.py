@@ -104,6 +104,8 @@ class StartupTest(unittest.TestCase):
             binary = Path(args[0])
             if binary == Path("/usr/bin/Iris"):
                 args = [self.installed_fixture, *args[1:]]
+            elif binary.name == "Iris" and binary.parent == self.work:
+                args = [self.installed_fixture, *args[1:]]
             else:
                 self.assertTrue(binary.is_relative_to(self.scratch))
                 self.assertEqual(binary.name, "AppRun")
@@ -155,6 +157,18 @@ class StartupTest(unittest.TestCase):
         else:
             archive, deb = self.archive, self.deb
         status = smoke.rehearse(phase, archive, deb, self.report, timeout, visible)
+        report = json.loads(self.report.read_text())
+        self.assertNotIn(str(self.work), self.report.read_text())
+        return status, report
+
+    def run_binary(self, timeout=3, visible=0.25):
+        binary = self.work / "Iris"
+        binary.write_bytes(FIXTURE)
+        binary.chmod(0o755)
+        try:
+            status = smoke.rehearse_binary(binary, self.report, timeout, visible)
+        finally:
+            binary.unlink()
         report = json.loads(self.report.read_text())
         self.assertNotIn(str(self.work), self.report.read_text())
         return status, report
@@ -353,6 +367,32 @@ class StartupTest(unittest.TestCase):
                 self.assertIn("AppDir", report["launches"]["appdir"]["detail"])
                 self.assertFalse(self.children)
 
+    def test_release_binary_smoke_requires_decode_and_sustained_window(self):
+        ok, report = self.run_binary()
+        self.assertTrue(ok, report)
+        self.assertEqual(report["status"], "passed")
+        self.assertEqual(report["binary"]["name"], "Iris")
+        self.assertEqual(report["binary"]["sha256"], hashlib.sha256(FIXTURE).hexdigest())
+        self.assertTrue(report["launch"]["preview_requested"])
+        self.assertTrue(report["launch"]["decoder_panic_observed"])
+        self.assertTrue(report["launch"]["preview_closed"])
+        self.assertGreaterEqual(report["launch"]["visible_seconds"], 0.25)
+        self.assertEqual(self.input_events, [
+            ("xdotool", "windowfocus", "--sync", "42"),
+            ("xdotool", "key", "--clearmodifiers", "End"),
+            ("xdotool", "key", "--clearmodifiers", "space"),
+            ("xdotool", "windowfocus", "--sync", "42"),
+            ("xdotool", "key", "--clearmodifiers", "Escape"),
+        ])
+
+    def test_release_binary_smoke_fails_without_decoder_evidence(self):
+        self.decoder_success = False
+        ok, report = self.run_binary(timeout=1, visible=0.1)
+        self.assertFalse(ok)
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["launch"]["detail"],
+                         "malformed JPEG XL preview did not reach the decoder")
+
 
 class WorkflowContractTest(unittest.TestCase):
     def test_linux_release_baseline_is_built_smoked_and_documented(self):
@@ -404,6 +444,14 @@ class WorkflowContractTest(unittest.TestCase):
         deps = job.split("- name: Install system dependencies (Ubuntu)\n", 1)[1].split("- name:", 1)[0]
         for package in ("xvfb", "xauth", "xdotool", "x11-utils"):
             self.assertIn(package, deps)
+        self.assertIn("python3 scripts/linux-desktop-smoke.py binary target/release/Iris", job)
+        smoke_step = job.split("- name: Release-profile malformed JPEG XL desktop smoke\n", 1)[1].split("- name:", 1)[0]
+        self.assertIn("xvfb-run -a", smoke_step)
+        self.assertIn("audit/linux-release-jxl-desktop.json", smoke_step)
+        self.assertLess(job.index("Product default release build (Ubuntu)"),
+                        job.index("Release-profile malformed JPEG XL desktop smoke"))
+        self.assertLess(job.index("Release-profile malformed JPEG XL desktop smoke"),
+                        job.index("Package Linux AppDir and Debian installer"))
         self.assertIn("tar -C dist/linux -czf dist/linux/Iris-linux-appdir.tar.gz Iris.AppDir", job)
         self.assertIn("--desktop dist/linux/Iris-linux-appdir.tar.gz audit/linux-desktop-startup.json", job)
         self.assertIn("target/release/examples/pdf_thumbnail_smoke", job)

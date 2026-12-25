@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the malformed JPEG XL preview in release packages under private Xvfb."""
+"""Exercise the malformed JPEG XL preview in release binaries and packages under private Xvfb."""
 import argparse
 from contextlib import suppress
 import hashlib
@@ -433,6 +433,48 @@ def host_details():
             "kernel": host.release, "arch": host.machine}
 
 
+def rehearse_binary(executable, output, timeout, visible):
+    report = {"schema": 1, "status": "pending", "host": None, "binary": None,
+              "timeout_seconds": timeout, "required_visible_seconds": visible,
+              "launch": {"entrypoint": "release binary", "status": "not_run"}}
+    launch = report["launch"]
+    stderr = bytearray()
+    work = env = None
+    try:
+        executable = Path(os.path.abspath(executable))
+        measured = fingerprint(executable)
+        require(os.access(executable, os.X_OK), "release binary is not executable")
+        report.update(host=host_details(), binary=measured)
+        check_cancelled()
+        with tempfile.TemporaryDirectory(prefix="iris-desktop-") as scratch:
+            work = Path(scratch)
+            env = launch_env(work)
+            launch["display"] = display_details(env)
+            check_cancelled()
+            launch.update(sustain_window(executable, work, env, timeout, visible, stderr))
+        require(fingerprint(executable) == measured, "release binary changed during startup")
+        check_cancelled()
+        launch["status"] = "passed"
+        report["status"] = "passed"
+    except (SmokeError, OSError, subprocess.SubprocessError) as error:
+        launch.update(status="failed", detail=str(error) if isinstance(error, SmokeError)
+                      else f"desktop smoke failed ({type(error).__name__})")
+        if isinstance(error, StartupTimeout):
+            launch["x11_timeout"] = error.windows
+        if stderr and work is not None and env is not None:
+            launch.update(stderr_diagnostic(stderr, work, env["XAUTHORITY"]))
+        report["status"] = "failed"
+    output = Path(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(report, separators=(",", ":")) + "\n", encoding="utf-8")
+    detail = " (decoder panic observed and contained)" if launch.get("decoder_panic_observed") else ""
+    if "detail" in launch:
+        detail = f" ({launch['detail']})"
+    digest = report["binary"]["sha256"] if report["binary"] else "unavailable"
+    print(f"release binary {digest}: {launch['status']}{detail}", flush=True)
+    return launch["status"] == "passed"
+
+
 def rehearse(phase, archive, deb, output, timeout, visible):
     if phase == "appdir":
         report = {"schema": 1, "status": "pending", "host": None, "artifacts": None,
@@ -496,18 +538,21 @@ def check_cancelled():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=ENTRYPOINTS)
-    for name in ("archive", "deb", "report"):
-        parser.add_argument(name, type=Path)
+    parser.add_argument("phase", choices=(*ENTRYPOINTS, "binary"))
+    parser.add_argument("paths", nargs="+", type=Path)
     parser.add_argument("--timeout-seconds", type=int, default=45)
     parser.add_argument("--visible-seconds", type=int, default=2)
     args = parser.parse_args()
+    expected_paths = 2 if args.phase == "binary" else 3
+    if len(args.paths) != expected_paths:
+        parser.error(f"{args.phase} phase requires {expected_paths} path arguments")
     if not 0 < args.visible_seconds < args.timeout_seconds <= 120:
         parser.error("require 0 < visible seconds < timeout seconds <= 120")
     for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, interrupted)
-    return 0 if rehearse(args.phase, args.archive, args.deb, args.report,
-                          args.timeout_seconds, args.visible_seconds) else 1
+    if args.phase == "binary":
+        return 0 if rehearse_binary(*args.paths, args.timeout_seconds, args.visible_seconds) else 1
+    return 0 if rehearse(args.phase, *args.paths, args.timeout_seconds, args.visible_seconds) else 1
 
 
 if __name__ == "__main__":

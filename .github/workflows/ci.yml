@@ -347,6 +347,10 @@ jobs:
           export CARGO_PROFILE_RELEASE_OPT_LEVEL="$(python3 scripts/product_build_profile.py --platform linux)"
           cargo run --release -p iris-ui-shell --example virtual_scroll_perf --no-default-features --features minimal --locked
 
+      - name: Release-profile malformed JPEG XL desktop smoke
+        timeout-minutes: 3
+        run: xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp" python3 scripts/linux-desktop-smoke.py binary target/release/Iris audit/linux-release-jxl-desktop.json
+
       - name: Package Linux AppDir and Debian installer
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
