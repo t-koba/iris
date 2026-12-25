@@ -293,6 +293,19 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "pinned bytes"):
             notices.load_font_notices()
 
+    def test_cargo_about_json_uses_output_file(self):
+        output = self.root / "about.json"
+
+        def run(argv, **kwargs):
+            self.assertEqual(argv[-2:], ["--output-file", str(output)])
+            self.assertTrue(kwargs["capture_output"])
+            output.write_text('{"crates": []}', encoding="utf-8")
+            return notices.subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
+
+        with patch.object(notices.subprocess, "run", side_effect=run):
+            self.assertEqual(notices.run_json(["cargo", "about", "generate"], output),
+                             {"crates": []})
+
     def test_cargo_authors_are_not_used_as_copyright_evidence(self):
         self.package["authors"] = ["Alpha Author"]
         document, manifest = notices.render(self.data, TARGET, self.tree_output)

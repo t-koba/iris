@@ -279,22 +279,31 @@ def cargo_about_config(target: str, tree_output: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def run_json(argv: list[str], *, timeout: int = 300) -> dict:
+def run_json(argv: list[str], output: Path, *, timeout: int = 300) -> dict:
     env = os.environ.copy()
     env["CARGO_TERM_COLOR"] = "never"
     try:
-        result = subprocess.run(argv, cwd=ROOT, env=env, capture_output=True,
-                                timeout=timeout, check=False)
+        result = subprocess.run([*argv, "--output-file", str(output)], cwd=ROOT, env=env,
+                                capture_output=True, timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise ValueError(f"could not run {argv[0]}: {error}") from error
-    require(len(result.stdout) <= MAX_CARGO_ABOUT_BYTES,
-            "Cargo notice output exceeds the bounded size")
+    require(len(result.stdout) <= MAX_CARGO_ABOUT_BYTES
+            and len(result.stderr) <= MAX_CARGO_ABOUT_BYTES,
+            "Cargo notice command output exceeds the bounded size")
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).decode("utf-8", "replace")[:4096].strip()
         raise ValueError("Cargo license resolution failed; unresolved crates must be resolved, not skipped"
                          + (": " + detail if detail else ""))
+    require(output.is_file() and not output.is_symlink(), "Cargo notice output file is missing")
     try:
-        return json.loads(result.stdout)
+        with output.open("rb") as stream:
+            raw = stream.read(MAX_CARGO_ABOUT_BYTES + 1)
+    except OSError as error:
+        raise ValueError(f"could not read Cargo notice output: {error}") from error
+    require(len(raw) <= MAX_CARGO_ABOUT_BYTES,
+            "Cargo notice output exceeds the bounded size")
+    try:
+        return json.loads(raw)
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ValueError("Cargo notice command returned invalid JSON") from error
 
@@ -307,7 +316,7 @@ def cargo_about_data(target: str, tree_output: str) -> dict:
         return run_json([
             "cargo", "about", "generate", "--manifest-path", str(MANIFEST),
             "--config", str(config), "--locked", "--fail", "--format", "json",
-        ])
+        ], Path(directory) / "about.json")
 
 
 def package_root(package: dict) -> Path:
