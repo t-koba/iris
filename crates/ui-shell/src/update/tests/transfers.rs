@@ -55,6 +55,7 @@ fn item_done() -> Result<crate::messages::PendingItemResult, TransferFailure> {
         undoable: true,
         exact_move: None,
         copy_undo_guard: None,
+        drive_overwrite_undo_recorded: false,
     })
 }
 
@@ -92,6 +93,7 @@ async fn complete_remote_copy(
                 undoable,
                 exact_move: None,
                 copy_undo_guard: guard,
+                drive_overwrite_undo_recorded: false,
             }),
         ),
     );
@@ -149,6 +151,7 @@ async fn copy_redo_records_the_new_revision_guard() {
                 undoable: true,
                 exact_move: None,
                 copy_undo_guard: Some(next_guard.clone()),
+                drive_overwrite_undo_recorded: false,
             }),
         ),
     );
@@ -167,6 +170,56 @@ async fn unguarded_remote_copy_is_not_journaled_and_completion_explains_why() {
     assert_eq!(
         state.notifications.last().unwrap().message,
         tr("file-operation-completed-copy-undo-unavailable-body")
+    );
+}
+
+#[tokio::test]
+async fn drive_overwrite_receipt_does_not_report_copy_undo_unavailable() {
+    let mut state = AppState::default();
+    let job_id = running_transfer(&mut state, 1, 1);
+    let destination = "/__iris_remote__/drive:test/file.txt";
+    let pending = state.pending_operation.as_mut().expect("pending operation");
+    pending.undo_action = Some(PendingUndoAction::RecordTransfer);
+    pending.items[0].destination_path = destination.into();
+    let _ = process_pending_operation(&mut state);
+
+    // Exercise the UI completion contract with a same-destination Drive receipt;
+    // the runtime owns the receipt's snapshot details.
+    let receipt = UndoItem::installed(PathBuf::from("/src/0"), PathBuf::from(destination), None);
+    let task = update(
+        &mut state,
+        Message::DriveTransferReceiptsCompleted(
+            vec![receipt],
+            Box::new(Message::PendingItemCompleted(
+                job_id,
+                0,
+                0,
+                Ok(crate::messages::PendingItemResult {
+                    bytes_completed: 5,
+                    files_completed: 1,
+                    applied: true,
+                    installed_path: Some(destination.into()),
+                    undoable: false,
+                    exact_move: None,
+                    copy_undo_guard: None,
+                    drive_overwrite_undo_recorded: true,
+                }),
+            )),
+        ),
+    );
+    drain_completion_tasks(task, &mut state).await;
+
+    assert_eq!(
+        state.notifications.last().unwrap().message,
+        tr("file-operation-completed-body")
+    );
+    assert_eq!(
+        state
+            .undo_journal
+            .peek_undo()
+            .expect("Drive overwrite Undo")
+            .kind,
+        UndoOpKind::DriveOverwrite
     );
 }
 
@@ -647,6 +700,7 @@ async fn exact_drive_completions_journal_verified_paths_and_parents() {
                     undoable: true,
                     exact_move: Some(receipt.clone()),
                     copy_undo_guard: None,
+                    drive_overwrite_undo_recorded: false,
                 }),
             )
         } else {
@@ -879,6 +933,7 @@ async fn local_rsync_copy_overwrite_batch_is_not_journaled() {
                 undoable: false,
                 exact_move: None,
                 copy_undo_guard: None,
+                drive_overwrite_undo_recorded: false,
             }),
         ),
     );

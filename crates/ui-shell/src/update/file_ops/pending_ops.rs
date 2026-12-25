@@ -283,6 +283,7 @@ pub fn process_pending_operation(state: &mut AppState) -> Task<Message> {
                         undoable: false,
                         exact_move: None,
                         copy_undo_guard: None,
+                        drive_overwrite_undo_recorded: false,
                     }),
                     // Sentinel meaning "fall back to the normal path".
                     _ => Ok(PendingItemResult {
@@ -293,6 +294,7 @@ pub fn process_pending_operation(state: &mut AppState) -> Task<Message> {
                         undoable: false,
                         exact_move: None,
                         copy_undo_guard: None,
+                        drive_overwrite_undo_recorded: false,
                     }),
                 }
             },
@@ -397,8 +399,9 @@ fn finish_pending_operation(state: &mut AppState) -> Task<Message> {
     };
     let copy_undo_unavailable = !pending.is_move
         && (pending.copy_undo_unavailable
-            || pending.applied_items().any(|(_, item)| {
-                !item.undoable
+            || pending.applied_items().any(|(index, item)| {
+                !pending.drive_overwrite_receipts.contains(&index)
+                    && !item.undoable
                     && item
                         .installed_path
                         .as_deref()
@@ -655,6 +658,19 @@ fn dispatch_pending_item(
     Task::perform(
         async move {
             let (result, overwrites) = transfer.await;
+            let drive_overwrite_undo_recorded =
+                match &result {
+                    Ok(outcome) if outcome.applied => outcome
+                        .installed_path
+                        .as_deref()
+                        .is_some_and(|installed_path| {
+                            overwrites.iter().any(|item| {
+                                item.drive_overwrite.is_some()
+                                    && item.destination_path == Path::new(installed_path)
+                            })
+                        }),
+                    _ => false,
+                };
             let result = result.map(|outcome| PendingItemResult {
                 bytes_completed: outcome.bytes_completed,
                 files_completed: 1,
@@ -663,6 +679,7 @@ fn dispatch_pending_item(
                 undoable: outcome.undoable,
                 exact_move: outcome.exact_move,
                 copy_undo_guard: outcome.copy_undo_guard,
+                drive_overwrite_undo_recorded,
             });
             (result, overwrites)
         },

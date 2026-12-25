@@ -55,6 +55,7 @@ fn replay_transfer_with_second_item(
                 undoable: true,
                 exact_move: None,
                 copy_undo_guard: None,
+                drive_overwrite_undo_recorded: false,
             }),
         ),
     );
@@ -72,6 +73,7 @@ fn replay_transfer_with_second_item(
                 undoable: second_undoable,
                 exact_move: None,
                 copy_undo_guard: None,
+                drive_overwrite_undo_recorded: false,
             }),
         ),
     );
@@ -105,6 +107,7 @@ fn replay_transfer_with_installed_path(
                 undoable: true,
                 exact_move: None,
                 copy_undo_guard: None,
+                drive_overwrite_undo_recorded: false,
             }),
         ),
     );
@@ -886,6 +889,7 @@ fn aborting_partly_applied_undo_replay_journals_only_confirmed_install() {
                 undoable: true,
                 exact_move: None,
                 copy_undo_guard: None,
+                drive_overwrite_undo_recorded: false,
             }),
         ),
     );
@@ -928,6 +932,7 @@ fn aborting_partly_applied_redo_replay_journals_only_confirmed_install() {
                 undoable: true,
                 exact_move: None,
                 copy_undo_guard: None,
+                drive_overwrite_undo_recorded: false,
             }),
         ),
     );

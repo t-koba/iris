@@ -240,6 +240,8 @@ pub struct PendingFileOperation {
     pub(crate) copy_undo_guards: HashMap<usize, iris_core_domain::types::operation::CopyUndoGuard>,
     /// A copy completed without enough evidence to reverse it safely.
     pub(crate) copy_undo_unavailable: bool,
+    /// Applied items whose copy overwrite has a separate Drive restore receipt.
+    pub(crate) drive_overwrite_receipts: BTreeSet<usize>,
     /// Exact Drive IDs shown in a conflict, kept across in-session retries.
     pub(crate) drive_targets: HashMap<usize, ObjectRef>,
     /// Verified copies with an unfinished Drive Trash, never persisted by pathname.
@@ -275,6 +277,7 @@ impl PendingFileOperation {
             exact_moves: HashMap::new(),
             copy_undo_guards: HashMap::new(),
             copy_undo_unavailable: false,
+            drive_overwrite_receipts: BTreeSet::new(),
             drive_targets: HashMap::new(),
             drive_move_retries: HashMap::new(),
         }

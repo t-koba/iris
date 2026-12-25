@@ -657,6 +657,7 @@ fn handle_pending_item_completed(state: &mut AppState, message: Message) -> Task
             if !is_current_job {
                 return Task::none();
             }
+            let drive_overwrite_undo_recorded = item_result.drive_overwrite_undo_recorded;
             let remote_copy_without_guard = item_result.applied
                 && item_result.copy_undo_guard.is_none()
                 && state
@@ -671,8 +672,14 @@ fn handle_pending_item_completed(state: &mut AppState, message: Message) -> Task
                             ))
                     });
             if let Some(pending) = &mut state.pending_operation {
-                pending.copy_undo_unavailable |= remote_copy_without_guard
-                    || (item_result.applied && !item_result.undoable && !pending.is_move);
+                if drive_overwrite_undo_recorded {
+                    pending.drive_overwrite_receipts.insert(index);
+                } else {
+                    pending.drive_overwrite_receipts.remove(&index);
+                }
+                pending.copy_undo_unavailable |= !drive_overwrite_undo_recorded
+                    && (remote_copy_without_guard
+                        || (item_result.applied && !item_result.undoable && !pending.is_move));
                 pending.failure_titles.remove(&index);
                 pending.drive_move_retries.remove(&index);
                 if !item_result.applied {
