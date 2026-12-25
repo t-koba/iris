@@ -29,6 +29,12 @@ pub enum CreatedFolder {
     Drive(ObjectRef),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DeleteModes {
+    pub can_trash: bool,
+    pub can_permanently_delete: bool,
+}
+
 impl ResolvedBackend {
     pub(super) fn transfer_destination_path(
         &self,
@@ -412,6 +418,29 @@ impl AppRuntime {
         Ok(())
     }
 
+    pub(crate) fn delete_modes(&self, targets: &[ObjectRef]) -> Result<DeleteModes, String> {
+        let mut modes = DeleteModes::default();
+        let mut checked_backends = HashSet::new();
+        for target in targets {
+            target
+                .ensure_operable()
+                .map_err(|error| error.to_string())?;
+            let resolved = self.resolve_backend(Path::new(&target.display_path));
+            self.source_object_ref(target, &resolved)?;
+            if checked_backends.insert(resolved.backend_id.clone()) {
+                let capabilities = resolved.adapter.capabilities();
+                if checked_backends.len() == 1 {
+                    modes.can_trash = capabilities.can_trash;
+                    modes.can_permanently_delete = capabilities.can_permanently_delete;
+                } else {
+                    modes.can_trash &= capabilities.can_trash;
+                    modes.can_permanently_delete &= capabilities.can_permanently_delete;
+                }
+            }
+        }
+        Ok(modes)
+    }
+
     pub(crate) async fn delete_objects(
         &self,
         targets: &[ObjectRef],
@@ -548,9 +577,16 @@ impl AppRuntime {
         let path = Path::new(&object.display_path);
         let resolved = self.resolve_backend(path);
         let object_ref = self.source_object_ref(object, &resolved)?;
-        // Drive trashes a folder as one exact object; do not recurse into its children.
-        let drive_trash = is_google_drive_backend_id(&resolved.backend_id);
-        if !drive_trash
+        let capabilities = resolved.adapter.capabilities();
+        let use_backend_trash =
+            capabilities.can_trash && (use_trash || !capabilities.can_permanently_delete);
+        let mode = if use_backend_trash {
+            DeleteMode::Trash
+        } else {
+            DeleteMode::Permanent
+        };
+        // Trash the exact folder as one backend operation so its contents remain recoverable.
+        if !use_backend_trash
             && self.is_directory_object(object).await?
             && resolved.kind != VolumeKind::Local
         {
@@ -580,14 +616,7 @@ impl AppRuntime {
         }
         resolved
             .adapter
-            .delete(
-                &object_ref,
-                if use_trash || drive_trash {
-                    DeleteMode::Trash
-                } else {
-                    DeleteMode::Permanent
-                },
-            )
+            .delete(&object_ref, mode)
             .await
             .map_err(|error| guidance.format_backend(error))?;
         if self.is_virtual_display_path(&object.display_path) {

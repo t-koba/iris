@@ -8,7 +8,7 @@ use iced::{Element, Length};
 pub fn view_delete_dialog(
     target_names: &[String],
     use_trash: bool,
-    can_use_trash: bool,
+    can_choose_mode: bool,
 ) -> Element<'_, Message> {
     let mut content = column![].spacing(12).padding(theme::DIALOG_PADDING);
 
@@ -60,7 +60,7 @@ pub fn view_delete_dialog(
         content = content.push(text(tr("delete-permanent-warning")).size(11));
     }
 
-    if can_use_trash {
+    if can_choose_mode {
         content = content.push(
             checkbox(use_trash)
                 .label(tr("delete-trash-checkbox"))
@@ -68,7 +68,7 @@ pub fn view_delete_dialog(
                 .text_size(11),
         );
     } else if use_trash {
-        content = content.push(text(tr("delete-drive-trash-automatic")).size(11));
+        content = content.push(text(tr("delete-trash-automatic")).size(11));
     } else {
         content = content.push(text(tr("delete-trash-unavailable")).size(11));
     }

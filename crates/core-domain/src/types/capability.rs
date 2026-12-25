@@ -13,7 +13,8 @@ pub struct CapabilitySet {
     /// Whether the adapter implements `DeleteMode::Permanent`.
     /// This does not guarantee that any particular resource permits deletion.
     pub can_permanently_delete: bool,
-    /// Whether `DeleteMode::Trash` is available. Otherwise deletes are permanent and the UI warns.
+    /// Whether `DeleteMode::Trash` is available. The UI defaults to it when supported and offers
+    /// a permanent-delete choice only when both modes are available.
     pub can_trash: bool,
     /// Whether move cleanup can trash the exact file revision given a strong ETag.
     pub can_conditional_trash: bool,

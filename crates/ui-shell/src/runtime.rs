@@ -27,6 +27,7 @@ pub use backend_lifecycle::sharepoint::{
 };
 pub(crate) use fileops_dispatch::local_list_entry;
 pub use fileops_dispatch::CreatedFolder;
+pub(crate) use fileops_dispatch::DeleteModes;
 #[cfg(windows)]
 pub(crate) use retained_move::prepare_retained_proposal;
 pub use thumbnail_bridge::ThumbnailGenerationError;

@@ -8,7 +8,7 @@ use super::update;
 use crate::i18n::{capture_locale, tr, tr_with, tr_with_locale, LocaleSnapshot};
 use crate::messages::Message;
 use crate::runtime::{
-    app_runtime, is_google_drive_backend_id, BackendErrorGuidance, CreatedFolder, TransferFailure,
+    app_runtime, BackendErrorGuidance, CreatedFolder, DeleteModes, TransferFailure,
     TransferWriteOutcome, STALE_TRANSFER_DISPATCH,
 };
 use crate::state::{
@@ -107,15 +107,24 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             let refs = state.pane(pi).selected_object_refs();
             let names = state.pane(pi).selected_names();
             if !refs.is_empty() {
-                let can_use_trash = refs.iter().all(|r| r.key.backend_id.0.starts_with("local"));
-                let drive_trash = refs
-                    .iter()
-                    .all(|r| is_google_drive_backend_id(&r.key.backend_id));
+                let modes = match app_runtime().delete_modes(&refs) {
+                    Ok(modes) => modes,
+                    Err(error) => {
+                        state.add_notification(
+                            NotificationSeverity::Error,
+                            tr("notification-delete-failed-title"),
+                            error,
+                            vec![NotificationAction::Dismiss],
+                        );
+                        return Task::none();
+                    }
+                };
+                let (use_trash, can_choose_mode) = delete_dialog_modes(modes);
                 state.active_dialog = Some(DialogState::DeleteConfirmation {
                     targets: refs,
                     target_names: names,
-                    use_trash: can_use_trash || drive_trash,
-                    can_use_trash,
+                    use_trash,
+                    can_choose_mode,
                 });
             }
         }
@@ -341,11 +350,11 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
         Message::SetDeleteUseTrash(use_trash) => {
             if let Some(DialogState::DeleteConfirmation {
                 use_trash: current,
-                can_use_trash,
+                can_choose_mode,
                 ..
             }) = &mut state.active_dialog
             {
-                if *can_use_trash {
+                if *can_choose_mode {
                     *current = use_trash;
                 }
             }
@@ -374,24 +383,83 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
     Task::none()
 }
 
+fn delete_dialog_modes(modes: DeleteModes) -> (bool, bool) {
+    (
+        modes.can_trash,
+        modes.can_trash && modes.can_permanently_delete,
+    )
+}
+
+fn can_record_local_trash_undo(targets: &[ObjectRef]) -> bool {
+    !targets.is_empty()
+        && targets.iter().all(|target| {
+            let id = target.key.backend_id.0.as_str();
+            id == "local" || id.starts_with("local:")
+        })
+}
+
+#[cfg(test)]
+mod delete_policy_tests {
+    use super::*;
+    use iris_core_domain::types::object::{BackendId, ObjectKey, StableId};
+
+    fn target(backend_id: &str) -> ObjectRef {
+        ObjectRef {
+            key: ObjectKey {
+                backend_id: BackendId(backend_id.into()),
+                stable_id: StableId("item".into()),
+            },
+            parent_stable_id: Some(StableId("parent".into())),
+            display_path: "/item".into(),
+            context: None,
+            local_path_is_lossy: false,
+        }
+    }
+
+    #[test]
+    fn delete_dialog_uses_trash_capability_and_local_undo_stays_local() {
+        assert_eq!(
+            delete_dialog_modes(DeleteModes {
+                can_trash: true,
+                can_permanently_delete: true,
+            }),
+            (true, true),
+        );
+        assert_eq!(
+            delete_dialog_modes(DeleteModes {
+                can_trash: true,
+                can_permanently_delete: false,
+            }),
+            (true, false),
+        );
+        assert_eq!(
+            delete_dialog_modes(DeleteModes {
+                can_trash: false,
+                can_permanently_delete: true,
+            }),
+            (false, false),
+        );
+        assert!(can_record_local_trash_undo(&[target("local")]));
+        assert!(can_record_local_trash_undo(&[target("local:C:")]));
+        assert!(!can_record_local_trash_undo(&[target("onedrive:account")]));
+    }
+}
+
 fn handle_perform_delete(state: &mut AppState, message: Message) -> Task<Message> {
     let Message::PerformDelete = message else {
         return Task::none();
     };
     let delete_info = if let Some(DialogState::DeleteConfirmation {
-        targets,
-        use_trash,
-        can_use_trash,
-        ..
+        targets, use_trash, ..
     }) = &state.active_dialog
     {
-        Some((targets.clone(), *use_trash, *can_use_trash))
+        Some((targets.clone(), *use_trash))
     } else {
         None
     };
 
     state.active_dialog = None;
-    if let Some((targets, use_trash, can_use_trash)) = delete_info {
+    if let Some((targets, use_trash)) = delete_info {
         let failure_title = tr("notification-delete-failed-title");
         state.active_pane_mut().clear_selection();
         // Trash bypasses the adapter and flattens refs into paths for undo.
@@ -405,7 +473,7 @@ fn handle_perform_delete(state: &mut AppState, message: Message) -> Task<Message
                 result: Err(error.to_string()),
             });
         }
-        if use_trash && can_use_trash {
+        if use_trash && can_record_local_trash_undo(&targets) {
             let paths = targets
                 .iter()
                 .map(|target| PathBuf::from(&target.display_path))

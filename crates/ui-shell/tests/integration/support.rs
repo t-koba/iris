@@ -431,7 +431,7 @@ pub fn state_with_delete_dialog() -> AppState {
         targets: vec![object_ref("local-main", "/Users/test/Pictures/photo.jpg")],
         target_names: vec!["photo.jpg".into()],
         use_trash: true,
-        can_use_trash: true,
+        can_choose_mode: true,
     });
     state
 }

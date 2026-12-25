@@ -27,7 +27,7 @@ pub enum DialogState {
         targets: Vec<ObjectRef>,
         target_names: Vec<String>,
         use_trash: bool,
-        can_use_trash: bool,
+        can_choose_mode: bool,
     },
     CreateFolder {
         input_value: String,

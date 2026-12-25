@@ -102,9 +102,9 @@ fn view_with_dialog<'a>(
         DialogState::DeleteConfirmation {
             target_names,
             use_trash,
-            can_use_trash,
+            can_choose_mode,
             ..
-        } => dialogs::view_delete_dialog(target_names, *use_trash, *can_use_trash),
+        } => dialogs::view_delete_dialog(target_names, *use_trash, *can_choose_mode),
         DialogState::CreateFolder { input_value } => {
             dialogs::view_create_folder_dialog(input_value, &state.active_pane().current_path)
         }

@@ -310,3 +310,220 @@ fn drive_separator_names_are_preserved_for_dnd_and_recursive_transfer() {
         "unexpected error: {error}"
     );
 }
+
+mod delete_folder_trash_contract {
+    use super::*;
+    use async_trait::async_trait;
+    use iris_core_domain::backend_adapter::BackendAdapter;
+    use iris_core_domain::types::capability::CapabilitySet;
+    use iris_core_domain::types::error::BackendError;
+    use iris_core_domain::types::list::{EntryNameOnly, ListCursor, ListPage, ListedEntry};
+    use iris_core_domain::types::metadata::{MetadataLevel, MetadataResult};
+    use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef, StableId};
+    use iris_core_domain::types::operation::{OperationKind, OperationTicket, TicketId};
+    use iris_core_domain::types::options::{
+        ConflictResolution, CopyOptions, DeleteMode, MoveOptions,
+    };
+    use iris_core_domain::types::progress::ByteRange;
+    use iris_core_domain::types::read_handle::ReadHandle;
+    use iris_core_domain::types::session::BackendSession;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct TrashFolderProbe {
+        list_calls: AtomicUsize,
+        delete_calls: Mutex<Vec<(String, &'static str)>>,
+    }
+
+    fn unsupported<T>() -> Result<T, BackendError> {
+        Err(BackendError::Unsupported {
+            operation: "test probe",
+        })
+    }
+
+    #[async_trait]
+    impl BackendAdapter for TrashFolderProbe {
+        async fn connect(&self) -> Result<BackendSession, BackendError> {
+            unsupported()
+        }
+
+        async fn list_names(
+            &self,
+            dir: &ObjectRef,
+            _: Option<ListCursor>,
+        ) -> Result<ListPage, BackendError> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ListPage {
+                entries: vec![ListedEntry::NameOnly(EntryNameOnly {
+                    object_ref: ObjectRef {
+                        key: ObjectKey {
+                            backend_id: dir.key.backend_id.clone(),
+                            stable_id: StableId("child".into()),
+                        },
+                        parent_stable_id: Some(dir.key.stable_id.clone()),
+                        display_path: format!("{}/child", dir.display_path),
+                        context: None,
+                        local_path_is_lossy: false,
+                    },
+                    name: "child".into(),
+                    is_dir: false,
+                    is_symlink: false,
+                    is_type_known: true,
+                    is_inaccessible: false,
+                })],
+                next_cursor: None,
+            })
+        }
+
+        async fn stat(&self, object: &ObjectRef) -> Result<MetadataResult, BackendError> {
+            Ok(MetadataResult {
+                level: MetadataLevel::L1,
+                is_dir: object.key.stable_id.0 == "folder",
+                is_type_known: true,
+                size: None,
+                mtime: None,
+                ctime: None,
+                content_type: None,
+                etag: None,
+            })
+        }
+
+        async fn read(
+            &self,
+            _: &ObjectRef,
+            _: Option<ByteRange>,
+        ) -> Result<ReadHandle, BackendError> {
+            unsupported()
+        }
+
+        async fn write_object(
+            &self,
+            _: &ObjectRef,
+            _: Vec<u8>,
+            _: ConflictResolution,
+        ) -> Result<OperationTicket, BackendError> {
+            unsupported()
+        }
+
+        async fn mkdir(&self, _: &ObjectRef, _: &str) -> Result<ObjectRef, BackendError> {
+            unsupported()
+        }
+
+        async fn copy(
+            &self,
+            _: &ObjectRef,
+            _: &ObjectRef,
+            _: CopyOptions,
+        ) -> Result<OperationTicket, BackendError> {
+            unsupported()
+        }
+
+        async fn move_object(
+            &self,
+            _: &ObjectRef,
+            _: &ObjectRef,
+            _: MoveOptions,
+        ) -> Result<OperationTicket, BackendError> {
+            unsupported()
+        }
+
+        async fn delete(
+            &self,
+            object: &ObjectRef,
+            mode: DeleteMode,
+        ) -> Result<OperationTicket, BackendError> {
+            let mode = match mode {
+                DeleteMode::Trash => "trash",
+                DeleteMode::Permanent => "permanent",
+            };
+            self.delete_calls
+                .lock()
+                .unwrap()
+                .push((object.key.stable_id.0.clone(), mode));
+            Ok(OperationTicket {
+                id: TicketId(1),
+                kind: OperationKind::Delete,
+            })
+        }
+
+        async fn get_metadata(
+            &self,
+            object: &ObjectRef,
+            level: MetadataLevel,
+        ) -> Result<MetadataResult, BackendError> {
+            self.stat(object).await.map(|mut metadata| {
+                metadata.level = level;
+                metadata
+            })
+        }
+
+        async fn get_stable_id(&self, object: &ObjectRef) -> Result<StableId, BackendError> {
+            Ok(object.key.stable_id.clone())
+        }
+
+        fn capabilities(&self) -> CapabilitySet {
+            CapabilitySet {
+                can_trash: true,
+                can_permanently_delete: true,
+                ..CapabilitySet::default()
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn trashes_remote_folder_as_one_recoverable_backend_operation() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
+        let backend_id = BackendId("onedrive:test-account".into());
+        let root_path = virtual_root_path(&backend_id);
+        let adapter = Arc::new(TrashFolderProbe::default());
+        runtime
+            .registry
+            .lock()
+            .unwrap()
+            .register(backend_id.clone(), adapter.clone());
+        runtime
+            .registered_backends
+            .lock()
+            .unwrap()
+            .push(RegisteredBackend {
+                oauth_client: None,
+                oauth_token_revoker: None,
+                backend_id: backend_id.clone(),
+                root_path: root_path.clone(),
+                kind: VolumeKind::OtherNetwork,
+                display_name: "OneDrive delete probe".into(),
+                root_stable_id: StableId("root".into()),
+            });
+        let folder = ObjectRef {
+            key: ObjectKey {
+                backend_id,
+                stable_id: StableId("folder".into()),
+            },
+            parent_stable_id: Some(StableId("root".into())),
+            display_path: root_path.join("folder").to_string_lossy().into_owned(),
+            context: None,
+            local_path_is_lossy: false,
+        };
+
+        assert_eq!(
+            runtime.delete_modes(std::slice::from_ref(&folder)).unwrap(),
+            DeleteModes {
+                can_trash: true,
+                can_permanently_delete: true,
+            }
+        );
+        let guidance = runtime.backend_error_guidance();
+        runtime
+            .delete_objects(std::slice::from_ref(&folder), true, &guidance)
+            .await
+            .unwrap();
+
+        assert_eq!(adapter.list_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            *adapter.delete_calls.lock().unwrap(),
+            vec![("folder".into(), "trash")]
+        );
+    }
+}
