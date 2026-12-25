@@ -299,7 +299,7 @@ jobs:
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft*
           sudo apt-get update
-          sudo apt-get install -y pkg-config clang ffmpeg netcat-openbsd openssh-client ripgrep zsh dpkg-dev build-essential nasm patchelf curl gnupg debootstrap debian-archive-keyring gpgv ca-certificates zlib1g-dev libbz2-dev liblzma-dev xvfb xauth xdotool x11-utils \
+          sudo apt-get install -y pkg-config clang ffmpeg netcat-openbsd openssh-client ripgrep zsh dpkg-dev build-essential nasm patchelf curl gnupg debootstrap debian-archive-keyring gpgv ca-certificates zlib1g-dev libbz2-dev liblzma-dev xvfb xauth xdotool x11-utils libgl1-mesa-dri mesa-vulkan-drivers libxkbcommon-x11-0 \
             libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev \
             libavdevice-dev libswscale-dev libswresample-dev
 
@@ -350,6 +350,14 @@ jobs:
       - name: Release-profile malformed JPEG XL desktop smoke
         timeout-minutes: 3
         run: xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp" python3 scripts/linux-desktop-smoke.py binary target/release/Iris audit/linux-release-jxl-desktop.json
+
+      - name: Retain release desktop smoke report
+        if: always() && hashFiles('audit/linux-release-jxl-desktop.json') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-release-jxl-desktop
+          path: audit/linux-release-jxl-desktop.json
+          overwrite: true
 
       - name: Package Linux AppDir and Debian installer
         env:

@@ -19,6 +19,9 @@ SPEC = importlib.util.spec_from_file_location("linux_desktop_smoke", SCRIPTS / "
 smoke = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(smoke)
 
+DESKTOP_PACKAGES = ("xvfb", "xauth", "xdotool", "x11-utils", "libxkbcommon-x11-0",
+                    "libgl1-mesa-dri", "mesa-vulkan-drivers")
+
 FIXTURE = b"""#!/bin/sh
 set -eu
 test -f "$1/malformed.jxl"
@@ -421,7 +424,7 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertIn("run: python3 scripts/test-linux-desktop-smoke.py", release)
         job = release.split("  package-linux:\n", 1)[1].split("\n  windows-product-assets:", 1)[0]
         deps = job.split("- name: Install system dependencies\n", 1)[1].split("- name:", 1)[0]
-        for package in ("xvfb", "xauth", "xdotool", "x11-utils"):
+        for package in DESKTOP_PACKAGES:
             self.assertIn(package, deps)
         before, after = job.split("- name: Verify Debian installer\n", 1)
         gate = after.split("- name:", 1)[0]
@@ -442,7 +445,7 @@ class WorkflowContractTest(unittest.TestCase):
         ci = (SCRIPTS.parent / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         job = ci.split("  linux-release:\n", 1)[1].split("\n  windows-", 1)[0]
         deps = job.split("- name: Install system dependencies (Ubuntu)\n", 1)[1].split("- name:", 1)[0]
-        for package in ("xvfb", "xauth", "xdotool", "x11-utils"):
+        for package in DESKTOP_PACKAGES:
             self.assertIn(package, deps)
         self.assertIn("python3 scripts/linux-desktop-smoke.py binary target/release/Iris", job)
         smoke_step = job.split("- name: Release-profile malformed JPEG XL desktop smoke\n", 1)[1].split("- name:", 1)[0]
