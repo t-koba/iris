@@ -17,7 +17,10 @@ const LAST_WRITE_TIME: usize = 24;
 const END_OF_FILE: usize = 40;
 const FILE_ATTRIBUTES: usize = 56;
 const FILE_NAME_LENGTH: usize = 60;
+const REPARSE_POINT_TAG: usize = 68;
 const FILE_NAME: usize = 88;
+// IO_REPARSE_TAG_NAME_SURROGATE marks path redirection tags (symlinks and junctions).
+const REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
 #[cfg(windows)]
 const BUFFER_BYTES: usize = 64 * 1024;
 const WINDOWS_EPOCH_TICKS: i128 = 116_444_736_000_000_000;
@@ -29,6 +32,11 @@ struct ParsedEntry<'a> {
     last_write_time: i64,
     end_of_file: i64,
     attributes: u32,
+    reparse_point_tag: u32,
+}
+
+fn is_symlink_reparse_point(is_reparse_point: bool, reparse_tag: u32) -> bool {
+    is_reparse_point && reparse_tag & REPARSE_TAG_NAME_SURROGATE != 0
 }
 
 fn invalid_data() -> io::Error {
@@ -78,6 +86,7 @@ fn parse_buffer(buffer: &[u8]) -> io::Result<Vec<ParsedEntry<'_>>> {
             last_write_time: i64_at(record, LAST_WRITE_TIME).ok_or_else(invalid_data)?,
             end_of_file: i64_at(record, END_OF_FILE).ok_or_else(invalid_data)?,
             attributes: u32_at(record, FILE_ATTRIBUTES).ok_or_else(invalid_data)?,
+            reparse_point_tag: u32_at(record, REPARSE_POINT_TAG).ok_or_else(invalid_data)?,
         });
         if next == 0 {
             break;
@@ -132,6 +141,7 @@ mod native {
         assert!(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, EndOfFile) == END_OF_FILE);
         assert!(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileAttributes) == FILE_ATTRIBUTES);
         assert!(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileNameLength) == FILE_NAME_LENGTH);
+        assert!(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, ReparsePointTag) == REPARSE_POINT_TAG);
         assert!(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileName) == FILE_NAME);
     };
 
@@ -270,7 +280,7 @@ mod native {
         use super::*;
 
         #[test]
-        fn reparse_entries_keep_type_and_defer_target_metadata() {
+        fn junction_entries_keep_type_and_defer_target_metadata() {
             let raw = raw_from_native(
                 Path::new("root"),
                 ParsedEntry {
@@ -279,6 +289,7 @@ mod native {
                     last_write_time: 132_537_600_000_000_010,
                     end_of_file: 4,
                     attributes: FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT,
+                    reparse_point_tag: 0xA000_0003, // IO_REPARSE_TAG_MOUNT_POINT
                 },
             )
             .unwrap();
@@ -290,6 +301,33 @@ mod native {
                 }
             ));
             assert!(raw.bulk_attrs.is_none());
+        }
+
+        #[test]
+        fn cloud_reparse_entries_keep_bulk_metadata() {
+            let raw = raw_from_native(
+                Path::new("root"),
+                ParsedEntry {
+                    name: &[b'c', 0, b'l', 0, b'o', 0, b'u', 0, b'd', 0],
+                    creation_time: 132_537_600_000_000_000,
+                    last_write_time: 132_537_600_000_000_010,
+                    end_of_file: 4,
+                    attributes: FILE_ATTRIBUTE_REPARSE_POINT,
+                    reparse_point_tag: 0x9000_001A, // IO_REPARSE_TAG_CLOUD
+                },
+            )
+            .unwrap();
+            assert!(matches!(
+                raw.entry_type,
+                super::super::super::RawEntryType::Known {
+                    is_dir: false,
+                    is_symlink: false,
+                }
+            ));
+            let attrs = raw
+                .bulk_attrs
+                .expect("cloud placeholders retain enumerated metadata");
+            assert_eq!(attrs.size, Some(4));
         }
     }
 
@@ -308,7 +346,8 @@ mod native {
         let name = String::from_utf16_lossy(&wide);
         let path = dir.join(&os_name);
         let is_dir = entry.attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
-        let is_symlink = entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+        let is_reparse_point = entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+        let is_symlink = is_symlink_reparse_point(is_reparse_point, entry.reparse_point_tag);
         let entry_type = if entry.attributes == 0 {
             super::super::RawEntryType::Unknown
         } else {
@@ -354,13 +393,21 @@ mod tests {
         bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
     }
 
-    fn record(name: &str, attributes: u32, size: i64, creation: i64, modified: i64) -> Vec<u8> {
+    fn record(
+        name: &str,
+        attributes: u32,
+        reparse_point_tag: u32,
+        size: i64,
+        creation: i64,
+        modified: i64,
+    ) -> Vec<u8> {
         let name: Vec<u16> = name.encode_utf16().collect();
         let mut bytes = vec![0; FILE_NAME + name.len() * 2];
         write_i64(&mut bytes, CREATION_TIME, creation);
         write_i64(&mut bytes, LAST_WRITE_TIME, modified);
         write_i64(&mut bytes, END_OF_FILE, size);
         write_u32(&mut bytes, FILE_ATTRIBUTES, attributes);
+        write_u32(&mut bytes, REPARSE_POINT_TAG, reparse_point_tag);
         write_u32(&mut bytes, FILE_NAME_LENGTH, (name.len() * 2) as u32);
         for (index, unit) in name.into_iter().enumerate() {
             let at = FILE_NAME + index * 2;
@@ -385,6 +432,7 @@ mod tests {
         let mut first = record(
             "plain.txt",
             0x80,
+            0,
             7,
             132_537_600_000_000_000,
             132_537_600_000_000_010,
@@ -392,22 +440,31 @@ mod tests {
         let first_offset = (first.len() + 7) & !7;
         first.resize(first_offset, 0);
         write_u32(&mut first, NEXT_ENTRY_OFFSET, first_offset as u32);
-        first.extend(record("隠し.txt", 0x2, 0, 0, 132_537_600_000_000_020));
+        first.extend(record(
+            "隠し.txt",
+            0x402,
+            0x9000_001A,
+            0,
+            0,
+            132_537_600_000_000_020,
+        ));
 
         let parsed = parse_buffer(&first).unwrap();
         assert_eq!(parsed.len(), 2);
         assert_eq!(name(parsed[0]), "plain.txt");
         assert_eq!(parsed[0].attributes, 0x80);
+        assert_eq!(parsed[0].reparse_point_tag, 0);
         assert_eq!(parsed[0].end_of_file, 7);
         assert_eq!(parsed[0].creation_time, 132_537_600_000_000_000);
         assert_eq!(parsed[0].last_write_time, 132_537_600_000_000_010);
         assert_eq!(name(parsed[1]), "隠し.txt");
-        assert_eq!(parsed[1].attributes, 0x2);
+        assert_eq!(parsed[1].attributes, 0x402);
+        assert_eq!(parsed[1].reparse_point_tag, 0x9000_001A);
     }
 
     #[test]
     fn rejects_truncated_and_misaligned_records() {
-        let valid = record("name", 0x80, 1, 1, 1);
+        let valid = record("name", 0x80, 0, 1, 1, 1);
         assert!(parse_buffer(&valid[..FILE_NAME - 1]).is_err());
 
         let mut odd_name = valid.clone();
@@ -422,6 +479,18 @@ mod tests {
         let remaining = missing_next.len() as u32;
         write_u32(&mut missing_next, NEXT_ENTRY_OFFSET, remaining);
         assert!(parse_buffer(&missing_next).is_err());
+    }
+
+    #[test]
+    fn only_name_surrogate_reparse_points_are_symlinks() {
+        const SYMLINK_TAG: u32 = 0xA000_000C;
+        const MOUNT_POINT_TAG: u32 = 0xA000_0003;
+        const CLOUD_TAG: u32 = 0x9000_001A;
+
+        assert!(is_symlink_reparse_point(true, SYMLINK_TAG));
+        assert!(is_symlink_reparse_point(true, MOUNT_POINT_TAG));
+        assert!(!is_symlink_reparse_point(true, CLOUD_TAG));
+        assert!(!is_symlink_reparse_point(false, SYMLINK_TAG));
     }
 
     #[test]
