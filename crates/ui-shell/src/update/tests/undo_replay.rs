@@ -132,6 +132,57 @@ fn replay_op() -> UndoableOp {
     undo_op(UndoOpKind::Move, vec![undo_item("/src/0", "/dst/0")])
 }
 
+fn unstarted_replay_for_persistence_failure(redo_replay: bool) -> (AppState, JobId, UndoableOp) {
+    let mut state = AppState::default();
+    let op = replay_op();
+    let action = if redo_replay {
+        state.undo_journal.push_redo(op.clone());
+        PendingUndoAction::RecordOp(state.undo_journal.pop_redo().unwrap())
+    } else {
+        state.undo_journal.record(op.clone());
+        PendingUndoAction::PushRedo(state.undo_journal.pop_undo().unwrap())
+    };
+    let job_id = running_transfer(&mut state, 1, 1);
+    let pending = state.pending_operation.as_mut().expect("pending replay");
+    pending.undo_action = Some(action);
+    pending.persisted = false;
+    (state, job_id, op)
+}
+
+#[test]
+fn failed_undo_job_persistence_restores_undo_entry() {
+    let (mut state, job_id, expected) = unstarted_replay_for_persistence_failure(false);
+
+    let task = update(
+        &mut state,
+        Message::Job(crate::messages::JobMessage::PersistenceFailed(job_id)),
+    );
+
+    assert_eq!(task.units(), 0);
+    assert!(state.pending_operation.is_none());
+    assert!(state.jobs.is_empty());
+    assert!(state.undo_journal.can_undo());
+    assert!(!state.undo_journal.can_redo());
+    assert_eq!(state.undo_journal.pop_undo(), Some(expected));
+}
+
+#[test]
+fn failed_redo_job_persistence_restores_redo_entry() {
+    let (mut state, job_id, expected) = unstarted_replay_for_persistence_failure(true);
+
+    let task = update(
+        &mut state,
+        Message::Job(crate::messages::JobMessage::PersistenceFailed(job_id)),
+    );
+
+    assert_eq!(task.units(), 0);
+    assert!(state.pending_operation.is_none());
+    assert!(state.jobs.is_empty());
+    assert!(state.undo_journal.can_redo());
+    assert!(!state.undo_journal.can_undo());
+    assert_eq!(state.undo_journal.pop_redo(), Some(expected));
+}
+
 fn undo_item(source: &str, destination: &str) -> UndoItem {
     UndoItem {
         source_path: PathBuf::from(source),

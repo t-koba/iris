@@ -183,11 +183,13 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
             return apply_persisted_job(state, &job_id);
         }
         JobMessage::PersistenceFailed(job_id) => {
-            if state
+            let replay = state
                 .pending_operation
                 .as_ref()
-                .is_some_and(|pending| pending.job_id == job_id)
-            {
+                .filter(|pending| pending.job_id == job_id)
+                .map(super::file_ops::replay_entry_to_restore);
+            if let Some(replay) = replay {
+                super::file_ops::restore_replay_entry(state, replay);
                 state.pending_operation = None;
             }
             state.jobs.retain(|job| job.id != job_id);
