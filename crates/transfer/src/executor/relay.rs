@@ -338,6 +338,7 @@ pub(super) async fn write_relay_stream(
         bytes_transferred: total_bytes.unwrap_or(bytes_read),
         destination,
         destination_etag,
+        copy_undo_guard: None,
     })
 }
 
@@ -354,5 +355,6 @@ pub fn finish_file(
         bytes_transferred: bytes,
         destination,
         destination_etag: None,
+        copy_undo_guard: None,
     }
 }

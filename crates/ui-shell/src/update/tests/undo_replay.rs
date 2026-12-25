@@ -22,6 +22,7 @@ fn replay_transfer_with_second_item(
                 drive_overwrite: None,
                 drive_transfer_move: None,
                 exact_move: None,
+                copy_undo_guard: None,
             })
             .collect(),
         performed_at: std::time::SystemTime::UNIX_EPOCH,
@@ -51,6 +52,7 @@ fn replay_transfer_with_second_item(
                 installed_path: Some("/dst/0 (2)".to_string()),
                 undoable: true,
                 exact_move: None,
+                copy_undo_guard: None,
             }),
         ),
     );
@@ -67,6 +69,7 @@ fn replay_transfer_with_second_item(
                 installed_path: second_applied.then(|| "/dst/1 (2)".to_string()),
                 undoable: second_undoable,
                 exact_move: None,
+                copy_undo_guard: None,
             }),
         ),
     );
@@ -99,6 +102,7 @@ fn replay_transfer_with_installed_path(
                 installed_path: Some(installed_path.to_string()),
                 undoable: true,
                 exact_move: None,
+                copy_undo_guard: None,
             }),
         ),
     );
@@ -196,6 +200,7 @@ fn undo_item(source: &str, destination: &str) -> UndoItem {
         drive_overwrite: None,
         drive_transfer_move: None,
         exact_move: None,
+        copy_undo_guard: None,
     }
 }
 
@@ -262,16 +267,22 @@ fn runtime_cancel_of_may_have_written_replay(op: UndoableOp, push_redo: bool) ->
     state
 }
 
+fn guarded_remote_copy_item() -> UndoItem {
+    let mut item = undo_item("/tmp/source.txt", "/__iris_remote__/s3:test/copied.txt");
+    item.copy_undo_guard = Some(iris_core_domain::types::operation::CopyUndoGuard {
+        object: iris_core_domain::types::object::ObjectKey {
+            backend_id: iris_core_domain::types::object::BackendId("s3:test".into()),
+            stable_id: iris_core_domain::types::object::StableId("copied.txt".into()),
+        },
+        revision: "copy-v1".into(),
+    });
+    item
+}
+
 #[test]
 fn remote_copy_undo_requires_confirmation_without_popping_stack() {
     let mut state = AppState::default();
-    let op = undo_op(
-        UndoOpKind::Copy,
-        vec![undo_item(
-            "/tmp/source.txt",
-            "/__iris_remote__/s3:test/copied.txt",
-        )],
-    );
+    let op = undo_op(UndoOpKind::Copy, vec![guarded_remote_copy_item()]);
     state.undo_journal.record(op);
 
     let _ = update(&mut state, Message::Undo);
@@ -287,6 +298,23 @@ fn remote_copy_undo_requires_confirmation_without_popping_stack() {
 fn disabled_remote_copy_undo_warns_without_popping_stack() {
     let mut state = AppState::default();
     state.remote_copy_undo_enabled = false;
+    let op = undo_op(UndoOpKind::Copy, vec![guarded_remote_copy_item()]);
+    state.undo_journal.record(op);
+
+    let _ = update(&mut state, Message::Undo);
+
+    assert_eq!(state.undo_journal.undo_len(), 1);
+    assert!(state.active_dialog.is_none());
+    assert_eq!(state.notifications.len(), 1);
+    assert_eq!(
+        state.notifications[0].title,
+        tr("notification-remote-undo-disabled-title")
+    );
+}
+
+#[test]
+fn remote_copy_without_revision_guard_is_left_untouched_and_not_offered_for_undo() {
+    let mut state = AppState::default();
     let op = undo_op(
         UndoOpKind::Copy,
         vec![undo_item(
@@ -301,6 +329,10 @@ fn disabled_remote_copy_undo_warns_without_popping_stack() {
     assert_eq!(state.undo_journal.undo_len(), 1);
     assert!(state.active_dialog.is_none());
     assert_eq!(state.notifications.len(), 1);
+    assert_eq!(
+        state.notifications[0].title,
+        tr("notification-remote-copy-undo-unavailable-title")
+    );
 }
 
 #[test]
@@ -471,6 +503,7 @@ fn undo_replay_records_installed_path_in_redo() {
             drive_overwrite: None,
             drive_transfer_move: None,
             exact_move: None,
+            copy_undo_guard: None,
         }],
     );
 
@@ -502,6 +535,7 @@ fn redo_replay_records_installed_path_in_undo() {
             drive_overwrite: None,
             drive_transfer_move: None,
             exact_move: None,
+            copy_undo_guard: None,
         }],
     );
 
@@ -843,6 +877,7 @@ fn aborting_partly_applied_undo_replay_journals_only_confirmed_install() {
                 installed_path: Some("/dst/0".into()),
                 undoable: true,
                 exact_move: None,
+                copy_undo_guard: None,
             }),
         ),
     );
@@ -884,6 +919,7 @@ fn aborting_partly_applied_redo_replay_journals_only_confirmed_install() {
                 installed_path: Some("/dst/0".into()),
                 undoable: true,
                 exact_move: None,
+                copy_undo_guard: None,
             }),
         ),
     );

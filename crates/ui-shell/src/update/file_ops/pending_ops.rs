@@ -2,6 +2,7 @@ use super::*;
 use crate::i18n::{tr, tr_with};
 use crate::state::PendingUndoAction;
 use crate::undo::UndoableOp;
+use crate::update::undo_ops::is_remote_undo_path;
 
 pub fn start_pending_file_operation(
     state: &mut AppState,
@@ -233,8 +234,8 @@ pub fn process_pending_operation(state: &mut AppState) -> Task<Message> {
 
     // rsync fast path for all remaining files: only for a fresh start (nothing in flight or to
     // retry), when both ends are local-mount paths, rsync is available, and the policy is not
-    // Rename (rsync cannot rename). A batch reports only aggregate success, so an undoable job
-    // with Skip must use the normal per-item path to learn which destinations were left alone.
+    // Rename (rsync cannot rename). A batch reports only aggregate success, so Skip must use the
+    // normal per-item path to keep the journal's applied/skipped items exact.
     let remaining = pending.items.len() - pending.current_index;
     if remaining >= 2
         && pending.remaining_are_runnable()
@@ -278,6 +279,7 @@ pub fn process_pending_operation(state: &mut AppState) -> Task<Message> {
                         // neither Rename nor Skip can change the requested destination.
                         undoable: false,
                         exact_move: None,
+                        copy_undo_guard: None,
                     }),
                     // Sentinel meaning "fall back to the normal path".
                     _ => Ok(PendingItemResult {
@@ -287,6 +289,7 @@ pub fn process_pending_operation(state: &mut AppState) -> Task<Message> {
                         installed_path: None,
                         undoable: false,
                         exact_move: None,
+                        copy_undo_guard: None,
                     }),
                 }
             },
@@ -358,6 +361,7 @@ fn replayed_op_after_replay(
                     item.destination_path = PathBuf::from(installed);
                 }
             }
+            item.copy_undo_guard = pending.copy_undo_guards.get(&index).cloned();
             Some(item)
         })
         .collect();
@@ -388,6 +392,16 @@ fn finish_pending_operation(state: &mut AppState) -> Task<Message> {
     let Some(pending) = state.pending_operation.take() else {
         return Task::none();
     };
+    let remote_copy_undo_unavailable = !pending.is_move
+        && state.remote_copy_undo_enabled
+        && (pending.copy_undo_unavailable
+            || pending.applied_items().any(|(_, item)| {
+                !item.undoable
+                    && item
+                        .installed_path
+                        .as_deref()
+                        .is_some_and(|path| is_remote_undo_path(Path::new(path)))
+            }));
     let mut completion_tasks = vec![Task::done(Message::Refresh)];
     match &pending.undo_action {
         Some(PendingUndoAction::RecordTransfer) => {
@@ -406,11 +420,13 @@ fn finish_pending_operation(state: &mut AppState) -> Task<Message> {
                     } else {
                         &mut undo_items
                     };
-                    items.push(UndoItem::installed(
+                    let mut undo_item = UndoItem::installed(
                         PathBuf::from(&item.source.display_path),
                         PathBuf::from(installed),
                         receipt,
-                    ));
+                    );
+                    undo_item.copy_undo_guard = pending.copy_undo_guards.get(&index).cloned();
+                    items.push(undo_item);
                 }
             }
             completion_tasks.push(record_undo_op_task(undo_kind, undo_items));
@@ -447,10 +463,15 @@ fn finish_pending_operation(state: &mut AppState) -> Task<Message> {
         reset_job_speed(job);
     }
     app_runtime().complete_job(&pending.job_id);
+    let completion_body = if remote_copy_undo_unavailable {
+        tr("file-operation-completed-remote-undo-unavailable-body")
+    } else {
+        tr("file-operation-completed-body")
+    };
     state.add_notification(
         NotificationSeverity::Info,
         tr("file-operation-completed-title"),
-        tr("file-operation-completed-body"),
+        completion_body,
         vec![NotificationAction::Dismiss],
     );
     Task::batch(completion_tasks)
@@ -639,6 +660,7 @@ fn dispatch_pending_item(
                 installed_path: outcome.installed_path,
                 undoable: outcome.undoable,
                 exact_move: outcome.exact_move,
+                copy_undo_guard: outcome.copy_undo_guard,
             });
             (result, overwrites)
         },

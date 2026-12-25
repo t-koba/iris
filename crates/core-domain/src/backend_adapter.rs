@@ -10,7 +10,9 @@ use crate::types::list::{ListCursor, ListPage};
 use crate::types::metadata::{MetadataLevel, MetadataResult};
 use crate::types::multipart::{MultipartPart, MultipartUploadSession};
 use crate::types::object::{ObjectRef, StableId};
-use crate::types::operation::{ExactMove, OperationTicket, WriteOutcome};
+use crate::types::operation::{
+    CopyOutcome, CopyUndoGuard, ExactMove, OperationTicket, WriteOutcome,
+};
 use crate::types::options::{
     ConflictResolution, CopyOptions, DeleteMode, ExactMoveOptions, MoveOptions,
 };
@@ -350,6 +352,24 @@ pub trait BackendAdapter: Send + Sync + std::any::Any {
         self.copy(src, dst, options).await
     }
 
+    /// Copy and return a delete guard only when the backend can bind deletion to the exact
+    /// installed revision. Ordinary copy behavior remains unchanged for unsupported backends.
+    async fn copy_with_undo_guard(
+        &self,
+        src: &ObjectRef,
+        dst: &ObjectRef,
+        options: CopyOptions,
+        control: Option<&dyn CopyControl>,
+    ) -> Result<CopyOutcome, BackendError> {
+        self.copy_with_control(src, dst, options, control)
+            .await
+            .map(|ticket| CopyOutcome {
+                ticket,
+                destination: None,
+                undo_guard: None,
+            })
+    }
+
     /// Server-side copy for a pinned Move that may return the exact destination
     /// revision. `Some(destination)` means this hook performed the copy; the
     /// returned ref is the final destination, pinned to its exact committed
@@ -459,6 +479,14 @@ pub trait BackendAdapter: Send + Sync + std::any::Any {
         object: &ObjectRef,
         mode: DeleteMode,
     ) -> Result<OperationTicket, BackendError>;
+
+    /// Delete only the exact revision returned by a guarded copy. The default refuses; a path
+    /// lookup followed by ordinary deletion is not a valid implementation.
+    async fn delete_copy_revision(&self, _guard: &CopyUndoGuard) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported {
+            operation: "delete copied revision",
+        })
+    }
 
     /// Trash an exact file only if its current strong ETag matches the supplied revision.
     /// The backend must enforce the condition at mutation time, not just at lookup.

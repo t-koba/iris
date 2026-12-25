@@ -198,6 +198,7 @@ impl AppRuntime {
                 installed_path: None,
                 undoable: false,
                 exact_move: None,
+                copy_undo_guard: None,
             });
         }
         let destination = self
@@ -390,6 +391,7 @@ impl Change {
             installed_path,
             undoable: false,
             exact_move: None,
+            copy_undo_guard: None,
         })
     }
 

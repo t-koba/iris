@@ -35,6 +35,7 @@ pub struct UndoItem {
     /// Nonce binding the undo entry to one specific system Trash deletion.
     pub deletion_instance: Option<String>,
     pub(crate) exact_move: Option<Box<iris_core_domain::types::operation::ExactMove>>,
+    pub(crate) copy_undo_guard: Option<iris_core_domain::types::operation::CopyUndoGuard>,
     pub(crate) drive_transfer_move: Option<crate::runtime::drive_transfer_move::DriveTransferMove>,
     pub(crate) drive_overwrite: Option<crate::runtime::drive_overwrite::DriveOverwrite>,
 }
@@ -58,6 +59,7 @@ impl UndoItem {
             source_path,
             destination_path,
             exact_move,
+            copy_undo_guard: None,
             size: None,
             mtime: None,
             trashed_path: None,
@@ -219,6 +221,7 @@ mod tests {
                 drive_overwrite: None,
                 drive_transfer_move: None,
                 exact_move: None,
+                copy_undo_guard: None,
             }],
             performed_at: SystemTime::UNIX_EPOCH,
         }

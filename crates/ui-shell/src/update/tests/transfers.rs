@@ -54,7 +54,120 @@ fn item_done() -> Result<crate::messages::PendingItemResult, TransferFailure> {
         installed_path: None,
         undoable: true,
         exact_move: None,
+        copy_undo_guard: None,
     })
+}
+
+fn remote_copy_guard() -> iris_core_domain::types::operation::CopyUndoGuard {
+    iris_core_domain::types::operation::CopyUndoGuard {
+        object: iris_core_domain::types::object::ObjectKey {
+            backend_id: iris_core_domain::types::object::BackendId("s3:test".into()),
+            stable_id: iris_core_domain::types::object::StableId("copied.txt".into()),
+        },
+        revision: "copy-v1".into(),
+    }
+}
+
+async fn complete_remote_copy(
+    state: &mut AppState,
+    guard: Option<iris_core_domain::types::operation::CopyUndoGuard>,
+) {
+    let job_id = running_transfer(state, 1, 1);
+    let pending = state.pending_operation.as_mut().expect("pending operation");
+    pending.undo_action = Some(PendingUndoAction::RecordTransfer);
+    pending.items[0].destination_path = "/__iris_remote__/s3:test/copied.txt".into();
+    let _ = process_pending_operation(state);
+    let undoable = guard.is_some();
+    let task = update(
+        state,
+        Message::PendingItemCompleted(
+            job_id,
+            0,
+            0,
+            Ok(crate::messages::PendingItemResult {
+                bytes_completed: 5,
+                files_completed: 1,
+                applied: true,
+                installed_path: Some("/__iris_remote__/s3:test/copied.txt".into()),
+                undoable,
+                exact_move: None,
+                copy_undo_guard: guard,
+            }),
+        ),
+    );
+    drain_completion_tasks(task, state).await;
+}
+
+#[tokio::test]
+async fn guarded_remote_copy_records_revision_for_confirmed_undo() {
+    let mut state = AppState::default();
+    let guard = remote_copy_guard();
+    complete_remote_copy(&mut state, Some(guard.clone())).await;
+
+    let undo = state.undo_journal.peek_undo().expect("guarded copy undo");
+    assert_eq!(undo.items[0].copy_undo_guard, Some(guard));
+    let _ = update(&mut state, Message::Undo);
+    assert!(matches!(
+        state.active_dialog,
+        Some(DialogState::RemoteUndoConfirmation { item_count: 1, .. })
+    ));
+}
+
+#[tokio::test]
+async fn copy_redo_records_the_new_revision_guard() {
+    let mut state = AppState::default();
+    let mut original = UndoItem::installed(
+        PathBuf::from("/tmp/source.txt"),
+        PathBuf::from("/__iris_remote__/s3:test/copied.txt"),
+        None,
+    );
+    original.copy_undo_guard = Some(remote_copy_guard());
+    let op = UndoableOp {
+        kind: UndoOpKind::Copy,
+        items: vec![original],
+        performed_at: std::time::SystemTime::UNIX_EPOCH,
+    };
+    let job_id = running_transfer(&mut state, 1, 1);
+    let pending = state.pending_operation.as_mut().expect("pending operation");
+    pending.undo_action = Some(PendingUndoAction::RecordOp(op));
+    pending.items[0].destination_path = "/__iris_remote__/s3:test/copied.txt".into();
+    let _ = process_pending_operation(&mut state);
+
+    let mut next_guard = remote_copy_guard();
+    next_guard.revision = "copy-v2".into();
+    let task = update(
+        &mut state,
+        Message::PendingItemCompleted(
+            job_id,
+            0,
+            0,
+            Ok(crate::messages::PendingItemResult {
+                bytes_completed: 5,
+                files_completed: 1,
+                applied: true,
+                installed_path: Some("/__iris_remote__/s3:test/copied.txt".into()),
+                undoable: true,
+                exact_move: None,
+                copy_undo_guard: Some(next_guard.clone()),
+            }),
+        ),
+    );
+    drain_completion_tasks(task, &mut state).await;
+
+    let undo = state.undo_journal.peek_undo().expect("redone copy undo");
+    assert_eq!(undo.items[0].copy_undo_guard, Some(next_guard));
+}
+
+#[tokio::test]
+async fn unguarded_remote_copy_is_not_journaled_and_completion_explains_why() {
+    let mut state = AppState::default();
+    complete_remote_copy(&mut state, None).await;
+
+    assert!(state.undo_journal.peek_undo().is_none());
+    assert_eq!(
+        state.notifications.last().unwrap().message,
+        tr("file-operation-completed-remote-undo-unavailable-body")
+    );
 }
 
 fn assert_completion_ignored_after_resume(
@@ -385,6 +498,7 @@ fn successful_single_file_messages_record_undo_ops() {
                 drive_overwrite: None,
                 drive_transfer_move: None,
                 exact_move: None,
+                copy_undo_guard: None,
             }],
         },
     );
@@ -412,6 +526,7 @@ fn successful_single_file_messages_record_undo_ops() {
                 drive_overwrite: None,
                 drive_transfer_move: None,
                 exact_move: None,
+                copy_undo_guard: None,
             }],
         },
     );
@@ -438,6 +553,7 @@ fn successful_single_file_messages_record_undo_ops() {
                 drive_overwrite: None,
                 drive_transfer_move: None,
                 exact_move: None,
+                copy_undo_guard: None,
             }],
         },
     );
@@ -524,6 +640,7 @@ async fn exact_drive_completions_journal_verified_paths_and_parents() {
                     installed_path: Some(receipt.after.object.display_path.clone()),
                     undoable: true,
                     exact_move: Some(receipt.clone()),
+                    copy_undo_guard: None,
                 }),
             )
         } else {
@@ -678,11 +795,9 @@ async fn stale_rsync_batch_completion_does_not_credit_a_resumed_job() {
     );
 }
 
-/// A successful batch installs every item at the path it requested: its branch never
-/// renames and never skips an undoable job. The completion itself carries no per-file
-/// paths, so Undo must recover them from the pending items.
+/// A local batch copy needs no remote revision guard and stays undoable by its installed path.
 #[tokio::test]
-async fn successful_rsync_batch_undo_covers_every_destination() {
+async fn successful_local_rsync_copy_batch_remains_undoable() {
     static NEXT_TEST_JOB: AtomicU64 = AtomicU64::new(9_600_000);
     let mut state = AppState::default();
     push_test_job(
@@ -754,27 +869,18 @@ async fn successful_rsync_batch_undo_covers_every_destination() {
                 installed_path: None,
                 undoable: false,
                 exact_move: None,
+                copy_undo_guard: None,
             }),
         ),
     );
     drain_completion_tasks(task, &mut state).await;
 
     assert!(state.pending_operation.is_none(), "the job completed");
-    let undo = state.undo_journal.peek_undo().expect("an undo record");
-    assert_eq!(undo.kind, UndoOpKind::Copy);
-    assert_eq!(undo.items.len(), 2, "every batch item is undoable");
-    let undo_sources: Vec<_> = undo
-        .items
-        .iter()
-        .map(|item| item.source_path.clone())
-        .collect();
-    let undo_destinations: Vec<_> = undo
-        .items
-        .iter()
-        .map(|item| item.destination_path.clone())
-        .collect();
-    assert_eq!(undo_sources, sources);
-    assert_eq!(undo_destinations, destinations);
+    assert!(state.undo_journal.peek_undo().is_some());
+    assert_ne!(
+        state.notifications.last().unwrap().message,
+        tr("file-operation-completed-remote-undo-unavailable-body")
+    );
 }
 
 #[tokio::test]

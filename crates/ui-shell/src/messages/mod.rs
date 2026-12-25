@@ -48,6 +48,7 @@ pub struct PendingItemResult {
     /// requested destination. `None` means no install path is known.
     pub installed_path: Option<String>,
     pub(crate) exact_move: Option<Box<iris_core_domain::types::operation::ExactMove>>,
+    pub(crate) copy_undo_guard: Option<iris_core_domain::types::operation::CopyUndoGuard>,
     /// Whether the applied item may enter the Undo journal as a whole.
     pub undoable: bool,
 }

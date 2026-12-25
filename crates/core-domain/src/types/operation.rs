@@ -1,4 +1,4 @@
-use crate::types::object::{ObjectRef, StableId};
+use crate::types::object::{ObjectKey, ObjectRef, StableId};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TicketId(pub u64);
@@ -32,6 +32,22 @@ impl From<OperationTicket> for WriteOutcome {
             etag: None,
         }
     }
+}
+
+/// A copy result whose destination version can be deleted without affecting a later replacement.
+#[derive(Clone, Debug)]
+pub struct CopyOutcome {
+    pub ticket: OperationTicket,
+    /// Exact destination selected by conflict resolution, when the backend can report it.
+    pub destination: Option<ObjectRef>,
+    pub undo_guard: Option<CopyUndoGuard>,
+}
+
+/// Backend-issued identity for deleting only the revision installed by one copy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyUndoGuard {
+    pub object: ObjectKey,
+    pub revision: String,
 }
 
 #[derive(Clone, Debug)]

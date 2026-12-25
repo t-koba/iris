@@ -789,9 +789,9 @@ impl AppRuntime {
                 same_backend,
             ) {
                 CopyMethod::CloneCopy | CopyMethod::ServerSideCopy => {
-                    src_resolved
+                    let copied = src_resolved
                         .adapter
-                        .copy_with_control(
+                        .copy_with_undo_guard(
                             &src_ref,
                             &dst_ref,
                             CopyOptions {
@@ -801,15 +801,31 @@ impl AppRuntime {
                         )
                         .await
                         .map_err(|error| relay_transfer_error(error, context.guidance))?;
-                    return self
+                    let exact_destination_path = copied.destination.as_ref().map(|destination| {
+                        PathBuf::from(self.absolute_display_path(
+                            &destination.key.backend_id,
+                            &destination.display_path,
+                        ))
+                    });
+                    let (installed_path, installed_ref) = match (
+                        exact_destination_path.as_deref(),
+                        copied.destination.as_ref(),
+                    ) {
+                        (Some(path), Some(destination)) => (path, destination),
+                        _ => (dst, &dst_ref),
+                    };
+                    let mut result = self
                         .finish_server_side_transfer(
-                            (dst, &dst_ref),
+                            (installed_path, installed_ref),
                             context,
                             &src_resolved,
                             &dst_resolved,
                             started_at,
                         )
-                        .await;
+                        .await?;
+                    result.destination = copied.destination.or(result.destination);
+                    result.copy_undo_guard = copied.undo_guard;
+                    return Ok(result);
                 }
                 CopyMethod::ClientRelayCopy => {}
             }

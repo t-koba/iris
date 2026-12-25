@@ -6,7 +6,7 @@ use crate::messages::Message;
 use crate::state::{AppState, DialogState, NotificationAction, NotificationSeverity};
 use crate::undo::UndoOpKind;
 use crate::update::undo_ops::{
-    perform_redo, perform_undo, record_undo_op, redo_success_message,
+    perform_redo, perform_undo, record_undo_op, redo_success_message, remote_copy_undo_unavailable,
     undo_requires_remote_confirmation, undo_success_message,
 };
 use iced::Task;
@@ -17,6 +17,15 @@ pub(super) fn handle(state: &mut AppState, msg: Message) -> Task<Message> {
             let Some(op) = state.undo_journal.peek_undo().cloned() else {
                 return Task::none();
             };
+            if remote_copy_undo_unavailable(&op) {
+                state.add_notification(
+                    NotificationSeverity::Warning,
+                    tr("notification-remote-copy-undo-unavailable-title"),
+                    tr("notification-remote-copy-undo-unavailable-body"),
+                    vec![NotificationAction::Dismiss],
+                );
+                return Task::none();
+            }
             if undo_requires_remote_confirmation(&op) {
                 if !state.remote_copy_undo_enabled {
                     state.add_notification(

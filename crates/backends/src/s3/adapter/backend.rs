@@ -617,6 +617,36 @@ impl BackendAdapter for S3Adapter {
             .map(|_| self.next_ticket(OperationKind::Copy))
     }
 
+    async fn copy_with_undo_guard(
+        &self,
+        src: &ObjectRef,
+        dst: &ObjectRef,
+        options: CopyOptions,
+        control: Option<&dyn CopyControl>,
+    ) -> Result<CopyOutcome, BackendError> {
+        let (key, version) = self.copy_object_shared(src, dst, &options, control).await?;
+        let display_path = self.display_path_from_key(&key)?;
+        let destination = ObjectRef {
+            context: None,
+            local_path_is_lossy: false,
+            key: ObjectKey {
+                backend_id: self.backend_id.clone(),
+                stable_id: StableId(key.clone()),
+            },
+            parent_stable_id: dst.parent_stable_id.clone(),
+            display_path,
+        };
+        let undo_guard = version.map(|revision| CopyUndoGuard {
+            object: destination.key.clone(),
+            revision,
+        });
+        Ok(CopyOutcome {
+            ticket: self.next_ticket(OperationKind::Copy),
+            destination: Some(destination),
+            undo_guard,
+        })
+    }
+
     async fn copy_pinned_move(
         &self,
         src: &ObjectRef,
@@ -788,6 +818,19 @@ impl BackendAdapter for S3Adapter {
         }
 
         Ok(self.next_ticket(OperationKind::Delete))
+    }
+
+    async fn delete_copy_revision(&self, guard: &CopyUndoGuard) -> Result<(), BackendError> {
+        if guard.object.backend_id != self.backend_id
+            || guard.revision.is_empty()
+            || guard.revision == "null"
+        {
+            return Err(BackendError::Unsupported {
+                operation: "invalid S3 copied revision guard",
+            });
+        }
+        self.delete_key(&guard.object.stable_id.0, Some(&guard.revision))
+            .await
     }
 
     async fn get_metadata(

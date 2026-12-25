@@ -237,6 +237,9 @@ pub struct PendingFileOperation {
     pub failure_titles: HashMap<usize, String>,
     /// Exact native moves confirmed in this session, indexed by task.
     pub(crate) exact_moves: HashMap<usize, Box<iris_core_domain::types::operation::ExactMove>>,
+    pub(crate) copy_undo_guards: HashMap<usize, iris_core_domain::types::operation::CopyUndoGuard>,
+    /// A remote copy completed without an exact revision guard.
+    pub(crate) copy_undo_unavailable: bool,
     /// Exact Drive IDs shown in a conflict, kept across in-session retries.
     pub(crate) drive_targets: HashMap<usize, ObjectRef>,
     /// Verified copies with an unfinished Drive Trash, never persisted by pathname.
@@ -270,6 +273,8 @@ impl PendingFileOperation {
             skipped: BTreeSet::new(),
             failure_titles: HashMap::new(),
             exact_moves: HashMap::new(),
+            copy_undo_guards: HashMap::new(),
+            copy_undo_unavailable: false,
             drive_targets: HashMap::new(),
             drive_move_retries: HashMap::new(),
         }

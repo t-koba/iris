@@ -58,6 +58,7 @@ pub(super) fn created_folder_undo(created: CreatedFolder) -> (UndoOpKind, UndoIt
             drive_overwrite: None,
             drive_transfer_move: None,
             exact_move: None,
+            copy_undo_guard: None,
         },
     )
 }
@@ -98,16 +99,26 @@ async fn enrich_undo_item_async(kind: UndoOpKind, mut item: UndoItem) -> UndoIte
     item
 }
 
-pub(crate) fn undo_requires_remote_confirmation(op: &UndoableOp) -> bool {
+pub(crate) fn is_remote_undo_path(path: &Path) -> bool {
+    let runtime = app_runtime();
+    let display_path = path.to_string_lossy();
+    runtime.is_virtual_display_path(&display_path)
+        || !runtime.backend_id_for_path(path).0.starts_with("local")
+}
+
+pub(crate) fn remote_copy_undo_unavailable(op: &UndoableOp) -> bool {
     matches!(op.kind, UndoOpKind::Copy)
         && op.items.iter().any(|item| {
-            let destination = item.destination_path.to_string_lossy();
-            app_runtime().is_virtual_display_path(&destination)
-                || !app_runtime()
-                    .backend_id_for_path(&item.destination_path)
-                    .0
-                    .starts_with("local")
+            is_remote_undo_path(&item.destination_path) && item.copy_undo_guard.is_none()
         })
+}
+
+pub(crate) fn undo_requires_remote_confirmation(op: &UndoableOp) -> bool {
+    matches!(op.kind, UndoOpKind::Copy)
+        && op
+            .items
+            .iter()
+            .any(|item| is_remote_undo_path(&item.destination_path))
 }
 
 fn validate_undo_op(op: &UndoableOp, target: UndoValidationTarget) -> Result<(), String> {
@@ -122,6 +133,19 @@ fn validate_undo_op(op: &UndoableOp, target: UndoValidationTarget) -> Result<(),
             UndoValidationTarget::Source => &item.source_path,
             UndoValidationTarget::Destination => &item.destination_path,
         };
+        if op.kind == UndoOpKind::Copy {
+            if matches!(target, UndoValidationTarget::Destination)
+                && is_remote_undo_path(path)
+                && item.copy_undo_guard.is_none()
+            {
+                return Err("remote Copy Undo requires an exact installed-revision guard".into());
+            }
+            // Copy metadata describes the installed destination. A remote source cannot be
+            // checked with local filesystem metadata during Redo; the backend validates it.
+            if matches!(target, UndoValidationTarget::Source) && is_remote_undo_path(path) {
+                continue;
+            }
+        }
         validate_undo_item_path(path, item)?;
     }
     Ok(())
@@ -450,6 +474,7 @@ pub(crate) async fn trash_paths_for_undo(paths: Vec<PathBuf>) -> Result<Vec<Undo
             drive_overwrite: None,
             drive_transfer_move: None,
             exact_move: None,
+            copy_undo_guard: None,
         })
         .collect();
     Ok(items)

@@ -11,6 +11,7 @@ use iris_core_domain::backend_adapter::{BackendAdapter, CopyControl};
 use iris_core_domain::types::error::BackendError;
 use iris_core_domain::types::metadata::{is_strong_http_etag, MetadataLevel, MetadataResult};
 use iris_core_domain::types::object::ObjectRef;
+use iris_core_domain::types::operation::CopyUndoGuard;
 use iris_core_domain::types::options::{ConflictResolution, CopyOptions};
 use iris_core_domain::types::progress::ProgressInfo;
 use iris_core_domain::types::read_handle::ReadHandle;
@@ -43,6 +44,8 @@ pub struct TransferResult {
     pub destination: Option<ObjectRef>,
     /// ETag returned by the destination write; cleanup consumers validate its strength.
     pub destination_etag: Option<String>,
+    /// Guard for deleting only the destination revision installed by an ordinary copy.
+    pub copy_undo_guard: Option<CopyUndoGuard>,
 }
 
 // copy_buf retries Interrupted synchronously, but cancellation is permanent.
@@ -740,6 +743,7 @@ async fn execute_copy_delete_move(
                 bytes_transferred: size,
                 destination,
                 destination_etag: None,
+                copy_undo_guard: None,
             }
         } else {
             relay_copy(

@@ -895,3 +895,95 @@ async fn pinned_move_multipart_rename_returns_committed_destination_key() {
         .contains("target%20%281%29.txt?versionId=dst-version-1"));
     assert!(http.responses.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn guarded_copy_deletes_only_its_version_after_a_same_key_replacement() {
+    let mut copied = Write::Copy.success().unwrap();
+    copied
+        .headers_mut()
+        .insert("x-amz-version-id", COPY_VERSION);
+    let (adapter, http) = adapter(vec![
+        response(404, ""),
+        Ok(copied),
+        response(200, ""), // Another client replaces the same current key.
+        response(204, ""),
+    ]);
+    let source = ObjectRef {
+        context: Some(ObjectContext::new(ObjectSizeHint(1))),
+        ..object("source.txt")
+    };
+    let outcome = adapter
+        .copy_with_undo_guard(
+            &source,
+            &object(COPY_DST),
+            CopyOptions {
+                on_conflict: ConflictResolution::Fail,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let guard = outcome
+        .undo_guard
+        .expect("versioned copy has an exact guard");
+    assert_eq!(guard.object.backend_id, BackendId("s3:test".into()));
+    assert_eq!(guard.object.stable_id, StableId(COPY_DST.into()));
+    assert_eq!(guard.revision, COPY_VERSION);
+
+    adapter
+        .write_object(
+            &object(COPY_DST),
+            b"replacement".to_vec(),
+            ConflictResolution::Overwrite,
+        )
+        .await
+        .unwrap();
+    adapter.delete_copy_revision(&guard).await.unwrap();
+    let requests = http.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[2].0, "PUT");
+    assert_eq!(requests[3].0, "DELETE");
+    assert!(requests[3].1.contains("versionId=old%2B%2F%3D%26%3F"));
+}
+
+#[tokio::test]
+async fn unversioned_same_key_replacement_has_no_copy_undo_guard() {
+    for version in [None, Some("null")] {
+        let mut copied = Write::Copy.success().unwrap();
+        if let Some(version) = version {
+            copied.headers_mut().insert("x-amz-version-id", version);
+        }
+        let (adapter, http) = adapter(vec![
+            response(404, ""),
+            Ok(copied),
+            response(200, ""), // Another client replaces the same current key.
+        ]);
+        let source = ObjectRef {
+            context: Some(ObjectContext::new(ObjectSizeHint(1))),
+            ..object("source.txt")
+        };
+        let outcome = adapter
+            .copy_with_undo_guard(
+                &source,
+                &object(COPY_DST),
+                CopyOptions {
+                    on_conflict: ConflictResolution::Fail,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(outcome.undo_guard.is_none());
+        adapter
+            .write_object(
+                &object(COPY_DST),
+                b"replacement".to_vec(),
+                ConflictResolution::Overwrite,
+            )
+            .await
+            .unwrap();
+        let requests = http.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests.iter().all(|(method, _)| method != "DELETE"));
+    }
+}

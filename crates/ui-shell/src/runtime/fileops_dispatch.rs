@@ -632,6 +632,45 @@ impl AppRuntime {
         Ok(())
     }
 
+    pub(crate) async fn delete_copy_revision(
+        &self,
+        display_path: &Path,
+        guard: &iris_core_domain::types::operation::CopyUndoGuard,
+        guidance: &BackendErrorGuidance,
+    ) -> Result<(), String> {
+        let display_path_text = display_path.to_string_lossy();
+        let resolved = self.resolve_backend(display_path);
+        if resolved.kind == VolumeKind::Local || resolved.backend_id != guard.object.backend_id {
+            return Err(
+                "the copied revision no longer resolves to its original remote backend".into(),
+            );
+        }
+        resolved
+            .adapter
+            .delete_copy_revision(guard)
+            .await
+            .map_err(|error| guidance.format_backend(error))?;
+
+        let object = ObjectRef {
+            context: None,
+            local_path_is_lossy: false,
+            key: guard.object.clone(),
+            parent_stable_id: None,
+            display_path: display_path_text.to_string(),
+        };
+        if self.is_virtual_display_path(&display_path_text) {
+            self.reconcile_remote_deletion(&resolved, &object);
+        } else {
+            self.purge_local_display_path_prefix(&resolved.backend_id, &display_path_text);
+            self.remember_negative_path(
+                &resolved.backend_id,
+                &display_path_text,
+                NegativeCacheKind::MissingPath,
+            );
+        }
+        Ok(())
+    }
+
     pub(super) async fn is_directory_object(&self, object: &ObjectRef) -> Result<bool, String> {
         object
             .ensure_operable()

@@ -246,6 +246,31 @@ fn runtime_with_mapping(
 }
 
 #[test]
+fn remote_transport_mapping_classifies_by_destination_path() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mount = temp.path().join("mount");
+    let source = mount.join("album/source.txt");
+    let destination = mount.join("album/copied.txt");
+    let local_destination = temp.path().join("local/copied.txt");
+    std::fs::create_dir_all(source.parent().expect("source parent")).unwrap();
+    std::fs::create_dir_all(destination.parent().expect("destination parent")).unwrap();
+    std::fs::create_dir_all(
+        local_destination
+            .parent()
+            .expect("local destination parent"),
+    )
+    .unwrap();
+    let runtime = runtime_with_mapping(
+        &mount,
+        crate::remote_transport::RemoteTransportKind::RsyncSsh,
+    );
+
+    assert!(runtime.has_remote_destination_transport_mapping(&source));
+    assert!(runtime.has_remote_destination_transport_mapping(&destination));
+    assert!(!runtime.has_remote_destination_transport_mapping(&local_destination));
+}
+
+#[test]
 fn sftp_batch_plan_keeps_numbered_replay_destination() {
     let temp = tempfile::tempdir().expect("tempdir");
     let mount_root = temp.path().join("mount");

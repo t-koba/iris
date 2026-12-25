@@ -143,16 +143,24 @@ pub(crate) fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message
             let guidance = app_runtime().backend_error_guidance();
             Task::perform(
                 async move {
-                    delete_paths(
-                        op_for_task
-                            .items
-                            .iter()
-                            .map(|item| item.destination_path.clone())
-                            .collect(),
-                        true,
-                        &guidance,
-                    )
-                    .await
+                    let mut local_paths = Vec::new();
+                    for item in &op_for_task.items {
+                        if is_remote_undo_path(&item.destination_path) {
+                            let guard = item.copy_undo_guard.as_ref().ok_or_else(|| {
+                                "remote Copy Undo requires an exact installed-revision guard"
+                                    .to_string()
+                            })?;
+                            app_runtime()
+                                .delete_copy_revision(&item.destination_path, guard, &guidance)
+                                .await?;
+                        } else {
+                            local_paths.push(item.destination_path.clone());
+                        }
+                    }
+                    if !local_paths.is_empty() {
+                        delete_paths(local_paths, true, &guidance).await?;
+                    }
+                    Ok(())
                 },
                 move |result| Message::UndoCompleted {
                     op: op.clone(),

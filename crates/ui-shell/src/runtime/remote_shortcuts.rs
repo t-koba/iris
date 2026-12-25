@@ -224,6 +224,13 @@ impl AppRuntime {
         Ok(())
     }
 
+    pub(crate) fn has_remote_destination_transport_mapping(&self, destination: &Path) -> bool {
+        let dest_dir = destination.parent().unwrap_or(destination);
+        self.lookup_transport_mappings(dest_dir, destination)
+            .0
+            .is_some()
+    }
+
     fn lookup_transport_mappings(
         &self,
         dest_dir: &Path,

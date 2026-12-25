@@ -526,16 +526,38 @@ fn handle_rsync_batch_completed(state: &mut AppState, message: Message) -> Task<
                 if pending.job_id == job_id {
                     pending.in_flight = pending.in_flight.saturating_sub(1);
                     // The batch branch of `process_pending_operation` excludes Rename
-                    // and Skip for undoable jobs, so every item it sent is installed
-                    // at exactly its requested destination. Per-item results and
-                    // restored completions still need an authoritative installed path.
+                    // and Skip, so every item it sent is installed at exactly its requested
+                    // destination. Local copies can be undone by path; mapped remote copies
+                    // need per-object revision guards and must remain in place.
                     if let Some(first) = pending.current_index.checked_sub(item_count) {
-                        if let Some(batch) = pending.items.get_mut(first..pending.current_index) {
-                            for item in batch {
+                        let range = first..pending.current_index;
+                        let is_move = pending.is_move;
+                        let remote_copy_destinations = pending
+                            .items
+                            .get(range.clone())
+                            .map(|batch| {
+                                batch
+                                    .iter()
+                                    .map(|item| {
+                                        !is_move
+                                            && app_runtime()
+                                                .has_remote_destination_transport_mapping(
+                                                    Path::new(&item.destination_path),
+                                                )
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        if let Some(batch) = pending.items.get_mut(range) {
+                            for (item, remote_destination) in
+                                batch.iter_mut().zip(&remote_copy_destinations)
+                            {
                                 item.installed_path = Some(item.destination_path.clone());
-                                item.undoable = true;
+                                item.undoable = is_move || !remote_destination;
                             }
                         }
+                        pending.copy_undo_unavailable |=
+                            remote_copy_destinations.iter().any(|remote| *remote);
                     }
                 }
             }
@@ -627,16 +649,33 @@ fn handle_pending_item_completed(state: &mut AppState, message: Message) -> Task
             if !is_current_job {
                 return Task::none();
             }
+            let remote_copy_without_guard = item_result.applied
+                && item_result.copy_undo_guard.is_none()
+                && state
+                    .pending_operation
+                    .as_ref()
+                    .filter(|pending| pending.job_id == job_id && !pending.is_move)
+                    .and_then(|pending| pending.items.get(index))
+                    .is_some_and(|item| {
+                        is_remote_undo_path(Path::new(&item.destination_path))
+                            || app_runtime().has_remote_destination_transport_mapping(Path::new(
+                                &item.destination_path,
+                            ))
+                    });
             if let Some(pending) = &mut state.pending_operation {
+                pending.copy_undo_unavailable |= remote_copy_without_guard;
                 pending.failure_titles.remove(&index);
                 pending.drive_move_retries.remove(&index);
                 if !item_result.applied {
                     pending.mark_skipped(index);
                 } else if let Some(item) = pending.items.get_mut(index) {
                     item.installed_path = item_result.installed_path.clone();
-                    item.undoable = item_result.undoable;
+                    item.undoable = item_result.undoable && !remote_copy_without_guard;
                     if let Some(receipt) = item_result.exact_move {
                         pending.exact_moves.insert(index, receipt);
+                    }
+                    if let Some(guard) = item_result.copy_undo_guard {
+                        pending.copy_undo_guards.insert(index, guard);
                     }
                 }
                 pending.in_flight = pending.in_flight.saturating_sub(1);

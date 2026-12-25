@@ -30,6 +30,7 @@ fn rename_item(original: &Path, renamed: &Path) -> UndoItem {
         drive_overwrite: None,
         drive_transfer_move: None,
         exact_move: None,
+        copy_undo_guard: None,
     }
 }
 
@@ -50,6 +51,7 @@ fn trash_redo_passes_fresh_receipts_to_next_undo() {
             drive_overwrite: None,
             drive_transfer_move: None,
             exact_move: None,
+            copy_undo_guard: None,
         })
         .collect();
     let op = UndoableOp {
@@ -152,6 +154,7 @@ async fn undo_metadata_enrichment_and_validation_rejects_changes() {
             drive_overwrite: None,
             drive_transfer_move: None,
             exact_move: None,
+            copy_undo_guard: None,
         }],
     )
     .await;
@@ -185,11 +188,59 @@ async fn undo_validation_accepts_a_path_without_local_metadata() {
             drive_overwrite: None,
             drive_transfer_move: None,
             exact_move: None,
+            copy_undo_guard: None,
         }],
         performed_at: std::time::SystemTime::now(),
     };
 
     assert!(validate_undo_op(&op, UndoValidationTarget::Destination).is_ok());
+}
+
+#[test]
+fn copy_redo_validation_guards_only_the_remote_destination() {
+    let dir = TempDir::new().unwrap();
+    let local_path = dir.path().join("copy.txt");
+    let remote_path = PathBuf::from("/__iris_remote__/s3:test/copy.txt");
+    let remote_source = UndoableOp {
+        kind: UndoOpKind::Copy,
+        items: vec![UndoItem {
+            source_path: remote_path.clone(),
+            destination_path: local_path.clone(),
+            size: Some(4),
+            mtime: Some(std::time::SystemTime::UNIX_EPOCH),
+            trashed_path: None,
+            trash_id: None,
+            normalized_path: None,
+            deletion_instance: None,
+            drive_overwrite: None,
+            drive_transfer_move: None,
+            exact_move: None,
+            copy_undo_guard: None,
+        }],
+        performed_at: std::time::SystemTime::now(),
+    };
+    assert!(is_remote_undo_path(&remote_source.items[0].source_path));
+    assert!(validate_undo_op(&remote_source, UndoValidationTarget::Source).is_ok());
+
+    let remote_destination = UndoableOp {
+        kind: UndoOpKind::Copy,
+        items: vec![UndoItem {
+            source_path: local_path,
+            destination_path: remote_path,
+            size: Some(4),
+            mtime: Some(std::time::SystemTime::UNIX_EPOCH),
+            trashed_path: None,
+            trash_id: None,
+            normalized_path: None,
+            deletion_instance: None,
+            drive_overwrite: None,
+            drive_transfer_move: None,
+            exact_move: None,
+            copy_undo_guard: None,
+        }],
+        performed_at: std::time::SystemTime::now(),
+    };
+    assert!(validate_undo_op(&remote_destination, UndoValidationTarget::Destination).is_err());
 }
 
 #[tokio::test]

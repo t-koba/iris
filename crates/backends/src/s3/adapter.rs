@@ -25,7 +25,9 @@ use iris_core_domain::types::multipart::{MultipartPart, MultipartUploadSession};
 use iris_core_domain::types::object::{
     BackendId, ObjectContext, ObjectKey, ObjectRef, ObjectSizeHint, StableId,
 };
-use iris_core_domain::types::operation::{OperationKind, OperationTicket, TicketId, WriteOutcome};
+use iris_core_domain::types::operation::{
+    CopyOutcome, CopyUndoGuard, OperationKind, OperationTicket, TicketId, WriteOutcome,
+};
 use iris_core_domain::types::options::{ConflictResolution, CopyOptions, DeleteMode, MoveOptions};
 use iris_core_domain::types::progress::ByteRange;
 use iris_core_domain::types::read_handle::ReadHandle;

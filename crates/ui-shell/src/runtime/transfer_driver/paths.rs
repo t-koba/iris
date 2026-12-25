@@ -63,6 +63,7 @@ impl AppRuntime {
                     installed_path: None,
                     undoable: false,
                     exact_move: None,
+                    copy_undo_guard: None,
                 });
             }
 
@@ -121,6 +122,7 @@ impl AppRuntime {
                                 installed_path,
                                 undoable: false,
                                 exact_move: None,
+                                copy_undo_guard: None,
                             });
                         } else {
                             let (bytes_completed, undo) = self
@@ -152,6 +154,7 @@ impl AppRuntime {
                                 installed_path,
                                 undoable: false,
                                 exact_move: None,
+                                copy_undo_guard: None,
                             });
                         }
                     }
@@ -174,8 +177,10 @@ impl AppRuntime {
                         bytes_completed: 0,
                         applied: true,
                         installed_path,
-                        undoable: true,
+                        undoable: is_move
+                            || self.resolve_backend(&final_dst).kind == VolumeKind::Local,
                         exact_move: None,
+                        copy_undo_guard: None,
                     });
                 }
                 SymlinkTransfer::LinksToAncestor => {
@@ -186,6 +191,7 @@ impl AppRuntime {
                         installed_path: None,
                         undoable: false,
                         exact_move: None,
+                        copy_undo_guard: None,
                     });
                 }
                 SymlinkTransfer::NotHandled => {}
@@ -219,7 +225,17 @@ impl AppRuntime {
             let installed = self
                 .transfer_file(context, source, &final_dst, is_move, resolution)
                 .await
-                .inspect(|_| evidence.applied(installed_path.clone()));
+                .inspect(|result| {
+                    evidence.applied(result.destination.as_ref().map_or_else(
+                        || installed_path.clone(),
+                        |destination| {
+                            Some(self.absolute_display_path(
+                                &destination.key.backend_id,
+                                &destination.display_path,
+                            ))
+                        },
+                    ));
+                });
             // Test-only: inject a cancellation observed after the real destination write.
             #[cfg(test)]
             let installed = tests::cancel_after_destination_write(job_id, installed);
@@ -230,12 +246,17 @@ impl AppRuntime {
                     None,
                     result.source_etag,
                 );
+                let undoable = !result.removed_pinned_source
+                    && (is_move
+                        || self.resolve_backend(&final_dst).kind == VolumeKind::Local
+                        || result.copy_undo_guard.is_some());
                 TransferItemOutcome {
                     bytes_completed: result.bytes_transferred,
                     applied: true,
                     installed_path,
-                    undoable: !result.removed_pinned_source,
+                    undoable,
                     exact_move: None,
+                    copy_undo_guard: result.copy_undo_guard,
                 }
             })
         })
@@ -294,6 +315,7 @@ impl AppRuntime {
                     installed_path: None,
                     undoable: true,
                     exact_move: None,
+                    copy_undo_guard: None,
                 });
             }
 
@@ -547,6 +569,7 @@ impl AppRuntime {
                 // A completed Move can still be undone by moving the tree back to source.
                 undoable: is_move && created && all_children_applied && source_removed,
                 exact_move: None,
+                copy_undo_guard: None,
             })
         })
     }
