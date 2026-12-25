@@ -12,7 +12,9 @@ If an OS or antivirus product identifies Iris as malware, reports that it is dam
 
 ## macOS
 
-Iris requires macOS 14 or later. Prefer `Iris-macos.zip`: extract `Iris.app` and try to open the app. Depending on macOS version and policy, Gatekeeper may display **“Iris” cannot be opened because the developer cannot be verified** or **“Iris” cannot be opened because Apple cannot check it for malicious software**. These are examples of macOS warning wording, not prompts observed on a normally downloaded Iris copy.
+The macOS build sets macOS 14 as its minimum deployment target and ships only an Apple Silicon (arm64) binary; Intel Macs cannot run it. We launched the packaged app on macOS 26.7.3 (Apple Silicon), but have not tested it on macOS 14 itself.
+
+Prefer `Iris-macos.zip`: extract `Iris.app` and try to open the app. Depending on macOS version and policy, Gatekeeper may display **“Iris” cannot be opened because the developer cannot be verified** or **“Iris” cannot be opened because Apple cannot check it for malicious software**. These are examples of macOS warning wording, not prompts observed on a normally downloaded Iris copy.
 
 Only after confirming the official download and its SHA-256, and only for an unidentified-developer / unverified-app warning (not a malware or damage warning), you may choose Apple's documented per-app approval flow:
 

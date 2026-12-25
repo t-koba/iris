@@ -12,7 +12,9 @@ OS やウイルス対策ソフトが Iris をマルウェアと判定した場�
 
 ## macOS
 
-Iris には macOS 14 以降が必要です。`Iris-macos.zip` を選び、展開した `Iris.app` を開きます。macOS のバージョンやポリシーによって Gatekeeper が **“Iris” cannot be opened because the developer cannot be verified** または **“Iris” cannot be opened because Apple cannot check it for malicious software** と表示する場合があります。これらは macOS の警告文言の例であり、通常のダウンロードから Iris を起動した際に観察したものではありません。
+macOS ビルドは macOS 14 を最低デプロイメント対象に設定し、Apple Silicon（arm64）版のみを配布します。Intel Mac では動作しません。パッケージ内アプリの起動テストは macOS 26.7.3（Apple Silicon）で行い、macOS 14 自体では確認していません。
+
+`Iris-macos.zip` を選び、展開した `Iris.app` を開きます。macOS のバージョンやポリシーによって Gatekeeper が **“Iris” cannot be opened because the developer cannot be verified** または **“Iris” cannot be opened because Apple cannot check it for malicious software** と表示する場合があります。これらは macOS の警告文言の例であり、通常のダウンロードから Iris を起動した際に観察したものではありません。
 
 公式配布元と SHA-256 を確認し、かつ開発元不明・未確認アプリの警告である場合に限り（マルウェアや破損の警告には使わず）、Apple の案内するアプリ単体の承認手順を選べます。
 

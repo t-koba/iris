@@ -4,9 +4,14 @@ Iris is a cross-platform file manager for local disks, network shares, and cloud
 
 ## Choose your download
 
-- **macOS 14 or later:** `Iris-macos.zip` (app) or `Iris-macos.pkg` (installer).
+- **macOS 14 or later, Apple Silicon (arm64) only:** `Iris-macos.zip` (app) or `Iris-macos.pkg` (installer).
 - **Linux:** `iris_<version>_amd64.deb` for Debian/Ubuntu, or `Iris-linux-appdir.tar.gz` (an AppDir archive, not an AppImage). Only Ubuntu 24.04 LTS x86_64 is verified.
 - **Windows x64:** `Iris-windows.zip` (portable) or `Iris-windows-setup.exe` (per-user installer). Both require Microsoft's Visual C++ Redistributable for Visual Studio 2015–2022 (x64).
+
+## Tested environments
+
+Release-package startup checks passed on Ubuntu 24.04 LTS (x86_64), macOS 26.7.3 (Apple Silicon/arm64),
+and Windows Server 2025 (x64); the general CI suite also ran on Ubuntu 26.04 LTS. macOS 14.0 is the minimum deployment target for this build, but macOS 14 itself was not directly tested.
 
 Each artifact has a matching `.sha256` file. Verify it before installing; the unsigned-download warning below explains what a checksum can and cannot establish.
 
@@ -20,9 +25,15 @@ Iris は、ローカルディスク、ネットワーク共有、クラウドス
 
 ### ダウンロード
 
-- **macOS 14 以降:** `Iris-macos.zip`（アプリ）または `Iris-macos.pkg`（インストーラ）。
+- **macOS 14 以降、Apple Silicon（arm64）のみ:** `Iris-macos.zip`（アプリ）または `Iris-macos.pkg`（インストーラ）。
 - **Linux:** Debian/Ubuntu 向けの `iris_<version>_amd64.deb`、または `Iris-linux-appdir.tar.gz`（AppImage ではなく AppDir アーカイブ）。検証済み環境は Ubuntu 24.04 LTS x86_64 のみです。
 - **Windows x64:** `Iris-windows.zip`（ポータブル版）または `Iris-windows-setup.exe`（ユーザー単位のインストーラ）。どちらも Microsoft Visual C++ Redistributable for Visual Studio 2015–2022（x64）が必要です。
+
+## 検証環境
+
+リリース用パッケージの起動チェックは Ubuntu 24.04 LTS（x86_64）、macOS 26.7.3（Apple Silicon／arm64）、
+Windows Server 2025（x64）で成功しました。通常の CI テストは Ubuntu 26.04 LTS でも実行しました。
+macOS 14.0 はこのビルドの最低デプロイメント対象ですが、macOS 14 自体では直接実行確認していません。
 
 各ファイルに対応する `.sha256` をインストール前に照合してください。チェックサムの意味と未署名ダウンロードの注意は、下記の警告を確認してください。
 
