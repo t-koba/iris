@@ -553,6 +553,166 @@
       "source_note": ""
     },
     {
+      "package": "objc2-app-kit",
+      "version": "0.3.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "registry_checksum": "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c",
+      "license_id": "Apache-2.0",
+      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
+      "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
+      "file": "LICENSE-APACHE.txt",
+      "sha256": "0c9a5f6fe28e27015e12506ffe58c9e007cead169af9670ec15c1df0d14e4f2a",
+      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root."
+    },
+    {
+      "package": "objc2-cloud-kit",
+      "version": "0.3.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "registry_checksum": "73ad74d880bb43877038da939b7427bba67e9dd42004a18b809ba7d87cee241c",
+      "license_id": "Apache-2.0",
+      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
+      "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
+      "file": "LICENSE-APACHE.txt",
+      "sha256": "0c9a5f6fe28e27015e12506ffe58c9e007cead169af9670ec15c1df0d14e4f2a",
+      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root."
+    },
+    {
+      "package": "objc2-core-data",
+      "version": "0.3.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "registry_checksum": "0b402a653efbb5e82ce4df10683b6b28027616a2715e90009947d50b8dd298fa",
+      "license_id": "Apache-2.0",
+      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
+      "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
+      "file": "LICENSE-APACHE.txt",
+      "sha256": "0c9a5f6fe28e27015e12506ffe58c9e007cead169af9670ec15c1df0d14e4f2a",
+      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root."
+    },
+    {
+      "package": "objc2-core-foundation",
+      "version": "0.3.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "registry_checksum": "2a180dd8642fa45cdb7dd721cd4c11b1cadd4929ce112ebd8b9f5803cc79d536",
+      "license_id": "Apache-2.0",
+      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
+      "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
+      "file": "LICENSE-APACHE.txt",
+      "sha256": "0c9a5f6fe28e27015e12506ffe58c9e007cead169af9670ec15c1df0d14e4f2a",
+      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root."
+    },
+    {
+      "package": "objc2-core-graphics",
+      "version": "0.3.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "registry_checksum": "e022c9d066895efa1345f8e33e584b9f958da2fd4cd116792e15e07e4720a807",
+      "license_id": "Apache-2.0",
+      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
+      "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
+      "file": "LICENSE-APACHE.txt",
+      "sha256": "0c9a5f6fe28e27015e12506ffe58c9e007cead169af9670ec15c1df0d14e4f2a",
+      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root."
+    },
+    {
+      "package": "objc2-core-image",
+      "version": "0.3.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "registry_checksum": "e5d563b38d2b97209f8e861173de434bd0214cf020e3423a52624cd1d989f006",
+      "license_id": "Apache-2.0",
+      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
+      "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
+      "file": "LICENSE-APACHE.txt",
+      "sha256": "0c9a5f6fe28e27015e12506ffe58c9e007cead169af9670ec15c1df0d14e4f2a",
+      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root."
+    },
+    {
+      "package": "objc2-core-services",
+      "version": "0.3.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "registry_checksum": "583300ad934cba24ff5292aee751ecc070f7ca6b39a574cc21b7b5e588e06a0b",
+      "license_id": "Apache-2.0",
+      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
+      "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
+      "file": "LICENSE-APACHE.txt",
+      "sha256": "0c9a5f6fe28e27015e12506ffe58c9e007cead169af9670ec15c1df0d14e4f2a",
+      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root."
+    },
+    {
+      "package": "objc2-core-text",
+      "version": "0.3.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "registry_checksum": "0cde0dfb48d25d2b4862161a4d5fcc0e3c24367869ad306b0c9ec0073bfed92d",
+      "license_id": "Apache-2.0",
+      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
+      "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
+      "file": "LICENSE-APACHE.txt",
+      "sha256": "0c9a5f6fe28e27015e12506ffe58c9e007cead169af9670ec15c1df0d14e4f2a",
+      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root."
+    },
+    {
+      "package": "objc2-core-video",
+      "version": "0.3.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "registry_checksum": "d425caf1df73233f29fd8a5c3e5edbc30d2d4307870f802d18f00d83dc5141a6",
+      "license_id": "Apache-2.0",
+      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
+      "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
+      "file": "LICENSE-APACHE.txt",
+      "sha256": "0c9a5f6fe28e27015e12506ffe58c9e007cead169af9670ec15c1df0d14e4f2a",
+      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root."
+    },
+    {
+      "package": "objc2-quartz-core",
+      "version": "0.3.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "registry_checksum": "96c1358452b371bf9f104e21ec536d37a650eb10f7ee379fff67d2e08d537f1f",
+      "license_id": "Apache-2.0",
+      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
+      "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
+      "file": "LICENSE-APACHE.txt",
+      "sha256": "0c9a5f6fe28e27015e12506ffe58c9e007cead169af9670ec15c1df0d14e4f2a",
+      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root."
+    },
+    {
       "package": "pageant",
       "version": "0.2.5",
       "targets": [
@@ -830,123 +990,6 @@
       "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
     },
     {
-      "package": "objc2-app-kit",
-      "version": "0.3.2",
-      "targets": [
-        "aarch64-apple-darwin"
-      ],
-      "repository": "https://github.com/madsmtm/objc2",
-      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
-      "registry_checksum": "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c",
-      "license_id": "MIT",
-      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
-      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
-    },
-    {
-      "package": "objc2-cloud-kit",
-      "version": "0.3.2",
-      "targets": [
-        "aarch64-apple-darwin"
-      ],
-      "repository": "https://github.com/madsmtm/objc2",
-      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
-      "registry_checksum": "73ad74d880bb43877038da939b7427bba67e9dd42004a18b809ba7d87cee241c",
-      "license_id": "MIT",
-      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
-      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
-    },
-    {
-      "package": "objc2-core-data",
-      "version": "0.3.2",
-      "targets": [
-        "aarch64-apple-darwin"
-      ],
-      "repository": "https://github.com/madsmtm/objc2",
-      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
-      "registry_checksum": "0b402a653efbb5e82ce4df10683b6b28027616a2715e90009947d50b8dd298fa",
-      "license_id": "MIT",
-      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
-      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
-    },
-    {
-      "package": "objc2-core-foundation",
-      "version": "0.3.2",
-      "targets": [
-        "aarch64-apple-darwin"
-      ],
-      "repository": "https://github.com/madsmtm/objc2",
-      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
-      "registry_checksum": "2a180dd8642fa45cdb7dd721cd4c11b1cadd4929ce112ebd8b9f5803cc79d536",
-      "license_id": "MIT",
-      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
-      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
-    },
-    {
-      "package": "objc2-core-graphics",
-      "version": "0.3.2",
-      "targets": [
-        "aarch64-apple-darwin"
-      ],
-      "repository": "https://github.com/madsmtm/objc2",
-      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
-      "registry_checksum": "e022c9d066895efa1345f8e33e584b9f958da2fd4cd116792e15e07e4720a807",
-      "license_id": "MIT",
-      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
-      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
-    },
-    {
-      "package": "objc2-core-image",
-      "version": "0.3.2",
-      "targets": [
-        "aarch64-apple-darwin"
-      ],
-      "repository": "https://github.com/madsmtm/objc2",
-      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
-      "registry_checksum": "e5d563b38d2b97209f8e861173de434bd0214cf020e3423a52624cd1d989f006",
-      "license_id": "MIT",
-      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
-      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
-    },
-    {
-      "package": "objc2-core-services",
-      "version": "0.3.2",
-      "targets": [
-        "aarch64-apple-darwin"
-      ],
-      "repository": "https://github.com/madsmtm/objc2",
-      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
-      "registry_checksum": "583300ad934cba24ff5292aee751ecc070f7ca6b39a574cc21b7b5e588e06a0b",
-      "license_id": "MIT",
-      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
-      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
-    },
-    {
-      "package": "objc2-core-text",
-      "version": "0.3.2",
-      "targets": [
-        "aarch64-apple-darwin"
-      ],
-      "repository": "https://github.com/madsmtm/objc2",
-      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
-      "registry_checksum": "0cde0dfb48d25d2b4862161a4d5fcc0e3c24367869ad306b0c9ec0073bfed92d",
-      "license_id": "MIT",
-      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
-      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
-    },
-    {
-      "package": "objc2-core-video",
-      "version": "0.3.2",
-      "targets": [
-        "aarch64-apple-darwin"
-      ],
-      "repository": "https://github.com/madsmtm/objc2",
-      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
-      "registry_checksum": "d425caf1df73233f29fd8a5c3e5edbc30d2d4307870f802d18f00d83dc5141a6",
-      "license_id": "MIT",
-      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
-      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
-    },
-    {
       "package": "objc2-encode",
       "version": "4.1.0",
       "targets": [
@@ -983,19 +1026,6 @@
       "registry_checksum": "e3e0adef53c21f888deb4fa59fc59f7eb17404926ee8a6f59f5df0fd7f9f3272",
       "license_id": "MIT",
       "declared_expression": "MIT",
-      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
-    },
-    {
-      "package": "objc2-quartz-core",
-      "version": "0.3.2",
-      "targets": [
-        "aarch64-apple-darwin"
-      ],
-      "repository": "https://github.com/madsmtm/objc2",
-      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
-      "registry_checksum": "96c1358452b371bf9f104e21ec536d37a650eb10f7ee379fff67d2e08d537f1f",
-      "license_id": "MIT",
-      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
       "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
     }
   ]

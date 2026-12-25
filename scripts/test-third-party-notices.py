@@ -336,6 +336,8 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         root_only = f"iris-ui-shell v0.4.0 ({self.root_package['manifest_path']})\n"
         with self.assertRaisesRegex(ValueError, "pinned Cargo clarification is absent from target graph"):
             notices.cargo_about_config(TARGET, root_only)
+        with self.assertRaisesRegex(ValueError, "unpinned package: alpha 2.0.0"):
+            notices.cargo_about_config(TARGET, self.tree_output + "alpha v2.0.0\n")
 
     def test_about_config_uses_release_policy_and_allows_pinned_git_clarification(self):
         config = notices.cargo_about_config(TARGET, self.tree_output)

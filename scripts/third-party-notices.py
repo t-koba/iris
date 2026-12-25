@@ -270,6 +270,11 @@ def cargo_about_config(target: str, tree_output: str) -> str:
         existing = grouped.setdefault(row["package"], signature)
         require(existing == signature,
                 f"conflicting pinned upstream license sources for {row['package']}")
+    # cargo-about applies a clarification by crate name, not by version.
+    pinned = {(row["package"], row["version"]) for row in clarifications}
+    for name, version, is_path in tree_ids:
+        require(name not in grouped or (not is_path and (name, version) in pinned),
+                f"Cargo clarification would cover an unpinned package: {name} {version}")
     for crate, (license_id, source_commit, file, digest) in sorted(grouped.items()):
         lines.extend((
             f"[{crate}.clarify]",
