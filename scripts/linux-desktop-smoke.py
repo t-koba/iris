@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Observe startup of the release AppDir and installed DEB under private Xvfb."""
+"""Exercise the malformed JPEG XL preview in release packages under private Xvfb."""
 import argparse
 from contextlib import suppress
 import hashlib
@@ -30,6 +30,7 @@ ENTRYPOINTS = {"appdir": f"{APPDIR}/AppRun", "deb": "/usr/bin/Iris"}
 JXL_PANIC_CORPUS = (Path(__file__).resolve().parents[1]
                     / "crates/thumb-preview/fuzz/corpus/image_sniff/jxl_renderer_panic")
 JXL_PANIC_BYTES = bytes.fromhex("ff0aff0a02000701d50048")
+JXL_PANIC_MARKER = b"index out of bounds: the len is 4 but the index is 4"
 cancelled = None
 
 
@@ -270,9 +271,10 @@ def x11_timeout_diagnostic(pid, env):
     return snapshot
 
 
-def drain_stderr(fd, stopped, prefix):
+def drain_stderr(fd, stopped, prefix, decoder_panic_seen):
     # Keep draining after the prefix fills so a noisy child can still start.
     # Nonblocking reads let us stop even if a helper still holds the pipe open.
+    marker_tail = b""
     with suppress(OSError):
         os.set_blocking(fd, False)
         poller = select.poll()
@@ -287,7 +289,33 @@ def drain_stderr(fd, stopped, prefix):
                 continue
             if not chunk:
                 break
+            if not decoder_panic_seen.is_set():
+                candidate = marker_tail + chunk
+                if JXL_PANIC_MARKER in candidate:
+                    decoder_panic_seen.set()
+                marker_tail = candidate[-(len(JXL_PANIC_MARKER) - 1):]
             prefix.extend(chunk[:MAX_STDERR_BYTES + 1 - len(prefix)])
+
+
+def send_window_keys(window, env, *keys):
+    commands = (("windowfocus", "--sync", window),
+                *(('key', '--clearmodifiers', key) for key in keys))
+    for command in commands:
+        try:
+            result = subprocess.run(["xdotool", *command], env=env, timeout=2,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            raise SmokeError("could not interact with the Iris window") from None
+        require(result.returncode == 0, "could not interact with the Iris window")
+
+
+def request_malformed_preview(window, env):
+    send_window_keys(window, env, "End", "space")
+
+
+def close_malformed_preview(window, env):
+    send_window_keys(window, env, "Escape")
 
 
 def stderr_diagnostic(prefix, work, authority):
@@ -312,7 +340,7 @@ def stderr_diagnostic(prefix, work, authority):
 def sustain_window(executable, work, env, timeout, visible, stderr):
     sample = work / "sample"
     sample.mkdir()
-    (sample / "example.txt").write_text("Iris release startup fixture\n", encoding="utf-8")
+    # One entry makes End select the pinned sample before Space opens Quick Look.
     (sample / "malformed.jxl").write_bytes(pinned_jxl_panic_sample())
     start = time.monotonic()
     try:
@@ -337,10 +365,17 @@ def sustain_window(executable, work, env, timeout, visible, stderr):
             raise SmokeError(f"Iris {reason} before sustaining a visible window")
 
     stopped = Event()
-    reader = Thread(target=drain_stderr, args=(child.stderr.fileno(), stopped, stderr))
+    decoder_panic_seen = Event()
+    reader = Thread(target=drain_stderr, args=(child.stderr.fileno(), stopped, stderr,
+                                                decoder_panic_seen))
     try:
         reader.start()
         first_seen = {}
+        after_panic = {}
+        preview_requested = False
+        preview_window = None
+        preview_closed = False
+        saw_window = False
         deadline = start + timeout
         while (remaining := deadline - time.monotonic()) > 0:
             check_cancelled()
@@ -348,14 +383,33 @@ def sustain_window(executable, work, env, timeout, visible, stderr):
             windows = visible_windows(child.pid, env, min(2, remaining))
             now = time.monotonic()
             check_alive()
+            saw_window = saw_window or bool(windows)
             first_seen = {window: first_seen.get(window, now) for window in windows}
-            for since in first_seen.values():
-                if now <= deadline and now - since >= visible:
-                    return {"elapsed_seconds": round(now - start, 3), "visible_seconds": round(now - since, 3)}
+            if not preview_requested and any(now - since >= visible for since in first_seen.values()):
+                preview_window = sorted(windows)[0]
+                request_malformed_preview(preview_window, env)
+                preview_requested = True
+            if preview_requested and decoder_panic_seen.is_set():
+                if not preview_closed:
+                    close_malformed_preview(preview_window, env)
+                    preview_closed = True
+                    now = time.monotonic()
+                    after_panic.clear()
+                after_panic = {window: after_panic.get(window, now) for window in windows}
+                for since in after_panic.values():
+                    if now - since >= visible:
+                        return {"elapsed_seconds": round(now - start, 3),
+                                "visible_seconds": round(now - since, 3),
+                                "preview_requested": True, "decoder_panic_observed": True,
+                                "preview_closed": True}
             time.sleep(max(0, min(0.2, deadline - now)))
         diagnostic = x11_timeout_diagnostic(child.pid, env)
         check_cancelled()
         check_alive()
+        if not saw_window or not preview_requested:
+            raise StartupTimeout(diagnostic)
+        if not decoder_panic_seen.is_set():
+            raise SmokeError("malformed JPEG XL preview did not reach the decoder")
         raise StartupTimeout(diagnostic)
     finally:
         # There is no user data to save. Kill the group before reaping its

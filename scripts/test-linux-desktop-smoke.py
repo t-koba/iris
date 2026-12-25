@@ -21,8 +21,8 @@ SPEC.loader.exec_module(smoke)
 
 FIXTURE = b"""#!/bin/sh
 set -eu
-test -f "$1/example.txt"
-test -f ./example.txt
+test -f "$1/malformed.jxl"
+test -f ./malformed.jxl
 test -z "${SSH_AUTH_SOCK:-}${WAYLAND_DISPLAY:-}${HTTPS_PROXY:-}"
 for path in "$HOME" "$TMPDIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" \
     "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"; do
@@ -33,6 +33,8 @@ test "$XDG_DATA_DIRS" = /usr/local/share:/usr/share
 printf 'synthetic startup warning\n' >&2
 printf '%s' "$$" > "$HOME/pid"
 mv "$HOME/pid" "$HOME/ready"
+while [ ! -e "$XDG_RUNTIME_DIR/preview-requested" ]; do sleep 0.01; done
+printf 'index out of bounds: the len is 4 but the index is 4\n' >&2
 exec sleep 30
 """
 XDPYINFO = """
@@ -76,6 +78,8 @@ class StartupTest(unittest.TestCase):
         self.report = self.work / "audit" / "linux-desktop-startup.json"
         self.profiles = []
         self.children = []
+        self.input_events = []
+        self.decoder_success = True
         self.window_ids = lambda: "42\n"
         self.window_title = "Iris — sample\n"
         self.x11_outputs = {("xwininfo", "-root", "-children"): X11_TREE + "     0 children.\n"}
@@ -122,15 +126,21 @@ class StartupTest(unittest.TestCase):
                 os.waitpid(pid, os.WNOHANG)
 
     def xdotool(self, command, *, env, timeout, **_):
-        self.assertEqual(command, ["xdotool", "search", "--onlyvisible", "--all", "--maxdepth", "1",
-                                   "--pid", str(self.children[-1])])
         self.assertGreater(timeout, 0)
         self.assertLessEqual(timeout, 2)
-        marker = Path(env["HOME"]) / "ready"
-        ids = self.window_ids() if marker.is_file() else ""
-        if marker.is_file():
-            self.assertEqual(marker.read_text(), command[-1])
-        return subprocess.CompletedProcess(command, 0 if ids else 1, ids, "")
+        if command[1] == "search":
+            self.assertEqual(command, ["xdotool", "search", "--onlyvisible", "--all", "--maxdepth", "1",
+                                       "--pid", str(self.children[-1])])
+            marker = Path(env["HOME"]) / "ready"
+            ids = self.window_ids() if marker.is_file() else ""
+            if marker.is_file():
+                self.assertEqual(marker.read_text(), command[-1])
+            return subprocess.CompletedProcess(command, 0 if ids else 1, ids, "")
+        self.input_events.append(tuple(command))
+        if command[1] == "key" and command[-1] == "space" and self.decoder_success:
+            (Path(env["XDG_RUNTIME_DIR"]) / "preview-requested").touch()
+        return subprocess.CompletedProcess(command, 0, "", "")
+
 
     def make_archive(self, binary=FIXTURE, extra=()):
         with tarfile.open(self.archive, "w:gz") as tar:
@@ -172,9 +182,28 @@ class StartupTest(unittest.TestCase):
             self.assertNotIn("stderr", launch)
             self.assertNotIn("x11_timeout", launch)
             self.assertGreaterEqual(launch["visible_seconds"], 0.25)
+            self.assertTrue(launch["preview_requested"])
+            self.assertTrue(launch["decoder_panic_observed"])
+            self.assertTrue(launch["preview_closed"])
             self.assertEqual(launch["display"], {"server": "Xvfb", "display": ":99", "screen": 0,
                                                 "width": 1280, "height": 800, "depth": 24})
         self.assertEqual(len(set(self.profiles)), 2)
+        self.assertEqual(self.input_events[:5], [
+            ("xdotool", "windowfocus", "--sync", "42"),
+            ("xdotool", "key", "--clearmodifiers", "End"),
+            ("xdotool", "key", "--clearmodifiers", "space"),
+            ("xdotool", "windowfocus", "--sync", "42"),
+            ("xdotool", "key", "--clearmodifiers", "Escape"),
+        ])
+
+    def test_visible_window_without_decoder_panic_fails_the_smoke(self):
+        self.make_archive()
+        self.decoder_success = False
+        ok, report = self.run_phase(timeout=0.65, visible=0.1)
+        self.assertFalse(ok, report)
+        self.assertEqual(report["launches"]["appdir"]["detail"],
+                         "malformed JPEG XL preview did not reach the decoder")
+        self.assertTrue(any(command[-1:] == ("space",) for command in self.input_events))
 
     def test_pid_matched_visible_window_still_requires_the_iris_title(self):
         self.make_archive()
