@@ -1,6 +1,6 @@
 # Iris — first public release
 
-Iris is a cross-platform file manager for local disks, network shares, and cloud storage. Browse local folders, NFS/SMB shares, SFTP, S3, pCloud, Google Drive, OneDrive, and HTTPS WebDAV in one workspace. Two panes, tabs, list/grid views, and virtual scrolling help with large folders; previews cover common photos, embedded RAW images, video, and PDFs. Search includes names, file details, GPS bounds, subfolders, and PDF text.
+Iris is a cross-platform file manager for local disks, network shares, and cloud storage. Browse local folders, NFS/SMB shares, SFTP, S3, pCloud, Google Drive, OneDrive, and HTTPS WebDAV in one workspace. Two panes, tabs, list/grid views, and virtual scrolling help with large folders; previews cover common photos, embedded RAW images, video, and PDFs. Search includes names, file details, GPS bounds, subfolders, and PDF text. On Windows, local folder names and basic metadata are fetched in batches to keep large listings responsive.
 
 ## Downloads
 
@@ -20,7 +20,7 @@ This is Iris's first public release. Native screen-reader support is not availab
 
 ## 日本語
 
-Iris は、ローカルディスク、ネットワーク共有、クラウドストレージを一つの画面で扱うクロスプラットフォームのファイルマネージャーです。ローカルフォルダー、NFS/SMB、SFTP、S3、pCloud、Google Drive、OneDrive、HTTPS WebDAV を閲覧できます。2 ペイン、タブ、リスト／グリッド表示、大きなフォルダー向けの仮想スクロールを備え、一般的な写真、RAW の埋め込みプレビュー、動画、PDF をプレビューできます。名前やファイル情報、GPS 範囲、サブフォルダー、PDF 本文で検索できます。
+Iris は、ローカルディスク、ネットワーク共有、クラウドストレージを一つの画面で扱うクロスプラットフォームのファイルマネージャーです。ローカルフォルダー、NFS/SMB、SFTP、S3、pCloud、Google Drive、OneDrive、HTTPS WebDAV を閲覧できます。2 ペイン、タブ、リスト／グリッド表示、大きなフォルダー向けの仮想スクロールを備え、一般的な写真、RAW の埋め込みプレビュー、動画、PDF をプレビューできます。名前やファイル情報、GPS 範囲、サブフォルダー、PDF 本文で検索できます。Windows ではローカルフォルダーの名前と基本情報を一括取得し、大きなフォルダーでも一覧表示の応答性を保ちます。
 
 ### ダウンロード
 

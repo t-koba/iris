@@ -1,5 +1,7 @@
 #[cfg(any(target_os = "macos", test))]
 mod macos_listing;
+#[cfg(any(target_os = "windows", test))]
+mod windows_listing;
 
 #[cfg(test)]
 use super::staged_write::install_with_conflict_using;
@@ -100,7 +102,7 @@ struct RawListEntry {
     name: String,
     entry_type: RawEntryType,
     /// Size and times the directory read itself already returned, when it
-    /// returns any (the macOS bulk reader). `None` on every other path.
+    /// returns any (native bulk readers). `None` on every other path.
     bulk_attrs: Option<BulkAttrs>,
 }
 
@@ -130,10 +132,12 @@ impl From<std::io::Result<std::fs::FileType>> for RawEntryType {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(windows)))]
 type DirectoryReader = std::fs::ReadDir;
 #[cfg(target_os = "macos")]
 type DirectoryReader = macos_listing::BulkDir;
+#[cfg(windows)]
+type DirectoryReader = windows_listing::BulkDir;
 
 struct LocalListCursorState {
     read_dir: Option<DirectoryReader>,
@@ -569,7 +573,7 @@ fn local_name_entry(
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(windows)))]
 fn open_directory(path: PathBuf) -> std::io::Result<DirectoryReader> {
     std::fs::read_dir(path)
 }
@@ -577,8 +581,12 @@ fn open_directory(path: PathBuf) -> std::io::Result<DirectoryReader> {
 fn open_directory(path: PathBuf) -> std::io::Result<DirectoryReader> {
     macos_listing::BulkDir::open(path)
 }
+#[cfg(windows)]
+fn open_directory(path: PathBuf) -> std::io::Result<DirectoryReader> {
+    windows_listing::BulkDir::open(path)
+}
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(windows)))]
 fn read_directory_batch(
     read_dir: &mut DirectoryReader,
     want: usize,
@@ -597,6 +605,14 @@ fn read_directory_batch(
         }
     }
     None
+}
+#[cfg(target_os = "windows")]
+fn read_directory_batch(
+    read_dir: &mut DirectoryReader,
+    want: usize,
+    raw: &mut Vec<RawListEntry>,
+) -> Option<std::io::Error> {
+    read_dir.read_batch(want, raw)
 }
 #[cfg(target_os = "macos")]
 fn read_directory_batch(

@@ -11,8 +11,8 @@ from pathlib import Path
 AUDIT_ROOTS = ("crates", "prototype/windows-ffmpeg/preview-smoke/src")
 
 # Reviewed low-level boundaries only: filesystem/handle operations (including
-# Windows filesystem safety, LocalFS move-pin and thumbnail enumeration), Cloud
-# Files placeholder probing, preview ABIs, the block ABI facade, macOS menu
+# Windows directory enumeration, LocalFS move-pin and thumbnail enumeration),
+# Cloud Files placeholder probing, preview ABIs, the block ABI facade, macOS menu
 # bridge, and installed-smoke module discovery. The video boundary keeps
 # AVFrame.format raw; PDF smoke uses Win32 module-path queries. Adding a file
 # requires review.
@@ -21,6 +21,7 @@ ALLOWED_FILES = frozenset(
         "crates/backends/src/common.rs",
         "crates/backends/src/common/windows.rs",
         "crates/backends/src/localfs/adapter/macos_listing.rs",
+        "crates/backends/src/localfs/adapter/windows_listing.rs",
         "crates/backends/src/localfs/reflink.rs",
         "crates/backends/src/localfs/stable_id.rs",
         "crates/backends/src/localfs/move_pin/windows.rs",
