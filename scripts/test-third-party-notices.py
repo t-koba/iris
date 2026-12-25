@@ -12,6 +12,7 @@ SCRIPT = Path(__file__).with_name("third-party-notices.py")
 spec = importlib.util.spec_from_file_location("third_party_notices", SCRIPT)
 notices = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(notices)
+CARGO_RUNTIME_TREE = notices.cargo_runtime_tree
 TARGET = "x86_64-unknown-linux-gnu"
 
 
@@ -46,14 +47,14 @@ class ThirdPartyNoticesTests(unittest.TestCase):
             "source": None, "manifest_path": str(self.root / "workspace/crates/ui-shell/Cargo.toml"),
             "targets": [{"kind": ["bin"]}], "authors": [],
         }
-        self.metadata = {
-            "packages": [self.package, self.root_package],
-            "resolve": {"root": self.root_id, "nodes": [
-                {"id": self.root_id, "deps": [{"pkg": self.package_id, "dep_kinds": [{"kind": None}]}]},
-                {"id": self.package_id, "deps": []},
-            ]},
-        }
+        self.catalog = {"packages": [self.package, self.root_package]}
+        self.tree_output = (
+            f"iris-ui-shell v0.4.0 ({self.root_package['manifest_path']})\nalpha v1.0.0\n")
         self.data = {
+            "crates": [
+                {"package": self.package, "license": "MIT"},
+                {"package": self.root_package, "license": "Ignore"},
+            ],
             "overview": [{"id": "MIT", "name": "MIT", "count": 1}],
             "licenses": [{
                 "id": "MIT", "text": self.license_text, "source_path": str(self.license_path),
@@ -75,9 +76,12 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         ))
         self.font_patch.start()
         self.addCleanup(self.font_patch.stop)
+        self.tree_patch = patch.object(notices, "cargo_runtime_tree", return_value=self.tree_output)
+        self.tree_patch.start()
+        self.addCleanup(self.tree_patch.stop)
 
     def test_render_includes_target_packages_license_notice_and_font(self):
-        document, manifest = notices.render(self.data, self.metadata, TARGET)
+        document, manifest = notices.render(self.data, TARGET, self.tree_output)
         text = document.decode("utf-8")
         self.assertIn("alpha 1.0.0 — MIT", text)
         self.assertNotIn("Alpha Author", text)
@@ -105,7 +109,7 @@ class ThirdPartyNoticesTests(unittest.TestCase):
                 "registry_checksum": self.registry_checksum, "license_id": "CC0-1.0",
                 "declared_expression": "CC0-1.0",
             }], "unresolved": []}), encoding="utf-8")
-        document, manifest = notices.render(self.data, self.metadata, TARGET)
+        document, manifest = notices.render(self.data, TARGET, self.tree_output)
         row = manifest["license_texts"][0]
         self.assertEqual(row["source_kind"], "canonical-public-dedication")
         self.assertEqual(row["source_sha256"], row["sha256"])
@@ -117,7 +121,7 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         self.license_path.unlink()
         self.data["licenses"][0].update(text="Canonical MIT terms\n", source_path=None)
         with self.assertRaisesRegex(ValueError, "no package or pinned upstream source.*alpha 1.0.0"):
-            notices.render(self.data, self.metadata, TARGET)
+            notices.render(self.data, TARGET, self.tree_output)
 
     def test_unresolved_pinned_crate_is_named_and_rejected(self):
         self.license_path.unlink()
@@ -134,19 +138,19 @@ class ThirdPartyNoticesTests(unittest.TestCase):
             }]}), encoding="utf-8")
         self.data["licenses"][0].update(text="Canonical MIT terms\n", source_path=None)
         with self.assertRaisesRegex(ValueError, "alpha 1.0.0: Upstream has no version-bound MIT notice"):
-            notices.render(self.data, self.metadata, TARGET)
+            notices.render(self.data, TARGET, self.tree_output)
 
     def test_package_license_source_must_be_inside_an_attributed_crate(self):
         external = self.root / "outside-license.txt"
         external.write_text("not an alpha license", encoding="utf-8")
         self.data["licenses"][0]["source_path"] = str(external)
         with self.assertRaisesRegex(ValueError, "license source file is missing"):
-            notices.render(self.data, self.metadata, TARGET)
+            notices.render(self.data, TARGET, self.tree_output)
 
     def test_package_license_uses_exact_attributed_file_bytes(self):
         source_text = self.license_path.read_text(encoding="utf-8")
         self.data["licenses"][0]["text"] = "different cargo-about text"
-        document, manifest = notices.render(self.data, self.metadata, TARGET)
+        document, manifest = notices.render(self.data, TARGET, self.tree_output)
         row = manifest["license_texts"][0]
         self.assertEqual(row["sha256"], notices.sha256(source_text.encode("utf-8")))
         self.assertEqual(row["source_sha256"], row["sha256"])
@@ -158,38 +162,67 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         self.license_path.write_text(text, encoding="utf-8")
         self.data["licenses"][0]["text"] = text
         with self.assertRaisesRegex(ValueError, "unresolved license placeholder.*alpha 1.0.0"):
-            notices.render(self.data, self.metadata, TARGET)
+            notices.render(self.data, TARGET, self.tree_output)
 
     def test_package_without_any_license_text_is_rejected(self):
         self.data["licenses"][0]["used_by"] = []
         with self.assertRaisesRegex(ValueError, "license text or package attribution is missing"):
-            notices.render(self.data, self.metadata, TARGET)
+            notices.render(self.data, TARGET, self.tree_output)
 
-    def test_license_attribution_cannot_escape_cargo_metadata(self):
+    def test_license_attribution_cannot_escape_cargo_about_catalog(self):
         self.data["licenses"][0]["used_by"][0]["crate"]["id"] = "registry+other#rogue@1.0.0"
-        with self.assertRaisesRegex(ValueError, "absent from Cargo metadata"):
-            notices.render(self.data, self.metadata, TARGET)
+        with self.assertRaisesRegex(ValueError, "unknown package: alpha 1.0.0"):
+            notices.render(self.data, TARGET, self.tree_output)
 
-    def test_runtime_graph_excludes_build_and_proc_macro_dependencies(self):
-        build_id = "registry+example#build-only@1.0.0"
-        macro_id = "registry+example#macro@1.0.0"
-        macro_dep = "registry+example#macro-dep@1.0.0"
+    def test_runtime_graph_uses_only_product_tree_packages(self):
         graph = {"packages": [
             dict(self.root_package), dict(self.package),
-            {"id": build_id, "name": "build-only", "source": "registry+example", "targets": [{"kind": ["lib"]}]},
-            {"id": macro_id, "name": "macro", "source": "registry+example", "targets": [{"kind": ["proc-macro"]}]},
-            {"id": macro_dep, "name": "macro-dep", "source": "registry+example", "targets": [{"kind": ["lib"]}]},
-        ], "resolve": {"root": self.root_id, "nodes": [
-            {"id": self.root_id, "deps": [
-                {"pkg": self.package_id, "dep_kinds": [{"kind": None}]},
-                {"pkg": build_id, "dep_kinds": [{"kind": "build"}]},
-            ]},
-            {"id": self.package_id, "deps": [{"pkg": macro_id, "dep_kinds": [{"kind": None}]}]},
-            {"id": build_id, "deps": []},
-            {"id": macro_id, "deps": [{"pkg": macro_dep, "dep_kinds": [{"kind": None}]}]},
-            {"id": macro_dep, "deps": []},
-        ]}}
-        self.assertEqual(notices.runtime_external_package_ids(graph), {self.package_id})
+            {"id": "registry+example#build-only@1.0.0", "name": "build-only", "version": "1.0.0",
+             "source": "registry+example"},
+            {"id": "registry+example#macro@1.0.0", "name": "macro", "version": "1.0.0",
+             "source": "registry+example"},
+            {"id": "registry+example#macro-dep@1.0.0", "name": "macro-dep", "version": "1.0.0",
+             "source": "registry+example"},
+            {"id": "registry+example#other-target@1.0.0", "name": "other-target", "version": "1.0.0",
+             "source": "registry+example"},
+        ], "resolve": {"root": self.root_id}}
+        tree = f"iris-ui-shell v0.4.0 ({self.root_package['manifest_path']})\nalpha v1.0.0\n"
+        self.assertEqual(notices.runtime_external_package_ids(graph, tree), {self.package_id})
+
+    def test_runtime_graph_rejects_unknown_or_ambiguous_tree_packages(self):
+        root = f"iris-ui-shell v0.4.0 ({self.root_package['manifest_path']})\n"
+        with self.assertRaisesRegex(ValueError, "absent from cargo-about catalog: rogue 1.0.0"):
+            notices.runtime_external_package_ids(
+                self.catalog, root + "rogue v1.0.0\n")
+        duplicate = dict(self.package, id="registry+other#alpha@1.0.0",
+                         source="registry+other")
+        catalog = dict(self.catalog, packages=[*self.catalog["packages"], duplicate])
+        with self.assertRaisesRegex(ValueError, "ambiguous Cargo product tree package identity"):
+            notices.runtime_external_package_ids(catalog, root + "alpha v1.0.0\n")
+
+    def test_runtime_tree_is_rooted_and_target_filtered(self):
+        completed = notices.subprocess.CompletedProcess(
+            ["cargo", "tree"], 0, stdout=b"root\n", stderr=b"")
+        manifest = self.root / "workspace" / "crates" / "ui-shell" / "Cargo.toml"
+        with patch.object(notices, "MANIFEST", manifest), \
+             patch.object(notices.subprocess, "run", return_value=completed) as run:
+            self.assertEqual(CARGO_RUNTIME_TREE(TARGET), "root\n")
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[argv.index("--target") + 1], TARGET)
+        self.assertEqual(argv[argv.index("--edges") + 1], "normal,no-proc-macro")
+        self.assertEqual(argv[argv.index("--package") + 1], "iris-ui-shell")
+        self.assertEqual(argv[argv.index("--manifest-path") + 1], "workspace/crates/ui-shell/Cargo.toml")
+        self.assertIn("--locked", argv)
+        self.assertIn("--offline", argv)
+
+    def test_runtime_tree_failure_is_not_ignored(self):
+        failed = notices.subprocess.CompletedProcess(
+            ["cargo", "tree"], 1, stdout=b"", stderr=b"dependency resolution failed")
+        manifest = self.root / "workspace" / "crates" / "ui-shell" / "Cargo.toml"
+        with patch.object(notices, "MANIFEST", manifest), \
+             patch.object(notices.subprocess, "run", return_value=failed):
+            with self.assertRaisesRegex(ValueError, "Cargo product dependency graph failed"):
+                CARGO_RUNTIME_TREE(TARGET)
 
     def test_git_clarification_is_pinned_to_published_crate_bytes(self):
         target = "aarch64-apple-darwin"
@@ -215,15 +248,15 @@ class ThirdPartyNoticesTests(unittest.TestCase):
             "id": "Apache-2.0", "text": source_text, "source_path": "alpha/LICENSE-APACHE",
             "used_by": [{"crate": {"id": self.package_id, "name": "alpha", "version": "1.0.0"}}],
         }]
-        conf = notices.cargo_about_config(target, self.metadata)
+        conf = notices.cargo_about_config(target, self.tree_output)
         parsed = tomllib.loads(conf)
         self.assertEqual(parsed["alpha"]["clarify"]["license"], "Apache-2.0")
         self.assertEqual(parsed["alpha"]["clarify"]["override-git-commit"], source_commit)
         self.assertEqual(parsed["alpha"]["clarify"]["git"][0], {
             "path": "alpha/LICENSE-APACHE", "checksum": source_sha,
         })
-        packages, license_texts, clarifications, public_dedications = notices.parse_about_data(
-            self.data, self.metadata, target)
+        packages, license_texts, clarifications, public_dedications, _catalog = notices.parse_about_data(
+            self.data, target, self.tree_output)
         self.assertEqual(packages[0]["license_ids"], ["Apache-2.0"])
         self.assertEqual(packages[0]["declared_license"], "Apache-2.0 OR MIT")
         self.assertEqual(license_texts[0]["source_kind"], "upstream-git")
@@ -247,7 +280,7 @@ class ThirdPartyNoticesTests(unittest.TestCase):
             "sha256": "c" * 64,
         }], "public_dedications": [], "unresolved": []}), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "Cargo package commit changed"):
-            notices.cargo_about_config(target, self.metadata)
+            notices.target_clarifications(target, self.catalog)
 
     def test_font_source_is_hash_pinned(self):
         self.font_path.write_text("changed font text\n", encoding="utf-8")
@@ -256,12 +289,27 @@ class ThirdPartyNoticesTests(unittest.TestCase):
 
     def test_cargo_authors_are_not_used_as_copyright_evidence(self):
         self.package["authors"] = ["Alpha Author"]
-        document, manifest = notices.render(self.data, self.metadata, TARGET)
+        document, manifest = notices.render(self.data, TARGET, self.tree_output)
         self.assertNotIn("Alpha Author", document.decode("utf-8"))
         self.assertNotIn("authors", manifest["packages"][0])
 
+    def test_about_config_rejects_clarification_outside_the_target_graph(self):
+        row = {
+            "package": "alpha", "version": "1.0.0", "targets": [TARGET],
+            "repository": "https://github.com/example/alpha", "package_commit": "a" * 40,
+            "registry_checksum": self.registry_checksum, "source_commit": "a" * 40,
+            "file": "alpha/LICENSE", "sha256": "c" * 64, "license_id": "MIT",
+            "declared_expression": "MIT", "source_note": "",
+        }
+        self.crate_config.write_text(json.dumps({"schema": 2, "clarifications": [row],
+                                                 "public_dedications": [], "unresolved": []}),
+                                    encoding="utf-8")
+        root_only = f"iris-ui-shell v0.4.0 ({self.root_package['manifest_path']})\n"
+        with self.assertRaisesRegex(ValueError, "pinned Cargo clarification is absent from target graph"):
+            notices.cargo_about_config(TARGET, root_only)
+
     def test_about_config_uses_release_policy_and_allows_pinned_git_clarification(self):
-        config = notices.cargo_about_config(TARGET, self.metadata)
+        config = notices.cargo_about_config(TARGET, self.tree_output)
         policy = json.loads((SCRIPT.parent / "release-policy.json").read_text(encoding="utf-8"))
         parsed = tomllib.loads(config)
         self.assertEqual(parsed["targets"], [TARGET])
@@ -290,8 +338,7 @@ class ThirdPartyNoticesTests(unittest.TestCase):
     def test_generate_binds_written_file_to_manifest(self):
         output = self.root / "stage" / "THIRD-PARTY-NOTICES.txt"
         manifest_path = self.root / "evidence" / "notices.json"
-        with patch.object(notices, "cargo_about_data", return_value=self.data), \
-             patch.object(notices, "cargo_metadata", return_value=self.metadata):
+        with patch.object(notices, "cargo_about_data", return_value=self.data):
             manifest = notices.generate(TARGET, output, manifest_path,
                                         "Iris.AppDir/usr/share/doc/iris/THIRD-PARTY-NOTICES.txt")
         self.assertEqual(manifest["artifact_path"], "Iris.AppDir/usr/share/doc/iris/THIRD-PARTY-NOTICES.txt")
