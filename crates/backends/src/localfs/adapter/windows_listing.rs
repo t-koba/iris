@@ -148,7 +148,7 @@ mod native {
     #[repr(align(8))]
     struct AlignedBuffer([u8; BUFFER_BYTES]);
 
-    pub(super) struct BulkDir {
+    pub(in crate::localfs::adapter) struct BulkDir {
         dir: PathBuf,
         file: Option<File>,
         buffer: Box<AlignedBuffer>,
@@ -159,7 +159,7 @@ mod native {
     }
 
     impl BulkDir {
-        pub(super) fn open(dir: PathBuf) -> io::Result<Self> {
+        pub(in crate::localfs::adapter) fn open(dir: PathBuf) -> io::Result<Self> {
             let file = open_handle(&dir).ok();
             let fallback = if file.is_some() {
                 None
@@ -178,11 +178,11 @@ mod native {
         }
 
         #[cfg(test)]
-        pub(super) fn used_fallback(&self) -> bool {
+        pub(in crate::localfs::adapter) fn used_fallback(&self) -> bool {
             self.fallback.is_some()
         }
 
-        pub(super) fn read_batch(
+        pub(in crate::localfs::adapter) fn read_batch(
             &mut self,
             want: usize,
             raw: &mut Vec<super::super::RawListEntry>,
