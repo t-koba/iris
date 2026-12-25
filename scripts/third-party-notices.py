@@ -441,26 +441,26 @@ def cargo_about_catalog(data: dict) -> dict:
 
 
 def runtime_external_package_ids(catalog: dict, tree_output: str) -> set[str]:
-    """Map the exact product-rooted Cargo tree to cargo-about's package catalog."""
+    """Map external runtime crates; first-party workspace paths need no third-party notice."""
     packages = {package["id"]: package for package in catalog.get("packages", [])}
     by_identity = {}
     for package in packages.values():
-        key = (package["name"], package["version"], package.get("source") is None)
+        key = (package["name"], package["version"])
         by_identity.setdefault(key, []).append(package)
     runtime = set()
     root_seen = False
     for tree_package in parse_cargo_tree(tree_output):
-        key = (tree_package["name"], tree_package["version"], tree_package["is_path"])
-        candidates = by_identity.get(key, [])
         name, version = tree_package["name"], tree_package["version"]
+        if tree_package["is_path"]:
+            # `private.ignore` removes first-party workspace crates from
+            # cargo-about's catalog; their code is not a third-party notice.
+            root_seen |= name == "iris-ui-shell"
+            continue
+        candidates = by_identity.get((name, version), [])
         require(candidates, f"Cargo product tree package is absent from cargo-about catalog: {name} {version}")
         require(len(candidates) == 1,
                 f"ambiguous Cargo product tree package identity: {name} {version}")
-        package = candidates[0]
-        if package["name"] == "iris-ui-shell" and package.get("source") is None:
-            root_seen = True
-        elif package.get("source") is not None:
-            runtime.add(package["id"])
+        runtime.add(candidates[0]["id"])
     require(root_seen, "Cargo product tree does not contain the Iris root")
     return runtime
 

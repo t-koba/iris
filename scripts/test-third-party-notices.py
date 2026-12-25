@@ -176,7 +176,7 @@ class ThirdPartyNoticesTests(unittest.TestCase):
 
     def test_runtime_graph_uses_only_product_tree_packages(self):
         graph = {"packages": [
-            dict(self.root_package), dict(self.package),
+            dict(self.package),
             {"id": "registry+example#build-only@1.0.0", "name": "build-only", "version": "1.0.0",
              "source": "registry+example"},
             {"id": "registry+example#macro@1.0.0", "name": "macro", "version": "1.0.0",
@@ -186,11 +186,17 @@ class ThirdPartyNoticesTests(unittest.TestCase):
             {"id": "registry+example#other-target@1.0.0", "name": "other-target", "version": "1.0.0",
              "source": "registry+example"},
         ], "resolve": {"root": self.root_id}}
-        tree = f"iris-ui-shell v0.4.0 ({self.root_package['manifest_path']})\nalpha v1.0.0\n"
+        tree = (
+            f"iris-ui-shell v0.4.0 ({self.root_package['manifest_path']})\n"
+            "iris-auth v0.4.0 (/fixture/crates/auth)\n"
+            "alpha v1.0.0\n"
+        )
         self.assertEqual(notices.runtime_external_package_ids(graph, tree), {self.package_id})
 
     def test_runtime_graph_rejects_unknown_or_ambiguous_tree_packages(self):
         root = f"iris-ui-shell v0.4.0 ({self.root_package['manifest_path']})\n"
+        with self.assertRaisesRegex(ValueError, "does not contain the Iris root"):
+            notices.runtime_external_package_ids(self.catalog, "alpha v1.0.0\n")
         with self.assertRaisesRegex(ValueError, "absent from cargo-about catalog: rogue 1.0.0"):
             notices.runtime_external_package_ids(
                 self.catalog, root + "rogue v1.0.0\n")
