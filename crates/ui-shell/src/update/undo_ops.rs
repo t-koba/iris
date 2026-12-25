@@ -180,6 +180,15 @@ fn validate_undo_item_path(
         Err(_) if expected_size.is_none() && expected_mtime.is_none() => return Ok(()),
         Err(error) => return Err(format!("{} is no longer valid: {error}", path.display())),
     };
+    validate_undo_item_metadata(path, &metadata, expected_size, expected_mtime)
+}
+
+fn validate_undo_item_metadata(
+    path: &Path,
+    metadata: &std::fs::Metadata,
+    expected_size: Option<u64>,
+    expected_mtime: Option<std::time::SystemTime>,
+) -> Result<(), String> {
     if let Some(expected_size) = expected_size {
         if metadata.len() != expected_size {
             return Err(format!("{} changed since the operation", path.display()));
@@ -519,30 +528,68 @@ pub(crate) async fn restore_trash_undo_items(
     })
 }
 
-pub(crate) async fn trash_paths_for_undo(paths: Vec<PathBuf>) -> Result<TrashPathsOutcome, String> {
+type TrashExpectedSnapshot = Option<(Option<u64>, Option<std::time::SystemTime>)>;
+
+async fn preflight_trash_paths(
+    paths: Vec<(PathBuf, TrashExpectedSnapshot)>,
+) -> (
+    Vec<PathBuf>,
+    HashMap<PathBuf, std::fs::Metadata>,
+    Vec<iris_platform_integration::trash::TrashFailure>,
+) {
+    let mut valid_paths = Vec::with_capacity(paths.len());
     let mut metadata = HashMap::with_capacity(paths.len());
-    for path in &paths {
-        metadata.insert(
-            path.clone(),
-            tokio::fs::metadata(path)
-                .await
-                .map_err(|error| format!("{} is no longer valid: {error}", path.display()))?,
-        );
+    let mut failures = Vec::new();
+    for (path, expected) in paths {
+        match tokio::fs::metadata(&path).await {
+            Ok(file_metadata) => {
+                if let Some((size, mtime)) = expected {
+                    if let Err(message) =
+                        validate_undo_item_metadata(&path, &file_metadata, size, mtime)
+                    {
+                        failures
+                            .push(iris_platform_integration::trash::TrashFailure { path, message });
+                        continue;
+                    }
+                }
+                metadata.insert(path.clone(), file_metadata);
+                valid_paths.push(path);
+            }
+            Err(error) => failures.push(iris_platform_integration::trash::TrashFailure {
+                message: format!("{} is no longer valid: {error}", path.display()),
+                path,
+            }),
+        }
     }
-    let batch = tokio::task::spawn_blocking(move || {
-        iris_platform_integration::trash::trash_files_with_receipts(&paths)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-    .map_err(|error| error.to_string())?;
+    (valid_paths, metadata, failures)
+}
+
+async fn trash_paths_for_undo_with_expected(
+    paths: Vec<(PathBuf, TrashExpectedSnapshot)>,
+) -> Result<TrashPathsOutcome, String> {
+    let (paths, metadata, mut failures) = preflight_trash_paths(paths).await;
+    let batch = if paths.is_empty() {
+        iris_platform_integration::trash::TrashBatchResult::default()
+    } else {
+        tokio::task::spawn_blocking(move || {
+            iris_platform_integration::trash::trash_files_with_receipts(&paths)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?
+    };
     let mut items = Vec::with_capacity(batch.receipts.len());
     for receipt in batch.receipts {
-        let file_metadata = metadata.get(&receipt.original_path).ok_or_else(|| {
-            format!(
-                "{} has no pre-delete metadata for undo",
-                receipt.original_path.display()
-            )
-        })?;
+        let Some(file_metadata) = metadata.get(&receipt.original_path) else {
+            failures.push(iris_platform_integration::trash::TrashFailure {
+                message: format!(
+                    "{} has no pre-delete metadata for undo",
+                    receipt.original_path.display()
+                ),
+                path: receipt.original_path,
+            });
+            continue;
+        };
         items.push(UndoItem {
             destination_path: receipt.original_path.clone(),
             source_path: receipt.original_path,
@@ -560,10 +607,24 @@ pub(crate) async fn trash_paths_for_undo(paths: Vec<PathBuf>) -> Result<TrashPat
             copy_undo_guard: None,
         });
     }
-    Ok(TrashPathsOutcome {
-        items,
-        failures: batch.failures,
-    })
+    failures.extend(batch.failures);
+    Ok(TrashPathsOutcome { items, failures })
+}
+
+pub(crate) async fn trash_paths_for_undo(paths: Vec<PathBuf>) -> Result<TrashPathsOutcome, String> {
+    trash_paths_for_undo_with_expected(paths.into_iter().map(|path| (path, None)).collect()).await
+}
+
+pub(crate) async fn trash_items_for_redo(
+    items: Vec<UndoItem>,
+) -> Result<TrashPathsOutcome, String> {
+    trash_paths_for_undo_with_expected(
+        items
+            .into_iter()
+            .map(|item| (item.source_path, Some((item.size, item.mtime))))
+            .collect(),
+    )
+    .await
 }
 
 pub(crate) fn undo_success_message(op: &UndoableOp) -> String {

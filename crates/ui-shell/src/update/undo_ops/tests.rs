@@ -140,33 +140,106 @@ fn trash_redo_passes_fresh_receipts_to_next_undo() {
     assert_eq!(result, Err("delete failed".into()));
 }
 
-#[test]
-fn partial_trash_redo_keeps_failed_items_retryable_and_fresh_receipts_undoable() {
-    let items = ["first.txt", "second.txt"]
-        .into_iter()
-        .map(|name| UndoItem {
-            source_path: PathBuf::from(name),
-            destination_path: PathBuf::from(name),
-            size: Some(1),
-            mtime: None,
+#[tokio::test]
+async fn partial_trash_delete_preflight_keeps_valid_paths_when_one_is_stale() {
+    let dir = TempDir::new().unwrap();
+    let valid = dir.path().join("present.txt");
+    let stale = dir.path().join("missing.txt");
+    fs::write(&valid, "present").unwrap();
+
+    let (paths, metadata, failures) =
+        preflight_trash_paths(vec![(valid.clone(), None), (stale.clone(), None)]).await;
+
+    assert_eq!(paths, vec![valid.clone()]);
+    assert!(metadata.contains_key(&valid));
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].path, stale);
+    assert!(failures[0].message.contains("is no longer valid"));
+}
+
+#[tokio::test]
+async fn partial_trash_redo_keeps_stale_items_retryable_and_fresh_receipts_undoable() {
+    let dir = TempDir::new().unwrap();
+    let first = dir.path().join("first.txt");
+    let changed = dir.path().join("changed.txt");
+    let missing = dir.path().join("missing.txt");
+    fs::write(&first, "first item").unwrap();
+    fs::write(&changed, "changed item").unwrap();
+    let first_metadata = fs::metadata(&first).unwrap();
+    let items = vec![
+        UndoItem {
+            source_path: first.clone(),
+            destination_path: first.clone(),
+            size: Some(first_metadata.len()),
+            mtime: first_metadata.modified().ok(),
             source_size: None,
             source_mtime: None,
-            trashed_path: None,
-            trash_id: Some(format!("old-{name}").into()),
-            normalized_path: Some(PathBuf::from("old-root").join(name)),
-            deletion_instance: Some(format!("old-{name}")),
+            trashed_path: Some(PathBuf::from("old-trash/first.txt")),
+            trash_id: Some("old-first".into()),
+            normalized_path: Some(PathBuf::from("old-root/first.txt")),
+            deletion_instance: Some("old-first-instance".into()),
             drive_overwrite: None,
             drive_transfer_move: None,
             exact_move: None,
             copy_undo_guard: None,
-        })
-        .collect::<Vec<_>>();
+        },
+        UndoItem {
+            source_path: changed.clone(),
+            destination_path: changed.clone(),
+            size: Some(1),
+            mtime: None,
+            source_size: None,
+            source_mtime: None,
+            trashed_path: Some(PathBuf::from("old-trash/changed.txt")),
+            trash_id: Some("old-changed".into()),
+            normalized_path: Some(PathBuf::from("old-root/changed.txt")),
+            deletion_instance: Some("old-changed-instance".into()),
+            drive_overwrite: None,
+            drive_transfer_move: None,
+            exact_move: None,
+            copy_undo_guard: None,
+        },
+        UndoItem {
+            source_path: missing.clone(),
+            destination_path: missing.clone(),
+            size: Some(1),
+            mtime: None,
+            source_size: None,
+            source_mtime: None,
+            trashed_path: Some(PathBuf::from("old-trash/missing.txt")),
+            trash_id: Some("old-missing".into()),
+            normalized_path: Some(PathBuf::from("old-root/missing.txt")),
+            deletion_instance: Some("old-missing-instance".into()),
+            drive_overwrite: None,
+            drive_transfer_move: None,
+            exact_move: None,
+            copy_undo_guard: None,
+        },
+    ];
     let op = UndoableOp {
         kind: UndoOpKind::TrashDelete,
         items: items.clone(),
         performed_at: std::time::SystemTime::UNIX_EPOCH,
     };
+    let (paths, _metadata, failures) = preflight_trash_paths(
+        items
+            .iter()
+            .map(|item| (item.source_path.clone(), Some((item.size, item.mtime))))
+            .collect(),
+    )
+    .await;
+    assert_eq!(paths, vec![first]);
+    assert_eq!(failures.len(), 2);
+    assert_eq!(
+        failures
+            .iter()
+            .map(|failure| &failure.path)
+            .collect::<Vec<_>>(),
+        vec![&changed, &missing]
+    );
+
     let mut moved = items[0].clone();
+    moved.trashed_path = Some(PathBuf::from("fresh-trash/first.txt"));
     moved.trash_id = Some("fresh-first".into());
     moved.normalized_path = Some(PathBuf::from("fresh-root/first.txt"));
     moved.deletion_instance = Some("fresh-first-instance".into());
@@ -174,10 +247,7 @@ fn partial_trash_redo_keeps_failed_items_retryable_and_fresh_receipts_undoable()
         op.clone(),
         Ok(TrashPathsOutcome {
             items: vec![moved.clone()],
-            failures: vec![iris_platform_integration::trash::TrashFailure {
-                path: items[1].source_path.clone(),
-                message: "second.txt could not be trashed".into(),
-            }],
+            failures,
         }),
         tr("notification-redo-failed-title"),
     );
@@ -190,13 +260,17 @@ fn partial_trash_redo_keeps_failed_items_retryable_and_fresh_receipts_undoable()
     else {
         panic!("expected redo completion");
     };
-    assert_eq!(retry.items, vec![items[1].clone()]);
+    assert_eq!(retry.items, vec![items[1].clone(), items[2].clone()]);
     let undo = undo_op.expect("successful Trash item must remain undoable");
     assert_eq!(undo.items, vec![moved]);
     assert_eq!(undo.kind, op.kind);
-    assert!(
-        matches!(result, Err(error) if error.contains("1 item succeeded") && error.contains("second.txt"))
-    );
+    assert!(matches!(
+        result,
+        Err(error)
+            if error.contains("1 item succeeded")
+                && error.contains("changed.txt")
+                && error.contains("and 1 more item failed")
+    ));
 }
 
 #[tokio::test]

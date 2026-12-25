@@ -281,19 +281,12 @@ pub(crate) fn perform_redo(state: &mut AppState, op: UndoableOp) -> Task<Message
             )
         }
         UndoOpKind::TrashDelete => {
-            if let Err(error) = validate_undo_op(&op, UndoValidationTarget::Source) {
-                return redo_failure_task(op, error);
-            }
             if op.items.is_empty() {
                 return redo_failure_task(op, "nothing to redo".to_string());
             }
-            let paths = op
-                .items
-                .iter()
-                .map(|item| item.source_path.clone())
-                .collect();
+            let items = op.items.clone();
             let failure_title = tr("notification-redo-failed-title");
-            Task::perform(trash_paths_for_undo(paths), move |result| {
+            Task::perform(trash_items_for_redo(items), move |result| {
                 trash_redo_completed(op, result, failure_title)
             })
         }
