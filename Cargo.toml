@@ -1,5 +1,6 @@
 [profile.release]
-# Fat LTO, one codegen unit, stripped symbols and abort-on-panic keep the binary small.
+# Fat LTO, one codegen unit and stripped symbols keep the binary small. Unwinding lets
+# preview boundaries contain panics from decoders processing untrusted media.
 # The default release profile uses opt-level 3; Linux packaging overrides it to `z` for
 # the size budget. scripts/product-build-profile.json is the shared product setting for
 # packaging, paired diagnostics and release acceptance. Feature-specific acceptance
@@ -8,7 +9,7 @@
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
-panic = "abort"
+panic = "unwind"
 opt-level = 3
 
 [profile.dev]

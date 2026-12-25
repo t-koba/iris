@@ -33,6 +33,30 @@ fn latency_config() -> Result<LatencyConfig, Box<dyn Error>> {
     Ok(LatencyConfig { warmups, samples })
 }
 
+fn decoder_panic_smoke() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let malformed_path = directory.path().join("malformed.jxl");
+    fs::write(
+        &malformed_path,
+        include_bytes!("../fuzz/corpus/image_sniff/jxl_renderer_panic"),
+    )?;
+    let valid_path = directory.path().join("valid.png");
+    image::DynamicImage::new_rgb8(4, 3).save(&valid_path)?;
+    let hint = ThumbnailHint {
+        max_dimension: MAX_DIMENSION,
+        preferred_formats: vec![ImageFormat::Jpeg],
+    };
+
+    if image_generic::extract_image_thumbnail(&malformed_path, &hint).is_some() {
+        return Err("malformed JPEG XL unexpectedly produced a preview".into());
+    }
+    if image_generic::extract_image_thumbnail(&valid_path, &hint).is_none() {
+        return Err("valid preview failed after the malformed JPEG XL file".into());
+    }
+    println!("PREVIEW_PANIC_CONTAINMENT passed");
+    Ok(())
+}
+
 fn check(
     name: &str,
     result: Option<ThumbnailResult>,
@@ -1125,6 +1149,10 @@ fn run_paired_sampler(dir: &Path, j2k_path: &Path) -> Result<(), Box<dyn Error>>
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--decoder-panic-smoke"))
+    {
+        return decoder_panic_smoke();
+    }
     let dir = std::env::args_os()
         .nth(1)
         .ok_or("expected corpus directory")?;
@@ -1155,6 +1183,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     if mode.is_some() {
         return Err("unknown corpus mode".into());
     }
+    decoder_panic_smoke()?;
     if !pdf::supports_pdf_thumbnails() {
         return Err("PDF thumbnails are not supported in this build".into());
     }

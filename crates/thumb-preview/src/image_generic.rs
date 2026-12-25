@@ -8,9 +8,21 @@ use iris_core_domain::types::thumbnail::{
 use std::path::Path;
 use tracing::debug;
 
+/// A decoder panic rejects only this preview; it cannot unwind into the file browser.
+fn contain_decoder_panic<T>(decode: impl FnOnce() -> Option<T>) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)).unwrap_or(None)
+}
+
 /// Standard formats go through `image`; AVIF, JPEG 2000/XR/XL and HEIC use the shared decoders.
 /// The image is fully decoded, resized and re-encoded as JPEG.
 pub fn extract_image_thumbnail(file_path: &Path, hint: &ThumbnailHint) -> Option<ThumbnailResult> {
+    contain_decoder_panic(|| extract_image_thumbnail_inner(file_path, hint))
+}
+
+fn extract_image_thumbnail_inner(
+    file_path: &Path,
+    hint: &ThumbnailHint,
+) -> Option<ThumbnailResult> {
     if let Some(info) = probe_encoded_image_path(file_path) {
         if can_passthrough_encoded_image(&info, hint.max_dimension, &hint.preferred_formats) {
             let bytes = std::fs::read(file_path).ok()?;
@@ -65,6 +77,13 @@ fn native_decode(file_path: &Path, max_dimension: u32) -> Option<ThumbnailResult
 }
 
 pub fn extract_image_thumbnail_from_bytes(
+    data: &[u8],
+    hint: &ThumbnailHint,
+) -> Option<ThumbnailResult> {
+    contain_decoder_panic(|| extract_image_thumbnail_from_bytes_inner(data, hint))
+}
+
+fn extract_image_thumbnail_from_bytes_inner(
     data: &[u8],
     hint: &ThumbnailHint,
 ) -> Option<ThumbnailResult> {
@@ -920,6 +939,27 @@ mod tests {
         assert_eq!(result.source, ThumbnailSource::OriginalEncoded);
         assert_eq!(result.data, bytes);
         assert_eq!((result.width, result.height), (24, 16));
+    }
+
+    #[test]
+    fn jxl_decoder_panic_only_fails_its_preview() {
+        let malformed = include_bytes!("../fuzz/corpus/image_sniff/jxl_renderer_panic");
+        let hint = ThumbnailHint {
+            max_dimension: 64,
+            preferred_formats: vec![ImageFormat::Jpeg],
+        };
+        assert!(extract_image_thumbnail_from_bytes(malformed, &hint).is_none());
+
+        let mut valid = Vec::new();
+        image::DynamicImage::new_rgb8(4, 3)
+            .write_to(
+                &mut std::io::Cursor::new(&mut valid),
+                image::ImageFormat::Png,
+            )
+            .expect("encode valid image");
+        let result = extract_image_thumbnail_from_bytes(&valid, &hint)
+            .expect("a following valid preview still decodes");
+        assert_eq!((result.width, result.height), (4, 3));
     }
 
     #[test]

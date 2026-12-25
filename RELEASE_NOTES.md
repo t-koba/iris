@@ -17,7 +17,7 @@ Each artifact has a matching `.sha256` file. Verify it before installing; the un
 
 ## Before using it with important files
 
-This is Iris's first public release. Native screen-reader support is not available yet. PDF text search does not perform OCR and may not extract every document's text; supported operations also vary by connection. When Iris performs a copy-delete move, it verifies the destination before deleting the source. S3 moves have additional restrictions, require a non-null version ID on standard AWS endpoints, and cannot be undone. Keep backups of irreplaceable data and try expected operations with noncritical copies first.
+This is Iris's first public release. Native screen-reader support is not available yet. PDF text search does not perform OCR and may not extract every document's text; supported operations also vary by connection. When Iris performs a copy-delete move, it verifies the destination before deleting the source. S3 moves have additional restrictions, require a non-null version ID on standard AWS endpoints, and cannot be undone. Keep backups of irreplaceable data and try expected operations with noncritical copies first. Decoder panics are isolated to the affected preview; they do not close Iris.
 
 ## 日本語
 
@@ -39,4 +39,4 @@ macOS 14.0 はこのビルドの最低デプロイメント対象ですが、mac
 
 ### 大切なファイルを扱う前に
 
-初めての公開リリースです。ネイティブのスクリーンリーダー対応はまだありません。PDF 本文検索は OCR を行わず、文書のテキストをすべて抽出できるとは限りません。接続先によって利用できる操作も異なります。コピー後に元を削除する Move では、削除前にコピー先を検証します。S3 の Move には追加の制限があり、標準 AWS エンドポイントで null ではないバージョン ID が必要で、元に戻せません。重要なデータはバックアップし、使い捨て可能なコピーで操作を試してください。
+初めての公開リリースです。ネイティブのスクリーンリーダー対応はまだありません。PDF 本文検索は OCR を行わず、文書のテキストをすべて抽出できるとは限りません。接続先によって利用できる操作も異なります。コピー後に元を削除する Move では、削除前にコピー先を検証します。S3 の Move には追加の制限があり、標準 AWS エンドポイントで null ではないバージョン ID が必要で、元に戻せません。重要なデータはバックアップし、使い捨て可能なコピーで操作を試してください。デコーダがパニックしても影響はそのプレビューに限られ、Iris は終了しません。

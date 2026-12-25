@@ -445,6 +445,17 @@ async fn stale_catalog_pdf_thumbnail_refreshes_size_and_uses_bounded_ranges() {
 }
 
 #[tokio::test]
+async fn thumbnail_decoder_panics_become_per_preview_failures() {
+    let result: Result<(), ThumbnailGenerationError> =
+        super::contain_thumbnail_panic(async { panic!("simulated decoder panic") }).await;
+    assert!(matches!(
+        result,
+        Err(ThumbnailGenerationError::Failed(message))
+            if message == "thumbnail decoder panicked"
+    ));
+}
+
+#[tokio::test]
 async fn remote_source_marks_catalog_sizes_as_cached_even_when_missing() {
     let temp = tempfile::tempdir().unwrap();
     let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));

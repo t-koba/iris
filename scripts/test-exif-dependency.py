@@ -2,8 +2,8 @@
 """Guard the exact kamadak-exif pin against GHSA-53gf-vqf6-qvp8.
 
 0.6.1 and older revisit already-parsed IFDs and can allocate O(n^3) fields
-from a small crafted image. Iris parses untrusted JPEG/Exif bytes and builds
-with panic=abort, so the pin and every detached lockfile are release inputs.
+from a small crafted image. Iris parses untrusted JPEG/Exif bytes at release,
+so the pin and every detached lockfile are release inputs.
 """
 
 from pathlib import Path

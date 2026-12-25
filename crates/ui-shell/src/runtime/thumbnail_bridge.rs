@@ -1,8 +1,11 @@
 use super::*;
+use futures_util::FutureExt;
 use iris_core_domain::types::error::BackendError;
 use iris_thumb_preview::pipeline::SourceSize;
 use std::fmt;
+use std::future::Future;
 use std::io;
+use std::panic::AssertUnwindSafe;
 use tokio_util::sync::CancellationToken;
 
 use cache::{
@@ -20,6 +23,19 @@ pub enum ThumbnailGenerationError {
     Unsupported(&'static str),
     Canceled,
     Failed(String),
+}
+
+async fn contain_thumbnail_panic<T>(
+    future: impl Future<Output = Result<T, ThumbnailGenerationError>>,
+) -> Result<T, ThumbnailGenerationError> {
+    AssertUnwindSafe(future)
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| {
+            Err(ThumbnailGenerationError::Failed(
+                "thumbnail decoder panicked".to_owned(),
+            ))
+        })
 }
 
 impl fmt::Display for ThumbnailGenerationError {
@@ -258,6 +274,22 @@ impl AppRuntime {
         fields(path = %object.display_path, max_dimension = hint.max_dimension)
     )]
     pub async fn generate_thumbnail(
+        &self,
+        object: &ObjectRef,
+        hint: &ThumbnailHint,
+        content_type: Option<&str>,
+        cancel_token: &CancellationToken,
+    ) -> Result<ThumbnailResult, ThumbnailGenerationError> {
+        contain_thumbnail_panic(self.generate_thumbnail_inner(
+            object,
+            hint,
+            content_type,
+            cancel_token,
+        ))
+        .await
+    }
+
+    async fn generate_thumbnail_inner(
         &self,
         object: &ObjectRef,
         hint: &ThumbnailHint,

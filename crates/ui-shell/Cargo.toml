@@ -54,6 +54,7 @@ iris-search = { workspace = true }
 iced = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
+futures-util = { workspace = true }
 reqwest = { workspace = true }
 tracing = { workspace = true }
 tracing-appender = { workspace = true }
