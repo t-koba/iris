@@ -95,9 +95,9 @@ pub(super) fn handle(state: &mut AppState, msg: Message) -> Task<Message> {
                     );
                 }
                 Err(error) => {
-                    // A partial Rename replay reports the moved items in the
-                    // opposite slot and keeps failed/unattempted items in `op`.
-                    if op.kind == UndoOpKind::Rename {
+                    // Partial Rename and Trash replay keep moved items in the
+                    // opposite slot and failed/unattempted items in `op`.
+                    if op.kind == UndoOpKind::Rename || op.kind == UndoOpKind::TrashDelete {
                         if let Some(moved) = redo_op.filter(|moved| !moved.items.is_empty()) {
                             state.undo_journal.push_redo(moved);
                         }
@@ -134,9 +134,9 @@ pub(super) fn handle(state: &mut AppState, msg: Message) -> Task<Message> {
                     );
                 }
                 Err(error) => {
-                    // A partial Rename replay reports the moved items in the
-                    // opposite slot and keeps failed/unattempted items in `op`.
-                    if op.kind == UndoOpKind::Rename {
+                    // Partial Rename and Trash replay keep moved items in the
+                    // opposite slot and failed/unattempted items in `op`.
+                    if op.kind == UndoOpKind::Rename || op.kind == UndoOpKind::TrashDelete {
                         if let Some(moved) = undo_op.filter(|moved| !moved.items.is_empty()) {
                             state.undo_journal.push_undo_from_redo(moved);
                         }

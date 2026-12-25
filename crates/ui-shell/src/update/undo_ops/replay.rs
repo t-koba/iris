@@ -1,6 +1,7 @@
 //! Replay of undoable Drive and rename operations against the live runtime.
 
 use super::*;
+use std::collections::HashSet;
 
 pub(super) fn replay_drive_folder(op: UndoableOp, undo: bool) -> Task<Message> {
     let (UndoOpKind::CreateDriveFolder { key, parent }, [item]) = (&op.kind, op.items.as_slice())
@@ -207,20 +208,14 @@ pub(crate) fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message
             )
         }
         UndoOpKind::TrashDelete => {
-            if let Some(existing) = op.items.iter().find(|item| item.source_path.exists()) {
-                let error = format!("{} already exists", existing.source_path.display());
-                return undo_failure_task(op, error);
+            if op.items.is_empty() {
+                return undo_failure_task(op, "nothing to undo".to_string());
             }
-            let receipts = trash_receipts_for_undo(&op.items);
             let failure_title = tr("notification-undo-failed-title");
+            let items = op.items.clone();
             Task::perform(
-                async move { restore_trash_receipts(receipts).await },
-                move |result| Message::UndoCompleted {
-                    op: op.clone(),
-                    redo_op: Some(op),
-                    failure_title,
-                    result,
-                },
+                async move { restore_trash_undo_items(items).await },
+                move |result| trash_undo_completed(op, result, failure_title),
             )
         }
     }
@@ -289,6 +284,9 @@ pub(crate) fn perform_redo(state: &mut AppState, op: UndoableOp) -> Task<Message
             if let Err(error) = validate_undo_op(&op, UndoValidationTarget::Source) {
                 return redo_failure_task(op, error);
             }
+            if op.items.is_empty() {
+                return redo_failure_task(op, "nothing to redo".to_string());
+            }
             let paths = op
                 .items
                 .iter()
@@ -334,26 +332,96 @@ pub(super) fn replay_drive_overwrite(op: UndoableOp, undo: bool) -> Task<Message
     )
 }
 
-pub(super) fn trash_redo_completed(
+fn split_trash_outcome(
+    op: &UndoableOp,
+    outcome: TrashPathsOutcome,
+) -> (UndoableOp, Option<UndoableOp>) {
+    let completed_paths = outcome
+        .items
+        .iter()
+        .map(|item| item.source_path.clone())
+        .collect::<HashSet<_>>();
+    let remaining = op
+        .items
+        .iter()
+        .filter(|item| !completed_paths.contains(&item.source_path))
+        .cloned()
+        .collect();
+    let moved = (!outcome.items.is_empty()).then(|| UndoableOp {
+        items: outcome.items,
+        ..op.clone()
+    });
+    (
+        UndoableOp {
+            items: remaining,
+            ..op.clone()
+        },
+        moved,
+    )
+}
+
+fn trash_undo_completed(
     op: UndoableOp,
-    result: Result<Vec<UndoItem>, String>,
+    result: Result<TrashPathsOutcome, String>,
     failure_title: String,
 ) -> Message {
     match result {
-        Ok(items) => Message::RedoCompleted {
-            undo_op: Some(UndoableOp {
-                items,
-                ..op.clone()
-            }),
+        Err(error) => Message::UndoCompleted {
             op,
+            redo_op: None,
             failure_title,
-            result: Ok(()),
+            result: Err(error),
         },
+        Ok(outcome) => {
+            let error = outcome.failure_message();
+            let (retry, moved) = split_trash_outcome(&op, outcome);
+            match error {
+                Some(error) => Message::UndoCompleted {
+                    op: retry,
+                    redo_op: moved,
+                    failure_title,
+                    result: Err(error),
+                },
+                None => Message::UndoCompleted {
+                    op,
+                    redo_op: moved,
+                    failure_title,
+                    result: Ok(()),
+                },
+            }
+        }
+    }
+}
+
+pub(super) fn trash_redo_completed(
+    op: UndoableOp,
+    result: Result<TrashPathsOutcome, String>,
+    failure_title: String,
+) -> Message {
+    match result {
         Err(error) => Message::RedoCompleted {
             op,
             undo_op: None,
             failure_title,
             result: Err(error),
         },
+        Ok(outcome) => {
+            let error = outcome.failure_message();
+            let (retry, moved) = split_trash_outcome(&op, outcome);
+            match error {
+                Some(error) => Message::RedoCompleted {
+                    op: retry,
+                    undo_op: moved,
+                    failure_title,
+                    result: Err(error),
+                },
+                None => Message::RedoCompleted {
+                    op,
+                    undo_op: moved,
+                    failure_title,
+                    result: Ok(()),
+                },
+            }
+        }
     }
 }

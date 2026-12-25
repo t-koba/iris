@@ -15,6 +15,27 @@ pub struct TrashReceipt {
     pub deletion_instance: Option<String>,
 }
 
+/// One item that could not be moved to or restored from Trash.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrashFailure {
+    pub path: PathBuf,
+    pub message: String,
+}
+
+/// Receipts and item-level failures from a multi-item move to Trash.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrashBatchResult {
+    pub receipts: Vec<TrashReceipt>,
+    pub failures: Vec<TrashFailure>,
+}
+
+/// Per-item results from restoring a selection from Trash.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrashRestoreResult {
+    pub restored_paths: Vec<PathBuf>,
+    pub failures: Vec<TrashFailure>,
+}
+
 /// Moves a file to the trash / Recycle Bin.
 #[cfg(not(target_os = "macos"))]
 pub fn trash_file(path: &Path) -> Result<(), PlatformError> {
@@ -31,22 +52,31 @@ pub fn trash_file(path: &Path) -> Result<(), PlatformError> {
 
 /// Moves an item to Trash and returns the identity needed for undo.
 pub fn trash_file_with_receipt(path: &Path) -> Result<TrashReceipt, PlatformError> {
-    trash_files_with_receipts(std::slice::from_ref(&path.to_path_buf()))
-        .map(|mut receipts| receipts.remove(0))
+    let batch = trash_files_with_receipts(std::slice::from_ref(&path.to_path_buf()))?;
+    if let Some(failure) = batch.failures.into_iter().next() {
+        return Err(PlatformError::Trash {
+            message: failure.message,
+        });
+    }
+    batch
+        .receipts
+        .into_iter()
+        .next()
+        .ok_or_else(|| PlatformError::Trash {
+            message: format!("{} has no Trash receipt", path.display()),
+        })
 }
 
-/// Moves a selection to Trash and returns receipts in selection order.
+/// Moves a selection to Trash and returns per-item receipts and failures.
 ///
-/// On Windows/Freedesktop, one snapshot before and one after the entire batch
-/// must identify exactly one new system ID per original path. Missing or ambiguous
-/// candidates return an error even though deletion has already occurred; no receipt
-/// is guessed. This cannot prove attribution under arbitrary external Trash
-/// manipulation, such as removal and ID reuse. Paths are parent-normalized and
-/// duplicates rejected before deletion; receipts retain the caller path separately.
-/// macOS uses each resulting URL.
-pub fn trash_files_with_receipts(paths: &[PathBuf]) -> Result<Vec<TrashReceipt>, PlatformError> {
+/// On Windows/Freedesktop, one snapshot before and one after the batch must identify
+/// each successful move. Ambiguous candidates fail closed; no receipt is guessed.
+/// This cannot prove attribution under arbitrary external Trash manipulation, such
+/// as removal and ID reuse. Paths are parent-normalized and duplicates rejected before
+/// deletion; receipts retain the caller path separately. macOS uses each resulting URL.
+pub fn trash_files_with_receipts(paths: &[PathBuf]) -> Result<TrashBatchResult, PlatformError> {
     if paths.is_empty() {
-        return Ok(Vec::new());
+        return Ok(TrashBatchResult::default());
     }
     trash_files_with_receipts_impl(paths)
 }
@@ -60,67 +90,101 @@ pub fn trash_files_with_receipts(paths: &[PathBuf]) -> Result<Vec<TrashReceipt>,
         not(target_os = "android")
     )
 ))]
-fn trash_files_with_receipts_impl(paths: &[PathBuf]) -> Result<Vec<TrashReceipt>, PlatformError> {
+fn trash_files_with_receipts_impl(paths: &[PathBuf]) -> Result<TrashBatchResult, PlatformError> {
     let normalized_paths = exact_items::normalize_paths(paths)?;
     // One snapshot on each side of the batch: no retries or ordering heuristics.
     let before = trash::os_limited::list().map_err(|e| PlatformError::Trash {
         message: format!("Cannot enumerate Trash before deleting selection: {e}"),
     })?;
-    for path in &normalized_paths {
-        trash_file(path)?;
+    let mut completed = Vec::with_capacity(paths.len());
+    let mut failures = Vec::new();
+    for (path, normalized_path) in paths.iter().zip(&normalized_paths) {
+        match trash_file(normalized_path) {
+            Ok(()) => completed.push((path.clone(), normalized_path.clone())),
+            Err(error) => failures.push(TrashFailure {
+                path: path.clone(),
+                message: error.to_string(),
+            }),
+        }
     }
     let after = trash::os_limited::list().map_err(|e| PlatformError::Trash {
         message: format!("Deleted selection, but cannot enumerate Trash for undo: {e}"),
     })?;
-    let receipts = exact_items::bind_receipts(paths, &normalized_paths, before, after)?;
+    let successful_paths = completed
+        .iter()
+        .map(|(path, _)| path.clone())
+        .collect::<Vec<_>>();
+    let successful_normalized_paths = completed
+        .iter()
+        .map(|(_, path)| path.clone())
+        .collect::<Vec<_>>();
+    let receipts = exact_items::bind_receipts(
+        &successful_paths,
+        &successful_normalized_paths,
+        before,
+        after,
+    )?;
     #[cfg(all(
         unix,
         not(target_os = "macos"),
         not(target_os = "ios"),
         not(target_os = "android")
     ))]
-    let receipts = {
-        let mut stamped = receipts;
-        stamp_deletion_instances(&mut stamped)?;
-        stamped
-    };
-    Ok(receipts)
+    let (receipts, stamp_failures) = stamp_deletion_instances(receipts);
+    #[cfg(all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ))]
+    failures.extend(stamp_failures);
+    Ok(TrashBatchResult { receipts, failures })
 }
 
-/// Write a random instance nonce into each new `.trashinfo` file after deletion.
-/// A failure leaves no receipt: the deletion happened, but it cannot be undone
-/// safely if this receipt could outlive its Trash slot.
+/// Stamp each new Freedesktop Trash entry independently so a single unwritable
+/// info file does not discard safe receipts for the rest of the selection.
 #[cfg(all(
     unix,
     not(target_os = "macos"),
     not(target_os = "ios"),
     not(target_os = "android")
 ))]
-fn stamp_deletion_instances(receipts: &mut [TrashReceipt]) -> Result<(), PlatformError> {
+fn stamp_deletion_instances(receipts: Vec<TrashReceipt>) -> (Vec<TrashReceipt>, Vec<TrashFailure>) {
     use std::io::Write as _;
 
-    for receipt in receipts.iter_mut() {
-        let Some(info_path) = receipt.trash_id.as_ref().map(PathBuf::from) else {
-            continue;
-        };
-        let error = || PlatformError::Trash {
+    let mut stamped = Vec::with_capacity(receipts.len());
+    let mut failures = Vec::new();
+    for mut receipt in receipts {
+        let path = receipt.original_path.clone();
+        let failure = |detail: &str| TrashFailure {
+            path: path.clone(),
             message: format!(
-                "Deleted {}, but cannot bind a deletion instance for undo",
-                receipt.original_path.display()
+                "Deleted {}, but cannot bind a deletion instance for undo: {detail}",
+                path.display()
             ),
         };
+        let Some(info_path) = receipt.trash_id.as_ref().map(PathBuf::from) else {
+            failures.push(failure("missing Trash ID"));
+            continue;
+        };
         let mut bytes = [0u8; 16];
-        getrandom::fill(&mut bytes).map_err(|_| error())?;
+        if getrandom::fill(&mut bytes).is_err() {
+            failures.push(failure("random nonce generation failed"));
+            continue;
+        }
         let nonce: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-        let mut info = std::fs::OpenOptions::new()
+        let result = std::fs::OpenOptions::new()
             .append(true)
             .open(&info_path)
-            .map_err(|_| error())?;
-        info.write_all(format!("X-Iris-Instance={nonce}\n").as_bytes())
-            .map_err(|_| error())?;
+            .and_then(|mut info| info.write_all(format!("X-Iris-Instance={nonce}\n").as_bytes()));
+        if let Err(error) = result {
+            failures.push(failure(&error.to_string()));
+            continue;
+        }
         receipt.deletion_instance = Some(nonce);
+        stamped.push(receipt);
     }
-    Ok(())
+    (stamped, failures)
 }
 
 #[cfg(not(any(
@@ -132,11 +196,18 @@ fn stamp_deletion_instances(receipts: &mut [TrashReceipt]) -> Result<(), Platfor
         not(target_os = "android")
     )
 )))]
-fn trash_files_with_receipts_impl(paths: &[PathBuf]) -> Result<Vec<TrashReceipt>, PlatformError> {
-    paths
-        .iter()
-        .map(|path| trash_file_with_receipt_impl(path))
-        .collect()
+fn trash_files_with_receipts_impl(paths: &[PathBuf]) -> Result<TrashBatchResult, PlatformError> {
+    let mut result = TrashBatchResult::default();
+    for path in paths {
+        match trash_file_with_receipt_impl(path) {
+            Ok(receipt) => result.receipts.push(receipt),
+            Err(error) => result.failures.push(TrashFailure {
+                path: path.clone(),
+                message: error.to_string(),
+            }),
+        }
+    }
+    Ok(result)
 }
 
 #[cfg(not(any(
@@ -173,7 +244,13 @@ fn trash_file_with_receipt_impl(path: &Path) -> Result<TrashReceipt, PlatformErr
         })?;
     let trashed_path = resulting_url
         .and_then(|url| url.path())
-        .map(|path| PathBuf::from(path.to_string()));
+        .map(|path| PathBuf::from(path.to_string()))
+        .ok_or_else(|| PlatformError::Trash {
+            message: format!(
+                "Moved {}, but the system did not return its Trash URL for undo",
+                path.display()
+            ),
+        })?;
     Ok(TrashReceipt {
         original_path: path.to_path_buf(),
         trashed_path,
@@ -192,26 +269,63 @@ fn trash_file_with_receipt_impl(path: &Path) -> Result<TrashReceipt, PlatformErr
         not(target_os = "android")
     )
 ))]
-pub fn restore_files_with_receipts(receipts: &[TrashReceipt]) -> Result<(), PlatformError> {
-    let items = trash::os_limited::list().map_err(|e| PlatformError::Trash {
+pub fn restore_files_with_receipts(
+    receipts: &[TrashReceipt],
+) -> Result<TrashRestoreResult, PlatformError> {
+    let mut available = trash::os_limited::list().map_err(|e| PlatformError::Trash {
         message: e.to_string(),
     })?;
-    // Validate the entire selection before asking the backend to restore anything.
-    let restore_items = exact_items::select_restore_items(items, receipts)?;
-    #[cfg(all(
-        unix,
-        not(target_os = "macos"),
-        not(target_os = "ios"),
-        not(target_os = "android")
-    ))]
-    verify_deletion_instances(receipts, &restore_items)?;
-    trash::os_limited::restore_all(restore_items).map_err(|e| PlatformError::Trash {
-        message: e.to_string(),
-    })
+    // Resolve every receipt against one Trash snapshot before restoring anything.
+    let mut selected = Vec::with_capacity(receipts.len());
+    let mut result = TrashRestoreResult::default();
+    for receipt in receipts {
+        match exact_items::select_restore_item(&mut available, receipt) {
+            Ok(item) => selected.push((receipt, item)),
+            Err(error) => result.failures.push(TrashFailure {
+                path: receipt.original_path.clone(),
+                message: error.to_string(),
+            }),
+        }
+    }
+    for (receipt, item) in selected {
+        if receipt.original_path.exists() {
+            result.failures.push(TrashFailure {
+                path: receipt.original_path.clone(),
+                message: format!(
+                    "{} already exists; refusing to overwrite it during undo",
+                    receipt.original_path.display()
+                ),
+            });
+            continue;
+        }
+        #[cfg(all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android")
+        ))]
+        if let Err(error) =
+            verify_deletion_instances(std::slice::from_ref(receipt), std::slice::from_ref(&item))
+        {
+            result.failures.push(TrashFailure {
+                path: receipt.original_path.clone(),
+                message: error.to_string(),
+            });
+            continue;
+        }
+        match trash::os_limited::restore_all(vec![item]) {
+            Ok(()) => result.restored_paths.push(receipt.original_path.clone()),
+            Err(error) => result.failures.push(TrashFailure {
+                path: receipt.original_path.clone(),
+                message: error.to_string(),
+            }),
+        }
+    }
+    Ok(result)
 }
 
-/// Every receipt must still match the nonce in its own Trash info file before
-/// any item is restored. Without this, a stale receipt can restore unrelated
+/// Each receipt must still match the nonce in its own Trash info file before
+/// that item is restored. Without this, a stale receipt can restore unrelated
 /// content that later occupied the same Trash ID.
 #[cfg(all(
     unix,
@@ -373,34 +487,41 @@ mod exact_items {
             .collect()
     }
 
+    pub(super) fn select_restore_item(
+        items: &mut Vec<TrashItem>,
+        receipt: &TrashReceipt,
+    ) -> Result<TrashItem, PlatformError> {
+        let mut matches = items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| receipt.trash_id.as_ref() == Some(&item.id));
+        let position = match (matches.next(), matches.next()) {
+            (Some((position, item)), None)
+                if receipt.normalized_path.as_ref() == Some(&item.original_path()) =>
+            {
+                position
+            }
+            _ => {
+                return Err(PlatformError::Trash {
+                    message: format!(
+                        "{} has no unique matching Trash ID and normalized path",
+                        receipt.original_path.display()
+                    ),
+                })
+            }
+        };
+        Ok(items.remove(position))
+    }
+
+    #[cfg(test)]
     pub(super) fn select_restore_items(
         mut items: Vec<TrashItem>,
         receipts: &[TrashReceipt],
     ) -> Result<Vec<TrashItem>, PlatformError> {
-        let mut selected = Vec::with_capacity(receipts.len());
-        for receipt in receipts {
-            let mut matches = items
-                .iter()
-                .enumerate()
-                .filter(|(_, item)| receipt.trash_id.as_ref() == Some(&item.id));
-            let position = match (matches.next(), matches.next()) {
-                (Some((position, item)), None)
-                    if receipt.normalized_path.as_ref() == Some(&item.original_path()) =>
-                {
-                    position
-                }
-                _ => {
-                    return Err(PlatformError::Trash {
-                        message: format!(
-                            "{} has no unique matching Trash ID and normalized path",
-                            receipt.original_path.display()
-                        ),
-                    })
-                }
-            };
-            selected.push(items.remove(position));
-        }
-        Ok(selected)
+        receipts
+            .iter()
+            .map(|receipt| select_restore_item(&mut items, receipt))
+            .collect()
     }
 
     #[cfg(test)]
@@ -660,45 +781,60 @@ mod exact_items {
     target_os = "macos",
     all(unix, not(target_os = "ios"), not(target_os = "android"))
 )))]
-pub fn restore_files_with_receipts(_receipts: &[TrashReceipt]) -> Result<(), PlatformError> {
+pub fn restore_files_with_receipts(
+    _receipts: &[TrashReceipt],
+) -> Result<TrashRestoreResult, PlatformError> {
     Err(PlatformError::Trash {
         message: "Trash restore is not supported on this platform".to_string(),
     })
 }
 
 #[cfg(target_os = "macos")]
-pub fn restore_files_with_receipts(receipts: &[TrashReceipt]) -> Result<(), PlatformError> {
+pub fn restore_files_with_receipts(
+    receipts: &[TrashReceipt],
+) -> Result<TrashRestoreResult, PlatformError> {
+    let mut result = TrashRestoreResult::default();
     for receipt in receipts {
         let Some(trashed_path) = &receipt.trashed_path else {
-            return Err(PlatformError::Trash {
+            result.failures.push(TrashFailure {
+                path: receipt.original_path.clone(),
                 message: format!(
                     "{} is missing a Trash receipt",
                     receipt.original_path.display()
                 ),
             });
+            continue;
         };
         if receipt.original_path.exists() {
-            return Err(PlatformError::Trash {
+            result.failures.push(TrashFailure {
+                path: receipt.original_path.clone(),
                 message: format!("{} already exists", receipt.original_path.display()),
             });
+            continue;
         }
         if let Some(parent) = receipt.original_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| PlatformError::Trash {
-                message: format!("{}: {}", parent.display(), error),
-            })?;
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                result.failures.push(TrashFailure {
+                    path: receipt.original_path.clone(),
+                    message: format!("{}: {}", parent.display(), error),
+                });
+                continue;
+            }
         }
-        std::fs::rename(trashed_path, &receipt.original_path).map_err(|error| {
-            PlatformError::Trash {
+        match std::fs::rename(trashed_path, &receipt.original_path) {
+            Ok(()) => result.restored_paths.push(receipt.original_path.clone()),
+            Err(error) => result.failures.push(TrashFailure {
+                path: receipt.original_path.clone(),
                 message: format!(
                     "{} -> {}: {}",
                     trashed_path.display(),
                     receipt.original_path.display(),
                     error
                 ),
-            }
-        })?;
+            }),
+        }
     }
-    Ok(())
+    Ok(result)
 }
 
 #[cfg(all(
@@ -713,23 +849,23 @@ mod tests {
     use std::fs;
     use tempfile::TempDir;
 
+    static XDG_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct RestoreXdg(Option<std::ffi::OsString>);
+    impl Drop for RestoreXdg {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(value) => std::env::set_var("XDG_DATA_HOME", value),
+                None => std::env::remove_var("XDG_DATA_HOME"),
+            }
+        }
+    }
+
     // A Freedesktop Trash name is freed and reused when its item is purged.
     // Without a per-deletion nonce, the old undo receipt would restore whatever
     // content later occupied the same `.trashinfo` slot.
     #[test]
     fn reused_trash_slot_does_not_restore_stale_receipt() {
-        static XDG_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-        struct RestoreXdg(Option<std::ffi::OsString>);
-        impl Drop for RestoreXdg {
-            fn drop(&mut self) {
-                match &self.0 {
-                    Some(value) => std::env::set_var("XDG_DATA_HOME", value),
-                    None => std::env::remove_var("XDG_DATA_HOME"),
-                }
-            }
-        }
-
         let _guard = XDG_ENV_LOCK.lock().unwrap();
         let data_home = TempDir::new().unwrap();
         let previous = std::env::var_os("XDG_DATA_HOME");
@@ -757,15 +893,60 @@ mod tests {
         assert_ne!(first.deletion_instance, second.deletion_instance);
         assert!(!path.exists());
 
-        let error = restore_files_with_receipts(std::slice::from_ref(&first)).unwrap_err();
-        assert!(matches!(error, PlatformError::Trash { .. }));
+        let stale = restore_files_with_receipts(std::slice::from_ref(&first)).unwrap();
+        assert!(stale.restored_paths.is_empty());
+        assert_eq!(stale.failures.len(), 1);
         assert!(!path.exists());
         assert!(trash::os_limited::list()
             .unwrap()
             .iter()
             .any(|item| second.trash_id.as_ref() == Some(&item.id)));
 
-        restore_files_with_receipts(std::slice::from_ref(&second)).unwrap();
+        let restored = restore_files_with_receipts(std::slice::from_ref(&second)).unwrap();
+        assert_eq!(
+            restored.restored_paths.as_slice(),
+            std::slice::from_ref(&path)
+        );
+        assert!(restored.failures.is_empty());
         assert_eq!(fs::read_to_string(&path).unwrap(), "replacement");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn partial_batch_delete_and_restore_keep_successful_items_recoverable() {
+        let _guard = XDG_ENV_LOCK.lock().unwrap();
+        let data_home = TempDir::new().unwrap();
+        let previous = std::env::var_os("XDG_DATA_HOME");
+        std::env::set_var("XDG_DATA_HOME", data_home.path());
+        let _restore_env = RestoreXdg(previous);
+
+        let dir = TempDir::new().unwrap();
+        let first = dir.path().join("first.txt");
+        let later = dir.path().join("later.txt");
+        let unavailable = PathBuf::from("/proc/self/status");
+        fs::write(&first, "first").unwrap();
+        fs::write(&later, "later").unwrap();
+
+        let batch = trash_files_with_receipts(&[first.clone(), unavailable.clone(), later.clone()])
+            .unwrap();
+        assert_eq!(batch.receipts.len(), 2);
+        assert_eq!(batch.receipts[0].original_path, first);
+        assert_eq!(batch.receipts[1].original_path, later);
+        assert_eq!(batch.failures.len(), 1);
+        assert_eq!(batch.failures[0].path, unavailable);
+        assert!(!first.exists());
+        assert!(!later.exists());
+
+        // One destination collision must not prevent restoring the other receipt.
+        fs::write(&later, "replacement").unwrap();
+        let restored = restore_files_with_receipts(&batch.receipts).unwrap();
+        assert_eq!(
+            restored.restored_paths.as_slice(),
+            std::slice::from_ref(&first)
+        );
+        assert_eq!(restored.failures.len(), 1);
+        assert_eq!(restored.failures[0].path, later);
+        assert_eq!(fs::read_to_string(&first).unwrap(), "first");
+        assert_eq!(fs::read_to_string(&later).unwrap(), "replacement");
     }
 }

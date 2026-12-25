@@ -11,6 +11,7 @@ use fluent_bundle::FluentArgs;
 use iced::Task;
 use iris_core_domain::types::object::ObjectRef;
 pub(crate) use replay::{perform_redo, perform_undo};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub(crate) fn record_undo_op(state: &mut AppState, kind: UndoOpKind, items: Vec<UndoItem>) {
@@ -452,40 +453,101 @@ pub(crate) fn trash_receipts_for_undo(
         .collect()
 }
 
+#[derive(Debug)]
+pub(crate) struct TrashPathsOutcome {
+    pub(crate) items: Vec<UndoItem>,
+    pub(crate) failures: Vec<iris_platform_integration::trash::TrashFailure>,
+}
+
+impl TrashPathsOutcome {
+    pub(crate) fn failure_message(&self) -> Option<String> {
+        let first = self.failures.first()?;
+        let succeeded = self.items.len();
+        let prefix = if succeeded == 0 {
+            String::new()
+        } else {
+            format!(
+                "{succeeded} item{} succeeded; ",
+                if succeeded == 1 { "" } else { "s" }
+            )
+        };
+        let additional = self.failures.len() - 1;
+        Some(if additional == 0 {
+            format!("{prefix}{}", first.message)
+        } else {
+            format!(
+                "{prefix}{} (and {additional} more item{} failed)",
+                first.message,
+                if additional == 1 { "" } else { "s" }
+            )
+        })
+    }
+}
+
 pub(crate) async fn restore_trash_receipts(
     receipts: Vec<iris_platform_integration::trash::TrashReceipt>,
 ) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
+    let restored = tokio::task::spawn_blocking(move || {
         iris_platform_integration::trash::restore_files_with_receipts(&receipts)
             .map_err(|error| error.to_string())
     })
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())??;
+    if let Some(failure) = restored.failures.first() {
+        return Err(failure.message.clone());
+    }
+    Ok(())
 }
 
-pub(crate) async fn trash_paths_for_undo(paths: Vec<PathBuf>) -> Result<Vec<UndoItem>, String> {
-    let mut metadata = Vec::with_capacity(paths.len());
+pub(crate) async fn restore_trash_undo_items(
+    items: Vec<UndoItem>,
+) -> Result<TrashPathsOutcome, String> {
+    let receipts = trash_receipts_for_undo(&items);
+    let restored = tokio::task::spawn_blocking(move || {
+        iris_platform_integration::trash::restore_files_with_receipts(&receipts)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    let restored_paths = restored.restored_paths.into_iter().collect::<HashSet<_>>();
+    Ok(TrashPathsOutcome {
+        items: items
+            .into_iter()
+            .filter(|item| restored_paths.contains(&item.source_path))
+            .collect(),
+        failures: restored.failures,
+    })
+}
+
+pub(crate) async fn trash_paths_for_undo(paths: Vec<PathBuf>) -> Result<TrashPathsOutcome, String> {
+    let mut metadata = HashMap::with_capacity(paths.len());
     for path in &paths {
-        metadata.push(
+        metadata.insert(
+            path.clone(),
             tokio::fs::metadata(path)
                 .await
                 .map_err(|error| format!("{} is no longer valid: {error}", path.display()))?,
         );
     }
-    let receipts = tokio::task::spawn_blocking(move || {
+    let batch = tokio::task::spawn_blocking(move || {
         iris_platform_integration::trash::trash_files_with_receipts(&paths)
     })
     .await
     .map_err(|error| error.to_string())?
     .map_err(|error| error.to_string())?;
-    let items = receipts
-        .into_iter()
-        .zip(metadata)
-        .map(|(receipt, metadata)| UndoItem {
+    let mut items = Vec::with_capacity(batch.receipts.len());
+    for receipt in batch.receipts {
+        let file_metadata = metadata.get(&receipt.original_path).ok_or_else(|| {
+            format!(
+                "{} has no pre-delete metadata for undo",
+                receipt.original_path.display()
+            )
+        })?;
+        items.push(UndoItem {
             destination_path: receipt.original_path.clone(),
             source_path: receipt.original_path,
-            size: Some(metadata.len()),
-            mtime: metadata.modified().ok(),
+            size: Some(file_metadata.len()),
+            mtime: file_metadata.modified().ok(),
             source_size: None,
             source_mtime: None,
             trashed_path: receipt.trashed_path,
@@ -496,9 +558,12 @@ pub(crate) async fn trash_paths_for_undo(paths: Vec<PathBuf>) -> Result<Vec<Undo
             drive_transfer_move: None,
             exact_move: None,
             copy_undo_guard: None,
-        })
-        .collect();
-    Ok(items)
+        });
+    }
+    Ok(TrashPathsOutcome {
+        items,
+        failures: batch.failures,
+    })
 }
 
 pub(crate) fn undo_success_message(op: &UndoableOp) -> String {

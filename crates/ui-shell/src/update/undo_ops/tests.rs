@@ -83,7 +83,10 @@ fn trash_redo_passes_fresh_receipts_to_next_undo() {
         .collect();
     let message = trash_redo_completed(
         journal.pop_redo().unwrap(),
-        Ok(fresh_items.clone()),
+        Ok(TrashPathsOutcome {
+            items: fresh_items.clone(),
+            failures: Vec::new(),
+        }),
         tr("notification-redo-failed-title"),
     );
     let Message::RedoCompleted {
@@ -135,6 +138,65 @@ fn trash_redo_passes_fresh_receipts_to_next_undo() {
     assert_eq!(failed_op, next_undo);
     assert!(undo_op.is_none());
     assert_eq!(result, Err("delete failed".into()));
+}
+
+#[test]
+fn partial_trash_redo_keeps_failed_items_retryable_and_fresh_receipts_undoable() {
+    let items = ["first.txt", "second.txt"]
+        .into_iter()
+        .map(|name| UndoItem {
+            source_path: PathBuf::from(name),
+            destination_path: PathBuf::from(name),
+            size: Some(1),
+            mtime: None,
+            source_size: None,
+            source_mtime: None,
+            trashed_path: None,
+            trash_id: Some(format!("old-{name}").into()),
+            normalized_path: Some(PathBuf::from("old-root").join(name)),
+            deletion_instance: Some(format!("old-{name}")),
+            drive_overwrite: None,
+            drive_transfer_move: None,
+            exact_move: None,
+            copy_undo_guard: None,
+        })
+        .collect::<Vec<_>>();
+    let op = UndoableOp {
+        kind: UndoOpKind::TrashDelete,
+        items: items.clone(),
+        performed_at: std::time::SystemTime::UNIX_EPOCH,
+    };
+    let mut moved = items[0].clone();
+    moved.trash_id = Some("fresh-first".into());
+    moved.normalized_path = Some(PathBuf::from("fresh-root/first.txt"));
+    moved.deletion_instance = Some("fresh-first-instance".into());
+    let message = trash_redo_completed(
+        op.clone(),
+        Ok(TrashPathsOutcome {
+            items: vec![moved.clone()],
+            failures: vec![iris_platform_integration::trash::TrashFailure {
+                path: items[1].source_path.clone(),
+                message: "second.txt could not be trashed".into(),
+            }],
+        }),
+        tr("notification-redo-failed-title"),
+    );
+    let Message::RedoCompleted {
+        op: retry,
+        undo_op,
+        result,
+        ..
+    } = message
+    else {
+        panic!("expected redo completion");
+    };
+    assert_eq!(retry.items, vec![items[1].clone()]);
+    let undo = undo_op.expect("successful Trash item must remain undoable");
+    assert_eq!(undo.items, vec![moved]);
+    assert_eq!(undo.kind, op.kind);
+    assert!(
+        matches!(result, Err(error) if error.contains("1 item succeeded") && error.contains("second.txt"))
+    );
 }
 
 #[tokio::test]

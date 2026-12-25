@@ -341,7 +341,7 @@ impl AppRuntime {
 }
 
 async fn trash_staged_file(staged: PathBuf) -> Result<TrashReceipt, String> {
-    let items = trash_paths_for_undo(vec![staged.clone()])
+    let outcome = trash_paths_for_undo(vec![staged.clone()])
         .await
         .map_err(|error| {
             format!(
@@ -349,7 +349,13 @@ async fn trash_staged_file(staged: PathBuf) -> Result<TrashReceipt, String> {
                 staged.display()
             )
         })?;
-    let [receipt] = trash_receipts_for_undo(&items)
+    if let Some(error) = outcome.failure_message() {
+        return Err(format!(
+            "Google Drive source restored; cannot confirm local Trash for {}: {error}",
+            staged.display()
+        ));
+    }
+    let [receipt] = trash_receipts_for_undo(&outcome.items)
         .try_into()
         .map_err(|_| "Missing local Trash receipt")?;
     Ok(receipt)

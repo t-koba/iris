@@ -434,6 +434,71 @@ fn failed_rename_replays_without_moved_items_stay_available() {
 }
 
 #[test]
+fn partial_trash_delete_completion_records_undo_for_successful_items() {
+    let mut state = AppState::default();
+    let mut item = undo_item("/tmp/trashed.txt", "/tmp/trashed.txt");
+    item.trash_id = Some("fresh-id".into());
+    item.normalized_path = Some(PathBuf::from("/backend/trashed.txt"));
+    item.deletion_instance = Some("instance".into());
+
+    let _ = update(
+        &mut state,
+        Message::DeleteCompleted {
+            trashed_items: vec![item.clone()],
+            failure_title: tr("notification-delete-failed-title"),
+            result: Err("another item could not be trashed".into()),
+        },
+    );
+
+    let undo = state
+        .undo_journal
+        .pop_undo()
+        .expect("successful item is undoable");
+    assert_eq!(undo.kind, UndoOpKind::TrashDelete);
+    assert_eq!(undo.items, vec![item]);
+    assert_eq!(state.notifications.len(), 1);
+    assert_eq!(state.notifications[0].severity, NotificationSeverity::Error);
+}
+
+#[test]
+fn partial_trash_replays_keep_successes_and_failed_items_on_opposite_stacks() {
+    let moved = undo_op(
+        UndoOpKind::TrashDelete,
+        vec![undo_item("/tmp/moved.txt", "/tmp/moved.txt")],
+    );
+    let retry = undo_op(
+        UndoOpKind::TrashDelete,
+        vec![undo_item("/tmp/retry.txt", "/tmp/retry.txt")],
+    );
+
+    let mut undo_state = AppState::default();
+    let _ = update(
+        &mut undo_state,
+        Message::UndoCompleted {
+            op: retry.clone(),
+            redo_op: Some(moved.clone()),
+            failure_title: tr("notification-undo-failed-title"),
+            result: Err("one item could not be restored".into()),
+        },
+    );
+    assert_eq!(undo_state.undo_journal.pop_undo(), Some(retry.clone()));
+    assert_eq!(undo_state.undo_journal.pop_redo(), Some(moved.clone()));
+
+    let mut redo_state = AppState::default();
+    let _ = update(
+        &mut redo_state,
+        Message::RedoCompleted {
+            op: retry.clone(),
+            undo_op: Some(moved.clone()),
+            failure_title: tr("notification-redo-failed-title"),
+            result: Err("one item could not be trashed again".into()),
+        },
+    );
+    assert_eq!(redo_state.undo_journal.pop_redo(), Some(retry));
+    assert_eq!(redo_state.undo_journal.pop_undo(), Some(moved));
+}
+
+#[test]
 fn skipped_undo_replay_item_remains_undoable() {
     let mut state = replay_transfer_with_second_item(true, false, true);
 

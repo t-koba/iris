@@ -320,19 +320,15 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             failure_title,
             result,
         } => {
-            if let Err(e) = result {
+            if let Err(error) = result {
                 state.add_notification(
                     NotificationSeverity::Error,
                     failure_title,
-                    e,
+                    error,
                     vec![NotificationAction::Dismiss],
                 );
-            } else if !trashed_items.is_empty() {
-                return Task::batch([
-                    record_undo_op_task(UndoOpKind::TrashDelete, trashed_items),
-                    update(state, Message::Refresh),
-                ]);
             }
+            record_undo_op(state, UndoOpKind::TrashDelete, trashed_items);
             return update(state, Message::Refresh);
         }
         m @ Message::RsyncBatchCompleted(..) => {
@@ -478,13 +474,20 @@ fn handle_perform_delete(state: &mut AppState, message: Message) -> Task<Message
                 .iter()
                 .map(|target| PathBuf::from(&target.display_path))
                 .collect();
-            return Task::perform(trash_paths_for_undo(paths), move |result| {
-                let trashed_items = result.clone().unwrap_or_default();
-                Message::DeleteCompleted {
-                    trashed_items,
-                    failure_title,
-                    result: result.map(|_| ()),
+            return Task::perform(trash_paths_for_undo(paths), move |result| match result {
+                Ok(outcome) => {
+                    let result = outcome.failure_message().map_or(Ok(()), Err);
+                    Message::DeleteCompleted {
+                        trashed_items: outcome.items,
+                        failure_title,
+                        result,
+                    }
                 }
+                Err(error) => Message::DeleteCompleted {
+                    trashed_items: Vec::new(),
+                    failure_title,
+                    result: Err(error),
+                },
             });
         }
         let guidance = app_runtime().backend_error_guidance();
