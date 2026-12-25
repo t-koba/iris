@@ -539,13 +539,13 @@ impl AppRuntime {
 
             Ok(TransferItemOutcome {
                 bytes_completed: total_bytes,
-                // A partially skipped directory cannot be undone as a whole: Undo would
-                // delete the destination the user chose to keep.
+                // A partially skipped directory cannot be treated as a completed transfer.
                 applied: all_children_applied,
                 installed_path: None,
-                // A merged folder is not owned as a whole: Undo would delete the user's
-                // pre-existing children along with the transferred ones.
-                undoable: created && all_children_applied && source_removed,
+                // Copy Undo would delete the entire tree, including children added after
+                // the copy. Root metadata cannot establish ownership of its descendants.
+                // A completed Move can still be undone by moving the tree back to source.
+                undoable: is_move && created && all_children_applied && source_removed,
                 exact_move: None,
             })
         })

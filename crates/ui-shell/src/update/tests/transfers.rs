@@ -515,9 +515,8 @@ async fn exact_drive_completions_journal_verified_paths_and_parents() {
     }
 }
 
-/// A batch cannot tell whether a directory source created its destination or merged
-/// into an existing folder, so a fresh copy of directories must fall back to the
-/// per-item path, which establishes creation ownership for Undo.
+/// A batch cannot represent recursive directory transfer outcomes, so a fresh copy
+/// of directories must fall back to the per-item path.
 #[tokio::test]
 async fn fresh_directory_batch_falls_back_to_per_item_transfers() {
     static NEXT_TEST_JOB: AtomicU64 = AtomicU64::new(9_610_000);
@@ -1020,9 +1019,33 @@ async fn restarted_multi_item_copy_undo_targets_installed_conflict_sibling() {
     );
 }
 
+/// Directory Copy Undo would remove the whole destination tree, so it must not be
+/// offered even when Iris created the root: children may have been added since the copy.
+#[tokio::test]
+async fn directory_copy_undo_does_not_remove_unrelated_children() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let source = temp.path().join("source");
+    std::fs::create_dir_all(source.join("nested")).unwrap();
+    std::fs::write(source.join("nested/new.txt"), b"new payload").unwrap();
+
+    let created = temp.path().join("created");
+    let mut state = AppState::default();
+    let _ = next_job(&mut state, 1_000_000);
+    copy_one_item(&mut state, &source, &created, false).await;
+
+    assert!(created.join("nested/new.txt").exists());
+    assert!(state.undo_journal.peek_undo().is_none());
+
+    let unrelated = created.join("added-after-copy.txt");
+    std::fs::write(&unrelated, b"user data").unwrap();
+    let undo_task = update(&mut state, Message::Undo);
+    assert_eq!(undo_task.units(), 0, "there is no unsafe whole-tree Undo");
+    assert_eq!(std::fs::read(&unrelated).unwrap(), b"user data");
+    assert!(created.join("nested/new.txt").exists());
+}
+
 /// A folder copied into an existing same-name folder merges into a directory Iris did
-/// not create. The whole directory must not enter the Undo journal: Undo would delete a
-/// pre-existing sentinel along with the transferred child.
+/// not create, and is likewise excluded from the whole-tree Undo journal.
 #[tokio::test]
 async fn merged_directory_copy_stays_out_of_undo() {
     let temp = tempfile::tempdir().expect("temp directory");
@@ -1034,8 +1057,8 @@ async fn merged_directory_copy_stays_out_of_undo() {
     std::fs::write(merged.join("sentinel.txt"), b"keep this file").unwrap();
 
     let mut state = AppState::default();
-    let _ = next_job(&mut state, 0);
-    let job_id = copy_one_item(&mut state, &source, &merged, true).await;
+    let _ = next_job(&mut state, 2_000_000);
+    copy_one_item(&mut state, &source, &merged, true).await;
 
     assert!(state.pending_operation.is_none(), "the copy completed");
     assert_eq!(
@@ -1046,30 +1069,7 @@ async fn merged_directory_copy_stays_out_of_undo() {
         std::fs::read(merged.join("sentinel.txt")).unwrap(),
         b"keep this file"
     );
-    assert!(
-        state
-            .undo_journal
-            .peek_undo()
-            .is_none_or(|op| op.items.iter().all(|item| item.destination_path != merged)),
-        "a merged folder is not owned by Iris and must not become an Undo target"
-    );
-    assert_eq!(
-        app_runtime().persisted_task_installed_path(&job_id, 0),
-        None,
-        "without ownership there is no installed path to restore for Undo"
-    );
-
-    // A directory Iris creates is still owned by the transfer and stays undoable.
-    let created = temp.path().join("created");
-    let mut state = AppState::default();
-    let _ = next_job(&mut state, 1_000_000);
-    copy_one_item(&mut state, &source, &created, false).await;
-
-    assert!(created.join("new.txt").exists());
-    let undo = state.undo_journal.peek_undo().expect("created folder undo");
-    assert_eq!(undo.kind, UndoOpKind::Copy);
-    assert_eq!(undo.items.len(), 1);
-    assert_eq!(undo.items[0].destination_path, created);
+    assert!(state.undo_journal.peek_undo().is_none());
 }
 
 /// The ownership decision survives a restart: a completed merge is restored without an
