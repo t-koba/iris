@@ -46,7 +46,7 @@ if ($staged.Count -gt 256) { throw "stage listing exceeds bound" }
 foreach ($file in $staged) {
     if (!$expected.ContainsKey($file.Name.ToLowerInvariant())) { throw "unlisted file in product stage: $($file.Name)" }
 }
-foreach ($required in @("Iris.exe", "pdfium.dll")) {
+foreach ($required in @("Iris.exe", "pdfium.dll", "THIRD-PARTY-NOTICES.txt")) {
     if (!$expected.ContainsKey($required.ToLowerInvariant())) { throw "required product file missing from inventory: $required" }
 }
 foreach ($item in $expected.Values) {

@@ -22,7 +22,12 @@ ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("windows_smoke", ROOT / "scripts/windows-installed-smoke.py")
 SMOKE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(SMOKE)
-PRODUCT = {"Iris.exe": b"synthetic exe", "pdfium.dll": b"synthetic DLL", "FFMPEG-NOTICE.md": b"synthetic notice"}
+PRODUCT = {
+    "Iris.exe": b"synthetic exe",
+    "pdfium.dll": b"synthetic DLL",
+    "FFMPEG-NOTICE.md": b"synthetic notice",
+    "THIRD-PARTY-NOTICES.txt": b"synthetic dependency notices",
+}
 
 
 def digest(contents):
@@ -129,7 +134,7 @@ class Portable(unittest.TestCase):
 
     def test_package_result_binding_is_mandatory(self):
         for changes in ({"zip_sha256": "0" * 64}, {"zip_sha256": "malformed"}, {"status": "fail"},
-                        {"entries": ["iris.exe", "pdfium.dll", "FFMPEG-NOTICE.md"]}):
+                        {"entries": ["iris.exe", "pdfium.dll", "FFMPEG-NOTICE.md", "THIRD-PARTY-NOTICES.txt"]}):
             with self.subTest(changes=changes):
                 self.bind_result(**changes)
                 with self.assertRaises(ValueError):
@@ -236,6 +241,7 @@ PRODUCT_PREVIEW = {
     "swscale-9.dll": b"synthetic ffmpeg swscale staged but unloaded",
     "swresample-6.dll": b"synthetic ffmpeg swresample staged but unloaded",
     "FFMPEG-NOTICE.md": b"synthetic notice",
+    "THIRD-PARTY-NOTICES.txt": b"synthetic dependency notices",
 }
 # The version record below attests packed ffmpeg-next lib versions whose majors
 # 62/61/58 name exactly the required versioned inventory entries; the binding

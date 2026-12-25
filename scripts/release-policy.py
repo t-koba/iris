@@ -21,7 +21,7 @@ from release_evidence import (OBLIGATIONS, ffmpeg_component, inventory, load_jso
 
 ROOT = Path(__file__).resolve().parent.parent
 AUDIT_RECORD_KINDS = frozenset({
-    "build", "cargo-graph", "cargo-metadata-command", "cargo-tree-command",
+    "build", "cargo-graph", "cargo-metadata-command", "cargo-notices", "cargo-tree-command",
     "command", "file", "homebrew", "missing", "provenance-check",
     "provenance-match", "scope", "system-dependency", "windows-payload",
     "staged-file", "native-file", "native-closure",
@@ -41,6 +41,10 @@ def load_policy(path, max_bytes):
     require(isinstance(policy.get("allowed_with"), list) and all(
         strings(pair) and len(pair) == 2 and pair[0] in groups[0]
         for pair in policy["allowed_with"]), "invalid WITH policy")
+    public_dedications = policy.get("cargo_public_dedication_licenses")
+    require(strings(public_dedications) and len(public_dedications) == len(set(public_dedications))
+            and set(public_dedications) <= groups[0],
+            "invalid canonical public-dedication Cargo notice policy")
     aliases = policy.get("legacy_cargo_license_aliases")
     require(isinstance(aliases, dict), "invalid legacy Cargo license alias table")
     identifier = r"[A-Za-z0-9][A-Za-z0-9.+-]*"
@@ -57,6 +61,11 @@ def load_policy(path, max_bytes):
     require(isinstance(policy.get("required_variants"), dict)
             and set(policy["required_variants"]) == {"linux", "macos", "windows"}
             and all(text(v) for v in policy["required_variants"].values()), "invalid variants")
+    notice_paths = policy.get("required_notice_paths")
+    require(isinstance(notice_paths, dict) and set(notice_paths) == set(policy["required_variants"])
+            and all(text(path) and not path.startswith("/") and "\\" not in path
+                    and all(part not in ("", ".", "..") for part in path.split("/"))
+                    for path in notice_paths.values()), "invalid third-party notice paths")
     require(isinstance(policy.get("ffmpeg_license_names"), dict) and all(
         text(k) and v in groups[2] for k, v in policy["ffmpeg_license_names"].items()),
         "invalid FFmpeg license mapping")
@@ -292,6 +301,215 @@ def native(records, policy):
     return errors
 
 
+def cargo_notices(record, graph, policy, platform):
+    """Bind target-specific generated notices to every linked external Rust package."""
+    errors = []
+    try:
+        require(type(record.get("manifest_schema")) is int and record["manifest_schema"] == 1,
+                "unsupported third-party notice manifest")
+        require(record.get("target") == graph.get("target"),
+                "third-party notices target differs from selected Cargo graph")
+        artifact = record.get("artifact")
+        require(isinstance(artifact, dict) and set(artifact) == {"path", "sha256", "bytes"}
+                and artifact.get("path") == "dist/" + platform + "/" + policy["required_notice_paths"][platform]
+                and isinstance(artifact.get("sha256"), str)
+                and re.fullmatch(r"[0-9a-f]{64}", artifact["sha256"]) is not None
+                and type(artifact.get("bytes")) is int and artifact["bytes"] > 0,
+                "third-party notice artifact is missing or not staged at the user-readable package path")
+        require(isinstance(record.get("manifest_sha256"), str)
+                and re.fullmatch(r"[0-9a-f]{64}", record["manifest_sha256"]) is not None,
+                "third-party notice manifest digest is missing")
+        graph_packages = {package["id"]: package for package in graph["packages"]}
+        expected = {package_id for package_id, package in graph_packages.items()
+                    if package.get("source_kind") == "registry-or-git" and "runtime" in package.get("contexts", [])}
+        packages = record.get("packages")
+        require(isinstance(packages, list) and packages, "third-party notices have no Cargo packages")
+        package_by_id = {}
+        for package in packages:
+            require(isinstance(package, dict)
+                    and set(package) == {"id", "name", "version", "declared_license", "license_ids"}
+                    and text(package.get("id")) and text(package.get("name"))
+                    and text(package.get("version")) and text(package.get("declared_license"))
+                    and strings(package.get("license_ids"))
+                    and package["license_ids"] and len(package["license_ids"]) == len(set(package["license_ids"])),
+                    "invalid Cargo dependency notice identity/license evidence")
+            require(package["id"] not in package_by_id, "duplicate Cargo dependency notice identity")
+            package_by_id[package["id"]] = package
+            source = graph_packages.get(package["id"])
+            require(source is not None and source.get("name") == package["name"]
+                    and source.get("version") == package["version"],
+                    "Cargo dependency notice does not match selected graph package")
+        require(set(package_by_id) == expected,
+                "third-party notices do not exactly cover linked runtime Cargo dependencies")
+
+        license_texts = record.get("license_texts")
+        require(isinstance(license_texts, list) and license_texts,
+                "third-party notices have no resolved license text evidence")
+        license_packages = {package_id: set() for package_id in expected}
+        seen_texts = set()
+        known = set().union(*(set(policy[key]) for key in
+                              ("allowed_licenses", "review_licenses", "blocked_licenses")))
+        allowed_with = {f"{base} WITH {exception}" for base, exception in policy["allowed_with"]}
+        for license_text in license_texts:
+            require(isinstance(license_text, dict)
+                    and set(license_text) == {"id", "sha256", "source_sha256", "source_kind", "package_ids"}
+                    and text(license_text.get("id"))
+                    and isinstance(license_text.get("sha256"), str)
+                    and re.fullmatch(r"[0-9a-f]{64}", license_text["sha256"]) is not None
+                    and isinstance(license_text.get("source_sha256"), str)
+                    and re.fullmatch(r"[0-9a-f]{64}", license_text["source_sha256"]) is not None
+                    and license_text.get("source_kind") in
+                    ("package-file", "upstream-git", "canonical-public-dedication")
+                    and strings(license_text.get("package_ids")) and license_text["package_ids"]
+                    and len(license_text["package_ids"]) == len(set(license_text["package_ids"])),
+                    "invalid resolved Cargo license text evidence")
+            if license_text["source_kind"] in ("package-file", "upstream-git", "canonical-public-dedication"):
+                require(license_text["source_sha256"] == license_text["sha256"],
+                        "Cargo license text is not bound to its package, upstream, or canonical source bytes")
+            key = (license_text["id"], license_text["sha256"])
+            require(key not in seen_texts, "duplicate resolved Cargo license text")
+            seen_texts.add(key)
+            require(license_text["id"] in known or license_text["id"] in allowed_with,
+                    "unsupported resolved Cargo license identifier: " + license_text["id"])
+            if license_text["source_kind"] == "canonical-public-dedication":
+                require(license_text["id"] in policy["cargo_public_dedication_licenses"]
+                        and all(package_id in package_by_id
+                                and package_by_id[package_id]["declared_license"] == license_text["id"]
+                                for package_id in license_text["package_ids"]),
+                        "canonical license text is not an exact public-dedication declaration")
+            for package_id in license_text["package_ids"]:
+                require(package_id in expected, "license text is attributed outside the runtime Cargo graph")
+                license_packages[package_id].add(license_text["id"])
+        crate_config = load_json(ROOT / "packaging/third-party-notices/crates.json", 65536)
+        require(isinstance(crate_config, dict) and crate_config.get("schema") == 2
+                and all(isinstance(crate_config.get(key), list)
+                        for key in ("clarifications", "public_dedications", "unresolved")),
+                "invalid Cargo license resolution policy")
+        configured = [row for row in crate_config["clarifications"]
+                      if record.get("target") in row.get("targets", [])]
+        public_configured = [row for row in crate_config["public_dedications"]
+                             if record.get("target") in row.get("targets", [])]
+        clarifications = record.get("clarifications")
+        require(isinstance(clarifications, list) and len(clarifications) == len(configured),
+                "Cargo license clarification evidence differs from configured resolutions")
+        configured_by_name = {(row["package"], row["version"]): row for row in configured}
+        seen_clarifications = set()
+        for clarification in clarifications:
+            require(isinstance(clarification, dict) and set(clarification) == {
+                "package_id", "name", "version", "declared_expression", "license_id", "repository",
+                "package_commit", "registry_checksum", "source_commit", "file", "sha256", "source_note"
+            } and (clarification.get("name"), clarification.get("version")) in configured_by_name,
+                "invalid clarified Cargo dependency evidence")
+            source = configured_by_name[(clarification["name"], clarification["version"])]
+            key = (clarification["name"], clarification["version"])
+            require(key not in seen_clarifications, "duplicate clarified Cargo dependency")
+            seen_clarifications.add(key)
+            require(clarification["package_id"] in package_by_id
+                    and package_by_id[clarification["package_id"]]["name"] == clarification["name"]
+                    and package_by_id[clarification["package_id"]]["version"] == clarification["version"]
+                    and clarification["declared_expression"] == source["declared_expression"]
+                    and clarification["license_id"] == source["license_id"]
+                    and clarification["repository"] == source["repository"]
+                    and clarification["package_commit"] == source["package_commit"]
+                    and clarification["registry_checksum"] == source["registry_checksum"]
+                    and clarification["source_commit"] == source["source_commit"]
+                    and clarification["file"] == source["file"]
+                    and clarification["sha256"] == source["sha256"]
+                    and clarification["source_note"] == source["source_note"]
+                    and clarification["license_id"] in package_by_id[clarification["package_id"]]["license_ids"],
+                    "Cargo clarification differs from its pinned upstream source or resolved package")
+            require(any(
+                license_text["id"] == clarification["license_id"]
+                and clarification["package_id"] in license_text["package_ids"]
+                and license_text["sha256"] == clarification["sha256"]
+                for license_text in license_texts
+            ), "Cargo clarification has no matching hash-bound license text")
+
+        public_dedications = record.get("public_dedications")
+        require(isinstance(public_dedications, list) and len(public_dedications) == len(public_configured),
+                "Cargo public-dedication evidence differs from configured resolutions")
+        public_by_name = {(row["package"], row["version"]): row for row in public_configured}
+        seen_public = set()
+        for dedication in public_dedications:
+            require(isinstance(dedication, dict) and set(dedication) == {
+                "package_id", "name", "version", "declared_expression", "license_id", "repository",
+                "package_commit", "registry_checksum"
+            } and (dedication.get("name"), dedication.get("version")) in public_by_name,
+                "invalid Cargo public-dedication evidence")
+            source = public_by_name[(dedication["name"], dedication["version"])]
+            key = (dedication["name"], dedication["version"])
+            require(key not in seen_public, "duplicate Cargo public-dedication resolution")
+            seen_public.add(key)
+            require(dedication["package_id"] in package_by_id
+                    and package_by_id[dedication["package_id"]]["name"] == dedication["name"]
+                    and package_by_id[dedication["package_id"]]["version"] == dedication["version"]
+                    and dedication["declared_expression"] == source["declared_expression"]
+                    and dedication["license_id"] == source["license_id"]
+                    and dedication["repository"] == source["repository"]
+                    and dedication["package_commit"] == source["package_commit"]
+                    and dedication["registry_checksum"] == source["registry_checksum"]
+                    and package_by_id[dedication["package_id"]]["declared_license"] == dedication["license_id"],
+                    "Cargo public-dedication evidence differs from its exact package declaration")
+            require(any(
+                license_text["id"] == dedication["license_id"]
+                and dedication["package_id"] in license_text["package_ids"]
+                and license_text["source_kind"] == "canonical-public-dedication"
+                for license_text in license_texts
+            ), "Cargo public-dedication resolution has no canonical license text")
+        expected_public_ids = {row["package_id"] for row in public_dedications}
+        actual_public_ids = {package_id for license_text in license_texts
+                             if license_text["source_kind"] == "canonical-public-dedication"
+                             for package_id in license_text["package_ids"]}
+        require(actual_public_ids == expected_public_ids,
+                "canonical public-dedication text is not exactly bound to configured packages")
+
+        for package_id, package in package_by_id.items():
+            require(set(package["license_ids"]) == license_packages[package_id],
+                    "Cargo package license text attribution is incomplete")
+            raw_expression = graph_packages[package_id].get("license") or ""
+            expression = policy["legacy_cargo_license_aliases"].get(raw_expression, raw_expression)
+            require(package["declared_license"] == expression,
+                    "Cargo notice package declaration differs from resolved metadata")
+            identifiers = set(re.findall(r"[A-Za-z0-9][A-Za-z0-9.+-]*", expression))
+            for license_id in package["license_ids"]:
+                if " WITH " in license_id:
+                    base, exception = license_id.split(" WITH ", 1)
+                    matches = (license_id in allowed_with and base in identifiers and exception in identifiers)
+                else:
+                    matches = license_id in identifiers
+                require(matches, "resolved license text does not match Cargo package license metadata")
+
+        notices = record.get("package_notices")
+        require(isinstance(notices, list), "invalid package-provided NOTICE evidence")
+        notice_keys = set()
+        for notice in notices:
+            require(isinstance(notice, dict)
+                    and set(notice) == {"package_id", "name", "version", "file", "sha256"}
+                    and notice.get("package_id") in package_by_id
+                    and notice.get("name") == package_by_id[notice["package_id"]]["name"]
+                    and notice.get("version") == package_by_id[notice["package_id"]]["version"]
+                    and text(notice.get("file")) and "/" not in notice["file"] and "\\" not in notice["file"]
+                    and isinstance(notice.get("sha256"), str)
+                    and re.fullmatch(r"[0-9a-f]{64}", notice["sha256"]) is not None,
+                    "invalid package-provided NOTICE evidence")
+            key = (notice["package_id"], notice["file"])
+            require(key not in notice_keys, "duplicate package-provided NOTICE evidence")
+            notice_keys.add(key)
+
+        asset_config = load_json(ROOT / "packaging/third-party-notices/assets.json", 65536)
+        require(isinstance(asset_config, dict) and asset_config.get("schema") == 1
+                and isinstance(asset_config.get("assets"), list), "invalid bundled asset notice policy")
+        expected_assets = [dict(name=row["name"], file=row["file"], sha256=row["sha256"])
+                           for row in asset_config["assets"]]
+        assets = record.get("manual_assets")
+        require(isinstance(assets, list) and assets == expected_assets,
+                "manual third-party notices differ from the pinned non-Cargo asset set")
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        errors.append("Cargo notices: " + str(error))
+    return errors
+
+
+
 def validate(report, policy, workspace):
     require(isinstance(report, dict) and type(report.get("schema")) is int and report["schema"] in (1, 2),
             "unsupported audit schema")
@@ -336,6 +554,7 @@ def validate(report, policy, workspace):
                 and command.get("truncated") is False and command.get("stderr_truncated") is False,
                 "incomplete " + kind)
     errors.extend(cargo_graph(graph, policy, workspace))
+    errors.extend(cargo_notices(one("cargo-notices"), graph, policy, platform))
     if platform in policy["required_pdfium_attestation"]:
         rows = [row for row in records if row["kind"] == "provenance-check" and row.get("subject") == "PDFium"]
         if len(rows) != 1 or rows[0].get("attestation_verified") is not True:

@@ -1057,6 +1057,13 @@ class ProductRehearsalContracts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "assembling step"):
             self.mod.validate(mutated)
 
+    def test_cargo_notice_generation_is_required_before_inventory(self):
+        for marker in self.mod.CARGO_NOTICE_MARKERS:
+            with self.subTest(marker=marker):
+                self.assertIn(marker, self.text)
+                with self.assertRaises(ValueError):
+                    self.mod.validate(self.text.replace(marker, "", 1))
+
     def test_rejects_ffmpeg_notice_after_inventory_generation(self):
         append = '          $productNames += "FFMPEG-NOTICE.md"\n'
         create = '          $inventory = @{ roots = @($stage); files = @($productFiles) }\n'
@@ -1226,6 +1233,7 @@ class NativeEvidenceExportContracts(unittest.TestCase):
 
     def test_rejects_missing_reviewed_input(self):
         marker = ("            build/validation/evidence/windows-native-evidence.json\n"
+                  "            build/validation/evidence/cargo-notices.json\n"
                   "            build/validation/evidence/validation-inputs.json\n"
                   "            build/validation/evidence/pe-import-closure.json\n")
         self.assertEqual(self.text.count(marker), 1)

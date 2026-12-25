@@ -30,6 +30,78 @@ def audit(**overrides):
     return module.Audit(argparse.Namespace(**settings))
 
 
+def synthetic_cargo_notice_record(graph, platform):
+    """Synthetic records exercise pinned upstream files and narrow public-dedication cases."""
+    policy = json.loads((ROOT / "scripts/release-policy.json").read_text(encoding="utf-8"))
+    assets = json.loads((ROOT / "packaging/third-party-notices/assets.json").read_text(encoding="utf-8"))["assets"]
+    crate_policy = json.loads((ROOT / "packaging/third-party-notices/crates.json").read_text(encoding="utf-8"))
+    configured = {row["package"] + "@" + row["version"]: row for row in crate_policy["clarifications"]
+                  if graph["target"] in row["targets"]}
+    public = {row["package"] + "@" + row["version"]: row for row in crate_policy["public_dedications"]
+              if graph["target"] in row["targets"]}
+    packages, licenses, clarifications, public_dedications = [], [], [], []
+    for source in graph["packages"]:
+        if source.get("source_kind") != "registry-or-git" or "runtime" not in source.get("contexts", []):
+            continue
+        key = source["name"] + "@" + source["version"]
+        resolved = configured.get(key)
+        dedication = public.get(key)
+        if resolved:
+            license_ids = [resolved["license_id"]]
+            digest = resolved["sha256"]
+            source_kind = "upstream-git"
+            source_digest = digest
+            clarifications.append(dict(
+                package_id=source["id"], name=source["name"], version=source["version"],
+                declared_expression=resolved["declared_expression"], license_id=resolved["license_id"],
+                repository=resolved["repository"], package_commit=resolved["package_commit"],
+                registry_checksum=resolved["registry_checksum"], source_commit=resolved["source_commit"],
+                file=resolved["file"], sha256=digest, source_note=resolved["source_note"],
+            ))
+        elif dedication:
+            license_ids = [dedication["license_id"]]
+            digest = hashlib.sha256((dedication["package"] + " canonical dedication").encode()).hexdigest()
+            source_kind = "canonical-public-dedication"
+            source_digest = digest
+            public_dedications.append(dict(
+                package_id=source["id"], name=source["name"], version=source["version"],
+                declared_expression=dedication["declared_expression"], license_id=dedication["license_id"],
+                repository=dedication["repository"], package_commit=dedication["package_commit"],
+                registry_checksum=dedication["registry_checksum"],
+            ))
+        elif source["name"] == "openjpeg2-pure-rs":
+            license_ids = ["BSD-2-Clause"]
+            digest = hashlib.sha256(b"BSD-2-Clause package license text").hexdigest()
+            source_kind = "package-file"
+            source_digest = digest
+        else:
+            license_ids = ["MIT"]
+            digest = hashlib.sha256(b"synthetic MIT source text").hexdigest()
+            source_kind = "package-file"
+            source_digest = digest
+        raw_expression = source.get("license") or ""
+        declared_expression = policy["legacy_cargo_license_aliases"].get(raw_expression, raw_expression)
+        packages.append(dict(id=source["id"], name=source["name"], version=source["version"],
+                             declared_license=declared_expression, license_ids=license_ids))
+        licenses.append(dict(id=license_ids[0], sha256=digest, source_sha256=source_digest,
+                             source_kind=source_kind, package_ids=[source["id"]]))
+    merged_licenses = {}
+    for row in licenses:
+        key = (row["id"], row["sha256"])
+        if key not in merged_licenses:
+            merged_licenses[key] = dict(row, package_ids=list(row["package_ids"]))
+        else:
+            merged_licenses[key]["package_ids"].extend(row["package_ids"])
+    licenses = [dict(row, package_ids=sorted(set(row["package_ids"])))
+                for row in merged_licenses.values()]
+    return dict(
+        kind="cargo-notices", manifest_schema=1, target=graph["target"], packages=packages,
+        license_texts=licenses, package_notices=[], clarifications=clarifications,
+        public_dedications=public_dedications,
+        manual_assets=[dict(name=row["name"], file=row["file"], sha256=row["sha256"]) for row in assets],
+        artifact=dict(path="dist/" + platform + "/" + policy["required_notice_paths"][platform],
+                      sha256="e" * 64, bytes=123), manifest_sha256="f" * 64)
+
 class Reports(unittest.TestCase):
     def test_exact_bytes_bounds_missing_and_private_paths(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -53,6 +125,53 @@ class Reports(unittest.TestCase):
                 report.add("evidence", text="x" * 512)
             self.assertGreater(report.omitted, 0)
             self.assertLess(len(json.dumps(report.records).encode()), 8192)
+
+    def test_cargo_notices_bind_to_the_staged_user_readable_file(self):
+        policy = json.loads((ROOT / "scripts/release-policy.json").read_text(encoding="utf-8"))
+        relative = policy["required_notice_paths"]["linux"]
+        with tempfile.TemporaryDirectory() as directory:
+            previous = Path.cwd()
+            try:
+                os.chdir(directory)
+                artifact = Path("dist/linux") / relative
+                artifact.parent.mkdir(parents=True)
+                content = b"synthetic target-specific notices\n"
+                artifact.write_bytes(content)
+                manifest = {
+                    "schema": 1,
+                    "target": "x86_64-unknown-linux-gnu",
+                    "artifact_path": relative,
+                    "artifact_sha256": hashlib.sha256(content).hexdigest(),
+                    "artifact_bytes": len(content),
+                    "packages": [],
+                    "license_texts": [],
+                    "package_notices": [],
+                    "manual_assets": [],
+                    "clarifications": [],
+                }
+                manifest_path = Path(directory) / "notice-evidence.json"
+                manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                report = audit(platform="linux")
+                self.assertTrue(report.cargo_notices(manifest_path, Path("dist/linux")))
+                record = report.records[0]
+                self.assertEqual(record["kind"], "cargo-notices")
+                self.assertEqual(record["artifact"]["path"], "dist/linux/" + relative)
+                self.assertEqual(record["artifact"]["sha256"], hashlib.sha256(content).hexdigest())
+                artifact.write_bytes(b"tampered\n")
+                failed = audit(platform="linux")
+                self.assertFalse(failed.cargo_notices(manifest_path, Path("dist/linux")))
+                self.assertEqual(failed.records[0]["kind"], "missing")
+            finally:
+                os.chdir(previous)
+
+    def test_required_cargo_notice_cli_fails_without_manifest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run([
+                sys.executable, str(ROOT / "scripts/release-audit.py"), "linux",
+                "--output", str(Path(directory) / "report.json"), "--require-cargo-notices",
+            ], capture_output=True, text=True, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cargo notice manifest required but not supplied", result.stderr)
 
     def test_json_escaped_windows_paths_keep_exact_probe_binding(self):
         workspace = r"D:\a\iris\iris"
@@ -865,6 +984,8 @@ class Reports(unittest.TestCase):
             report = json.loads(output.read_text())
             self.assertEqual(report["limits"]["max_command_bytes"], 32768)
             self.assertEqual(report["limits"]["max_text_file_bytes"], 131072)
+            self.assertNotIn("cargo_notices_manifest", report["limits"])
+            self.assertNotIn("require_cargo_notices", report["limits"])
             env[name] = "4096"
             for flags, limit in (([], 4096), (["--max-text-file-bytes", "8192"], 8192)):
                 with self.subTest(flags=flags):
@@ -1005,6 +1126,14 @@ class BundledLinuxClosure(unittest.TestCase):
             else:
                 path.write_text("synthetic review evidence, NOT legal approval\n", encoding="utf-8")
             return path
+        def configured_runtime_packages():
+            crate_config = json.loads((ROOT / "packaging/third-party-notices/crates.json").read_text(encoding="utf-8"))
+            rows = [row for key in ("clarifications", "public_dedications")
+                    for row in crate_config[key] if "x86_64-unknown-linux-gnu" in row["targets"]]
+            result = {}
+            for row in rows:
+                result[(row["package"], row["version"])] = row["declared_expression"]
+            return result
         def cargo_metadata_fixture():
             root_id = "path+$WORKSPACE/crates/ui-shell#iris-ui-shell@0.4.0"
             third_id = "registry+https://example.invalid/index#third@0.4.0"
@@ -1016,11 +1145,30 @@ class BundledLinuxClosure(unittest.TestCase):
                      source="registry+https://example.invalid/index",
                      manifest_path="/cache/third/Cargo.toml",
                      license="MIT OR Apache-2.0", license_file=None, targets=[dict(kind=["lib"])]),
+                dict(id="registry+https://example.invalid/index#openjpeg2-pure-rs@0.1.1",
+                     name="openjpeg2-pure-rs", version="0.1.1",
+                     source="registry+https://example.invalid/index",
+                     manifest_path="/cache/openjpeg2-pure-rs/Cargo.toml",
+                     license="BSD-2-Clause", license_file=None, targets=[dict(kind=["lib"])]),
             ]
+            configured = configured_runtime_packages()
+            configured[("third", "0.4.0")] = "MIT OR Apache-2.0"
+            configured[("openjpeg2-pure-rs", "0.1.1")] = "BSD-2-Clause"
+            for (name, version), expression in sorted(configured.items()):
+                if any(package["name"] == name and package["version"] == version for package in packages):
+                    continue
+                packages.append(dict(
+                    id=f"registry+https://example.invalid/index#{name}@{version}",
+                    name=name, version=version, source="registry+https://example.invalid/index",
+                    manifest_path=f"/cache/{name}/Cargo.toml", license=expression,
+                    license_file=None, targets=[dict(kind=["lib"])],
+                ))
             return dict(packages=packages, resolve=dict(root=None, nodes=[]), workspace_members=["iris-ui-shell"])
         def cargo_tree_fixture():
-            return ("iris-ui-shell v0.4.0 (/workspace/crates/ui-shell)|\n"
-                    "`-- third v0.4.0 (registry+https://example.invalid/index)|\n")
+            packages = cargo_metadata_fixture()["packages"][1:]
+            children = [f"|-- {row['name']} v{row['version']} (registry+https://example.invalid/index)|"
+                        for row in packages]
+            return "iris-ui-shell v0.4.0 (/workspace/crates/ui-shell)|\n" + "\n".join(children) + "\n"
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
             cwd = base / "work"
@@ -1139,6 +1287,8 @@ class BundledLinuxClosure(unittest.TestCase):
                 self.assertEqual(missing, [], missing)
                 policy = policy_module.load_policy(ROOT / "scripts/release-policy.json", 65536)
                 workspace = policy_module.workspace_packages()
+                graph_record = next(row for row in report["records"] if row["kind"] == "cargo-graph")
+                report["records"].append(synthetic_cargo_notice_record(graph_record, "linux"))
                 self.assertEqual(policy_module.validate(report, policy, workspace), [])
                 closures = [row for row in report["records"] if row["kind"] == "native-closure"]
                 self.assertEqual(len(closures), 1)
@@ -1948,7 +2098,7 @@ class Workflow(unittest.TestCase):
         self.assertIn("            audit/windows-installer-preview.json\n", retained)
         # The ZIP, required notice and checksum gates stay in the same job.
         self.assertIn("ZIP entries differ from the verified product inventory", job)
-        self.assertIn('@("Iris.exe", "pdfium.dll", "FFMPEG-NOTICE.md")', job)
+        self.assertIn('@("Iris.exe", "pdfium.dll", "FFMPEG-NOTICE.md", "THIRD-PARTY-NOTICES.txt")', job)
         self.assertIn("checksum verification failed", job)
 
     def test_failed_pdfium_verification_cannot_be_written_as_verified(self):

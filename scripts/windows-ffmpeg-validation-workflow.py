@@ -247,6 +247,14 @@ PRODUCT_NOTICE_MARKERS = (
     '$productNames += "FFMPEG-NOTICE.md"',
     'Copy-Item -LiteralPath $noticeSource -Destination (Join-Path $clean "FFMPEG-NOTICE.md") -Force',
 )
+CARGO_NOTICE_MARKERS = (
+    '$noticePath = Join-Path $stage "THIRD-PARTY-NOTICES.txt"',
+    '$noticeManifest = Join-Path $evidenceDir "cargo-notices.json"',
+    'python3 scripts/third-party-notices.py',
+    '--artifact-path "Iris/THIRD-PARTY-NOTICES.txt"',
+    '$productNames += "THIRD-PARTY-NOTICES.txt"',
+    'foreach ($required in @("Iris.exe", "pdfium.dll", "THIRD-PARTY-NOTICES.txt"))',
+)
 
 
 # The source/notice bundle is built from already verified runner inputs and
@@ -348,6 +356,7 @@ NATIVE_EVIDENCE_BASENAMES = (
     "pe-import-closure.json",
     "product-inventory.json",
     "release-package-result.json",
+    "cargo-notices.json",
 )
 NATIVE_EVIDENCE_ROOT = "build/validation/evidence"
 NATIVE_EVIDENCE_PREPARE_MARKER = "python3 scripts/windows-native-evidence.py prepare"
@@ -385,7 +394,7 @@ REQUIRED_MARKERS = (
     '"status": "not_run"',
 ) + ATTESTATION_MARKERS + STAGE_MARKERS + PREVIEW_RECORD_MARKERS + PE_IMPORT_MARKERS + EVIDENCE_MARKERS + VC_IMPORT_MARKERS + CANDIDATE_MARKERS + (
     CLEANUP_MARKER, PATH_MARKER,
-) + PRODUCT_INVENTORY_MARKERS + PRODUCT_PACKAGE_MARKERS + PRODUCT_NOTICE_MARKERS + (
+) + PRODUCT_INVENTORY_MARKERS + PRODUCT_PACKAGE_MARKERS + PRODUCT_NOTICE_MARKERS + CARGO_NOTICE_MARKERS + (
     PRODUCT_EVIDENCE_MARKERS + PRODUCT_CLEANUP_MARKERS + SOURCE_BUNDLE_MARKERS
 ) + PRODUCT_ZIP_MARKERS + RELEASE_PACKAGE_MARKERS
 
@@ -1075,7 +1084,7 @@ def validate(text, source_fetch=None):
     # stage. Every new behaviour must be executable, ordered after the smoke,
     # and joined to the single JSON evidence upload.
     for group in (PRODUCT_INVENTORY_MARKERS, PRODUCT_PACKAGE_MARKERS,
-                  PRODUCT_NOTICE_MARKERS, PRODUCT_ZIP_MARKERS,
+                  PRODUCT_NOTICE_MARKERS, CARGO_NOTICE_MARKERS, PRODUCT_ZIP_MARKERS,
                   RELEASE_PACKAGE_MARKERS,
                   PRODUCT_EVIDENCE_MARKERS, PRODUCT_CLEANUP_MARKERS,
                   SOURCE_BUNDLE_MARKERS, HELPER_EXPORT_MARKERS):
@@ -1116,7 +1125,18 @@ def validate(text, source_fetch=None):
         binding_pos = code.index(binding)
         require(clean_pos < binding_pos < script_pos,
                 "product package env must be bound in the assembling step before the script runs")
-    # The notice is copied once into the inventoried runtime stage before the
+    # The target-specific Rust notice is generated into the product stage
+    # before its inventory is computed and retained beside the manifest.
+    cargo_path = code.index('$noticePath = Join-Path $stage "THIRD-PARTY-NOTICES.txt"')
+    cargo_generator = code.index('python3 scripts/third-party-notices.py', cargo_path)
+    cargo_inventory = code.index('$productNames += "THIRD-PARTY-NOTICES.txt"', cargo_generator)
+    cargo_inventory_create = code.index('$inventory = @{ roots = @($stage); files = @($productFiles) }', cargo_inventory)
+    require(cargo_path < cargo_generator < cargo_inventory < cargo_inventory_create,
+            "target-generated dependency notice must be present before product inventory")
+    require(code.index('$noticeManifest = Join-Path $evidenceDir "cargo-notices.json"', cargo_path)
+            < cargo_generator,
+            "target-generated notice manifest must be bound before generation")
+    # The FFmpeg notice is copied once into the inventoried runtime stage before the
     # inventory is written and once into the clean ZIP stage by the assembling
     # step itself, after the inventory copy loop and before the ZIP path.
     notice_bind, notice_exists, notice_nonempty = PRODUCT_NOTICE_MARKERS[:3]

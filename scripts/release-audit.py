@@ -495,6 +495,54 @@ class Audit:
             data["truncated"] = len(raw) > limit or len(raw) != data["bytes"]
         self.add("file", **data)
 
+    def cargo_notices(self, manifest_path, directory):
+        """Bind notice-generation evidence to the exact file staged in the user package."""
+        if manifest_path is None:
+            return False
+        try:
+            manifest_path = Path(manifest_path)
+            require(manifest_path.is_file() and not manifest_path.is_symlink(),
+                    "third-party notice manifest is missing")
+            with manifest_path.open("rb") as stream:
+                raw = stream.read(self.args.max_metadata_bytes + 1)
+            require(len(raw) <= self.args.max_metadata_bytes,
+                    "third-party notice manifest exceeds the metadata bound")
+            manifest = json.loads(raw)
+            require(isinstance(manifest, dict) and manifest.get("schema") == 1,
+                    "invalid third-party notice manifest")
+            policy = json.loads((ROOT / "release-policy.json").read_text(encoding="utf-8"))
+            expected = policy["required_notice_paths"][self.args.platform]
+            relative = manifest.get("artifact_path")
+            require(relative == expected, "third-party notice artifact path differs from release policy")
+            target_map = {
+                "linux": "x86_64-unknown-linux-gnu",
+                "macos": "aarch64-apple-darwin",
+                "windows": "x86_64-pc-windows-msvc",
+            }
+            require(manifest.get("target") == target_map[self.args.platform],
+                    "third-party notice target differs from release platform")
+            artifact_path = directory.joinpath(*PurePosixPath(relative).parts)
+            require(artifact_path.is_file() and not artifact_path.is_symlink(),
+                    "third-party notice file is absent from the staged package")
+            artifact_sha256 = self.sha256_file(artifact_path)
+            artifact_bytes = artifact_path.stat().st_size
+            require(manifest.get("artifact_sha256") == artifact_sha256
+                    and type(manifest.get("artifact_bytes")) is int
+                    and manifest["artifact_bytes"] == artifact_bytes,
+                    "staged third-party notice bytes differ from generated evidence")
+            portable_path = PurePosixPath(*artifact_path.parts).as_posix()
+            added = self.add(
+                "cargo-notices", manifest_schema=manifest["schema"], target=manifest["target"],
+                packages=manifest.get("packages"), license_texts=manifest.get("license_texts"),
+                package_notices=manifest.get("package_notices"), manual_assets=manifest.get("manual_assets"),
+                clarifications=manifest.get("clarifications"),
+                artifact=dict(path=portable_path, sha256=artifact_sha256, bytes=artifact_bytes),
+                manifest_sha256=hashlib.sha256(raw).hexdigest())
+            return added
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
+            self.add("missing", path="THIRD-PARTY-NOTICES.txt", reason=str(error))
+            return False
+
     def bind_native_references(self, value, directory):
         """Resolve manifest references only against bytes already inventoried, never arbitrary files."""
         catalog = {row["path"]: row["sha256"] for row in self.records
@@ -792,6 +840,10 @@ def main():
     parser.add_argument("platform", choices=("macos", "linux", "windows"))
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--native-evidence", type=Path, help="reviewed native closure JSON manifest; paths relative to dist/<platform> (not approval)")
+    parser.add_argument("--cargo-notices-manifest", type=Path,
+                        help="target-specific Rust notice manifest generated during package staging")
+    parser.add_argument("--require-cargo-notices", action="store_true",
+                        help="fail this audit when user-readable package notices are absent or invalid")
     parser.add_argument("--require-native-evidence", action="store_true",
                         help="fail this audit when the native closure manifest is absent or invalid")
     parser.add_argument("--max-native-components", type=int,
@@ -811,6 +863,8 @@ def main():
     parser.add_argument("--command-seconds", type=int,
                         default=os.environ.get("IRIS_RELEASE_AUDIT_COMMAND_SECONDS", "30"))
     args = parser.parse_args()
+    if args.require_cargo_notices and args.cargo_notices_manifest is None:
+        parser.error("cargo notice manifest required but not supplied")
     if min(args.max_report_bytes, args.max_command_bytes, args.max_text_file_bytes,
            args.max_native_files, args.command_seconds, args.max_metadata_bytes,
            args.max_cargo_packages, args.max_native_components) < 1:
@@ -819,6 +873,8 @@ def main():
     del limits["output"]
     del limits["native_evidence"]
     del limits["require_native_evidence"]
+    del limits["cargo_notices_manifest"]
+    del limits["require_cargo_notices"]
     minimum_report = dict(schema=2, platform=args.platform, limits=limits,
                           omitted_records=0, records=[])
     if len((json.dumps(minimum_report, ensure_ascii=True) + "\n").encode()) > args.max_report_bytes:
@@ -854,12 +910,16 @@ def main():
         audit.macos([contents / "MacOS/Iris", *sorted((contents / "Frameworks").glob("*.dylib"))])
     else:
         audit.windows(directory / "Iris/Iris.exe")
+    audit.cargo_notices(args.cargo_notices_manifest, directory)
     audit.native_evidence(directory, args.native_evidence)
     if args.platform == "linux":
         audit.verify_bundled_native_evidence()
     if args.require_native_evidence and not any(
             row["kind"] == "native-closure" for row in audit.records):
         parser.error("native evidence required but absent or invalid")
+    if args.require_cargo_notices and not any(
+            row["kind"] == "cargo-notices" for row in audit.records):
+        parser.error("user-readable Cargo notices required but absent or invalid")
     while True:
         report = dict(schema=2, platform=args.platform, limits=limits,
                       omitted_records=audit.omitted, records=audit.records)

@@ -161,28 +161,31 @@ FFmpeg（動画と一部の静止画のフォールバック）の範囲は `pac
 
 `j2k_tlm_sot_consistent` は JP2 の `jp2c` ペイロードまたは生の J2K バイト列から TLM と SOT だけを読み、Psot でタイルデータ部分を飛ばして、同じタイルの TLM エントリ数以上の TPsot をデコーダ呼び出し前に拒否します。Psot が 0 の最終 tile-part でも SOD までヘッダーを読み、終端 EOC を確認します。TLM のない入力は従来どおりデコーダに渡しますが、ST=3 や不正なエントリ列など TLM が不正な入力は比較を諦めずに拒否します。マーカー長が不正な場合や EOC なしで入力が終わる場合も拒否します。`scripts/test-jpeg2k-route.py` はリポジトリ内にコピーやパッチが残っていないことと、依存がチェックサム付きの crates.io 版の純 Rust クレートであることを確認します。これは限定的な入力ガードの記録であり、安全性の保証やリリース判断ではありません。
 
-BSD-2-Clause 通知は上流 `LICENSE` の bytes をそのまま
-`packaging/third-party-notices/openjpeg2-pure-rs-license.txt` に保管し、
-Linux の AppDir、macOS の app bundle、Windows の ZIP の既存通知 set に同じ
-bytes で同梱します。全実行ファイルに埋め込まれる Noto Sans CJK JP のサブセット
-と 48 グリフの Material Symbols Outlined サブセットについても、上流の
-SIL OFL 1.1 と Apache-2.0 の通知 bytes を
-`packaging/third-party-notices/noto-sans-cjk-jp-OFL.txt` と
-`packaging/third-party-notices/material-symbols-apache-2.0.txt` に保管し、
-同じ 3 つの通知 set に同じ bytes で同梱します。Material Symbols の Apache-2.0
-通知は `https://raw.githubusercontent.com/material-foundation/material-symbols-and-variable-fonts/main/LICENSE`
-の bytes をそのまま使い、SHA-256
-`58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd` で固定します。
+### リリースパッケージの第三者通知
 
-Iris 所有の `crates/block-compat` が使う block2 0.6.2 にも、元の `block`
-クレートにも LICENSE ファイルがありません。両方の Cargo.toml の
-`license = "MIT"` と作者 Steven Sheldon（`block`）および Mads Marquart
-（block2）に基づき、SPDX の MIT License 本文を
-`packaging/third-party-notices/block-mit.txt` に保管します。年号は書かず、
-上流 LICENSE の verbatim bytes ではないことをヘッダーに明記します。同じ 3 つの
-通知 set に同じ bytes を同梱し、SHA-256 `c03279ae97d85e23e2431cd9d949f7f95a8655bd0ba8d70a20685b79ef0c1afb` で固定します。
+各 Linux、macOS、Windows パッケージの `THIRD-PARTY-NOTICES.txt` は、対象を指定した
+Cargo 解決グラフのランタイム依存から生成します。Cargo が同梱するライセンス本文と
+`NOTICE` / `COPYRIGHT` / `CREDITS` を収集し、ファイルがない依存には公開版の Cargo
+チェックサムと、公開版が記録している場合は上流コミット、さらに固定した上流ライセンス
+ファイルのコミットと SHA-256 を結び付けた明示的な解決を使います。上流ファイルが公開版のコミットより後の
+場合は `crates.json` にその理由を記録しますが、このハッシュ検証だけで適用範囲の
+法的判断を代替するものではありません。Cargo author 欄は著作権通知の根拠にしません。
 
-`iced_wgpu` が依存する `cryoglyph` 0.1.0（MIT OR Apache-2.0 OR Zlib）は crates.io のソースをそのまま使い、`vendor/cryoglyph` は残していません。JPEG XR プレビューは、Iris 所有の `crates/jpegxr` ファサード（名前とバージョンは従来の依存に合わせて `jpegxr` 0.3.1）経由でリリース済みの `jxr` 0.5.2（MIT OR Apache-2.0、純 Rust）を使います。旧 vendored コピーの jxrlib C sources とそのパッチは削除し、ルートと 2 つの detached fuzz workspace の `[patch.crates-io]` からも `jpegxr` を外しました。したがって jxrlib 由来の C コードは同梱されず、その BSD-2-Clause 通知も出荷 set から外しています。ファサードは入力形式に応じた jxr 出力形式の選択と `DecodeLimits` の適用だけを行い、Iris 侧のトーンマップとアルファ処理・寸法ガードはそのままです。通知 bytes は `packaging/third-party-notices/` を正とし、`cryoglyph-mit.txt`、`cryoglyph-apache-2.0.txt`、`cryoglyph-zlib.txt` は削除した vendored コピーの `LICENSE-MIT`、`LICENSE-APACHE`、`LICENSE-ZLIB` とバイト単位で一致していたことを確認してから保持します。SHA-256 は順に `23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3`、`a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2`、`b3ec01ad0869c5c50937bc68780cd0bb44e235ad858dfa54a7a381dced9b115a` で固定し、Linux の AppDir、macOS の app bundle、Windows の ZIP の通知 set に同じ bytes を staging します。ピンは `scripts/linux-ffmpeg.py::RUST_NOTICES` の 1 か所に置き、他はそれを参照します。
+標準 SPDX 本文を使う例外は、Cargo の宣言が正確に `CC0-1.0` または `WTFPL` の
+パブリック・ドメイン宣言に一致する場合だけです。根拠となるライセンス本文や
+著作権・NOTICE 情報を確立できない依存は、名前を示してその対象の生成を拒否します。
+現在、macOS ランタイム依存 `dispatch` 0.2.0 と objc2 系依存（`block2` 0.5.1 / 0.6.2、
+`dispatch2` 0.3.1 など）には、公開版へ結び付く完全な著作権通知を確認できていません。
+後から追加された一般的な SPDX 本文や Cargo author 欄では補いません。根拠が確立するまで
+macOS の通知生成は fail-closed です。手動で保持する通知本文は Cargo から導けない同梱フォントだけで、Noto Sans CJK JP
+サブセットの SIL OFL 1.1 と、48 グリフの Material Symbols Outlined サブセットの
+Apache-2.0 本文を `packaging/third-party-notices/assets.json` と SHA-256 で固定します。
+
+通知の出荷先は Linux `Iris.AppDir/usr/share/doc/iris/THIRD-PARTY-NOTICES.txt`、macOS
+`Iris.app/Contents/Resources/THIRD-PARTY-NOTICES.txt`、Windows
+`Iris/THIRD-PARTY-NOTICES.txt` です。リリース監査は生成マニフェストとステージ済み
+ファイルのパス、サイズ、SHA-256 を結び付けます。FFmpeg のビルド証拠ディレクトリは
+FFmpeg/PDFium の資料だけを保持し、Iris の Rust やフォント通知を重複して格納しません。
 
 `crates/paste-compat` の背後で使う `pastey` 0.1.1 はビルド時に動作する proc macro で、ランタイム成果物には同梱されません。
 

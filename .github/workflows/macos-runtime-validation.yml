@@ -56,6 +56,8 @@ jobs:
         run: cargo fetch --locked
       - name: Install required candidate build tools
         run: brew install pkg-config gnupg nasm cmake
+      - name: Install pinned cargo-about
+        run: cargo install --locked --features cli --version 0.9.3 cargo-about
       - name: Check candidate contracts
         id: candidate_contracts
         run: python3 scripts/test-macos-ffmpeg.py
@@ -114,7 +116,7 @@ jobs:
           ./scripts/package-macos-app.sh
           python3 scripts/macos-ffmpeg.py check dist/macos/Iris.app
           python3 scripts/posix-native-evidence.py generate --platform macos --stage dist/macos --mapping packaging/native-evidence/macos-mapping.json --output audit/native-evidence/macos-product.json --report audit/native-evidence/macos-product-review.json
-          python3 scripts/release-audit.py macos --output audit/macos-product.json --native-evidence audit/native-evidence/macos-product.json --require-native-evidence
+          python3 scripts/release-audit.py macos --output audit/macos-product.json --native-evidence audit/native-evidence/macos-product.json --require-native-evidence --cargo-notices-manifest audit/macos-cargo-notices.json --require-cargo-notices
           (cd dist/macos && shasum -a 256 Iris-macos.zip > Iris-macos.zip.sha256)
           python3 scripts/macos-app-zip-smoke.py startup --zip dist/macos/Iris-macos.zip --output audit/macos-app-zip-startup.json
           (cd dist/macos && shasum -a 256 Iris-macos.pkg > Iris-macos.pkg.sha256)

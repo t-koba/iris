@@ -424,8 +424,6 @@ class CandidateContracts(unittest.TestCase):
             (docs / 'signature.status').write_text('synthetic signature')
             (docs / 'config.h').write_text('synthetic generated config')
             (docs / 'config_components.h').write_text('synthetic generated codecs')
-            for name, relative, _ in m.common.RUST_NOTICES:
-                (docs / name).write_bytes((ROOT / relative).read_bytes())
             paths = {name: frameworks / f'lib{name}.62.dylib' for name in m.POLICY['libraries']}
             for path in paths.values():
                 path.write_bytes(b'synthetic staged dylib')
@@ -1179,8 +1177,6 @@ class ProductRuntime(unittest.TestCase):
                 (docs / 'config.h').write_text('synthetic generated configuration')
                 (docs / 'config_components.h').write_text('synthetic generated codecs')
                 (docs / 'COPYING.LGPLv2.1').write_text('synthetic notice')
-                for name, relative, _ in m.common.RUST_NOTICES:
-                    (docs / name).write_bytes((ROOT / relative).read_bytes())
                 record = dict(links=links({'avcodec': library}))
                 record['links'][library.name]['sha256'] = m.digest(library)
                 (docs / 'liblzma-build.json').write_text(json.dumps(record))

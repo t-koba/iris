@@ -1,0 +1,1071 @@
+{
+  "schema": 2,
+  "clarifications": [
+    {
+      "package": "alloc-stdlib",
+      "version": "0.2.4",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/dropbox/rust-alloc-no-stdlib",
+      "package_commit": "ae42d22078b98549e987d2f03d12df7b984fde47",
+      "registry_checksum": "0e76a019e91224d279006ff972f1e984179a6e9feb050adba6ce8274aef23195",
+      "source_commit": "ae42d22078b98549e987d2f03d12df7b984fde47",
+      "file": "LICENSE",
+      "sha256": "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae",
+      "license_id": "BSD-3-Clause",
+      "declared_expression": "BSD-3-Clause",
+      "source_note": ""
+    },
+    {
+      "package": "base64-simd",
+      "version": "0.8.0",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/Nugine/simd",
+      "package_commit": "d74c030d9dc4f3cae02146d1f497ff62726ef09a",
+      "registry_checksum": "339abbe78e73178762e23bea9dfd08e697eb3f3301cd4be981c0f78ba5859195",
+      "source_commit": "d74c030d9dc4f3cae02146d1f497ff62726ef09a",
+      "file": "LICENSE",
+      "sha256": "71674605ec4c087fe9eb534e3e4f9e26eb2e4aabcd76a29fd156c6a844d44b3d",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "source_note": ""
+    },
+    {
+      "package": "clipboard-win",
+      "version": "5.5.0",
+      "targets": [
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/DoumanAsh/clipboard-win",
+      "package_commit": "a71229f8eab05000491982a0e6b4b3e66b3e0c6c",
+      "registry_checksum": "9b76efc7832e7f5d7c01ab24ca5cd8041a47dd58e2f6054bfb53a815a2b4bf6f",
+      "source_commit": "a71229f8eab05000491982a0e6b4b3e66b3e0c6c",
+      "file": "LICENSE",
+      "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
+      "license_id": "BSL-1.0",
+      "declared_expression": "BSL-1.0",
+      "source_note": ""
+    },
+    {
+      "package": "fluent-langneg",
+      "version": "0.13.1",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/projectfluent/fluent-langneg-rs",
+      "package_commit": "7fdc590466ea63ca2367ac10fb1b881fe561f1a8",
+      "registry_checksum": "7eebbe59450baee8282d71676f3bfed5689aeab00b27545e83e5f14b1195e8b0",
+      "source_commit": "7fdc590466ea63ca2367ac10fb1b881fe561f1a8",
+      "file": "LICENSE-MIT",
+      "sha256": "016fcc02048817d628b04b140c54db290fd9d29a5e8a55b77871194e810716ac",
+      "license_id": "MIT",
+      "declared_expression": "Apache-2.0 OR MIT",
+      "source_note": ""
+    },
+    {
+      "package": "gpu-alloc",
+      "version": "0.6.2",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/zakarumych/gpu-alloc",
+      "package_commit": "61020bdcb4eb04fca6bbf748aeb9570e859236e0",
+      "registry_checksum": "45cf04b2726f02df5508c6de726acdc90cdf97ac771a9a0ffd8ba10a6e696bf9",
+      "source_commit": "61020bdcb4eb04fca6bbf748aeb9570e859236e0",
+      "file": "license/MIT",
+      "sha256": "f774bf68151714985324d90adbd59e8f271b7ba518608d871b6ba16464692879",
+      "license_id": "MIT",
+      "declared_expression": "MIT OR Apache-2.0",
+      "source_note": ""
+    },
+    {
+      "package": "gpu-alloc-types",
+      "version": "0.3.1",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/zakarumych/gpu-alloc",
+      "package_commit": "7ddd1fe576fcfc503347eb97e476a47581479f22",
+      "registry_checksum": "b2bbed164dd10ed526c2e4fe3e721ca4a71c61730e5aafac6844b417b3227058",
+      "source_commit": "7ddd1fe576fcfc503347eb97e476a47581479f22",
+      "file": "license/MIT",
+      "sha256": "f774bf68151714985324d90adbd59e8f271b7ba518608d871b6ba16464692879",
+      "license_id": "MIT",
+      "declared_expression": "MIT OR Apache-2.0",
+      "source_note": ""
+    },
+    {
+      "package": "gpu-descriptor",
+      "version": "0.3.2",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/zakarumych/gpu-descriptor",
+      "package_commit": "bb28b4e55b742e0ea3e7a0968e7ee6287ba0e06a",
+      "registry_checksum": "b89c83349105e3732062a895becfc71a8f921bb71ecbbdd8ff99263e3b53a0ca",
+      "source_commit": "bb28b4e55b742e0ea3e7a0968e7ee6287ba0e06a",
+      "file": "license/MIT",
+      "sha256": "5226e27d5fbc683db56c52853cdb9d15b69abadb525a60f95c862c2dbd77cdc8",
+      "license_id": "MIT",
+      "declared_expression": "MIT OR Apache-2.0",
+      "source_note": ""
+    },
+    {
+      "package": "gpu-descriptor-types",
+      "version": "0.2.0",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/zakarumych/gpu-descriptor",
+      "package_commit": "9f2fb9546591322e7b77ee1e79385e01effd85e4",
+      "registry_checksum": "fdf242682df893b86f33a73828fb09ca4b2d3bb6cc95249707fc684d27484b91",
+      "source_commit": "9f2fb9546591322e7b77ee1e79385e01effd85e4",
+      "file": "license/MIT",
+      "sha256": "5226e27d5fbc683db56c52853cdb9d15b69abadb525a60f95c862c2dbd77cdc8",
+      "license_id": "MIT",
+      "declared_expression": "MIT OR Apache-2.0",
+      "source_note": ""
+    },
+    {
+      "package": "iced_core",
+      "version": "0.14.0",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/iced-rs/iced",
+      "package_commit": "3997291f318a8bc06fa522f5579836fb3feb94df",
+      "registry_checksum": "91ab1937d699403e7e69252ae743a902bcee9f4ab2052cc4c9a46fcf34729d85",
+      "source_commit": "3997291f318a8bc06fa522f5579836fb3feb94df",
+      "file": "LICENSE",
+      "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "source_note": ""
+    },
+    {
+      "package": "iced_debug",
+      "version": "0.14.0",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/iced-rs/iced",
+      "package_commit": "3997291f318a8bc06fa522f5579836fb3feb94df",
+      "registry_checksum": "25035ab0215a620e53f4103e36fc4e59a1fb2817e4bfc38a30ad27b4202ea0be",
+      "source_commit": "3997291f318a8bc06fa522f5579836fb3feb94df",
+      "file": "LICENSE",
+      "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "source_note": ""
+    },
+    {
+      "package": "iced_futures",
+      "version": "0.14.0",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/iced-rs/iced",
+      "package_commit": "3997291f318a8bc06fa522f5579836fb3feb94df",
+      "registry_checksum": "8c0c85ccad42dfbec7293c36c018af0ea0dbcc52d137a4a9a0b0f6822a3fdf0a",
+      "source_commit": "3997291f318a8bc06fa522f5579836fb3feb94df",
+      "file": "LICENSE",
+      "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "source_note": ""
+    },
+    {
+      "package": "iced_graphics",
+      "version": "0.14.0",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/iced-rs/iced",
+      "package_commit": "3997291f318a8bc06fa522f5579836fb3feb94df",
+      "registry_checksum": "234ca1c2cec4155055f68fa5fad1b5242c496ac8238d80a259bca382fb44a102",
+      "source_commit": "3997291f318a8bc06fa522f5579836fb3feb94df",
+      "file": "LICENSE",
+      "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "source_note": ""
+    },
+    {
+      "package": "iced_program",
+      "version": "0.14.0",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/iced-rs/iced",
+      "package_commit": "3997291f318a8bc06fa522f5579836fb3feb94df",
+      "registry_checksum": "6dfafec2947cda688d8eb00dac337ba11aa60f9ef6335aed343e189d26e4a673",
+      "source_commit": "3997291f318a8bc06fa522f5579836fb3feb94df",
+      "file": "LICENSE",
+      "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "source_note": ""
+    },
+    {
+      "package": "iced_renderer",
+      "version": "0.14.0",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/iced-rs/iced",
+      "package_commit": "3997291f318a8bc06fa522f5579836fb3feb94df",
+      "registry_checksum": "250cc0802408e8c077986ec56c7d07c65f423ee658a4b9fd795a1f2aae5dac05",
+      "source_commit": "3997291f318a8bc06fa522f5579836fb3feb94df",
+      "file": "LICENSE",
+      "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "source_note": ""
+    },
+    {
+      "package": "iced_runtime",
+      "version": "0.14.0",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/iced-rs/iced",
+      "package_commit": "3997291f318a8bc06fa522f5579836fb3feb94df",
+      "registry_checksum": "d1889b819ce4c06674183242e336c8d49465665441396914dc07cc86f44fa8d4",
+      "source_commit": "3997291f318a8bc06fa522f5579836fb3feb94df",
+      "file": "LICENSE",
+      "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "source_note": ""
+    },
+    {
+      "package": "iced_tiny_skia",
+      "version": "0.14.1",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/iced-rs/iced",
+      "package_commit": "0ecf60664df7b8ac7d7aef5f7279d5323027f693",
+      "registry_checksum": "c267596d742714b1853cc10c3983a367762816fc4836bd3b79f76ce76787d6f8",
+      "source_commit": "3997291f318a8bc06fa522f5579836fb3feb94df",
+      "file": "LICENSE",
+      "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "source_note": "Repository MIT license at pinned Iced commit 3997291f; the published crate source commit does not contain a root license file."
+    },
+    {
+      "package": "iced_wgpu",
+      "version": "0.14.0",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/iced-rs/iced",
+      "package_commit": "3997291f318a8bc06fa522f5579836fb3feb94df",
+      "registry_checksum": "ff144a999b0ca0f8a10257934500060240825c42e950ec0ebee9c8ae30561c13",
+      "source_commit": "3997291f318a8bc06fa522f5579836fb3feb94df",
+      "file": "LICENSE",
+      "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "source_note": ""
+    },
+    {
+      "package": "iced_widget",
+      "version": "0.14.2",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/iced-rs/iced",
+      "package_commit": "54abf81d13fec06d4d9ac754b03ce2c3313e8a1f",
+      "registry_checksum": "b1596afa0d3109c2618e8bc12bae6c11d3064df8f95c42dfce570397dbe957ab",
+      "source_commit": "54abf81d13fec06d4d9ac754b03ce2c3313e8a1f",
+      "file": "LICENSE",
+      "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "source_note": ""
+    },
+    {
+      "package": "iced_winit",
+      "version": "0.14.1",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/iced-rs/iced",
+      "package_commit": "38237dd294da3256c2ac4d3f8288fc73956c91e0",
+      "registry_checksum": "7589888c8e951899cc688247a69933bb7a0511f0b4b2e122ac3fcd5dacb37f72",
+      "source_commit": "38237dd294da3256c2ac4d3f8288fc73956c91e0",
+      "file": "LICENSE",
+      "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "source_note": ""
+    },
+    {
+      "package": "intl_pluralrules",
+      "version": "7.0.2",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/zbraniecki/pluralrules",
+      "package_commit": "d0715d5b7cca72e228d6e6c4de154bd30dfdd06a",
+      "registry_checksum": "078ea7b7c29a2b4df841a7f6ac8775ff6074020c6776d48491ce2268e068f972",
+      "source_commit": "d0715d5b7cca72e228d6e6c4de154bd30dfdd06a",
+      "file": "intl_pluralrules/LICENSE-APACHE",
+      "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+      "license_id": "Apache-2.0",
+      "declared_expression": "Apache-2.0 OR MIT",
+      "source_note": ""
+    },
+    {
+      "package": "j2k-core",
+      "version": "0.14.0",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/frames-sg/j2k",
+      "package_commit": "958fa93ff743714435dcfc0416c80210e1fb38d0",
+      "registry_checksum": "cc87cbba1b8db392e32554cf48ca9bdb24f6d4eca6a4ee7c96515b1b022adb08",
+      "source_commit": "958fa93ff743714435dcfc0416c80210e1fb38d0",
+      "file": "LICENSE-MIT",
+      "sha256": "86399c5eecf50b53bf582e0cd3345bb3070b8751848cdf0b4f7edf982eea37b4",
+      "license_id": "MIT",
+      "declared_expression": "MIT OR Apache-2.0",
+      "source_note": ""
+    },
+    {
+      "package": "jxr",
+      "version": "0.5.2",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/frames-sg/jxr",
+      "package_commit": "213d7690d717f8def7d8630b04337a09161a6d33",
+      "registry_checksum": "f1f395d0c599ae7646ecbb18d263680f259c146b3cd9370d0af92b9003ef6b8b",
+      "source_commit": "213d7690d717f8def7d8630b04337a09161a6d33",
+      "file": "LICENSE-MIT",
+      "sha256": "80d156ccd3ea6f74ce8846c83279d5029fd3c370c8fded6059d3ee52dd425477",
+      "license_id": "MIT",
+      "declared_expression": "MIT OR Apache-2.0",
+      "source_note": ""
+    },
+    {
+      "package": "jxr-core",
+      "version": "0.5.1",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/frames-sg/jxr",
+      "package_commit": "213d7690d717f8def7d8630b04337a09161a6d33",
+      "registry_checksum": "6ebbbaa060c5cc23ae03b32d24aeeaf9fe2ed96da319c6f74f8454f249c29845",
+      "source_commit": "213d7690d717f8def7d8630b04337a09161a6d33",
+      "file": "LICENSE-MIT",
+      "sha256": "80d156ccd3ea6f74ce8846c83279d5029fd3c370c8fded6059d3ee52dd425477",
+      "license_id": "MIT",
+      "declared_expression": "MIT OR Apache-2.0",
+      "source_note": ""
+    },
+    {
+      "package": "jxr-math",
+      "version": "0.2.1",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/frames-sg/jxr",
+      "package_commit": "213d7690d717f8def7d8630b04337a09161a6d33",
+      "registry_checksum": "b24234c8ebcf37523036973859f2cf7cbb931a654ff1d24fcb72e30e1ff0591a",
+      "source_commit": "213d7690d717f8def7d8630b04337a09161a6d33",
+      "file": "LICENSE-MIT",
+      "sha256": "80d156ccd3ea6f74ce8846c83279d5029fd3c370c8fded6059d3ee52dd425477",
+      "license_id": "MIT",
+      "declared_expression": "MIT OR Apache-2.0",
+      "source_note": ""
+    },
+    {
+      "package": "jxr-native",
+      "version": "0.5.2",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/frames-sg/jxr",
+      "package_commit": "213d7690d717f8def7d8630b04337a09161a6d33",
+      "registry_checksum": "be54619d2bf336cff4f99ff917642a10632db84b5c3ac304e3d8f7fee6a756bb",
+      "source_commit": "213d7690d717f8def7d8630b04337a09161a6d33",
+      "file": "LICENSE-MIT",
+      "sha256": "80d156ccd3ea6f74ce8846c83279d5029fd3c370c8fded6059d3ee52dd425477",
+      "license_id": "MIT",
+      "declared_expression": "MIT OR Apache-2.0",
+      "source_note": ""
+    },
+    {
+      "package": "lyon",
+      "version": "1.0.19",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/nical/lyon",
+      "package_commit": "56219c95c658d4f39de7b190d98e57d5773ba241",
+      "registry_checksum": "bd0578bdecb7d6d88987b8b2b1e3a4e2f81df9d0ece1078623324a567904e7b7",
+      "source_commit": "56219c95c658d4f39de7b190d98e57d5773ba241",
+      "file": "LICENSE-MIT",
+      "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e",
+      "license_id": "MIT",
+      "declared_expression": "MIT OR Apache-2.0",
+      "source_note": ""
+    },
+    {
+      "package": "lyon_algorithms",
+      "version": "1.0.22",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/nical/lyon",
+      "package_commit": "db98d26a1a90076a7a894262dcb51117eef643c8",
+      "registry_checksum": "f3a6b9d4e8b48acd531fbf1241ad9b270df6e60b6b92bdea1469f4f40899d805",
+      "source_commit": "db98d26a1a90076a7a894262dcb51117eef643c8",
+      "file": "LICENSE-MIT",
+      "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e",
+      "license_id": "MIT",
+      "declared_expression": "MIT OR Apache-2.0",
+      "source_note": ""
+    },
+    {
+      "package": "lyon_geom",
+      "version": "1.0.20",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/nical/lyon",
+      "package_commit": "db98d26a1a90076a7a894262dcb51117eef643c8",
+      "registry_checksum": "d82dd26aa4dc0b5b70b9115de59824842bcb43cf4a28e1b1e6d0ad148c93f93e",
+      "source_commit": "db98d26a1a90076a7a894262dcb51117eef643c8",
+      "file": "LICENSE-MIT",
+      "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e",
+      "license_id": "MIT",
+      "declared_expression": "MIT OR Apache-2.0",
+      "source_note": ""
+    },
+    {
+      "package": "lyon_path",
+      "version": "1.0.19",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/nical/lyon",
+      "package_commit": "56219c95c658d4f39de7b190d98e57d5773ba241",
+      "registry_checksum": "5c463f9c428b7fc5ec885dcd39ce4aa61e29111d0e33483f6f98c74e89d8621e",
+      "source_commit": "56219c95c658d4f39de7b190d98e57d5773ba241",
+      "file": "LICENSE-MIT",
+      "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e",
+      "license_id": "MIT",
+      "declared_expression": "MIT OR Apache-2.0",
+      "source_note": ""
+    },
+    {
+      "package": "lyon_tessellation",
+      "version": "1.0.23",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/nical/lyon",
+      "package_commit": "db98d26a1a90076a7a894262dcb51117eef643c8",
+      "registry_checksum": "fd4872650e70dc907dd4f7ebc449d7d657a0d2658e423b2e724970870bbbf75b",
+      "source_commit": "db98d26a1a90076a7a894262dcb51117eef643c8",
+      "file": "LICENSE-MIT",
+      "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e",
+      "license_id": "MIT",
+      "declared_expression": "MIT OR Apache-2.0",
+      "source_note": ""
+    },
+    {
+      "package": "malloc_buf",
+      "version": "0.0.6",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/SSheldon/malloc_buf",
+      "package_commit": null,
+      "registry_checksum": "62bb907fe88d54d8d9ce32a3cceab4218ed2f6b7d35617cafe9adf84e43919cb",
+      "source_commit": "d9a3e539642bd90e07df458d226b19cdfa606863",
+      "file": "LICENSE",
+      "sha256": "aced7b57e474a63edb5a724954222bf7659c01ceef0e648a03af799582991db7",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "source_note": "Upstream commit d9a3e539 adds only LICENSE and states crates.io already indicated the crate was intended to use MIT."
+    },
+    {
+      "package": "pageant",
+      "version": "0.2.5",
+      "targets": [
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/warp-tech/russh",
+      "package_commit": "183a22e8f8f490fa09b6eb7bd044ef99d8c4414f",
+      "registry_checksum": "e0bc922d9aa8cfcf598de27b3c6122cb2eeda9d6fe71527a22ebcb7f633540ff",
+      "source_commit": "183a22e8f8f490fa09b6eb7bd044ef99d8c4414f",
+      "file": "LICENSE.txt",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "license_id": "Apache-2.0",
+      "declared_expression": "Apache-2.0",
+      "source_note": ""
+    },
+    {
+      "package": "profiling",
+      "version": "1.0.18",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/aclysma/profiling",
+      "package_commit": "8271551172eb6fa4cba47369aedd93790c623df9",
+      "registry_checksum": "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5",
+      "source_commit": "8271551172eb6fa4cba47369aedd93790c623df9",
+      "file": "LICENSE-MIT",
+      "sha256": "c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333",
+      "license_id": "MIT",
+      "declared_expression": "MIT OR Apache-2.0",
+      "source_note": ""
+    },
+    {
+      "package": "russh",
+      "version": "0.67.1",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/warp-tech/russh",
+      "package_commit": "44cdd087752f990b02e32ed6558c39050d3bc715",
+      "registry_checksum": "40833aaf5f9a97e05238fc541e7439389c61588b5b9249bc74bf93e13821b50f",
+      "source_commit": "44cdd087752f990b02e32ed6558c39050d3bc715",
+      "file": "LICENSE.txt",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "license_id": "Apache-2.0",
+      "declared_expression": "Apache-2.0",
+      "source_note": ""
+    },
+    {
+      "package": "russh-cryptovec",
+      "version": "0.66.2",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/warp-tech/russh",
+      "package_commit": "783e717f416b0d57b4d85ffb64de6853fb519634",
+      "registry_checksum": "d5f36f9894959e0e6a49b09c20acbb77edcf651d34640925c934bd21ff1b13d6",
+      "source_commit": "783e717f416b0d57b4d85ffb64de6853fb519634",
+      "file": "LICENSE.txt",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "license_id": "Apache-2.0",
+      "declared_expression": "Apache-2.0",
+      "source_note": ""
+    },
+    {
+      "package": "russh-util",
+      "version": "0.66.0",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/warp-tech/russh",
+      "package_commit": "407355ec6e961934e35c0da37ba3a14cf3a40068",
+      "registry_checksum": "39f57502a1b07a682f5591d8b3d89cccbd88c7d0984cc777d5f12295cad55603",
+      "source_commit": "407355ec6e961934e35c0da37ba3a14cf3a40068",
+      "file": "LICENSE.txt",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "license_id": "Apache-2.0",
+      "declared_expression": "Apache-2.0",
+      "source_note": ""
+    },
+    {
+      "package": "spirv",
+      "version": "0.3.0+sdk-1.3.268.0",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/gfx-rs/rspirv",
+      "package_commit": "e91a5debc10c395b36db7721dfff6326d697a1e2",
+      "registry_checksum": "eda41003dc44290527a59b13432d4a0379379fa074b70174882adfbdfd917844",
+      "source_commit": "e91a5debc10c395b36db7721dfff6326d697a1e2",
+      "file": "LICENSE",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "license_id": "Apache-2.0",
+      "declared_expression": "Apache-2.0",
+      "source_note": ""
+    },
+    {
+      "package": "svg_fmt",
+      "version": "0.4.5",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/nical/rust_debug",
+      "package_commit": "93f414cd572b5c2781df93dbdc068ed13443d05a",
+      "registry_checksum": "0193cc4331cfd2f3d2011ef287590868599a2f33c3e69bc22c1a3d3acf9e02fb",
+      "source_commit": "93f414cd572b5c2781df93dbdc068ed13443d05a",
+      "file": "LICENSE",
+      "sha256": "7e98bed7f100747aaae7d82ab94fbe6b76fd6b84b09a3aaa413bff8196d0fbb1",
+      "license_id": "MIT",
+      "declared_expression": "MIT OR Apache-2.0",
+      "source_note": ""
+    },
+    {
+      "package": "vsimd",
+      "version": "0.8.0",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/Nugine/simd",
+      "package_commit": "d74c030d9dc4f3cae02146d1f497ff62726ef09a",
+      "registry_checksum": "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64",
+      "source_commit": "d74c030d9dc4f3cae02146d1f497ff62726ef09a",
+      "file": "LICENSE",
+      "sha256": "71674605ec4c087fe9eb534e3e4f9e26eb2e4aabcd76a29fd156c6a844d44b3d",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "source_note": ""
+    }
+  ],
+  "public_dedications": [
+    {
+      "package": "ffmpeg-sys-next",
+      "version": "9.0.1",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/zmwangx/rust-ffmpeg-sys",
+      "package_commit": "ba293c6ffa4a5f2f745df024c96b54b5c94abd84",
+      "registry_checksum": "c6f932d8c1cede016c65d4f1435f323369c99c74df55143b18676aa10e7603f9",
+      "license_id": "WTFPL",
+      "declared_expression": "WTFPL"
+    },
+    {
+      "package": "hexf-parse",
+      "version": "0.2.1",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/lifthrasiir/hexf",
+      "package_commit": "4225763d744183d720f575ae96d04161b4d08ea0",
+      "registry_checksum": "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df",
+      "license_id": "CC0-1.0",
+      "declared_expression": "CC0-1.0"
+    }
+  ],
+  "unresolved": [
+    {
+      "package": "block2",
+      "version": "0.5.1",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "4fc083f1c6d6784577e38b0ee8dbd344481e2fd2",
+      "registry_checksum": "2c132eebf10f5cad5289222520a4a058514204aed6d791f1cf4fe8088b82d15f",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
+    },
+    {
+      "package": "block2",
+      "version": "0.6.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "b4167b582b2f75f9a1be75495c41b765344fd03c",
+      "registry_checksum": "cdeb9d870516001442e364c5220d3574d2da8dc765554b4a617230d33fa58ef5",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
+    },
+    {
+      "package": "dispatch",
+      "version": "0.2.0",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "http://github.com/SSheldon/rust-dispatch",
+      "package_commit": "82d6c7a5b75dc0c71c3f46f87bb6c16a476f7748",
+      "registry_checksum": "bd0c93bb4b0c6d9b77f4435b0ae98c24d17f1c45b2ff844c6151a07256ca923b",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "reason": "The pinned package source has no license file or version-bound copyright notice; Cargo authors are not copyright evidence."
+    },
+    {
+      "package": "dispatch2",
+      "version": "0.3.1",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "8852b424193ca41602281b3d7540d7c8ed51e49a",
+      "registry_checksum": "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38",
+      "license_id": "MIT",
+      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
+      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
+    },
+    {
+      "package": "objc-sys",
+      "version": "0.3.5",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "4fc083f1c6d6784577e38b0ee8dbd344481e2fd2",
+      "registry_checksum": "cdb91bdd390c7ce1a8607f35f3ca7151b65afc0ff5ff3b34fa350f7d7c7e4310",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
+    },
+    {
+      "package": "objc2",
+      "version": "0.5.3",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "5237cbf081d04ef75a1f6a207b4018e7c1ae7438",
+      "registry_checksum": "19d5490aaf8f1d7cf7688dfa9b0ce07900e168852c45cd2c03f534dfd27cfd0b",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
+    },
+    {
+      "package": "objc2",
+      "version": "0.6.5",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "d7d2fa23ceaa5e6096c923b081040e5d81b3b9df",
+      "registry_checksum": "08849bbd4767dfae9457696856ae1c84fe4e0281bbe4a7abff2d0e06fb7981f8",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
+    },
+    {
+      "package": "objc2-app-kit",
+      "version": "0.2.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "e282618be4c3a3b9542957e0c8540e9588472ce8",
+      "registry_checksum": "e4e89ad9e3d7d297152b17d39ed92cd50ca8063a89a9fa569046d41568891eff",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
+    },
+    {
+      "package": "objc2-app-kit",
+      "version": "0.3.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "registry_checksum": "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c",
+      "license_id": "MIT",
+      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
+      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
+    },
+    {
+      "package": "objc2-cloud-kit",
+      "version": "0.3.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "registry_checksum": "73ad74d880bb43877038da939b7427bba67e9dd42004a18b809ba7d87cee241c",
+      "license_id": "MIT",
+      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
+      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
+    },
+    {
+      "package": "objc2-core-data",
+      "version": "0.2.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "e282618be4c3a3b9542957e0c8540e9588472ce8",
+      "registry_checksum": "617fbf49e071c178c0b24c080767db52958f716d9eabdf0890523aeae54773ef",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
+    },
+    {
+      "package": "objc2-core-data",
+      "version": "0.3.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "registry_checksum": "0b402a653efbb5e82ce4df10683b6b28027616a2715e90009947d50b8dd298fa",
+      "license_id": "MIT",
+      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
+      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
+    },
+    {
+      "package": "objc2-core-foundation",
+      "version": "0.3.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "registry_checksum": "2a180dd8642fa45cdb7dd721cd4c11b1cadd4929ce112ebd8b9f5803cc79d536",
+      "license_id": "MIT",
+      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
+      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
+    },
+    {
+      "package": "objc2-core-graphics",
+      "version": "0.3.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "registry_checksum": "e022c9d066895efa1345f8e33e584b9f958da2fd4cd116792e15e07e4720a807",
+      "license_id": "MIT",
+      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
+      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
+    },
+    {
+      "package": "objc2-core-image",
+      "version": "0.2.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "e282618be4c3a3b9542957e0c8540e9588472ce8",
+      "registry_checksum": "55260963a527c99f1819c4f8e3b47fe04f9650694ef348ffd2227e8196d34c80",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
+    },
+    {
+      "package": "objc2-core-image",
+      "version": "0.3.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "registry_checksum": "e5d563b38d2b97209f8e861173de434bd0214cf020e3423a52624cd1d989f006",
+      "license_id": "MIT",
+      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
+      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
+    },
+    {
+      "package": "objc2-core-services",
+      "version": "0.3.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "registry_checksum": "583300ad934cba24ff5292aee751ecc070f7ca6b39a574cc21b7b5e588e06a0b",
+      "license_id": "MIT",
+      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
+      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
+    },
+    {
+      "package": "objc2-core-text",
+      "version": "0.3.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "registry_checksum": "0cde0dfb48d25d2b4862161a4d5fcc0e3c24367869ad306b0c9ec0073bfed92d",
+      "license_id": "MIT",
+      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
+      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
+    },
+    {
+      "package": "objc2-core-video",
+      "version": "0.3.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "registry_checksum": "d425caf1df73233f29fd8a5c3e5edbc30d2d4307870f802d18f00d83dc5141a6",
+      "license_id": "MIT",
+      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
+      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
+    },
+    {
+      "package": "objc2-encode",
+      "version": "4.1.0",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "8d214f5477365ffcbcbb7de058c86ed9a518efb7",
+      "registry_checksum": "ef25abbcd74fb2609453eb695bd2f860d389e457f67dc17cafc8b8cbc89d0c33",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
+    },
+    {
+      "package": "objc2-foundation",
+      "version": "0.2.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "e282618be4c3a3b9542957e0c8540e9588472ce8",
+      "registry_checksum": "0ee638a5da3799329310ad4cfa62fbf045d5f56e3ef5ba4149e7452dcf89d5a8",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
+    },
+    {
+      "package": "objc2-foundation",
+      "version": "0.3.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "registry_checksum": "e3e0adef53c21f888deb4fa59fc59f7eb17404926ee8a6f59f5df0fd7f9f3272",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
+    },
+    {
+      "package": "objc2-io-surface",
+      "version": "0.3.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "registry_checksum": "180788110936d59bab6bd83b6060ffdfffb3b922ba1396b312ae795e1de9d81d",
+      "license_id": "MIT",
+      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
+      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
+    },
+    {
+      "package": "objc2-metal",
+      "version": "0.2.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "e282618be4c3a3b9542957e0c8540e9588472ce8",
+      "registry_checksum": "dd0cba1276f6023976a406a14ffa85e1fdd19df6b0f737b063b95f6c8c7aadd6",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
+    },
+    {
+      "package": "objc2-quartz-core",
+      "version": "0.2.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "e282618be4c3a3b9542957e0c8540e9588472ce8",
+      "registry_checksum": "e42bee7bff906b14b167da2bac5efe6b6a07e6f7c0a21a7308d40c960242dc7a",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
+    },
+    {
+      "package": "objc2-quartz-core",
+      "version": "0.3.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "registry_checksum": "96c1358452b371bf9f104e21ec536d37a650eb10f7ee379fff67d2e08d537f1f",
+      "license_id": "MIT",
+      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
+      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
+    }
+  ]
+}

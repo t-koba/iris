@@ -3,8 +3,9 @@
 This file accompanies the dynamically linked FFmpeg DLLs and the PDFium DLL in
 the Windows product rehearsal ZIP as `FFMPEG-NOTICE.md`. Iris remains under its
 own project license; FFmpeg is a separate work under LGPL 2.1 or later, and
-PDFium has its own notices. This is a factual runtime/source/notice record, not
-a license declaration for Iris and not a legal determination.
+PDFium has its own notices. Iris's target-specific Rust dependency and
+bundled-font notices are in `../THIRD-PARTY-NOTICES.txt`. This is a factual
+runtime/source/notice record, not a license declaration for Iris and not a legal determination.
 
 ## Exact pins
 
@@ -74,20 +75,7 @@ the installer source file and the reviewed native evidence.
 - `ffmpeg-legal-notices.tar.gz`: upstream `COPYING.LGPLv2.1`, `COPYING.GPLv2`,
   `COPYRIGHT`/`CREDITS`, this notice and a `REPLACEMENT.md` excerpt of the
   DLL replacement instructions below.
-  It also retains `openjpeg2-pure-rs-license.txt`, the verbatim BSD-2-Clause
-  notice for the pure-Rust JPEG 2000 decoder compiled into Iris,
-  `noto-sans-cjk-jp-OFL.txt`, the verbatim SIL OFL 1.1 notice for the Noto Sans
-  CJK JP subset compiled into Iris, and `material-symbols-apache-2.0.txt`, the
-  exact `LICENSE` bytes from `material-foundation/material-symbols-and-variable-fonts`
-  for the 48-glyph Material Symbols Outlined subset compiled into Iris, pinned at
-  SHA-256 `58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd`.
-  It also retains `block-mit.txt`, the canonical MIT License text from SPDX
-  for the Iris-owned Apple Blocks ABI glue in `crates/block-compat`, which uses
-  released block2 0.6.2 only for runtime FFI symbols. The original `block`
-  author Steven Sheldon and the released `block2` author Mads Marquart are
-  credited; neither crate ships a LICENSE file, no year is asserted, and this
-  is not a verbatim upstream LICENSE. Its SHA-256 is
-  `c03279ae97d85e23e2431cd9d949f7f95a8655bd0ba8d70a20685b79ef0c1afb`.
+
 - `ffmpeg-build-materials.tar.gz`: the derived vcpkg portfile and its evidence,
   retained baseline-port patches, manifest, registry configuration, triplet,
   source-acquisition record, detached signature, signing key and GPG status.

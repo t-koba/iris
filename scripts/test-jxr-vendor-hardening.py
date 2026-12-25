@@ -17,6 +17,7 @@ staging table in scripts/linux-ffmpeg.py, never repeated here.
 from pathlib import Path
 import hashlib
 import importlib.util
+import json
 import os
 import tomllib
 import unittest
@@ -179,15 +180,13 @@ class JxrVendorRetirement(unittest.TestCase):
         self.assertNotIn("jxrlib", read("crates/jpegxr/src/lib.rs").lower())
 
     def test_bsd_notice_only_when_jxrlib_code_is_shipped(self):
-        linux_ffmpeg = module("scripts/linux-ffmpeg.py")
-        names = {name for name, _, _ in linux_ffmpeg.RUST_NOTICES}
+        assets = json.loads(read("packaging/third-party-notices/assets.json"))["assets"]
+        crates = json.loads(read("packaging/third-party-notices/crates.json"))["clarifications"]
         bundle = module("scripts/windows-release-source-bundle.py")
-        bundle_names = {name for name, _, _ in bundle.THIRD_PARTY_NOTICES}
+        names = {row["file"] for row in assets} | {Path(row["file"]).name for row in crates} | {row[0] for row in bundle.THIRD_PARTY_NOTICES}
         # jxr 0.5.2 is a pure-Rust rewrite: no jxrlib-derived C code is in the
-        # dependency, so no jxrlib BSD notice is staged. The same pinned table
-        # drives POSIX and Windows notices.
+        # dependency, so no jxrlib BSD notice is configured or bundled.
         self.assertNotIn("jpegxr-bsd-2-clause.txt", names)
-        self.assertNotIn("jpegxr-bsd-2-clause.txt", bundle_names)
         self.assertFalse((root / "packaging/third-party-notices/jpegxr-bsd-2-clause.txt").exists())
 
     def test_stable_fixture_and_preview_guards_are_pinned(self):

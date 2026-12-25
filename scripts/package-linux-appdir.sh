@@ -45,6 +45,7 @@ rm -rf -- "$appdir"
 mkdir -p \
     "$appdir/usr/bin" \
     "$appdir/usr/share/applications" \
+    "$appdir/usr/share/doc/iris" \
     "$appdir/usr/share/icons/hicolor/256x256/apps"
 
 cp -f "$target_dir/release/$binary_name" "$appdir/usr/bin/$binary_name"
@@ -75,6 +76,12 @@ if [[ "$build_variant" = product ]]; then
         echo "Iris packaged binary exceeds the $max_bytes-byte release budget" >&2
         exit 1
     fi
+    target=$(rustc -vV | sed -n 's/^host: //p')
+    python3 "$script_dir/third-party-notices.py" \
+        --target "$target" \
+        --output "$appdir/usr/share/doc/iris/THIRD-PARTY-NOTICES.txt" \
+        --manifest "$repo_root/audit/linux-cargo-notices.json" \
+        --artifact-path "Iris.AppDir/usr/share/doc/iris/THIRD-PARTY-NOTICES.txt"
     "$repo_root/scripts/fetch-pdfium-runtime.sh" "$appdir"
     python3 "$script_dir/linux-ffmpeg.py" stage "$IRIS_FFMPEG_PREFIX" "$appdir"
 fi

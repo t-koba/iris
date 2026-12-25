@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "assets": [
+    {
+      "name": "Noto Sans CJK JP",
+      "file": "noto-sans-cjk-jp-OFL.txt",
+      "source": "packaging/third-party-notices/noto-sans-cjk-jp-OFL.txt",
+      "sha256": "1c05c68c34f9708415aada51f17e1b0092d2cea709bf4a94cd38114f9e73d7d9"
+    },
+    {
+      "name": "Material Symbols Outlined",
+      "file": "material-symbols-apache-2.0.txt",
+      "source": "packaging/third-party-notices/material-symbols-apache-2.0.txt",
+      "sha256": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd"
+    }
+  ]
+}

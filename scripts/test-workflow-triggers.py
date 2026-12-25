@@ -283,6 +283,11 @@ def workflow_step(workflow, name):
     return workflow[start:] if following < 0 else workflow[start:following]
 
 
+def named_step_runs_command(workflow, name, command):
+    block = workflow_step(workflow, name)
+    return bool(block) and len(re.findall(r"(?m)^        run:", block)) == 1 and has_run_line(block, command)
+
+
 def run_line(command):
     """Block-scalar and inline `run:` forms of one exact command line."""
     return (f"          {command}\n", f"        run: {command}\n")
@@ -322,7 +327,8 @@ macos_generate = (
 )
 macos_product_audit = (
     "python3 scripts/release-audit.py macos --output audit/macos-product.json "
-    "--native-evidence audit/native-evidence/macos-product.json --require-native-evidence"
+    "--native-evidence audit/native-evidence/macos-product.json --require-native-evidence "
+    "--cargo-notices-manifest audit/macos-cargo-notices.json --require-cargo-notices"
 )
 macos_baseline_audit = "python3 scripts/release-audit.py macos --output audit/macos.json"
 linux_generate = (
@@ -333,7 +339,8 @@ linux_generate = (
 )
 linux_audit = (
     "python3 scripts/release-audit.py linux --output audit/linux-native-closure.json "
-    "--native-evidence audit/native-evidence/linux.json --require-native-evidence"
+    "--native-evidence audit/native-evidence/linux.json --require-native-evidence "
+    "--cargo-notices-manifest audit/linux-cargo-notices.json --require-cargo-notices"
 )
 macos_policy_report = (
     "python3 scripts/release-policy-report.py audit/macos-product.json "
@@ -1193,6 +1200,16 @@ release_verify = ci_job_block("verify-release", release)
 tag_version_guard = ci_step_block("Check tag matches crate version", "release-preflight", release)
 
 checks = {
+    "Linux and macOS cargo-about installs are standalone workflow steps": (
+        named_step_runs_command(linux, "Install pinned cargo-about",
+                                "cargo install --locked --features cli --version 0.9.3 cargo-about")
+        and named_step_runs_command(linux, "Check lightweight runtime contracts",
+                                    "python3 scripts/test-linux-ffmpeg.py")
+        and named_step_runs_command(macos, "Install pinned cargo-about",
+                                    "cargo install --locked --features cli --version 0.9.3 cargo-about")
+        and named_step_runs_command(macos, "Install required candidate build tools",
+                                    "brew install pkg-config gnupg nasm cmake")
+    ),
     "Release policy and inventory checked on staged assets": (
         release_verify.index("      - name: Download staged release assets\n")
         < release_verify.index("      - name: Verify release policy (not legal approval)\n")
@@ -1244,12 +1261,14 @@ checks = {
         f"            --report audit/native-evidence/{platform}-review.json\n" in release
         and f"        run: python scripts/release-audit.py {platform} --output audit/{platform}.json "
         f"--native-evidence audit/native-evidence/{platform}.json "
-        "--require-native-evidence\n" in release
+        f"--require-native-evidence --cargo-notices-manifest audit/{platform}-cargo-notices.json "
+        "--require-cargo-notices\n" in release
         and f"            audit/native-evidence/{platform}.json\n" in release
         for platform in ("macos", "linux")
     ) and ("        run: python scripts/release-audit.py windows --output audit/windows.json "
            "--native-evidence verified/windows-native-evidence/windows-native-closure.json "
-           "--require-native-evidence\n" in release)
+           "--require-native-evidence --cargo-notices-manifest "
+           "verified/windows-native-evidence/cargo-notices.json --require-cargo-notices\n" in release)
     and "      - name: Validate POSIX native-evidence producer offline\n" in release
     and "        run: python scripts/test-posix-native-evidence.py\n" in release
     and "packaging/native-evidence/windows.json" not in release
@@ -1371,7 +1390,7 @@ permissions:
           ./scripts/package-macos-app.sh
           python3 scripts/macos-ffmpeg.py check dist/macos/Iris.app
           python3 scripts/posix-native-evidence.py generate --platform macos --stage dist/macos --mapping packaging/native-evidence/macos-mapping.json --output audit/native-evidence/macos-product.json --report audit/native-evidence/macos-product-review.json
-          python3 scripts/release-audit.py macos --output audit/macos-product.json --native-evidence audit/native-evidence/macos-product.json --require-native-evidence
+          python3 scripts/release-audit.py macos --output audit/macos-product.json --native-evidence audit/native-evidence/macos-product.json --require-native-evidence --cargo-notices-manifest audit/macos-cargo-notices.json --require-cargo-notices
 """ in macos,
     "macOS candidate runs after baseline failure only when its prerequisites passed": """      - name: Check candidate contracts
         id: candidate_contracts

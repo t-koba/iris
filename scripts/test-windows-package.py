@@ -43,7 +43,7 @@ REQUIRED = (
     "if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint))",
     'throw "unsafe entry in product stage: $($file.Name)"',
     'if (!$expected.ContainsKey($file.Name.ToLowerInvariant())) { throw "unlisted file in product stage: $($file.Name)" }',
-    '@("Iris.exe", "pdfium.dll", "FFMPEG-NOTICE.md")',
+    '@("Iris.exe", "pdfium.dll", "FFMPEG-NOTICE.md", "THIRD-PARTY-NOTICES.txt")',
     'throw "required product file missing from inventory: $required"',
     'if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "product inventory file missing from stage: $($item.name)" }',
     'if ($source.Length -ne $item.bytes) { throw "product file byte mismatch: $($item.name)" }',
@@ -296,11 +296,13 @@ class InstallerFilesContracts(unittest.TestCase):
         inventory = write_inventory(self.root, [
             entry("Iris.exe"), entry("pdfium.dll", 4096, "b" * 64),
             entry("FFMPEG-NOTICE.md", 12, "c" * 64),
+            entry("THIRD-PARTY-NOTICES.txt", 24, "d" * 64),
         ])
         self.assertEqual(generator.installer_files(inventory), [
             'Source: "{#SourceDir}\\Iris.exe"; DestDir: "{app}"; Flags: ignoreversion',
             'Source: "{#SourceDir}\\pdfium.dll"; DestDir: "{app}"; Flags: ignoreversion',
             'Source: "{#SourceDir}\\FFMPEG-NOTICE.md"; DestDir: "{app}"; Flags: ignoreversion',
+            'Source: "{#SourceDir}\\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion',
         ])
 
     def test_source_bundle_entries_flow_into_installer_source_list(self):

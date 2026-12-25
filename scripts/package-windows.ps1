@@ -59,7 +59,7 @@ foreach ($item in $entries) {
     $ordered += $name
 }
 
-foreach ($required in @("Iris.exe", "pdfium.dll", "FFMPEG-NOTICE.md")) {
+foreach ($required in @("Iris.exe", "pdfium.dll", "FFMPEG-NOTICE.md", "THIRD-PARTY-NOTICES.txt")) {
     if (!$expected.ContainsKey($required.ToLowerInvariant())) { throw "required product file missing from inventory: $required" }
 }
 

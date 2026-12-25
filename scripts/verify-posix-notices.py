@@ -1,28 +1,20 @@
 #!/usr/bin/env python3
-"""Check that final POSIX release payloads carry the exact pinned notice bytes.
-
-The pins live in scripts/linux-ffmpeg.py::RUST_NOTICES, which also gates notice
-staging. This verifier reuses that list verbatim: it accepts no alternate pin
-source. It reads only a directory tree, a .tar.gz or a .zip; a macOS PKG is
-verified after the release workflow expands its payload with pkgutil.
-"""
+"""Verify final POSIX package notices against the target-generated manifest."""
 import argparse
-from importlib.util import module_from_spec, spec_from_file_location
 import hashlib
+import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import sys
 import tarfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.dont_write_bytecode = True
-
-# Suffix under each platform's payload root. Any Iris.AppDir / Iris.app /
-# expanded PKG Payload prefix above it is deliberately irrelevant.
-DIR_SUFFIX = {
-    "linux": "usr/share/doc/iris/ffmpeg",
-    "macos": "Contents/Resources/ffmpeg",
+POLICY_PATH = ROOT / "scripts/release-policy.json"
+TARGETS = {"linux": "x86_64-unknown-linux-gnu", "macos": "aarch64-apple-darwin"}
+DIRECTORY_SUFFIX = {
+    "linux": "usr/share/doc/iris/THIRD-PARTY-NOTICES.txt",
+    "macos": "Contents/Resources/THIRD-PARTY-NOTICES.txt",
 }
 CHUNK = 1 << 20
 
@@ -32,26 +24,16 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def pinned_notices():
-    """Import the single reviewed pin table; never restate pins in this file."""
-    spec = spec_from_file_location("iris_ffmpeg_notice_pins", ROOT / "scripts/linux-ffmpeg.py")
-    require(spec is not None and spec.loader is not None, "notice pin source unavailable")
-    module = module_from_spec(spec)
-    spec.loader.exec_module(module)
-    pins = module.RUST_NOTICES
-    require(bool(pins) and all(len(row) == 3 for row in pins), "invalid notice pin table")
-    return pins
-
-
 def sha256_stream(stream):
     digest = hashlib.sha256()
+    size = 0
     for chunk in iter(lambda: stream.read(CHUNK), b""):
+        size += len(chunk)
         digest.update(chunk)
-    return digest.hexdigest()
+    return digest.hexdigest(), size
 
 
 def member_name(name):
-    """Normalize an archive member to a safe payload-relative POSIX path."""
     require(isinstance(name, str) and name and "\x00" not in name, "invalid archive member")
     parts = name.lstrip("/").split("/")
     while parts and parts[0] == ".":
@@ -61,109 +43,112 @@ def member_name(name):
     return "/".join(parts)
 
 
-def matched_notice(relative, platform, names):
-    """Return the pinned notice name when a path ends in this platform's docs dir."""
-    directory = DIR_SUFFIX[platform]
-    if relative.startswith(directory + "/"):
-        tail = relative[len(directory) + 1:]
-    else:
-        marker = "/" + directory + "/"
-        position = relative.find(marker)
-        if position < 0:
-            return None
-        tail = relative[position + len(marker):]
-    return tail if "/" not in tail and tail in names else None
+def load_manifest(path, platform):
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("third-party notice manifest is unavailable or invalid") from error
+    policy = json.loads(POLICY_PATH.read_text(encoding="utf-8"))
+    expected_path = policy["required_notice_paths"][platform]
+    require(isinstance(manifest, dict) and manifest.get("schema") == 1,
+            "invalid third-party notice manifest schema")
+    require(manifest.get("target") == TARGETS[platform],
+            "third-party notice manifest target differs from package platform")
+    require(manifest.get("artifact_path") == expected_path,
+            "third-party notice manifest path differs from release policy")
+    digest, size = manifest.get("artifact_sha256"), manifest.get("artifact_bytes")
+    require(isinstance(digest, str) and len(digest) == 64
+            and all(char in "0123456789abcdef" for char in digest)
+            and type(size) is int and size > 0,
+            "invalid third-party notice manifest artifact binding")
+    return expected_path, digest, size
 
 
-def record(found, relative, platform, names, stream):
-    name = matched_notice(relative, platform, names)
-    if name is not None:
-        found[name].append((relative, sha256_stream(stream)))
+def matches(relative, expected):
+    return relative == expected or relative.endswith("/" + expected)
 
 
-def scan_directory(payload, platform, names):
+def scan_directory(payload, expected):
     require(payload.is_dir() and not payload.is_symlink(),
             "payload root is not a directory: " + str(payload))
-    found = {name: [] for name in names}
+    found = []
     root = payload.resolve()
     for base, dirs, files in os.walk(root):
         dirs[:] = sorted(name for name in dirs if not (Path(base) / name).is_symlink())
         for filename in sorted(files):
-            if filename not in names:
+            if filename != PurePosixPath(expected).name:
                 continue
             path = Path(base) / filename
-            # A symlink is not notice bytes shipped in the payload.
             if path.is_symlink() or not path.is_file():
                 continue
             relative = path.relative_to(root).as_posix()
+            if not matches(relative, expected):
+                continue
             with path.open("rb") as stream:
-                record(found, relative, platform, names, stream)
+                found.append((relative, *sha256_stream(stream)))
     return found
 
 
-def scan_tar(payload, platform, names):
-    found = {name: [] for name in names}
+def scan_tar(payload, expected):
+    found = []
     with tarfile.open(payload, "r:gz") as archive:
         for member in archive:
             if not member.isfile():
                 continue
             relative = member_name(member.name)
-            if relative.rsplit("/", 1)[-1] not in names:
+            if not matches(relative, expected):
                 continue
             stream = archive.extractfile(member)
             require(stream is not None, "unreadable archive member: " + relative)
             with stream:
-                record(found, relative, platform, names, stream)
+                found.append((relative, *sha256_stream(stream)))
     return found
 
 
-def scan_zip(payload, platform, names):
-    found = {name: [] for name in names}
+def scan_zip(payload, expected):
+    found = []
     with zipfile.ZipFile(payload) as archive:
         for info in archive.infolist():
             mode = (info.external_attr >> 16) & 0o170000
-            if info.is_dir() or mode == 0o120000:  # directory or symlink
+            if info.is_dir() or mode == 0o120000:
                 continue
             relative = member_name(info.filename)
-            if relative.rsplit("/", 1)[-1] not in names:
+            if not matches(relative, expected):
                 continue
             with archive.open(info) as stream:
-                record(found, relative, platform, names, stream)
+                found.append((relative, *sha256_stream(stream)))
     return found
 
 
-def verify(payload, platform):
-    """Fail unless every pinned notice has the exact pinned bytes in payload."""
-    pins = pinned_notices()
-    names = {name for name, _, _ in pins}
+def verify(payload, platform, manifest_path):
+    expected, digest, size = load_manifest(manifest_path, platform)
     if payload.is_dir():
-        found = scan_directory(payload, platform, names)
+        found = scan_directory(payload, DIRECTORY_SUFFIX[platform])
     elif payload.name.endswith((".tar.gz", ".tgz")):
-        found = scan_tar(payload, platform, names)
+        found = scan_tar(payload, expected)
     elif payload.name.endswith(".zip"):
-        found = scan_zip(payload, platform, names)
+        found = scan_zip(payload, expected)
     else:
         raise ValueError("unsupported payload (expected directory, tar.gz or zip): " + str(payload))
-    for name, _, expected in pins:
-        matches = found.get(name, [])
-        require(matches, platform + " payload missing pinned notice: " + name)
-        for relative, actual in matches:
-            require(actual == expected,
-                    platform + " payload notice changed: " + name + " at " + relative)
-    return len(pins)
+    require(len(found) == 1, platform + " payload must contain exactly one target-generated notice file")
+    relative, actual, actual_size = found[0]
+    require(actual == digest and actual_size == size,
+            platform + " payload notice differs from generated manifest: " + relative)
+    return actual_size
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("payload", type=Path, help="payload tree, tar.gz or zip")
-    parser.add_argument("--platform", choices=sorted(DIR_SUFFIX), required=True)
+    parser.add_argument("--platform", choices=sorted(TARGETS), required=True)
+    parser.add_argument("--manifest", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
-        count = verify(args.payload, args.platform)
+        size = verify(args.payload, args.platform, args.manifest)
     except (ValueError, OSError, tarfile.TarError, zipfile.BadZipFile) as error:
         print("notice verification failed: " + str(error), file=sys.stderr)
         return 1
-    print(f"verified {count} pinned notices in {args.platform} payload")
+    print(f"verified {size} bytes of target-generated notices in {args.platform} payload")
     return 0
 
 

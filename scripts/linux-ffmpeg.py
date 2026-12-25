@@ -13,52 +13,6 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 POLICY = json.loads((ROOT / "packaging/linux/ffmpeg.json").read_text())
-# Notices for code and fonts compiled into Iris. Each staged file is pinned by
-# its exact SHA-256: upstream notices are copied verbatim, while the SPDX MIT
-# notice for Iris-owned block ABI glue carries its own provenance header.
-RUST_NOTICES = (
-    ("openjpeg2-pure-rs-license.txt",
-     "packaging/third-party-notices/openjpeg2-pure-rs-license.txt",
-     "a6af136f3e15038a666b61f376612a07d9a4e48cb7c01adbf3e33b3f14ab49b6"),
-    ("noto-sans-cjk-jp-OFL.txt",
-     "packaging/third-party-notices/noto-sans-cjk-jp-OFL.txt",
-     "1c05c68c34f9708415aada51f17e1b0092d2cea709bf4a94cd38114f9e73d7d9"),
-    ("material-symbols-apache-2.0.txt",
-     "packaging/third-party-notices/material-symbols-apache-2.0.txt",
-     "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd"),
-    ("block-mit.txt",
-     "packaging/third-party-notices/block-mit.txt",
-     "c03279ae97d85e23e2431cd9d949f7f95a8655bd0ba8d70a20685b79ef0c1afb"),
-    ("cryoglyph-mit.txt",
-     "packaging/third-party-notices/cryoglyph-mit.txt",
-     "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"),
-    ("cryoglyph-apache-2.0.txt",
-     "packaging/third-party-notices/cryoglyph-apache-2.0.txt",
-     "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"),
-    ("cryoglyph-zlib.txt",
-     "packaging/third-party-notices/cryoglyph-zlib.txt",
-     "b3ec01ad0869c5c50937bc68780cd0bb44e235ad858dfa54a7a381dced9b115a"),
-)
-
-
-def stage_rust_notices(docs):
-    """Copy the pinned notices into the existing runtime documentation set."""
-    for name, relative, expected in RUST_NOTICES:
-        data = (ROOT / relative).read_bytes()
-        require(hashlib.sha256(data).hexdigest() == expected,
-                "Rust notice differs from pinned bytes: " + name)
-        (Path(docs) / name).write_bytes(data)
-
-
-def check_rust_notices(docs):
-    """Require the staged bytes to be the exact pinned notice bytes."""
-    for name, _, expected in RUST_NOTICES:
-        path = Path(docs) / name
-        require(path.is_file() and not path.is_symlink(),
-                "missing staged Rust notice: " + name)
-        require(digest(path) == expected, "staged Rust notice changed: " + name)
-
-
 def run(*args):
     env = {k: v for k, v in os.environ.items() if not k.startswith("LD_")}
     return subprocess.check_output(args, text=True, env=env).strip()
@@ -205,7 +159,6 @@ def validate(libdir, docs, policy=POLICY):
     require(digest(docs / "source.tar.xz") == policy["sha256"], "source hash mismatch")
     signature((docs / "signature.status").read_text(), policy)
     config((docs / "config.h").read_text())
-    check_rust_notices(docs)
     require(manifest["enabled_codecs"] == codecs((docs / "config_components.h").read_text()),
             "enabled codec inventory changed")
     require(manifest["documents"] == {p.name: digest(p) for p in docs.iterdir()
@@ -221,7 +174,6 @@ def record(prefix, policy=POLICY):
         if not path.is_symlink():
             run("patchelf", "--set-rpath", "$ORIGIN", str(path))
     shutil.copy2(ROOT / "packaging/linux/ffmpeg-README.md", docs / "README.md")
-    stage_rust_notices(docs)
     data = dict(policy=policy, signature_verified=True,
                 libraries=inventory(libdir), runtime=runtime(libdir, policy),
                 enabled_codecs=codecs((docs / "config_components.h").read_text()),

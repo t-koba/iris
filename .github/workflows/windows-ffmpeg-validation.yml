@@ -122,6 +122,9 @@ jobs:
         with:
           toolchain: 1.99.0
           components: rustfmt, clippy
+      - name: Install pinned cargo-about
+        shell: pwsh
+        run: cargo install --locked --features cli --version 0.9.3 cargo-about
 
       # Acquire the signature-verified 8.1.4 source and stage it locally.
       - name: Acquire and stage verified FFmpeg source
@@ -321,17 +324,28 @@ jobs:
           $evidenceDir = $env:IRIS_VALIDATION_EVIDENCE
           if ([string]::IsNullOrWhiteSpace($evidenceDir)) { throw "evidence directory not bound" }
           New-Item -ItemType Directory -Force -Path $evidenceDir | Out-Null
+          $target = ((& rustc -vV | Select-String '^host: ').Line -replace '^host:\s*', '').Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($target)) { throw "Rust host target unavailable" }
+          $noticePath = Join-Path $stage "THIRD-PARTY-NOTICES.txt"
+          $noticeManifest = Join-Path $evidenceDir "cargo-notices.json"
+          python3 scripts/third-party-notices.py `
+            --target $target `
+            --output $noticePath `
+            --manifest $noticeManifest `
+            --artifact-path "Iris/THIRD-PARTY-NOTICES.txt"
+          if ($LASTEXITCODE -ne 0) { throw "Windows third-party notice generation failed" }
           # Only shippable files are inventoried: the preview helper, the
           # compiler and its DLLs stay in the runtime stage for the smoke only.
           $productNames = @("Iris.exe") + @($dlls | ForEach-Object { $_.Name }) + @("pdfium.dll")
           $productNames += "FFMPEG-NOTICE.md"
+          $productNames += "THIRD-PARTY-NOTICES.txt"
           $productNames += $sourceBundle
           $productNames = @($productNames | Sort-Object -Unique)
           if ($productNames.Count -lt 3) { throw "product inventory empty" }
           foreach ($helper in @("rustc.exe", "preview_corpus_smoke.exe")) {
             if ($productNames -contains $helper) { throw "preview helper in product inventory: $helper" }
           }
-          foreach ($required in @("Iris.exe", "pdfium.dll")) {
+          foreach ($required in @("Iris.exe", "pdfium.dll", "THIRD-PARTY-NOTICES.txt")) {
             if (!(Test-Path -LiteralPath (Join-Path $stage $required) -PathType Leaf)) { throw "required product file missing: $required" }
           }
           $productFiles = @()
@@ -669,6 +683,7 @@ jobs:
           }
           if ($expected.Count -eq 0 -or $expected.Count -gt 256) { throw "product inventory bounds exceeded" }
           if (!$expected.ContainsKey("ffmpeg-notice.md")) { throw "FFmpeg notice missing from product inventory" }
+          if (!$expected.ContainsKey("third-party-notices.txt")) { throw "Cargo dependency notices missing from product inventory" }
           foreach ($name in @("ffmpeg-8.1.4.tar.xz", "ffmpeg-legal-notices.tar.gz", "ffmpeg-build-materials.tar.gz", "pdfium-notices.tar.gz", "ffmpeg-source-bundle.json")) {
             if (!$expected.ContainsKey($name)) { throw "source/notice bundle missing from product inventory: $name" }
           }
@@ -799,6 +814,7 @@ jobs:
           if-no-files-found: error
           path: |
             build/validation/evidence/windows-native-evidence.json
+            build/validation/evidence/cargo-notices.json
             build/validation/evidence/validation-inputs.json
             build/validation/evidence/pe-import-closure.json
             build/validation/evidence/product-inventory.json

@@ -26,22 +26,97 @@ WORKSPACE = module.workspace_packages()
 
 
 def report(platform="linux", license_id="MIT OR Apache-2.0"):
-    def package(pid, name, source, contexts, license_id):
-        return dict(id=pid, name=name, version="0.4.0", source=source,
+    def package(pid, name, source, contexts, license_expression, version="0.4.0", authors=None):
+        return dict(id=pid, name=name, version=version, source=source,
                     source_kind="path" if source is None else "registry-or-git",
                     features=[], contexts=contexts, target_kinds=["lib"],
-                    license=license_id, license_file=None,
-                    missing_metadata=["license_file"] + (["license"] if license_id is None else []))
+                    license=license_expression, license_file=None,
+                    missing_metadata=["license_file"] + (["license"] if license_expression is None else []),
+                    authors=authors or [])
     root = "path+$WORKSPACE/crates/ui-shell#iris-ui-shell@0.4.0"
+    third_id = "registry+example#third@0.4.0"
+    openjpeg_id = "registry+example#openjpeg2-pure-rs@0.1.1"
     packages = [package(root, "iris-ui-shell", None, ["runtime"], None),
-                package("registry+example#third@0.4.0", "third", "registry+example", ["runtime"], license_id)]
+                package(third_id, "third", "registry+example", ["runtime"], license_id, authors=["Third Author"]),
+                package(openjpeg_id, "openjpeg2-pure-rs", "registry+example", ["runtime"],
+                        "BSD-2-Clause", "0.1.1")]
+    target = {"linux": "x86_64-unknown-linux-gnu", "macos": "aarch64-apple-darwin",
+              "windows": "x86_64-pc-windows-msvc"}[platform]
+    edges = [dict(source=root, destination=third_id, name="third",
+                  dependency_kind="normal", dependency_kinds=["normal"], proc_macro=False),
+             dict(source=root, destination=openjpeg_id, name="openjpeg2_pure_rs",
+                  dependency_kind="normal", dependency_kinds=["normal"], proc_macro=False)]
+    config = json.loads((ROOT / "packaging/third-party-notices/crates.json").read_text(encoding="utf-8"))
+    configured = [row for row in config["clarifications"] if target in row["targets"]]
+    clarifications = []
+    licenses = [dict(id="MIT", sha256="c" * 64, source_sha256="c" * 64,
+                     source_kind="package-file", package_ids=[third_id]),
+                dict(id="BSD-2-Clause", sha256="1" * 64, source_sha256="1" * 64,
+                     source_kind="package-file", package_ids=[openjpeg_id])]
+    notice_packages = [
+        dict(id=third_id, name="third", version="0.4.0",
+             declared_license="MIT OR Apache-2.0", license_ids=["MIT"]),
+        dict(id=openjpeg_id, name="openjpeg2-pure-rs", version="0.1.1",
+             declared_license="BSD-2-Clause", license_ids=["BSD-2-Clause"]),
+    ]
+    for row in configured:
+        package_id = f"registry+example#{row['package']}@{row['version']}"
+        packages.append(package(package_id, row["package"], "registry+example", ["runtime"],
+                                row["declared_expression"], row["version"]))
+        edges.append(dict(source=root, destination=package_id, name=row["package"],
+                          dependency_kind="normal", dependency_kinds=["normal"], proc_macro=False))
+        clarifications.append(dict(
+            package_id=package_id, name=row["package"], version=row["version"],
+            declared_expression=row["declared_expression"], license_id=row["license_id"],
+            repository=row["repository"], package_commit=row["package_commit"],
+            registry_checksum=row["registry_checksum"], source_commit=row["source_commit"],
+            file=row["file"], sha256=row["sha256"], source_note=row["source_note"],
+        ))
+        notice_packages.append(dict(id=package_id, name=row["package"], version=row["version"],
+                                    declared_license=row["declared_expression"], license_ids=[row["license_id"]]))
+        licenses.append(dict(id=row["license_id"], sha256=row["sha256"], source_sha256=row["sha256"],
+                             source_kind="upstream-git", package_ids=[package_id]))
+    public_dedications = []
+    for row in [row for row in config["public_dedications"] if target in row["targets"]]:
+        package_id = f"registry+example#{row['package']}@{row['version']}"
+        packages.append(package(package_id, row["package"], "registry+example", ["runtime"],
+                                row["declared_expression"], row["version"]))
+        edges.append(dict(source=root, destination=package_id, name=row["package"],
+                          dependency_kind="normal", dependency_kinds=["normal"], proc_macro=False))
+        notice_packages.append(dict(id=package_id, name=row["package"], version=row["version"],
+                                    declared_license=row["declared_expression"], license_ids=[row["license_id"]]))
+        digest = hashlib.sha256((row["package"] + " canonical public dedication").encode()).hexdigest()
+        licenses.append(dict(id=row["license_id"], sha256=digest, source_sha256=digest,
+                             source_kind="canonical-public-dedication", package_ids=[package_id]))
+        public_dedications.append(dict(
+            package_id=package_id, name=row["package"], version=row["version"],
+            declared_expression=row["declared_expression"], license_id=row["license_id"],
+            repository=row["repository"], package_commit=row["package_commit"],
+            registry_checksum=row["registry_checksum"],
+        ))
+    merged_licenses = {}
+    for row in licenses:
+        key = (row["id"], row["sha256"])
+        if key not in merged_licenses:
+            merged_licenses[key] = dict(row, package_ids=list(row["package_ids"]))
+        else:
+            merged_licenses[key]["package_ids"].extend(row["package_ids"])
+    licenses = [dict(row, package_ids=sorted(set(row["package_ids"])))
+                for row in merged_licenses.values()]
     graph = dict(kind="cargo-graph", status="captured", variant="product", cargo_flags=[],
-                 target="x86_64-unknown-linux-gnu", root=root, truncated=False, packages=packages,
-                 edges=[dict(source=root, destination=packages[1]["id"], name="third",
-                             dependency_kind="normal", dependency_kinds=["normal"], proc_macro=False)])
+                 target=target, root=root, truncated=False, packages=packages, edges=edges)
+    asset_policy = json.loads((ROOT / "packaging/third-party-notices/assets.json").read_text(encoding="utf-8"))
+    cargo_notices = dict(
+        kind="cargo-notices", manifest_schema=1, target=target, packages=notice_packages,
+        license_texts=licenses, package_notices=[], clarifications=clarifications,
+        public_dedications=public_dedications,
+        manual_assets=[dict(name=row["name"], file=row["file"], sha256=row["sha256"])
+                       for row in asset_policy["assets"]],
+        artifact=dict(path="dist/" + platform + "/" + POLICY["required_notice_paths"][platform],
+                      sha256="e" * 64, bytes=123), manifest_sha256="f" * 64)
     records = [dict(kind=kind, status=0, truncated=False, stderr_truncated=False)
                for kind in ("cargo-metadata-command", "cargo-tree-command")]
-    records += [graph, dict(kind="build", variant="product"),
+    records += [graph, cargo_notices, dict(kind="build", variant="product"),
                 dict(kind="provenance-check", subject="PDFium", attestation_verified=True)]
     for component in POLICY["ffmpeg_components"]:
         path = f"/native/lib{component}.so.1"
@@ -54,8 +129,6 @@ def report(platform="linux", license_id="MIT OR Apache-2.0"):
                 limits=dict(platform=platform, max_report_bytes=2097152, max_command_bytes=32768,
                             max_text_file_bytes=131072, max_metadata_bytes=8388608,
                             max_cargo_packages=1024, max_native_files=256, command_seconds=30), records=records)
-
-
 def graph(value):
     return next(row for row in value["records"] if row["kind"] == "cargo-graph")
 
@@ -266,6 +339,25 @@ class Policy(unittest.TestCase):
             with self.subTest(mutation=mutate), self.assertRaises(ValueError):
                 module.validate(value, POLICY, WORKSPACE)
 
+    def test_canonical_public_dedication_is_only_allowed_for_an_exact_declaration(self):
+        value = report()
+        notices = next(row for row in value["records"] if row["kind"] == "cargo-notices")
+        notices["license_texts"][0]["source_kind"] = "canonical-public-dedication"
+        errors = module.cargo_notices(notices, graph(value), POLICY, "linux")
+        self.assertTrue(any("exact public-dedication declaration" in error for error in errors))
+
+    def test_cargo_notices_are_required_and_cover_the_runtime_graph(self):
+        value = complete_report()
+        self.assertEqual(module.validate(value, POLICY, WORKSPACE), [])
+        value["records"] = [row for row in value["records"] if row["kind"] != "cargo-notices"]
+        with self.assertRaisesRegex(ValueError, "missing/duplicate cargo-notices"):
+            module.validate(value, POLICY, WORKSPACE)
+        value = complete_report()
+        notice = next(row for row in value["records"] if row["kind"] == "cargo-notices")
+        notice["packages"] = []
+        self.assertIn("third-party notices have no Cargo packages",
+                      " ".join(module.validate(value, POLICY, WORKSPACE)))
+
     def test_text_file_limit_and_truncation_fail_closed(self):
         value = complete_report()
         captured = "x" * 69004
@@ -407,7 +499,7 @@ class Policy(unittest.TestCase):
     def test_pdfium_and_windows_minimal(self):
         for verified in (False, None, "true", 1):
             value = report()
-            value["records"][4]["attestation_verified"] = verified
+            next(row for row in value["records"] if row["kind"] == "provenance-check")["attestation_verified"] = verified
             self.assertIn("PDFium", " ".join(module.validate(value, POLICY, WORKSPACE)))
         value = report("windows")
         graph(value)["variant"] = "minimal"

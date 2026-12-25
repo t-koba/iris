@@ -148,6 +148,8 @@ jobs:
           cache-targets: false
       - name: Install system dependencies
         run: brew install pkg-config gnupg nasm cmake
+      - name: Install pinned cargo-about
+        run: cargo install --locked --features cli --version 0.9.3 cargo-about
       - name: Fetch locked Rust inputs before offline packaging
         run: cargo fetch --locked
       - name: Validate pinned macOS runtime contracts
@@ -167,11 +169,11 @@ jobs:
           codesign --verify --deep --strict --verbose=2 dist/macos/Iris.app
           pkgutil --payload-files dist/macos/Iris-macos.pkg > "$RUNNER_TEMP/iris-pkg-payload.txt"
           grep -E '(^|/)Iris\.app/Contents/MacOS/Iris$' "$RUNNER_TEMP/iris-pkg-payload.txt"
-          python3 scripts/verify-posix-notices.py --platform macos dist/macos/Iris.app
-          python3 scripts/verify-posix-notices.py --platform macos dist/macos/Iris-macos.zip
+          python3 scripts/verify-posix-notices.py --platform macos --manifest audit/macos-cargo-notices.json dist/macos/Iris.app
+          python3 scripts/verify-posix-notices.py --platform macos --manifest audit/macos-cargo-notices.json dist/macos/Iris-macos.zip
           if command -v pkgutil >/dev/null 2>&1; then
             pkgutil --expand-full dist/macos/Iris-macos.pkg "$RUNNER_TEMP/iris-pkg-expanded"
-            python3 scripts/verify-posix-notices.py --platform macos "$RUNNER_TEMP/iris-pkg-expanded"
+            python3 scripts/verify-posix-notices.py --platform macos --manifest audit/macos-cargo-notices.json "$RUNNER_TEMP/iris-pkg-expanded"
           fi
       - name: Verify final macOS ZIP
         run: >-
@@ -207,7 +209,7 @@ jobs:
       - name: Audit staged macos runtime
         if: ${{ !cancelled() }}
         shell: bash
-        run: python scripts/release-audit.py macos --output audit/macos.json --native-evidence audit/native-evidence/macos.json --require-native-evidence
+        run: python scripts/release-audit.py macos --output audit/macos.json --native-evidence audit/native-evidence/macos.json --require-native-evidence --cargo-notices-manifest audit/macos-cargo-notices.json --require-cargo-notices
       - name: Retain macos audit evidence
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -298,6 +300,8 @@ jobs:
           sudo apt-get install -y zsh pkg-config clang dpkg-dev build-essential nasm patchelf curl gnupg zlib1g-dev libbz2-dev liblzma-dev xvfb xauth xdotool x11-utils libgl1-mesa-dri mesa-vulkan-drivers libxkbcommon-x11-0
       - name: Fetch locked Rust inputs before offline packaging
         run: cargo fetch --locked
+      - name: Install pinned cargo-about
+        run: cargo install --locked --features cli --version 0.9.3 cargo-about
       - name: Package Linux AppDir with verified PDFium provenance
         env:
           IRIS_VERIFY_PDFIUM_PROVENANCE: "1"
@@ -323,8 +327,8 @@ jobs:
           tar -tzf dist/linux/Iris-linux-appdir.tar.gz | grep -Fx "Iris.AppDir/usr/lib/iris/libpdfium.so"
           tar -tzf dist/linux/Iris-linux-appdir.tar.gz | grep -Fx "Iris.AppDir/usr/share/doc/iris/pdfium/LICENSE"
           tar -tzf dist/linux/Iris-linux-appdir.tar.gz | grep -Fx "Iris.AppDir/usr/share/doc/iris/pdfium/licenses/pdfium.txt"
-          python3 scripts/verify-posix-notices.py --platform linux dist/linux/Iris.AppDir
-          python3 scripts/verify-posix-notices.py --platform linux dist/linux/Iris-linux-appdir.tar.gz
+          python3 scripts/verify-posix-notices.py --platform linux --manifest audit/linux-cargo-notices.json dist/linux/Iris.AppDir
+          python3 scripts/verify-posix-notices.py --platform linux --manifest audit/linux-cargo-notices.json dist/linux/Iris-linux-appdir.tar.gz
       - name: Verify Debian installer
         id: deb
         timeout-minutes: 5
@@ -345,6 +349,12 @@ jobs:
           dpkg-deb --contents "$deb"
           dpkg-deb --contents "$deb" | grep -F 'usr/lib/iris/libpdfium.so'
           dpkg-deb --contents "$deb" | grep -F 'usr/share/doc/iris/pdfium/LICENSE'
+          dpkg-deb --contents "$deb" | grep -F 'usr/share/doc/iris/THIRD-PARTY-NOTICES.txt'
+          deb_root="$RUNNER_TEMP/iris-deb-expanded"
+          rm -rf "$deb_root"
+          mkdir -p "$deb_root"
+          dpkg-deb -x "$deb" "$deb_root"
+          python3 scripts/verify-posix-notices.py --platform linux --manifest audit/linux-cargo-notices.json "$deb_root"
           LD_LIBRARY_PATH="$IRIS_FFMPEG_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
             "$IRIS_FFMPEG_PREFIX/bin/ffmpeg" \
             -nostdin -v error -f lavfi -i testsrc2=size=64x48:rate=4 -t 1 -c:v mpeg4 -an "$RUNNER_TEMP/iris-video.avi"
@@ -383,7 +393,7 @@ jobs:
       - name: Audit staged linux runtime
         if: ${{ !cancelled() }}
         shell: bash
-        run: python scripts/release-audit.py linux --output audit/linux.json --native-evidence audit/native-evidence/linux.json --require-native-evidence
+        run: python scripts/release-audit.py linux --output audit/linux.json --native-evidence audit/native-evidence/linux.json --require-native-evidence --cargo-notices-manifest audit/linux-cargo-notices.json --require-cargo-notices
       - name: Stage Linux audit evidence for retention
         if: ${{ !cancelled() }}
         run: cp dist/linux/installed-ffmpeg-audit.json audit/linux-installed-ffmpeg.json
@@ -469,7 +479,7 @@ jobs:
           if (@(Compare-Object -ReferenceObject $names -DifferenceObject $entries -CaseSensitive).Count -ne 0) {
             throw "inventory and result entries differ"
           }
-          foreach ($required in @("Iris.exe", "pdfium.dll", "FFMPEG-NOTICE.md")) {
+          foreach ($required in @("Iris.exe", "pdfium.dll", "FFMPEG-NOTICE.md", "THIRD-PARTY-NOTICES.txt")) {
             if ($names -notcontains $required) { throw "required product file missing: $required" }
           }
           Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -621,7 +631,7 @@ jobs:
       - name: Audit staged windows runtime
         if: ${{ !cancelled() }}
         shell: bash
-        run: python scripts/release-audit.py windows --output audit/windows.json --native-evidence verified/windows-native-evidence/windows-native-closure.json --require-native-evidence
+        run: python scripts/release-audit.py windows --output audit/windows.json --native-evidence verified/windows-native-evidence/windows-native-closure.json --require-native-evidence --cargo-notices-manifest verified/windows-native-evidence/cargo-notices.json --require-cargo-notices
       - name: Retain windows audit evidence
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

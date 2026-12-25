@@ -1,7 +1,26 @@
 {
   "schema": 1,
-  "allowed_licenses": ["0BSD", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "CC0-1.0", "ISC", "MIT", "Unicode-3.0", "Unicode-DFS-2016", "Unlicense", "WTFPL", "Zlib"],
-  "allowed_with": [["Apache-2.0", "LLVM-exception"]],
+  "allowed_licenses": [
+    "0BSD",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Unlicense",
+    "WTFPL",
+    "Zlib"
+  ],
+  "allowed_with": [
+    [
+      "Apache-2.0",
+      "LLVM-exception"
+    ]
+  ],
   "legacy_cargo_license_aliases": {
     "MIT/Apache-2.0": "MIT OR Apache-2.0",
     "Apache-2.0/MIT": "Apache-2.0 OR MIT",
@@ -10,27 +29,97 @@
     "Unlicense/MIT": "Unlicense OR MIT"
   },
   "blocked_licenses": [
-    "GPL-1.0+", "GPL-1.0", "GPL-1.0-only", "GPL-1.0-or-later",
-    "GPL-2.0+", "GPL-2.0", "GPL-2.0-only", "GPL-2.0-or-later",
-    "GPL-3.0+", "GPL-3.0", "GPL-3.0-only", "GPL-3.0-or-later",
-    "AGPL-1.0+", "AGPL-1.0", "AGPL-1.0-only", "AGPL-1.0-or-later",
-    "AGPL-3.0+", "AGPL-3.0", "AGPL-3.0-only", "AGPL-3.0-or-later"
+    "GPL-1.0+",
+    "GPL-1.0",
+    "GPL-1.0-only",
+    "GPL-1.0-or-later",
+    "GPL-2.0+",
+    "GPL-2.0",
+    "GPL-2.0-only",
+    "GPL-2.0-or-later",
+    "GPL-3.0+",
+    "GPL-3.0",
+    "GPL-3.0-only",
+    "GPL-3.0-or-later",
+    "AGPL-1.0+",
+    "AGPL-1.0",
+    "AGPL-1.0-only",
+    "AGPL-1.0-or-later",
+    "AGPL-3.0+",
+    "AGPL-3.0",
+    "AGPL-3.0-only",
+    "AGPL-3.0-or-later"
   ],
   "review_licenses": [
-    "LGPL-2.0+", "LGPL-2.0", "LGPL-2.0-only", "LGPL-2.0-or-later",
-    "LGPL-2.1+", "LGPL-2.1", "LGPL-2.1-only", "LGPL-2.1-or-later",
-    "LGPL-3.0+", "LGPL-3.0", "LGPL-3.0-only", "LGPL-3.0-or-later"
+    "LGPL-2.0+",
+    "LGPL-2.0",
+    "LGPL-2.0-only",
+    "LGPL-2.0-or-later",
+    "LGPL-2.1+",
+    "LGPL-2.1",
+    "LGPL-2.1-only",
+    "LGPL-2.1-or-later",
+    "LGPL-3.0+",
+    "LGPL-3.0",
+    "LGPL-3.0-only",
+    "LGPL-3.0-or-later"
   ],
   "lgpl_legal_approvals": [],
-  "required_variants": {"macos": "product", "linux": "product", "windows": "product"},
+  "required_variants": {
+    "macos": "product",
+    "linux": "product",
+    "windows": "product"
+  },
   "required_cargo_flags": [],
-  "required_pdfium_attestation": ["linux"],
-  "ffmpeg_components": ["avcodec", "avformat", "avutil", "swscale"],
-  "forbidden_ffmpeg_flags": ["--enable-gpl", "--enable-version3", "--enable-nonfree"],
-  "ffmpeg_license_names": {"LGPL version 2.1 or later": "LGPL-2.1-or-later"},
-  "native_license_exceptions": [
-    {"license": "GPL-3.0-or-later WITH GCC-exception-3.1", "name": "libgcc_s.so.1", "platform": "linux", "modes": ["dynamic", "dlopen"], "artifact_scope": "external", "system_package": "libgcc-s1", "required_obligations": []}
+  "required_pdfium_attestation": [
+    "linux"
   ],
-  "native_required_obligations": {"allowed": ["notice"], "review": ["notice", "source", "relinking"]},
-  "require_complete_native_license_closure": true
+  "ffmpeg_components": [
+    "avcodec",
+    "avformat",
+    "avutil",
+    "swscale"
+  ],
+  "forbidden_ffmpeg_flags": [
+    "--enable-gpl",
+    "--enable-version3",
+    "--enable-nonfree"
+  ],
+  "ffmpeg_license_names": {
+    "LGPL version 2.1 or later": "LGPL-2.1-or-later"
+  },
+  "native_license_exceptions": [
+    {
+      "license": "GPL-3.0-or-later WITH GCC-exception-3.1",
+      "name": "libgcc_s.so.1",
+      "platform": "linux",
+      "modes": [
+        "dynamic",
+        "dlopen"
+      ],
+      "artifact_scope": "external",
+      "system_package": "libgcc-s1",
+      "required_obligations": []
+    }
+  ],
+  "native_required_obligations": {
+    "allowed": [
+      "notice"
+    ],
+    "review": [
+      "notice",
+      "source",
+      "relinking"
+    ]
+  },
+  "require_complete_native_license_closure": true,
+  "required_notice_paths": {
+    "linux": "Iris.AppDir/usr/share/doc/iris/THIRD-PARTY-NOTICES.txt",
+    "macos": "Iris.app/Contents/Resources/THIRD-PARTY-NOTICES.txt",
+    "windows": "Iris/THIRD-PARTY-NOTICES.txt"
+  },
+  "cargo_public_dedication_licenses": [
+    "CC0-1.0",
+    "WTFPL"
+  ]
 }

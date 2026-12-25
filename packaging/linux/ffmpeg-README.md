@@ -4,23 +4,9 @@ This directory accompanies the dynamically linked FFmpeg libraries in
 `usr/lib/iris` (or `/usr/lib/iris` after Debian installation). FFmpeg is a
 separate work under LGPL 2.1 or later; see `COPYING.LGPLv2.1`. This is not a
 license declaration for Iris. PDFium has its own adjacent notices/provenance.
-`openjpeg2-pure-rs-license.txt` is the verbatim BSD-2-Clause notice for the
-pure-Rust JPEG 2000 decoder compiled into Iris; its bytes are pinned by
-`manifest.json`. `noto-sans-cjk-jp-OFL.txt` is the verbatim SIL OFL 1.1 notice
-for the Noto Sans CJK JP subset compiled into Iris.
-`material-symbols-apache-2.0.txt` is the exact `LICENSE` bytes from
-`material-foundation/material-symbols-and-variable-fonts` for the 48-glyph
-Material Symbols Outlined subset compiled into Iris, pinned at SHA-256
-`58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd`.
-Both notices are pinned by `manifest.json`.
-`block-mit.txt` is the canonical MIT License text from SPDX for the Iris-owned
-Apple Blocks ABI glue in `crates/block-compat`, which uses released block2
-0.6.2 only for runtime FFI symbols. The original `block` author Steven Sheldon
-and the released `block2` author Mads Marquart are credited; neither crate
-ships a LICENSE file, no year is asserted, and this is not a verbatim upstream
-LICENSE.
-It is pinned at SHA-256 `c03279ae97d85e23e2431cd9d949f7f95a8655bd0ba8d70a20685b79ef0c1afb`
-and hash-bound by `manifest.json`.
+Iris's target-specific Rust dependency and bundled-font notices are in
+`../THIRD-PARTY-NOTICES.txt`; this directory contains FFmpeg and PDFium runtime
+evidence only.
 
 `manifest.json` records the exact upstream source URL and SHA-256, required
 signing-key fingerprint, successful detached-signature status, actual library

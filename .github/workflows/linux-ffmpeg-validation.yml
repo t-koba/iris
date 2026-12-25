@@ -63,6 +63,8 @@ jobs:
           sudo rm -f /etc/apt/sources.list.d/microsoft*
           sudo apt-get update
           sudo apt-get install -y build-essential clang nasm pkg-config patchelf zsh dpkg-dev curl gnupg zlib1g-dev libbz2-dev liblzma-dev
+      - name: Install pinned cargo-about
+        run: cargo install --locked --features cli --version 0.9.3 cargo-about
       - name: Check lightweight runtime contracts
         run: python3 scripts/test-linux-ffmpeg.py
       - name: Fetch locked Rust inputs
@@ -77,7 +79,7 @@ jobs:
       - name: Audit full staged Linux native closure (report only)
         # Evidence is generated from the pristine stage before smoke binaries are
         # copied in; this input check is fail-closed, not a release approval.
-        run: python3 scripts/release-audit.py linux --output audit/linux-native-closure.json --native-evidence audit/native-evidence/linux.json --require-native-evidence
+        run: python3 scripts/release-audit.py linux --output audit/linux-native-closure.json --native-evidence audit/native-evidence/linux.json --require-native-evidence --cargo-notices-manifest audit/linux-cargo-notices.json --require-cargo-notices
       - name: Validate Linux audit against release policy (expected PDFium denial)
         # Report only: the release-only PDFium attestation is absent here, so the
         # driver records that exact denial as expected instead of passing.
