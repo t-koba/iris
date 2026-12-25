@@ -3224,6 +3224,7 @@ dependencies = [
  "embed-resource",
  "flate2",
  "fluent-bundle",
+ "futures-util",
  "getrandom 0.4.4",
  "iced",
  "image",
