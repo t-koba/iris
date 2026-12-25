@@ -766,13 +766,18 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
       - name: Download staged release assets
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: release-*
           merge-multiple: true
           path: dist/release
-      - name: Write release notes
+      - name: Write unsigned-release warning
         shell: bash
         run: |
           {
@@ -791,12 +796,23 @@ jobs:
           EOF
             guides="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs"
             printf '\nRead the [English installation guide](%s/release.md) and [Japanese installation guide](%s/release-ja.md) for details.\n' "$guides" "$guides"
-          } > "$RUNNER_TEMP/iris-release-notes.md"
+          } > "$RUNNER_TEMP/iris-unsigned-warning.md"
+      - name: Assemble complete release description
+        shell: bash
+        run: |
+          git show "${GITHUB_SHA}^:RELEASE_NOTES.md" > "$RUNNER_TEMP/iris-product-release-notes.md"
+          test -s "$RUNNER_TEMP/iris-product-release-notes.md"
+          test -s "$RUNNER_TEMP/iris-unsigned-warning.md"
+          {
+            cat "$RUNNER_TEMP/iris-product-release-notes.md"
+            printf '\n\n'
+            cat "$RUNNER_TEMP/iris-unsigned-warning.md"
+          } > "$RUNNER_TEMP/iris-release-description.md"
+          test -s "$RUNNER_TEMP/iris-release-description.md"
       - name: Publish complete release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
         with:
           name: Iris ${{ github.ref_name }} (unsigned)
           fail_on_unmatched_files: true
           files: dist/release/*
-          generate_release_notes: true
-          body_path: ${{ runner.temp }}/iris-release-notes.md
+          body_path: ${{ runner.temp }}/iris-release-description.md

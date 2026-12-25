@@ -956,6 +956,9 @@ jobs:
       - name: Workflow contract regressions
         run: python3 scripts/test-workflow-triggers.py
 
+      - name: Release description regression
+        run: python3 scripts/test-release-notes.py
+
   # The dispatcher cannot set inputs; keep only these production validators on mizu
   # by default, leaving PDFium candidates, prototypes, and experiments opted in.
   linux-ffmpeg-validation:
