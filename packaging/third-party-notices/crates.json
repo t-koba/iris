@@ -540,22 +540,6 @@
       "source_note": ""
     },
     {
-      "package": "malloc_buf",
-      "version": "0.0.6",
-      "targets": [
-        "aarch64-apple-darwin"
-      ],
-      "repository": "https://github.com/SSheldon/malloc_buf",
-      "package_commit": null,
-      "registry_checksum": "62bb907fe88d54d8d9ce32a3cceab4218ed2f6b7d35617cafe9adf84e43919cb",
-      "source_commit": "d9a3e539642bd90e07df458d226b19cdfa606863",
-      "file": "LICENSE",
-      "sha256": "aced7b57e474a63edb5a724954222bf7659c01ceef0e648a03af799582991db7",
-      "license_id": "MIT",
-      "declared_expression": "MIT",
-      "source_note": "Upstream commit d9a3e539 adds only LICENSE and states crates.io already indicated the crate was intended to use MIT."
-    },
-    {
       "package": "pageant",
       "version": "0.2.5",
       "targets": [
@@ -780,6 +764,19 @@
       "license_id": "MIT",
       "declared_expression": "Zlib OR Apache-2.0 OR MIT",
       "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
+    },
+    {
+      "package": "malloc_buf",
+      "version": "0.0.6",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/SSheldon/malloc_buf",
+      "package_commit": "a7811e5f4c6f9685dd57ad9bfe34e9bf6b0ba4f9",
+      "registry_checksum": "62bb907fe88d54d8d9ce32a3cceab4218ed2f6b7d35617cafe9adf84e43919cb",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "reason": "The exact 0.0.6 tag contains no license file or copyright notice. The MIT LICENSE was added only in 2020 to the later 1.0.0 tag; the Cargo license declaration and author metadata do not establish copyright attribution for 0.0.6."
     },
     {
       "package": "objc-sys",

@@ -151,6 +151,22 @@ class ThirdPartyNoticesTests(unittest.TestCase):
             for row in config["clarifications"]
         ))
 
+    def test_malloc_buf_0_0_6_stays_unresolved_without_its_own_notice(self):
+        config_path = SCRIPT.parent.parent / "packaging/third-party-notices/crates.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        matches = [
+            row for row in config["unresolved"]
+            if row["package"] == "malloc_buf" and row["version"] == "0.0.6"
+            and "aarch64-apple-darwin" in row["targets"]
+        ]
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]["package_commit"], "a7811e5f4c6f9685dd57ad9bfe34e9bf6b0ba4f9")
+        self.assertIn("later 1.0.0 tag", matches[0]["reason"])
+        self.assertFalse(any(
+            row["package"] == "malloc_buf" and row["version"] == "0.0.6"
+            for row in config["clarifications"]
+        ))
+
     def test_package_license_source_must_be_inside_an_attributed_crate(self):
         external = self.root / "outside-license.txt"
         external.write_text("not an alpha license", encoding="utf-8")
