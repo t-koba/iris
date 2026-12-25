@@ -27,6 +27,9 @@ MAX_DIAGNOSTIC_WINDOWS = 8
 MAX_X11_OUTPUT_BYTES = 32 << 10
 IRIS_TITLE = r"^Iris($| — )"
 ENTRYPOINTS = {"appdir": f"{APPDIR}/AppRun", "deb": "/usr/bin/Iris"}
+JXL_PANIC_CORPUS = (Path(__file__).resolve().parents[1]
+                    / "crates/thumb-preview/fuzz/corpus/image_sniff/jxl_renderer_panic")
+JXL_PANIC_BYTES = bytes.fromhex("ff0aff0a02000701d50048")
 cancelled = None
 
 
@@ -43,6 +46,15 @@ class StartupTimeout(SmokeError):
 def require(condition, detail):
     if not condition:
         raise SmokeError(detail)
+
+
+def pinned_jxl_panic_sample():
+    try:
+        data = JXL_PANIC_CORPUS.read_bytes()
+    except OSError:
+        raise SmokeError("pinned JPEG XL fuzz input is missing") from None
+    require(data == JXL_PANIC_BYTES, "pinned JPEG XL fuzz input changed")
+    return data
 
 
 def fingerprint(path):
@@ -301,6 +313,7 @@ def sustain_window(executable, work, env, timeout, visible, stderr):
     sample = work / "sample"
     sample.mkdir()
     (sample / "example.txt").write_text("Iris release startup fixture\n", encoding="utf-8")
+    (sample / "malformed.jxl").write_bytes(pinned_jxl_panic_sample())
     start = time.monotonic()
     try:
         child = subprocess.Popen([executable, sample], cwd=sample, env=env, start_new_session=True,

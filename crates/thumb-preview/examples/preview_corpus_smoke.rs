@@ -17,6 +17,12 @@ use tokio_util::sync::CancellationToken;
 
 const MAX_DIMENSION: u32 = 256;
 const HASH_BUFFER_BYTES: usize = 64 * 1024;
+// The parity harness stages this example into an older source worktree. Keep
+// the operator-pinned 11-byte input self-contained instead of include_bytes!
+// from a corpus file that did not exist in that baseline.
+const MALFORMED_JXL: [u8; 11] = [
+    0xff, 0x0a, 0xff, 0x0a, 0x02, 0x00, 0x07, 0x01, 0xd5, 0x00, 0x48,
+];
 
 #[derive(Clone, Copy)]
 struct LatencyConfig {
@@ -36,10 +42,7 @@ fn latency_config() -> Result<LatencyConfig, Box<dyn Error>> {
 fn decoder_panic_smoke() -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
     let malformed_path = directory.path().join("malformed.jxl");
-    fs::write(
-        &malformed_path,
-        include_bytes!("../fuzz/corpus/image_sniff/jxl_renderer_panic"),
-    )?;
+    fs::write(&malformed_path, MALFORMED_JXL)?;
     let valid_path = directory.path().join("valid.png");
     image::DynamicImage::new_rgb8(4, 3).save(&valid_path)?;
     let hint = ThumbnailHint {

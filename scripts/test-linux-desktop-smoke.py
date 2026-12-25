@@ -103,6 +103,9 @@ class StartupTest(unittest.TestCase):
             else:
                 self.assertTrue(binary.is_relative_to(self.scratch))
                 self.assertEqual(binary.name, "AppRun")
+            sample = Path(args[1])
+            self.assertEqual(sample, Path(kwargs["cwd"]))
+            self.assertEqual((sample / "malformed.jxl").read_bytes(), smoke.JXL_PANIC_BYTES)
             env = kwargs["env"]
             self.profiles.append(Path(env["HOME"]))
             child = real_popen(args, **kwargs)
@@ -365,6 +368,16 @@ class WorkflowContractTest(unittest.TestCase):
         retained = after.split("- name: Retain linux audit evidence\n", 1)[1]
         self.assertIn("name: audit-linux", retained)
         self.assertIn("audit/linux-desktop-startup.json", retained)
+
+    def test_ci_release_runs_the_pinned_jxl_in_a_release_desktop_window(self):
+        ci = (SCRIPTS.parent / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        job = ci.split("  linux-release:\n", 1)[1].split("\n  windows-", 1)[0]
+        deps = job.split("- name: Install system dependencies (Ubuntu)\n", 1)[1].split("- name:", 1)[0]
+        for package in ("xvfb", "xauth", "xdotool", "x11-utils"):
+            self.assertIn(package, deps)
+        self.assertIn("tar -C dist/linux -czf dist/linux/Iris-linux-appdir.tar.gz Iris.AppDir", job)
+        self.assertIn("--desktop dist/linux/Iris-linux-appdir.tar.gz audit/linux-desktop-startup.json", job)
+        self.assertIn("target/release/examples/pdf_thumbnail_smoke", job)
 
     def test_shared_installer_measures_copy_then_installs_it_once(self):
         install = (SCRIPTS / "smoke-linux-deb.sh").read_text()
