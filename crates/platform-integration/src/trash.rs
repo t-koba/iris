@@ -253,7 +253,7 @@ fn trash_file_with_receipt_impl(path: &Path) -> Result<TrashReceipt, PlatformErr
         })?;
     Ok(TrashReceipt {
         original_path: path.to_path_buf(),
-        trashed_path,
+        trashed_path: Some(trashed_path),
         trash_id: None,
         normalized_path: None,
         deletion_instance: None,
