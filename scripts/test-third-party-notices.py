@@ -268,6 +268,7 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         self.assertTrue(parsed["ignore-build-dependencies"])
         self.assertTrue(parsed["ignore-dev-dependencies"])
         self.assertFalse(parsed["ignore-transitive-dependencies"])
+        self.assertEqual(parsed["private"], {"ignore": True})
         expected = policy["allowed_licenses"] + [
             license_id for license_id in policy["review_licenses"]
             if not license_id.endswith("+")

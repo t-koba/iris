@@ -238,7 +238,7 @@ def cargo_about_config(target: str, metadata: dict) -> str:
     lines = [
         f"accepted = {accepted}", f"targets = {target_value}",
         "ignore-build-dependencies = true", "ignore-dev-dependencies = true",
-        "ignore-transitive-dependencies = false",
+        "ignore-transitive-dependencies = false", "private = { ignore = true }",
     ]
     clarifications = target_clarifications(target, metadata)
     unresolved = target_unresolved(target, metadata)
