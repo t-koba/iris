@@ -38,7 +38,10 @@ def sha256(data: bytes) -> str:
 def accepted_licenses() -> list[str]:
     policy = json.loads(POLICY.read_text(encoding="utf-8"))
     values = [license_id for key in ("allowed_licenses", "review_licenses")
-              for license_id in policy[key]]
+              for license_id in policy[key]
+              # cargo-about's SPDX parser rejects the legacy trailing-plus syntax;
+              # equivalent canonical -or-later identifiers remain in policy.
+              if not re.fullmatch(r"(?:GPL|AGPL|LGPL)-[0-9]+(?:\.[0-9]+)?\+", license_id)]
     values.extend(f"{license_id} WITH {exception}"
                   for license_id, exception in policy["allowed_with"])
     return list(dict.fromkeys(values))

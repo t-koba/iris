@@ -299,10 +299,15 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         self.assertTrue(parsed["ignore-build-dependencies"])
         self.assertTrue(parsed["ignore-dev-dependencies"])
         self.assertFalse(parsed["ignore-transitive-dependencies"])
-        expected = policy["allowed_licenses"] + policy["review_licenses"] + [
-            f"{license_id} WITH {exception}" for license_id, exception in policy["allowed_with"]
-        ]
-        self.assertEqual(parsed["accepted"], list(dict.fromkeys(expected)))
+        expected = policy["allowed_licenses"] + [
+            license_id for license_id in policy["review_licenses"]
+            if not license_id.endswith("+")
+        ] + [f"{license_id} WITH {exception}"
+             for license_id, exception in policy["allowed_with"]]
+        expected = list(dict.fromkeys(expected))
+        self.assertEqual(parsed["accepted"], expected)
+        self.assertNotIn("LGPL-2.0+", parsed["accepted"])
+        self.assertIn("LGPL-2.0-or-later", parsed["accepted"])
         import inspect
         self.assertNotIn('"--offline"', inspect.getsource(notices.cargo_about_data))
 
