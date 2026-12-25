@@ -68,7 +68,7 @@ if [[ "$build_variant" = product ]]; then
     # here would also count the ELF bytes patchelf adds while setting RUNPATH,
     # which are packaging metadata rather than product code. Report the numbers
     # so a budget failure is diagnosable instead of a silent `set -e` exit.
-    max_bytes=${IRIS_MAX_LINUX_RELEASE_BYTES:-35651584}
+    max_bytes=${IRIS_MAX_LINUX_RELEASE_BYTES:-41943040}
     product_binary="$target_dir/release/$binary_name"
     actual=$(stat -c %s "$product_binary")
     echo "Iris packaged binary: $actual bytes (limit: $max_bytes)"

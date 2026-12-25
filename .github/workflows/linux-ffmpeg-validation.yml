@@ -23,7 +23,8 @@ jobs:
       PKG_CONFIG_PATH: ${{ github.workspace }}/build/linux-ffmpeg/lib/pkgconfig
       IRIS_BUILD_VARIANT: product
       IRIS_VERIFY_PDFIUM_PROVENANCE: "0"
-      IRIS_MAX_LINUX_RELEASE_BYTES: "35651584"
+      # The unwind-enabled release binary must remain within the 40 MiB budget.
+      IRIS_MAX_LINUX_RELEASE_BYTES: "41943040"
       # Shared pinned corpus and repeated diagnostic budget; only JSON is retained.
       IRIS_PREVIEW_CORPUS_MAX_BYTES: ${{ vars.IRIS_PREVIEW_CORPUS_MAX_BYTES || 40000000 }}
       IRIS_PREVIEW_CORPUS_TIMEOUT_SECONDS: ${{ vars.IRIS_PREVIEW_CORPUS_TIMEOUT_SECONDS || 60 }}

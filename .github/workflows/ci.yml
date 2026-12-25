@@ -44,7 +44,8 @@ env:
   INSTA_UPDATE: no
   IRIS_MACOS_DEPLOYMENT_TARGET: "14.0"
   MACOSX_DEPLOYMENT_TARGET: "14.0"
-  IRIS_MAX_LINUX_RELEASE_BYTES: "35651584"
+  # Unwinding keeps decoder panics contained; the optimized Linux binary is capped at 40 MiB.
+  IRIS_MAX_LINUX_RELEASE_BYTES: "41943040"
 
 jobs:
   test:

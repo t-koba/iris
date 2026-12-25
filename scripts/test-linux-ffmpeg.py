@@ -635,6 +635,7 @@ exit "${PDFIUM_TEST_GH_EXIT:-0}"
 
     def test_build_staging_and_workflow_contract(self):
         workflow = (ROOT / ".github/workflows/linux-ffmpeg-validation.yml").read_text()
+        ci_workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         # This reusable workflow has one call trigger and one bounded JSON upload.
         triggers = workflow.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
         self.assertEqual(triggers.strip(), "workflow_call:")
@@ -644,7 +645,10 @@ exit "${PDFIUM_TEST_GH_EXIT:-0}"
         self.assertNotIn("GH_TOKEN", workflow)
         self.assertIn("ref: ${{ github.sha }}", workflow)
         self.assertIn("toolchain: 1.99.0", workflow)
-        self.assertIn('IRIS_MAX_LINUX_RELEASE_BYTES: "35651584"', workflow)
+        self.assertIn('IRIS_MAX_LINUX_RELEASE_BYTES: "41943040"', ci_workflow)
+        self.assertIn('IRIS_MAX_LINUX_RELEASE_BYTES: "41943040"', workflow)
+        packager = (ROOT / "scripts/package-linux-appdir.sh").read_text()
+        self.assertIn("max_bytes=${IRIS_MAX_LINUX_RELEASE_BYTES:-41943040}", packager)
         self.assertIn("vars.IRIS_FFMPEG_MAX_REPORT_BYTES || 266240", workflow)
         for setting, default in (("MAX_REPORT_BYTES", 2097152),
                                  ("MAX_COMMAND_BYTES", 32768),
