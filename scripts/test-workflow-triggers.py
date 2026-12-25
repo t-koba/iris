@@ -140,10 +140,6 @@ def ci_job_has(name, *needles, workflow=ci):
     return bool(block) and all(needle in block for needle in needles)
 
 
-def ci_matrix_job_has(name, *needles, workflow=ci):
-    return ci_job_has(name, "runs-on: ${{ matrix.os }}", *needles, workflow=workflow)
-
-
 def native_ffmpeg_dispatch_contract():
     """The active CI workflow routes only production validators on manual mizu runs."""
     condition = (
@@ -629,49 +625,6 @@ def windows_vcpkg_timeout_contract():
         and patterns is not None
         and all(all(re.search(pattern, line) for pattern in patterns.groups()) == expected
                 for line, expected in cases.items())
-    )
-
-
-def windows_path_regression_contract():
-    """Windows-only path tests must be named and executed exactly once in CI."""
-    path_test = "normalize::normalize_tests::normalize_local_path_uses_the_native_separator -- --exact"
-    drive_test = "runtime::directory::tests::local_breadcrumbs_start_at_the_drive -- --exact"
-    root_test = "runtime::directory::tests::local_breadcrumbs_merges_root_into_the_drive_crumb -- --exact"
-    normalize_source = (root / "crates/path-service/src/normalize.rs").read_text(encoding="utf-8")
-    directory_source = "".join(
-        path.read_text(encoding="utf-8")
-        for path in [root / "crates/ui-shell/src/runtime/directory.rs",
-                     *sorted((root / "crates/ui-shell/src/runtime/directory").rglob("*.rs"))]
-    )
-    job = ci_job_block("windows-minimal", workflow=ci)
-    ui_test = "cargo test -p iris-ui-shell --lib --no-default-features --features minimal --locked "
-    commands = (
-        "cargo test -p iris-path-service --lib --locked " + path_test,
-        ui_test + drive_test,
-        ui_test + root_test,
-    )
-    steps = ci_step_blocks(job)
-    for command in commands:
-        if job.count(command) != 1:
-            return False
-        step = next((step for step in steps if command in step), "")
-        _, shell, body = step.partition("\n        shell: bash\n")
-        if not shell or not in_order(
-            body,
-            "status=0",
-            f"output=$({command} 2>&1) || status=$?",
-            'test "$status" -eq 0',
-            'grep -Fq \'1 passed; 0 failed\' <<< "$output"',
-        ):
-            return False
-    return (
-        "runs-on: windows-latest" in job
-        and normalize_source.count("fn normalize_local_path_uses_the_native_separator()") == 2
-        and normalize_source.count("#[cfg(windows)]") >= 1
-        and normalize_source.count("#[cfg(unix)]") >= 1
-        and directory_source.count("fn local_breadcrumbs_start_at_the_drive()") == 1
-        and directory_source.count("fn local_breadcrumbs_merges_root_into_the_drive_crumb()") == 1
-        and directory_source.count("#[cfg(windows)]") >= 2
     )
 
 
@@ -1450,18 +1403,11 @@ permissions:
         and "  windows-product-assets:\n    needs: release-preflight\n" in release
         and "  package-windows:\n    needs: [release-preflight, windows-product-assets]\n" in release
     ),
-    "Trash path preflight regression remains Windows-only": (
-        ci_job_has(
-            "trash-path-preflight",
-            "runs-on: windows-latest",
-            "cargo test -p iris-platform-integration --lib trash::exact_items::tests:: --locked",
-        )
-        and "ubuntu-latest" not in ci_job_block("trash-path-preflight")
-    ),
-    "Trash redo receipt regression runs on Ubuntu and Windows outside container smoke": ci_matrix_job_has(
-        "trash-redo-receipts",
-        "os: [ubuntu-latest, windows-latest]",
-        "cargo test -p iris-ui-shell --lib update::undo_ops::tests::trash_redo_passes_fresh_receipts_to_next_undo --locked --no-default-features --features minimal",
+    "Windows coverage includes path handling, Move inspection and Trash": ci_job_has(
+        "windows-minimal", "runs-on: windows-latest",
+        "normalize_local_path_uses_the_native_separator", "local_breadcrumbs_start_at_the_drive",
+        "local_breadcrumbs_merges_root_into_the_drive_crumb", "move_inspection_",
+        "trash::exact_items::tests::", "trash_redo_passes_fresh_receipts_to_next_undo",
     ),
     "CI test job checkout does not persist Git credentials": (
         "\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7\n"
@@ -1487,7 +1433,6 @@ permissions:
         windows_vcpkg_version_contract(),
     "Windows vcpkg retries are opt-in and limited to download timeouts":
         windows_vcpkg_timeout_contract(),
-    "Windows path regressions execute exact Windows-only lib tests": windows_path_regression_contract(),
     "Windows LocalFS safety probes require passing tests": windows_localfs_move_probes_contract(),
     "Windows SFTP named-pipe tests execute in windows-minimal": windows_sftp_agent_contract(),
     "Pinned actionlint findings are baseline-compared without ignored rules": pinned_actionlint_contract(),

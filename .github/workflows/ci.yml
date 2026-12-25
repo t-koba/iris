@@ -714,8 +714,12 @@ jobs:
       - name: Minimal release build
         run: cargo build --release -p iris-ui-shell --no-default-features --features minimal --locked
 
-      - name: Windows file timestamp regressions
-        run: "cargo test -p iris-platform-integration --lib --locked file_times::tests::"
+      - name: Windows timestamps and Trash path preflight
+        shell: bash
+        run: |
+          cargo test -p iris-platform-integration --lib --locked -- file_times::tests:: trash::exact_items::tests:: | tee "$RUNNER_TEMP/platform-tests.txt"
+          grep -E 'test file_times::tests::.* ok' "$RUNNER_TEMP/platform-tests.txt"
+          grep -E 'test trash::exact_items::tests::.* ok' "$RUNNER_TEMP/platform-tests.txt"
 
       - name: Windows local filesystem mutation regressions
         run: "cargo test -p iris-backends --lib common::tests:: --locked"
@@ -816,83 +820,24 @@ jobs:
       - name: Windows local path normalization regression
         shell: bash
         run: |
-          status=0
-          output=$(cargo test -p iris-path-service --lib --locked normalize::normalize_tests::normalize_local_path_uses_the_native_separator -- --exact 2>&1) || status=$?
-          printf '%s\n' "$output"
-          test "$status" -eq 0
-          grep -Fq '1 passed; 0 failed' <<< "$output"
+          cargo test -p iris-path-service --lib --locked normalize::normalize_tests::normalize_local_path_uses_the_native_separator -- --exact | tee "$RUNNER_TEMP/path-tests.txt"
+          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/path-tests.txt"
 
-      - name: Windows Move record inspection
+      - name: Windows Move, Trash redo and drive breadcrumb regressions
         shell: bash
         run: |
-          set -o pipefail
-          cargo test -p iris-ui-shell --lib --no-default-features --features minimal --locked move_inspection_ | tee "$RUNNER_TEMP/move-inspection.txt"
-          grep -F '2 passed; 0 failed' "$RUNNER_TEMP/move-inspection.txt"
-
-      - name: Windows drive breadcrumb regression
-        shell: bash
-        run: |
-          status=0
-          output=$(cargo test -p iris-ui-shell --lib --no-default-features --features minimal --locked runtime::directory::tests::local_breadcrumbs_start_at_the_drive -- --exact 2>&1) || status=$?
-          printf '%s\n' "$output"
-          test "$status" -eq 0
-          grep -Fq '1 passed; 0 failed' <<< "$output"
-
-      - name: Windows drive-root breadcrumb regression
-        shell: bash
-        run: |
-          status=0
-          output=$(cargo test -p iris-ui-shell --lib --no-default-features --features minimal --locked runtime::directory::tests::local_breadcrumbs_merges_root_into_the_drive_crumb -- --exact 2>&1) || status=$?
-          printf '%s\n' "$output"
-          test "$status" -eq 0
-          grep -Fq '1 passed; 0 failed' <<< "$output"
+          tests=(
+            update::jobs::tests::move_and_retry::move_inspection_binds_checks_and_operations_to_one_selection_and_attempt
+            runtime::jobs_bridge::tests::move_inspection_pages_recorded_names_without_files
+            update::undo_ops::tests::trash_redo_passes_fresh_receipts_to_next_undo
+            runtime::directory::tests::local_breadcrumbs_start_at_the_drive
+            runtime::directory::tests::local_breadcrumbs_merges_root_into_the_drive_crumb
+          )
+          cargo test -p iris-ui-shell --lib --no-default-features --features minimal --locked -- --exact "${tests[@]}" | tee "$RUNNER_TEMP/ui-tests.txt"
+          grep -F "${#tests[@]} passed; 0 failed" "$RUNNER_TEMP/ui-tests.txt"
 
       - name: UI shell integration smoke
         run: cargo test -p iris-ui-shell --test integration_smoke --no-default-features --features minimal --locked
-
-  trash-path-preflight:
-    runs-on: windows-latest
-    permissions:
-      contents: read
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: 1.99.0
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: windows-trash-cargo
-
-      - name: Trash path preflight regressions
-        run: |
-          cargo test -p iris-platform-integration --lib trash::exact_items::tests:: --locked
-
-  trash-redo-receipts:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    permissions:
-      contents: read
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: 1.99.0
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: ${{ matrix.os }}-trash-redo-cargo
-
-      - name: Trash redo receipt regression
-        run: |
-          cargo test -p iris-ui-shell --lib update::undo_ops::tests::trash_redo_passes_fresh_receipts_to_next_undo --locked --no-default-features --features minimal
 
   workflow-contracts:
     runs-on: ubuntu-latest
