@@ -55,7 +55,7 @@ Environment:
   IRIS_PERF_SMALL_BYTES      Small-file size in bytes (default: 16384).
   IRIS_PERF_SFTP_IMAGE       SFTP container image (default: atmoz/sftp:alpine).
   IRIS_PERF_SFTP_PORT        Host SFTP port (default: 2222).
-  IRIS_PERF_SFTP_SECURITY_SMOKE=1 force group14-sha256 and 128 KiB rekeys.
+  IRIS_PERF_SFTP_SECURITY_SMOKE=1 test group14 rekeys and DH groups 16/18.
   IRIS_PERF_READY_TIMEOUT_SECONDS Readiness deadline (default: 60).
   IRIS_PERF_SSH_KEYSCAN_TIMEOUT_SECONDS Per-scan timeout (default: 5).
   IRIS_PERF_SAMBA_IMAGE      Local Samba sha256 image ID (never a registry tag).
@@ -146,17 +146,20 @@ start_sftp() {
   wait_for_port 127.0.0.1 "$sftp_port" "SFTP container"
 }
 
-prepare_known_hosts() {
+prepare_sftp_security_smoke() {
+  local kex="$1"
   local home_dir="$work_root/home"
   local known_hosts="$home_dir/.ssh/known_hosts"
-  local scan_output="$work_root/ssh-keyscan.out"
-  local scan_error="$work_root/ssh-keyscan.err"
+  case "$kex" in
+    diffie-hellman-group14-sha256|diffie-hellman-group16-sha512|diffie-hellman-group18-sha512) ;;
+    *) echo "unsupported SFTP KEX smoke algorithm" >&2; return 2 ;;
+  esac
   mkdir -p "$home_dir/.ssh"
   chmod 700 "$home_dir/.ssh"
-  if [[ "$sftp_security_smoke" == "1" ]]; then
-    # The published port can be open before the image finishes generating keys.
-    # Wait for a parseable host key before validating the forced sshd config.
-    if ! docker exec -i "$sftp_container" /bin/sh -s -- "$ready_timeout" <<'SH'
+
+  # The published port can be open before the image finishes generating keys.
+  # Wait for a parseable host key before validating the forced sshd config.
+  if ! docker exec -i "$sftp_container" /bin/sh -s -- "$ready_timeout" <<'SH'
 set -eu
 timeout="$1"
 attempt=0
@@ -171,66 +174,83 @@ done
 echo "SFTP test server host key did not become ready" >&2
 exit 1
 SH
-    then
-      echo "SFTP test server did not finish generating its host key" >&2
-      return 1
-    fi
-    # Configure the ephemeral server before any SSH connection. Prepending these
-    # directives makes them win over the image's default sshd_config and includes.
-    if ! docker exec -i "$sftp_container" /bin/sh -s <<'SH'
+  then
+    echo "SFTP test server did not finish generating its host key" >&2
+    return 1
+  fi
+  # Keep one pristine image config so each forced algorithm replaces, rather
+  # than stacks on, the previous KEX directive.
+  if ! docker exec -i "$sftp_container" /bin/sh -s -- "$kex" <<'SH'
 set -eu
+kex="$1"
 config=/etc/ssh/sshd_config
+base="${config}.iris-base"
 temporary="${config}.iris-security-smoke"
+if [ ! -f "$base" ]; then
+  cp "$config" "$base"
+fi
 {
-  printf '%s\n' 'KexAlgorithms diffie-hellman-group14-sha256' 'RekeyLimit 128K'
-  cat "$config"
+  printf 'KexAlgorithms %s\n' "$kex"
+  printf '%s\n' 'RekeyLimit 128K'
+  cat "$base"
 } > "$temporary"
 chmod 644 "$temporary"
 mv "$temporary" "$config"
 /usr/sbin/sshd -t -f "$config"
 SH
-    then
-      echo "Could not configure the SFTP test server's group14/rekey settings" >&2
-      return 1
-    fi
-    docker restart "$sftp_container" >/dev/null || {
-      echo "Could not restart the SFTP test server with the security smoke settings" >&2
-      return 1
-    }
-    wait_for_port 127.0.0.1 "$sftp_port" "SFTP security smoke container"
-
-    # Pin the configured host key directly because ssh-keyscan may not negotiate the forced KEX.
-    # Derive its public half: some atmoz images ship the private key without a .pub sidecar.
-    local effective_config host_key key_type key_data effective_kex effective_rekey
-    effective_config="$(docker exec "$sftp_container" /usr/sbin/sshd -T -f /etc/ssh/sshd_config)" || {
-      echo "Could not inspect the SFTP test server's effective sshd configuration" >&2
-      return 1
-    }
-    effective_kex="$(grep -i '^kexalgorithms ' <<<"$effective_config" | tr '[:upper:]' '[:lower:]' || true)"
-    if [[ "$effective_kex" != 'kexalgorithms diffie-hellman-group14-sha256' ]]; then
-      echo "SFTP test server effective KEX was '${effective_kex:-<missing>}', expected group14-only" >&2
-      return 1
-    fi
-    effective_rekey="$(grep -i '^rekeylimit ' <<<"$effective_config" | tr '[:upper:]' '[:lower:]' || true)"
-    if [[ "$effective_rekey" != 'rekeylimit 131072 0' ]]; then
-      echo "SFTP test server effective rekey limit was '${effective_rekey:-<missing>}', expected 128 KiB" >&2
-      return 1
-    fi
-    printf 'SFTP security smoke: %s; %s\n' "$effective_kex" "$effective_rekey" >&2
-    host_key="$(docker exec "$sftp_container" ssh-keygen -y -f /etc/ssh/ssh_host_ed25519_key)" || {
-      echo "Could not derive the SFTP test server's public host key" >&2
-      return 1
-    }
-    read -r key_type key_data _ <<<"$host_key"
-    if [[ -z "$key_type" || -z "$key_data" ]]; then
-      echo "SFTP test server returned an invalid public host key" >&2
-      return 1
-    fi
-    printf '[127.0.0.1]:%s %s %s\n' "$sftp_port" "$key_type" "$key_data" > "$known_hosts"
-    chmod 600 "$known_hosts"
-    export HOME="$home_dir"
-    return 0
+  then
+    echo "Could not configure the SFTP test server's forced KEX" >&2
+    return 1
   fi
+  docker restart "$sftp_container" >/dev/null || {
+    echo "Could not restart the SFTP test server with the security smoke settings" >&2
+    return 1
+  }
+  wait_for_port 127.0.0.1 "$sftp_port" "SFTP security smoke container"
+
+  # Pin the configured host key directly because ssh-keyscan may not negotiate
+  # these forced KEX groups. Some atmoz images have no .pub sidecar.
+  local effective_config host_key key_type key_data effective_kex effective_rekey
+  effective_config="$(docker exec "$sftp_container" /usr/sbin/sshd -T -f /etc/ssh/sshd_config)" || {
+    echo "Could not inspect the SFTP test server's effective sshd configuration" >&2
+    return 1
+  }
+  effective_kex="$(grep -i '^kexalgorithms ' <<<"$effective_config" | tr '[:upper:]' '[:lower:]' || true)"
+  if [[ "$effective_kex" != "kexalgorithms $kex" ]]; then
+    echo "SFTP test server effective KEX was '${effective_kex:-<missing>}', expected '$kex'" >&2
+    return 1
+  fi
+  effective_rekey="$(grep -i '^rekeylimit ' <<<"$effective_config" | tr '[:upper:]' '[:lower:]' || true)"
+  if [[ "$effective_rekey" != 'rekeylimit 131072 0' ]]; then
+    echo "SFTP test server effective rekey limit was '${effective_rekey:-<missing>}', expected 128 KiB" >&2
+    return 1
+  fi
+  printf 'SFTP security smoke: %s; %s\n' "$effective_kex" "$effective_rekey" >&2
+  host_key="$(docker exec "$sftp_container" ssh-keygen -y -f /etc/ssh/ssh_host_ed25519_key)" || {
+    echo "Could not derive the SFTP test server's public host key" >&2
+    return 1
+  }
+  read -r key_type key_data _ <<<"$host_key"
+  if [[ -z "$key_type" || -z "$key_data" ]]; then
+    echo "SFTP test server returned an invalid public host key" >&2
+    return 1
+  fi
+  printf '[127.0.0.1]:%s %s %s\n' "$sftp_port" "$key_type" "$key_data" > "$known_hosts"
+  chmod 600 "$known_hosts"
+  export HOME="$home_dir"
+}
+
+prepare_known_hosts() {
+  local home_dir="$work_root/home"
+  local known_hosts="$home_dir/.ssh/known_hosts"
+  local scan_output="$work_root/ssh-keyscan.out"
+  local scan_error="$work_root/ssh-keyscan.err"
+  if [[ "$sftp_security_smoke" == "1" ]]; then
+    prepare_sftp_security_smoke diffie-hellman-group14-sha256
+    return
+  fi
+  mkdir -p "$home_dir/.ssh"
+  chmod 700 "$home_dir/.ssh"
   if python3 - "$ready_timeout" "$ssh_keyscan_timeout" "$sftp_port" "$scan_output" "$scan_error" <<'PY'
 import os
 import subprocess
@@ -306,6 +326,33 @@ run_sftp_benchmarks() {
     cmp "$payload_root/large.bin" "$work_root/sftp-download/large.bin"
     diff -r "$payload_root/small-files" "$work_root/sftp-download/small-files"
   )
+  if [[ "$sftp_security_smoke" == "1" ]]; then
+    run_sftp_kex_fallback_smokes
+  fi
+}
+
+run_sftp_kex_fallback_smokes() {
+  local group kex remote_path download_path
+  local smoke_payload="$payload_root/sftp-kex-smoke.txt"
+  mkdir -p "$work_root/sftp-kex-download"
+  printf 'Iris SFTP KEX fallback smoke\n' > "$smoke_payload"
+
+  for group in 16 18; do
+    kex="diffie-hellman-group${group}-sha512"
+    remote_path="/upload/iris-kex-group${group}.txt"
+    download_path="$work_root/sftp-kex-download/group${group}.txt"
+    prepare_sftp_security_smoke "$kex"
+    (
+      cd "$repo_root"
+      cargo run -p iris-remote-transport --release --example sftp_perf_transfer -- \
+        --host 127.0.0.1 --port "$sftp_port" --user iris --password iris \
+        --direction upload --local-path "$smoke_payload" --remote-path "$remote_path"
+      cargo run -p iris-remote-transport --release --example sftp_perf_transfer -- \
+        --host 127.0.0.1 --port "$sftp_port" --user iris --password iris \
+        --direction download --local-path "$download_path" --remote-path "$remote_path"
+      cmp "$smoke_payload" "$download_path"
+    )
+  done
 }
 
 start_native_samba() {
