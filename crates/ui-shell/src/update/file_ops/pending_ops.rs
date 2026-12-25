@@ -117,14 +117,19 @@ pub(crate) fn start_pending_file_operation_normal(
                 )
             })
             .await;
-            if let Ok(Err(error)) | Err(error) = result.map_err(|error| error.to_string()) {
-                tracing::warn!(
-                    "failed to persist transfer job; it cannot resume after restart: {error}"
-                );
+            match result {
+                Ok(Ok(())) => JobMessage::Persisted(job_id),
+                Ok(Err(error)) => {
+                    tracing::warn!("failed to persist transfer job: {error}");
+                    JobMessage::PersistenceFailed(job_id)
+                }
+                Err(error) => {
+                    tracing::warn!("failed to persist transfer job: {error}");
+                    JobMessage::PersistenceFailed(job_id)
+                }
             }
-            job_id
         },
-        |job_id| Message::Job(JobMessage::Persisted(job_id)),
+        Message::Job,
     )
 }
 

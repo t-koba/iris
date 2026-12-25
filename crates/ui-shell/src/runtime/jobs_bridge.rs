@@ -69,10 +69,38 @@ impl AppRuntime {
         }
     }
 
-    pub fn restore_jobs(&self) -> Vec<iris_transfer::job_manager::RestoredJob> {
-        self.job_manager
+    fn job_store_error(&self) -> Option<String> {
+        self.job_store_failure
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn note_job_store_error(&self, error: String) {
+        let mut failure = self
+            .job_store_failure
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if failure.is_none() {
+            *failure = Some(error);
+        }
+    }
+
+    pub fn restore_jobs(&self) -> Result<Vec<iris_transfer::job_manager::RestoredJob>, String> {
+        if let Some(error) = self.job_store_error() {
+            return Err(error);
+        }
+        match self
+            .job_manager
             .restore_jobs(|task| self.persisted_task_is_reachable(task))
-            .unwrap_or_default()
+        {
+            Ok(jobs) => Ok(jobs),
+            Err(error) => {
+                let error = error.to_string();
+                self.note_job_store_error(error.clone());
+                Err(error)
+            }
+        }
     }
 
     pub fn persist_pending_job(
@@ -83,6 +111,9 @@ impl AppRuntime {
         is_move: bool,
         retained_move: bool,
     ) -> Result<(), String> {
+        if let Some(error) = self.job_store_error() {
+            return Err(error);
+        }
         // Do not persist a lossy source and restore it later as an unmarked Unicode alias.
         for item in items {
             item.source
@@ -132,9 +163,11 @@ impl AppRuntime {
             tasks,
         };
 
-        self.job_store
-            .save_job(&persisted_job)
-            .map_err(|error| error.to_string())?;
+        if let Err(error) = self.job_store.save_job(&persisted_job) {
+            let error = error.to_string();
+            self.note_job_store_error(error.clone());
+            return Err(error);
+        }
         self.job_manager.track_job(
             job_id.clone(),
             JobState::Queued,
@@ -539,6 +572,25 @@ mod tests {
     use super::*;
     use crate::state::{PendingFileOperation, PendingUndoAction};
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn unreadable_job_journal_is_reported_without_replacing_existing_data() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("jobs.sqlite3");
+        let original = b"existing journal bytes that SQLite cannot read";
+        std::fs::write(&database, original).unwrap();
+
+        let runtime = AppRuntime::initialize_in(temp.path());
+        assert!(runtime.restore_jobs().is_err());
+        assert!(runtime
+            .persist_pending_job(&JobId(7), "Copy files", &[], false, false)
+            .is_err());
+        assert_eq!(std::fs::read(database).unwrap(), original);
+
+        let healthy_dir = tempfile::tempdir().unwrap();
+        let healthy = AppRuntime::initialize_in(healthy_dir.path());
+        assert!(healthy.restore_jobs().unwrap().is_empty());
+    }
 
     #[test]
     fn move_inspection_pages_recorded_names_without_files() {

@@ -14,6 +14,34 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::state::{PendingFileItem, PendingFileOperation, PendingUndoAction, ThumbnailCacheKey};
 use crate::undo::{UndoItem, UndoOpKind, UndoableOp};
 
+#[test]
+fn unavailable_job_recovery_is_distinct_from_an_empty_queue_and_browsing_continues() {
+    let mut state = AppState::default();
+    let target = state.pane(0).directory_target();
+
+    let _ = update(
+        &mut state,
+        DirectoryMessage::RestoredJobsLoaded(Err("journal read failed".into())).into(),
+    );
+    assert!(state.jobs.is_empty());
+    assert_eq!(
+        state.notifications[0].title,
+        tr("job-recovery-unavailable-title")
+    );
+
+    let _ = update(
+        &mut state,
+        DirectoryMessage::Polled {
+            target,
+            request: None,
+            entries: Vec::new(),
+        }
+        .into(),
+    );
+    assert!(matches!(state.pane(0).load_state, PaneLoadState::Loaded));
+    assert_eq!(state.notifications.len(), 1);
+}
+
 mod filters_and_gps;
 mod navigation;
 mod palettes_and_menus;

@@ -182,6 +182,23 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
         JobMessage::Persisted(job_id) => {
             return apply_persisted_job(state, &job_id);
         }
+        JobMessage::PersistenceFailed(job_id) => {
+            if state
+                .pending_operation
+                .as_ref()
+                .is_some_and(|pending| pending.job_id == job_id)
+            {
+                state.pending_operation = None;
+            }
+            state.jobs.retain(|job| job.id != job_id);
+            state.add_notification(
+                NotificationSeverity::Error,
+                tr("job-operation-not-started-title"),
+                tr("job-operation-not-started-body"),
+                vec![NotificationAction::Dismiss],
+            );
+            return Task::none();
+        }
         JobMessage::RetainedReplacementPersisted {
             job_id,
             supersedes,

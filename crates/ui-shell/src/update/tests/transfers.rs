@@ -1,6 +1,51 @@
 use super::*;
 use crate::test_support::push_test_job;
 
+#[test]
+fn job_persistence_failure_does_not_start_the_pending_transfer() {
+    let mut state = AppState::default();
+    let job_id = JobId(7_600_001);
+    let item = PendingFileItem {
+        source: local_entry("/src/file", false).object_ref,
+        destination_path: "/dst/file".into(),
+        installed_path: None,
+        undoable: true,
+    };
+    state.pending_operation = Some(PendingFileOperation::new(
+        job_id.clone(),
+        vec![item],
+        false,
+        None,
+        1,
+    ));
+    state.jobs.push(JobDisplayInfo {
+        id: job_id.clone(),
+        description: "Copy one file".into(),
+        state: JobState::Running,
+        progress: ProgressInfo {
+            bytes_completed: 0,
+            bytes_total: None,
+            files_completed: 0,
+            files_total: Some(1),
+        },
+        speed_samples: std::collections::VecDeque::new(),
+        speed_bps: None,
+    });
+
+    let task = update(
+        &mut state,
+        Message::Job(crate::messages::JobMessage::PersistenceFailed(job_id)),
+    );
+
+    assert_eq!(task.units(), 0);
+    assert!(state.pending_operation.is_none());
+    assert!(state.jobs.is_empty());
+    assert_eq!(
+        state.notifications[0].title,
+        tr("job-operation-not-started-title")
+    );
+}
+
 fn item_done() -> Result<crate::messages::PendingItemResult, TransferFailure> {
     Ok(crate::messages::PendingItemResult {
         bytes_completed: 10,

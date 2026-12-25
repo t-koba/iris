@@ -354,6 +354,7 @@ pub struct AppRuntime {
     sharepoint_secrets: Arc<dyn OAuthSecretStore<SharePointSecret>>,
     cloud_accounts_lock: tokio::sync::Mutex<()>,
     job_store: Arc<JobStore>,
+    job_store_failure: Mutex<Option<String>>,
     job_manager: Arc<JobManager>,
     drive_overwrites: drive_overwrite::DriveOverwrites,
     active_transfers: Mutex<HashMap<u64, Arc<TransferControl>>>,

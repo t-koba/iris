@@ -100,7 +100,7 @@ pub fn handle(state: &mut AppState, message: DirectoryMessage) -> Task<Message> 
         DirectoryMessage::CloudBackendsLoaded(items) => {
             connections::cloud_backends_loaded(state, items);
         }
-        DirectoryMessage::RestoredJobsLoaded(restored_jobs) => {
+        DirectoryMessage::RestoredJobsLoaded(Ok(restored_jobs)) => {
             for restored in restored_jobs {
                 if state.jobs.iter().any(|job| job.id == restored.id) {
                     continue;
@@ -119,6 +119,14 @@ pub fn handle(state: &mut AppState, message: DirectoryMessage) -> Task<Message> 
                     speed_bps: None,
                 });
             }
+        }
+        DirectoryMessage::RestoredJobsLoaded(Err(_error)) => {
+            state.add_notification(
+                NotificationSeverity::Error,
+                tr("job-recovery-unavailable-title"),
+                tr("job-recovery-unavailable-body"),
+                vec![crate::state::NotificationAction::Dismiss],
+            );
         }
     }
 

@@ -78,7 +78,7 @@ pub enum DirectoryMessage {
     },
     MountedVolumesChanged(Vec<MountedVolume>),
     CloudBackendsLoaded(Vec<CloudSidebarLocation>),
-    RestoredJobsLoaded(Vec<RestoredJob>),
+    RestoredJobsLoaded(Result<Vec<RestoredJob>, String>),
 }
 
 #[derive(Debug, Clone)]
@@ -139,6 +139,8 @@ pub enum JobMessage {
     ),
     /// The job was written to the job store and its transfers may start.
     Persisted(JobId),
+    /// The job could not be stored, so its transfers must not start.
+    PersistenceFailed(JobId),
     /// A confirmed retained replacement finished its store write. The old
     /// retained job is superseded only when `persisted_ok` is true, so a crash
     /// or persist failure before the replacement is stored cannot lose both.

@@ -91,12 +91,24 @@ impl AppRuntime {
         if let Some(dir) = persistent_dir {
             let _ = std::fs::create_dir_all(dir);
         }
-        let job_store = Arc::new(
-            persistent_dir
-                .and_then(|dir| JobStore::open(&dir.join("jobs.sqlite3")).ok())
-                .map_or_else(JobStore::open_in_memory, Ok)
-                .unwrap_or_else(|error| panic!("failed to open job store: {}", error)),
-        );
+        let (job_store, job_store_failure) =
+            match persistent_dir {
+                Some(dir) => match JobStore::open(&dir.join("jobs.sqlite3")) {
+                    Ok(store) => (Arc::new(store), None),
+                    Err(error) => (
+                        Arc::new(JobStore::open_in_memory().unwrap_or_else(|error| {
+                            panic!("failed to open in-memory job store: {error}")
+                        })),
+                        Some(format!("Could not open the job journal: {error}")),
+                    ),
+                },
+                None => (
+                    Arc::new(JobStore::open_in_memory().unwrap_or_else(|error| {
+                        panic!("failed to open in-memory job store: {error}")
+                    })),
+                    Some("No persistent job journal is available.".to_string()),
+                ),
+            };
         let job_manager = Arc::new(JobManager::new(
             Arc::clone(&job_store),
             Arc::clone(&event_bus),
@@ -121,6 +133,7 @@ impl AppRuntime {
             one_drive_secrets,
             sharepoint_secrets,
             job_store,
+            job_store_failure: Mutex::new(job_store_failure),
             job_manager,
             drive_overwrites: drive_overwrite::DriveOverwrites::default(),
             active_transfers: Mutex::new(HashMap::new()),
