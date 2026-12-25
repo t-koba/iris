@@ -177,8 +177,7 @@ Cargo 解決グラフのランタイム依存から生成します。Cargo が�
 macOS の objc2 フレームワーク 0.3.2 のうち三重ライセンスのものは、公開版の宣言と同じコミットの
 `LICENSE.md` に基づき Apache-2.0 を選びます。後から追加された上流ファイルは条文の出典です。
 `cargo-about` はクレート名単位で解決を適用するため、同名の別バージョンにも一致する根拠が必要です。
-例えば `objc2-app-kit` 0.2.2 は MIT のみで、0.3.2 の選択を流用できません。これや `dispatch` 0.2.0、
-`malloc_buf` 0.0.6 などの著作権通知が確立するまで macOS の通知生成は停止します。
+例えば `objc2-app-kit` 0.2.2 は MIT のみで、0.3.2 の選択を流用できません。これや `dispatch` 0.2.0 などの著作権通知が確立するまで macOS の通知生成は停止します。
 手動で保持する通知本文は Cargo から導けない同梱フォントだけで、Noto Sans CJK JP
 サブセットの SIL OFL 1.1 と、48 グリフの Material Symbols Outlined サブセットの
 Apache-2.0 本文を `packaging/third-party-notices/assets.json` と SHA-256 で固定します。
