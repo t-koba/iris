@@ -511,13 +511,12 @@ mod tests {
 #[cfg(all(test, target_os = "windows"))]
 mod windows_tests {
     use super::native::BulkDir;
-    use super::*;
     use std::{ffi::OsString, os::windows::ffi::OsStrExt, time::Instant};
     use tempfile::TempDir;
     use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
 
     #[test]
-    fn bulk_listing_matches_read_dir_including_hidden_files_and_reports_timing() {
+    fn bulk_listing_matches_read_dir_metadata_including_hidden_files_and_reports_timing() {
         let temp = TempDir::new().unwrap();
         for index in 0..1024 {
             std::fs::write(temp.path().join(format!("entry-{index:04}.txt")), b"x").unwrap();
@@ -534,16 +533,20 @@ mod windows_tests {
         );
 
         let standard_started = Instant::now();
-        let standard: Vec<super::super::RawListEntry> = std::fs::read_dir(temp.path())
+        let standard: Vec<_> = std::fs::read_dir(temp.path())
             .unwrap()
             .map(|entry| {
                 let entry = entry.unwrap();
-                super::super::RawListEntry {
-                    path: entry.path(),
-                    name: entry.file_name().to_string_lossy().into_owned(),
-                    entry_type: entry.file_type().into(),
-                    bulk_attrs: None,
-                }
+                let file_type = entry.file_type().unwrap();
+                let metadata = entry.metadata().unwrap();
+                (
+                    entry.file_name(),
+                    file_type.is_dir(),
+                    file_type.is_symlink(),
+                    metadata.is_file().then_some(metadata.len()),
+                    metadata.modified().unwrap(),
+                    metadata.created().ok(),
+                )
             })
             .collect();
         let standard_elapsed = standard_started.elapsed();
@@ -567,26 +570,7 @@ mod windows_tests {
             "NTFS bulk enumeration fell back to ReadDir"
         );
 
-        let mut expected: Vec<_> = standard
-            .into_iter()
-            .map(|entry| {
-                let name = entry
-                    .path
-                    .file_name()
-                    .unwrap_or_else(|| panic!("baseline path has no filename"))
-                    .to_os_string();
-                assert_eq!(entry.name, name.to_string_lossy().into_owned());
-                let (is_dir, is_symlink) = match entry.entry_type {
-                    super::super::RawEntryType::Known { is_dir, is_symlink } => {
-                        (is_dir, is_symlink)
-                    }
-                    super::super::RawEntryType::Unknown => {
-                        panic!("ReadDir baseline returned an unknown entry type")
-                    }
-                };
-                (name, is_dir, is_symlink)
-            })
-            .collect();
+        let mut expected = standard;
         let mut observed: Vec<_> = actual
             .iter()
             .map(|entry| {
@@ -603,7 +587,18 @@ mod windows_tests {
                         panic!("bulk listing returned an unknown entry type")
                     }
                 };
-                (name, is_dir, is_symlink)
+                let attrs = entry
+                    .bulk_attrs
+                    .as_ref()
+                    .expect("native enumeration should return file metadata");
+                (
+                    name,
+                    is_dir,
+                    is_symlink,
+                    attrs.size,
+                    attrs.mtime,
+                    attrs.ctime,
+                )
             })
             .collect();
         expected.sort_by(|left, right| left.0.cmp(&right.0));
@@ -611,21 +606,9 @@ mod windows_tests {
         assert_eq!(observed, expected);
         assert!(observed
             .iter()
-            .any(|(name, _, _)| name == &OsString::from("hidden.txt")));
-        for entry in &actual {
-            let metadata = std::fs::metadata(&entry.path).unwrap();
-            let attrs = entry
-                .bulk_attrs
-                .as_ref()
-                .expect("native enumeration should return file metadata");
-            assert_eq!(attrs.size, metadata.is_file().then_some(metadata.len()));
-            assert_eq!(attrs.mtime, metadata.modified().unwrap());
-            if let Ok(created) = metadata.created() {
-                assert_eq!(attrs.ctime, Some(created));
-            }
-        }
+            .any(|(name, _, _, _, _, _)| name == &OsString::from("hidden.txt")));
         println!(
-            "Windows LocalFS listing: {} entries, std::fs::ReadDir={standard_elapsed:?}, bulk={bulk_elapsed:?}",
+            "Windows LocalFS listing: {} entries, std::fs::ReadDir+metadata={standard_elapsed:?}, bulk={bulk_elapsed:?}",
             actual.len()
         );
     }
