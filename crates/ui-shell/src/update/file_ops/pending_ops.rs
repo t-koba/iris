@@ -234,8 +234,8 @@ pub fn process_pending_operation(state: &mut AppState) -> Task<Message> {
 
     // rsync fast path for all remaining files: only for a fresh start (nothing in flight or to
     // retry), when both ends are local-mount paths, rsync is available, and the policy is not
-    // Rename (rsync cannot rename). A batch reports only aggregate success, so Skip must use the
-    // normal per-item path to keep the journal's applied/skipped items exact.
+    // Rename (rsync cannot rename). A batch reports only aggregate success, so Skip and undoable
+    // Copy Overwrite must use the per-item path to retain safe journal decisions.
     let remaining = pending.items.len() - pending.current_index;
     if remaining >= 2
         && pending.remaining_are_runnable()
@@ -243,6 +243,9 @@ pub fn process_pending_operation(state: &mut AppState) -> Task<Message> {
         && pending.retry.is_empty()
         && !matches!(resolution, ConflictResolution::Rename)
         && !(pending.undo_action.is_some() && matches!(resolution, ConflictResolution::Skip))
+        && !(pending.undo_action.is_some()
+            && !pending.is_move
+            && matches!(resolution, ConflictResolution::Overwrite))
         && !pending.rsync_failed
     {
         let items = pending.items[pending.current_index..].to_vec();
@@ -392,8 +395,7 @@ fn finish_pending_operation(state: &mut AppState) -> Task<Message> {
     let Some(pending) = state.pending_operation.take() else {
         return Task::none();
     };
-    let remote_copy_undo_unavailable = !pending.is_move
-        && state.remote_copy_undo_enabled
+    let copy_undo_unavailable = !pending.is_move
         && (pending.copy_undo_unavailable
             || pending.applied_items().any(|(_, item)| {
                 !item.undoable
@@ -463,8 +465,8 @@ fn finish_pending_operation(state: &mut AppState) -> Task<Message> {
         reset_job_speed(job);
     }
     app_runtime().complete_job(&pending.job_id);
-    let completion_body = if remote_copy_undo_unavailable {
-        tr("file-operation-completed-remote-undo-unavailable-body")
+    let completion_body = if copy_undo_unavailable {
+        tr("file-operation-completed-copy-undo-unavailable-body")
     } else {
         tr("file-operation-completed-body")
     };

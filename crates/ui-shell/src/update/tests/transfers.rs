@@ -166,7 +166,7 @@ async fn unguarded_remote_copy_is_not_journaled_and_completion_explains_why() {
     assert!(state.undo_journal.peek_undo().is_none());
     assert_eq!(
         state.notifications.last().unwrap().message,
-        tr("file-operation-completed-remote-undo-unavailable-body")
+        tr("file-operation-completed-copy-undo-unavailable-body")
     );
 }
 
@@ -491,6 +491,8 @@ fn successful_single_file_messages_record_undo_ops() {
                 destination_path: PathBuf::from("/tmp/new.txt"),
                 size: None,
                 mtime: None,
+                source_size: None,
+                source_mtime: None,
                 trashed_path: None,
                 trash_id: None,
                 normalized_path: None,
@@ -519,6 +521,8 @@ fn successful_single_file_messages_record_undo_ops() {
                 destination_path: PathBuf::from("/tmp/new-folder"),
                 size: None,
                 mtime: None,
+                source_size: None,
+                source_mtime: None,
                 trashed_path: None,
                 trash_id: None,
                 normalized_path: None,
@@ -546,6 +550,8 @@ fn successful_single_file_messages_record_undo_ops() {
                 destination_path: PathBuf::from("/tmp/deleted.txt"),
                 size: None,
                 mtime: None,
+                source_size: None,
+                source_mtime: None,
                 trashed_path: None,
                 trash_id: None,
                 normalized_path: None,
@@ -795,9 +801,9 @@ async fn stale_rsync_batch_completion_does_not_credit_a_resumed_job() {
     );
 }
 
-/// A local batch copy needs no remote revision guard and stays undoable by its installed path.
+/// An overwrite batch has no per-destination restore receipts, so it cannot be undone safely.
 #[tokio::test]
-async fn successful_local_rsync_copy_batch_remains_undoable() {
+async fn local_rsync_copy_overwrite_batch_is_not_journaled() {
     static NEXT_TEST_JOB: AtomicU64 = AtomicU64::new(9_600_000);
     let mut state = AppState::default();
     push_test_job(
@@ -825,6 +831,9 @@ async fn successful_local_rsync_copy_batch_remains_undoable() {
         .iter()
         .map(|source| destination_dir.join(source.file_name().unwrap()))
         .collect();
+    for destination in &destinations {
+        std::fs::write(destination, b"previous destination contents").unwrap();
+    }
     for (source, destination) in sources.iter().zip(&destinations) {
         std::fs::copy(source, destination).unwrap();
     }
@@ -876,10 +885,10 @@ async fn successful_local_rsync_copy_batch_remains_undoable() {
     drain_completion_tasks(task, &mut state).await;
 
     assert!(state.pending_operation.is_none(), "the job completed");
-    assert!(state.undo_journal.peek_undo().is_some());
-    assert_ne!(
+    assert!(state.undo_journal.peek_undo().is_none());
+    assert_eq!(
         state.notifications.last().unwrap().message,
-        tr("file-operation-completed-remote-undo-unavailable-body")
+        tr("file-operation-completed-copy-undo-unavailable-body")
     );
 }
 
@@ -956,6 +965,44 @@ async fn skipped_conflict_destination_stays_out_of_undo() {
     assert_eq!(
         runtime.persisted_task_state(&job_id, 1),
         Some(TaskState::Skipped)
+    );
+}
+
+#[tokio::test]
+async fn local_copy_overwrite_is_not_journaled_for_path_deletion() {
+    let mut state = AppState::default();
+    let temp = tempfile::tempdir().expect("temp directory");
+    let source = temp.path().join("source.txt");
+    let destination = temp.path().join("destination.txt");
+    let source_contents = b"new copied content";
+    let previous_contents = b"content that an Undo would need to restore";
+    std::fs::write(&source, source_contents).unwrap();
+    std::fs::write(&destination, previous_contents).unwrap();
+
+    let task = start_pending_file_operation_with_undo_action(
+        &mut state,
+        vec![PendingFileItem {
+            source: local_entry(source.to_str().unwrap(), false).object_ref,
+            destination_path: destination.to_string_lossy().into_owned(),
+            installed_path: None,
+            undoable: true,
+        }],
+        false,
+        Some(PendingUndoAction::RecordTransfer),
+    );
+    state
+        .pending_operation
+        .as_mut()
+        .expect("pending operation")
+        .remember_resolution = Some(ConflictResolution::Overwrite);
+    drain_completion_tasks(task, &mut state).await;
+
+    assert_eq!(std::fs::read(&destination).unwrap(), source_contents);
+    assert!(state.pending_operation.is_none());
+    assert!(state.undo_journal.peek_undo().is_none());
+    assert_eq!(
+        state.notifications.last().unwrap().message,
+        tr("file-operation-completed-copy-undo-unavailable-body")
     );
 }
 

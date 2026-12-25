@@ -532,6 +532,13 @@ fn handle_rsync_batch_completed(state: &mut AppState, message: Message) -> Task<
                     if let Some(first) = pending.current_index.checked_sub(item_count) {
                         let range = first..pending.current_index;
                         let is_move = pending.is_move;
+                        // An overwrite batch reports only aggregate success and retains no
+                        // previous destination contents, so its Copy entries cannot be undone.
+                        let copy_overwrite_batch = !is_move
+                            && matches!(
+                                pending.remember_resolution.as_ref(),
+                                Some(&ConflictResolution::Overwrite)
+                            );
                         let remote_copy_destinations = pending
                             .items
                             .get(range.clone())
@@ -553,11 +560,12 @@ fn handle_rsync_batch_completed(state: &mut AppState, message: Message) -> Task<
                                 batch.iter_mut().zip(&remote_copy_destinations)
                             {
                                 item.installed_path = Some(item.destination_path.clone());
-                                item.undoable = is_move || !remote_destination;
+                                item.undoable =
+                                    is_move || (!remote_destination && !copy_overwrite_batch);
                             }
                         }
-                        pending.copy_undo_unavailable |=
-                            remote_copy_destinations.iter().any(|remote| *remote);
+                        pending.copy_undo_unavailable |= copy_overwrite_batch
+                            || remote_copy_destinations.iter().any(|remote| *remote);
                     }
                 }
             }
@@ -663,7 +671,8 @@ fn handle_pending_item_completed(state: &mut AppState, message: Message) -> Task
                             ))
                     });
             if let Some(pending) = &mut state.pending_operation {
-                pending.copy_undo_unavailable |= remote_copy_without_guard;
+                pending.copy_undo_unavailable |= remote_copy_without_guard
+                    || (item_result.applied && !item_result.undoable && !pending.is_move);
                 pending.failure_titles.remove(&index);
                 pending.drive_move_retries.remove(&index);
                 if !item_result.applied {

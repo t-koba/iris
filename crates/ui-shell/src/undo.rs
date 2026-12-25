@@ -26,8 +26,12 @@ pub enum UndoOpKind {
 pub struct UndoItem {
     pub source_path: PathBuf,
     pub destination_path: PathBuf,
+    /// Installed destination metadata used to protect Undo from later changes.
     pub size: Option<u64>,
     pub mtime: Option<SystemTime>,
+    /// Source metadata used to protect Redo independently of destination timestamps.
+    pub(crate) source_size: Option<u64>,
+    pub(crate) source_mtime: Option<SystemTime>,
     pub trashed_path: Option<PathBuf>,
     pub trash_id: Option<std::ffi::OsString>,
     /// Backend path for exact Trash identity checks, separate from the UI path.
@@ -62,6 +66,8 @@ impl UndoItem {
             copy_undo_guard: None,
             size: None,
             mtime: None,
+            source_size: None,
+            source_mtime: None,
             trashed_path: None,
             trash_id: None,
             normalized_path: None,
@@ -214,6 +220,8 @@ mod tests {
                 destination_path: PathBuf::from(format!("{path}.dst")),
                 size: None,
                 mtime: None,
+                source_size: None,
+                source_mtime: None,
                 trashed_path: None,
                 trash_id: None,
                 normalized_path: None,

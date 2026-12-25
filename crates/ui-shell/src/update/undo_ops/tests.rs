@@ -23,6 +23,8 @@ fn rename_item(original: &Path, renamed: &Path) -> UndoItem {
         destination_path: renamed.to_path_buf(),
         size: Some(metadata.len()),
         mtime: metadata.modified().ok(),
+        source_size: None,
+        source_mtime: None,
         trashed_path: None,
         trash_id: None,
         normalized_path: None,
@@ -44,6 +46,8 @@ fn trash_redo_passes_fresh_receipts_to_next_undo() {
             destination_path: PathBuf::from(name),
             size: Some(7),
             mtime: Some(std::time::SystemTime::UNIX_EPOCH),
+            source_size: None,
+            source_mtime: None,
             trashed_path: Some(PathBuf::from("trash").join(name)),
             trash_id: Some(name.into()),
             normalized_path: Some(PathBuf::from("backend").join(name)),
@@ -147,6 +151,8 @@ async fn undo_metadata_enrichment_and_validation_rejects_changes() {
             destination_path: path.clone(),
             size: None,
             mtime: None,
+            source_size: None,
+            source_mtime: None,
             trashed_path: None,
             trash_id: None,
             normalized_path: None,
@@ -170,6 +176,52 @@ async fn undo_metadata_enrichment_and_validation_rejects_changes() {
 }
 
 #[tokio::test]
+async fn copy_redo_validation_uses_source_metadata_not_destination_metadata() {
+    let dir = TempDir::new().unwrap();
+    let source = dir.path().join("source.txt");
+    let destination = dir.path().join("destination.txt");
+    fs::write(&source, b"source").unwrap();
+    fs::write(&destination, b"copied").unwrap();
+    let source_time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(10);
+    let destination_time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(20);
+    fs::File::options()
+        .write(true)
+        .open(&source)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(source_time))
+        .unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&destination)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(destination_time))
+        .unwrap();
+
+    let items = enrich_undo_items(
+        UndoOpKind::Copy,
+        vec![UndoItem::installed(
+            source.clone(),
+            destination.clone(),
+            None,
+        )],
+    )
+    .await;
+    let item = items.into_iter().next().expect("one copy item");
+    assert_eq!(item.source_size, Some(6));
+    assert_eq!(item.size, Some(6));
+    assert_ne!(item.source_mtime, item.mtime);
+    let op = UndoableOp {
+        kind: UndoOpKind::Copy,
+        items: vec![item],
+        performed_at: std::time::SystemTime::now(),
+    };
+
+    assert!(validate_undo_op(&op, UndoValidationTarget::Source).is_ok());
+    fs::write(&source, b"changed source").unwrap();
+    assert!(validate_undo_op(&op, UndoValidationTarget::Source).is_err());
+}
+
+#[tokio::test]
 async fn undo_validation_accepts_a_path_without_local_metadata() {
     // A copy to a virtual backend records no size or mtime (the path is not
     // on the local filesystem), so validation must not demand local metadata.
@@ -181,6 +233,8 @@ async fn undo_validation_accepts_a_path_without_local_metadata() {
             destination_path: dir.path().join("remote-only.txt"),
             size: None,
             mtime: None,
+            source_size: None,
+            source_mtime: None,
             trashed_path: None,
             trash_id: None,
             normalized_path: None,
@@ -208,6 +262,8 @@ fn copy_redo_validation_guards_only_the_remote_destination() {
             destination_path: local_path.clone(),
             size: Some(4),
             mtime: Some(std::time::SystemTime::UNIX_EPOCH),
+            source_size: None,
+            source_mtime: None,
             trashed_path: None,
             trash_id: None,
             normalized_path: None,
@@ -229,6 +285,8 @@ fn copy_redo_validation_guards_only_the_remote_destination() {
             destination_path: remote_path,
             size: Some(4),
             mtime: Some(std::time::SystemTime::UNIX_EPOCH),
+            source_size: None,
+            source_mtime: None,
             trashed_path: None,
             trash_id: None,
             normalized_path: None,

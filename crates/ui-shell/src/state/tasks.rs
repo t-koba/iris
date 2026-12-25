@@ -238,7 +238,7 @@ pub struct PendingFileOperation {
     /// Exact native moves confirmed in this session, indexed by task.
     pub(crate) exact_moves: HashMap<usize, Box<iris_core_domain::types::operation::ExactMove>>,
     pub(crate) copy_undo_guards: HashMap<usize, iris_core_domain::types::operation::CopyUndoGuard>,
-    /// A remote copy completed without an exact revision guard.
+    /// A copy completed without enough evidence to reverse it safely.
     pub(crate) copy_undo_unavailable: bool,
     /// Exact Drive IDs shown in a conflict, kept across in-session retries.
     pub(crate) drive_targets: HashMap<usize, ObjectRef>,

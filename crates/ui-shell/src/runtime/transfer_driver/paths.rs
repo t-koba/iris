@@ -83,6 +83,19 @@ impl AppRuntime {
                 }
                 resolution => resolution,
             };
+            let local_destination = self.resolve_backend(&final_dst).kind == VolumeKind::Local;
+            let local_overwrite_requested = !is_move
+                && local_destination
+                && matches!(&resolution, ConflictResolution::Overwrite);
+            let local_copy_overwrite = local_overwrite_requested
+                && self
+                    .destination_entry_exists(&final_dst, context.guidance)
+                    .await?;
+            if local_overwrite_requested && !local_copy_overwrite {
+                // Overwrite may have been chosen for another item in the batch. For a new
+                // destination, fail rather than replacing a file created after this check.
+                resolution = ConflictResolution::Fail;
+            }
             let mut source_is_directory = remote_is_directory;
             if matches!(resolution, ConflictResolution::Overwrite) {
                 let dst = self.resolve_backend(&final_dst);
@@ -177,8 +190,7 @@ impl AppRuntime {
                         bytes_completed: 0,
                         applied: true,
                         installed_path,
-                        undoable: is_move
-                            || self.resolve_backend(&final_dst).kind == VolumeKind::Local,
+                        undoable: is_move || (local_destination && !local_copy_overwrite),
                         exact_move: None,
                         copy_undo_guard: None,
                     });
@@ -247,9 +259,8 @@ impl AppRuntime {
                     result.source_etag,
                 );
                 let undoable = !result.removed_pinned_source
-                    && (is_move
-                        || self.resolve_backend(&final_dst).kind == VolumeKind::Local
-                        || result.copy_undo_guard.is_some());
+                    && !local_copy_overwrite
+                    && (is_move || local_destination || result.copy_undo_guard.is_some());
                 TransferItemOutcome {
                     bytes_completed: result.bytes_transferred,
                     applied: true,

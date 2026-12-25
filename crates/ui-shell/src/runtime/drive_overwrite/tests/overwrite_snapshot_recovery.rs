@@ -386,6 +386,8 @@ async fn snapshot_files_follow_undo_history_eviction_and_redo_clearing() {
                 destination_path: PathBuf::from(&target.display_path),
                 size: None,
                 mtime: None,
+                source_size: None,
+                source_mtime: None,
                 trashed_path: None,
                 trash_id: None,
                 normalized_path: None,

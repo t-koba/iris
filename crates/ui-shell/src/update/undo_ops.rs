@@ -51,6 +51,8 @@ pub(super) fn created_folder_undo(created: CreatedFolder) -> (UndoOpKind, UndoIt
             destination_path: path,
             size: None,
             mtime: None,
+            source_size: None,
+            source_mtime: None,
             trashed_path: None,
             trash_id: None,
             normalized_path: None,
@@ -81,7 +83,7 @@ async fn enrich_undo_item_async(kind: UndoOpKind, mut item: UndoItem) -> UndoIte
     if item.exact_move.is_some() {
         return item;
     }
-    let path = match kind {
+    let path = match &kind {
         UndoOpKind::DriveOverwrite
         | UndoOpKind::DriveMoveOverwrite
         | UndoOpKind::DriveMove
@@ -92,6 +94,12 @@ async fn enrich_undo_item_async(kind: UndoOpKind, mut item: UndoItem) -> UndoIte
         }
         UndoOpKind::TrashDelete => &item.source_path,
     };
+    if kind == UndoOpKind::Copy {
+        if let Ok(metadata) = tokio::fs::metadata(&item.source_path).await {
+            item.source_size = Some(metadata.len());
+            item.source_mtime = metadata.modified().ok();
+        }
+    }
     if let Ok(metadata) = tokio::fs::metadata(path).await {
         item.size = Some(metadata.len());
         item.mtime = metadata.modified().ok();
@@ -140,32 +148,43 @@ fn validate_undo_op(op: &UndoableOp, target: UndoValidationTarget) -> Result<(),
             {
                 return Err("remote Copy Undo requires an exact installed-revision guard".into());
             }
-            // Copy metadata describes the installed destination. A remote source cannot be
-            // checked with local filesystem metadata during Redo; the backend validates it.
+            // Copy source and installed-destination snapshots are independent. A remote
+            // source cannot be checked with local filesystem metadata during Redo; the backend
+            // validates it.
             if matches!(target, UndoValidationTarget::Source) && is_remote_undo_path(path) {
                 continue;
             }
         }
-        validate_undo_item_path(path, item)?;
+        let (size, mtime) =
+            if op.kind == UndoOpKind::Copy && matches!(target, UndoValidationTarget::Source) {
+                (item.source_size, item.source_mtime)
+            } else {
+                (item.size, item.mtime)
+            };
+        validate_undo_item_path(path, size, mtime)?;
     }
     Ok(())
 }
 
-fn validate_undo_item_path(path: &Path, item: &UndoItem) -> Result<(), String> {
+fn validate_undo_item_path(
+    path: &Path,
+    expected_size: Option<u64>,
+    expected_mtime: Option<std::time::SystemTime>,
+) -> Result<(), String> {
     let metadata = match std::fs::metadata(path) {
         Ok(metadata) => metadata,
         // Nothing was recorded about an entry the local filesystem cannot see
         // (a virtual backend path), so there is nothing to compare here; the
         // backend reports a missing object when the operation runs.
-        Err(_) if item.size.is_none() && item.mtime.is_none() => return Ok(()),
+        Err(_) if expected_size.is_none() && expected_mtime.is_none() => return Ok(()),
         Err(error) => return Err(format!("{} is no longer valid: {error}", path.display())),
     };
-    if let Some(expected_size) = item.size {
+    if let Some(expected_size) = expected_size {
         if metadata.len() != expected_size {
             return Err(format!("{} changed since the operation", path.display()));
         }
     }
-    if let Some(expected_mtime) = item.mtime {
+    if let Some(expected_mtime) = expected_mtime {
         if metadata.modified().ok() != Some(expected_mtime) {
             return Err(format!("{} changed since the operation", path.display()));
         }
@@ -467,6 +486,8 @@ pub(crate) async fn trash_paths_for_undo(paths: Vec<PathBuf>) -> Result<Vec<Undo
             source_path: receipt.original_path,
             size: Some(metadata.len()),
             mtime: metadata.modified().ok(),
+            source_size: None,
+            source_mtime: None,
             trashed_path: receipt.trashed_path,
             trash_id: receipt.trash_id,
             normalized_path: receipt.normalized_path,
