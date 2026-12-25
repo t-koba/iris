@@ -166,8 +166,15 @@ def verify_resolution_package(row: dict, catalog: dict,
     root = package_root(package)
     require(root.is_dir() and not root.is_symlink(),
             f"Cargo license resolution source is unavailable: {row['package']} {row['version']}")
-    require(not any(is_license_filename(path.name) for path in root.iterdir()),
-            f"Cargo license resolution is stale because {row['package']} now ships a license file")
+    # A clarification can select one of several shipped licenses. In that
+    # case the selected file must agree with the exact pinned upstream text.
+    if any(is_license_filename(path.name) for path in root.iterdir()):
+        selected = root / Path(row["file"]).name if "file" in row else None
+        require(selected is not None and is_license_filename(selected.name)
+                and selected.is_file() and not selected.is_symlink()
+                and row["source_commit"] == row["package_commit"]
+                and sha256(selected.read_bytes().replace(b"\r\n", b"\n")) == row["sha256"],
+                f"packaged license differs from pinned source: {row['package']} {row['version']}")
     vcs_path = root / ".cargo_vcs_info.json"
     if row["package_commit"] is None:
         require(not vcs_path.exists(),

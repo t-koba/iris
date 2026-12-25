@@ -72,6 +72,23 @@
       "source_note": ""
     },
     {
+      "package": "glow",
+      "version": "0.16.0",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/grovesNL/glow",
+      "package_commit": "83c7b9b59ec4b26942801b3d0164db6d396a8c74",
+      "registry_checksum": "c5e5ea60d70410161c8bf5da3fdfeaa1c72ed2c15f8bbb9d19fe3a4fad085f08",
+      "license_id": "Apache-2.0",
+      "declared_expression": "MIT OR Apache-2.0 OR Zlib",
+      "source_commit": "83c7b9b59ec4b26942801b3d0164db6d396a8c74",
+      "file": "LICENSE-APACHE",
+      "sha256": "769f80b5bcb42ed0af4e4d2fd74e1ac9bf843cb80c5a29219d1ef3544428a6bb",
+      "source_note": "The packaged README explicitly offers Apache-2.0 as an alternative to MIT. LICENSE-APACHE matches this revision after CRLF normalization. Section 4 requires the license copy for binary redistribution; the crate ships no NOTICE."
+    },
+    {
       "package": "gpu-alloc",
       "version": "0.6.2",
       "targets": [
@@ -746,20 +763,6 @@
       "license_id": "MIT",
       "declared_expression": "MIT",
       "reason": "The pinned package source has no license file or version-bound copyright notice; Cargo authors are not copyright evidence."
-    },
-    {
-      "package": "glow",
-      "version": "0.16.0",
-      "targets": [
-        "x86_64-unknown-linux-gnu",
-        "x86_64-pc-windows-msvc"
-      ],
-      "repository": "https://github.com/grovesNL/glow",
-      "package_commit": "83c7b9b59ec4b26942801b3d0164db6d396a8c74",
-      "registry_checksum": "c5e5ea60d70410161c8bf5da3fdfeaa1c72ed2c15f8bbb9d19fe3a4fad085f08",
-      "license_id": "MIT",
-      "declared_expression": "MIT OR Apache-2.0 OR Zlib",
-      "reason": "The exact registry package contains LICENSE-MIT, LICENSE-APACHE and LICENSE-ZLIB, but no copyright notice, NOTICE file or source header identifying a copyright holder. The Cargo authors field is not copyright evidence, so a complete version-bound attribution cannot be established for glow 0.16.0."
     },
     {
       "package": "malloc_buf",

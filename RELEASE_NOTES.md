@@ -8,7 +8,7 @@ Iris is a cross-platform file manager for local disks, network shares, and cloud
 - **Linux:** `iris_<version>_amd64.deb` for Debian/Ubuntu, or `Iris-linux-appdir.tar.gz` (an AppDir archive, not an AppImage); startup was tested on Ubuntu 24.04 LTS x86_64.
 - **Windows x64:** `Iris-windows.zip` (portable) or `Iris-windows-setup.exe` (per-user installer). Both require Microsoft's Visual C++ Redistributable for Visual Studio 2015–2022 (x64).
 
-Each release package includes a readable third-party notice file for the Rust runtime dependencies linked into that platform's build and bundled fonts, with their license and copyright texts. Each artifact has a matching `.sha256` file; verify it before installing. A match confirms byte equality only, not publisher identity or safety. These releases are unsigned and not notarized; follow the installation guides to handle OS warnings safely.
+Each release package includes a readable third-party notice file for the Rust runtime dependencies linked into that platform's build and bundled fonts, with the applicable licenses, copyright notices and required acknowledgments. Each artifact has a matching `.sha256` file; verify it before installing. A match confirms byte equality only, not publisher identity or safety. These releases are unsigned and not notarized; follow the installation guides to handle OS warnings safely.
 
 ## Tested environments
 
@@ -28,7 +28,7 @@ Iris は、ローカルディスク、ネットワーク共有、クラウドス
 - **Linux:** Debian/Ubuntu 向けの `iris_<version>_amd64.deb`、または `Iris-linux-appdir.tar.gz`（AppImage ではなく AppDir アーカイブ）。
 - **Windows x64:** `Iris-windows.zip`（ポータブル版）または `Iris-windows-setup.exe`（ユーザー単位のインストーラ）。どちらも Microsoft Visual C++ Redistributable for Visual Studio 2015–2022（x64）が必要です。
 
-各リリースパッケージには、そのプラットフォームのビルドでリンクされる Rust ランタイム依存関係と同梱フォントについて、ライセンス本文と著作権表示を含む読みやすい第三者通知ファイルが含まれます。各成果物には対応する `.sha256` ファイルがあります。インストール前に照合してください。一致はバイト列が同じことを示すだけで、公開者の認証や安全性を保証しません。リリースは署名・公証されていないため、OS の警告には導入ガイドに従って安全に対処してください。
+各リリースパッケージには、そのプラットフォームのビルドでリンクされる Rust ランタイム依存関係と同梱フォントについて、適用されるライセンス本文、著作権表示、必要な謝辞を含む読みやすい第三者通知ファイルが含まれます。各成果物には対応する `.sha256` ファイルがあります。インストール前に照合してください。一致はバイト列が同じことを示すだけで、公開者の認証や安全性を保証しません。リリースは署名・公証されていないため、OS の警告には導入ガイドに従って安全に対処してください。
 
 ### テスト済み環境
 

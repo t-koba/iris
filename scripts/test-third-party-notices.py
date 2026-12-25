@@ -233,7 +233,7 @@ class ThirdPartyNoticesTests(unittest.TestCase):
     def test_git_clarification_is_pinned_to_published_crate_bytes(self):
         target = "aarch64-apple-darwin"
         package_root = self.root / "registry" / "alpha-1.0.0"
-        source_text = "MIT License\nCopyright upstream\n"
+        source_text = "Apache License\nVersion 2.0\n"
         commit = "a" * 40
         repository = "https://github.com/example/alpha"
         source_sha = notices.sha256(source_text.encode())
@@ -270,6 +270,16 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         self.assertEqual(clarifications[0]["source_commit"], source_commit)
         self.assertEqual(clarifications[0]["sha256"], source_sha)
         self.assertEqual(public_dedications, [])
+
+        # Selecting a shipped alternative requires agreement with its VCS pin.
+        selected = package_root / "LICENSE-APACHE"
+        selected.write_bytes(source_text.replace("\n", "\r\n").encode())
+        config["clarifications"][0]["source_commit"] = commit
+        self.crate_config.write_text(json.dumps(config), encoding="utf-8")
+        notices.parse_about_data(self.data, target, self.tree_output)
+        selected.write_bytes(b"different terms")
+        with self.assertRaisesRegex(ValueError, "packaged license differs"):
+            notices.parse_about_data(self.data, target, self.tree_output)
 
     def test_git_clarification_refuses_changed_published_commit(self):
         target = "aarch64-apple-darwin"
