@@ -4,7 +4,7 @@
 //! Auto-detection from the OS mount table only seeds suggestions; the user-edited table is the
 //! source of truth, since mount tables differ per OS, are unavailable on Windows and lack SSH ports.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 mod sftp;
 
@@ -213,28 +213,12 @@ impl RemoteTransportMapping {
         }
     }
 
-    /// Whether `path` is inside `local_mount_path`.
-    pub fn covers(&self, path: &Path) -> bool {
-        if self.local_mount_path.is_empty() {
-            return false;
-        }
-        let root = Path::new(&self.local_mount_path);
-        path == root || path.starts_with(root)
-    }
-
-    /// Path of `local` relative to the mount, or `None` if the mapping does not cover it.
-    pub fn relative_for(&self, local: &Path) -> Option<PathBuf> {
-        let root = Path::new(&self.local_mount_path);
-        if local == root {
-            Some(PathBuf::new())
-        } else {
-            local.strip_prefix(root).ok().map(|p| p.to_path_buf())
-        }
-    }
-
     /// Remote absolute path: `remote_base_path` + the relative part.
     pub fn remote_path_for(&self, local: &Path) -> Option<String> {
-        let relative = self.relative_for(local)?;
+        if self.local_mount_path.is_empty() {
+            return None;
+        }
+        let relative = local.strip_prefix(&self.local_mount_path).ok()?;
         let mut remote = self.remote_base_path.trim_end_matches('/').to_owned();
         for component in relative.components() {
             let std::path::Component::Normal(name) = component else {
@@ -385,16 +369,25 @@ pub fn seed_from_mount_table() -> Vec<RemoteTransportMapping> {
 pub struct MappingTable;
 
 impl MappingTable {
-    /// The enabled mapping covering `path`; the longest (most specific) mount path wins.
+    /// Only a unique deepest enabled root can choose the SSH server.
     pub fn lookup_for_local_path<'a>(
         mappings: &'a [RemoteTransportMapping],
         path: &Path,
     ) -> Option<&'a RemoteTransportMapping> {
-        mappings
-            .iter()
-            .filter(|m| m.enabled)
-            .filter(|m| m.covers(path))
-            .max_by_key(|m| m.local_mount_path.len())
+        let mut depth = 0;
+        let mut selected = None;
+        for mapping in mappings.iter().filter(|m| m.enabled) {
+            let root = Path::new(&mapping.local_mount_path);
+            if !path.starts_with(root) {
+                continue;
+            }
+            let components = root.components().count();
+            if components >= depth {
+                selected = (components > depth).then_some(mapping);
+                depth = components;
+            }
+        }
+        selected
     }
 
     /// Adds newly detected mounts as disabled, auto-detected entries; existing mount paths are kept.
@@ -409,7 +402,7 @@ impl MappingTable {
             }
             let dup = existing
                 .iter()
-                .any(|m| m.local_mount_path == entry.local_mount_path);
+                .any(|m| Path::new(&m.local_mount_path) == Path::new(&entry.local_mount_path));
             if !dup {
                 existing.push(entry);
                 added += 1;

@@ -18,17 +18,8 @@ fn mk(local: &str, remote: &str, host: &str) -> RemoteTransportMapping {
 }
 
 #[test]
-fn covers_direct_and_descendant() {
-    let m = mk("/Volumes/share", "/data/share", "host");
-    assert!(m.covers(Path::new("/Volumes/share")));
-    assert!(m.covers(Path::new("/Volumes/share/photos/2024")));
-    assert!(!m.covers(Path::new("/Volumes/other")));
-    assert!(!m.covers(Path::new("/Users/x")));
-}
-
-#[test]
 fn remote_path_builds_correctly() {
-    let m = mk("/Volumes/share", "/data/share", "host");
+    let m = mk("/Volumes/share", "/data/share/", "host");
     assert_eq!(
         m.remote_path_for(Path::new("/Volumes/share")).unwrap(),
         "/data/share"
@@ -45,39 +36,29 @@ fn remote_path_builds_correctly() {
 }
 
 #[test]
-fn remote_path_normalizes_trailing_slash_in_base() {
-    let mut m = mk("/Volumes/share", "/data/share/", "host");
-    m.remote_base_path = "/data/share/".into();
-    assert_eq!(
-        m.remote_path_for(Path::new("/Volumes/share/a/b")).unwrap(),
-        "/data/share/a/b"
-    );
-}
-
-#[test]
-fn lookup_prefers_most_specific_mapping() {
-    let mappings = vec![
-        mk("/Volumes", "/mnt", "host-a"),
-        mk("/Volumes/share", "/data/share", "host-b"),
+fn only_a_unique_deepest_enabled_mount_selects_a_server() {
+    let mut mappings = vec![
+        mk("/Volumes/share/a", "/data", "child"),
+        mk("/Volumes/share/./", "/mnt", "parent"),
     ];
-    let hit =
-        MappingTable::lookup_for_local_path(&mappings, Path::new("/Volumes/share/sub/file.raw"))
-            .expect("should match");
-    assert_eq!(hit.host, "host-b");
-}
-
-#[test]
-fn lookup_ignores_disabled_entries() {
-    let mut mappings = vec![mk("/Volumes/share", "/data/share", "host-b")];
+    let path = Path::new("/Volumes/share/a/file.raw");
+    let host = |entries: &[RemoteTransportMapping]| {
+        MappingTable::lookup_for_local_path(entries, path).map(|m| m.host.clone())
+    };
+    assert_eq!(host(&mappings).as_deref(), Some("child"));
+    mappings.push(mk("/Volumes/share/a/", "/other", "duplicate"));
+    assert_eq!(host(&mappings), None);
+    mappings[2].enabled = false;
+    assert_eq!(host(&mappings).as_deref(), Some("child"));
     mappings[0].enabled = false;
-    assert!(
-        MappingTable::lookup_for_local_path(&mappings, Path::new("/Volumes/share/a")).is_none()
-    );
+    assert_eq!(host(&mappings).as_deref(), Some("parent"));
+    mappings[1].enabled = false;
+    assert_eq!(host(&mappings), None);
 }
 
 #[test]
 fn merge_preserves_user_edits() {
-    let mut existing = vec![mk("/Volumes/share", "/custom/data", "user-host")];
+    let mut existing = vec![mk("/Volumes/share/", "/custom/data", "user-host")];
     let auto = vec![mk("/Volumes/share", "/auto/path", "auto-host")];
     let added = MappingTable::merge_auto_detected(&mut existing, auto);
     assert_eq!(added, 0);
