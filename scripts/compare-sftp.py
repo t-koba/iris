@@ -1,5 +1,6 @@
 """Compare release transport examples on one disposable SSH fixture."""
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from statistics import median
 import os
@@ -79,3 +80,26 @@ for workload in ("large.bin", "small-files"):
             samples.append(rates["mapped"][direction] / rates["dev"][direction.removeprefix("Move")])
     for direction, samples in ratios.items():
         print(f"fixture={workload} direction={direction} baseline={direction.removeprefix('Move')} mapped_over_dev={median(samples):.4f}")
+
+
+# Separate capacity probe, not a parity result. Would two independent SSH
+# connections even have enough aggregate bandwidth for a verified upload?
+# Include login skew and the slower connection, not the sum of their rates.
+def half_transfer(source, output):
+    rows = measure(candidate, port, source, mount, output)
+    subprocess.run(["diff", source, output.with_suffix(".moved")], check=True)
+    return next(row for row in rows if row["direction"] == "MoveUpload")
+
+
+if int(large) >= 2:
+    halves = [fixtures / f"half-{i}" for i in range(2)]
+    create(halves[0], int(large) // 2)
+    create(halves[1], int(large) - int(large) // 2)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for trial in range(2):
+            outputs = [Path(root) / f"concurrent-{trial}-{i}" for i in range(2)]
+            print(f"fixture=parallel pair={trial} route=mapped", flush=True)
+            rows = list(pool.map(half_transfer, halves, outputs))
+            start = min(int(r["end_ms"]) - int(r["elapsed_ms"]) for r in rows)
+            span = max(int(r["end_ms"]) for r in rows) - start
+            print(f"fixture=parallel direction=MoveUpload bytes={large} elapsed_ms={span}", flush=True)
