@@ -38,6 +38,12 @@ impl SourceFile {
             len,
         })
     }
+
+    pub(crate) fn into_file(self) -> File {
+        self.file
+            .into_inner()
+            .unwrap_or_else(|error| error.into_inner())
+    }
 }
 
 impl BlockingBinaryReader for SourceFile {

@@ -59,7 +59,7 @@ fn dng_with_tiff_metadata(width: u32, height: u32, model: &str) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn extracts_remote_jpeg_metadata_via_range_reads() {
+async fn local_and_remote_jpeg_metadata_agree() {
     let reads = Arc::new(Mutex::new(Vec::new()));
     let backend = Arc::new(MemoryBackend {
         bytes: jpeg_with_exif_model(160, 90, "IRIS-CAM"),
@@ -68,10 +68,14 @@ async fn extracts_remote_jpeg_metadata_via_range_reads() {
         ..MemoryBackend::default()
     });
 
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("photo.jpg");
+    std::fs::write(&path, &backend.bytes).unwrap();
     let metadata = extract_image_metadata_from_backend(backend, object("photo.jpg"))
         .await
         .expect("remote jpeg metadata");
 
+    assert_eq!(metadata, extract_image_metadata_from_path(&path));
     assert_eq!(metadata.width, Some(160));
     assert_eq!(metadata.height, Some(90));
     assert_eq!(metadata.media.width, Some(160));

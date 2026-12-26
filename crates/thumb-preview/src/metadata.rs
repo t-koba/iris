@@ -7,7 +7,7 @@ use iris_core_domain::types::error::BackendError;
 use iris_core_domain::types::metadata::MediaMetadata;
 use iris_core_domain::types::object::ObjectRef;
 use std::collections::HashSet;
-use std::io::{Read, Seek};
+use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -20,6 +20,19 @@ pub struct ImageMetadata {
 }
 
 impl ImageMetadata {
+    fn probe_image(&mut self, source: impl Read + Seek) {
+        let mut reader = BufReader::new(source);
+        if let Ok((width, height)) = image::ImageReader::new(&mut reader)
+            .with_guessed_format()
+            .map_err(image::ImageError::IoError)
+            .and_then(|image| image.into_dimensions())
+        {
+            self.width.get_or_insert(width);
+            self.height.get_or_insert(height);
+        }
+        self.apply_exif(extract_filtered_exif_metadata(reader, false));
+    }
+
     /// Fills what is still unknown from EXIF and adds its entries.
     fn apply_exif(&mut self, exif: ExtractedExifMetadata) {
         self.width = self.width.or(exif.width);
@@ -53,16 +66,8 @@ pub fn extract_image_metadata_from_path(file_path: &Path) -> ImageMetadata {
 
     let mut metadata = ImageMetadata::default();
     if let Ok(file) = crate::io::open_media(file_path) {
-        if let Some((width, height)) = probe_image_dimensions(file) {
-            metadata.width = Some(width);
-            metadata.height = Some(height);
-        }
+        metadata.probe_image(file);
     }
-
-    if let Ok(file) = crate::io::open_media(file_path) {
-        metadata.apply_exif(extract_filtered_exif_metadata(file, false));
-    }
-
     metadata
 }
 
@@ -117,37 +122,20 @@ fn extract_image_metadata_remote_blocking(
         }
     }
 
-    if let Some((width, height)) = probe_image_dimensions(RemoteRangeReader::new(source.clone())) {
-        if metadata.width.is_none() {
-            metadata.width = Some(width);
-        }
-        if metadata.height.is_none() {
-            metadata.height = Some(height);
-        }
-    }
-
-    metadata.apply_exif(extract_filtered_exif_metadata(
-        RemoteRangeReader::new(source),
-        false,
-    ));
-
+    metadata.probe_image(RemoteRangeReader::new(source));
     metadata
-}
-
-fn probe_image_dimensions<R: Read + Seek>(reader: R) -> Option<(u32, u32)> {
-    let reader = image::ImageReader::new(std::io::BufReader::new(reader))
-        .with_guessed_format()
-        .ok()?;
-    reader.into_dimensions().ok()
 }
 
 /// EXIF of an image file. For RAW files the container's own fields (image layout, embedded
 /// previews) are left out of the entries as well.
-pub(crate) fn extract_filtered_exif_metadata<R: Read + Seek>(
-    reader: R,
+pub(crate) fn extract_filtered_exif_metadata<R: BufRead + Seek>(
+    mut reader: R,
     raw: bool,
 ) -> ExtractedExifMetadata {
-    let mut reader = std::io::BufReader::new(reader);
+    // Dimension and RAW header probes leave the same handle at an arbitrary offset.
+    if reader.rewind().is_err() {
+        return ExtractedExifMetadata::default();
+    }
     let Ok(exif_data) = exif::Reader::new().read_from_container(&mut reader) else {
         return ExtractedExifMetadata::default();
     };

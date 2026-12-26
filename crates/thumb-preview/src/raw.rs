@@ -324,9 +324,10 @@ pub fn extract_raw_metadata(file_path: &Path) -> Option<RawMetadata> {
     }
     .unwrap_or_default();
 
-    let exif = crate::io::open_media(file_path)
-        .map(|file| crate::metadata::extract_filtered_exif_metadata(file, true))
-        .unwrap_or_default();
+    let exif = crate::metadata::extract_filtered_exif_metadata(
+        io::BufReader::new(source.into_file()),
+        true,
+    );
     structured.width = structured.width.or(exif.width);
     structured.height = structured.height.or(exif.height);
     crate::metadata::merge_metadata_entries(&mut structured.entries, exif.entries);
