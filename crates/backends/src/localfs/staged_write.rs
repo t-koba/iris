@@ -160,7 +160,7 @@ impl WriteDestination {
                     {
                         return Ok(Self {
                             path: dir.join("data"),
-                            stage: unix::Stage::open(&dir).map_err(internal)?,
+                            stage: unix::Stage::open(&dir)?,
 
                             overwrite_identity,
                         });
@@ -675,18 +675,25 @@ pub(super) fn install_with_conflict_using(
 }
 
 #[derive(Debug)]
-pub struct BackupRemaining(pub String);
+pub enum StagingError {
+    NotPrivate,
+    BackupRemaining(String),
+}
 
-impl std::fmt::Display for BackupRemaining {
+impl std::fmt::Display for StagingError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "Check destination and recovery file in its folder: {}",
-            self.0
-        )
+        match self {
+            Self::NotPrivate => {
+                f.write_str("Cannot create an owner-only staging folder at the destination")
+            }
+            Self::BackupRemaining(path) => write!(
+                f,
+                "Check destination and recovery file in its folder: {path}"
+            ),
+        }
     }
 }
-impl std::error::Error for BackupRemaining {}
+impl std::error::Error for StagingError {}
 
 fn backup_remaining(path: &Path) -> BackendError {
     let relative = path
@@ -694,7 +701,9 @@ fn backup_remaining(path: &Path) -> BackendError {
         .nth(2)
         .and_then(|base| path.strip_prefix(base).ok())
         .unwrap_or(path);
-    BackendError::Internal(Box::new(BackupRemaining(relative.display().to_string())))
+    BackendError::Internal(Box::new(StagingError::BackupRemaining(
+        relative.display().to_string(),
+    )))
 }
 
 #[test]

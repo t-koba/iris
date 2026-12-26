@@ -282,6 +282,7 @@ backend-error-storage-full = Storage is full.
 backend-error-unsupported = This backend does not support that operation.
 backend-error-drive-source-move-unsupported = Google Drive does not document revision-conditional source removal, so Iris cannot safely move items to another backend. Copy the items, verify the destination, then delete the originals manually if intended, or move them within the same Drive.
 backend-error-drive-existing-target-move-unsupported = Iris cannot safely complete a Move onto an existing Google Drive file. The existing destination was left unchanged. To continue, Copy the item, verify the destination, then delete the source manually if intended.
+backend-error-private-staging = Iris could not create a private temporary folder at the destination. Choose a drive that supports owner-only folders or check the mount permissions.
 backend-error-recovery-file = Check the destination before retrying. A recovery file remains in the destination folder:
 backend-error-unsafe-merge = Cannot merge folders: a destination entry is a link, junction or non-folder.
 backend-error-link-unsupported = Iris could not transfer a symbolic link or junction. Its target was not copied.

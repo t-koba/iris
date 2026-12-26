@@ -48,6 +48,7 @@ use iris_auth::credential_manager::{
 use iris_auth::token::TokenSet;
 use iris_backends::localfs::adapter::LocalFsAdapter;
 use iris_backends::localfs::stable_id::get_stable_id as get_local_stable_id;
+use iris_backends::localfs::StagingError;
 use iris_backends::pcloud::adapter::PCloudAdapter;
 use iris_backends::pcloud::api_client::{
     PCloudApiClient, DEFAULT_PCLOUD_MAX_LIST_FOLDER_JSON_BYTES,
@@ -510,6 +511,7 @@ pub(crate) struct BackendErrorGuidance {
     drive_existing_target_move_unsupported: String,
     link_unsupported: String,
     unsafe_merge: String,
+    private_staging: String,
     recovery_file: String,
     cross_backend_move_unsupported: String,
     conflict: String,
@@ -536,6 +538,7 @@ impl BackendErrorGuidance {
             drive_existing_target_move_unsupported: tr(
                 "backend-error-drive-existing-target-move-unsupported",
             ),
+            private_staging: tr("backend-error-private-staging"),
             recovery_file: tr("backend-error-recovery-file"),
             unsafe_merge: tr("backend-error-unsafe-merge"),
             link_unsupported: tr("backend-error-link-unsupported"),
@@ -576,13 +579,13 @@ impl BackendErrorGuidance {
             }
             BackendError::Unsupported { .. } => &self.unsupported,
             BackendError::Conflict { .. } => &self.conflict,
-            BackendError::Internal(inner) => {
-                if let Some(file) = inner.downcast_ref::<iris_backends::localfs::BackupRemaining>()
-                {
-                    return format!("{} {}", self.recovery_file, file.0);
+            BackendError::Internal(inner) => match inner.downcast_ref::<StagingError>() {
+                Some(StagingError::BackupRemaining(file)) => {
+                    return format!("{} {file}", self.recovery_file)
                 }
-                &self.internal
-            }
+                Some(StagingError::NotPrivate) => &self.private_staging,
+                None => &self.internal,
+            },
         }
         .clone()
     }
@@ -647,7 +650,7 @@ fn relay_transfer_error(error: BackendError, guidance: &BackendErrorGuidance) ->
     // BackendError's Display prefixes Internal errors, while the job driver recognizes
     // this bare cancellation marker. Normalize only the adapter's exact representation.
     if let BackendError::Internal(inner) = &error {
-        if inner.is::<iris_backends::localfs::BackupRemaining>() {
+        if inner.is::<StagingError>() {
             return guidance.format_backend(error);
         }
         if inner.downcast_ref::<std::io::Error>().is_some_and(|error| {

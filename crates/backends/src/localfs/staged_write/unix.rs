@@ -1,4 +1,5 @@
 //! Never resolve payload or recovery files through the shared parent after reservation.
+use super::{internal, BackendError, StagingError};
 use rustix::fs::{self, AtFlags, Mode, OFlags, CWD};
 use std::fs::File;
 use std::io::{self, Seek};
@@ -16,22 +17,25 @@ fn same(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
 }
 
 impl Stage {
-    pub fn open(path: &Path) -> io::Result<Self> {
-        let dir = File::from(fs::open(
-            path,
-            OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?);
-        let meta = dir.metadata()?;
+    pub fn open(path: &Path) -> Result<Self, BackendError> {
+        let dir = File::from(
+            fs::open(
+                path,
+                OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| internal(e.into()))?,
+        );
+        let meta = dir.metadata().map_err(internal)?;
         if meta.uid() != rustix::process::geteuid().as_raw() {
-            return Err(io::Error::other("staging directory owner changed"));
+            return Err(BackendError::Internal(Box::new(StagingError::NotPrivate)));
         }
         let stage = Self { dir, data: None };
         if meta.mode() & 0o077 != 0 {
-            if stage.matches_dir(path)? {
+            if stage.matches_dir(path).map_err(internal)? {
                 let _ = std::fs::remove_dir(path);
             }
-            return Err(io::Error::other("staging directory is not private"));
+            return Err(BackendError::Internal(Box::new(StagingError::NotPrivate)));
         }
         Ok(stage)
     }

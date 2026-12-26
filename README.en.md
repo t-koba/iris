@@ -31,6 +31,8 @@ of photos, RAW images, video, and PDFs.
   the reported `.iris-write-…/original` in the destination folder before retrying. A crash may
   leave incomplete files. Do not edit the destination during transfer. Staging requires a writable parent
   directory and, on Linux and macOS, a filesystem that supports owner-only directories.
+  For example, Linux exFAT mounts set permissions for the entire volume. Check that you
+  own new folders and that the directory mask excludes group and other access (`dmask=0077`).
   On NFS, replacing a file requires locking and consistent file IDs;
   creating one requires no-replace rename or hard links. A connection loss during the final
   write can prevent recovery. Accelerated SSH transfers use a separate path.

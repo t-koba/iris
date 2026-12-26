@@ -41,6 +41,29 @@ mod credential_error_guidance_tests {
     }
 
     #[test]
+    fn transfer_guidance_distinguishes_private_folder_failure_from_recovery() {
+        for locale in ["en", "ja"] {
+            crate::i18n::initialize(Some(locale));
+            let guidance = BackendErrorGuidance::localized();
+            let message = |error: StagingError| {
+                relay_transfer_error(BackendError::Internal(Box::new(error)), &guidance)
+            };
+            assert_eq!(
+                message(StagingError::NotPrivate),
+                crate::i18n::tr("backend-error-private-staging")
+            );
+            let backup = ".iris-write-test/original";
+            assert_eq!(
+                message(StagingError::BackupRemaining(backup.into())),
+                format!(
+                    "{} {backup}",
+                    crate::i18n::tr("backend-error-recovery-file")
+                )
+            );
+        }
+    }
+
+    #[test]
     fn stale_source_listing_guidance_is_localized_and_captured_before_worker_execution() {
         use crate::i18n::{initialize, translations_of};
 
