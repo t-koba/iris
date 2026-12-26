@@ -821,7 +821,7 @@ impl AppRuntime {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err("transfer canceled".into()),
-                handle = self.mapped_download(src_path,dst) => handle,
+                handle = self.mapped_download(context.job_id, &cancel, src_path, dst) => handle,
             }
         } else {
             None

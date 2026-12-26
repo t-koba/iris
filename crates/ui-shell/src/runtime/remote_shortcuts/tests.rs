@@ -701,3 +701,40 @@ async fn uncanceled_admitted_batch_performs_effect() {
     }
     assert!(!fixture.runtime.has_active_transfer(&fixture.job_id));
 }
+
+#[tokio::test]
+async fn failed_ssh_setup_is_shared_by_siblings_but_not_the_next_copy() {
+    let temp = tempfile::tempdir().unwrap();
+    let mount = temp.path().join("mount");
+    std::fs::create_dir(&mount).unwrap();
+    let src = mount.join("photo.jpg");
+    std::fs::write(&src, b"jpeg").unwrap();
+    let dst = temp.path().join("copy.jpg");
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut map = mapping(&mount);
+    map.host = "127.0.0.1".into();
+    map.ssh_port = server.local_addr().unwrap().port();
+    map.auth = crate::remote_transport::SshAuthKind::DefaultKey;
+    let runtime = AppRuntime::initialize();
+    runtime.set_remote_transport_mappings(vec![map]);
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    let reject = async {
+        loop {
+            let (stream, _) = server.accept().await.unwrap();
+            attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            drop(stream);
+        }
+    };
+    let copy = async {
+        let cancel = CancellationToken::new();
+        for job in [JobId(1), JobId(2)] {
+            let read = || runtime.mapped_download(&job, &cancel, &src, &dst);
+            let (a, b) = tokio::join!(read(), read());
+            assert!(a.is_none() && b.is_none() && read().await.is_none());
+        }
+    };
+    tokio::select! {
+        _ = reject => unreachable!(),
+        _ = copy => assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 2),
+    }
+}

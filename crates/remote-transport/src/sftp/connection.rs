@@ -34,7 +34,7 @@ pub(super) const DEFAULT_KEY_CANDIDATES: [&str; 2] = ["id_ed25519", "id_ecdsa"];
 pub(super) type SshHandle = client::Handle<KnownHostsHandler>;
 
 /// SSH connection settings for SFTP, independent of a local mount or remote base path.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct SftpConnectionOptions {
     pub host: String,
     pub port: u16,

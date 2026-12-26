@@ -137,7 +137,7 @@ impl AppRuntime {
             job_manager,
             drive_overwrites: drive_overwrite::DriveOverwrites::default(),
             active_transfers: Mutex::new(HashMap::new()),
-            active_transfer_progress: Mutex::new(HashMap::new()),
+            transfer_jobs: Mutex::new(HashMap::new()),
             catalog,
             map_tile_cache_writes: AtomicU64::new(0),
             session_cache: if persistent_dir.is_some() || temporary_dir.is_some() {

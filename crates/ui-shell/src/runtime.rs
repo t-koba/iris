@@ -339,7 +339,8 @@ pub struct ConflictMetadata {
 }
 
 #[derive(Default)]
-struct ActiveJobProgress {
+struct TransferJob {
+    downloads: HashMap<String, Arc<remote_shortcuts::MappedSession>>,
     committed_bytes: u64,
     task_bytes: HashMap<TaskId, u64>,
 }
@@ -365,7 +366,7 @@ pub struct AppRuntime {
     job_manager: Arc<JobManager>,
     drive_overwrites: drive_overwrite::DriveOverwrites,
     active_transfers: Mutex<HashMap<u64, Arc<TransferControl>>>,
-    active_transfer_progress: Mutex<HashMap<u64, ActiveJobProgress>>,
+    transfer_jobs: Mutex<HashMap<u64, TransferJob>>,
     catalog: Arc<Mutex<CatalogRepository>>,
     map_tile_cache_writes: AtomicU64,
     session_cache: Option<SessionCache>,

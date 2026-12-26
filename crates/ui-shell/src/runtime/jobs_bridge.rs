@@ -392,7 +392,7 @@ impl AppRuntime {
         // In-flight items retain their canceled control; later admissions see Canceled.
         self.job_manager.cancel_job(job_id);
         self.drive_overwrites.discard_unchanged(job_id, None);
-        self.clear_active_job_progress(job_id);
+        self.clear_transfer_job(job_id);
         if active.contains_key(&job_id.0) {
             let _ = self
                 .job_store
@@ -438,7 +438,7 @@ impl AppRuntime {
             return;
         }
         active.remove(&job_id.0);
-        self.clear_active_job_progress(job_id);
+        self.clear_transfer_job(job_id);
         self.persist_job_state(job_id, JobState::Completed);
         self.job_manager.update_state(job_id, JobState::Completed);
     }
@@ -451,7 +451,7 @@ impl AppRuntime {
         if self.job_manager.get_state(job_id) == Some(JobState::Canceled) {
             return;
         }
-        self.clear_active_job_progress(job_id);
+        self.clear_transfer_job(job_id);
         self.persist_job_state(job_id, JobState::Failed);
         self.job_manager.update_state(job_id, JobState::Failed);
     }
@@ -498,7 +498,7 @@ impl AppRuntime {
         task_bytes_completed: u64,
     ) -> u64 {
         let mut guard = self
-            .active_transfer_progress
+            .transfer_jobs
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let tracker = guard.entry(job_id.0).or_default();
@@ -517,7 +517,7 @@ impl AppRuntime {
         committed_delta: Option<u64>,
     ) -> u64 {
         let mut guard = self
-            .active_transfer_progress
+            .transfer_jobs
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let tracker = guard.entry(job_id.0).or_default();
@@ -529,8 +529,8 @@ impl AppRuntime {
         tracker.committed_bytes + tracker.task_bytes.values().copied().sum::<u64>()
     }
 
-    pub(super) fn clear_active_job_progress(&self, job_id: &JobId) {
-        self.active_transfer_progress
+    pub(super) fn clear_transfer_job(&self, job_id: &JobId) {
+        self.transfer_jobs
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .remove(&job_id.0);
