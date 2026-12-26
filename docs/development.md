@@ -76,7 +76,7 @@ FFmpeg の security ページは CVE の修正を主に major release ごとに�
 
 ### SFTP / SMB の結合テスト
 
-Docker で SFTP サーバーと Samba を立ち上げ、実際に転送します（数分かかります）。
+Docker で SFTP サーバーと Samba を立ち上げ、実際に転送します（数分かかります）。テスト用サーバーのホスト側ポートは `127.0.0.1` にのみ割り当てます。
 
 ```bash
 ./scripts/perf-transfer-containers.sh

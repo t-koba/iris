@@ -113,6 +113,7 @@ printf 'peer diagnostic\n' >"$test_root/logs/log.172.17.0.1"
 printf 'nmbd diagnostic\n' >"$test_root/logs/log.nmbd"
 printf 'smbd iris diagnostic\nAuth: user [iris] with [NTLMv2] status [NT_STATUS_LOGON_FAILURE]\nmid 17, CreditCharge: 0, NeededCharge: 1\nCreditCharge too low, given 0, needed 1\nsmbd_smb2_request_find_done: in_output_buffer_length = 65536\nsmbd_smb2_request_find_done: out_output_buffer.length = 0\n' >"$test_root/logs/log.smbd"
 report_logs
+grep -Fxq "<127.0.0.1:${IRIS_PERF_SMB_PORT:-1445}:445>" "$test_root/docker-args"
 grep -Fxq '<--pull=never>' "$test_root/docker-args"
 grep -Fxq "<sha256:$(printf '%064d' 0)>" "$test_root/docker-args"
 grep -Fxq '<log level = 2>' "$test_root/docker-args"

@@ -56,7 +56,7 @@ Environment:
   IRIS_PERF_SMALL_FILES      Number of small files (default: 1000).
   IRIS_PERF_SMALL_BYTES      Small-file size in bytes (default: 16384).
   IRIS_PERF_SFTP_IMAGE       SFTP container image (default: atmoz/sftp:alpine).
-  IRIS_PERF_SFTP_PORT        Host SFTP port (default: 2222).
+  IRIS_PERF_SFTP_PORT        Loopback SFTP port (default: 2222).
   IRIS_PERF_SFTP_SECURITY_SMOKE=1 test group14 rekeys and DH groups 16/18.
   IRIS_PERF_READY_TIMEOUT_SECONDS Readiness deadline (default: 60).
   IRIS_PERF_SSH_KEYSCAN_TIMEOUT_SECONDS Per-scan timeout (default: 5).
@@ -71,7 +71,7 @@ Environment:
                              (requires Linux, sudo, debootstrap, archive keyring).
   IRIS_PERF_DEBIAN_KEYRING   Host archive keyring for that build (default:
                              /usr/share/keyrings/debian-archive-keyring.gpg).
-  IRIS_PERF_SMB_PORT         Host SMB port (default: 1445).
+  IRIS_PERF_SMB_PORT         Loopback SMB port (default: 1445).
   IRIS_PERF_SMB_MOUNT        Existing SMB mount path to benchmark. If unset,
                              macOS is auto-mounted; Linux prints mount guidance.
   IRIS_PERF_SFTP_BASELINE    Compare to a trusted dev sftp_perf_transfer binary.
@@ -391,7 +391,7 @@ start_native_samba() {
     echo "native Samba requires an unprivileged Unix account with a simple short name" >&2
     return 2
   fi
-  if [[ ! "$smb_port" =~ ^[0-9]{4,5}$ ]] || ! (( 10#$smb_port >= 1024 && 10#$smb_port <= 65535 )); then
+  if (( smb_port < 1024 )); then
     echo "native Samba requires an SMB port in 1024-65535" >&2
     return 2
   fi
@@ -482,7 +482,7 @@ start_samba() {
   local samba_args=(
     run -d --pull=never
     --name "$smb_container"
-    -p "$smb_port:445"
+    -p "127.0.0.1:$smb_port:445"
     -v "$work_root/samba-share:/mount"
     "$smb_image"
   )
@@ -697,6 +697,15 @@ cleanup() {
   exit "$status"
 }
 
+validate_port() {
+  if [[ ! "$2" =~ ^[1-9][0-9]{0,4}$ ]] || (( $2 > 65535 )); then
+    echo "$1 must be a port number in 1-65535" >&2
+    exit 2
+  fi
+}
+
+if [[ "$skip_smb" != 1 ]]; then validate_port IRIS_PERF_SMB_PORT "$smb_port"; fi
+if [[ "$skip_sftp" != 1 ]]; then validate_port IRIS_PERF_SFTP_PORT "$sftp_port"; fi
 validate_timeout IRIS_PERF_READY_TIMEOUT_SECONDS "$ready_timeout"
 validate_timeout IRIS_PERF_SSH_KEYSCAN_TIMEOUT_SECONDS "$ssh_keyscan_timeout"
 if [[ "$sftp_security_smoke" != "0" && "$sftp_security_smoke" != "1" ]]; then
