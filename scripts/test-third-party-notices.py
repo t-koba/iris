@@ -117,6 +117,29 @@ class ThirdPartyNoticesTests(unittest.TestCase):
                       document.decode("utf-8"))
         self.assertEqual(manifest["public_dedications"][0]["license_id"], "CC0-1.0")
 
+    def test_shared_apache_fallback_needs_each_grant_and_complete_terms(self):
+        terms = "Full terms"
+        grant = "Copyright beta. Apache grant."
+        evidence = {"terms_sha256": notices.sha256(terms.encode()),
+                    "grant_sha256": {"beta-1": notices.sha256(grant.encode())},
+                    "mit_alternative_sha256": {}}
+        packages = {name: dict(name=name, version="1", declared_license="Apache-2.0")
+                    for name in ("alpha", "beta")}
+        roots = {name: self.root / name for name in packages}
+        for root in roots.values():
+            root.mkdir()
+        row = {"used_by": [{"crate": {"id": name}} for name in packages]}
+        (roots["beta"] / "LICENSE").write_text(grant, encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "alpha-1"):
+            notices.apache_package_rows(row, packages, roots, evidence)
+        (roots["alpha"] / "LICENSE").write_text(terms, encoding="utf-8")
+        resolved = notices.apache_package_rows(row, packages, roots, evidence)
+        self.assertEqual({r["text"]: r["used_by"] for r in resolved},
+                         {terms: row["used_by"], grant: row["used_by"][1:]})
+        (roots["beta"] / "LICENSE").write_text("different grant", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "beta-1"):
+            notices.apache_package_rows(row, packages, roots, evidence)
+
     def test_canonical_mit_text_cannot_replace_missing_package_evidence(self):
         self.license_path.unlink()
         self.data["licenses"][0].update(text="Canonical MIT terms\n", source_path=None)

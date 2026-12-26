@@ -493,6 +493,55 @@ def is_license_filename(name: str) -> bool:
         for prefix in ("LICENSE", "LICENCE", "COPYING"))
 
 
+def apache_package_rows(row: dict, packages: dict, roots: dict, evidence: dict) -> list[dict]:
+    """Split cargo-about's shared canonical fallback by actual shipped evidence."""
+    rows = {}
+    grants = []
+    shared_terms = None
+    for usage in sorted(row["used_by"], key=lambda item: item["crate"]["id"]):
+        package_id = usage["crate"]["id"]
+        if package_id not in packages:
+            continue
+        package = packages[package_id]
+        key = f"{package['name']}-{package['version']}"
+        # This row supplies one requirement; other rows (e.g. Unicode-3.0)
+        # still apply to conjunctive expressions.
+        expression = package["declared_license"]
+        require("Apache-2.0" in re.findall(r"[A-Za-z0-9][A-Za-z0-9.+-]*", expression),
+                f"no Apache-2.0 declaration for {key}")
+        root = roots[package_id]
+        require(root.is_dir() and not root.is_symlink(), f"missing package source for {key}")
+        for path in sorted(root.iterdir()):
+            if not is_license_filename(path.name) or path.is_symlink() or not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8")
+            digest = sha256(text.encode())
+            license_id = "Apache-2.0"
+            # Compare the terms (sections 1–9), not the optional application appendix.
+            # The rendered document retains the complete original file, not normalized text.
+            terms, _, appendix = " ".join(text.split()).partition("END OF TERMS AND CONDITIONS")
+            terms = terms.strip().replace("https://www.apache.org/licenses/", "http://www.apache.org/licenses/")
+            if sha256(terms.encode()) == evidence["terms_sha256"]:
+                if not appendix and shared_terms is None:
+                    shared_terms = digest
+            elif digest == evidence["grant_sha256"].get(key):
+                grants.append(usage)
+            elif "MIT" in expression.split(" OR ") and digest == evidence["mit_alternative_sha256"].get(key):
+                license_id = "MIT"
+            else:
+                continue
+            resolved = rows.setdefault(digest, {"id": license_id, "source_path": str(path),
+                                                "text": text, "used_by": []})
+            resolved["used_by"].append(usage)
+            break
+        else:
+            raise ValueError(f"no verified Apache license or pinned alternative for {key}")
+    if grants:
+        require(shared_terms is not None, "Apache package grants require complete packaged terms")
+        rows[shared_terms]["used_by"].extend(grants)
+    return list(rows.values())
+
+
 def parse_about_data(data: dict, target: str, tree_output: str) -> tuple[list[dict], list[dict], list[dict], list[dict], dict]:
     require(isinstance(data, dict), "invalid cargo-about JSON")
     licenses = data.get("licenses")
@@ -545,8 +594,14 @@ def parse_about_data(data: dict, target: str, tree_output: str) -> tuple[list[di
     packages = sorted(reported.values(), key=lambda row: (row["name"].casefold(), row["version"], row["id"]))
     package_ids = set(reported)
     package_license_ids = {package_id: set() for package_id in package_ids}
-    license_texts = []
+    resolved = []
     for row in licenses:
+        if row.get("id") == "Apache-2.0" and row.get("source_path") is None:
+            resolved.extend(apache_package_rows(row, reported, roots, policy["cargo_apache_package_evidence"]))
+        else:
+            resolved.append(row)
+    texts = {}
+    for row in resolved:
         require(isinstance(row, dict), "invalid cargo-about license row")
         license_id, text = row.get("id"), row.get("text")
         source = row.get("source_path")
@@ -606,11 +661,13 @@ def parse_about_data(data: dict, target: str, tree_output: str) -> tuple[list[di
             source_kind = "canonical-public-dedication"
         require(not re.search(r"<\s*(?:year|copyright\s+holders?|copyright\s+holder)\s*>", text, re.I),
                 "unresolved license placeholder for dependency package(s): " + ", ".join(package_names))
-        text_bytes = text.encode("utf-8")
-        license_texts.append({
-            "id": license_id, "sha256": sha256(text_bytes), "source_sha256": sha256(source_bytes),
-            "source_kind": source_kind, "package_ids": package_ids_for_license, "text": text,
+        digest = sha256(source_bytes)
+        entry = texts.setdefault((license_id, digest), {
+            "id": license_id, "sha256": digest, "source_sha256": digest,
+            "source_kind": source_kind, "package_ids": [], "text": text,
         })
+        entry["package_ids"] = sorted(set(entry["package_ids"]).union(package_ids_for_license))
+    license_texts = list(texts.values())
     require(all(package_license_ids[package_id] for package_id in package_ids),
             "a linked runtime dependency has no resolved license text")
     for clarification in clarifications:

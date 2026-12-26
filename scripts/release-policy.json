@@ -118,6 +118,18 @@
     "macos": "Iris.app/Contents/Resources/THIRD-PARTY-NOTICES.txt",
     "windows": "Iris/THIRD-PARTY-NOTICES.txt"
   },
+  "cargo_apache_package_evidence": {
+    "terms_sha256": "09ae9bf1886f530f7338889ef805f37b288ec6adedd1e1e32058921acf05a782",
+    "grant_sha256": {
+      "etagere-0.2.15": "2d56a37f3d1e461f6b1539ab94e0e6bcc55443e376098aee85ac3b2890860290",
+      "kem-0.3.0": "f25e815326bb6e7efb7baf7eeca7f096cd05bc1af9bb7c408984db61bd69e304",
+      "md5-0.8.1": "2096783a9b939ae2a3a4789d9696740cec1a72ac04ccf8a7972d436fd0e7b240",
+      "pdfium-render-0.9.5": "819dfb7c49a24bec7511f29304478d67f272bfd1f976b728095f2eb2c522791c"
+    },
+    "mit_alternative_sha256": {
+      "guillotiere-0.6.2": "7e98bed7f100747aaae7d82ab94fbe6b76fd6b84b09a3aaa413bff8196d0fbb1"
+    }
+  },
   "cargo_public_dedication_licenses": [
     "CC0-1.0",
     "WTFPL"
