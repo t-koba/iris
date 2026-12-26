@@ -31,7 +31,7 @@ This is Iris's first public release. **Keep backups of irreplaceable data** and 
 
 - **Jobs:** “Finishing…” means Iris may still be saving or checking the copy. Pause takes effect at a safe checkpoint. A paused move waits for Resume before removing the original.
 - **After restarting:** Reconnect the drive or account (same drive letter on Windows), then choose **Jobs → Resume**. Undo covers only files transferred after resuming. Let each Undo or Redo finish before starting another.
-- **Linux and macOS:** When moving a regular file to a new name on another disk, Iris saves and verifies the copy before sending the original to Trash. It keeps the original if it detects a change to the copy. Using SSH no longer hides Copy Undo on mounts that support local Trash. Iris checks temporary read permissions and limits access if the destination group differs. Overwrites need a private staging folder. New files on NFS require hard links. On Linux, moving files between disks and undoing copies require a user-owned Trash on the same filesystem. Iris tries a private Trash at the volume root if the shared Trash is unavailable.
+- **Linux and macOS:** When moving a regular file to a new name on another disk, Iris saves and verifies the copy before sending the original to Trash. It keeps the original if it detects a change to the copy. On mounts that support local Trash, you can undo new copies in either direction with or without SSH. Iris checks temporary read permissions and limits access if the destination group differs. Overwrites need a private staging folder. New files on NFS require hard links. On Linux, moving files between disks and undoing copies require a user-owned Trash on the same filesystem. Iris tries a private Trash at the volume root if the shared Trash is unavailable.
 - **Windows:** Confirm each file separately when moving between NTFS and a mapped share. Use recovery, not Undo: restore local originals via **Jobs → View Move records**. On the share, rename the `.iris-recovery` file back to its original name.
 
 ### SFTP and mounted shares
@@ -81,7 +81,7 @@ Iris はローカルディスク、ネットワーク共有（SMB/NFS）、読�
 
 - **ジョブ:** 「完了処理中…」ではコピーの保存や照合が続いていることがあります。一時停止は安全に中断できる時点で有効になります。移動を一時停止した場合は再開するまで元ファイルを削除しません。
 - **再起動後:** ドライブやアカウントに再接続し（Windows では同じドライブ文字）、「ジョブ」で「再開」を選びます。元に戻せるのは再開後の転送分だけです。「元に戻す」「やり直す」は 1 回ずつ完了を待ってください。
-- **Linux・macOS:** 通常ファイルを別のディスクの新しい名前に移動するときは、コピーを保存・照合してから原本をゴミ箱に移します。コピーの変更を検出すると原本を残します。ローカルのゴミ箱を使えるマウントでは SSH 経由のコピーも元に戻せます。一時ファイルの読み取り権限を確認し、移動先のグループが異なる場合はアクセスを制限します。上書きには非公開の作業フォルダー、NFS での新規作成にはハードリンクが必要です。Linux ではディスク間のファイル移動やコピーの取り消しに同じファイルシステム上の自分専用のゴミ箱が必要です。共有ゴミ箱が使えない場合はボリューム直下の個人用ゴミ箱を試します。
+- **Linux・macOS:** 通常ファイルを別のディスクの新しい名前に移動するときは、コピーを保存・照合してから原本をゴミ箱に移します。コピーの変更を検出すると原本を残します。ローカルのゴミ箱を使えるマウントでは SSH の有無にかかわらず、どちら向きの新規コピーも元に戻せます。一時ファイルの読み取り権限を確認し、移動先のグループが異なる場合はアクセスを制限します。上書きには非公開の作業フォルダー、NFS での新規作成にはハードリンクが必要です。Linux ではディスク間のファイル移動やコピーの取り消しに同じファイルシステム上の自分専用のゴミ箱が必要です。共有ゴミ箱が使えない場合はボリューム直下の個人用ゴミ箱を試します。
 - **Windows:** NTFS と共有ドライブの間で移動するときはファイルごとに確認します。保持した原本は「元に戻す」ではなく、ローカルなら「ジョブ」→「移動記録を表示」から復元します。共有上では `.iris-recovery` の付いたファイルを元の名前に戻してください。
 
 #### SFTP とマウントした共有

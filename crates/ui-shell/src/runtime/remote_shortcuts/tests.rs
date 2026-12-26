@@ -161,10 +161,6 @@ async fn mapped_ssh_container() {
     map.ssh_password = env::var("IRIS_FIXTURE_PASSWORD").unwrap();
     let local = tempfile::tempdir().unwrap();
     let runtime = AppRuntime::initialize_in(&local.path().join("runtime"));
-    runtime
-        .register_network_mount(&mount, NetworkMountProtocol::Nfs)
-        .unwrap();
-    runtime.set_remote_transport_mappings(vec![map.clone()]);
     let source = local.path().join("original");
     let payload: Vec<_> = (0u32..600_000).flat_map(u32::to_le_bytes).collect();
     fs::write(&source, &payload).unwrap();
@@ -181,6 +177,47 @@ async fn mapped_ssh_container() {
             0,
         )
     };
+    let undo_copy = async |path: &Path, result: crate::runtime::TransferItemOutcome| {
+        assert!(result.applied && result.undoable && runtime.can_undo_local_copy(path));
+        assert_eq!(fs::read(path).unwrap(), payload);
+        runtime
+            .delete_copy_revision(
+                path,
+                &result.install_receipt.unwrap(),
+                &runtime.backend_error_guidance(),
+            )
+            .await
+            .unwrap();
+        assert!(!path.exists());
+    };
+    // Native mounts (including Linux CIFS) share the local backend ID. Use
+    // another filesystem so only the device check distinguishes these ends.
+    let tmpfs = tempfile::tempdir_in("/dev/shm").unwrap();
+    let native = tmpfs.path().join("original");
+    fs::write(&native, &payload).unwrap();
+    for (job, route) in [(10, Route::Upload), (11, Route::Mount)] {
+        runtime.set_remote_transport_mappings(if route == Route::Upload {
+            vec![map.clone()]
+        } else {
+            Vec::new()
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let result = STAGE_READY
+            .scope(
+                Box::new(move |r| tx.send(r).unwrap()),
+                copy(job, &native, &remote, 0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rx.try_recv().unwrap(), route);
+        undo_copy(&remote, result).await;
+        runtime.complete_job(&JobId(job));
+    }
+    assert_eq!(fs::read(&native).unwrap(), payload);
+    runtime
+        .register_network_mount(&mount, NetworkMountProtocol::Nfs)
+        .unwrap();
+    runtime.set_remote_transport_mappings(vec![map.clone()]);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let undoable = STAGE_READY
         .scope(Box::new(move |route| tx.send(route).unwrap()), async {
@@ -202,17 +239,7 @@ async fn mapped_ssh_container() {
                     assert!(previous.upgrade().is_some(), "reconnected between files");
                 }
                 assert_eq!(rx.try_recv().unwrap(), expected);
-                assert_eq!(fs::read(&download).unwrap(), payload);
-                assert!(downloaded.undoable);
-                runtime
-                    .delete_copy_revision(
-                        &download,
-                        &downloaded.install_receipt.unwrap(),
-                        &runtime.backend_error_guidance(),
-                    )
-                    .await
-                    .unwrap();
-                assert!(!download.exists());
+                undo_copy(&download, downloaded).await;
                 runtime.complete_job(&JobId(job));
             }
             uploaded.undoable
