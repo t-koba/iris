@@ -44,6 +44,51 @@ fn job_persistence_failure_does_not_start_the_pending_transfer() {
     );
 }
 
+#[test]
+fn queued_events_cannot_restart_a_paused_or_canceled_transfer() {
+    use crate::messages::JobMessage;
+    let mut state = AppState::default();
+    let id = running_transfer(&mut state, 1, 1);
+    state.pending_operation.as_mut().unwrap().persisted = false;
+    for event in [
+        JobMessage::Pause(id.clone()),
+        JobMessage::RuntimeState(id.clone(), JobState::Queued),
+        JobMessage::Persisted(id.clone()),
+    ] {
+        let _ = update(&mut state, event.into());
+    }
+    assert_eq!(state.jobs[0].state, JobState::Paused);
+    assert_eq!(state.pending_operation.as_ref().unwrap().in_flight, 0);
+    for event in [
+        JobMessage::Cancel(id.clone()),
+        JobMessage::RuntimeState(id.clone(), JobState::Running),
+        JobMessage::Pause(id),
+    ] {
+        let _ = update(&mut state, event.into());
+    }
+    assert_eq!(state.jobs[0].state, JobState::Canceled);
+}
+
+#[test]
+fn live_bytes_are_not_counted_again_when_files_finish() {
+    let mut state = AppState::default();
+    let id = running_transfer(&mut state, 2, 2);
+    let _ = process_pending_operation(&mut state);
+    let progress = ProgressInfo::single_file(15, None, false);
+    let _ = update(
+        &mut state,
+        crate::messages::JobMessage::RuntimeProgress(id.clone(), progress).into(),
+    );
+    for index in 0..2 {
+        let _ = update(
+            &mut state,
+            Message::PendingItemCompleted(id.clone(), index, 0, item_done()),
+        );
+    }
+    assert_eq!(state.jobs[0].progress.bytes_completed, 20);
+    assert_eq!(state.jobs[0].progress.bytes_total, None);
+}
+
 fn item_done() -> Result<crate::messages::PendingItemResult, TransferFailure> {
     Ok(crate::messages::PendingItemResult {
         bytes_completed: 10,

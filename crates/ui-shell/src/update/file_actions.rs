@@ -547,28 +547,27 @@ fn handle_pending_item_completed(state: &mut AppState, message: Message) -> Task
         return Task::none();
     }
 
-    let is_current_job = state
-        .pending_operation
-        .as_ref()
-        .is_some_and(|pending| pending.job_id == job_id);
     match result {
         Ok(item_result) => {
-            if let Some(job) = state.jobs.iter_mut().find(|j| j.id == job_id) {
-                // Skipped files are done too, so progress still reaches the total.
-                job.progress.files_completed += 1;
-                job.progress.bytes_completed += item_result.bytes_completed;
-                // Estimate bytes_total from the average of the completed files.
-                if job.progress.bytes_total.is_none() && job.progress.files_completed > 0 {
-                    if let Some(files_total) = job.progress.files_total {
-                        let avg_per_file =
-                            job.progress.bytes_completed / job.progress.files_completed;
-                        job.progress.bytes_total = Some(avg_per_file * files_total);
-                    }
-                }
-                update_job_speed(job);
-            }
-            if !is_current_job {
+            let Some(pending) = state
+                .pending_operation
+                .as_mut()
+                .filter(|p| p.job_id == job_id)
+            else {
                 return Task::none();
+            };
+            pending.committed_bytes = pending
+                .committed_bytes
+                .saturating_add(item_result.bytes_completed);
+            if let Some(job) = state.jobs.iter_mut().find(|j| j.id == job_id) {
+                job.progress.files_completed += 1;
+                // Runtime progress can already include this file and its siblings.
+                job.progress.bytes_completed = if pending.in_flight <= 1 {
+                    pending.committed_bytes
+                } else {
+                    job.progress.bytes_completed.max(pending.committed_bytes)
+                };
+                update_job_speed(job);
             }
             let drive_overwrite_undo_recorded = item_result.drive_overwrite_undo_recorded;
             let remote_copy_without_guard = item_result.applied
@@ -576,37 +575,31 @@ fn handle_pending_item_completed(state: &mut AppState, message: Message) -> Task
                     item_result.install_receipt,
                     Some(crate::undo::InstallReceipt::Remote(_))
                 )
-                && state
-                    .pending_operation
-                    .as_ref()
-                    .filter(|pending| pending.job_id == job_id && !pending.is_move)
-                    .and_then(|pending| pending.items.get(index))
-                    .is_some_and(|item| {
-                        is_remote_undo_path(Path::new(&item.destination_path))
-                            || app_runtime().has_mapped_parent(Path::new(&item.destination_path))
-                    });
-            if let Some(pending) = &mut state.pending_operation {
-                if drive_overwrite_undo_recorded {
-                    pending.drive_overwrite_receipts.insert(index);
-                } else {
-                    pending.drive_overwrite_receipts.remove(&index);
-                }
-                pending.failure_titles.remove(&index);
-                pending.drive_move_retries.remove(&index);
-                if !item_result.applied {
-                    pending.mark_skipped(index);
-                } else if let Some(item) = pending.items.get_mut(index) {
-                    item.installed_path = item_result.installed_path.clone();
-                    item.undoable = item_result.undoable && !remote_copy_without_guard;
-                    if let Some(receipt) = item_result.exact_move {
-                        pending.exact_moves.insert(index, receipt);
-                    }
-                    if let Some(guard) = item_result.install_receipt {
-                        pending.install_receipts.insert(index, guard);
-                    }
-                }
-                pending.in_flight = pending.in_flight.saturating_sub(1);
+                && !pending.is_move
+                && pending.items.get(index).is_some_and(|item| {
+                    is_remote_undo_path(Path::new(&item.destination_path))
+                        || app_runtime().has_mapped_parent(Path::new(&item.destination_path))
+                });
+            if drive_overwrite_undo_recorded {
+                pending.drive_overwrite_receipts.insert(index);
+            } else {
+                pending.drive_overwrite_receipts.remove(&index);
             }
+            pending.failure_titles.remove(&index);
+            pending.drive_move_retries.remove(&index);
+            if !item_result.applied {
+                pending.mark_skipped(index);
+            } else if let Some(item) = pending.items.get_mut(index) {
+                item.installed_path = item_result.installed_path.clone();
+                item.undoable = item_result.undoable && !remote_copy_without_guard;
+                if let Some(receipt) = item_result.exact_move {
+                    pending.exact_moves.insert(index, receipt);
+                }
+                if let Some(guard) = item_result.install_receipt {
+                    pending.install_receipts.insert(index, guard);
+                }
+            }
+            pending.in_flight = pending.in_flight.saturating_sub(1);
             return process_pending_operation(state);
         }
         Err(failure) if failure.is_cancellation() => {

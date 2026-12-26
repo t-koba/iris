@@ -197,14 +197,9 @@ pub fn process_pending_operation(state: &mut AppState) -> Task<Message> {
         };
         // A retry owns an already verified install, not an ordinary name conflict.
         if pending.drive_move_retries.contains_key(&index) {
-            let base_bytes = state
-                .jobs
-                .iter()
-                .find(|job| job.id == pending.job_id)
-                .map_or(0, |job| job.progress.bytes_completed);
             let pending = state.pending_operation.as_mut().expect("current operation");
             let _ = pending.take_next_index();
-            return dispatch_pending_item(pending, index, ConflictResolution::Fail, base_bytes);
+            return dispatch_pending_item(pending, index, ConflictResolution::Fail);
         }
         let item = pending.items[index].clone();
         let job_id = pending.job_id.clone();
@@ -223,12 +218,6 @@ pub fn process_pending_operation(state: &mut AppState) -> Task<Message> {
             move |result| Message::ConflictCheckCompleted(job_id.clone(), index, result),
         );
     };
-    let base_bytes = state
-        .jobs
-        .iter()
-        .find(|job| job.id == pending.job_id)
-        .map(|job| job.progress.bytes_completed)
-        .unwrap_or(0);
 
     // Keep up to `max_in_flight` transfers running: each completion starts the next file, so a
     // slow file does not hold back the others.
@@ -240,12 +229,7 @@ pub fn process_pending_operation(state: &mut AppState) -> Task<Message> {
         let Some(index) = pending.take_next_index() else {
             break;
         };
-        tasks.push(dispatch_pending_item(
-            pending,
-            index,
-            resolution.clone(),
-            base_bytes,
-        ));
+        tasks.push(dispatch_pending_item(pending, index, resolution.clone()));
     }
     Task::batch(tasks)
 }
@@ -453,12 +437,6 @@ pub fn apply_conflict_resolution(
     state: &mut AppState,
     resolution: ConflictResolution,
 ) -> Task<Message> {
-    let base_bytes = state
-        .pending_operation
-        .as_ref()
-        .and_then(|pending| state.jobs.iter().find(|job| job.id == pending.job_id))
-        .map(|job| job.progress.bytes_completed)
-        .unwrap_or(0);
     let Some(pending) = &mut state.pending_operation else {
         return Task::none();
     };
@@ -466,7 +444,7 @@ pub fn apply_conflict_resolution(
         return Task::none();
     };
     pending.conflict_check_pending = false;
-    dispatch_pending_item(pending, index, resolution, base_bytes)
+    dispatch_pending_item(pending, index, resolution)
 }
 
 /// Retry: the failed items start again (before new ones); Skip: they are recorded as skipped.
@@ -572,6 +550,11 @@ pub(crate) fn restore_replay_entry(state: &mut AppState, replay: Vec<ReplayResto
 
 /// Cancels a job in the runtime and marks it canceled in the UI state.
 pub fn cancel_job_state(state: &mut AppState, job_id: &JobId) -> Task<Message> {
+    if state.jobs.iter().any(|job| {
+        job.id == *job_id && matches!(job.state, JobState::Completed | JobState::Canceled)
+    }) {
+        return Task::none();
+    }
     dismiss_job_decisions(state, job_id);
     if state.resuming_job.as_ref() == Some(job_id) {
         state.resuming_job = None;
@@ -579,6 +562,7 @@ pub fn cancel_job_state(state: &mut AppState, job_id: &JobId) -> Task<Message> {
     app_runtime().cancel_job(job_id);
     if let Some(job) = state.jobs.iter_mut().find(|job| job.id == *job_id) {
         job.state = JobState::Canceled;
+        reset_job_speed(job);
     }
     let cleanup = retire_uploads(job_id);
     let Some(pending) = state
@@ -600,7 +584,6 @@ fn dispatch_pending_item(
     pending: &mut PendingFileOperation,
     task_index: usize,
     resolution: ConflictResolution,
-    base_bytes_completed: u64,
 ) -> Task<Message> {
     pending.in_flight += 1;
     // Capture the notice title on the UI thread alongside the runtime's error guidance.
@@ -621,7 +604,7 @@ fn dispatch_pending_item(
         pending.is_move,
         pending.retained_move,
         resolution,
-        base_bytes_completed,
+        pending.committed_bytes,
     );
 
     Task::perform(

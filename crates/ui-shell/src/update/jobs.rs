@@ -277,9 +277,15 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
             return apply_persisted_job(state, &job_id);
         }
         JobMessage::Pause(job_id) => {
-            app_runtime().pause_job(&job_id);
-            // Stop starting new files right away, not only once the runtime reports the state.
-            set_job_state_if(state, &job_id, JobState::Running, JobState::Paused);
+            if let Some(job) = state
+                .jobs
+                .iter_mut()
+                .find(|job| job.id == job_id && job.state == JobState::Running)
+            {
+                job.state = JobState::Paused;
+                reset_job_speed(job);
+                app_runtime().pause_job(&job_id);
+            }
         }
         JobMessage::Resume(ref job_id) | JobMessage::Retry(ref job_id)
             if state.file_operation_busy(Some(job_id)) =>
@@ -297,9 +303,15 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
             if state.pending_operation.is_none() {
                 return resume_restored_job(state, &job_id);
             }
-            app_runtime().resume_job(&job_id);
-            set_job_state_if(state, &job_id, JobState::Paused, JobState::Running);
-            return process_pending_operation(state);
+            if let Some(job) = state
+                .jobs
+                .iter_mut()
+                .find(|job| job.id == job_id && job.state == JobState::Paused)
+            {
+                job.state = JobState::Running;
+                app_runtime().resume_job(&job_id);
+                return process_pending_operation(state);
+            }
         }
         JobMessage::Cancel(job_id) => return cancel_job_state(state, &job_id),
         JobMessage::Retry(job_id) => {
@@ -312,26 +324,24 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
             return resolve_failed_items(state, &job_id, true);
         }
         JobMessage::RuntimeProgress(job_id, progress) => {
-            if let Some(job) = state.jobs.iter_mut().find(|j| j.id == job_id) {
+            if let Some(job) = state.jobs.iter_mut().find(|j| {
+                j.id == job_id && matches!(j.state, JobState::Running | JobState::WaitingRemote)
+            }) {
                 job.progress.bytes_completed = progress.bytes_completed;
                 job.progress.bytes_total = progress.bytes_total;
                 update_job_speed(job);
             }
         }
-        JobMessage::RuntimeState(job_id, job_state) => {
-            // Files still finishing report Running, but the job waits for the user's decision.
-            let awaits_decision = state
-                .pending_operation
-                .as_ref()
-                .is_some_and(|pending| pending.job_id == job_id && !pending.failed.is_empty());
-            if awaits_decision && job_state == JobState::Running {
-                return Task::none();
-            }
+        JobMessage::RuntimeState(job_id, phase) => {
+            // Only the worker's live phase comes from the subscription. Queued
+            // and control echoes may arrive after pause, cancel or completion.
             if let Some(job) = state.jobs.iter_mut().find(|j| j.id == job_id) {
-                job.state = job_state.clone();
-                if !matches!(job_state, JobState::Running) {
-                    reset_job_speed(job);
+                match (&job.state, &phase) {
+                    (JobState::Running, JobState::WaitingRemote) => reset_job_speed(job),
+                    (JobState::WaitingRemote, JobState::Running) => (),
+                    _ => return Task::none(),
                 }
+                job.state = phase;
             }
         }
     }
@@ -380,16 +390,6 @@ fn apply_persisted_job(state: &mut AppState, job_id: &JobId) -> Task<Message> {
         app_runtime().cancel_job(job_id);
     }
     Task::none()
-}
-
-fn set_job_state_if(state: &mut AppState, job_id: &JobId, from: JobState, to: JobState) {
-    if let Some(job) = state
-        .jobs
-        .iter_mut()
-        .find(|job| job.id == *job_id && job.state == from)
-    {
-        job.state = to;
-    }
 }
 
 /// Read before resuming: a retained Move needs a new proposal after restart.

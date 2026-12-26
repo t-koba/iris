@@ -239,6 +239,8 @@ pub struct PendingFileOperation {
     /// Transfer tasks whose destination outcome has not been settled yet. Conflict metadata
     /// checks are tracked separately because they never write to a destination.
     pub in_flight: usize,
+    /// Only settled items, never the live aggregate that includes ongoing transfers.
+    pub(crate) committed_bytes: u64,
     pub conflict_check_pending: bool,
     pub undo_action: Option<PendingUndoAction>,
     /// Items that failed and wait for Retry, Skip or Abort; nothing new starts meanwhile.
@@ -282,6 +284,7 @@ impl PendingFileOperation {
             remember_resolution: None,
             job_id,
             in_flight: 0,
+            committed_bytes: 0,
             conflict_check_pending: false,
             undo_action,
             failed: Vec::new(),
