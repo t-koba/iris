@@ -1,6 +1,6 @@
 use crate::repository::{
     JobStoreError, JobStoreRepository, MoveRecovery, PersistedChunkStateRow, PersistedJob,
-    PersistedMultipartUpload, PersistedRangeSession,
+    PersistedMultipartUpload, PersistedRangeSession, UploadCleanup,
 };
 use iris_core_domain::types::transfer::{JobId, JobState, TaskId, TaskState};
 use std::collections::BTreeMap;
@@ -74,6 +74,7 @@ enum WriteCommand {
         error_message: Option<String>,
         installed_path: Option<String>,
     },
+    CancelInFlight(JobId, String),
     UpdateJobState {
         job_id: JobId,
         state: JobState,
@@ -107,6 +108,7 @@ enum WriteCommand {
         ack: mpsc::Sender<Result<(), JobStoreError>>,
     },
     RemoveMultipartUpload {
+        expected: String,
         job_id: JobId,
         entry_index: u64,
         ack: mpsc::Sender<Result<(), JobStoreError>>,
@@ -365,6 +367,14 @@ impl JobStore {
         )
     }
 
+    /// Stop recovery immediately but keep the parent available to journal
+    /// a multipart creation already accepted by the server.
+    pub fn cancel_in_flight(&self, job: &JobId, updated_at: String) -> Result<(), JobStoreError> {
+        self.slots.check(job)?;
+        self.writer
+            .send(WriteCommand::CancelInFlight(job.clone(), updated_at))
+    }
+
     pub fn update_job_state(
         &self,
         job_id: &JobId,
@@ -464,10 +474,26 @@ impl JobStore {
             })
     }
 
+    /// Only the process that owns the job slot may retire remote parts.
+    pub fn finished_uploads(
+        &self,
+        scope: UploadCleanup,
+    ) -> Result<Vec<PersistedMultipartUpload>, JobStoreError> {
+        // Order the query behind the terminal write without opening a new connection.
+        let mut uploads = self.writer.send_with_ack(|ack| {
+            WriteCommand::Read(Box::new(move |reader| {
+                let _ = ack.send(reader.finished_uploads(scope));
+            }))
+        })?;
+        uploads.retain(|upload| self.slots.owns(&upload.job_id));
+        Ok(uploads)
+    }
+
     pub fn save_multipart_upload(
         &self,
         upload: &PersistedMultipartUpload,
     ) -> Result<(), JobStoreError> {
+        self.slots.check(&upload.job_id)?;
         self.writer.save_multipart_upload(upload.clone())
     }
 
@@ -476,6 +502,7 @@ impl JobStore {
         job_id: &JobId,
         entry_index: u64,
     ) -> Result<Option<PersistedMultipartUpload>, JobStoreError> {
+        self.slots.check(job_id)?;
         let job_id = job_id.clone();
         self.with_reader(move |reader| reader.load_multipart_upload(&job_id, entry_index))
     }
@@ -484,9 +511,11 @@ impl JobStore {
         &self,
         job_id: &JobId,
         entry_index: u64,
+        expected: &str,
     ) -> Result<(), JobStoreError> {
+        self.slots.check(job_id)?;
         self.writer
-            .remove_multipart_upload(job_id.clone(), entry_index)
+            .remove_multipart_upload(job_id.clone(), entry_index, expected.to_owned())
     }
 
     fn with_reader<T: Send + 'static>(
@@ -581,8 +610,10 @@ impl JobStoreWriterTask {
         &self,
         job_id: JobId,
         entry_index: u64,
+        expected: String,
     ) -> Result<(), JobStoreError> {
         self.send_with_ack(|ack| WriteCommand::RemoveMultipartUpload {
+            expected,
             job_id,
             entry_index,
             ack,
@@ -740,6 +771,9 @@ fn apply_command(
             error_message.as_deref(),
             installed_path.as_deref(),
         ),
+        WriteCommand::CancelInFlight(job, time) => {
+            repository.record_job_state(&job, &JobState::Canceled, &time)
+        }
         WriteCommand::UpdateJobState {
             job_id,
             state,
@@ -781,12 +815,13 @@ fn apply_command(
             send_repository_result(ack, repository.save_multipart_upload(&upload))
         }
         WriteCommand::RemoveMultipartUpload {
+            expected,
             job_id,
             entry_index,
             ack,
         } => send_repository_result(
             ack,
-            repository.remove_multipart_upload(&job_id, entry_index),
+            repository.remove_multipart_upload(&job_id, entry_index, &expected),
         ),
         WriteCommand::Flush { ack } => {
             let _ = ack.send(Ok(()));

@@ -457,6 +457,7 @@ fn finish_pending_operation(state: &mut AppState) -> Task<Message> {
         reset_job_speed(job);
     }
     app_runtime().complete_job(&pending.job_id);
+    completion_tasks.push(retire_uploads(&pending.job_id));
     let completion_body = if copy_undo_unavailable {
         tr("file-operation-completed-copy-undo-unavailable-body")
     } else {
@@ -593,7 +594,7 @@ pub(crate) fn restore_replay_entry(state: &mut AppState, replay: Vec<ReplayResto
 }
 
 /// Cancels a job in the runtime and marks it canceled in the UI state.
-pub fn cancel_job_state(state: &mut AppState, job_id: &JobId) {
+pub fn cancel_job_state(state: &mut AppState, job_id: &JobId) -> Task<Message> {
     dismiss_job_decisions(state, job_id);
     app_runtime().cancel_job(job_id);
     if let Some(job) = state.jobs.iter_mut().find(|job| job.id == *job_id) {
@@ -614,6 +615,11 @@ pub fn cancel_job_state(state: &mut AppState, job_id: &JobId) {
         state.pending_operation = None;
         state.active_dialog = None;
     }
+    retire_uploads(job_id)
+}
+
+fn retire_uploads(job_id: &JobId) -> Task<Message> {
+    Task::future(app_runtime().retire_job_uploads(job_id.clone())).discard()
 }
 
 fn dispatch_pending_item(

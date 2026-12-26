@@ -732,7 +732,8 @@ fn test_multipart_upload_round_trip_and_cleanup() {
         Some(upload)
     );
     assert!(repo.load_all_incomplete_jobs().unwrap().is_empty());
-    repo.remove_multipart_upload(&JobId(1), 3).unwrap();
+    repo.remove_multipart_upload(&JobId(1), 3, "upload-17")
+        .unwrap();
     assert!(repo.job_ids().unwrap().is_empty());
     assert!(repo.load_multipart_upload(&JobId(1), 3).unwrap().is_none());
 }

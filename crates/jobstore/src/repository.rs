@@ -70,6 +70,11 @@ pub struct PersistedChunkStateRow {
     pub checksum: Option<String>,
 }
 
+pub enum UploadCleanup {
+    Job(JobId),
+    Backend(String),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PersistedMultipartUpload {
     pub job_id: JobId,
@@ -530,6 +535,19 @@ impl JobStoreRepository {
         state: &JobState,
         updated_at: &str,
     ) -> Result<(), JobStoreError> {
+        self.record_job_state(job_id, state, updated_at)?;
+        if matches!(state, JobState::Completed | JobState::Canceled) {
+            self.retire_finished(job_id)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_job_state(
+        &self,
+        job_id: &JobId,
+        state: &JobState,
+        updated_at: &str,
+    ) -> Result<(), JobStoreError> {
         // Commit the stop decision before cleanup. Even a locked or replaced
         // stage must never turn Cancel into Resume on the next launch.
         self.conn.execute(
@@ -537,9 +555,6 @@ impl JobStoreRepository {
              AND state NOT IN ('Completed','Canceled')",
             rusqlite::params![job_state_to_str(state), updated_at, job_id.0 as i64],
         )?;
-        if matches!(state, JobState::Completed | JobState::Canceled) {
-            self.retire_finished(job_id)?;
-        }
         Ok(())
     }
 
@@ -660,45 +675,59 @@ impl JobStoreRepository {
         Ok(())
     }
 
+    fn multipart_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PersistedMultipartUpload> {
+        Ok(PersistedMultipartUpload {
+            job_id: JobId(row.get::<_, i64>(0)? as u64),
+            entry_index: row.get::<_, i64>(1)? as u64,
+            destination_backend: row.get(2)?,
+            destination_path: row.get(3)?,
+            source_identity: row.get(4)?,
+            upload_id: row.get(5)?,
+            total_len: row.get::<_, i64>(6)? as u64,
+            part_size: row.get::<_, i64>(7)? as u64,
+            cleanup_pending: row.get(8)?,
+        })
+    }
+
     pub fn load_multipart_upload(
         &self,
         job_id: &JobId,
         entry_index: u64,
     ) -> Result<Option<PersistedMultipartUpload>, JobStoreError> {
-        let result = self.conn.query_row(
-            "SELECT destination_backend, destination_path, source_identity, upload_id, total_len, part_size, cleanup_pending
+        use rusqlite::OptionalExtension;
+        Ok(self.conn.query_row(
+            "SELECT job_id, entry_index, destination_backend, destination_path, source_identity, upload_id, total_len, part_size, cleanup_pending
              FROM persisted_multipart_uploads WHERE job_id = ?1 AND entry_index = ?2",
-            rusqlite::params![job_id.0 as i64, entry_index as i64],
-            |row| {
-                Ok(PersistedMultipartUpload {
-                    job_id: job_id.clone(),
-                    entry_index,
-                    destination_backend: row.get(0)?,
-                    destination_path: row.get(1)?,
-                    source_identity: row.get(2)?,
-                    upload_id: row.get(3)?,
-                    total_len: row.get::<_, i64>(4)? as u64,
-                    part_size: row.get::<_, i64>(5)? as u64,
-                    cleanup_pending: row.get(6)?,
-                })
-            },
-        );
-        match result {
-            Ok(upload) => Ok(Some(upload)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(error) => Err(error.into()),
-        }
+            [job_id.0 as i64, entry_index as i64], Self::multipart_row,
+        ).optional()?)
+    }
+
+    pub(crate) fn finished_uploads(
+        &self,
+        scope: UploadCleanup,
+    ) -> Result<Vec<PersistedMultipartUpload>, JobStoreError> {
+        let (column, value) = match scope {
+            UploadCleanup::Job(job) => ("job_id", rusqlite::types::Value::Integer(job.0 as i64)),
+            UploadCleanup::Backend(id) => ("destination_backend", rusqlite::types::Value::Text(id)),
+        };
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT job_id, entry_index, destination_backend, destination_path, source_identity, upload_id, total_len, part_size, cleanup_pending
+             FROM persisted_multipart_uploads JOIN persisted_jobs ON id = job_id
+             WHERE state IN ('Canceled','Completed') AND {column} = ?1"))?;
+        let rows = stmt.query_map([value], Self::multipart_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn remove_multipart_upload(
         &self,
         job_id: &JobId,
         entry_index: u64,
+        expected: &str,
     ) -> Result<(), JobStoreError> {
         let tx = self.conn.unchecked_transaction()?;
         self.conn.execute(
-            "DELETE FROM persisted_multipart_uploads WHERE job_id = ?1 AND entry_index = ?2",
-            rusqlite::params![job_id.0 as i64, entry_index as i64],
+            "DELETE FROM persisted_multipart_uploads WHERE job_id = ?1 AND entry_index = ?2 AND upload_id = ?3",
+            rusqlite::params![job_id.0 as i64, entry_index as i64, expected],
         )?;
         self.prune_finished(job_id)?;
         tx.commit()?;

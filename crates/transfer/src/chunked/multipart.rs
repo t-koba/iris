@@ -1,8 +1,8 @@
 use super::{
     interruptible_probe, jobstore_error_to_backend_error, plan_chunked_transfer, read_range_chunk,
     request_budget, require_exact_chunked_destination, retry_backend_operation,
-    retry_interruptible_probe, transfer_canceled, wait_for_resume_or_cancel, ChunkRetryControls,
-    MultipartCopyRequest,
+    retry_interruptible_probe, retry_mutation, transfer_canceled, wait_for_resume_or_cancel,
+    ChunkRetryControls, MultipartCopyRequest,
 };
 use crate::verify::{verify_strong, VerifyResult};
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -106,7 +106,7 @@ pub(crate) async fn copy_chunked_to_multipart(
                     wait_for_resume_or_cancel(retry.pause_rx.clone(), retry.cancel_token.clone())
                         .await?;
                     job_store
-                        .remove_multipart_upload(&job_id, entry_index)
+                        .remove_multipart_upload(&job_id, entry_index, &session.upload_id)
                         .map_err(jobstore_error_to_backend_error)?;
                     return Ok(());
                 }
@@ -117,7 +117,7 @@ pub(crate) async fn copy_chunked_to_multipart(
 
             wait_for_resume_or_cancel(retry.pause_rx.clone(), retry.cancel_token.clone()).await?;
             job_store
-                .remove_multipart_upload(&job_id, entry_index)
+                .remove_multipart_upload(&job_id, entry_index, &session.upload_id)
                 .map_err(jobstore_error_to_backend_error)?;
             session = create_and_persist_multipart_session(
                 dst_backend,
@@ -160,8 +160,8 @@ pub(crate) async fn copy_chunked_to_multipart(
 
     let mut next_to_schedule = 0usize;
     let mut in_flight = FuturesUnordered::new();
+    let parts_cancel = retry.cancel_token.child_token();
     loop {
-        wait_for_resume_or_cancel(retry.pause_rx.clone(), retry.cancel_token.clone()).await?;
         while in_flight.len() < plan.max_in_flight && next_to_schedule < plan.ranges.len() {
             let index = next_to_schedule;
             next_to_schedule += 1;
@@ -172,19 +172,18 @@ pub(crate) async fn copy_chunked_to_multipart(
             let range = plan.ranges[index].clone();
             let source = src.clone();
             let session = session.clone();
-            let retry = retry.clone();
+            let mut retry = retry.clone();
+            retry.cancel_token = parts_cancel.clone();
             in_flight.push(async move {
                 let chunk =
                     read_range_chunk(src_backend, source, range.clone(), None, retry.clone())
                         .await?;
                 let bytes: Arc<[u8]> = chunk.bytes.into();
-                let part = retry_backend_operation(
-                    &retry.policy,
-                    retry.pause_rx,
-                    retry.cancel_token,
-                    || dst_backend.upload_multipart_part(&session, part_number, Arc::clone(&bytes)),
-                )
-                .await?;
+                let part =
+                    retry_mutation(&retry.policy, retry.pause_rx, retry.cancel_token, || {
+                        dst_backend.upload_multipart_part(&session, part_number, Arc::clone(&bytes))
+                    })
+                    .await?;
                 if part.size != range.length.unwrap_or(0) {
                     return Err(BackendError::Internal(Box::new(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -198,7 +197,16 @@ pub(crate) async fn copy_chunked_to_multipart(
         let Some(result) = in_flight.next().await else {
             break;
         };
-        let part = result?;
+        let part = match result {
+            Ok(part) => part,
+            Err(error) => {
+                // Stop pending reads and retries, but collect outstanding part
+                // responses before cleanup can abort the remote upload.
+                parts_cancel.cancel();
+                while in_flight.next().await.is_some() {}
+                return Err(error);
+            }
+        };
         completed_bytes = completed_bytes.saturating_add(part.size);
         completed.insert(part.part_number, part);
         let _ = progress_tx.send(ProgressInfo::single_file(
@@ -216,7 +224,7 @@ pub(crate) async fn copy_chunked_to_multipart(
             "multipart upload did not complete every planned part",
         ))));
     }
-    let completion = retry_backend_operation(
+    let completion = retry_mutation(
         &retry.policy,
         retry.pause_rx.clone(),
         retry.cancel_token.clone(),
@@ -286,7 +294,7 @@ pub(crate) async fn copy_chunked_to_multipart(
     }
     wait_for_resume_or_cancel(retry.pause_rx.clone(), retry.cancel_token.clone()).await?;
     job_store
-        .remove_multipart_upload(&job_id, entry_index)
+        .remove_multipart_upload(&job_id, entry_index, &session.upload_id)
         .map_err(jobstore_error_to_backend_error)?;
     Ok(())
 }
@@ -383,7 +391,7 @@ async fn retire_stale_multipart_session(
 ) -> Result<(), BackendError> {
     abort_multipart_session(backend, &multipart_session_from_persisted(upload), retry).await?;
     job_store
-        .remove_multipart_upload(&upload.job_id, upload.entry_index)
+        .remove_multipart_upload(&upload.job_id, upload.entry_index, &upload.upload_id)
         .map_err(jobstore_error_to_backend_error)
 }
 
@@ -394,7 +402,7 @@ async fn create_and_persist_multipart_session(
     journal: &MultipartJournal<'_>,
     retry: &ChunkRetryControls,
 ) -> Result<MultipartUploadSession, BackendError> {
-    let session = retry_backend_operation(
+    let session = retry_mutation(
         &retry.policy,
         retry.pause_rx.clone(),
         retry.cancel_token.clone(),
@@ -425,7 +433,7 @@ async fn cleanup_conflicted_multipart(
         return Ok(());
     }
     job_store
-        .remove_multipart_upload(job_id, entry_index)
+        .remove_multipart_upload(job_id, entry_index, &session.upload_id)
         .map_err(jobstore_error_to_backend_error)
 }
 
@@ -488,6 +496,20 @@ fn persist_multipart_session(
             part_size: journal.part_size,
             cleanup_pending,
         })
+        .map_err(jobstore_error_to_backend_error)
+}
+
+/// Only forget a terminal session after the service confirms its retirement.
+pub async fn abort_finished_upload(
+    store: &JobStore,
+    backend: &dyn BackendAdapter,
+    upload: &PersistedMultipartUpload,
+) -> Result<(), BackendError> {
+    backend
+        .abort_multipart_upload(&multipart_session_from_persisted(upload))
+        .await?;
+    store
+        .remove_multipart_upload(&upload.job_id, upload.entry_index, &upload.upload_id)
         .map_err(jobstore_error_to_backend_error)
 }
 

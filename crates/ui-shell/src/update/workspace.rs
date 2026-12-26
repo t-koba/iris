@@ -307,7 +307,7 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             return resolve_failed_items(state, &job_id, false);
         }
         Message::AbortJob(job_id) => {
-            cancel_job_state(state, &job_id);
+            return cancel_job_state(state, &job_id);
         }
         Message::SetPreviewPosition(position) => {
             state.preview_position = position;

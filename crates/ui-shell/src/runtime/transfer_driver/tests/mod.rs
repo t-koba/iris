@@ -227,6 +227,10 @@ async fn assert_canceled_admission(stage: AdmissionStage, first_job_id: u64) {
                 runtime.job_manager.get_state(&job_id),
                 Some(JobState::Canceled)
             );
+            // A canceled admission remains visible to cleanup until its last
+            // in-flight request returns. No new transfer may join it.
+            assert_eq!(has_active_transfer(&job_id), admitted.is_some());
+            drop(admitted);
             assert!(!has_active_transfer(&job_id));
             assert_eq!(
                 runtime.admit_transfer(&job_id).err().unwrap(),

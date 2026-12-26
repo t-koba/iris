@@ -2,6 +2,7 @@
 //! resumable jobs.
 
 mod chunked;
+pub use chunked::abort_finished_upload;
 pub mod error_handler;
 pub mod executor;
 pub mod job_manager;

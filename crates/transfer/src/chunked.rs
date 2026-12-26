@@ -145,6 +145,7 @@ fn require_exact_chunked_destination(on_conflict: &ConflictResolution) -> Result
 
 #[path = "chunked/multipart.rs"]
 mod multipart;
+pub use multipart::abort_finished_upload;
 #[path = "chunked/range_write.rs"]
 mod range_write;
 
@@ -245,6 +246,24 @@ async fn retry_backend_operation<T, Operation, OperationFuture>(
     policy: &RetryPolicy,
     pause_rx: watch::Receiver<bool>,
     cancel_token: CancellationToken,
+    operation: Operation,
+) -> Result<T, BackendError>
+where
+    Operation: FnMut() -> OperationFuture,
+    OperationFuture: Future<Output = Result<T, BackendError>>,
+{
+    tokio::select! {
+        result = retry_mutation(policy, pause_rx, cancel_token.clone(), operation) => result,
+        () = cancel_token.cancelled() => transfer_canceled(),
+    }
+}
+
+// A dispatched multipart mutation can succeed even if we drop its future.
+// Observe its result before canceling; waits and further attempts still stop.
+async fn retry_mutation<T, Operation, OperationFuture>(
+    policy: &RetryPolicy,
+    pause_rx: watch::Receiver<bool>,
+    cancel_token: CancellationToken,
     mut operation: Operation,
 ) -> Result<T, BackendError>
 where
@@ -254,10 +273,7 @@ where
     let mut attempt = 0;
     loop {
         wait_for_resume_or_cancel(pause_rx.clone(), cancel_token.clone()).await?;
-        let result = tokio::select! {
-            result = operation() => result,
-            () = cancel_token.cancelled() => return transfer_canceled(),
-        };
+        let result = operation().await;
         match result {
             Ok(value) => return Ok(value),
             Err(error) if policy.should_retry(attempt, &error) => {

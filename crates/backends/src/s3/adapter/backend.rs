@@ -527,6 +527,12 @@ impl BackendAdapter for S3Adapter {
         &self,
         session: &MultipartUploadSession,
     ) -> Result<(), BackendError> {
+        if session.destination.key.backend_id != self.backend_id || session.upload_id.is_empty() {
+            return Err(BackendError::Unsupported {
+                operation: "unbound S3 upload",
+            });
+        }
+        self.display_path_from_key(&session.destination.display_path)?;
         let result = self
             .client()
             .await?

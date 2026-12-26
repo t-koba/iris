@@ -288,7 +288,7 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
             set_job_state_if(state, &job_id, JobState::Paused, JobState::Running);
             return process_pending_operation(state);
         }
-        JobMessage::Cancel(job_id) => cancel_job_state(state, &job_id),
+        JobMessage::Cancel(job_id) => return cancel_job_state(state, &job_id),
         JobMessage::Retry(job_id) => {
             let Some(pending) = &state.pending_operation else {
                 return resume_restored_job(state, &job_id);

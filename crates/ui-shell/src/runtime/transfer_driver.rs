@@ -41,6 +41,10 @@ impl Drop for TransferAdmission<'_> {
             Arc::ptr_eq(registered, &control) && Arc::strong_count(registered) == 2
         }) {
             active.remove(&self.job_id);
+            if control.cancel_token().is_cancelled() {
+                self.runtime
+                    .persist_job_state(&JobId(self.job_id), JobState::Canceled);
+            }
         }
         // Release our reference before unlocking, so concurrent rejections cannot both
         // leave the registration thinking another item still owns it.

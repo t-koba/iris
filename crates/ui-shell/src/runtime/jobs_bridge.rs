@@ -1,5 +1,19 @@
 use super::*;
+use iris_jobstore::repository::PersistedMultipartUpload;
 use std::collections::BTreeSet;
+
+pub(super) async fn abort_upload(
+    store: &JobStore,
+    adapter: &dyn BackendAdapter,
+    upload: &PersistedMultipartUpload,
+) {
+    if iris_transfer::abort_finished_upload(store, adapter, upload)
+        .await
+        .is_err()
+    {
+        tracing::warn!("multipart cleanup deferred until reconnect");
+    }
+}
 
 type RestoredPendingOperation = (Vec<PendingFileItem>, usize, bool, BTreeSet<usize>, bool);
 
@@ -354,23 +368,27 @@ impl AppRuntime {
     }
 
     pub fn resume_job(&self, job_id: &JobId) {
-        let active = self
+        let mut active = self
             .active_transfers
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if let Some(control) = active.get(&job_id.0) {
-            control.resume();
+            if control.cancel_token().is_cancelled() {
+                active.remove(&job_id.0);
+            } else {
+                control.resume();
+            }
         }
         self.persist_job_state(job_id, JobState::Running);
         self.job_manager.resume_job(job_id);
     }
 
     pub fn cancel_job(&self, job_id: &JobId) {
-        let mut active = self
+        let active = self
             .active_transfers
             .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if let Some(control) = active.remove(&job_id.0) {
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(control) = active.get(&job_id.0) {
             control.cancel();
         }
         // Serialize the authoritative lifecycle signal with admission, not just control removal.
@@ -378,7 +396,40 @@ impl AppRuntime {
         self.job_manager.cancel_job(job_id);
         self.drive_overwrites.discard_unchanged(job_id, None);
         self.clear_active_job_progress(job_id);
-        self.persist_job_state(job_id, JobState::Canceled);
+        if active.contains_key(&job_id.0) {
+            let _ = self
+                .job_store
+                .cancel_in_flight(job_id, chrono::Utc::now().to_rfc3339());
+        } else {
+            self.persist_job_state(job_id, JobState::Canceled);
+        }
+    }
+
+    pub(crate) async fn retire_job_uploads(&self, job: JobId) {
+        // The last admission drops the control, closing its pause channel.
+        // Don't abort while parts or the creation response are still in flight.
+        let pending = self
+            .active_transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&job.0)
+            .map(|control| control.pause_receiver());
+        if let Some(mut rx) = pending {
+            while rx.changed().await.is_ok() {}
+        }
+        let Ok(uploads) = self.job_store.finished_uploads(UploadCleanup::Job(job)) else {
+            return;
+        };
+        for upload in uploads {
+            let adapter = self
+                .registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&BackendId(upload.destination_backend.clone()));
+            if let Some(adapter) = adapter {
+                abort_upload(&self.job_store, adapter.as_ref(), &upload).await;
+            }
+        }
     }
 
     pub fn complete_job(&self, job_id: &JobId) {

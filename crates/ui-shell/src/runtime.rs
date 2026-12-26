@@ -76,6 +76,7 @@ use iris_core_domain::types::thumbnail::{
     ImageFormat, ThumbnailHint, ThumbnailResult, ThumbnailSource,
 };
 use iris_core_domain::types::transfer::{JobId, JobState, TaskId, TaskKind, TaskState};
+use iris_jobstore::repository::UploadCleanup;
 use iris_jobstore::repository::{PersistedJob, PersistedTask};
 use iris_jobstore::writer_task::JobStore;
 use iris_path_service::{

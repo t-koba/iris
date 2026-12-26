@@ -1,5 +1,17 @@
 use super::*;
 
+fn s3_id(bucket: &str, region: &str, endpoint: Option<&str>, prefix: Option<&str>) -> BackendId {
+    BackendId(format!(
+        "s3:{}",
+        short_config_hash(&[
+            bucket,
+            region,
+            endpoint.unwrap_or_default(),
+            prefix.unwrap_or_default()
+        ])
+    ))
+}
+
 impl AppRuntime {
     pub async fn restore_cloud_backends(&self) -> Vec<CloudSidebarLocation> {
         if self.persistent_dir.is_none() {
@@ -52,15 +64,7 @@ impl AppRuntime {
         custom_endpoint_conditional_writes_confirmed: bool,
         prefix: Option<String>,
     ) -> Result<Vec<CloudSidebarLocation>, String> {
-        let backend_id = BackendId(format!(
-            "s3:{}",
-            short_config_hash(&[
-                bucket.as_str(),
-                region.as_str(),
-                endpoint_url.as_deref().unwrap_or_default(),
-                prefix.as_deref().unwrap_or_default(),
-            ])
-        ));
+        let backend_id = s3_id(&bucket, &region, endpoint_url.as_deref(), prefix.as_deref());
         let config = CloudAccountConfig::S3 {
             backend_id: backend_id.0,
             display_name,
@@ -555,6 +559,10 @@ impl AppRuntime {
                 prefix,
             } => {
                 let backend_id = BackendId(backend_id);
+                if backend_id != s3_id(&bucket, &region, endpoint_url.as_deref(), prefix.as_deref())
+                {
+                    return Err("S3 configuration does not match its backend ID".into());
+                }
                 let adapter = Arc::new(S3Adapter::new(
                     S3Config {
                         bucket,
@@ -567,6 +575,32 @@ impl AppRuntime {
                 ));
                 if verify_s3 {
                     adapter.connect().await.map_err(|error| error.to_string())?;
+                }
+                // Never delay sidebar restoration on remote cleanup or resume
+                // the canceled transfer. Live admissions have their own drain.
+                if let Ok(mut uploads) = self
+                    .job_store
+                    .finished_uploads(UploadCleanup::Backend(backend_id.0.clone()))
+                {
+                    let active = self
+                        .active_transfers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    uploads.retain(|upload| !active.contains_key(&upload.job_id.0));
+                    if !uploads.is_empty() {
+                        let store = self.job_store.clone();
+                        let backend = adapter.clone();
+                        tokio::spawn(async move {
+                            for upload in uploads {
+                                crate::runtime::jobs_bridge::abort_upload(
+                                    &store,
+                                    backend.as_ref(),
+                                    &upload,
+                                )
+                                .await;
+                            }
+                        });
+                    }
                 }
                 Ok(vec![self.register_remote_backend(
                     backend_id,

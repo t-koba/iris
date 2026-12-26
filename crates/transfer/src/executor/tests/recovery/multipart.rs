@@ -922,6 +922,48 @@ async fn stream_fallback_does_not_overwrite_a_pending_multipart_conflict() {
 }
 
 #[tokio::test]
+async fn canceled_upload_retires_on_reconnect_without_resuming() {
+    use iris_jobstore::repository::UploadCleanup;
+    let f = StaleMultipartFixture::new(JobId(94)).await;
+    let pending = || {
+        f.store
+            .finished_uploads(UploadCleanup::Backend(
+                f.stale.destination.key.backend_id.0.clone(),
+            ))
+            .unwrap()
+    };
+    assert!(pending().is_empty());
+    f.store
+        .update_job_state(&f.job_id, &JobState::Canceled, "now")
+        .unwrap();
+    assert!(f
+        .store
+        .finished_uploads(UploadCleanup::Backend("other".into()))
+        .unwrap()
+        .is_empty());
+    let upload = f
+        .store
+        .finished_uploads(UploadCleanup::Job(f.job_id.clone()))
+        .unwrap()
+        .pop()
+        .unwrap();
+    f.destination.fail_next_aborts(1);
+    assert!(
+        crate::abort_finished_upload(&f.store, &f.destination, &upload)
+            .await
+            .is_err()
+    );
+    assert_eq!(pending(), vec![upload.clone()]);
+    crate::abort_finished_upload(&f.store, &f.destination, &upload)
+        .await
+        .unwrap();
+    assert!(f.journaled_upload().is_none());
+    assert!(f.store.load_job(&f.job_id).unwrap().is_none());
+    assert_eq!(f.destination.created_multipart_uploads(), 1);
+    assert!(f.source.read_ranges().is_empty());
+}
+
+#[tokio::test]
 async fn stale_multipart_session_stays_journaled_until_abort_succeeds() {
     let fixture = StaleMultipartFixture::new(JobId(93)).await;
     fixture.destination.fail_next_aborts(1);
