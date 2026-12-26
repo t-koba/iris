@@ -1,4 +1,4 @@
-//! Hydration-risk classification used by the automatic local preview guard.
+//! Classify filesystem redirection for transfers and hydration risk for previews.
 //!
 //! Windows Cloud Files placeholders are classified from recall attributes and
 //! placeholder state; macOS dataless files are classified from the BSD
@@ -206,6 +206,32 @@ fn cf_placeholder_state_from_attributes(file_attributes: u32, reparse_tag: u32) 
     // documented `(u32, u32) -> u32` signature; the call passes only values and
     // receives a state enum, touching no caller memory.
     Some(unsafe { function(file_attributes, reparse_tag) })
+}
+
+/// A junction may look like a directory even to symlink_metadata. Cloud Files
+/// folders also have a reparse point, but do not redirect pathname traversal.
+pub(super) fn redirecting_directory(path: &Path, metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        metadata.is_dir()
+            && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            && !non_redirecting_tag(windows_enumeration_metadata(path).map(|(_, tag)| tag))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, metadata);
+        false
+    }
+}
+
+#[cfg(any(windows, test))]
+fn non_redirecting_tag(tag: Option<u32>) -> bool {
+    // Windows IsReparseTagNameSurrogate, not the reparse attribute itself.
+    // Tags 0 through 2 are reserved (IO_REPARSE_TAG_RESERVED_RANGE).
+    const NAME_SURROGATE: u32 = 0x2000_0000;
+    tag.is_some_and(|tag| tag > 2 && tag & NAME_SURROGATE == 0)
 }
 
 /// Win32 symbolic-link reparse tag, returned in `WIN32_FIND_DATAW::dwReserved0`.
@@ -464,8 +490,18 @@ mod tests {
     }
 
     #[cfg(windows)]
-    use super::super::local_source_may_be_opened;
+    use super::super::thumbnail_bridge::local_source_may_be_opened;
     use super::*;
+
+    #[test]
+    fn cloud_directories_are_not_junctions() {
+        assert!(non_redirecting_tag(Some(0x9000_001a))); // CLOUD
+        assert!(non_redirecting_tag(Some(0x9000_f01a))); // CLOUD_F
+        assert!(!non_redirecting_tag(Some(0xa000_0003))); // MOUNT_POINT
+        assert!(!non_redirecting_tag(Some(0xa000_000c))); // SYMLINK
+        assert!(!non_redirecting_tag(Some(0)));
+        assert!(!non_redirecting_tag(None));
+    }
 
     #[cfg(windows)]
     #[test]

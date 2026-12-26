@@ -14,7 +14,6 @@ use cache::{
 };
 
 mod cache;
-mod cloud_files;
 
 const THUMBNAIL_CACHE_MAINTENANCE_INTERVAL: u64 = 64;
 
@@ -64,7 +63,10 @@ impl ThumbnailGenerationError {
     }
 }
 
-fn local_source_may_be_opened(path: &Path, has_hydration_risk: impl FnOnce(&Path) -> bool) -> bool {
+pub(super) fn local_source_may_be_opened(
+    path: &Path,
+    has_hydration_risk: impl FnOnce(&Path) -> bool,
+) -> bool {
     !has_hydration_risk(path)
 }
 

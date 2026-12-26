@@ -806,9 +806,9 @@ jobs:
       - name: Windows SFTP download root reparse regression
         run: "cargo test -p iris-remote-transport --lib --locked sftp::tests::unit_tests::transfers::download_directory_tree_rejects_top_level_local_symlink_before_writing -- --exact --show-output"
 
-      - name: Windows Cloud Files thumbnail path regressions
+      - name: Windows Cloud Files transfer and thumbnail regressions
         run: |
-          cargo test -p iris-ui-shell --lib --no-default-features --features minimal --locked runtime::thumbnail_bridge::cloud_files::tests -- --show-output
+          cargo test -p iris-ui-shell --lib --no-default-features --features minimal --locked runtime::cloud_files::tests -- --show-output
 
       - name: Windows local path normalization regression
         shell: bash

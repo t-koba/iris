@@ -15,7 +15,9 @@ impl AppRuntime {
             // Check the entry itself at each level, including mounted shares. A
             // cached stat of the target cannot authorize writing children here.
             match tokio::fs::symlink_metadata(path).await {
-                Ok(meta) if meta.is_dir() && !is_reparse_directory(&meta) => return Ok(None),
+                Ok(meta) if meta.is_dir() && !redirecting_directory(path, &meta) => {
+                    return Ok(None)
+                }
                 Ok(_) => return Err(guidance.unsafe_merge.clone()),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.to_string()),

@@ -1,4 +1,6 @@
 mod backend_lifecycle;
+mod cloud_files;
+use cloud_files::redirecting_directory;
 mod directory;
 mod dnd;
 mod drive_local_move;
@@ -795,24 +797,9 @@ fn persisted_task_id(job_id: &JobId, task_index: usize) -> TaskId {
 
 /// Bytes of the regular files under `path`, for progress totals. Symlinks are not followed, so a
 /// link back to an ancestor cannot make the walk endless.
-// Windows junctions can report a directory rather than a symbolic link.
-fn is_reparse_directory(metadata: &std::fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = metadata;
-        false
-    }
-}
-
 fn path_total_bytes(path: &Path) -> Option<u64> {
     let metadata = std::fs::symlink_metadata(path).ok()?;
-    if is_reparse_directory(&metadata) {
+    if redirecting_directory(path, &metadata) {
         return None;
     }
     if !metadata.is_dir() {

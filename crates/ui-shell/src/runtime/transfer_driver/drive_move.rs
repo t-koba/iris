@@ -354,7 +354,7 @@ impl AppRuntime {
             let metadata = tokio::fs::symlink_metadata(path)
                 .await
                 .map_err(|error| error.to_string())?;
-            if metadata.is_symlink() || is_reparse_directory(&metadata) {
+            if metadata.is_symlink() || redirecting_directory(path, &metadata) {
                 return Err(context.guidance.link_unsupported.clone());
             }
             let id = get_stable_id_from_metadata(path, &metadata);

@@ -133,7 +133,7 @@ impl AppRuntime {
                         install_receipt,
                     });
                 }
-                if is_reparse_directory(&metadata) {
+                if redirecting_directory(Path::new(&source.display_path), &metadata) {
                     return Err(context.guidance.link_unsupported.clone());
                 }
                 source_is_directory = Some(metadata.is_dir());

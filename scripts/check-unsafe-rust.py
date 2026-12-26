@@ -33,7 +33,7 @@ ALLOWED_FILES = frozenset(
         "crates/block-compat/src/lib.rs",
         "crates/ui-shell/src/macos_menu.rs",
         "crates/ui-shell/src/runtime/thumbnail_bridge.rs",
-        "crates/ui-shell/src/runtime/thumbnail_bridge/cloud_files.rs",
+        "crates/ui-shell/src/runtime/cloud_files.rs",
     }
 )
 # Includes unsafe attributes such as #[unsafe(no_mangle)]. This is the current
