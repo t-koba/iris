@@ -336,6 +336,48 @@ fn start_next_mapped_move(
     task
 }
 
+/// Unstarted and outstanding files have no confirmed installed path. Use
+/// exactly the same receipts on cancellation as on normal completion.
+pub(crate) fn record_transfer_undo(pending: &PendingFileOperation) -> Task<Message> {
+    if !matches!(pending.undo_action, Some(PendingUndoAction::RecordTransfer)) {
+        return Task::none();
+    }
+    let undo_kind = if pending.is_move {
+        UndoOpKind::Move
+    } else {
+        UndoOpKind::Copy
+    };
+    let mut undo_items = Vec::new();
+    let mut drive_items = Vec::new();
+    for (index, item) in pending.applied_items().filter(|(_, item)| item.undoable) {
+        if let Some(installed) = item.installed_path.as_deref() {
+            let receipt = pending.exact_moves.get(&index).cloned();
+            let items = if receipt.is_some() {
+                &mut drive_items
+            } else {
+                &mut undo_items
+            };
+            let mut undo_item = UndoItem::installed(
+                PathBuf::from(&item.source.display_path),
+                PathBuf::from(installed),
+                receipt,
+            );
+            undo_item.install_receipt = pending.install_receipts.get(&index).cloned();
+            // Copy also requires an identity guard for deletion.
+            if pending.is_move
+                || undo_item.install_receipt.is_some()
+                || undo_item.exact_move.is_some()
+            {
+                items.push(undo_item);
+            }
+        }
+    }
+    Task::batch([
+        record_undo_op_task(undo_kind, undo_items),
+        record_undo_op_task(UndoOpKind::DriveMove, drive_items),
+    ])
+}
+
 fn finish_pending_operation(state: &mut AppState) -> Task<Message> {
     let Some(pending) = state.pending_operation.take() else {
         return Task::none();
@@ -346,38 +388,7 @@ fn finish_pending_operation(state: &mut AppState) -> Task<Message> {
     let mut completion_tasks = vec![Task::done(Message::Refresh)];
     match &pending.undo_action {
         Some(PendingUndoAction::RecordTransfer) => {
-            let undo_kind = if pending.is_move {
-                UndoOpKind::Move
-            } else {
-                UndoOpKind::Copy
-            };
-            let mut undo_items = Vec::new();
-            let mut drive_items = Vec::new();
-            for (index, item) in pending.applied_items().filter(|(_, item)| item.undoable) {
-                if let Some(installed) = item.installed_path.as_deref() {
-                    let receipt = pending.exact_moves.get(&index).cloned();
-                    let items = if receipt.is_some() {
-                        &mut drive_items
-                    } else {
-                        &mut undo_items
-                    };
-                    let mut undo_item = UndoItem::installed(
-                        PathBuf::from(&item.source.display_path),
-                        PathBuf::from(installed),
-                        receipt,
-                    );
-                    undo_item.install_receipt = pending.install_receipts.get(&index).cloned();
-                    // Copy also requires an identity guard for deletion.
-                    if pending.is_move
-                        || undo_item.install_receipt.is_some()
-                        || undo_item.exact_move.is_some()
-                    {
-                        items.push(undo_item);
-                    }
-                }
-            }
-            completion_tasks.push(record_undo_op_task(undo_kind, undo_items));
-            completion_tasks.push(record_undo_op_task(UndoOpKind::DriveMove, drive_items));
+            completion_tasks.push(record_transfer_undo(&pending));
         }
         Some(PendingUndoAction::RecordOp(op)) => {
             // Redo installed the file at its (possibly numbered) destination.
@@ -569,22 +580,16 @@ pub fn cancel_job_state(state: &mut AppState, job_id: &JobId) -> Task<Message> {
     if let Some(job) = state.jobs.iter_mut().find(|job| job.id == *job_id) {
         job.state = JobState::Canceled;
     }
-    let replay = state
+    let cleanup = retire_uploads(job_id);
+    let Some(pending) = state
         .pending_operation
-        .as_ref()
-        .filter(|pending| pending.job_id == *job_id)
-        .map(replay_entry_to_restore)
-        .unwrap_or_default();
-    restore_replay_entry(state, replay);
-    if state
-        .pending_operation
-        .as_ref()
-        .is_some_and(|pending| pending.job_id == *job_id)
-    {
-        state.pending_operation = None;
-        state.active_dialog = None;
-    }
-    retire_uploads(job_id)
+        .take_if(|pending| pending.job_id == *job_id)
+    else {
+        return cleanup;
+    };
+    state.active_dialog = None;
+    restore_replay_entry(state, replay_entry_to_restore(&pending));
+    Task::batch([cleanup, record_transfer_undo(&pending)])
 }
 
 fn retire_uploads(job_id: &JobId) -> Task<Message> {

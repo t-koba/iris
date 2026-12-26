@@ -614,27 +614,18 @@ fn handle_pending_item_completed(state: &mut AppState, message: Message) -> Task
                 job.state = JobState::Canceled;
                 reset_job_speed(job);
             }
-            if is_current_job {
-                // A cancellation reported by the runtime bypasses cancel_job_state.
-                // This item's outcome is settled; siblings may still be outstanding.
-                if let Some(pending) = &mut state.pending_operation {
-                    pending.in_flight = pending.in_flight.saturating_sub(1);
-                }
-                // Settling a cancelled item says nothing about its destination. Only an
-                // explicit no-write proof may restore a popped replay entry; a write or
-                // an ambiguous destination leaves the journal untouched.
+            if let Some(mut pending) = state.pending_operation.take_if(|p| p.job_id == job_id) {
+                // This item settled, but only explicit no-write evidence allows
+                // restoring a popped replay. Confirmed siblings of a fresh
+                // transfer have their own receipts, independent of this item.
+                pending.in_flight = pending.in_flight.saturating_sub(1);
                 if matches!(
                     &failure,
                     TransferFailure::Canceled(TransferWriteOutcome::NoWrite)
                 ) {
-                    let replay = state
-                        .pending_operation
-                        .as_ref()
-                        .map(replay_entry_to_restore)
-                        .unwrap_or_default();
-                    restore_replay_entry(state, replay);
+                    restore_replay_entry(state, replay_entry_to_restore(&pending));
                 }
-                state.pending_operation = None;
+                return record_transfer_undo(&pending);
             }
             return Task::none();
         }

@@ -97,6 +97,39 @@ async fn complete_remote_copy(
 }
 
 #[tokio::test]
+async fn cancel_keeps_only_confirmed_installs_in_undo() {
+    let mut state = AppState::default();
+    let id = running_transfer(&mut state, 2, 1);
+    let pending = state.pending_operation.as_mut().unwrap();
+    pending.undo_action = Some(PendingUndoAction::RecordTransfer);
+    let path = "/__iris_remote__/s3:test/copied.txt";
+    pending.items[0].destination_path = path.into();
+    let _ = process_pending_operation(&mut state);
+    let receipt = crate::undo::InstallReceipt::Remote(remote_copy_guard());
+    let _ = update(
+        &mut state,
+        Message::PendingItemCompleted(
+            id.clone(),
+            0,
+            0,
+            Ok(crate::messages::PendingItemResult {
+                installed_path: Some(path.into()),
+                install_receipt: Some(receipt.clone()),
+                ..item_done().unwrap()
+            }),
+        ),
+    );
+    let cancel = update(
+        &mut state,
+        Message::Job(crate::messages::JobMessage::Cancel(id)),
+    );
+    drain_completion_tasks(cancel, &mut state).await;
+    let undo = state.undo_journal.peek_undo().unwrap();
+    assert_eq!(undo.items.len(), 1);
+    assert_eq!(undo.items[0].install_receipt, Some(receipt));
+}
+
+#[tokio::test]
 async fn guarded_remote_copy_records_revision_for_confirmed_undo() {
     let mut state = AppState::default();
     let guard = remote_copy_guard();

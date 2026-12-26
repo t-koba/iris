@@ -27,7 +27,8 @@ pub use pending_ops::{
     start_pending_file_operation_with_undo_action,
 };
 pub(crate) use pending_ops::{
-    max_concurrent_transfers_for_items, replay_entry_to_restore, restore_replay_entry,
+    max_concurrent_transfers_for_items, record_transfer_undo, replay_entry_to_restore,
+    restore_replay_entry,
 };
 
 const JOB_SPEED_SMOOTHING_WINDOW: Duration = Duration::from_secs(3);
