@@ -60,6 +60,18 @@ struct SftpSession {
     runtime: RuntimeHandle,
 }
 
+impl SftpSession {
+    // SSH keepalives can succeed while its SFTP subsystem is stalled. Stop
+    // admitting new work, but let existing handles finish and never replay
+    // an uncertain operation. A file-specific STATUS is still a reply.
+    fn reply<T>(&self, result: Result<T, SftpError>) -> Result<T, SftpError> {
+        if matches!(result, Err(SftpError::Timeout)) {
+            self.retired.cancel();
+        }
+        result
+    }
+}
+
 // SSH_FXP_DATA carries length, type, request ID and string length. WRITE
 // also carries a length-prefixed handle and a 64-bit offset.
 const DATA_HEADER: u64 = 4 + 1 + 4 + 4;
@@ -156,10 +168,22 @@ impl SftpClient {
         })))
     }
 
+    fn check_path(&self, path: &str) -> Result<(), SftpError> {
+        validate_sftp_path(path)?;
+        if self.is_retired() {
+            return Err(SftpError::IO("SFTP session needs reconnecting".into()));
+        }
+        Ok(())
+    }
+
     /// Resolve a path on the server (including symbolic links).
     pub async fn canonicalize(&self, path: &str) -> Result<String, SftpError> {
-        validate_sftp_path(path)?;
-        let mut files = self.0.raw.realpath(path).await?.files.into_iter();
+        self.check_path(path)?;
+        let mut files = self
+            .0
+            .reply(self.0.raw.realpath(path).await)?
+            .files
+            .into_iter();
         let file = match (files.next(), files.next()) {
             (Some(file), None) => file,
             _ => return Err(SftpError::UnexpectedPacket),
@@ -170,14 +194,14 @@ impl SftpClient {
 
     /// Fetch metadata, following the final symbolic link.
     pub async fn stat(&self, path: &str) -> Result<SftpMetadata, SftpError> {
-        validate_sftp_path(path)?;
-        Ok(self.0.raw.stat(path).await?.attrs)
+        self.check_path(path)?;
+        Ok(self.0.reply(self.0.raw.stat(path).await)?.attrs)
     }
 
     /// Fetch metadata without following a symbolic link in the final path component.
     pub async fn lstat(&self, path: &str) -> Result<SftpMetadata, SftpError> {
-        validate_sftp_path(path)?;
-        Ok(self.0.raw.lstat(path).await?.attrs)
+        self.check_path(path)?;
+        Ok(self.0.reply(self.0.raw.lstat(path).await)?.attrs)
     }
 
     /// A mapping is user-configured, not an identity proof. Decline stale or
@@ -203,7 +227,10 @@ impl SftpClient {
         }
         let handle = Arc::new(self.open_handle(path, Some(OpenFlags::READ)).await.ok()?);
         // LSTAT rejects links, but the path may have changed before OPEN.
-        let opened = self.0.raw.fstat(handle.id.as_ref()?).await.ok()?;
+        let opened = self
+            .0
+            .reply(self.0.raw.fstat(handle.id.as_ref()?).await)
+            .ok()?;
         if !matches_mount(&opened.attrs) {
             return None;
         }
@@ -263,26 +290,15 @@ impl SftpClient {
         path: &str,
         flags: Option<OpenFlags>,
     ) -> Result<SftpHandle, SftpError> {
-        validate_sftp_path(path)?;
-        if self.is_retired() {
-            return Err(SftpError::IO("SFTP session needs reconnecting".into()));
-        }
+        self.check_path(path)?;
         let session = Arc::clone(&self.0);
         let path = path.to_owned();
         self.0
             .runtime
             .spawn(async move {
-                let reply = match flags {
+                let reply = session.reply(match flags {
                     Some(flags) => session.raw.open(path, flags, FileAttributes::empty()).await,
                     None => session.raw.opendir(path).await,
-                }
-                .inspect_err(|error| {
-                    // A late HANDLE after timeout has no request ID owner.
-                    // Don't accumulate inaccessible handles on this session;
-                    // leave outstanding transfers alone until disconnect.
-                    if matches!(error, SftpError::Timeout) {
-                        session.retired.cancel();
-                    }
                 })?;
                 Ok(SftpHandle {
                     id: Some(reply.handle),
@@ -304,7 +320,7 @@ impl SftpHandle {
         if let Some(id) = self.id.take() {
             // raw.close sends before awaiting its reply. Do not retry an
             // uncertain close: the server may already have reused the ID.
-            self.session.raw.close(id).await?;
+            self.session.reply(self.session.raw.close(id).await)?;
         }
         Ok(())
     }
@@ -315,7 +331,7 @@ impl Drop for SftpHandle {
         if let Some(id) = self.id.take() {
             let session = Arc::clone(&self.session);
             self.session.runtime.spawn(async move {
-                let _ = session.raw.close(id).await;
+                let _ = session.reply(session.raw.close(id).await);
             });
         }
     }
@@ -368,7 +384,7 @@ impl SftpDirCursor {
             let request = self.pending.get_or_insert_with(|| {
                 let session = Arc::clone(&self.handle.session);
                 let id = id.clone();
-                Box::pin(async move { session.raw.readdir(id).await })
+                Box::pin(async move { session.reply(session.raw.readdir(id).await) })
             });
             let reply = request.await;
             self.pending = None;
@@ -399,7 +415,10 @@ impl SftpDirCursor {
 impl SftpHandle {
     async fn read(&self, offset: u64, length: u32) -> Result<Vec<u8>, SftpError> {
         let id = self.id.as_ref().ok_or(SftpError::UnexpectedPacket)?;
-        match self.session.raw.read(id, offset, length).await {
+        match self
+            .session
+            .reply(self.session.raw.read(id, offset, length).await)
+        {
             Ok(data) if !data.data.is_empty() && data.data.len() <= length as usize => {
                 Ok(data.data)
             }

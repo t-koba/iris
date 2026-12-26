@@ -40,7 +40,7 @@ impl SftpClient {
         let handle = Arc::new(handle);
         let id = handle.id.as_ref().ok_or(SftpError::UnexpectedPacket)?;
         let raw = &self.0.raw;
-        if !matches!(raw.fstat(id).await, Ok(reply) if reply.attrs.file_type().is_file() && reply.attrs.size == Some(0))
+        if !matches!(self.0.reply(raw.fstat(id).await), Ok(reply) if reply.attrs.file_type().is_file() && reply.attrs.size == Some(0))
         {
             return Ok(false);
         }
@@ -67,7 +67,7 @@ impl SftpClient {
             stage.rewind().await?;
             return Ok(false);
         }
-        if raw.fstat(id).await?.attrs.size != Some(0) {
+        if self.0.reply(raw.fstat(id).await)?.attrs.size != Some(0) {
             return Err(io::Error::other("SFTP stage reset not visible"));
         }
 
@@ -79,7 +79,8 @@ impl SftpClient {
         let mut reader = reader;
         for offset in (0..length).step_by(write_size) {
             if writes.len() == window {
-                writes.next().await.expect("full write window")?;
+                self.0
+                    .reply(writes.next().await.expect("full write window"))?;
             }
             let count = (length - offset).min(write_size as u64) as usize;
             // A paused source must not hide a rejected WRITE or its timeout.
@@ -90,7 +91,7 @@ impl SftpClient {
                 loop {
                     tokio::select! {
                         biased;
-                        Some(reply) = writes.next(), if !writes.is_empty() => { reply?; }
+                        Some(reply) = writes.next(), if !writes.is_empty() => { self.0.reply(reply)?; }
                         result = &mut read => { result?; break; }
                     }
                 }
@@ -100,7 +101,7 @@ impl SftpClient {
             writes.push(raw.write_nowait(id, offset, &data[..count])?);
         }
         while let Some(result) = writes.next().await {
-            result?;
+            self.0.reply(result)?;
         }
         if reader.read(&mut [0]).await? != 0 {
             return Err(io::Error::new(
@@ -108,11 +109,11 @@ impl SftpClient {
                 "upload source grew",
             ));
         }
-        if raw.fstat(id).await?.attrs.size != Some(length) {
+        if self.0.reply(raw.fstat(id).await)?.attrs.size != Some(length) {
             return Err(io::Error::other("SFTP stage length changed"));
         }
         if matches!(upload, StageUpload::Move { .. }) {
-            raw.fsync(id).await?;
+            self.0.reply(raw.fsync(id).await)?;
         }
         if let StageUpload::Move {
             readback: Some(observe),

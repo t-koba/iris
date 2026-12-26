@@ -393,18 +393,23 @@ async fn silent_peer() -> (SftpClient, tokio::io::DuplexStream) {
 }
 
 #[tokio::test]
-async fn unanswered_open_retires_an_otherwise_live_session() {
-    let (client, _peer) = silent_peer().await;
-    client.0.raw.set_timeout(0);
-    assert!(matches!(
-        client.open_dir("/").await,
-        Err(SftpError::Timeout)
-    ));
-    assert!(client.is_retired());
-    assert!(matches!(
-        client.open_read("/file", 0, None).await,
-        Err(SftpError::IO(_))
-    ));
+async fn unanswered_requests_retire_an_otherwise_live_session() {
+    for open in [true, false] {
+        let (client, _peer) = silent_peer().await;
+        client.0.raw.set_timeout(0);
+        let result = if open {
+            client.open_dir("/").await.map(drop)
+        } else {
+            client.lstat("/file").await.map(drop)
+        };
+        assert!(matches!(result, Err(SftpError::Timeout)));
+        assert!(client.is_retired());
+        assert!(matches!(client.lstat("/next").await, Err(SftpError::IO(_))));
+        assert!(matches!(
+            client.open_read("/file", 0, None).await,
+            Err(SftpError::IO(_))
+        ));
+    }
 }
 
 #[tokio::test]
