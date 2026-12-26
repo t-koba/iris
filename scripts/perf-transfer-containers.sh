@@ -72,6 +72,7 @@ Environment:
   IRIS_PERF_SMB_PORT         Host SMB port (default: 1445).
   IRIS_PERF_SMB_MOUNT        Existing SMB mount path to benchmark. If unset,
                              macOS is auto-mounted; Linux prints mount guidance.
+  IRIS_PERF_APP_COPY=1       Run the Linux application copy test instead of SFTP benchmarks.
   IRIS_PERF_SKIP_SMB=1       Run only SFTP benchmarks.
   IRIS_PERF_SKIP_SFTP=1      Run only SMB integration/benchmarks.
   IRIS_PERF_SMB_MIN_PROTOCOL Samba server minimum protocol (for example SMB2_10).
@@ -144,7 +145,7 @@ start_sftp() {
   docker rm -f "$sftp_container" >/dev/null 2>&1 || true
   docker run -d \
     --name "$sftp_container" \
-    -p "$sftp_port:22" \
+    -p "127.0.0.1:$sftp_port:22" \
     -v "$work_root/stages:/home/iris/stages" \
     "$sftp_image" \
     "iris:iris:${fixture_uid}:1000:upload" >/dev/null
@@ -316,6 +317,18 @@ roundtrip_sftp_fixture() {
 
 run_sftp_benchmarks() {
   prepare_known_hosts
+  if [[ "${IRIS_PERF_APP_COPY:-0}" == 1 ]]; then
+    (
+      cd "$repo_root"
+      export IRIS_FIXTURE_USER=iris IRIS_FIXTURE_PASSWORD=iris
+      export IRIS_FIXTURE_PORT="$sftp_port" IRIS_FIXTURE_MOUNT="$work_root/stages"
+      export XDG_DATA_HOME="$HOME/.local/share" XDG_CONFIG_HOME="$HOME/.config"
+      mkdir -p "$XDG_DATA_HOME"
+      cargo test --locked -p iris-ui-shell --lib mapped_ssh_container -- --ignored --nocapture | tee "$work_root/app-copy.log"
+      grep -q '1 passed' "$work_root/app-copy.log"
+    )
+    return
+  fi
   mkdir -p "$work_root/sftp-download"
   for name in large.bin small-files; do
     roundtrip_sftp_fixture "$payload_root/$name" "$work_root/sftp-download/$name"
@@ -722,7 +735,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-make_payloads
+if [[ "${IRIS_PERF_APP_COPY:-0}" != 1 || "$skip_smb" != 1 ]]; then make_payloads; fi
 if [[ "$skip_sftp" != "1" ]]; then
   start_sftp
   run_sftp_benchmarks

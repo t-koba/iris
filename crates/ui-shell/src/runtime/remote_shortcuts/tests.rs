@@ -95,3 +95,104 @@ async fn failed_ssh_setup_is_shared_by_siblings_but_not_the_next_copy() {
         _ = copy => assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 2),
     }
 }
+
+#[cfg(target_os = "linux")]
+tokio::task_local! {
+    pub(super) static SSH_READY: Box<dyn Fn(bool) + Send + Sync>;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "scripts/perf-transfer-containers.sh supplies the SSH server and isolated Trash"]
+async fn mapped_ssh_container() {
+    use std::{env, fs};
+    let mount = PathBuf::from(env::var_os("IRIS_FIXTURE_MOUNT").unwrap());
+    let mut map = mapping(&mount);
+    map.host = "127.0.0.1".into();
+    map.ssh_port = env::var("IRIS_FIXTURE_PORT").unwrap().parse().unwrap();
+    map.remote_base_path = "/stages".into();
+    map.auth = crate::remote_transport::SshAuthKind::Password;
+    map.ssh_username = env::var("IRIS_FIXTURE_USER").unwrap();
+    map.ssh_password = env::var("IRIS_FIXTURE_PASSWORD").unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let runtime = AppRuntime::initialize_in(&local.path().join("runtime"));
+    runtime
+        .register_network_mount(&mount, NetworkMountProtocol::Nfs)
+        .unwrap();
+    runtime.set_remote_transport_mappings(vec![map.clone()]);
+    let source = local.path().join("original");
+    let payload: Vec<_> = (0u32..600_000).flat_map(u32::to_le_bytes).collect();
+    fs::write(&source, &payload).unwrap();
+    let remote = mount.join("uploaded");
+    let download = local.path().join("downloaded");
+    let copy = |job, src: &Path, dst: &Path, index| {
+        let object = runtime.object_ref_for_drop_path(src).unwrap();
+        runtime.clone().apply_pending_item(
+            JobId(job),
+            index,
+            PendingFileItem::new(object, dst.to_string_lossy().into_owned()),
+            false,
+            ConflictResolution::Fail,
+            0,
+        )
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let undoable = SSH_READY
+        .scope(Box::new(move |upload| tx.send(upload).unwrap()), async {
+            let uploaded = copy(1, &source, &remote, 0).await.unwrap();
+            assert!(
+                rx.try_recv().unwrap(),
+                "mount fallback instead of SSH upload"
+            );
+            assert!(uploaded.applied);
+            assert_eq!(fs::read(&remote).unwrap(), payload);
+            let downloaded = copy(1, &remote, &download, 1).await.unwrap();
+            assert!(
+                !rx.try_recv().unwrap(),
+                "mount fallback instead of SSH download"
+            );
+            assert_eq!(fs::read(&download).unwrap(), payload);
+            assert!(downloaded.undoable);
+            runtime
+                .delete_copy_revision(
+                    &download,
+                    &downloaded.install_receipt.unwrap(),
+                    &runtime.backend_error_guidance(),
+                )
+                .await
+                .unwrap();
+            assert!(!download.exists());
+            uploaded.undoable
+        })
+        .await;
+    // Force a competing creator after SSH CLOSE, before mounted publication.
+    let late = mount.join("late");
+    let competing = late.clone();
+    let result = SSH_READY
+        .scope(
+            Box::new(move |_| fs::write(&competing, b"winner").unwrap()),
+            copy(1, &source, &late, 2),
+        )
+        .await;
+    assert!(result.is_err());
+    assert_eq!(fs::read(&late).unwrap(), b"winner");
+    assert_eq!(fs::read_dir(&mount).unwrap().count(), 2);
+    let cancel = runtime.clone();
+    let interrupted = mount.join("interrupted");
+    let result = SSH_READY
+        .scope(
+            Box::new(move |_| cancel.cancel_job(&JobId(1))),
+            copy(1, &source, &interrupted, 3),
+        )
+        .await;
+    assert!(result.is_err());
+    assert!(!interrupted.exists());
+    assert_eq!(fs::read_dir(&mount).unwrap().count(), 2);
+    map.remote_base_path = "/unmapped".into();
+    runtime.set_remote_transport_mappings(vec![map]);
+    let fallback = mount.join("fallback");
+    let mounted = copy(2, &source, &fallback, 0).await.unwrap();
+    assert_eq!(fs::read(&fallback).unwrap(), payload);
+    assert_eq!(mounted.undoable, undoable);
+    runtime.complete_job(&JobId(2));
+}

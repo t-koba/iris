@@ -225,6 +225,13 @@ jobs:
       - name: Tests
         run: cargo test --workspace --locked
 
+      - name: Mapped SSH application transfers
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          IRIS_PERF_APP_COPY: "1"
+          IRIS_PERF_SKIP_SMB: "1"
+        run: bash scripts/perf-transfer-containers.sh
+
       - name: Product default release build (macOS)
         if: matrix.os == 'macos-latest'
         run: |

@@ -27,7 +27,18 @@ impl iris_backends::localfs::adapter::StageTransport for Upload {
         tokio::select! {
             biased;
             _ = self.cancel.cancelled() => Err(std::io::ErrorKind::Interrupted.into()),
-            result = self.client.try_upload_stage(&remote, stage, reader, length) => result,
+            result = self.client.try_upload_stage(&remote, stage, reader, length) => {
+                #[cfg(all(test, target_os = "linux"))]
+                if matches!(result, Ok(true)) {
+                    let _ = tests::SSH_READY.try_with(|hook| hook(true));
+                }
+                // A cancellation while the server acknowledged CLOSE still
+                // precedes publication. Drop the stage rather than installing it.
+                if self.cancel.is_cancelled() {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                result
+            },
         }
     }
 }
@@ -86,12 +97,12 @@ impl AppRuntime {
             )
         } else {
             let remote = mapping.remote_path_for(path)?;
-            (
-                client
-                    .open_mapped_read(&remote, meta.len(), modified)
-                    .await?,
-                None,
-            )
+            let handle = client
+                .open_mapped_read(&remote, meta.len(), modified)
+                .await?;
+            #[cfg(all(test, target_os = "linux"))]
+            let _ = tests::SSH_READY.try_with(|hook| hook(false));
+            (handle, None)
         };
         Some(MappedCopy {
             source: handle,
