@@ -810,13 +810,6 @@ pub fn restore_files_with_receipts(
             });
             continue;
         };
-        if receipt.original_path.exists() {
-            result.failures.push(TrashFailure {
-                path: receipt.original_path.clone(),
-                message: format!("{} already exists", receipt.original_path.display()),
-            });
-            continue;
-        }
         if let Some(parent) = receipt.original_path.parent() {
             if let Err(error) = std::fs::create_dir_all(parent) {
                 result.failures.push(TrashFailure {
@@ -826,7 +819,15 @@ pub fn restore_files_with_receipts(
                 continue;
             }
         }
-        match std::fs::rename(trashed_path, &receipt.original_path) {
+        // Check at rename time, including dangling symlinks and late creators.
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        match renameat_with(
+            CWD,
+            trashed_path,
+            CWD,
+            &receipt.original_path,
+            RenameFlags::NOREPLACE,
+        ) {
             Ok(()) => result.restored_paths.push(receipt.original_path.clone()),
             Err(error) => result.failures.push(TrashFailure {
                 path: receipt.original_path.clone(),

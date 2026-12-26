@@ -322,6 +322,11 @@ fn guarded_trash_checks_the_resulting_url() {
         .is_err());
     let receipt = source.commit(|| Ok(())).unwrap();
     assert!(!path.exists());
+    std::os::unix::fs::symlink("absent", &path).unwrap();
+    let conflict = super::restore_files_with_receipts(std::slice::from_ref(&receipt)).unwrap();
+    assert_eq!(conflict.failures.len(), 1);
+    assert_eq!(std::fs::read_link(&path).unwrap(), Path::new("absent"));
+    std::fs::remove_file(&path).unwrap();
     let result = super::restore_files_with_receipts(&[receipt]).unwrap();
     assert!(result.failures.is_empty());
     assert_eq!(std::fs::read(path).unwrap(), b"selected");
