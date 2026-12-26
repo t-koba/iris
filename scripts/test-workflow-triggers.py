@@ -1153,13 +1153,16 @@ release_verify = ci_job_block("verify-release", release)
 tag_version_guard = ci_step_block("Check tag matches crate version", "release-preflight", release)
 
 checks = {
-    "Linux and macOS cargo-about installs are standalone workflow steps": (
-        named_step_runs_command(linux, "Install pinned cargo-about",
-                                "cargo install --locked --features cli --version 0.9.3 cargo-about")
+    "Native packaging uses the same pinned notice generator without fallback": (
+        all(job.count("      - uses: ./.github/actions/install-cargo-about\n") == 1
+            for job in (ci_job_block("linux-release"), linux, macos, win_validation,
+                        release_macos_job, ci_job_block("package-linux", release)))
+        and re.search(r"(?m)^    - uses: taiki-e/install-action@[0-9a-f]{40}(?: #[^\n]+)?\n"
+                      r"      with:\n        tool: cargo-about@0\.9\.3\n"
+                      r"        checksum: 'true'\n        fallback: none\n",
+                      (root / ".github/actions/install-cargo-about/action.yml").read_text(encoding="utf-8"))
         and named_step_runs_command(linux, "Check lightweight runtime contracts",
                                     "python3 scripts/test-linux-ffmpeg.py")
-        and named_step_runs_command(macos, "Install pinned cargo-about",
-                                    "cargo install --locked --features cli --version 0.9.3 cargo-about")
         and named_step_runs_command(macos, "Install required candidate build tools",
                                     "brew install pkg-config gnupg nasm cmake")
     ),

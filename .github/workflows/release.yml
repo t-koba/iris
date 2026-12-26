@@ -148,8 +148,7 @@ jobs:
           cache-targets: false
       - name: Install system dependencies
         run: brew install pkg-config gnupg nasm cmake
-      - name: Install pinned cargo-about
-        run: cargo install --locked --features cli --version 0.9.3 cargo-about
+      - uses: ./.github/actions/install-cargo-about
       - name: Fetch locked Rust inputs before offline packaging
         run: cargo fetch --locked
       - name: Validate pinned macOS runtime contracts
@@ -300,8 +299,7 @@ jobs:
           sudo apt-get install -y zsh pkg-config clang dpkg-dev build-essential nasm patchelf curl gnupg zlib1g-dev libbz2-dev liblzma-dev xvfb xauth xdotool x11-utils libgl1-mesa-dri mesa-vulkan-drivers libxkbcommon-x11-0
       - name: Fetch locked Rust inputs before offline packaging
         run: cargo fetch --locked
-      - name: Install pinned cargo-about
-        run: cargo install --locked --features cli --version 0.9.3 cargo-about
+      - uses: ./.github/actions/install-cargo-about
       - name: Package Linux AppDir with verified PDFium provenance
         env:
           IRIS_VERIFY_PDFIUM_PROVENANCE: "1"

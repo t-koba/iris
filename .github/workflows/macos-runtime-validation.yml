@@ -56,8 +56,7 @@ jobs:
         run: cargo fetch --locked
       - name: Install required candidate build tools
         run: brew install pkg-config gnupg nasm cmake
-      - name: Install pinned cargo-about
-        run: cargo install --locked --features cli --version 0.9.3 cargo-about
+      - uses: ./.github/actions/install-cargo-about
       - name: Check candidate contracts
         id: candidate_contracts
         run: python3 scripts/test-macos-ffmpeg.py

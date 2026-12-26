@@ -191,7 +191,9 @@ jobs:
         run: python3 scripts/test-jxr-vendor-hardening.py
       - name: POSIX final payload notice verification regression
         if: matrix.os == 'ubuntu-latest'
-        run: python3 scripts/test-posix-notices.py
+        run: |
+          python3 scripts/test-third-party-notices.py
+          python3 scripts/test-posix-notices.py
 
       - name: EXIF dependency security pin regression
         if: matrix.os == 'ubuntu-latest'
@@ -316,8 +318,7 @@ jobs:
 
       - name: Dependency security audit
         run: bash ./scripts/audit-dependencies.sh
-      - name: Install pinned cargo-about
-        run: cargo install --locked --features cli --version 0.9.3 cargo-about
+      - uses: ./.github/actions/install-cargo-about
 
 
       - name: Install cargo-machete

@@ -403,6 +403,7 @@ REQUIRED_MARKERS = (
 # the local action is bound by the exact checked-out source revision.
 ALLOWED_ACTIONS = frozenset((
     "./.github/actions/restore-runner-ninja",
+    "./.github/actions/install-cargo-about",
     "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
     "ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756",
     "dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc",
