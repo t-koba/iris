@@ -50,12 +50,13 @@ pub trait StageReadback: Send {
 /// Compare in offset order while later replies are still in flight.
 pub async fn compare_readback(
     original: impl AsyncRead + Unpin,
+    length_hint: u64,
     stream: &mut (dyn tokio::io::AsyncBufRead + Send + Unpin),
 ) -> std::io::Result<()> {
     use tokio::io::{AsyncBufReadExt, BufReader};
     // Keep disk reads independent of the server's packet size. Poll both
     // refills together, advancing only through the common prefix.
-    let mut original = BufReader::with_capacity(FILE_BUFFER_BYTES, original);
+    let mut original = BufReader::with_capacity(file_buffer_capacity(Some(length_hint)), original);
     loop {
         let (expected, data) = tokio::try_join!(original.fill_buf(), stream.fill_buf())?;
         let n = expected.len().min(data.len());
@@ -74,11 +75,11 @@ pub async fn compare_readback(
 #[tokio::test]
 async fn move_readback_requires_equal_bytes_across_packet_boundaries() {
     let mut packets = tokio::io::BufReader::with_capacity(2, b"abc".as_slice());
-    compare_readback(b"abc".as_slice(), &mut packets)
+    compare_readback(b"abc".as_slice(), 3, &mut packets)
         .await
         .unwrap();
     for mut bytes in [b"abd".as_slice(), b"ab", b"abcd"] {
-        assert!(compare_readback(b"abc".as_slice(), &mut bytes)
+        assert!(compare_readback(b"abc".as_slice(), 3, &mut bytes)
             .await
             .is_err());
     }

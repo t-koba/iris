@@ -1,6 +1,6 @@
 //! Round-trip fixtures through an SSH server sharing the mounted stage directory.
 use blake3::Hasher;
-use iris_core_domain::types::read_handle::{ReadHandle, StageReadback};
+use iris_core_domain::types::read_handle::{file_buffer_capacity, ReadHandle, StageReadback};
 use iris_remote_transport::{SftpClient, SftpConnectionOptions, SshAuthKind, StageUpload};
 use std::{
     env,
@@ -82,6 +82,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let stage = target.with_extension("part");
             let mut readback = moving.then_some(Readback {
                 source,
+                length,
                 started: None,
             });
             let mut writer = tokio::fs::File::create_new(&stage).await?;
@@ -144,8 +145,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // for every 8 KiB returned by tokio::io::copy.
             let file = tokio::fs::File::create_new(&destination).await?;
             file.set_len(metadata.len()).await?;
-            let mut input = BufReader::with_capacity(1024 * 1024, handle.stream);
-            let mut output = BufWriter::with_capacity(1024 * 1024, file);
+            let capacity = file_buffer_capacity(handle.content_length);
+            let mut input = BufReader::with_capacity(capacity, handle.stream);
+            let mut output = BufWriter::with_capacity(capacity, file);
             let mut observed = moving.then(Hasher::new);
             let mut copied = 0;
             loop {
@@ -173,7 +175,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     phases.writeback += start.elapsed();
                 }
                 let start = Instant::now();
-                check_download(hash, &destination)?;
+                check_download(hash, &destination, copied)?;
                 phases.verify += start.elapsed();
                 phases.sync(output.get_ref()).await?;
                 std::fs::remove_file(target)?;
@@ -237,6 +239,7 @@ impl AsyncRead for UploadInput {
 
 struct Readback<'a> {
     source: &'a Path,
+    length: u64,
     started: Option<Instant>,
 }
 
@@ -250,17 +253,18 @@ impl StageReadback for Readback<'_> {
         self.started = Some(Instant::now());
         iris_core_domain::types::read_handle::compare_readback(
             tokio::fs::File::open(self.source).await?,
+            self.length,
             stream,
         )
         .await
     }
 }
 
-fn check_download(observed: Hasher, path: &Path) -> std::io::Result<()> {
+fn check_download(observed: Hasher, path: &Path, length: u64) -> std::io::Result<()> {
     use std::io::Read;
     let mut file = std::fs::File::open(path)?;
     let mut hash = Hasher::new();
-    let mut buffer = vec![0; 256 * 1024];
+    let mut buffer = vec![0; length.clamp(1, 256 * 1024) as usize];
     loop {
         let n = file.read(&mut buffer)?;
         if n == 0 {

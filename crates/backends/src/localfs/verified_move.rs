@@ -48,7 +48,9 @@ impl iris_core_domain::types::read_handle::StageReadback for Readback {
         .await??;
         tokio::select! {
             _ = self.guard.cancel.cancelled() => return Err(io::ErrorKind::Interrupted.into()),
-            result = iris_core_domain::types::read_handle::compare_readback(tokio::fs::File::from_std(original), stream) => result?,
+            result = iris_core_domain::types::read_handle::compare_readback(
+                tokio::fs::File::from_std(original), self.guard.metadata().len(), stream,
+            ) => result?,
         }
         self.before = before;
         Ok(())

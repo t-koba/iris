@@ -40,7 +40,7 @@ Direct SFTP browsing is read-only. If disconnected, select the location again. C
 
 For mounted SMB/NFS shares, **enable SSH transfers only if both paths refer to the same files and changes are visible in both directions**. Eligible copies and moves use SFTP in either direction. Iris checks the temporary upload file through both paths before sending your data.
 
-Moving to a share can involve reading the upload back over the network. If the SSH server lacks write synchronization, Iris uses the mount instead. If synchronization fails after upload, Iris keeps the original. Moving from a share uses the mount if SSH can’t open a temporary hard link to the original.
+Moves to a share may read the upload back over the network. Iris uses smaller buffers to check small files. If the SSH server lacks write synchronization, Iris uses the mount instead. If synchronization fails after upload, Iris keeps the original. Moving from a share uses the mount if SSH can’t open a temporary hard link to the original.
 
 ## Tested environments
 
@@ -90,7 +90,7 @@ SFTP への直接接続は読み取り専用です。切断されたら接続先
 
 マウントした SMB/NFS 共有では、**両方のパスが同じファイルを指し、変更が双方向に反映される場合に限り** SSH 転送を有効にしてください。条件を満たすコピーや移動は双方向に SFTP を使います。アップロード前に両方のパスから一時ファイルを確認します。
 
-共有へ移動するときは、照合のためにネットワーク経由でファイルを読み戻すことがあります。SSH サーバーが書き込みの同期に対応しない場合はマウントを使い、転送後の同期に失敗した場合は原本を残します。共有からの移動で原本への一時ハードリンクを SSH から開けない場合はマウントを使います。
+共有へ移動するときは、照合のためにネットワーク経由でファイルを読み戻すことがあります。小さなファイルの照合には小さなバッファーを使います。SSH サーバーが書き込みの同期に対応しない場合はマウントを使い、転送後の同期に失敗した場合は原本を残します。共有からの移動で原本への一時ハードリンクを SSH から開けない場合はマウントを使います。
 
 ### テスト済み環境
 
