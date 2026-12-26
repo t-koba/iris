@@ -69,7 +69,10 @@ pub(super) fn handle(state: &mut AppState, pane_idx: usize, msg: PaneMessage) ->
             task
         }
 
-        PaneMessage::MetadataHydrated(updates) => {
+        PaneMessage::MetadataHydrated(listing, updates) => {
+            if !Arc::ptr_eq(&listing, &state.pane(pane_idx).metadata_listing) {
+                return Task::none();
+            }
             apply_metadata_hydration(state, pane_idx, updates)
         }
 

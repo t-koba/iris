@@ -125,6 +125,8 @@ fn reload_active_tab(state: &mut AppState, pane: usize) -> Task<Message> {
         Task::none()
     };
 
+    // Completions delivered while this tab was hidden were discarded.
+    state.pane_mut(pane).reset_metadata_requests();
     let load_task = load_current_directory(state, pane);
     Task::batch([preview_task, load_task])
 }

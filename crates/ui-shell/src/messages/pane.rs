@@ -41,7 +41,7 @@ pub enum PaneMessage {
         done: bool,
     },
     /// Lazy metadata for the visible range.
-    MetadataHydrated(Vec<EntryMetadataUpdate>),
+    MetadataHydrated(Arc<()>, Vec<EntryMetadataUpdate>),
     DirectoryLoadFailed {
         target: DirectoryTarget,
         request: Arc<()>,

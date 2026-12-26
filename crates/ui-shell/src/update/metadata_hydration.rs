@@ -37,9 +37,10 @@ pub(crate) fn schedule_visible_metadata_hydration(
         return Task::none();
     }
 
+    let listing = state.pane(pane_idx).metadata_listing.clone();
     let guidance = app_runtime().backend_error_guidance();
     Task::perform(hydrate_metadata(targets, guidance), move |updates| {
-        Message::Pane(pane_idx, PaneMessage::MetadataHydrated(updates))
+        Message::Pane(pane_idx, PaneMessage::MetadataHydrated(listing, updates))
     })
 }
 
@@ -58,10 +59,7 @@ pub(crate) fn apply_metadata_hydration(
         for update in updates {
             pane.metadata_hydration_inflight
                 .remove(&update.object_ref.key);
-            let Some(index) = pane.entry_index_by_object_key(&update.object_ref.key) else {
-                continue;
-            };
-            let Some(entry) = pane.entry_mut_by_object_key(&update.object_ref.key) else {
+            let Some((index, entry)) = pane.entry_mut_by_object_key(&update.object_ref.key) else {
                 continue;
             };
             has_updates = true;
@@ -236,9 +234,8 @@ mod tests {
         }
 
         fn apply_size(pane: &mut crate::state::PaneState, index: usize, size: u64) {
-            let key = pane.entries[index].object_ref.key.clone();
             apply_metadata_to_entry(
-                pane.entry_mut_by_object_key(&key).unwrap(),
+                &mut pane.entries[index],
                 MetadataResult {
                     level: MetadataLevel::L1,
                     is_dir: false,
@@ -375,6 +372,35 @@ mod tests {
             pane.metadata_hydration_inflight,
             [first_key].into_iter().collect()
         );
+    }
+
+    #[test]
+    fn late_stat_cannot_fail_a_reloaded_row_or_retire_its_new_request() {
+        let mut state = AppState::default();
+        let row = entry("same.txt", 0, MetadataLevel::L0);
+        let pane = state.pane_mut(0);
+        pane.replace_entries(vec![row.clone()]);
+        let old = pane.metadata_listing.clone();
+        pane.metadata_hydration_inflight
+            .insert(row.object_ref.key.clone());
+        pane.replace_entries(vec![row.clone()]);
+        assert!(pane
+            .metadata_hydration_inflight
+            .insert(row.object_ref.key.clone()));
+        let failure = EntryMetadataUpdate {
+            object_ref: row.object_ref.clone(),
+            result: Err("old stat failed".into()),
+        };
+        let _ = crate::update::pane::handle_pane_message(
+            &mut state,
+            0,
+            PaneMessage::MetadataHydrated(old, vec![failure]),
+        );
+        assert!(state.pane(0).entries[0].metadata_pending());
+        assert!(state
+            .pane(0)
+            .metadata_hydration_inflight
+            .contains(&row.object_ref.key));
     }
 
     #[test]

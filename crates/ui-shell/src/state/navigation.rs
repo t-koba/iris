@@ -191,6 +191,7 @@ pub struct PaneState {
     /// The worker already applied the query, including metadata absent from ListEntry.
     pub showing_recursive_results: bool,
     pub filter_cancellation_token: Option<CancellationToken>,
+    pub(crate) metadata_listing: Arc<()>,
     pub metadata_hydration_inflight: HashSet<ObjectKey>,
     pub last_click: Option<(EntryIndex, Instant)>,
     pub view_mode: ViewMode,
@@ -302,6 +303,7 @@ impl Default for PaneState {
             filter_recursive_scanned: 0,
             showing_recursive_results: false,
             filter_cancellation_token: None,
+            metadata_listing: Arc::new(()),
             metadata_hydration_inflight: HashSet::new(),
             last_click: None,
             view_mode: ViewMode::List,
@@ -471,7 +473,15 @@ impl PaneState {
             })
     }
 
+    // Appending another page keeps pending stats valid. Replacing the listing
+    // must reject them even if it contains exactly the same object keys.
+    pub(crate) fn reset_metadata_requests(&mut self) {
+        self.metadata_listing = Arc::new(());
+        self.metadata_hydration_inflight.clear();
+    }
+
     fn reset_entry_interactions(&mut self) {
+        self.reset_metadata_requests();
         self.inline_rename = None;
         self.selected_indices.clear();
         self.selection_anchor_key = None;
@@ -502,7 +512,6 @@ impl PaneState {
         self.visible_list_row_offsets.push(0.0);
         self.showing_recursive_results = false;
         self.reset_entry_interactions();
-        self.metadata_hydration_inflight.clear();
         self.facet_counts = FacetCounts::default();
     }
 
@@ -712,9 +721,12 @@ impl PaneState {
         self.entry(self.entry_index_by_object_key(key)?)
     }
 
-    pub(crate) fn entry_mut_by_object_key(&mut self, key: &ObjectKey) -> Option<&mut ListEntry> {
+    pub(crate) fn entry_mut_by_object_key(
+        &mut self,
+        key: &ObjectKey,
+    ) -> Option<(EntryIndex, &mut ListEntry)> {
         let index = self.entry_index_by_object_key(key)?;
-        self.entries.get_mut(entry_offset(index))
+        Some((index, self.entries.get_mut(entry_offset(index))?))
     }
 
     pub fn set_filter_query(&mut self, query: String) {
