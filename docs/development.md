@@ -196,7 +196,7 @@ Windows のポータブル ZIP は、setup を起動しない別の `windows-lat
 
 Windows の起動確認では署名ポリシーや Windows の保護設定を変更しません。通常のダウンロード時の SmartScreen や Smart App Control の挙動は検証対象外です。
 
-手元でパッケージを作るスクリプトもあります。出力先は `dist/` です。
+macOS と Linux で手元の `dist/` に製品版を作るには、`cargo-about` 0.9.3 をインストールし、先に `cargo fetch --locked` を実行してください。製品版のパッケージ作成では FFmpeg のビルド前に対象 OS の依存ライブラリのライセンス表記を生成します。
 
 | OS | コマンド | できるもの |
 |---|---|---|

@@ -248,10 +248,12 @@ PRODUCT_NOTICE_MARKERS = (
     'Copy-Item -LiteralPath $noticeSource -Destination (Join-Path $clean "FFMPEG-NOTICE.md") -Force',
 )
 CARGO_NOTICE_MARKERS = (
+    "cargo fetch --locked",
     '$noticePath = Join-Path $stage "THIRD-PARTY-NOTICES.txt"',
     '$noticeManifest = Join-Path $evidenceDir "cargo-notices.json"',
     'python3 scripts/third-party-notices.py',
     '--artifact-path "Iris/THIRD-PARTY-NOTICES.txt"',
+    'if ($LASTEXITCODE -ne 0) { throw "Windows third-party notice generation failed" }',
     '$productNames += "THIRD-PARTY-NOTICES.txt"',
     'foreach ($required in @("Iris.exe", "pdfium.dll", "THIRD-PARTY-NOTICES.txt"))',
 )
@@ -1126,17 +1128,13 @@ def validate(text, source_fetch=None):
         binding_pos = code.index(binding)
         require(clean_pos < binding_pos < script_pos,
                 "product package env must be bound in the assembling step before the script runs")
-    # The target-specific Rust notice is generated into the product stage
-    # before its inventory is computed and retained beside the manifest.
-    cargo_path = code.index('$noticePath = Join-Path $stage "THIRD-PARTY-NOTICES.txt"')
-    cargo_generator = code.index('python3 scripts/third-party-notices.py', cargo_path)
-    cargo_inventory = code.index('$productNames += "THIRD-PARTY-NOTICES.txt"', cargo_generator)
-    cargo_inventory_create = code.index('$inventory = @{ roots = @($stage); files = @($productFiles) }', cargo_inventory)
-    require(cargo_path < cargo_generator < cargo_inventory < cargo_inventory_create,
-            "target-generated dependency notice must be present before product inventory")
-    require(code.index('$noticeManifest = Join-Path $evidenceDir "cargo-notices.json"', cargo_path)
-            < cargo_generator,
-            "target-generated notice manifest must be bound before generation")
+    # Resolve once before native compilation, in the same stage later inventoried.
+    positions = [code.index(marker) for marker in (
+        *CARGO_NOTICE_MARKERS[:-2], stage_export, install_call,
+        '$stage = $env:IRIS_VALIDATION_STAGE', *CARGO_NOTICE_MARKERS[-2:],
+        '$inventory = @{ roots = @($stage); files = @($productFiles) }')]
+    require(positions == sorted(positions),
+            "stage dependency notices before vcpkg and retain them in the inventory")
     # The FFmpeg notice is copied once into the inventoried runtime stage before the
     # inventory is written and once into the clean ZIP stage by the assembling
     # step itself, after the inventory copy loop and before the ZIP path.

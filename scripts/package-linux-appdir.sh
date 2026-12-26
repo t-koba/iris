@@ -13,23 +13,7 @@ build_variant="${IRIS_BUILD_VARIANT:-product}"
 cd "$repo_root"
 build_args=(cargo build --locked --offline --release -p iris-ui-shell --bin "$binary_name")
 case "$build_variant" in
-    product)
-        export IRIS_FFMPEG_PREFIX="${IRIS_FFMPEG_PREFIX:-$repo_root/build/linux-ffmpeg}"
-        "$script_dir/build-linux-ffmpeg.sh"
-        # Only the verified local FFmpeg pkg-config set may satisfy libav imports.
-        export PKG_CONFIG_LIBDIR="$IRIS_FFMPEG_PREFIX/lib/pkgconfig"
-        export PKG_CONFIG_PATH="$PKG_CONFIG_LIBDIR"
-        export FFMPEG_DIR="$IRIS_FFMPEG_PREFIX"
-        # Match the shared product profile used to satisfy the release size budget.
-        export CARGO_PROFILE_RELEASE_OPT_LEVEL="$(python3 "$script_dir/product_build_profile.py" --platform linux)"
-        # Debian packaging requires dpkg-dev (dpkg-shlibdeps) and binutils.
-        for tool in dpkg dpkg-deb dpkg-shlibdeps; do
-            command -v "$tool" >/dev/null
-        done
-        version=$(sed -n '/^\[workspace.package\]$/,/^\[/{s/^version = "\([^" ]*\)".*/\1/p;}' Cargo.toml | head -n 1)
-        dpkg --validate-version "$version"
-        deb_arch=$(dpkg --print-architecture)
-        ;;
+    product) ;;
     minimal)
         build_args+=(--no-default-features --features minimal)
         ;;
@@ -38,8 +22,6 @@ case "$build_variant" in
         exit 1
         ;;
 esac
-CARGO_TARGET_DIR="$target_dir" "${build_args[@]}"
-
 # This fixed output tree belongs to the packager; never retain stale runtimes.
 rm -rf -- "$appdir"
 mkdir -p \
@@ -47,6 +29,32 @@ mkdir -p \
     "$appdir/usr/share/applications" \
     "$appdir/usr/share/doc/iris" \
     "$appdir/usr/share/icons/hicolor/256x256/apps"
+
+if [[ "$build_variant" = product ]]; then
+    target=$(rustc -vV | sed -n 's/^host: //p')
+    python3 "$script_dir/third-party-notices.py" \
+        --target "$target" \
+        --output "$appdir/usr/share/doc/iris/THIRD-PARTY-NOTICES.txt" \
+        --manifest "$repo_root/audit/linux-cargo-notices.json" \
+        --artifact-path "Iris.AppDir/usr/share/doc/iris/THIRD-PARTY-NOTICES.txt"
+
+    export IRIS_FFMPEG_PREFIX="${IRIS_FFMPEG_PREFIX:-$repo_root/build/linux-ffmpeg}"
+    "$script_dir/build-linux-ffmpeg.sh"
+    # Only the verified local FFmpeg pkg-config set may satisfy libav imports.
+    export PKG_CONFIG_LIBDIR="$IRIS_FFMPEG_PREFIX/lib/pkgconfig"
+    export PKG_CONFIG_PATH="$PKG_CONFIG_LIBDIR"
+    export FFMPEG_DIR="$IRIS_FFMPEG_PREFIX"
+    # Match the shared product profile used to satisfy the release size budget.
+    export CARGO_PROFILE_RELEASE_OPT_LEVEL="$(python3 "$script_dir/product_build_profile.py" --platform linux)"
+    # Debian packaging requires dpkg-dev (dpkg-shlibdeps) and binutils.
+    for tool in dpkg dpkg-deb dpkg-shlibdeps; do
+        command -v "$tool" >/dev/null
+    done
+    version=$(sed -n '/^\[workspace.package\]$/,/^\[/{s/^version = "\([^" ]*\)".*/\1/p;}' Cargo.toml | head -n 1)
+    dpkg --validate-version "$version"
+    deb_arch=$(dpkg --print-architecture)
+fi
+CARGO_TARGET_DIR="$target_dir" "${build_args[@]}"
 
 cp -f "$target_dir/release/$binary_name" "$appdir/usr/bin/$binary_name"
 cp -f "$repo_root/packaging/linux/iris.desktop" "$appdir/$desktop_id.desktop"
@@ -76,12 +84,6 @@ if [[ "$build_variant" = product ]]; then
         echo "Iris packaged binary exceeds the $max_bytes-byte release budget" >&2
         exit 1
     fi
-    target=$(rustc -vV | sed -n 's/^host: //p')
-    python3 "$script_dir/third-party-notices.py" \
-        --target "$target" \
-        --output "$appdir/usr/share/doc/iris/THIRD-PARTY-NOTICES.txt" \
-        --manifest "$repo_root/audit/linux-cargo-notices.json" \
-        --artifact-path "Iris.AppDir/usr/share/doc/iris/THIRD-PARTY-NOTICES.txt"
     "$repo_root/scripts/fetch-pdfium-runtime.sh" "$appdir"
     python3 "$script_dir/linux-ffmpeg.py" stage "$IRIS_FFMPEG_PREFIX" "$appdir"
 fi

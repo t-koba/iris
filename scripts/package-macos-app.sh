@@ -190,13 +190,13 @@ cat > "$contents_dir/Info.plist" <<EOF
 EOF
 
 if [[ "$build_variant" == product && -z "$candidate$baseline" ]]; then
-    python3 "$script_dir/macos-ffmpeg.py" product "$app_root"
     target=$(rustc -vV | sed -n 's/^host: //p')
     python3 "$script_dir/third-party-notices.py" \
         --target "$target" \
         --output "$resources_dir/THIRD-PARTY-NOTICES.txt" \
         --manifest "$repo_root/audit/macos-cargo-notices.json" \
         --artifact-path "Iris.app/Contents/Resources/THIRD-PARTY-NOTICES.txt"
+    python3 "$script_dir/macos-ffmpeg.py" product "$app_root"
 fi
 chmod +x "$macos_dir/$binary_name"
 chmod u+w "$macos_dir/$binary_name"

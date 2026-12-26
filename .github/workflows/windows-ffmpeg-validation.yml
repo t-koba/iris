@@ -124,6 +124,30 @@ jobs:
           components: rustfmt, clippy
       - uses: ./.github/actions/install-cargo-about
 
+      - name: Resolve and stage Rust dependency notices
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo fetch --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo fetch failed" }
+          $stage = Join-Path $env:RUNNER_TEMP "iris-runtime-stage"
+          if (Test-Path -LiteralPath $stage) { Remove-Item -Recurse -Force -LiteralPath $stage }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $evidenceDir = $env:IRIS_VALIDATION_EVIDENCE
+          if ([string]::IsNullOrWhiteSpace($evidenceDir)) { throw "evidence directory not bound" }
+          New-Item -ItemType Directory -Force -Path $evidenceDir | Out-Null
+          $target = ((& rustc -vV | Select-String '^host: ').Line -replace '^host:\s*', '').Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($target)) { throw "Rust host target unavailable" }
+          $noticePath = Join-Path $stage "THIRD-PARTY-NOTICES.txt"
+          $noticeManifest = Join-Path $evidenceDir "cargo-notices.json"
+          python3 scripts/third-party-notices.py `
+            --target $target `
+            --output $noticePath `
+            --manifest $noticeManifest `
+            --artifact-path "Iris/THIRD-PARTY-NOTICES.txt"
+          if ($LASTEXITCODE -ne 0) { throw "Windows third-party notice generation failed" }
+          "IRIS_VALIDATION_STAGE=$stage" >> $env:GITHUB_ENV
+
       # Acquire the signature-verified 8.1.4 source and stage it locally.
       - name: Acquire and stage verified FFmpeg source
         shell: pwsh
@@ -249,9 +273,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $stage = Join-Path $env:RUNNER_TEMP "iris-runtime-stage"
-          if (Test-Path -LiteralPath $stage) { Remove-Item -Recurse -Force -LiteralPath $stage }
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $stage = $env:IRIS_VALIDATION_STAGE
           $dllDir = Join-Path $env:VCPKG_INSTALLED_DIR "$env:IRIS_VALIDATION_TRIPLET/bin"
           if (!(Test-Path -LiteralPath $dllDir -PathType Container)) { throw "vcpkg DLL directory missing: $dllDir" }
           if ([string]::IsNullOrWhiteSpace($env:IRIS_VALIDATION_PDFIUM_RUNTIME)) { throw "attested PDFium runtime not bound" }
@@ -318,20 +340,7 @@ jobs:
             Copy-Item -LiteralPath $dll.FullName -Destination (Join-Path $stage $dll.Name) -Force
           }
           $staged = @(Get-ChildItem -LiteralPath $stage -File)
-          if ($staged.Count -lt ($dlls.Count + 4)) { throw "staged runtime incomplete" }
-          $evidenceDir = $env:IRIS_VALIDATION_EVIDENCE
-          if ([string]::IsNullOrWhiteSpace($evidenceDir)) { throw "evidence directory not bound" }
-          New-Item -ItemType Directory -Force -Path $evidenceDir | Out-Null
-          $target = ((& rustc -vV | Select-String '^host: ').Line -replace '^host:\s*', '').Trim()
-          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($target)) { throw "Rust host target unavailable" }
-          $noticePath = Join-Path $stage "THIRD-PARTY-NOTICES.txt"
-          $noticeManifest = Join-Path $evidenceDir "cargo-notices.json"
-          python3 scripts/third-party-notices.py `
-            --target $target `
-            --output $noticePath `
-            --manifest $noticeManifest `
-            --artifact-path "Iris/THIRD-PARTY-NOTICES.txt"
-          if ($LASTEXITCODE -ne 0) { throw "Windows third-party notice generation failed" }
+          if ($staged.Count -lt ($dlls.Count + 5)) { throw "staged runtime incomplete" }
           # Only shippable files are inventoried: the preview helper, the
           # compiler and its DLLs stay in the runtime stage for the smoke only.
           $productNames = @("Iris.exe") + @($dlls | ForEach-Object { $_.Name }) + @("pdfium.dll")
@@ -357,8 +366,7 @@ jobs:
           }
           if ($productFiles.Count -eq 0) { throw "product inventory empty" }
           $inventory = @{ roots = @($stage); files = @($productFiles) }
-          Set-Content -LiteralPath (Join-Path $evidenceDir "product-inventory.json") -Value ($inventory | ConvertTo-Json -Depth 5 -Compress) -Encoding utf8
-          "IRIS_VALIDATION_STAGE=$stage" >> $env:GITHUB_ENV
+          Set-Content -LiteralPath (Join-Path $env:IRIS_VALIDATION_EVIDENCE "product-inventory.json") -Value ($inventory | ConvertTo-Json -Depth 5 -Compress) -Encoding utf8
           Write-Host "staged Iris runtime: $stage"
 
       - name: Inventory staged PE import closure

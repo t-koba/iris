@@ -8,7 +8,7 @@ Iris is a cross-platform file manager for local disks, network shares, and cloud
 - **Linux:** `iris_<version>_amd64.deb` for Debian/Ubuntu, or `Iris-linux-appdir.tar.gz` (an AppDir archive, not an AppImage); startup was tested on Ubuntu 24.04 LTS x86_64.
 - **Windows x64:** `Iris-windows.zip` (portable) or `Iris-windows-setup.exe` (per-user installer). Both require Microsoft's Visual C++ Redistributable for Visual Studio 2015–2022 (x64).
 
-`THIRD-PARTY-NOTICES.txt` lists the linked Rust libraries by version and the bundled fonts, with their licenses and acknowledgments. Find it beside `Iris.exe` on Windows, in `Contents/Resources` inside `Iris.app` on macOS, or under `usr/share/doc/iris` in the Linux package.
+Each package includes `THIRD-PARTY-NOTICES.txt`, which lists the linked Rust libraries by version and the bundled fonts, with their licenses and acknowledgments. Find it beside `Iris.exe` on Windows, in `Contents/Resources` inside `Iris.app` on macOS, or under `usr/share/doc/iris` in the Linux package.
 
 Each artifact has a matching `.sha256` file; verify it before installing. A match confirms byte equality only, not publisher identity or safety. These releases are unsigned and not notarized; follow the installation guides to handle OS warnings safely.
 
@@ -30,7 +30,7 @@ Iris は、ローカルディスク、ネットワーク共有、クラウドス
 - **Linux:** Debian/Ubuntu 向けの `iris_<version>_amd64.deb`、または `Iris-linux-appdir.tar.gz`（AppImage ではなく AppDir アーカイブ）。
 - **Windows x64:** `Iris-windows.zip`（ポータブル版）または `Iris-windows-setup.exe`（ユーザー単位のインストーラ）。どちらも Microsoft Visual C++ Redistributable for Visual Studio 2015–2022（x64）が必要です。
 
-`THIRD-PARTY-NOTICES.txt` にはリンクした Rust ライブラリとそのバージョン、同梱フォント、ライセンスと謝辞を記載しています。Windows では `Iris.exe` と同じフォルダー、macOS では `Iris.app` 内の `Contents/Resources`、Linux ではパッケージ内の `usr/share/doc/iris` にあります。
+各パッケージの `THIRD-PARTY-NOTICES.txt` にはリンクした Rust ライブラリとそのバージョン、同梱フォント、ライセンスと謝辞を記載しています。Windows では `Iris.exe` と同じフォルダー、macOS では `Iris.app` 内の `Contents/Resources`、Linux ではパッケージ内の `usr/share/doc/iris` にあります。
 
 各成果物には対応する `.sha256` ファイルがあります。インストール前に照合してください。一致はバイト列が同じことを示すだけで、公開者の認証や安全性を保証しません。リリースは署名・公証されていないため、OS の警告には導入ガイドに従って安全に対処してください。
 
