@@ -298,11 +298,7 @@ impl ThumbnailPipeline {
                 })
             }
             Some(kind @ (MediaFormat::Pdf | MediaFormat::Video)) => {
-                if kind == MediaFormat::Video && !video::supports_video_thumbnails() {
-                    return Err(BackendError::Unsupported {
-                        operation: "video thumbnail generation without video feature",
-                    });
-                }
+                require_media_decoder(kind)?;
                 if let Some(len) =
                     media_range_size(kind, backend.as_ref(), object, source_size, cancel_token)
                         .await?
@@ -316,15 +312,7 @@ impl ThumbnailPipeline {
                         cancel_token,
                     )
                     .await?;
-                    return local_thumbnail_result(
-                        result.1,
-                        if kind == MediaFormat::Pdf {
-                            "pdf thumbnail generation failed"
-                        } else {
-                            "video thumbnail generation failed"
-                        },
-                        cancel_token,
-                    );
+                    return media_thumbnail_result(kind, result.1, cancel_token);
                 }
                 generate_from_downloaded_temp_path(
                     backend.as_ref(),
@@ -413,22 +401,6 @@ impl ThumbnailPipeline {
     ) -> Result<ThumbnailResult, BackendError> {
         ensure_not_cancelled(cancel_token)?;
         let file_type = classify_for_local_path(file_path, content_type);
-        if let (Some(worker), Some(kind @ (MediaFormat::Pdf | MediaFormat::Video))) =
-            (MEDIA_DECODER.get(), file_type)
-        {
-            return local_thumbnail_result(
-                worker(
-                    kind,
-                    file_path,
-                    Some(hint.max_dimension),
-                    cancel_token,
-                    input,
-                )
-                .1,
-                "media thumbnail generation failed",
-                cancel_token,
-            );
-        }
         match file_type {
             Some(MediaFormat::Jpeg) => local_thumbnail_result(
                 jpeg::extract_jpeg_thumbnail_from_path(file_path, hint.max_dimension),
@@ -460,29 +432,17 @@ impl ThumbnailPipeline {
                     operation: "raw embedded preview missing",
                 })
             }
-            Some(MediaFormat::Video) => {
-                if !video::supports_video_thumbnails() {
-                    return Err(BackendError::Unsupported {
-                        operation: "video thumbnail generation without video feature",
-                    });
-                }
-                local_thumbnail_result(
-                    video::extract_video_thumbnail(file_path, hint.max_dimension),
-                    "video thumbnail generation failed",
-                    cancel_token,
-                )
-            }
-            Some(MediaFormat::Pdf) => {
-                if !pdf::supports_pdf_thumbnails() {
-                    return Err(BackendError::Unsupported {
-                        operation: "pdf thumbnail generation without pdf feature",
-                    });
-                }
-                local_thumbnail_result(
-                    pdf::extract_pdf_thumbnail(file_path, hint.max_dimension),
-                    "pdf thumbnail generation failed",
-                    cancel_token,
-                )
+            Some(kind @ (MediaFormat::Video | MediaFormat::Pdf)) => {
+                require_media_decoder(kind)?;
+                let edge = hint.max_dimension;
+                let thumbnail = if let Some(worker) = MEDIA_DECODER.get() {
+                    worker(kind, file_path, Some(edge), cancel_token, input).1
+                } else if kind == MediaFormat::Pdf {
+                    pdf::extract_pdf_thumbnail(file_path, edge)
+                } else {
+                    video::extract_video_thumbnail(file_path, edge)
+                };
+                media_thumbnail_result(kind, thumbnail, cancel_token)
             }
             None => {
                 // Unknown formats are still tried with the `image` crate for local files.
@@ -654,11 +614,11 @@ async fn decode_in_memory(
     ensure_not_cancelled(cancel_token)?;
     let token = cancel_token.clone();
     tokio::task::spawn_blocking(move || {
-        local_thumbnail_result(
-            image_generic::image_bytes(&data.data, &hint, &token),
-            "thumbnail generation from in-memory data",
-            &token,
-        )
+        let image = image_generic::image_bytes(&data.data, &hint, &token);
+        ensure_not_cancelled(&token)?;
+        image.ok_or(BackendError::Unsupported {
+            operation: "thumbnail generation from in-memory data",
+        })
     })
     .await
     .map_err(|e| BackendError::Internal(Box::new(io::Error::other(e.to_string()))))?
@@ -702,6 +662,33 @@ async fn stream_to_temp_file(
     }
 
     Ok(temp_file)
+}
+
+fn require_media_decoder(kind: MediaFormat) -> Result<(), BackendError> {
+    match kind {
+        MediaFormat::Pdf if !pdf::supports_pdf_thumbnails() => Err(BackendError::Unsupported {
+            operation: "pdf thumbnail generation without pdf feature",
+        }),
+        MediaFormat::Video if !video::supports_video_thumbnails() => {
+            Err(BackendError::Unsupported {
+                operation: "video thumbnail generation without video feature",
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
+fn media_thumbnail_result(
+    kind: MediaFormat,
+    thumbnail: Option<ThumbnailResult>,
+    cancel: &CancellationToken,
+) -> Result<ThumbnailResult, BackendError> {
+    let operation = if kind == MediaFormat::Pdf {
+        "pdf thumbnail generation failed"
+    } else {
+        "video thumbnail generation failed"
+    };
+    local_thumbnail_result(thumbnail, operation, cancel)
 }
 
 async fn media_range_size(

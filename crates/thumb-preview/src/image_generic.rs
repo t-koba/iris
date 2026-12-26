@@ -79,7 +79,10 @@ fn still_fallback(
     cancel: &CancellationToken,
     input: MediaInput<'_>,
 ) -> Option<ThumbnailResult> {
-    if cancel.is_cancelled() || !path.is_file() {
+    if !cfg!(any(feature = "video", target_os = "macos", windows))
+        || cancel.is_cancelled()
+        || !path.is_file()
+    {
         return None;
     }
     if let Some(worker) = MEDIA_DECODER.get() {
