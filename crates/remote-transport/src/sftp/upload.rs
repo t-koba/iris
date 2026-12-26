@@ -121,13 +121,13 @@ impl SftpClient {
             // Verify only after every WRITE was acknowledged. A fresh path
             // open could read a different file than the challenge-bound one.
             observe
-                .verify(stage, &mut Arc::clone(&handle).transfer_reader(length))
+                .verify(
+                    stage,
+                    &mut StreamReader::new(Arc::clone(&handle).transfer_chunks(length)),
+                )
                 .await?;
         }
-        Arc::try_unwrap(handle)
-            .map_err(|_| io::Error::other("upload handle still in use"))?
-            .close()
-            .await?;
+        handle.finish_transfer().await?;
         Ok(true)
     }
 }

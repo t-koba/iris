@@ -220,8 +220,8 @@ impl SftpClient {
     }
 
     /// Read at most `length` bytes starting at `offset`, stopping early at server EOF.
-    /// `None` reads until EOF. The reader issues bounded requests and closes its
-    /// handle best-effort at end of stream or on drop.
+    /// `None` reads until EOF. Await CLOSE at end of stream; dropping a reader
+    /// earlier schedules a best-effort CLOSE.
     pub async fn open_read(
         &self,
         path: &str,
@@ -231,16 +231,18 @@ impl SftpClient {
         let handle = self.open_handle(path, Some(OpenFlags::READ)).await?;
         let chunks = stream::try_unfold(
             (handle, offset, length),
-            |(handle, offset, remaining)| async move {
+            |(mut handle, offset, remaining)| async move {
                 let length = remaining
                     .unwrap_or(u64::MAX)
                     .min(handle.session.read_size.min(SFTP_READ_CHUNK_BYTES) as u64);
-                if length == 0 {
-                    return Ok::<_, io::Error>(None);
-                }
-                let data = handle.read(offset, length as u32).await?;
+                let data = if length == 0 {
+                    Vec::new()
+                } else {
+                    handle.read(offset, length as u32).await?
+                };
                 if data.is_empty() {
-                    return Ok(None);
+                    handle.close().await?;
+                    return Ok::<_, io::Error>(None);
                 }
                 let count = data.len() as u64;
                 let next = offset.checked_add(count).ok_or_else(|| {
@@ -409,9 +411,28 @@ impl SftpHandle {
         }
     }
 
+    async fn finish_transfer(self: Arc<Self>) -> io::Result<()> {
+        Arc::try_unwrap(self)
+            .map_err(|_| io::Error::other("SFTP handle still in use"))?
+            .close()
+            .await?;
+        Ok(())
+    }
+
     fn full_read(self: Arc<Self>, size: u64) -> iris_core_domain::types::read_handle::ReadHandle {
+        // Buffered retains its handle even after exhaustion. Release it and
+        // finish CLOSE before EOF so the next OPEN can reuse the quota.
+        let chunks = Arc::clone(&self).transfer_chunks(size);
+        let reads = stream::try_unfold((self, chunks), |(handle, mut chunks)| async move {
+            if let Some(chunk) = chunks.next().await {
+                return Ok::<_, io::Error>(Some((chunk?, (handle, chunks))));
+            }
+            drop(chunks);
+            handle.finish_transfer().await?;
+            Ok(None)
+        });
         iris_core_domain::types::read_handle::ReadHandle {
-            stream: Box::pin(self.transfer_reader(size)),
+            stream: Box::pin(StreamReader::new(reads)),
             content_length: Some(size),
             content_range: None,
         }
@@ -420,16 +441,18 @@ impl SftpHandle {
     // Poll ranges together rather than letting a task per packet scramble the
     // request sequence. The session drives queued I/O while the consumer is
     // busy. Dropping the reader drops all outstanding request futures.
-    fn transfer_reader(self: Arc<Self>, size: u64) -> impl tokio::io::AsyncBufRead + Unpin {
+    fn transfer_chunks(
+        self: Arc<Self>,
+        size: u64,
+    ) -> impl stream::Stream<Item = io::Result<Cursor<Vec<u8>>>> + Unpin {
         let window = transfer_window(self.session.read_size);
         let offsets = (0..size).step_by(self.session.read_size);
-        let chunks = stream::iter(offsets.chain([size]))
+        stream::iter(offsets.chain([size]))
             .map(move |offset| {
                 let handle = Arc::clone(&self);
                 async move { handle.transfer_chunk(offset, size).await.map(Cursor::new) }
             })
-            .buffered(window);
-        StreamReader::new(chunks)
+            .buffered(window)
     }
 
     async fn transfer_chunk(&self, offset: u64, size: u64) -> io::Result<Vec<u8>> {
