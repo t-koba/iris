@@ -103,6 +103,7 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             }
         }
         Message::DragEnd => {
+            state.tab_drag_state = None;
             state.dnd_state = DndState::Idle;
             state.pending_external_drop = None;
         }
@@ -199,6 +200,20 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                     && state.pending_external_drop.is_none() =>
             {
                 state.dnd_state = DndState::Idle;
+            }
+            window::Event::Unfocused => {
+                // The matching release may go to another window. Never let a
+                // later click finish this gesture. OS file drops are separate.
+                if matches!(
+                    state.dnd_state,
+                    DndState::Pressed { .. } | DndState::Dragging { .. }
+                ) {
+                    state.dnd_state = DndState::Idle;
+                }
+                state.tab_drag_state = None;
+                if state.resize_state.take().is_some() {
+                    return Task::done(Message::FlushLayoutConfig(u64::MAX));
+                }
             }
             window::Event::Focused => {
                 return super::directory::refresh_directories_on_focus(state);
@@ -582,9 +597,8 @@ fn handle_resize_end(state: &mut AppState, message: Message) -> Task<Message> {
         tasks.push(Task::done(Message::FlushLayoutConfig(u64::MAX)));
     }
 
-    if state.tab_drag_state.is_some() {
-        tasks.push(tabs::finish_tab_drag(state));
-    }
+    // Only a tab label's release can commit a reorder.
+    state.tab_drag_state = None;
 
     match state.dnd_state {
         DndState::Dragging { .. } => {

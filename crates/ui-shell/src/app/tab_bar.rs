@@ -4,7 +4,7 @@ use crate::i18n::{tr, tr_with};
 use crate::messages::{Message, TabMessage};
 use crate::runtime::app_runtime;
 use crate::state::AppState;
-use iced::widget::{button, container, mouse_area, row, scrollable, text, tooltip};
+use iced::widget::{container, mouse_area, row, scrollable, text, tooltip};
 use iced::{Element, Length};
 use std::path::Path;
 
@@ -27,19 +27,13 @@ pub(super) fn view_tab_bar(state: &AppState, pane_idx: usize) -> Element<'_, Mes
         } else {
             app_runtime().format_display_path(&pane.current_path)
         };
-        let switch_message = TabMessage::Switch {
-            pane: pane_idx,
-            tab: tab_index,
-        };
-        let tab_button = button(text(label.clone()).size(11))
-            .on_press(switch_message.into())
+        // MouseArea owns both press and release; a nested button consumes the press.
+        let tab_label = container(text(label).size(11))
             .padding([3, 8])
             .width(Length::Fixed(132.0))
-            .style(move |theme, status| {
-                crate::views::theme::tab_button_style(theme, status, is_active)
-            });
+            .style(move |theme| crate::views::theme::tab_label_style(theme, is_active));
         let switch_tip = tooltip(
-            tab_button,
+            tab_label,
             container(text(tr_with("tab-switch", &[("name", (&full_path).into())])).size(11))
                 .padding([4, 8])
                 .style(crate::views::theme::tooltip_style),
@@ -82,7 +76,14 @@ pub(super) fn view_tab_bar(state: &AppState, pane_idx: usize) -> Element<'_, Mes
                 }
                 .into(),
             )
-            .on_release(TabMessage::Drop.into());
+            .interaction(iced::mouse::Interaction::Pointer)
+            .on_release(
+                TabMessage::Drop {
+                    pane: pane_idx,
+                    tab: tab_index,
+                }
+                .into(),
+            );
         let move_left = toolbar_icon_with_tip(
             "\u{E5CB}",
             tr("tab-move-left"),

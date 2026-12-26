@@ -303,15 +303,15 @@ pub fn toolbar_icon_button_style(theme: &Theme, status: button::Status) -> butto
 /// Tabs use a quiet selected surface instead of a saturated filled button.
 /// This keeps the file content visually dominant while retaining a clear
 /// active state in both themes.
-pub fn tab_button_style(theme: &Theme, status: button::Status, selected: bool) -> button::Style {
+pub fn tab_label_style(theme: &Theme, selected: bool) -> container::Style {
     let palette = theme.extended_palette();
-    let mut style = button::Style {
+    container::Style {
         background: selected.then(|| iced::Background::Color(surface_raised(theme))),
-        text_color: if selected {
+        text_color: Some(if selected {
             palette.primary.base.color
         } else {
             palette.background.base.text
-        },
+        }),
         border: Border {
             color: if selected {
                 Color {
@@ -324,26 +324,8 @@ pub fn tab_button_style(theme: &Theme, status: button::Status, selected: bool) -
             width: if selected { 1.0 } else { 0.0 },
             radius: 7.0.into(),
         },
-        ..button::Style::default()
-    };
-
-    match status {
-        button::Status::Hovered => {
-            style.background = Some(iced::Background::Color(Color {
-                a: if palette.is_dark { 0.14 } else { 0.08 },
-                ..palette.primary.base.color
-            }));
-        }
-        button::Status::Pressed => {
-            style.background = Some(iced::Background::Color(Color {
-                a: if palette.is_dark { 0.22 } else { 0.14 },
-                ..palette.primary.base.color
-            }));
-        }
-        button::Status::Disabled => style.text_color = muted_color(theme),
-        button::Status::Active => {}
+        ..container::Style::default()
     }
-    style
 }
 
 pub fn list_row_alt_style(theme: &Theme) -> container::Style {

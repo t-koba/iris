@@ -225,6 +225,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
     #[cfg(windows)]
     gc_stale_retained_move(state);
     if saves_tabs && state.tab_layout_fingerprint() != tabs_before {
+        state.tab_drag_state = None;
         return Task::batch([task, Task::done(Message::SaveLayoutConfig)]);
     }
     task

@@ -102,21 +102,19 @@ pub fn handle(state: &mut AppState, message: TabMessage) -> Task<Message> {
             }
             Task::none()
         }
-        TabMessage::Drop => finish_tab_drag(state),
-    }
-}
-
-pub fn finish_tab_drag(state: &mut AppState) -> Task<Message> {
-    let Some(drag) = state.tab_drag_state.take() else {
-        return Task::none();
-    };
-    if state.pane_checked(drag.pane).is_none() {
-        return Task::none();
-    }
-    if state.move_tab(drag.pane, drag.from, drag.target) {
-        Task::done(Message::SaveLayoutConfig)
-    } else {
-        Task::none()
+        TabMessage::Drop { pane, tab } => {
+            let Some(drag) = state.tab_drag_state.take() else {
+                return Task::none();
+            };
+            if drag.pane != pane {
+                return Task::none();
+            }
+            if drag.from == tab {
+                return handle(state, TabMessage::Switch { pane, tab });
+            }
+            state.move_tab(pane, drag.from, tab);
+            Task::none()
+        }
     }
 }
 

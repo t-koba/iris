@@ -401,12 +401,28 @@ fn tab_drag_drop_reorders_tabs_and_preserves_active_identity() {
         &mut state,
         crate::messages::TabMessage::DragOver { pane: 0, tab: 2 }.into(),
     );
-    let _ = update(&mut state, crate::messages::TabMessage::Drop.into());
+    let _ = update(
+        &mut state,
+        crate::messages::TabMessage::Drop { pane: 0, tab: 2 }.into(),
+    );
 
     assert!(state.tab_drag_state.is_none());
     assert_eq!(state.pane_tabs(0).active_index(), 1);
     assert_eq!(state.pane(0).current_path, "/tmp/c");
     assert_eq!(state.pane_tabs(0).tabs()[2].current_path, "/tmp/a");
+    use crate::messages::TabMessage;
+    let press = Message::from(TabMessage::BeginDrag { pane: 0, tab: 2 });
+    let release = Message::from(TabMessage::Drop { pane: 0, tab: 2 });
+    let _ = update(&mut state, press.clone());
+    let _ = update(
+        &mut state,
+        Message::WindowEvent(iced::window::Id::unique(), iced::window::Event::Unfocused),
+    );
+    let _ = update(&mut state, release.clone());
+    assert_eq!(state.pane(0).current_path, "/tmp/c");
+    let _ = update(&mut state, press);
+    let _ = update(&mut state, release);
+    assert_eq!(state.pane(0).current_path, "/tmp/a");
 }
 
 #[test]

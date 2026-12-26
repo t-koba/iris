@@ -276,7 +276,7 @@ pub fn handle_key_event(
             }
         }
         iced::keyboard::Key::Named(Named::Escape) => {
-            if !matches!(state.dnd_state, DndState::Idle) {
+            if state.tab_drag_state.is_some() || !matches!(state.dnd_state, DndState::Idle) {
                 Some(Message::DragEnd)
             } else if state.active_pane().is_filter_active() {
                 Some(Message::ClearFilter)

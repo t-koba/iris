@@ -359,7 +359,7 @@ pub enum TabMessage {
     MoveRight { pane: usize, tab: usize },
     BeginDrag { pane: usize, tab: usize },
     DragOver { pane: usize, tab: usize },
-    Drop,
+    Drop { pane: usize, tab: usize },
 }
 
 #[derive(Debug, Clone, Copy)]
