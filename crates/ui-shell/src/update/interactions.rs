@@ -181,7 +181,10 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                         if !source_paths.iter().any(|existing| existing == &path) {
                             source_paths.push(path);
                         }
-                        *current_target = target;
+                        // A folder entry the pointer is over wins over the pane root.
+                        if !matches!(&*current_target, Some(DndTarget::Entry { .. })) {
+                            *current_target = target;
+                        }
                     }
                     DndState::Idle => {
                         state.dnd_state = DndState::ExternalDragging {
@@ -588,7 +591,9 @@ fn handle_mouse_moved(state: &mut AppState, message: Message) -> Task<Message> {
                 target: target.clone(),
             };
         }
-    } else if matches!(state.dnd_state, DndState::ExternalDragging { .. }) {
+    } else if matches!(state.dnd_state, DndState::ExternalDragging { .. })
+        && !matches!(state.dnd_state.target(), Some(DndTarget::Entry { .. }))
+    {
         state.dnd_state.set_target(external_dnd_target(state));
     }
     Task::none()

@@ -1227,3 +1227,29 @@ fn restored_operation_without_a_runnable_item_finishes() {
     assert!(state.pending_operation.is_none(), "the operation finished");
     assert_eq!(state.jobs[0].state, JobState::Completed);
 }
+
+#[test]
+fn external_mouse_move_keeps_the_hovered_folder_target() {
+    let mut state = AppState::default();
+    let folder = local_entry("/tmp/folder", true);
+    let key = folder.object_ref.key.clone();
+    state.pane_mut(0).entries = vec![folder];
+    state.pane_mut(0).current_path = "/tmp".into();
+    state.dnd_state = DndState::ExternalDragging {
+        source_paths: vec![PathBuf::from("/tmp/file")],
+        target: Some(DndTarget::Entry {
+            pane: 0,
+            key: key.clone(),
+        }),
+    };
+
+    let _ = update(
+        &mut state,
+        Message::MouseMoved(iced::Point { x: 5.0, y: 5.0 }),
+    );
+
+    assert_eq!(
+        state.dnd_state.target(),
+        Some(&DndTarget::Entry { pane: 0, key })
+    );
+}
