@@ -1,15 +1,26 @@
-//! Freedesktop Trash for a single, already verified entry. Ordinary path-based
-//! trash APIs cannot check which inode was actually moved by rename.
-use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags};
-use rustix::io::Errno;
+//! Recoverable removal of a held entry after checking the move destination.
+use rustix::fs::{self, Mode, OFlags};
+#[cfg(target_os = "linux")]
+use rustix::{
+    fs::{AtFlags, RenameFlags},
+    io::Errno,
+};
 use std::fs::{File, Metadata};
-use std::io::{self, Write};
-use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::{io::Write, os::unix::ffi::OsStrExt};
 
 const DIRECTORY: OFlags = OFlags::DIRECTORY
     .union(OFlags::CLOEXEC)
     .union(OFlags::NOFOLLOW);
+#[cfg(target_os = "macos")]
+const ENTRY: OFlags = OFlags::RDONLY
+    .union(OFlags::NONBLOCK)
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NOFOLLOW);
+#[cfg(target_os = "linux")]
 const ENTRY: OFlags = OFlags::PATH.union(OFlags::CLOEXEC).union(OFlags::NOFOLLOW);
 
 pub struct TrashSource {
@@ -54,6 +65,62 @@ impl TrashSource {
         &self.original
     }
 
+    fn revalidate(&self) -> io::Result<()> {
+        let current = self.file.metadata()?;
+        if !unchanged(&current, &self.original)
+            || (current.ctime(), current.ctime_nsec())
+                != (self.original.ctime(), self.original.ctime_nsec())
+            || !same(&current, &std::fs::symlink_metadata(&self.path)?)
+            || !same(
+                &self.parent.metadata()?,
+                &std::fs::metadata(self.path.parent().expect("parent"))?,
+            )
+        {
+            return Err(io::Error::other("source changed before Trash"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl TrashSource {
+    pub fn reader(&self) -> io::Result<File> {
+        use std::io::Seek;
+        // Both reads are sequential: relay first, independent comparison next.
+        let mut file = self.file.try_clone()?;
+        file.rewind()?;
+        Ok(file)
+    }
+
+    pub fn trash_if(self, check: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        self.commit(check).map(drop)
+    }
+
+    fn commit(&self, check: impl FnOnce() -> io::Result<()>) -> io::Result<super::TrashReceipt> {
+        if self.path.to_str().is_none() {
+            return Err(io::Error::other("cannot represent Trash path"));
+        }
+        self.revalidate()?;
+        check()?;
+        // Finder may rename the entry. Only its returned URL can identify
+        // the captured file; never retry or permanently delete on error.
+        let receipt = super::trash_file_with_receipt(&self.path).map_err(io::Error::other)?;
+        let captured = receipt
+            .trashed_path
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing Trash URL"))?;
+        if !unchanged(&self.original, &std::fs::symlink_metadata(captured)?) {
+            return Err(io::Error::other(format!(
+                "source changed during Trash; check {}",
+                captured.display()
+            )));
+        }
+        Ok(receipt)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl TrashSource {
     pub fn reader(&self) -> io::Result<File> {
         if !self.original.is_file() {
             return Err(io::Error::other("expected regular file"));
@@ -121,18 +188,7 @@ impl TrashSource {
             {
                 return Err(io::Error::other("private NFS Trash slot unavailable"));
             }
-            let current = self.file.metadata()?;
-            if !unchanged(&current, &self.original)
-                || (current.ctime(), current.ctime_nsec())
-                    != (self.original.ctime(), self.original.ctime_nsec())
-                || !same(&current, &std::fs::symlink_metadata(&self.path)?)
-                || !same(
-                    &self.parent.metadata()?,
-                    &std::fs::metadata(self.path.parent().expect("parent"))?,
-                )
-            {
-                return Err(io::Error::other("source changed before Trash"));
-            }
+            self.revalidate()?;
             check()
         };
         if let Err(e) = prepare() {
@@ -169,6 +225,7 @@ impl TrashSource {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn owned_dir(parent: &File, name: &str) -> io::Result<File> {
     match fs::mkdirat(parent, name, Mode::RWXU) {
         Ok(()) | Err(Errno::EXIST) => (),
@@ -182,6 +239,7 @@ fn owned_dir(parent: &File, name: &str) -> io::Result<File> {
     Ok(dir)
 }
 
+#[cfg(target_os = "linux")]
 fn trash_root(path: &Path, dev: u64) -> io::Result<(File, PathBuf)> {
     let data = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
@@ -222,7 +280,7 @@ fn trash_root(path: &Path, dev: u64) -> io::Result<(File, PathBuf)> {
     Ok((private(&dir, &format!(".Trash-{uid}"))?, relative))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[test]
 fn trash_preserves_original_location_and_refuses_a_swapped_name() {
     use std::fs;
@@ -250,4 +308,21 @@ fn trash_preserves_original_location_and_refuses_a_swapped_name() {
         fs::read(dir.path().join("files").join(record.file_stem().unwrap())).unwrap(),
         b"replacement"
     );
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn guarded_trash_checks_the_resulting_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("iris-verified-move.txt");
+    std::fs::write(&path, b"selected").unwrap();
+    let source = TrashSource::open(&path).unwrap();
+    assert!(source
+        .commit(|| Err(io::ErrorKind::Interrupted.into()))
+        .is_err());
+    let receipt = source.commit(|| Ok(())).unwrap();
+    assert!(!path.exists());
+    let result = super::restore_files_with_receipts(&[receipt]).unwrap();
+    assert!(result.failures.is_empty());
+    assert_eq!(std::fs::read(path).unwrap(), b"selected");
 }

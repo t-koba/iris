@@ -729,7 +729,8 @@ impl AppRuntime {
             && matches!(dst_resolved.kind, VolumeKind::Nfs | VolumeKind::Local)
             && !self.is_virtual_display_path(&src.display_path)
             && !self.is_virtual_display_path(&dst.to_string_lossy());
-        let verified_move = cfg!(target_os = "linux") && is_move && filesystem_relay;
+        let verified_move =
+            cfg!(any(target_os = "linux", target_os = "macos")) && is_move && filesystem_relay;
         let mut server_side_move = false;
         if is_move && !verified_move {
             match context.require_move_method(&src_resolved, &dst_resolved, same_backend)? {
@@ -812,7 +813,7 @@ impl AppRuntime {
             }
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let verification = if verified_move {
             use iris_backends::localfs::verified_move::VerifiedMove;
             let cancel = control.cancel_token();
@@ -876,7 +877,7 @@ impl AppRuntime {
             };
             let handle = match download {
                 Some(handle) => handle,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 None if verification.is_some() => {
                     let guard = verification.as_ref().expect("verified move").clone();
                     tokio::task::spawn_blocking(move || guard.read())
@@ -902,7 +903,7 @@ impl AppRuntime {
             if let Some(upload) = upload {
                 writer = writer.with_stage_transport(upload);
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if let Some(guard) = &verification {
                 writer = writer.with_move_verification(guard.clone());
             }
@@ -944,7 +945,7 @@ impl AppRuntime {
                 self.invalidate_transfer_path(dst, &dst_resolved, &dst_ref);
             })?;
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let result = if let Some(guard) = verification {
             let mut result = result;
             let destination = result

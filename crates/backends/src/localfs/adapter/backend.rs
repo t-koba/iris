@@ -246,14 +246,14 @@ impl BackendAdapter for LocalFsAdapter {
         };
         let overwrite = matches!(on_conflict, ConflictResolution::Overwrite);
         let network_mount = self.network_mount;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let verification = self.verification.clone();
         let (installed_path, staged_id) = tokio::task::spawn_blocking(move || {
             let mut target = target;
             if let Some(length) = uploaded {
                 target.refresh_upload(length)?;
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             let target = if let Some(check) = &verification {
                 if !matches!(on_conflict, ConflictResolution::Fail) {
                     return Err(BackendError::Unsupported {

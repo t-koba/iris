@@ -8,5 +8,5 @@ pub use staged_write::StagingError;
 #[cfg(all(test, windows))]
 mod windows_handle_tests;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod verified_move;

@@ -86,7 +86,9 @@ impl AppRuntime {
             };
             let destination_kind = self.resolve_backend(&final_dst).kind;
             let local_destination = destination_kind == VolumeKind::Local
-                || (cfg!(target_os = "linux") && is_move && destination_kind == VolumeKind::Nfs);
+                || (cfg!(any(target_os = "linux", target_os = "macos"))
+                    && is_move
+                    && destination_kind == VolumeKind::Nfs);
             let local_overwrite_requested = !is_move
                 && local_destination
                 && matches!(&resolution, ConflictResolution::Overwrite);

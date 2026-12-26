@@ -145,7 +145,7 @@ fn validate_undo_op(op: &UndoableOp, target: UndoValidationTarget) -> Result<(),
         };
         if op.kind == UndoOpKind::Move {
             let filesystem = !is_remote_undo_path(path)
-                || (cfg!(target_os = "linux")
+                || (cfg!(any(target_os = "linux", target_os = "macos"))
                     && app_runtime()
                         .backend_id_for_path(path)
                         .0

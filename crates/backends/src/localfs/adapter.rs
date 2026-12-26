@@ -87,7 +87,7 @@ pub struct LocalFsAdapter {
     /// NFS mount: no trash, range writes, reflink or unverified no-replace mutations.
     network_mount: bool,
     transport: Option<Box<dyn StageTransport>>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     verification: Option<std::sync::Arc<super::verified_move::VerifiedMove>>,
     ticket_counter: AtomicU64,
     list_cursors: Mutex<LocalListCursorRegistry>,
@@ -228,7 +228,7 @@ impl LocalFsAdapter {
             can_clone: cfg!(any(target_os = "linux", target_os = "macos")),
             network_mount: false,
             transport: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             verification: None,
             ticket_counter: AtomicU64::new(1),
             list_cursors: Mutex::new(LocalListCursorRegistry::default()),
@@ -244,7 +244,7 @@ impl LocalFsAdapter {
             can_clone: false,
             network_mount: true,
             transport: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             verification: None,
             ticket_counter: AtomicU64::new(1),
             list_cursors: Mutex::new(LocalListCursorRegistry::default()),
@@ -252,7 +252,7 @@ impl LocalFsAdapter {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn with_move_verification(
         mut self,
         verification: std::sync::Arc<super::verified_move::VerifiedMove>,

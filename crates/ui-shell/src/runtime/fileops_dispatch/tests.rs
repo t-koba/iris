@@ -524,7 +524,7 @@ mod delete_folder_trash_contract {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn verified_move_refuses_a_replaced_recursive_result() {
     use iris_backends::localfs::verified_move::VerifiedMove;

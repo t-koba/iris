@@ -218,7 +218,7 @@ impl WriteDestination {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn verification_file(&self) -> io::Result<&File> {
         self.stage.data()
     }

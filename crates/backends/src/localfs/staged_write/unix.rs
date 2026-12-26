@@ -140,7 +140,7 @@ impl Stage {
     }
 
     pub fn refresh(&mut self) -> io::Result<&File> {
-        self.data = Some(self.reopen(OFlags::RDONLY)?);
+        self.data = Some(self.reopen(OFlags::RDWR)?);
         self.data()
     }
 

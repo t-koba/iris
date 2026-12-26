@@ -1,4 +1,4 @@
-//! Linux cross-filesystem regular-file move. Never trust a mapping's size and
+//! Unix cross-filesystem regular-file move. Never trust a mapping's size and
 //! time match as authorization to remove a source. Keep both inodes open.
 use super::move_pin::{expected_file_id, selected_entry};
 use super::stable_id::get_stable_id_from_metadata;
@@ -64,8 +64,13 @@ impl VerifiedMove {
 
     pub(super) fn verify(&self, target: WriteDestination) -> io::Result<&WriteDestination> {
         let mut stage = target.verification_file()?;
-        stage.rewind()?;
         let mut original = self.source.reader()?;
+        #[cfg(target_os = "macos")]
+        {
+            copy_attributes(&original, stage)?;
+            original.rewind()?;
+        }
+        stage.rewind()?;
         let mut left = vec![0; 256 * 1024];
         let mut right = vec![0; left.len()];
         let before = stage.metadata()?;
@@ -131,4 +136,45 @@ impl VerifiedMove {
         })?;
         Ok(id)
     }
+}
+
+#[cfg(target_os = "macos")]
+fn copy_attributes(source: &std::fs::File, stage: &std::fs::File) -> io::Result<()> {
+    use rustix::fs::{
+        copyfile_state_alloc, copyfile_state_free, fcopyfile, fgetxattr_query, CopyfileFlags,
+    };
+    // Preserve resource forks, Finder metadata and quarantine without
+    // importing ownership or special permissions from a mounted share.
+    let state = copyfile_state_alloc()?;
+    // SAFETY: fresh state is exclusively owned here and freed once on both paths.
+    unsafe {
+        let copied = fcopyfile(source, stage, state, CopyfileFlags::XATTR);
+        copyfile_state_free(state)?;
+        copied?;
+    }
+    for name in ["com.apple.ResourceFork", "com.apple.quarantine"] {
+        let size = match fgetxattr_query(source, name) {
+            Err(rustix::io::Errno::NOATTR | rustix::io::Errno::NOTSUP) => continue,
+            result => result?,
+        };
+        if size != fgetxattr_query(stage, name)? {
+            return Err(io::Error::other("incomplete file attribute"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn move_preserves_resource_fork_without_replacing_staged_data() {
+    let source = tempfile::NamedTempFile::new().unwrap();
+    let stage = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(source.path().join("..namedfork/rsrc"), b"fork").unwrap();
+    std::fs::write(stage.path(), b"staged").unwrap();
+    copy_attributes(source.as_file(), stage.as_file()).unwrap();
+    assert_eq!(std::fs::read(stage.path()).unwrap(), b"staged");
+    assert_eq!(
+        std::fs::read(stage.path().join("..namedfork/rsrc")).unwrap(),
+        b"fork"
+    );
 }
