@@ -420,6 +420,63 @@ pub fn list_network_shares(
     }
 }
 
+/// Splits padded command columns: fields are separated by runs of two or
+/// more spaces/tabs, so single spaces inside a name stay in their field.
+fn column_fields(line: &str) -> Vec<&str> {
+    let line = line.trim();
+    let mut fields = Vec::new();
+    let mut start = 0;
+    let mut run = 0usize;
+    for (index, ch) in line.char_indices() {
+        if ch == ' ' || ch == '\t' {
+            run += 1;
+        } else {
+            if run >= 2 && start < index - run {
+                fields.push(&line[start..index - run]);
+                start = index;
+            }
+            run = 0;
+        }
+    }
+    if start < line.len() {
+        fields.push(&line[start..]);
+    }
+    fields
+}
+
+/// The share name in a `net view`/`smbclient` row whose type is Disk.
+fn disk_share_name(line: &str) -> Option<String> {
+    let fields = column_fields(line);
+    if fields.len() >= 2 && fields[1] == "Disk" {
+        return Some(fields[0].to_string());
+    }
+    // A name wider than its column leaves only single-space separators.
+    for (index, _) in line.match_indices("Disk") {
+        let before = &line[..index];
+        let after = &line[index + 4..];
+        let name = before.trim_end();
+        if !name.is_empty()
+            && before.ends_with([' ', '\t'])
+            && (after.is_empty() || after.starts_with([' ', '\t']))
+        {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+fn export_path(line: &str) -> Option<String> {
+    let fields = column_fields(line);
+    if fields.len() >= 2 && fields[0].starts_with('/') {
+        return Some(fields[0].to_string());
+    }
+    line.split_whitespace()
+        .next()
+        .filter(|path| path.starts_with('/'))
+        .map(str::to_string)
+}
+
 #[cfg(target_os = "windows")]
 fn list_smb_shares(server: &str, _username: Option<&str>) -> Result<Vec<String>, PlatformError> {
     let target = format!(r"\\{}", server);
@@ -435,9 +492,8 @@ fn list_smb_shares(server: &str, _username: Option<&str>) -> Result<Vec<String>,
         if trimmed.is_empty() || trimmed.starts_with('\\') || trimmed.starts_with('-') {
             continue;
         }
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
-        if parts.len() >= 2 && parts[1] == "Disk" {
-            shares.push(parts[0].to_string());
+        if let Some(name) = disk_share_name(trimmed) {
+            shares.push(name);
         }
     }
     shares_or_command_error(shares, &output, "net view")
@@ -467,9 +523,8 @@ fn list_smb_shares(server: &str, username: Option<&str>) -> Result<Vec<String>, 
                 in_share_section = false;
                 continue;
             }
-            let parts: Vec<&str> = trimmed.split_whitespace().collect();
-            if parts.len() >= 2 && parts[1] == "Disk" {
-                shares.push(parts[0].to_string());
+            if let Some(name) = disk_share_name(trimmed) {
+                shares.push(name);
             }
         }
     }
@@ -508,10 +563,8 @@ fn list_nfs_exports(server: &str) -> Result<Vec<String>, PlatformError> {
     for line in stdout.lines().skip(1) {
         // Format: "/export/path  host1,host2"
         let trimmed = line.trim();
-        if let Some(path) = trimmed.split_whitespace().next() {
-            if path.starts_with('/') {
-                exports.push(path.to_string());
-            }
+        if let Some(path) = export_path(trimmed) {
+            exports.push(path);
         }
     }
     shares_or_command_error(exports, &output, "showmount")
@@ -1275,6 +1328,43 @@ mod tests {
             // Unknown, no root, remote, optical, unrecognized.
             assert!(!is_local_windows_drive_type(other), "drive type {other}");
         }
+    }
+
+    #[test]
+    fn disk_share_names_keep_their_spaces() {
+        assert_eq!(
+            disk_share_name("My Share        Disk").as_deref(),
+            Some("My Share")
+        );
+        assert_eq!(disk_share_name("Photos  Disk").as_deref(), Some("Photos"));
+        assert_eq!(
+            disk_share_name("Disk Backup  Disk").as_deref(),
+            Some("Disk Backup")
+        );
+        assert_eq!(
+            disk_share_name("A very long share name Disk").as_deref(),
+            Some("A very long share name")
+        );
+        assert_eq!(disk_share_name("IPC$  IPC  IPC Service"), None);
+        assert_eq!(disk_share_name("NoTypeHere"), None);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn export_paths_keep_their_spaces() {
+        assert_eq!(
+            export_path("/my export  nas.local").as_deref(),
+            Some("/my export")
+        );
+        assert_eq!(
+            export_path("/srv/share host1,host2").as_deref(),
+            Some("/srv/share")
+        );
+        assert_eq!(
+            export_path("/mnt/a\u{a0}b  nas.local").as_deref(),
+            Some("/mnt/a\u{a0}b")
+        );
+        assert_eq!(export_path("relative  host"), None);
     }
 
     #[cfg(unix)]
