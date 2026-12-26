@@ -3474,11 +3474,13 @@ dependencies = [
 name = "iris-remote-transport"
 version = "0.4.0"
 dependencies = [
+ "async-trait",
  "futures-util",
  "getrandom 0.4.4",
  "iris-core-domain",
  "iris-platform-integration",
  "iris-test-support",
+ "ring",
  "russh",
  "russh-sftp",
  "tempfile",
