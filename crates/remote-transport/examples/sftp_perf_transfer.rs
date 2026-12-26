@@ -1,6 +1,6 @@
 //! Round-trip fixtures through an SSH server sharing the mounted stage directory.
 use blake3::Hasher;
-use iris_core_domain::types::read_handle::StageReadback;
+use iris_core_domain::types::read_handle::{ReadHandle, StageReadback};
 use iris_remote_transport::{SftpClient, SftpConnectionOptions, SshAuthKind, StageUpload};
 use std::{
     env,
@@ -72,7 +72,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut bytes = 0;
         for (source, target, _) in &files {
             let length = source.metadata()?.len();
-            let mut input = tokio::fs::File::open(source).await?;
+            let mut input =
+                ReadHandle::buffered_file(tokio::fs::File::open(source).await?, length, None);
             let stage = target.with_extension("part");
             let mut readback = moving.then_some(Readback {
                 source,
@@ -83,7 +84,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .try_upload_stage(
                     &remote(mount, &stage)?,
                     &mut writer,
-                    std::pin::Pin::<&mut tokio::fs::File>::new(&mut input),
+                    input.stream.as_mut(),
                     length,
                     match readback.as_mut() {
                         Some(r) => StageUpload::Move { readback: Some(r) },

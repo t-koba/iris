@@ -70,10 +70,6 @@ impl BackendAdapter for LocalFsAdapter {
         object: &ObjectRef,
         range: Option<ByteRange>,
     ) -> Result<ReadHandle, BackendError> {
-        /// Large reads batch sequential I/O from slow devices such as SD cards
-        /// and keep reading ahead while the writer waits on the network.
-        const READ_BUFFER_SIZE: usize = 1024 * 1024; // 1 MB
-
         if let Some(pin) = self.move_source_pin(object)? {
             debug!(
                 backend_id = %self.backend_id,
@@ -152,32 +148,19 @@ impl BackendAdapter for LocalFsAdapter {
             .map_err(|e| Self::object_error(object, "read metadata", e))?;
         let total_size = metadata.len();
 
-        match &range {
-            Some(r) => {
-                file.seek(std::io::SeekFrom::Start(r.offset))
-                    .await
-                    .map_err(|e| BackendError::Internal(Box::new(e)))?;
-
-                let available = total_size.saturating_sub(r.offset);
-                let content_length = r.length.unwrap_or(available).min(available);
-
-                let limited = file.take(content_length);
-                let buffered = tokio::io::BufReader::with_capacity(READ_BUFFER_SIZE, limited);
-
-                Ok(ReadHandle {
-                    stream: Box::pin(buffered),
-                    content_length: Some(content_length),
-                    content_range: Some(r.clone()),
-                })
-            }
-            None => {
-                let buffered = tokio::io::BufReader::with_capacity(READ_BUFFER_SIZE, file);
-                Ok(ReadHandle {
-                    stream: Box::pin(buffered),
-                    content_length: Some(total_size),
-                    content_range: None,
-                })
-            }
+        if let Some(r) = range {
+            file.seek(std::io::SeekFrom::Start(r.offset))
+                .await
+                .map_err(|e| BackendError::Internal(Box::new(e)))?;
+            let available = total_size.saturating_sub(r.offset);
+            let length = r.length.unwrap_or(available).min(available);
+            Ok(ReadHandle::buffered_file(
+                file.take(length),
+                length,
+                Some(r),
+            ))
+        } else {
+            Ok(ReadHandle::buffered_file(file, total_size, None))
         }
     }
 

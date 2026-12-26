@@ -10,6 +10,25 @@ pub struct ReadHandle {
     pub content_range: Option<ByteRange>,
 }
 
+const FILE_BUFFER_BYTES: usize = 1024 * 1024;
+
+impl ReadHandle {
+    /// Batch disk I/O independently of network requests. The caller bounds
+    /// ranges; never cap a whole file at its reported length (detect growth).
+    pub fn buffered_file(
+        reader: impl AsyncRead + Send + 'static,
+        length: u64,
+        content_range: Option<ByteRange>,
+    ) -> Self {
+        let capacity = length.clamp(1, FILE_BUFFER_BYTES as u64) as usize;
+        Self {
+            stream: Box::pin(tokio::io::BufReader::with_capacity(capacity, reader)),
+            content_length: Some(length),
+            content_range,
+        }
+    }
+}
+
 /// Ordered readback through the same bound handle that wrote a private stage.
 /// Supply the stream only after every write is acknowledged.
 #[async_trait::async_trait]
@@ -29,7 +48,7 @@ pub async fn compare_readback(
     use tokio::io::{AsyncBufReadExt, BufReader};
     // Keep disk reads independent of the server's packet size. Poll both
     // refills together, advancing only through the common prefix.
-    let mut original = BufReader::with_capacity(1024 * 1024, original);
+    let mut original = BufReader::with_capacity(FILE_BUFFER_BYTES, original);
     loop {
         let (expected, data) = tokio::try_join!(original.fill_buf(), stream.fill_buf())?;
         let n = expected.len().min(data.len());

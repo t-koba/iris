@@ -135,11 +135,11 @@ impl VerifiedMove {
     }
 
     pub fn read(&self, download: bool) -> io::Result<ReadHandle> {
-        let handle = ReadHandle {
-            stream: Box::pin(tokio::fs::File::from_std(self.source.reader()?)),
-            content_length: Some(self.metadata().len()),
-            content_range: None,
-        };
+        let handle = ReadHandle::buffered_file(
+            tokio::fs::File::from_std(self.source.reader()?),
+            self.metadata().len(),
+            None,
+        );
         Ok(if download {
             self.observe_download(handle)
         } else {
