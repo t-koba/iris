@@ -6,7 +6,7 @@ use crate::{encoded::passthrough_encoded_image, image_generic, jpeg, pdf, raw, v
 use iris_core_domain::backend_adapter::BackendAdapter;
 use iris_core_domain::media::MediaFormat;
 use iris_core_domain::types::error::BackendError;
-use iris_core_domain::types::object::ObjectRef;
+use iris_core_domain::types::object::{ObjectKey, ObjectRef};
 use iris_core_domain::types::progress::ByteRange;
 use iris_core_domain::types::thumbnail::{
     ImageFormat, ThumbnailHint, ThumbnailResult, ThumbnailSource,
@@ -59,11 +59,18 @@ impl Default for DirectThumbnailLimits {
 /// 4. decoding the whole file
 pub struct ThumbnailPipeline;
 
+/// Revision observed alongside the length, never inferred from a display path.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct Revision {
+    pub mtime: Option<std::time::SystemTime>,
+    pub etag: Option<String>,
+}
+
 /// Provenance of the size used by decoders that seek through remote ranges.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SourceSize {
     /// Just observed, even if the metadata did not provide a length.
-    Current(Option<u64>),
+    Current(Option<u64>, Revision),
     /// Catalog metadata was found; refresh it before using the length as EOF.
     Cached,
     /// No metadata was available for ranges; thumbnail generation may download the whole file.
@@ -148,7 +155,7 @@ impl ThumbnailPipeline {
         if probe_size != 0
             && direct_limits.max_edge_px != 0
             && direct_limits.max_alloc_bytes != 0
-            && !matches!(source_size, SourceSize::Current(Some(size)) if size <= probe_size)
+            && !matches!(source_size, SourceSize::Current(Some(size), _) if size <= probe_size)
             && backend.capabilities().can_direct_thumbnail
         {
             let direct = tokio::select! {
@@ -299,14 +306,14 @@ impl ThumbnailPipeline {
             }
             Some(kind @ (MediaFormat::Pdf | MediaFormat::Video)) => {
                 require_media_decoder(kind)?;
-                if let Some(len) =
-                    media_range_size(kind, backend.as_ref(), object, source_size, cancel_token)
+                if let Some(info) =
+                    media_range_info(kind, backend.as_ref(), object, source_size, cancel_token)
                         .await?
                 {
                     let result = remote_media(
                         backend,
                         object,
-                        len,
+                        info,
                         kind,
                         Some(hint.max_dimension),
                         cancel_token,
@@ -367,14 +374,16 @@ impl ThumbnailPipeline {
         cancel_token: &CancellationToken,
     ) -> Result<Option<u64>, BackendError> {
         ensure_not_cancelled(cancel_token)?;
-        let Some(len) =
-            media_range_size(kind, backend.as_ref(), object, source_size, cancel_token).await?
+        let Some(info) =
+            media_range_info(kind, backend.as_ref(), object, source_size, cancel_token).await?
         else {
             return Ok(None);
         };
-        Ok(remote_media(backend, object, len, kind, None, cancel_token)
-            .await?
-            .0)
+        Ok(
+            remote_media(backend, object, info, kind, None, cancel_token)
+                .await?
+                .0,
+        )
     }
 
     pub fn generate_from_path(
@@ -691,13 +700,13 @@ fn media_thumbnail_result(
     local_thumbnail_result(thumbnail, operation, cancel)
 }
 
-async fn media_range_size(
+async fn media_range_info(
     kind: MediaFormat,
     backend: &dyn BackendAdapter,
     object: &ObjectRef,
     source_size: SourceSize,
     cancel_token: &CancellationToken,
-) -> Result<Option<u64>, BackendError> {
+) -> Result<Option<(u64, Revision)>, BackendError> {
     let supported =
         (kind == MediaFormat::Pdf && pdf::supports_pdf_thumbnails() && !cfg!(target_os = "macos"))
             || (kind == MediaFormat::Video && video::supports_video_thumbnails());
@@ -705,7 +714,7 @@ async fn media_range_size(
         return Ok(None);
     }
     Ok(match source_size {
-        SourceSize::Current(size) => size,
+        SourceSize::Current(size, revision) => size.map(|len| (len, revision)),
         SourceSize::Cached => {
             let metadata = tokio::select! {
                 biased;
@@ -713,7 +722,15 @@ async fn media_range_size(
                 result = backend.stat(object) => result,
             };
             match metadata {
-                Ok(metadata) => metadata.size,
+                Ok(metadata) => metadata.size.map(|len| {
+                    (
+                        len,
+                        Revision {
+                            mtime: metadata.mtime,
+                            etag: metadata.etag,
+                        },
+                    )
+                }),
                 Err(error) => {
                     tracing::debug!(%error, "could not refresh size for ranged read");
                     None
@@ -731,7 +748,7 @@ pub type MediaResult = (Option<u64>, Option<ThumbnailResult>);
 pub enum MediaInput<'a> {
     Local,
     Temporary,
-    Ranges(&'a RemoteWindowSource),
+    Ranges(&'a RemoteWindowSource, &'a ObjectKey, Revision),
 }
 
 pub type MediaDecoder =
@@ -746,12 +763,13 @@ pub fn install_media_decoder(decoder: MediaDecoder) {
 async fn remote_media(
     backend: Arc<dyn BackendAdapter>,
     object: &ObjectRef,
-    len: u64,
+    (len, revision): (u64, Revision),
     kind: MediaFormat,
     size: Option<u32>,
     cancel: &CancellationToken,
 ) -> Result<MediaResult, BackendError> {
     let path = object.display_path.clone();
+    let key = object.key.clone();
     RemoteWindowSource::decode(backend, object, len, cancel, move |source, token| {
         if let Some(worker) = MEDIA_DECODER.get() {
             worker(
@@ -759,7 +777,7 @@ async fn remote_media(
                 Path::new(&path),
                 size,
                 &token,
-                MediaInput::Ranges(&source),
+                MediaInput::Ranges(&source, &key, revision),
             )
         } else {
             decode_media_reader(

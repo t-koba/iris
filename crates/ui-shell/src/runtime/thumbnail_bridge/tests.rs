@@ -484,7 +484,16 @@ async fn remote_source_marks_catalog_sizes_as_cached_even_when_missing() {
         .load_source_metadata(&object, &resolved, Some("application/pdf"))
         .await
         .unwrap();
-    assert_eq!(size, SourceSize::Current(Some(bytes.len() as u64)));
+    assert_eq!(
+        size,
+        SourceSize::Current(
+            Some(bytes.len() as u64),
+            Revision {
+                mtime: snapshot.mtime,
+                etag: snapshot.etag.clone()
+            }
+        )
+    );
 
     for cached_size in [Some(4), Some(16), None] {
         snapshot.size = cached_size;

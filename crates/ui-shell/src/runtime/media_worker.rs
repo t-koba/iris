@@ -2,19 +2,20 @@
 //! filesystem access: the child runs with the user's normal permissions.
 use super::thumbnail_bridge::ThumbnailGenerationError as Error;
 use iris_core_domain::media::MediaFormat;
+use iris_core_domain::types::object::ObjectKey;
 use iris_core_domain::types::thumbnail::{ImageFormat, ThumbnailResult, ThumbnailSource};
 use iris_thumb_preview::{
     io::binary_reader::{BlockingBinaryReader, RemoteRangeReader},
     pipeline::{self, MediaInput},
 };
 use iris_thumb_preview::{pdf, video};
+use pipeline::Revision;
 use std::collections::HashMap;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::Duration;
-use std::time::SystemTime;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
@@ -103,11 +104,17 @@ fn serve() -> io::Result<()> {
     output.flush()
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum FileKey {
+    Local(PathBuf),
+    Remote(ObjectKey),
+}
+
 // Shared by metadata and thumbnail requests for this session. Don't
 // retry a crashing decoder on every visit, but forget a replaced revision.
 #[derive(Default)]
 pub(super) struct MediaWorkers {
-    failures: Mutex<HashMap<PathBuf, (u64, SystemTime)>>,
+    failures: Mutex<HashMap<FileKey, (u64, Revision)>>,
 }
 
 pub(super) static WORKERS: std::sync::LazyLock<MediaWorkers> =
@@ -123,30 +130,40 @@ impl MediaWorkers {
         cancel: &CancellationToken,
         input: MediaInput<'_>,
     ) -> Result<(Option<u64>, Vec<u8>), Error> {
-        let source = match input {
-            MediaInput::Ranges(source) => Some(source),
-            _ => None,
+        let (source, revision) = match input {
+            MediaInput::Ranges(source, key, stamp) => {
+                let known =
+                    stamp.mtime.is_some() || stamp.etag.as_ref().is_some_and(|tag| !tag.is_empty());
+                (
+                    Some(source),
+                    known.then(|| (FileKey::Remote(key.clone()), (source.len(), stamp))),
+                )
+            }
+            MediaInput::Local => {
+                let local = path.metadata().ok().and_then(|m| {
+                    let stamp = Revision {
+                        mtime: Some(m.modified().ok()?),
+                        etag: None,
+                    };
+                    Some((FileKey::Local(path.to_owned()), (m.len(), stamp)))
+                });
+                (None, local)
+            }
+            MediaInput::Temporary => (None, None),
         };
-        let revision = if !matches!(input, MediaInput::Local) {
-            None
-        } else {
-            path.metadata()
-                .ok()
-                .and_then(|m| Some((m.len(), m.modified().ok()?)))
-        };
-        if let Some(stamp) = revision {
+        if let Some((key, stamp)) = &revision {
             let mut failed = self.failures.lock().unwrap_or_else(|e| e.into_inner());
-            if failed.get(path) == Some(&stamp) {
+            if failed.get(key) == Some(stamp) {
                 return Err(Error::Failed("previous media worker failure".into()));
             }
-            failed.remove(path);
+            failed.remove(key);
         }
         let remember = || {
-            if let Some(stamp) = revision {
+            if let Some((key, stamp)) = &revision {
                 self.failures
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(path.to_owned(), stamp);
+                    .insert(key.clone(), stamp.clone());
             }
         };
         let timeout = std::env::var("IRIS_MEDIA_TIMEOUT_SECS")
@@ -209,7 +226,11 @@ impl MediaWorkers {
                 biased;
                 _ = cancel.cancelled() => Err(Error::Canceled),
                 result = tokio::time::timeout(Duration::from_secs(timeout.into()), run) => {
-                    result.map_err(|_| { remember(); Error::Failed("media worker timed out".into()) })?
+                    result.map_err(|_| {
+                        // A slow backend can exhaust the deadline without a decoder hang.
+                        if source.is_none() { remember(); }
+                        Error::Failed("media worker timed out".into())
+                    })?
                         .map_err(|error| Error::Failed(error.to_string()))
                 }
             }

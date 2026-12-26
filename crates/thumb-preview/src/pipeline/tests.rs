@@ -180,7 +180,7 @@ async fn remote_pdf_downloads_if_ranges_or_size_are_unavailable() {
     for (disable_range_reads, source_size, expected_stats) in [
         (true, SourceSize::Cached, 0),
         (false, SourceSize::Unavailable, 0),
-        (false, SourceSize::Current(None), 1),
+        (false, SourceSize::Current(None, Default::default()), 1),
         (
             false,
             SourceSize::Cached,
@@ -194,9 +194,10 @@ async fn remote_pdf_downloads_if_ranges_or_size_are_unavailable() {
             ..MemoryBackend::default()
         });
         let source_size = match source_size {
-            SourceSize::Current(_) => {
-                SourceSize::Current(backend.stat(&object).await.unwrap().size)
-            }
+            SourceSize::Current(..) => SourceSize::Current(
+                backend.stat(&object).await.unwrap().size,
+                Default::default(),
+            ),
             other => other,
         };
         let result = ThumbnailPipeline::generate(
@@ -228,7 +229,7 @@ async fn remote_pdf_page_count_never_downloads_when_ranges_or_size_are_unavailab
     for (disable_range_reads, source_size, expected_stats) in [
         (true, SourceSize::Cached, 0),
         (false, SourceSize::Unavailable, 0),
-        (false, SourceSize::Current(None), 0),
+        (false, SourceSize::Current(None, Default::default()), 0),
         (
             false,
             SourceSize::Cached,
@@ -269,11 +270,14 @@ async fn remote_pdf_ranges_use_one_stat_and_the_current_length() {
             ..MemoryBackend::default()
         });
         let source_size = if use_current {
-            SourceSize::Current(backend.stat(&object).await.unwrap().size)
+            SourceSize::Current(
+                backend.stat(&object).await.unwrap().size,
+                Default::default(),
+            )
         } else {
             SourceSize::Cached
         };
-        let current_size = media_range_size(
+        let (current_size, _) = media_range_info(
             MediaFormat::Pdf,
             backend.as_ref(),
             &object,
@@ -946,7 +950,10 @@ async fn direct_tile_measures_and_resizes_without_reading_original() {
 #[tokio::test]
 async fn direct_tile_skips_tiny_original_and_rejects_bad_renditions() {
     for (size, tile) in [
-        (SourceSize::Current(Some(1024)), jpeg(176, 88)),
+        (
+            SourceSize::Current(Some(1024), Default::default()),
+            jpeg(176, 88),
+        ),
         (SourceSize::Unavailable, vec![0xff, 0xd8, 0xff]),
     ] {
         let backend = Arc::new(MemoryBackend {

@@ -143,14 +143,14 @@ async fn remote_video_falls_back_to_download_for_thumbnails_but_not_duration() {
             ..MemoryBackend::default()
         });
         let size = if disable_range_reads {
-            SourceSize::Current(Some(VIDEO_FIXTURE.len() as u64))
+            SourceSize::Current(Some(VIDEO_FIXTURE.len() as u64), Default::default())
         } else {
             SourceSize::Cached
         };
         let duration = ThumbnailPipeline::extract_video_duration(
             backend.clone(),
             &object("sample.mp4"),
-            size,
+            size.clone(),
             &CancellationToken::new(),
         )
         .await
@@ -189,7 +189,7 @@ async fn remote_video_rejects_mismatched_range_responses() {
     });
     let result = generate_test_video(
         backend.clone(),
-        SourceSize::Current(Some(VIDEO_FIXTURE.len() as u64)),
+        SourceSize::Current(Some(VIDEO_FIXTURE.len() as u64), Default::default()),
         &CancellationToken::new(),
     )
     .await;
@@ -221,8 +221,12 @@ async fn remote_video_reports_range_errors_and_cancellation_without_downloading(
             cancel_range_read: (kind == io::ErrorKind::Interrupted).then(|| token.clone()),
             ..MemoryBackend::default()
         });
-        let result =
-            generate_test_video(backend.clone(), SourceSize::Current(Some(100)), &token).await;
+        let result = generate_test_video(
+            backend.clone(),
+            SourceSize::Current(Some(100), Default::default()),
+            &token,
+        )
+        .await;
         let Err(BackendError::Internal(error)) = result else {
             panic!("expected a recorded I/O error, got {result:?}");
         };

@@ -2,7 +2,7 @@ use super::media_worker::{Media, WORKERS};
 use super::*;
 use futures_util::FutureExt;
 use iris_core_domain::types::error::BackendError;
-use iris_thumb_preview::pipeline::SourceSize;
+use iris_thumb_preview::pipeline::{Revision, SourceSize};
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -593,7 +593,13 @@ impl AppRuntime {
                 cached_level: MetadataLevel::L1,
                 last_accessed: SystemTime::now(),
             };
-            let size = SourceSize::Current(snapshot.size);
+            let size = SourceSize::Current(
+                snapshot.size,
+                Revision {
+                    mtime: snapshot.mtime,
+                    etag: snapshot.etag.clone(),
+                },
+            );
             return Ok((snapshot, size));
         }
 
@@ -624,7 +630,13 @@ impl AppRuntime {
             cached_level: metadata.level,
             last_accessed: SystemTime::now(),
         };
-        let size = SourceSize::Current(snapshot.size);
+        let size = SourceSize::Current(
+            snapshot.size,
+            Revision {
+                mtime: snapshot.mtime,
+                etag: snapshot.etag.clone(),
+            },
+        );
         Ok((snapshot, size))
     }
 
