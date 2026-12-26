@@ -639,7 +639,7 @@ pub(super) fn view_pane_content(state: &AppState, pane_idx: usize) -> Element<'_
     let pane = state.pane(pane_idx);
     let compact = is_compact_layout(state);
     let is_pane_drop_target =
-        state.dnd_state.target() == Some(DndTarget::PaneDirectory { pane: pane_idx });
+        state.dnd_state.target() == Some(&DndTarget::PaneDirectory { pane: pane_idx });
 
     let breadcrumb = view_pane_breadcrumb_bar(state, pane_idx);
     let tab_bar = view_tab_bar(state, pane_idx);

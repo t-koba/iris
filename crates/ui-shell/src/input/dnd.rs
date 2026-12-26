@@ -1,19 +1,17 @@
-use crate::state::EntryIndex;
 use iced::Point;
+use iris_core_domain::types::list::ListEntry;
+use iris_core_domain::types::object::ObjectKey;
 
 /// Minimum pointer movement before a press becomes a drag.
 pub const DRAG_THRESHOLD_PX: f32 = 6.0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DndTarget {
     /// The directory the pane is showing.
-    PaneDirectory {
-        pane: usize,
-    },
-    Entry {
-        pane: usize,
-        index: EntryIndex,
-    },
+    PaneDirectory { pane: usize },
+    /// A folder entry, held by identity so a listing refresh that reorders
+    /// rows cannot retarget the drop to a different folder.
+    Entry { pane: usize, key: ObjectKey },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -22,14 +20,14 @@ pub enum DndState {
     Idle,
     /// Mouse is down; becomes `Dragging` once the threshold is exceeded.
     Pressed {
-        source_pane: usize,
-        source_indices: Vec<EntryIndex>,
+        /// Entries captured when the press began. A refresh during the drag
+        /// must not change which files a drop acts on.
+        sources: Vec<ListEntry>,
         origin: Point,
         target: Option<DndTarget>,
     },
     Dragging {
-        source_pane: usize,
-        source_indices: Vec<EntryIndex>,
+        sources: Vec<ListEntry>,
         target: Option<DndTarget>,
     },
     /// Drag coming from another app or window.
@@ -50,11 +48,11 @@ pub enum DndOperation {
 }
 
 impl DndState {
-    pub fn target(&self) -> Option<DndTarget> {
+    pub fn target(&self) -> Option<&DndTarget> {
         match self {
             Self::Pressed { target, .. }
             | Self::Dragging { target, .. }
-            | Self::ExternalDragging { target, .. } => *target,
+            | Self::ExternalDragging { target, .. } => target.as_ref(),
             Self::Idle => None,
         }
     }

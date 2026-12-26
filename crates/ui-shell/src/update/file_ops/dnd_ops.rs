@@ -6,14 +6,9 @@ pub fn current_dnd_operation(state: &AppState) -> Option<DndOperation> {
     let target_dir = dnd_target_directory(state, target).ok().flatten()?;
 
     match &state.dnd_state {
-        DndState::Dragging {
-            source_pane,
-            source_indices,
-            ..
-        } => {
-            let sources: Vec<ObjectRef> = source_indices
+        DndState::Dragging { sources, .. } => {
+            let sources: Vec<ObjectRef> = sources
                 .iter()
-                .filter_map(|&index| state.pane(*source_pane).entry(index))
                 .map(|entry| entry.object_ref.clone())
                 .collect();
 
@@ -43,12 +38,11 @@ pub fn current_dnd_operation(state: &AppState) -> Option<DndOperation> {
 }
 
 pub fn perform_dnd_drop(state: &mut AppState) -> Task<Message> {
-    let (source_pane, source_indices, target) = match &state.dnd_state {
+    let (source_entries, target) = match &state.dnd_state {
         DndState::Dragging {
-            source_pane,
-            source_indices,
+            sources,
             target: Some(target),
-        } => (*source_pane, source_indices.clone(), *target),
+        } => (sources.clone(), target.clone()),
         _ => {
             state.dnd_state = DndState::Idle;
             return Task::none();
@@ -57,16 +51,12 @@ pub fn perform_dnd_drop(state: &mut AppState) -> Task<Message> {
 
     state.dnd_state = DndState::Idle;
 
-    let target_dir = match dnd_target_directory(state, target) {
+    let target_dir = match dnd_target_directory(state, &target) {
         Ok(Some(path)) => path,
         Ok(None) => return Task::none(),
         Err(error) => return Task::done(Message::OpenObjectCompleted(Err(error))),
     };
 
-    let source_entries: Vec<_> = source_indices
-        .iter()
-        .filter_map(|&index| state.pane(source_pane).entry(index).cloned())
-        .collect();
     let source_refs: Vec<ObjectRef> = source_entries
         .iter()
         .map(|entry| entry.object_ref.clone())
@@ -120,7 +110,7 @@ pub fn perform_external_drop(
     let target = target.unwrap_or(DndTarget::PaneDirectory {
         pane: state.active_pane,
     });
-    let target_dir = match dnd_target_directory(state, target) {
+    let target_dir = match dnd_target_directory(state, &target) {
         Ok(Some(path)) => path,
         Ok(None) => return Task::none(),
         Err(error) => return Task::done(Message::OpenObjectCompleted(Err(error))),
@@ -189,14 +179,16 @@ pub fn perform_external_drop(
     start_pending_file_operation(state, items, is_move)
 }
 
-fn dnd_target_directory(state: &AppState, target: DndTarget) -> Result<Option<PathBuf>, String> {
+fn dnd_target_directory(state: &AppState, target: &DndTarget) -> Result<Option<PathBuf>, String> {
     let directory = match target {
-        DndTarget::PaneDirectory { pane } => state.pane_checked(pane).and_then(|pane| {
+        DndTarget::PaneDirectory { pane } => state.pane_checked(*pane).and_then(|pane| {
             let current_path = pane.current_path.as_str();
             (!current_path.is_empty()).then(|| PathBuf::from(current_path))
         }),
-        DndTarget::Entry { pane, index } => {
-            let entry = state.pane_checked(pane).and_then(|pane| pane.entry(index));
+        DndTarget::Entry { pane, key } => {
+            let entry = state
+                .pane_checked(*pane)
+                .and_then(|pane| pane.entry_by_object_key(key));
             if let Some(entry) = entry {
                 entry
                     .object_ref
@@ -247,5 +239,76 @@ fn drop_preserves_the_exact_folder_and_filename() {
     assert_eq!(
         Path::new(&pending.items[0].destination_path),
         folder.join("photo\\")
+    );
+}
+
+#[cfg(test)]
+fn listed_entry(path: &Path, is_dir: bool) -> iris_core_domain::types::list::ListEntry {
+    let object_ref = app_runtime().object_ref_for_drop_path(path).unwrap();
+    iris_core_domain::types::list::ListEntry::new(
+        object_ref,
+        path.file_name().unwrap().to_string_lossy().into_owned(),
+        is_dir,
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn drop_acts_on_the_pressed_files_after_the_listing_reorders() {
+    let temp = tempfile::tempdir().unwrap();
+    let alpha = temp.path().join("alpha.txt");
+    let beta = temp.path().join("beta.txt");
+    let dest = temp.path().join("dest");
+    std::fs::write(&alpha, b"a").unwrap();
+    std::fs::write(&beta, b"b").unwrap();
+    std::fs::create_dir(&dest).unwrap();
+    let alpha_entry = listed_entry(&alpha, false);
+    let beta_entry = listed_entry(&beta, false);
+
+    let mut state = AppState::default();
+    state.pane_mut(0).entries = vec![alpha_entry.clone(), beta_entry];
+    state.pane_mut(0).current_path = dest.to_string_lossy().into_owned();
+    state.dnd_state = DndState::Dragging {
+        sources: vec![alpha_entry],
+        target: Some(DndTarget::PaneDirectory { pane: 0 }),
+    };
+    // A refresh during the drag reorders the rows.
+    state.pane_mut(0).entries.reverse();
+
+    let _ = perform_dnd_drop(&mut state);
+    let pending = state.pending_operation.expect("drop queues a transfer");
+    assert_eq!(pending.items.len(), 1);
+    assert_eq!(
+        pending.items[0].source.display_path,
+        alpha.to_string_lossy()
+    );
+    assert_eq!(
+        Path::new(&pending.items[0].destination_path),
+        dest.join("alpha.txt")
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn folder_drop_target_follows_identity_after_the_listing_reorders() {
+    let temp = tempfile::tempdir().unwrap();
+    let first_dir = temp.path().join("first");
+    let second_dir = temp.path().join("second");
+    std::fs::create_dir(&first_dir).unwrap();
+    std::fs::create_dir(&second_dir).unwrap();
+    let first = listed_entry(&first_dir, true);
+    let second = listed_entry(&second_dir, true);
+
+    let mut state = AppState::default();
+    state.pane_mut(0).entries = vec![first.clone(), second];
+    let target = DndTarget::Entry {
+        pane: 0,
+        key: first.object_ref.key.clone(),
+    };
+    state.pane_mut(0).entries.reverse();
+
+    assert_eq!(
+        dnd_target_directory(&state, &target).unwrap(),
+        Some(first_dir)
     );
 }

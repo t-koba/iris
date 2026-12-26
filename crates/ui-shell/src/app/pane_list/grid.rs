@@ -45,9 +45,9 @@ pub(super) fn build_grid_rows(
                 let is_drop_target = entry.is_type_known
                     && entry.is_dir
                     && state.dnd_state.target()
-                        == Some(DndTarget::Entry {
+                        == Some(&DndTarget::Entry {
                             pane: pane_idx,
-                            index,
+                            key: entry.object_ref.key.clone(),
                         });
 
                 let style = if is_drop_target {
@@ -101,11 +101,11 @@ pub(super) fn build_grid_rows(
                 })
                 .on_enter(Message::DragHover(DndTarget::Entry {
                     pane: pane_idx,
-                    index,
+                    key: entry.object_ref.key.clone(),
                 }))
                 .on_exit(Message::DragLeave(DndTarget::Entry {
                     pane: pane_idx,
-                    index,
+                    key: entry.object_ref.key.clone(),
                 }))
                 .on_right_press(Message::OpenItemContextMenu {
                     pane: pane_idx,

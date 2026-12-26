@@ -284,9 +284,9 @@ fn view_list_entry<'a>(context: ListEntryViewContext<'a, '_>) -> Element<'a, Mes
     let is_drop_target = entry.is_type_known
         && entry.is_dir
         && state.dnd_state.target()
-            == Some(DndTarget::Entry {
+            == Some(&DndTarget::Entry {
                 pane: pane_idx,
-                index,
+                key: entry.object_ref.key.clone(),
             });
 
     let icon_element: Element<'_, Message> = if entry.is_inaccessible {
@@ -386,11 +386,11 @@ fn view_list_entry<'a>(context: ListEntryViewContext<'a, '_>) -> Element<'a, Mes
         if entry.is_dir {
             area.on_enter(Message::DragHover(DndTarget::Entry {
                 pane: pane_idx,
-                index,
+                key: entry.object_ref.key.clone(),
             }))
             .on_exit(Message::DragLeave(DndTarget::Entry {
                 pane: pane_idx,
-                index,
+                key: entry.object_ref.key.clone(),
             }))
         } else {
             area

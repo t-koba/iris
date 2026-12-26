@@ -416,8 +416,8 @@ pub(super) fn view_status_bar(state: &AppState) -> Element<'_, Message> {
         None => {}
     }
     match &state.dnd_state {
-        DndState::Pressed { source_indices, .. } | DndState::Dragging { source_indices, .. } => {
-            let mut label = format!("DnD:{}", source_indices.len());
+        DndState::Pressed { sources, .. } | DndState::Dragging { sources, .. } => {
+            let mut label = format!("DnD:{}", sources.len());
             if let Some(operation) = current_dnd_operation(state) {
                 label.push_str(match operation {
                     crate::input::dnd::DndOperation::Copy => " copy",

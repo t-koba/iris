@@ -36,18 +36,27 @@ fn list_column_resized_width(kind: ListColumnKind, value: f32) -> f32 {
 pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
     match message {
         Message::DragStart { pane, index } => {
-            let selected_indices = &state.pane(pane).selected_indices;
-            let source_indices = if selected_indices.contains(&index) {
-                selected_indices.iter().copied().collect::<Vec<_>>()
-            } else {
-                vec![index]
-            };
             let origin = state.mouse_position.unwrap_or(iced::Point::ORIGIN);
-            state.dnd_state = DndState::Pressed {
-                source_pane: pane,
-                source_indices,
-                origin,
-                target: None,
+            let sources: Vec<_> = {
+                let pane_state = state.pane(pane);
+                let indices: Vec<_> = if pane_state.selected_indices.contains(&index) {
+                    pane_state.selected_indices.iter().copied().collect()
+                } else {
+                    vec![index]
+                };
+                indices
+                    .iter()
+                    .filter_map(|&entry_index| pane_state.entry(entry_index).cloned())
+                    .collect()
+            };
+            state.dnd_state = if sources.is_empty() {
+                DndState::Idle
+            } else {
+                DndState::Pressed {
+                    sources,
+                    origin,
+                    target: None,
+                }
             };
         }
         Message::DragHover(target) => match (&mut state.dnd_state, target) {
@@ -78,21 +87,26 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                 DndState::Pressed {
                     target: current, ..
                 },
-                DndTarget::Entry { pane, index },
+                DndTarget::Entry { pane, key },
             )
             | (
                 DndState::Dragging {
                     target: current, ..
                 },
-                DndTarget::Entry { pane, index },
+                DndTarget::Entry { pane, key },
             )
             | (
                 DndState::ExternalDragging {
                     target: current, ..
                 },
-                DndTarget::Entry { pane, index },
+                DndTarget::Entry { pane, key },
             ) => {
-                if *current == Some(DndTarget::Entry { pane, index }) {
+                if *current
+                    == Some(DndTarget::Entry {
+                        pane,
+                        key: key.clone(),
+                    })
+                {
                     *current = Some(DndTarget::PaneDirectory { pane });
                 }
             }
@@ -190,6 +204,7 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                 state.pending_external_drop_target = state
                     .dnd_state
                     .target()
+                    .cloned()
                     .or_else(|| external_dnd_target(state));
                 state.pending_external_drop_token =
                     state.pending_external_drop_token.wrapping_add(1);
@@ -224,7 +239,7 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             let target = state
                 .pending_external_drop_target
                 .take()
-                .or_else(|| state.dnd_state.target())
+                .or_else(|| state.dnd_state.target().cloned())
                 .or_else(|| external_dnd_target(state));
             state.dnd_state = DndState::Idle;
 
@@ -560,8 +575,7 @@ fn handle_mouse_moved(state: &mut AppState, message: Message) -> Task<Message> {
     }
 
     if let DndState::Pressed {
-        source_pane,
-        source_indices,
+        sources,
         origin,
         target,
     } = &state.dnd_state
@@ -570,9 +584,8 @@ fn handle_mouse_moved(state: &mut AppState, message: Message) -> Task<Message> {
         let dy = position.y - origin.y;
         if (dx * dx + dy * dy).sqrt() >= crate::input::dnd::DRAG_THRESHOLD_PX {
             state.dnd_state = DndState::Dragging {
-                source_pane: *source_pane,
-                source_indices: source_indices.clone(),
-                target: *target,
+                sources: sources.clone(),
+                target: target.clone(),
             };
         }
     } else if matches!(state.dnd_state, DndState::ExternalDragging { .. }) {

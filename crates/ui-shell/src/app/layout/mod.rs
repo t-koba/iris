@@ -257,15 +257,10 @@ fn view_with_drag_ghost<'a>(
 
 fn drag_ghost_data(state: &AppState) -> Option<DragGhostData> {
     let (count, title) = match &state.dnd_state {
-        DndState::Dragging {
-            source_pane,
-            source_indices,
-            ..
-        } => {
-            let count = source_indices.len();
-            let title = source_indices
+        DndState::Dragging { sources, .. } => {
+            let count = sources.len();
+            let title = sources
                 .first()
-                .and_then(|index| state.pane(*source_pane).entry(*index))
                 .map(|entry| entry.name.clone())
                 .unwrap_or_else(|| tr("dnd-ghost-title-fallback"));
             (count, title)
@@ -719,8 +714,7 @@ mod tests {
             local_entry("/tmp/beta.txt", false),
         ];
         state.dnd_state = DndState::Dragging {
-            source_pane: 0,
-            source_indices: vec![0, 1],
+            sources: state.pane(0).entries.clone(),
             target: None,
         };
 
