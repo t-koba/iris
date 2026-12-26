@@ -178,6 +178,7 @@ fn major_views_render_stable_snapshots() {
                 sftp_form,
                 saved_sftp_locations: &saved_sftp_locations,
                 sftp_busy: false,
+                mapping_busy: state.mapping_busy,
                 remote_transport_mappings: &state.remote_transport_mappings,
                 remote_transport_edit_buffer: state.remote_transport_edit_buffer.as_ref(),
             });
