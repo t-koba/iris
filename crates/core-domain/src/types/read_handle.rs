@@ -23,34 +23,34 @@ pub trait StageReadback: Send {
 
 /// Compare in offset order while later replies are still in flight.
 pub async fn compare_readback(
-    mut original: impl AsyncRead + Unpin,
+    original: impl AsyncRead + Unpin,
     stream: &mut (dyn tokio::io::AsyncBufRead + Send + Unpin),
 ) -> std::io::Result<()> {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
-    let mut expected = Vec::new();
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    // Keep disk reads independent of the server's packet size. Poll both
+    // refills together, advancing only through the common prefix.
+    let mut original = BufReader::with_capacity(1024 * 1024, original);
     loop {
-        let data = stream.fill_buf().await?;
-        if data.is_empty() {
-            if original.read(&mut [0]).await? != 0 {
-                return Err(std::io::Error::other(
-                    "move source grew during verification",
-                ));
-            }
+        let (expected, data) = tokio::try_join!(original.fill_buf(), stream.fill_buf())?;
+        let n = expected.len().min(data.len());
+        if n == 0 && expected.len() == data.len() {
             return Ok(());
         }
-        let n = data.len();
-        expected.resize(n, 0);
-        original.read_exact(&mut expected).await?;
-        if expected != data {
+        if n == 0 || expected[..n] != data[..n] {
             return Err(std::io::Error::other("move verification failed"));
         }
+        original.consume(n);
         stream.consume(n);
     }
 }
 
 #[cfg(test)]
 #[tokio::test]
-async fn move_readback_rejects_substitution_and_incomplete_streams() {
+async fn move_readback_requires_equal_bytes_across_packet_boundaries() {
+    let mut packets = tokio::io::BufReader::with_capacity(2, b"abc".as_slice());
+    compare_readback(b"abc".as_slice(), &mut packets)
+        .await
+        .unwrap();
     for mut bytes in [b"abd".as_slice(), b"ab", b"abcd"] {
         assert!(compare_readback(b"abc".as_slice(), &mut bytes)
             .await
