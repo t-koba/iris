@@ -31,7 +31,7 @@ This is Iris's first public release. **Keep backups of irreplaceable data** and 
 
 After restarting, reconnect the drive or account (same drive letter on Windows), then choose **Resume** in **Jobs**. Undo covers only files transferred after resuming. Wait for each Undo or Redo to finish. On Linux, undoing a file copy requires a user-owned Trash on the same filesystem.
 
-Iris connects to shares without starting a file server. For mounted SMB/NFS shares, enable SSH transfers **only if both paths refer to the same files and changes made over SSH are visible on the mount**. Eligible copies and moves can use SFTP in either direction. Iris can fall back to the mount before transferring data. On Linux and macOS, moving from a share uses the mount if Iris cannot open the original over SSH through a temporary hard link. When moving to a share over SSH, Iris reads back the uploaded file over the network while checking it against the original.
+Iris connects to shares without starting a file server. For mounted SMB/NFS shares, enable SSH transfers **only if both paths refer to the same files and changes are visible in both directions**. Eligible copies and moves can use SFTP in either direction. Iris can fall back to the mount before transferring data. On Linux and macOS, moving from a share uses the mount if Iris cannot open the original over SSH through a temporary hard link. When moving to a share over SSH, Iris reads back the uploaded file over the network while checking it against the original.
 
 - **Linux and macOS:** Moving a regular file to a new name on another disk verifies and saves the copy before sending the original to Trash. Overwrites require a private staging folder. New files on NFS require hard links.
 - **Windows:** Confirm each supported move between NTFS and a mapped share separately. Retained originals use recovery, not Undo. Restore a local original via **Jobs → View Move records**. On the share, rename the `.iris-recovery` file back to its original name.
@@ -75,7 +75,7 @@ Iris はローカルディスク、ネットワーク共有（SMB/NFS）、読�
 
 再起動後はドライブやアカウントに再接続し（Windows では同じドライブ文字）、「ジョブ」で「再開」を選びます。元に戻せるのは再開後の転送分だけです。「元に戻す」「やり直す」は 1 回ずつ完了を待ってください。Linux でコピーを元に戻すには、同じファイルシステム上に自分が所有するゴミ箱が必要です。
 
-Iris はファイルサーバーを起動せずに共有に接続します。マウントした SMB/NFS 共有では、**両方のパスが同じファイルを指し、SSH での変更がマウント側にも反映される場合に限り** SSH 転送を有効にしてください。条件を満たすコピーや移動は双方向に SFTP を使えます。データ転送前にマウント経由に切り替わる場合があります。Linux と macOS では共有からの移動で一時ハードリンクを SSH から開けない場合にマウントを使います。SSH 経由で共有へ移動するときは、転送したファイルをネットワーク経由で読み戻しながら元ファイルと照合します。
+Iris はファイルサーバーを起動せずに共有に接続します。マウントした SMB/NFS 共有では、**両方のパスが同じファイルを指し、変更が双方向に反映される場合に限り** SSH 転送を有効にしてください。条件を満たすコピーや移動は双方向に SFTP を使えます。データ転送前にマウント経由に切り替わる場合があります。Linux と macOS では共有からの移動で一時ハードリンクを SSH から開けない場合にマウントを使います。SSH 経由で共有へ移動するときは、転送したファイルをネットワーク経由で読み戻しながら元ファイルと照合します。
 
 - **Linux・macOS:** 通常ファイルを別のディスクの新しい名前に移動する場合は、コピーを照合・保存してから原本をゴミ箱に移します。上書きには非公開の作業フォルダー、NFS での新規作成にはハードリンクが必要です。
 - **Windows:** NTFS と共有ドライブ間の対応する移動は 1 件ずつ確認します。保持した原本は「元に戻す」ではなく、ローカルなら「ジョブ」→「移動記録を表示」から復元します。共有上では `.iris-recovery` の付いたファイルを元の名前に戻してください。

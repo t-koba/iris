@@ -47,11 +47,15 @@ impl SftpClient {
         stage.sync_all().await?;
         let matched =
             matches!(handle.read(0, challenge.len() as u32).await, Ok(data) if data == challenge);
+        // Truncate through the mount to discard cached challenge bytes.
+        // We need the server to see the reset, not a durable empty file.
         stage.set_len(0).await?;
-        stage.rewind().await?;
-        stage.sync_all().await?;
         if !matched {
+            stage.rewind().await?;
             return Ok(false);
+        }
+        if raw.fstat(id).await?.attrs.size != Some(0) {
+            return Err(io::Error::other("SFTP stage reset not visible"));
         }
 
         // Bounded parallel requests, all acknowledged before CLOSE. No retry
