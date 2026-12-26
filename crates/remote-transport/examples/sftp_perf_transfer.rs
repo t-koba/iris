@@ -2,7 +2,11 @@
 use iris_core_domain::types::read_handle::StageReadback;
 use iris_remote_transport::{SftpClient, SftpConnectionOptions, SshAuthKind};
 use ring::digest::{Context, SHA256};
-use std::{env, path::Path, time::Instant};
+use std::{
+    env,
+    path::Path,
+    time::{Duration, Instant},
+};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 
 #[tokio::main]
@@ -60,12 +64,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (moving, files) in [(false, files), (true, moves)] {
         let started = Instant::now();
         let client = SftpClient::connect(&options).await?;
+        let mut phases = Phases {
+            login: started.elapsed(),
+            ..Default::default()
+        };
         let mut bytes = 0;
         for (source, target, _) in &files {
             let length = source.metadata()?.len();
             let mut input = tokio::fs::File::open(source).await?;
             let stage = target.with_extension("part");
-            let mut readback = moving.then(|| Readback(Context::new(&SHA256)));
+            let mut readback = moving.then(Readback::new);
             let mut writer = tokio::fs::File::create_new(&stage).await?;
             if !client
                 .try_upload_stage(
@@ -79,10 +87,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             {
                 return Err("mapped upload unavailable".into());
             }
-            writer.sync_all().await?;
-            drop(writer);
             if let Some(observed) = readback {
-                observed.check(source)?;
+                phases.readback += observed.started.ok_or("missing upload readback")?.elapsed();
+                phases.verify_and_sync(observed, source, &writer).await?;
+            }
+            drop(writer);
+            if stage.metadata()?.len() != length {
+                return Err("incomplete mounted upload".into());
             }
             std::fs::rename(stage, target)?;
             if moving {
@@ -90,11 +101,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             bytes += length;
         }
-        report(if moving { "MoveUpload" } else { "Upload" }, bytes, started);
+        report(
+            if moving { "MoveUpload" } else { "Upload" },
+            bytes,
+            started,
+            phases,
+        );
         drop(client);
         // Each direction includes one login, even for the directory workload.
         let started = Instant::now();
         let client = SftpClient::connect(&options).await?;
+        let mut phases = Phases {
+            login: started.elapsed(),
+            ..Default::default()
+        };
         bytes = 0;
         for (_, target, destination) in files {
             let metadata = target.metadata()?;
@@ -106,9 +126,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Match the local relay's buffers instead of issuing a file write
             // for every 8 KiB returned by tokio::io::copy.
             let file = tokio::fs::File::create_new(&destination).await?;
+            file.set_len(metadata.len()).await?;
             let mut input = BufReader::with_capacity(1024 * 1024, handle.stream);
             let mut output = BufWriter::with_capacity(1024 * 1024, file);
-            let mut observed = moving.then(|| Readback(Context::new(&SHA256)));
+            let mut observed = moving.then(Readback::new);
             let mut copied = 0;
             loop {
                 let chunk = input.fill_buf().await?;
@@ -124,12 +145,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 input.consume(len);
             }
             output.flush().await?;
-            output.get_ref().sync_all().await?;
             if copied != metadata.len() {
                 return Err("incomplete download".into());
             }
             if let Some(hash) = observed {
-                hash.check(&destination)?;
+                phases
+                    .verify_and_sync(hash, &destination, output.get_ref())
+                    .await?;
                 std::fs::remove_file(target)?;
             }
             bytes += copied;
@@ -138,24 +160,63 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if moving { "MoveDownload" } else { "Download" },
             bytes,
             started,
+            phases,
         );
     }
     Ok(())
 }
 
-struct Readback(Context);
+#[derive(Default)]
+struct Phases {
+    login: Duration,
+    readback: Duration,
+    verify: Duration,
+    sync: Duration,
+}
+
+impl Phases {
+    // The local adapter flushes Copy streams. Verified Move additionally reads
+    // the other file and syncs the stage before the original can be removed.
+    async fn verify_and_sync(
+        &mut self,
+        hash: Readback,
+        path: &Path,
+        stage: &tokio::fs::File,
+    ) -> std::io::Result<()> {
+        let start = Instant::now();
+        hash.check(path)?;
+        self.verify += start.elapsed();
+        let start = Instant::now();
+        stage.sync_all().await?;
+        self.sync += start.elapsed();
+        Ok(())
+    }
+}
+
+struct Readback {
+    hash: Context,
+    started: Option<Instant>,
+}
 
 #[async_trait::async_trait]
 impl StageReadback for Readback {
     async fn begin(&mut self, _: &tokio::fs::File) -> std::io::Result<()> {
+        self.started = Some(Instant::now());
         Ok(())
     }
     fn update(&mut self, bytes: &[u8]) {
-        self.0.update(bytes);
+        self.hash.update(bytes);
     }
 }
 
 impl Readback {
+    fn new() -> Self {
+        Self {
+            hash: Context::new(&SHA256),
+            started: None,
+        }
+    }
+
     fn check(self, path: &Path) -> std::io::Result<()> {
         use std::io::Read;
         let mut file = std::fs::File::open(path)?;
@@ -168,7 +229,7 @@ impl Readback {
             }
             hash.update(&buffer[..n]);
         }
-        if hash.finish().as_ref() != self.0.finish().as_ref() {
+        if hash.finish().as_ref() != self.hash.finish().as_ref() {
             return Err(std::io::Error::other("Move verification failed"));
         }
         Ok(())
@@ -187,11 +248,11 @@ fn remote(mount: &Path, path: &Path) -> Result<String, &'static str> {
     ))
 }
 
-fn report(direction: &str, bytes: u64, started: Instant) {
+fn report(direction: &str, bytes: u64, started: Instant, phases: Phases) {
     let elapsed = started.elapsed();
     println!(
-        "kind=sftp direction={direction} bytes={bytes} elapsed_ms={} throughput_mib_s={:.2}",
+        "kind=sftp direction={direction} bytes={bytes} elapsed_ms={} throughput_mib_s={:.2} login_ms={} readback_close_ms={} verify_ms={} sync_ms={}",
         elapsed.as_millis(),
-        bytes as f64 / 1048576.0 / elapsed.as_secs_f64()
+        bytes as f64 / 1048576.0 / elapsed.as_secs_f64(), phases.login.as_millis(), phases.readback.as_millis(), phases.verify.as_millis(), phases.sync.as_millis()
     );
 }
