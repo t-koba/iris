@@ -490,8 +490,8 @@ fn dismissing_the_conflict_question_stops_the_transfer() {
     state.active_dialog = Some(DialogState::Conflict {
         source: local_entry("/src/0", false).object_ref,
         destination_path: "/dst/0".to_string(),
-        source_size: 1,
-        destination_size: 2,
+        source_size: Some(1),
+        destination_size: Some(2),
         source_mtime: None,
         destination_mtime: None,
         remember_choice: false,

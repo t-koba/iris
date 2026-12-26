@@ -1,6 +1,30 @@
 use super::*;
 use std::fs;
 
+#[tokio::test]
+async fn overwrite_distinguishes_empty_files_from_folders() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("empty");
+    fs::write(&path, []).unwrap();
+    let runtime = app_runtime();
+    let source = runtime
+        .object_ref_for_path(&path, &runtime.resolve_backend(&path))
+        .unwrap();
+    let conflict = runtime
+        .conflict_metadata(
+            &source,
+            dir.path().to_str().unwrap(),
+            &runtime.backend_error_guidance(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (conflict.source_size, conflict.destination_size),
+        (Some(0), None)
+    );
+}
+
 #[cfg(all(unix, not(target_os = "macos")))]
 #[tokio::test]
 async fn native_name_ui_listing_cache_and_operations_refuse_lossy_alias() {

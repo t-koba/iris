@@ -38,8 +38,8 @@ pub enum DialogState {
     Conflict {
         source: ObjectRef,
         destination_path: String,
-        source_size: u64,
-        destination_size: u64,
+        source_size: Option<u64>,
+        destination_size: Option<u64>,
         source_mtime: Option<SystemTime>,
         destination_mtime: Option<SystemTime>,
         remember_choice: bool,

@@ -416,8 +416,8 @@ pub fn state_with_conflict_dialog() -> AppState {
     state.active_dialog = Some(DialogState::Conflict {
         source: object_ref("local-main", "/Users/test/Pictures/photo.jpg"),
         destination_path: "/Volumes/NAS/photo.jpg".into(),
-        source_size: 512_000,
-        destination_size: 256_000,
+        source_size: Some(512_000),
+        destination_size: Some(256_000),
         source_mtime: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
         destination_mtime: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_300)),
         remember_choice: false,

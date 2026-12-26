@@ -331,8 +331,8 @@ pub struct ConflictMetadata {
     pub(crate) drive_target: Option<ObjectRef>,
     pub source: ObjectRef,
     pub destination_path: String,
-    pub source_size: u64,
-    pub destination_size: u64,
+    pub source_size: Option<u64>,
+    pub destination_size: Option<u64>,
     pub source_mtime: Option<SystemTime>,
     pub destination_mtime: Option<SystemTime>,
 }

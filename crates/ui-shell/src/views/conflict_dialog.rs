@@ -9,8 +9,8 @@ use std::time::SystemTime;
 pub fn view_conflict_dialog<'a>(
     source_path: &'a str,
     destination_path: &'a str,
-    source_size: u64,
-    destination_size: u64,
+    source_size: Option<u64>,
+    destination_size: Option<u64>,
     source_mtime: Option<SystemTime>,
     destination_mtime: Option<SystemTime>,
     remember_choice: bool,
@@ -30,32 +30,29 @@ pub fn view_conflict_dialog<'a>(
         destination_mtime,
     ));
 
-    let size_comparison = if source_size > destination_size {
-        tr("conflict-source-larger")
-    } else if source_size < destination_size {
-        tr("conflict-existing-larger")
-    } else {
-        tr("conflict-size-same")
+    let size_comparison = source_size.zip(destination_size).map(|(s, d)| {
+        tr(match s.cmp(&d) {
+            std::cmp::Ordering::Greater => "conflict-source-larger",
+            std::cmp::Ordering::Less => "conflict-existing-larger",
+            std::cmp::Ordering::Equal => "conflict-size-same",
+        })
+    });
+    let time_comparison = source_mtime.zip(destination_mtime).map(|(s, d)| {
+        tr(match s.cmp(&d) {
+            std::cmp::Ordering::Greater => "conflict-source-newer",
+            std::cmp::Ordering::Less => "conflict-existing-newer",
+            std::cmp::Ordering::Equal => "conflict-modified-same",
+        })
+    });
+    let comparison = match (size_comparison, time_comparison) {
+        (Some(size), Some(modified)) => Some(tr_with(
+            "conflict-comparison",
+            &[("size", size.into()), ("modified", modified.into())],
+        )),
+        (size, modified) => size.or(modified),
     };
-
-    let time_comparison = match (source_mtime, destination_mtime) {
-        (Some(s), Some(d)) if s > d => Some(tr("conflict-source-newer")),
-        (Some(s), Some(d)) if s < d => Some(tr("conflict-existing-newer")),
-        (Some(_), Some(_)) => Some(tr("conflict-modified-same")),
-        _ => None,
-    };
-
-    if let Some(time_comparison) = time_comparison {
-        content = content.push(
-            text(tr_with(
-                "conflict-comparison",
-                &[
-                    ("size", (&size_comparison).into()),
-                    ("modified", (&time_comparison).into()),
-                ],
-            ))
-            .size(10),
-        );
+    if let Some(comparison) = comparison {
+        content = content.push(text(comparison).size(10));
     }
 
     let actions = row![
@@ -133,9 +130,12 @@ fn truncate_path(path: &str, max_len: usize) -> String {
 /// Path, size and modification time of one side of the conflict.
 fn file_card<'a>(
     path: &str,
-    size: u64,
+    size: Option<u64>,
     mtime: Option<std::time::SystemTime>,
 ) -> Element<'a, Message> {
+    let size = size
+        .map(format_size)
+        .unwrap_or_else(|| tr("conflict-metadata-unavailable"));
     let modified = mtime
         .map(format_time)
         .unwrap_or_else(|| tr("conflict-metadata-unavailable"));
@@ -144,10 +144,7 @@ fn file_card<'a>(
             text(truncate_path(path, 40)).size(11),
             text(tr_with(
                 "conflict-file-info",
-                &[
-                    ("size", format_size(size).into()),
-                    ("modified", modified.into()),
-                ],
+                &[("size", size.into()), ("modified", modified.into()),],
             ))
             .size(10),
         ]
