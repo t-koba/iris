@@ -15,7 +15,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_INFO_BY_HANDLE_CLASS,
     FILE_NAME_NORMALIZED, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
-    VOLUME_NAME_GUID,
+    VOLUME_NAME_DOS, VOLUME_NAME_GUID,
 };
 
 pub fn open_for_disposition(path: &Path, sharing: FILE_SHARE_MODE) -> io::Result<File> {
@@ -877,7 +877,7 @@ impl MoveDestinationReservation {
     }
 }
 
-/// Only a destination may use a share. Bind the mapped drive to its actual
+/// Bind the mapped drive to its actual
 /// UNC share root, then open each parent by UNC so remapping the drive after
 /// consent cannot redirect the write. Never put a share in the recovery log.
 fn share_parent(
@@ -886,7 +886,6 @@ fn share_parent(
     expected: &StableId,
 ) -> io::Result<(PathBuf, Vec<File>)> {
     use std::path::Prefix;
-    use windows_sys::Win32::Storage::FileSystem::VOLUME_NAME_DOS;
     validate_relative_components(relative)?;
     let drive = pin_directory(root)?;
     require_plain_directory(&drive)?;
@@ -899,24 +898,135 @@ fn share_parent(
     }
     let mut chain = vec![drive];
     let mut components = relative.iter().peekable();
-    loop {
-        let held = pin_directory(&path)?;
+    while let Some(name) = components.next() {
+        let last = components.peek().is_none();
+        let held = if last {
+            use windows_sys::Win32::Storage::FileSystem::FILE_ADD_FILE;
+            hold_directory(&path, GENERIC_READ | FILE_ADD_FILE)?
+        } else {
+            pin_directory(&path)?
+        };
         require_plain_directory(&held)?;
         let id = stable_id_string(&held)?;
         if (chain.len() == 1 && id != expected.0)
             || volume_of_stable_id(&id) != volume_of_stable_id(&expected.0)
             || Path::new(&normalized_path(&held, VOLUME_NAME_DOS)?) != path
         {
-            return Err(io::Error::other("mapped share destination changed"));
+            return Err(io::Error::other("mapped share directory changed"));
         }
         chain.push(held);
-        let Some(name) = components.next() else {
-            return Err(io::Error::other("missing file name"));
-        };
-        if components.peek().is_none() {
+        if last {
             return Ok((path, chain));
         }
         path.push(name);
+    }
+    Err(io::Error::other("missing file name"))
+}
+
+/// Unlike an NTFS pin, this live SMB hold never authorizes deletion or
+/// automatic recovery after reconnect. Only rename within the same parent.
+pub struct ShareSource {
+    file: File,
+    directory: File,
+    _chain: Vec<File>,
+    original: PathBuf,
+    recovery: PathBuf,
+    metadata: std::fs::Metadata,
+}
+
+impl ShareSource {
+    pub fn open(root: &Path, selected: &ObjectRef) -> io::Result<Self> {
+        let entry = selected_entry(root, selected).map_err(io::Error::other)?;
+        let root_id = super::super::stable_id::get_stable_id(root).map_err(io::Error::other)?;
+        let (parent, mut chain) = share_parent(root, Path::new(&selected.display_path), &root_id)?;
+        let directory = chain.pop().expect("held share parent");
+        let name = entry
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| io::Error::other("missing share file name"))?;
+        let original = parent.join(name);
+        let recovery_name = format!("{name}.iris-recovery");
+        let recovery = parent.join(&recovery_name);
+        if recovery_name.encode_utf16().count() > 255 {
+            return Err(io::Error::other("recovery name too long"));
+        }
+        if recovery.try_exists()? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "recovery name occupied",
+            ));
+        }
+        let file = pin_file(&original)?;
+        let id = stable_id_string(&file)?;
+        if expected_file_id(selected)
+            .map_err(io::Error::other)?
+            .is_some_and(|expected| expected.0 != id)
+        {
+            return Err(io::Error::other("selected share file changed"));
+        }
+        let metadata = file.metadata()?;
+        let source = Self {
+            file,
+            directory,
+            _chain: chain,
+            original,
+            recovery,
+            metadata,
+        };
+        source.validate()?;
+        Ok(source)
+    }
+
+    fn validate(&self) -> io::Result<()> {
+        require_plain_regular_file(&self.file)?;
+        require_single_link(file_link_count(&self.file)?)?;
+        require_unnamed_stream_only(&self.file)?;
+        let current = self.file.metadata()?;
+        if current.len() != self.metadata.len()
+            || current.modified()? != self.metadata.modified()?
+            || Path::new(&normalized_path(&self.file, VOLUME_NAME_DOS)?) != self.original
+        {
+            return Err(io::Error::other("share source changed"));
+        }
+        Ok(())
+    }
+
+    pub fn paths(&self) -> (&Path, &Path) {
+        (&self.original, &self.recovery)
+    }
+    pub fn metadata(&self) -> &std::fs::Metadata {
+        &self.metadata
+    }
+    pub fn reader(&self) -> io::Result<File> {
+        self.file.try_clone()
+    }
+
+    pub fn retain(self, cancel: &tokio_util::sync::CancellationToken) -> io::Result<()> {
+        self.validate()?;
+        let target = crate::common::WindowsRenameTarget::new(
+            self.recovery.file_name().expect("recovery name"),
+        )?;
+        if cancel.is_cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        target.rename_no_replace(self.file.as_handle(), self.directory.as_handle())
+    }
+}
+
+impl MoveDestinationReservation {
+    /// Keep the installed plain file read-only and non-replaceable through
+    /// comparison and the final source rename.
+    pub fn hold_install(&self, expected: &StableId) -> io::Result<File> {
+        let file = File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&self.path)?;
+        require_plain_regular_file(&file)?;
+        if stable_id_string(&file)? != expected.0 {
+            return Err(io::Error::other("move destination changed"));
+        }
+        Ok(file)
     }
 }
 

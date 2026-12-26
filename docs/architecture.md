@@ -441,7 +441,9 @@ conditional-trash contract or an immutable pinned-source contract; otherwise met
 selection refuses the move before writing. Native rename, ordinary copy, and explicit
 delete remain available.
 
-A Windows retained upload resolves a mapped drive to its UNC share root and holds each plain destination directory through verification. Consent names the physical destination, not the drive alias. Only the staged payload uses SSH; the installed file is read back through the mount before retention. Source and recovery paths still require local NTFS volume GUIDs.
+A Windows retained upload resolves a mapped drive to its UNC share root and holds each plain destination directory through verification. Consent names the physical destination, not the drive alias. Only the staged payload uses SSH; the installed file is read back through the mount before retention. Journaled source and recovery paths still require local NTFS volume GUIDs.
+
+In reverse, Iris compares the SFTP stream against the held SMB source before publication and checks the installed file by ID and checksum while denying writers and replacement. It then renames the original by handle without replacement in the same share directory, appending `.iris-recovery`. The prompt explains manual recovery instead of Jobs: no stored network path authorizes later mutation. A lost connection may leave both copies; check both source names before retrying.
 
 Windows retention consumes the local adapter’s live NTFS
 file and ancestry handles once, without reopening the source. It checks the

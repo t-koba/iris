@@ -155,6 +155,12 @@ impl super::AppRuntime {
 }
 
 #[cfg(windows)]
+pub(crate) enum Proposal {
+    Local(Box<iris_transfer::executor::RetainedMoveProposal>),
+    Share(Box<iris_transfer::executor::ShareMove>),
+}
+
+#[cfg(windows)]
 #[derive(Clone, Debug)]
 pub(crate) struct RetainedMoveReview {
     pub source: String,
@@ -181,7 +187,7 @@ impl AppRuntime {
     pub(crate) fn store_retained_move_proposal(
         &self,
         job_id: &iris_core_domain::types::transfer::JobId,
-        proposal: iris_transfer::executor::RetainedMoveProposal,
+        proposal: Proposal,
     ) {
         self.retained_moves
             .lock()
@@ -192,7 +198,7 @@ impl AppRuntime {
     pub(crate) fn take_retained_move_proposal(
         &self,
         job_id: &iris_core_domain::types::transfer::JobId,
-    ) -> Option<iris_transfer::executor::RetainedMoveProposal> {
+    ) -> Option<Proposal> {
         self.retained_moves
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -239,13 +245,7 @@ pub(crate) async fn prepare_retained_proposal(
 async fn prepare_retained_proposal_inner(
     source: &iris_core_domain::types::object::ObjectRef,
     destination_path: &str,
-) -> Result<
-    (
-        iris_transfer::executor::RetainedMoveProposal,
-        RetainedMoveReview,
-    ),
-    String,
-> {
+) -> Result<(Proposal, RetainedMoveReview), String> {
     let runtime = super::app_runtime();
     let src_path = Path::new(&source.display_path);
     let dst_path = Path::new(destination_path);
@@ -269,36 +269,59 @@ async fn prepare_retained_proposal_inner(
     if !retained_destination_available(dst_path) {
         return Err("Move destination is not available for a retained Move".to_string());
     }
-    // Fresh adapters with the same root/backend carry the same pinning and
-    // reservation binding as the registered ones without holding their state.
-    let src_adapter = std::sync::Arc::new(LocalFsAdapter::new(
-        src_resolved.root_path.clone(),
-        src_resolved.backend_id.clone(),
-    ));
-    let dst_adapter = LocalFsAdapter::new(
-        dst_resolved.root_path.clone(),
-        dst_resolved.backend_id.clone(),
-    );
     let relative = dst_path
         .strip_prefix(&dst_resolved.root_path)
         .map_err(|error| error.to_string())?;
-    let reservation = if runtime.has_remote_destination_transport_mapping(dst_path) {
-        dst_adapter.reserve_share_destination(relative)
-    } else {
-        dst_adapter.reserve_move_destination(relative)
+    let from_share = runtime.has_mapped_parent(src_path);
+    let to_share = runtime.has_mapped_parent(dst_path);
+    if from_share && to_share {
+        return Err("Retained Move requires a local endpoint".into());
     }
-    .map_err(|error| error.to_string())?;
+    let relative = relative.to_owned();
     let selected = runtime.source_object_ref(source, &src_resolved)?;
-    let store = std::sync::Arc::clone(&runtime.job_store);
-    let proposal = iris_transfer::executor::RetainedMoveProposal::propose(
-        src_adapter,
-        &selected,
-        store,
-        reservation,
-    )
+    let root = src_resolved.root_path.clone();
+    let (reservation, share, selected) = tokio::task::spawn_blocking(move || {
+        let dst_adapter = LocalFsAdapter::new(dst_resolved.root_path, dst_resolved.backend_id);
+        let reservation = if to_share {
+            dst_adapter.reserve_share_destination(&relative)
+        } else {
+            dst_adapter.reserve_move_destination(&relative)
+        }
+        .map_err(|error| error.to_string())?;
+        let share = from_share
+            .then(|| iris_backends::localfs::move_pin::windows::ShareSource::open(&root, &selected))
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        Ok::<_, String>((reservation, share, selected))
+    })
     .await
-    .map_err(|error| error.to_string())?;
-    let (src_physical, dst_physical, recovery_physical) = proposal.review();
+    .map_err(|error| error.to_string())??;
+    let proposal = if let Some(source) = share {
+        Proposal::Share(Box::new(iris_transfer::executor::ShareMove::new(
+            source,
+            reservation,
+        )))
+    } else {
+        let src_adapter = std::sync::Arc::new(LocalFsAdapter::new(
+            src_resolved.root_path,
+            src_resolved.backend_id,
+        ));
+        let store = std::sync::Arc::clone(&runtime.job_store);
+        Proposal::Local(Box::new(
+            iris_transfer::executor::RetainedMoveProposal::propose(
+                src_adapter,
+                &selected,
+                store,
+                reservation,
+            )
+            .await
+            .map_err(|error| error.to_string())?,
+        ))
+    };
+    let (src_physical, dst_physical, recovery_physical) = match &proposal {
+        Proposal::Share(p) => p.review(),
+        Proposal::Local(p) => p.review(),
+    };
     let review = RetainedMoveReview {
         source: src_physical.to_string_lossy().into_owned(),
         destination: dst_physical.to_string_lossy().into_owned(),

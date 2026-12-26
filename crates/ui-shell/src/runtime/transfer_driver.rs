@@ -677,23 +677,35 @@ impl AppRuntime {
         // relay on all platforms; Retry routes to fresh consent.
         if is_move && context.retained_move {
             #[cfg(windows)]
-            if let Some(mut proposal) = self.take_retained_move_proposal(context.job_id) {
-                if let Some(upload) = self
-                    .retained_upload(
-                        context.job_id,
-                        control.cancel_token(),
-                        src_path,
-                        dst,
-                        proposal.review().1,
-                    )
-                    .await
-                {
-                    proposal.set_stage_transport(upload);
+            if let Some(proposal) = self.take_retained_move_proposal(context.job_id) {
+                let result = match proposal {
+                    RetainedProposal::Share(proposal) => {
+                        let cancel = control.cancel_token();
+                        let mapped = tokio::select! {
+                            _ = cancel.cancelled() => None,
+                            mapped = self.mapped_copy(context.job_id, &cancel, &src_resolved, src, &dst_resolved, dst) => mapped,
+                        };
+                        proposal
+                            .confirm(mapped.and_then(|copy| copy.download), control, progress_tx)
+                            .await
+                    }
+                    RetainedProposal::Local(mut proposal) => {
+                        if let Some(upload) = self
+                            .retained_upload(
+                                context.job_id,
+                                control.cancel_token(),
+                                src_path,
+                                dst,
+                                proposal.review().1,
+                            )
+                            .await
+                        {
+                            proposal.set_stage_transport(upload);
+                        }
+                        proposal.confirm(control, progress_tx).await
+                        }
                 }
-                let result = proposal
-                    .confirm(control, progress_tx)
-                    .await
-                    .map_err(|error| relay_transfer_error(error, context.guidance))?;
+                .map_err(|error| relay_transfer_error(error, context.guidance))?;
                 self.invalidate_transfer_path(dst, &dst_resolved, &dst_ref);
                 if let Some(destination) = &result.destination {
                     self.remember_remote_destination_if_known(&dst_resolved, destination);

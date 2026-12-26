@@ -34,9 +34,9 @@ fn remote_transport_mapping_classifies_by_destination_path() {
     let runtime = AppRuntime::initialize();
     runtime.set_remote_transport_mappings(vec![mapping(&mount)]);
 
-    assert!(runtime.has_remote_destination_transport_mapping(&source));
-    assert!(runtime.has_remote_destination_transport_mapping(&destination));
-    assert!(!runtime.has_remote_destination_transport_mapping(&local_destination));
+    assert!(runtime.has_mapped_parent(&source));
+    assert!(runtime.has_mapped_parent(&destination));
+    assert!(!runtime.has_mapped_parent(&local_destination));
 }
 
 #[tokio::test]

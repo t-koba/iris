@@ -546,6 +546,55 @@ async fn retained_proposal_success_restores_after_restart() {
             .unwrap(),
         payload
     );
+    if let Some(root) = std::env::var_os("IRIS_TEST_SHARE_DRIVE") {
+        use iris_backends::localfs::move_pin::windows::ShareSource;
+        let root = std::path::PathBuf::from(root);
+        let parent = dest_root.path().join("parent");
+        let id = BackendId("local-pin-dst".into());
+        let mut selected = localfs_pinned_entry(
+            &LocalFsAdapter::new(parent.clone(), id.clone()),
+            &id,
+            "moved.bin",
+        )
+        .await;
+        let original = parent.join("moved.bin");
+        selected.display_path = original
+            .strip_prefix(&root)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .into();
+        let local = LocalFsAdapter::new(
+            source_root.path().to_owned(),
+            BackendId("local-pin-src".into()),
+        );
+        let download = |bytes: Vec<u8>| {
+            let held = local
+                .reserve_move_destination(std::path::Path::new("returned.bin"))
+                .unwrap();
+            let proposal =
+                crate::executor::ShareMove::new(ShareSource::open(&root, &selected).unwrap(), held);
+            let stream = ReadHandle {
+                content_length: Some(bytes.len() as u64),
+                content_range: None,
+                stream: Box::pin(std::io::Cursor::new(bytes)),
+            };
+            proposal.confirm(Some(stream), &control, &tx)
+        };
+        let returned = source_root.path().join("returned.bin");
+        assert!(download(vec![0; payload.len()]).await.is_err());
+        assert!(!returned.exists());
+        assert!(original.exists());
+        download(payload.to_vec()).await.unwrap();
+        assert_eq!(fs::read(returned).await.unwrap(), payload);
+        assert!(!original.exists());
+        assert_eq!(
+            fs::read(parent.join("moved.bin.iris-recovery"))
+                .await
+                .unwrap(),
+            payload
+        );
+    }
     drop(store);
     let store = JobStore::open(&source_root.path().join("jobs.sqlite")).unwrap();
     let rows = store.move_recoveries(None, 2).unwrap();

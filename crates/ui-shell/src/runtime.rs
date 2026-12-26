@@ -32,7 +32,7 @@ pub(crate) use fileops_dispatch::local_list_entry;
 pub use fileops_dispatch::CreatedFolder;
 pub(crate) use fileops_dispatch::DeleteModes;
 #[cfg(windows)]
-pub(crate) use retained_move::prepare_retained_proposal;
+pub(crate) use retained_move::{prepare_retained_proposal, Proposal as RetainedProposal};
 pub use thumbnail_bridge::ThumbnailGenerationError;
 #[cfg(test)]
 pub(crate) use transfer_driver::tests::{
@@ -383,7 +383,7 @@ pub struct AppRuntime {
     /// Windows-only one-time retained Move proposals keyed by prompt/job identity.
     /// The non-Clone proposal stays here; `DialogState` only holds review strings.
     #[cfg(windows)]
-    retained_moves: Mutex<HashMap<JobId, iris_transfer::executor::RetainedMoveProposal>>,
+    retained_moves: Mutex<HashMap<JobId, retained_move::Proposal>>,
 }
 
 impl AppRuntime {

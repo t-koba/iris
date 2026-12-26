@@ -13,7 +13,7 @@ async fn retained_retry_consent_proposal_parts() -> (
     tempfile::TempDir,
     tempfile::TempDir,
     crate::state::PendingFileItem,
-    iris_transfer::executor::RetainedMoveProposal,
+    crate::runtime::RetainedProposal,
     (String, String, String),
 ) {
     use iris_backends::localfs::adapter::LocalFsAdapter;
@@ -89,7 +89,13 @@ async fn retained_retry_consent_proposal_parts() -> (
         installed_path: None,
         undoable: true,
     };
-    (source_root, destination_root, item, proposal, review)
+    (
+        source_root,
+        destination_root,
+        item,
+        crate::runtime::RetainedProposal::Local(Box::new(proposal)),
+        review,
+    )
 }
 
 /// A live failed retained pending operation, as left by a failed retained Move.

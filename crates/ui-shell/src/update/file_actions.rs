@@ -583,9 +583,7 @@ fn handle_pending_item_completed(state: &mut AppState, message: Message) -> Task
                     .and_then(|pending| pending.items.get(index))
                     .is_some_and(|item| {
                         is_remote_undo_path(Path::new(&item.destination_path))
-                            || app_runtime().has_remote_destination_transport_mapping(Path::new(
-                                &item.destination_path,
-                            ))
+                            || app_runtime().has_mapped_parent(Path::new(&item.destination_path))
                     });
             if let Some(pending) = &mut state.pending_operation {
                 if drive_overwrite_undo_recorded {

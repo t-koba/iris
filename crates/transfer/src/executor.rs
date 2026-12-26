@@ -50,6 +50,10 @@ pub struct TransferResult {
 
 // copy_buf retries Interrupted synchronously, but cancellation is permanent.
 mod relay;
+#[cfg(windows)]
+mod share_move;
+#[cfg(windows)]
+pub use share_move::ShareMove;
 
 use relay::*;
 pub use relay::{client_relay_copy_from_handle, finish_file};

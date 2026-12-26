@@ -422,6 +422,9 @@ pub fn view_retained_move_dialog<'a>(
     destination: &'a str,
     recovery: &'a str,
 ) -> Element<'a, Message> {
+    // Review paths come from held handles: GUID for a journaled local
+    // recovery directory, UNC for a manually managed share file.
+    let on_share = recovery.starts_with(r"\\?\UNC\");
     let content = column![
         text(tr("retained-move-title")).size(16),
         iced::widget::rule::horizontal(1),
@@ -444,8 +447,18 @@ pub fn view_retained_move_dialog<'a>(
         )
         .padding(8)
         .style(theme::dialog_card_style),
-        text(tr("retained-move-instructions")).size(11),
-        text(tr("retained-move-cleanup")).size(11),
+        text(tr(if on_share {
+            "retained-share-instructions"
+        } else {
+            "retained-move-instructions"
+        }))
+        .size(11),
+        text(tr(if on_share {
+            "retained-share-cleanup"
+        } else {
+            "retained-move-cleanup"
+        }))
+        .size(11),
         row![
             iced::widget::space::horizontal(),
             button(text(tr("common-cancel")).size(12))
