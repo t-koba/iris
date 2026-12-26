@@ -3037,6 +3037,7 @@ dependencies = [
 name = "iris-platform-integration"
 version = "0.4.0"
 dependencies = [
+ "chrono",
  "getrandom 0.4.4",
  "keyring",
  "notify",

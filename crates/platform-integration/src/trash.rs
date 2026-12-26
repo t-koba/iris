@@ -1,3 +1,8 @@
+#[cfg(target_os = "linux")]
+mod guarded;
+#[cfg(target_os = "linux")]
+pub use guarded::TrashSource;
+
 use crate::error::PlatformError;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

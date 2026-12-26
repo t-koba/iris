@@ -645,11 +645,25 @@ impl AppRuntime {
             let path = display_path.to_owned();
             let receipt = receipt.clone();
             tokio::task::spawn_blocking(move || {
-                // Batch preflight can be minutes old. Recheck after waiting for the
-                // worker, immediately before the (still path-based) OS operation.
-                receipt.validate_local(&path)?;
-                iris_platform_integration::trash::trash_file(&path)
-                    .map_err(|error| error.to_string())
+                // Batch preflight can be minutes old. Bind the receipt again
+                // on the worker, immediately before moving the entry to Trash.
+                #[cfg(target_os = "linux")]
+                {
+                    let source = iris_platform_integration::trash::TrashSource::open(&path)
+                        .map_err(|e| e.to_string())?;
+                    if InstallReceipt::from_metadata(&path, source.metadata()).as_ref()
+                        != Some(&receipt)
+                    {
+                        return Err(format!("{} changed since the operation", path.display()));
+                    }
+                    source.trash().map_err(|e| e.to_string())
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    receipt.validate_local(&path)?;
+                    iris_platform_integration::trash::trash_file(&path)
+                        .map_err(|error| error.to_string())
+                }
             })
             .await
             .map_err(|error| error.to_string())??;

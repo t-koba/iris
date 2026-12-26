@@ -69,9 +69,12 @@ impl InstallReceipt {
     }
 
     fn snapshot(path: &std::path::Path) -> Option<Self> {
+        Self::from_metadata(path, &std::fs::symlink_metadata(path).ok()?)
+    }
+
+    pub(crate) fn from_metadata(path: &std::path::Path, meta: &std::fs::Metadata) -> Option<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::symlink_metadata(path).ok()?;
         // Windows native ID lookup follows links; never take the target's ID.
         let kind = if meta.is_file() {
             LocalKind::File
@@ -88,7 +91,7 @@ impl InstallReceipt {
         };
         Some(Self::Local {
             source: MoveSource {
-                id: iris_backends::localfs::stable_id::get_stable_id_from_metadata(path, &meta)
+                id: iris_backends::localfs::stable_id::get_stable_id_from_metadata(path, meta)
                     .ok()?,
                 kind,
                 size: meta.len(),

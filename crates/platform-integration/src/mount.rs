@@ -997,7 +997,7 @@ fn is_linux_system_mount(mount_path: &Path, fs_type: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn unescape_proc_mount_path(value: &str) -> String {
+pub(crate) fn unescape_proc_mount_path(value: &str) -> String {
     value
         .replace("\\040", " ")
         .replace("\\011", "\t")
