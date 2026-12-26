@@ -109,10 +109,7 @@ impl Connected {
             Ok(_) => (),
             // Servers without LSTAT can still establish navigability.
             Err(SftpError::Status(status))
-                if status.status_code == SftpStatusCode::OpUnsupported =>
-            {
-                ()
-            }
+                if status.status_code == SftpStatusCode::OpUnsupported => {}
             Err(error) => {
                 check_probe_failure(error, object)?;
                 return Ok((FileType::Other, false));
