@@ -30,14 +30,19 @@ impl Stage {
         if meta.uid() != rustix::process::geteuid().as_raw() {
             return Err(BackendError::Internal(Box::new(StagingError::NotPrivate)));
         }
-        let stage = Self { dir, data: None };
-        if meta.mode() & 0o077 != 0 {
-            if stage.matches_dir(path).map_err(internal)? {
-                let _ = std::fs::remove_dir(path);
-            }
+        Ok(Self { dir, data: None })
+    }
+
+    // A mount can synthesize 0755 even for mkdir(0700). Other users must
+    // never be able to replace a child. Original bytes additionally require
+    // an owner-only directory, even if a concurrent creator won publication.
+    fn check_access(&self, replacing: bool) -> Result<bool, BackendError> {
+        let mode = self.dir.metadata().map_err(internal)?.mode();
+        let private = mode & 0o077 == 0;
+        if mode & 0o022 != 0 || (replacing && !private) {
             return Err(BackendError::Internal(Box::new(StagingError::NotPrivate)));
         }
-        Ok(stage)
+        Ok(private)
     }
 
     fn matches_dir(&self, path: &Path) -> io::Result<bool> {
@@ -54,42 +59,55 @@ impl Stage {
         .into())
     }
 
-    pub fn backup(&self) -> io::Result<File> {
-        self.create("original", 0o600)
+    pub fn backup(&self) -> Result<File, BackendError> {
+        self.check_access(true)?;
+        self.create("original", 0o600).map_err(internal)
     }
 
     pub fn remove_backup(&self) -> io::Result<()> {
         Ok(fs::unlinkat(&self.dir, "original", AtFlags::empty())?)
     }
 
-    pub fn initialize(&mut self, copy: Option<(&mut File, bool)>) -> io::Result<()> {
-        let Some((source, clone)) = copy else {
-            self.data = Some(self.create("data", 0o666)?);
+    pub fn initialize(
+        &mut self,
+        copy: Option<(&mut File, bool)>,
+        replacing: bool,
+    ) -> Result<(), BackendError> {
+        let private = self.check_access(replacing)?;
+        #[cfg(target_os = "macos")]
+        if let Some((source, true)) = &copy {
+            if private
+                && fs::fclonefileat(&**source, &self.dir, "data", fs::CloneFlags::empty()).is_ok()
+            {
+                let file = self
+                    .open_data(OFlags::RDONLY)
+                    .inspect_err(|_| {
+                        let _ = fs::unlinkat(&self.dir, "data", AtFlags::empty());
+                    })
+                    .map_err(internal)?;
+                self.data = Some(file);
+                return Ok(());
+            }
+        }
+        let mode = if copy.is_some() || !private {
+            0o600
+        } else {
+            0o666
+        };
+        let file = self.create("data", mode).map_err(internal)?;
+        let file = self.data.insert(file);
+        // Directory and file masks can differ. Check the file before any bytes.
+        if !private && file.metadata().map_err(internal)?.mode() & 0o022 != 0 {
+            return Err(BackendError::Internal(Box::new(StagingError::NotPrivate)));
+        }
+        let Some((source, _clone)) = copy else {
             return Ok(());
         };
-        let meta = source.metadata()?;
-        #[cfg(target_os = "macos")]
-        if clone && fs::fclonefileat(&*source, &self.dir, "data", fs::CloneFlags::empty()).is_ok() {
-            let file = self.open_data(OFlags::RDONLY).inspect_err(|_| {
-                let _ = fs::unlinkat(&self.dir, "data", AtFlags::empty());
-            })?;
-            self.data = Some(file);
-            return Ok(());
-        }
-        let file = self.create("data", 0o600)?;
-        let file = self.data.insert(file);
         #[cfg(target_os = "linux")]
-        let cloned = clone && fs::ioctl_ficlone(&*file, &*source).is_ok();
+        let cloned = _clone && fs::ioctl_ficlone(&*file, &*source).is_ok();
         #[cfg(not(target_os = "linux"))]
         let cloned = false;
-        if !cloned && io::copy(source, file)? != meta.len() {
-            return Err(io::Error::other("source size changed during copy"));
-        }
-        file.set_permissions(meta.permissions())?;
-        if let Ok(time) = meta.modified() {
-            iris_platform_integration::file_times::preserve_modified_time_of(file, time)?;
-        }
-        file.sync_all()
+        copy_contents(source, file, cloned, private).map_err(internal)
     }
 
     fn open_data(&self, access: OFlags) -> io::Result<File> {
@@ -156,4 +174,23 @@ impl Stage {
             let _ = std::fs::remove_dir(dir);
         }
     }
+}
+
+fn copy_contents(
+    source: &mut File,
+    file: &mut File,
+    cloned: bool,
+    private: bool,
+) -> io::Result<()> {
+    let meta = source.metadata()?;
+    if !cloned && io::copy(source, file)? != meta.len() {
+        return Err(io::Error::other("source size changed during copy"));
+    }
+    if private {
+        file.set_permissions(meta.permissions())?;
+    }
+    if let Ok(time) = meta.modified() {
+        iris_platform_integration::file_times::preserve_modified_time_of(file, time)?;
+    }
+    file.sync_all()
 }

@@ -26,7 +26,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// at creation, the writer handle is verified before any payload, and the
 /// final handle is verified again before broadening its DACL. A concurrent
 /// regular-file creator is updated in place, while links and non-regular
-/// entries fail closed. On Unix the staging directory has mode 0o700; on
+/// entries fail closed. Unix requests mode 0o700 and requires owner-only
+/// access for overwrite recovery and exclusive write access for new files. On
 /// Windows it is created atomically with a protected owner-only DACL
 /// (`CreateDirectoryW` plus explicit `SECURITY_ATTRIBUTES` carrying an
 /// owner-rights ACE with object/container inheritance), so children inherit a
@@ -69,7 +70,9 @@ impl WriteDestination {
         #[cfg(unix)]
         let target = {
             let mut target = target;
-            target.stage.initialize(copy).map_err(internal)?;
+            target
+                .stage
+                .initialize(copy, target.overwrite_identity.is_some())?;
             target
         };
         #[cfg(windows)]
@@ -563,7 +566,7 @@ fn replace_contents(
     let meta = target.metadata().map_err(internal)?;
     let backup_path = &owner.path.with_file_name("original");
     #[cfg(unix)]
-    let mut original = owner.stage.backup().map_err(internal)?;
+    let mut original = owner.stage.backup()?;
     #[cfg(windows)]
     let mut original = File::options()
         .read(true)
@@ -745,4 +748,32 @@ fn displaced_stage_cannot_supply_or_lose_files() {
     assert_eq!(std::fs::read(dst).unwrap(), b"old");
     assert_eq!(std::fs::read(data).unwrap(), b"other");
     assert!(!moved.join("data").exists());
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn readable_staging_allows_new_files_but_not_overwrite_recovery() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let dst = root.path().join("photo");
+    let reserve = |mode| {
+        let dir = root.path().join("stage");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        WriteDestination {
+            path: dir.join("data"),
+            stage: unix::Stage::open(&dir).unwrap(),
+            overwrite_identity: None,
+        }
+    };
+    let mut fresh = reserve(0o755);
+    fresh.stage.initialize(None, false).unwrap();
+    fresh.writer().unwrap().write_all(b"photo").unwrap();
+    fresh.install(&dst, &ConflictResolution::Overwrite).unwrap();
+    let mut raced = reserve(0o755);
+    raced.stage.initialize(None, false).unwrap();
+    assert!(raced.install(&dst, &ConflictResolution::Overwrite).is_err());
+    assert_eq!(std::fs::read(&dst).unwrap(), b"photo");
+    assert!(reserve(0o777).stage.initialize(None, false).is_err());
 }

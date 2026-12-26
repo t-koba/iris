@@ -29,10 +29,11 @@ of photos, RAW images, video, and PDFs.
   both versions. It updates the existing file in place to keep permissions, and tries to
   restore the original bytes on write failure. This is not atomic. If recovery fails, check
   the reported `.iris-write-…/original` in the destination folder before retrying. A crash may
-  leave incomplete files. Do not edit the destination during transfer. Staging requires a writable parent
-  directory and, on Linux and macOS, a filesystem that supports owner-only directories.
-  For example, Linux exFAT mounts set permissions for the entire volume. Check that you
-  own new folders and that the directory mask excludes group and other access (`dmask=0077`).
+  leave incomplete files. Do not edit the destination during transfer. Staging requires a writable
+  parent directory. On Linux and macOS, only you may have write access to the temporary
+  folder and its exposed files. For example, Linux exFAT mounts with your user ID and
+  `umask=0022` allow new files, but others may see partial data. Overwrites require a
+  private temporary folder (`dmask=0077`) to protect the old contents.
   On NFS, replacing a file requires locking and consistent file IDs;
   creating one requires no-replace rename or hard links. A connection loss during the final
   write can prevent recovery. Accelerated SSH transfers use a separate path.
