@@ -237,7 +237,9 @@ impl AppRuntime {
                 } else {
                     None
                 },
-                undoable: true,
+                // The recorded path prevents a second dispatch, but it cannot
+                // establish that the current destination is still our install.
+                undoable: task.state != TaskState::Completed,
             });
 
             if task.state == TaskState::Skipped {

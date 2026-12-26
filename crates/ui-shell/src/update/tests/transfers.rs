@@ -1146,7 +1146,12 @@ async fn renamed_conflict_destination_is_journaled_and_undone() {
 }
 
 #[tokio::test]
-async fn restarted_copy_retains_conflict_path_but_only_undoes_fresh_installs() {
+async fn restarted_transfers_only_undo_fresh_installs() {
+    check_restarted_transfer(false).await;
+    check_restarted_transfer(true).await;
+}
+
+async fn check_restarted_transfer(is_move: bool) {
     static NEXT_TEST_JOB: AtomicU64 = AtomicU64::new(9_400_000);
     let mut state = AppState::default();
     let base = JobId(NEXT_TEST_JOB.fetch_add(2, Ordering::Relaxed));
@@ -1185,7 +1190,7 @@ async fn restarted_copy_retains_conflict_path_but_only_undoes_fresh_installs() {
                 undoable: true,
             },
         ],
-        false,
+        is_move,
         Some(PendingUndoAction::RecordTransfer),
     );
     let job_id = state
@@ -1240,6 +1245,9 @@ async fn restarted_copy_retains_conflict_path_but_only_undoes_fresh_installs() {
     assert_eq!(std::fs::read(&requested).unwrap(), sentinel);
     assert_eq!(std::fs::read(&renamed).unwrap(), first_payload);
 
+    std::fs::remove_file(&renamed).unwrap();
+    std::fs::write(&renamed, b"replacement").unwrap();
+
     // Fresh UI state: Resume restores the operation through the job store's
     // real reader, and the remaining item finishes there.
     let mut state = AppState::default();
@@ -1264,13 +1272,19 @@ async fn restarted_copy_retains_conflict_path_but_only_undoes_fresh_installs() {
 
     assert!(state.pending_operation.is_none(), "the job completed");
     assert_eq!(std::fs::read(&second_destination).unwrap(), second_payload);
-    let resumed_job = state.jobs.iter().find(|job| job.id == job_id).unwrap();
-    assert_eq!(
-        resumed_job.progress.bytes_completed,
-        second_payload.len() as u64
-    );
     let undo = state.undo_journal.peek_undo().expect("an undo record");
-    assert_eq!(undo.kind, UndoOpKind::Copy);
+    if is_move {
+        assert_eq!(undo.kind, UndoOpKind::Move);
+        assert!(!first_source.exists());
+    } else {
+        let resumed_job = state.jobs.iter().find(|job| job.id == job_id).unwrap();
+        assert_eq!(
+            resumed_job.progress.bytes_completed,
+            second_payload.len() as u64
+        );
+        assert_eq!(undo.kind, UndoOpKind::Copy);
+        assert!(undo.items[0].copy_undo_guard.is_some());
+    }
     assert_eq!(
         undo.items.len(),
         1,
@@ -1278,7 +1292,7 @@ async fn restarted_copy_retains_conflict_path_but_only_undoes_fresh_installs() {
     );
     assert_eq!(undo.items[0].source_path, second_source);
     assert_eq!(undo.items[0].destination_path, second_destination);
-    assert!(undo.items[0].copy_undo_guard.is_some());
+    assert_eq!(std::fs::read(&renamed).unwrap(), b"replacement");
     assert_eq!(
         std::fs::read(&requested).unwrap(),
         sentinel,

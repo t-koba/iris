@@ -409,7 +409,7 @@ fn finish_pending_operation(state: &mut AppState) -> Task<Message> {
                         receipt,
                     );
                     undo_item.copy_undo_guard = pending.copy_undo_guards.get(&index).cloned();
-                    // A restart recovers completed paths, not their in-memory install receipts.
+                    // Copy also requires an identity guard for deletion.
                     if pending.is_move
                         || undo_item.copy_undo_guard.is_some()
                         || undo_item.exact_move.is_some()
