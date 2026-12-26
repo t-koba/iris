@@ -144,11 +144,17 @@ fn validate_undo_op(op: &UndoableOp, target: UndoValidationTarget) -> Result<(),
             UndoValidationTarget::Destination => &item.destination_path,
         };
         if op.kind == UndoOpKind::Move {
+            let filesystem = !is_remote_undo_path(path)
+                || (cfg!(target_os = "linux")
+                    && app_runtime()
+                        .backend_id_for_path(path)
+                        .0
+                        .starts_with("nfs:"));
             match &item.install_receipt {
-                Some(InstallReceipt::Local { source, .. }) if !is_remote_undo_path(path) => {
+                Some(InstallReceipt::Local { source, .. }) if filesystem => {
                     source.validate(path)?
                 }
-                None if is_remote_undo_path(path) => (),
+                None if !filesystem => (),
                 _ => return Err(format!("{} lacks a matching move receipt", path.display())),
             }
             continue;

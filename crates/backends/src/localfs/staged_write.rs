@@ -218,6 +218,11 @@ impl WriteDestination {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn verification_reader(&self) -> io::Result<File> {
+        self.stage.reader()
+    }
+
     /// Bind Copy Undo to the staged file, never to a later occupant of the public path.
     pub(super) fn install_id(&self, resolution: &ConflictResolution) -> Option<StableId> {
         if matches!(resolution, ConflictResolution::Overwrite) {

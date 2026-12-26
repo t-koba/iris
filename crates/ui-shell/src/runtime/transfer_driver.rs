@@ -719,8 +719,19 @@ impl AppRuntime {
                 && matches!(relay_conflict, ConflictResolution::Fail)
         });
 
+        let concrete_fs = |backend: &ResolvedBackend| {
+            (backend.adapter.as_ref() as &dyn std::any::Any).is::<LocalFsAdapter>()
+        };
+        let filesystem_relay = !same_backend
+            && concrete_fs(&src_resolved)
+            && concrete_fs(&dst_resolved)
+            && matches!(src_resolved.kind, VolumeKind::Nfs | VolumeKind::Local)
+            && matches!(dst_resolved.kind, VolumeKind::Nfs | VolumeKind::Local)
+            && !self.is_virtual_display_path(&src.display_path)
+            && !self.is_virtual_display_path(&dst.to_string_lossy());
+        let verified_move = cfg!(target_os = "linux") && is_move && filesystem_relay;
         let mut server_side_move = false;
-        if is_move {
+        if is_move && !verified_move {
             match context.require_move_method(&src_resolved, &dst_resolved, same_backend)? {
                 MoveMethod::RenameMove => {
                     let renamed = self
@@ -748,7 +759,7 @@ impl AppRuntime {
                 MoveMethod::ServerSideCopyThenDelete => server_side_move = true,
                 MoveMethod::ClientRelayThenDelete => {}
             }
-        } else if drive_creations.is_none() {
+        } else if !is_move && drive_creations.is_none() {
             match select_copy_method(
                 &src_resolved.adapter.capabilities(),
                 &dst_resolved.adapter.capabilities(),
@@ -801,14 +812,32 @@ impl AppRuntime {
             }
         }
 
-        // Never substitute the source of a destructive operation. A failed
-        // lookup can use the mount; once a destination write starts it cannot
-        // be retried through a different route on an ambiguous outcome.
-        let mapped = if !is_move
-            && !same_backend
-            && matches!(src_resolved.kind, VolumeKind::Nfs | VolumeKind::Local)
-            && matches!(dst_resolved.kind, VolumeKind::Nfs | VolumeKind::Local)
-        {
+        #[cfg(target_os = "linux")]
+        let verification = if verified_move {
+            use iris_backends::localfs::verified_move::VerifiedMove;
+            let cancel = control.cancel_token();
+            let path = src_path.to_owned();
+            let guard = tokio::task::spawn_blocking(move || VerifiedMove::open(&path, cancel))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            if let Some(expected) = context.replay_source {
+                if !matches!(crate::undo::InstallReceipt::from_metadata(src_path,guard.metadata()),
+                    Some(crate::undo::InstallReceipt::Local {source,..}) if &source == expected)
+                {
+                    return Err(format!(
+                        "{} changed since the operation",
+                        src_path.display()
+                    ));
+                }
+            }
+            Some(Arc::new(guard))
+        } else {
+            None
+        };
+        // Only the verified filesystem move compares the entire staged payload
+        // against the held source before publication. Other moves never substitute it.
+        let mapped = if filesystem_relay && (!is_move || verified_move) {
             let cancel = control.cancel_token();
             tokio::select! {
                 biased;
@@ -818,7 +847,7 @@ impl AppRuntime {
         } else {
             None
         };
-        let result = if is_move {
+        let result = if is_move && !verified_move {
             move_via_copy_with_verify_and_control(
                 src_resolved.adapter.as_ref(),
                 &src_ref,
@@ -838,18 +867,54 @@ impl AppRuntime {
                 },
             )
             .await
-        } else if let Some(mapped) = mapped {
-            let writer: &dyn BackendAdapter = match &mapped.upload {
-                Some(adapter) => adapter,
-                None => dst_resolved.adapter.as_ref(),
+        } else if mapped.is_some() || verified_move {
+            let (download, upload, modified) = match mapped {
+                Some(route) => (route.download, route.upload, Some(route.modified)),
+                None => (None, None, None),
             };
+            let handle = match download {
+                Some(handle) => handle,
+                #[cfg(target_os = "linux")]
+                None if verification.is_some() => {
+                    let guard = verification.as_ref().expect("verified move").clone();
+                    tokio::task::spawn_blocking(move || guard.read())
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .map_err(|e| e.to_string())?
+                }
+                None => src_resolved
+                    .adapter
+                    .read(&src_ref, None)
+                    .await
+                    .map_err(|e| relay_transfer_error(e, context.guidance))?,
+            };
+            let root = dst_resolved.root_path.clone();
+            let id = dst_resolved.backend_id.clone();
+            let mut writer = if dst_resolved.kind == VolumeKind::Nfs {
+                LocalFsAdapter::nfs_mount(root, id)
+            } else {
+                tokio::task::spawn_blocking(move || LocalFsAdapter::new(root, id))
+                    .await
+                    .map_err(|e| e.to_string())?
+            };
+            if let Some(upload) = upload {
+                writer = writer.with_stage_transport(upload);
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(guard) = &verification {
+                writer = writer.with_move_verification(guard.clone());
+            }
             iris_transfer::executor::client_relay_copy_from_handle(
-                mapped.source,
-                Some(mapped.modified),
-                writer,
+                handle,
+                modified.filter(|_| !verified_move),
+                &writer,
                 &dst_ref,
                 progress_tx,
-                relay_conflict,
+                if verified_move {
+                    ConflictResolution::Fail
+                } else {
+                    relay_conflict
+                },
                 Some(control),
             )
             .await
@@ -877,6 +942,25 @@ impl AppRuntime {
                 self.invalidate_transfer_path(dst, &dst_resolved, &dst_ref);
             })?;
 
+        #[cfg(target_os = "linux")]
+        let result = if let Some(guard) = verification {
+            let mut result = result;
+            let destination = result
+                .destination
+                .as_mut()
+                .ok_or("missing installed file")?;
+            let guard = Arc::try_unwrap(guard).map_err(|_| "move verification still active")?;
+            let path = dst.to_owned();
+            self.invalidate_transfer_path(dst, &dst_resolved, &dst_ref);
+            wait_if_paused_or_canceled(control).await?;
+            destination.key.stable_id = tokio::task::spawn_blocking(move || guard.finish(&path))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("File copied; could not confirm source removal: {e}"))?;
+            result
+        } else {
+            result
+        };
         if is_move {
             self.reconcile_copy_delete_move(
                 src_path,

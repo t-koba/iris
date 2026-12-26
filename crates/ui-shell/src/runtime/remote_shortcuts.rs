@@ -6,7 +6,7 @@ pub(super) struct MappedSession {
     setup: tokio::sync::OnceCell<Option<SftpClient>>,
 }
 
-struct Upload {
+pub(super) struct Upload {
     mapping: RemoteTransportMapping,
     client: SftpClient,
     cancel: CancellationToken,
@@ -44,9 +44,9 @@ impl iris_backends::localfs::adapter::StageTransport for Upload {
 }
 
 pub(super) struct MappedCopy {
-    pub source: iris_core_domain::types::read_handle::ReadHandle,
+    pub download: Option<iris_core_domain::types::read_handle::ReadHandle>,
     pub modified: SystemTime,
-    pub upload: Option<LocalFsAdapter>,
+    pub upload: Option<Upload>,
 }
 
 impl AppRuntime {
@@ -76,24 +76,13 @@ impl AppRuntime {
         let modified = meta.modified().ok()?;
         let client = self.mapped_client(job, cancel, &mapping).await?;
         let (handle, upload) = if uploading {
-            let object = self.source_object_ref(src, source).ok()?;
-            let handle = source.adapter.read(&object, None).await.ok()?;
-            let root = destination.root_path.clone();
-            let id = destination.backend_id.clone();
-            let adapter = if destination.kind == VolumeKind::Nfs {
-                LocalFsAdapter::nfs_mount(root, id)
-            } else {
-                tokio::task::spawn_blocking(move || LocalFsAdapter::new(root, id))
-                    .await
-                    .ok()?
-            };
             (
-                handle,
-                Some(adapter.with_stage_transport(Upload {
+                None,
+                Some(Upload {
                     mapping,
                     client,
                     cancel: cancel.clone(),
-                })),
+                }),
             )
         } else {
             let remote = mapping.remote_path_for(path)?;
@@ -102,10 +91,10 @@ impl AppRuntime {
                 .await?;
             #[cfg(all(test, target_os = "linux"))]
             let _ = tests::SSH_READY.try_with(|hook| hook(false));
-            (handle, None)
+            (Some(handle), None)
         };
         Some(MappedCopy {
-            source: handle,
+            download: handle,
             modified,
             upload,
         })

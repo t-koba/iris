@@ -87,6 +87,8 @@ pub struct LocalFsAdapter {
     /// NFS mount: no trash, range writes, reflink or unverified no-replace mutations.
     network_mount: bool,
     transport: Option<Box<dyn StageTransport>>,
+    #[cfg(target_os = "linux")]
+    verification: Option<std::sync::Arc<super::verified_move::VerifiedMove>>,
     ticket_counter: AtomicU64,
     list_cursors: Mutex<LocalListCursorRegistry>,
     /// Trusted root identity selected at construction (native volume:file_index
@@ -226,6 +228,8 @@ impl LocalFsAdapter {
             can_clone: cfg!(any(target_os = "linux", target_os = "macos")),
             network_mount: false,
             transport: None,
+            #[cfg(target_os = "linux")]
+            verification: None,
             ticket_counter: AtomicU64::new(1),
             list_cursors: Mutex::new(LocalListCursorRegistry::default()),
             pinned_root_id,
@@ -240,10 +244,21 @@ impl LocalFsAdapter {
             can_clone: false,
             network_mount: true,
             transport: None,
+            #[cfg(target_os = "linux")]
+            verification: None,
             ticket_counter: AtomicU64::new(1),
             list_cursors: Mutex::new(LocalListCursorRegistry::default()),
             pinned_root_id: None,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn with_move_verification(
+        mut self,
+        verification: std::sync::Arc<super::verified_move::VerifiedMove>,
+    ) -> Self {
+        self.verification = Some(verification);
+        self
     }
 
     pub fn with_stage_transport(mut self, transport: impl StageTransport + 'static) -> Self {

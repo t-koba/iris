@@ -188,6 +188,52 @@ async fn mapped_ssh_container() {
     assert!(result.is_err());
     assert!(!interrupted.exists());
     assert_eq!(fs::read_dir(&mount).unwrap().count(), 2);
+    // Move and replay the reverse operation using the actual install receipt.
+    let move_file = |job, from: &Path, to: &Path, replay| {
+        let mut item = PendingFileItem::new(
+            runtime.object_ref_for_drop_path(from).unwrap(),
+            to.to_string_lossy().into_owned(),
+        );
+        item.replay_source = replay;
+        runtime
+            .clone()
+            .apply_pending_item(JobId(job), 0, item, true, ConflictResolution::Fail, 0)
+    };
+    let moved = mount.join("moved");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    SSH_READY
+        .scope(Box::new(move |upload| tx.send(upload).unwrap()), async {
+            let result = move_file(3, &source, &moved, None).await.unwrap();
+            assert!(result.undoable && !source.exists() && rx.try_recv().unwrap());
+            assert_eq!(fs::read(&moved).unwrap(), payload);
+            let Some(crate::undo::InstallReceipt::Local {
+                source: receipt, ..
+            }) = result.install_receipt
+            else {
+                panic!("no move receipt")
+            };
+            runtime.complete_job(&JobId(3));
+            let reversed = move_file(4, &moved, &source, Some(receipt)).await.unwrap();
+            assert!(reversed.undoable && !moved.exists() && !rx.try_recv().unwrap());
+            assert_eq!(fs::read(&source).unwrap(), payload);
+            runtime.complete_job(&JobId(4));
+        })
+        .await;
+    // Equal size and second-resolution mtime are not evidence for removing a source.
+    let wrong = mount.join("wrong");
+    fs::create_dir(&wrong).unwrap();
+    let decoy = wrong.join("uploaded");
+    fs::write(&decoy, vec![0; payload.len()]).unwrap();
+    fs::File::open(&decoy)
+        .unwrap()
+        .set_modified(remote.metadata().unwrap().modified().unwrap())
+        .unwrap();
+    map.remote_base_path = "/stages/wrong".into();
+    runtime.set_remote_transport_mappings(vec![map.clone()]);
+    assert!(move_file(5, &remote, &download, None).await.is_err());
+    assert!(!download.exists());
+    assert_eq!(fs::read(&remote).unwrap(), payload);
+    runtime.complete_job(&JobId(5));
     map.remote_base_path = "/unmapped".into();
     runtime.set_remote_transport_mappings(vec![map]);
     let fallback = mount.join("fallback");

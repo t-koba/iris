@@ -54,14 +54,33 @@ impl TrashSource {
         &self.original
     }
 
-    pub fn trash(self) -> io::Result<()> {
-        let (root, original) = trash_root(&self.path, self.original.dev())?;
-        self.commit(&root, &original)
+    pub fn reader(&self) -> io::Result<File> {
+        if !self.original.is_file() {
+            return Err(io::Error::other("expected regular file"));
+        }
+        // Follow the kernel reference, never a reopened source pathname.
+        use std::os::fd::AsRawFd;
+        File::open(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
     }
 
-    fn commit(&self, root: &File, original: &Path) -> io::Result<()> {
+    pub fn trash(self) -> io::Result<()> {
+        self.trash_if(|| Ok(()))
+    }
+
+    pub fn trash_if(self, check: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let (root, original) = trash_root(&self.path, self.original.dev())?;
+        self.commit(&root, &original, check)
+    }
+
+    fn commit(
+        &self,
+        root: &File,
+        original: &Path,
+        check: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         let files = owned_dir(root, "files")?;
         let info = owned_dir(root, "info")?;
+        let nfs = fs::fstatfs(&files)?.f_type == fs::NFS_SUPER_MAGIC;
         let mut random = [0u8; 16];
         getrandom::fill(&mut random).map_err(|e| io::Error::other(e.to_string()))?;
         let id = format!("iris-{:032x}", u128::from_le_bytes(random));
@@ -73,7 +92,7 @@ impl TrashSource {
             Mode::RUSR | Mode::WUSR,
         )?);
         let name = self.path.file_name().expect("opened entry");
-        let mut prepare = || -> io::Result<()> {
+        let prepare = || -> io::Result<()> {
             let mut encoded = Vec::new();
             for &byte in original.as_os_str().as_bytes() {
                 if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
@@ -90,6 +109,18 @@ impl TrashSource {
                 chrono::Local::now().format("%Y-%m-%dT%H:%M:%S")
             )?;
             out.sync_all()?;
+            // Linux NFS rejects rename flags. Only use an ordinary rename
+            // into our private namespace, for a fresh 128-bit name reserved
+            // by the exclusive info record. Never retry into a public path.
+            if nfs
+                && (root.metadata()?.mode() & 0o077 != 0
+                    || !matches!(
+                        fs::statat(&files, &id, AtFlags::SYMLINK_NOFOLLOW),
+                        Err(Errno::NOENT)
+                    ))
+            {
+                return Err(io::Error::other("private NFS Trash slot unavailable"));
+            }
             let current = self.file.metadata()?;
             if !unchanged(&current, &self.original)
                 || (current.ctime(), current.ctime_nsec())
@@ -102,7 +133,7 @@ impl TrashSource {
             {
                 return Err(io::Error::other("source changed before Trash"));
             }
-            Ok(())
+            check()
         };
         if let Err(e) = prepare() {
             let _ = fs::unlinkat(&info, &record, AtFlags::empty());
@@ -110,7 +141,11 @@ impl TrashSource {
         }
         // Linux has no compare-and-rename. Keep the original inode live and
         // check the captured entry even after a lost server reply.
-        let moved = fs::renameat_with(&self.parent, name, &files, &id, RenameFlags::NOREPLACE);
+        let moved = if nfs {
+            fs::renameat(&self.parent, name, &files, &id)
+        } else {
+            fs::renameat_with(&self.parent, name, &files, &id, RenameFlags::NOREPLACE)
+        };
         let captured = match fs::openat(&files, &id, ENTRY, Mode::empty()) {
             Ok(fd) => File::from(fd).metadata()?,
             Err(Errno::NOENT) if moved.is_err() => {
@@ -198,13 +233,13 @@ fn trash_preserves_original_location_and_refuses_a_swapped_name() {
     let source = TrashSource::open(&path).unwrap();
     fs::rename(&path, dir.path().join("other")).unwrap();
     fs::write(&path, b"replacement").unwrap();
-    assert!(source.commit(&root, &path).is_err());
+    assert!(source.commit(&root, &path, || Ok(())).is_err());
     assert_eq!(fs::read(&path).unwrap(), b"replacement");
     let info = dir.path().join("info");
     assert_eq!(fs::read_dir(&info).unwrap().count(), 0);
     TrashSource::open(&path)
         .unwrap()
-        .commit(&root, &path)
+        .commit(&root, &path, || Ok(()))
         .unwrap();
     assert!(!path.exists());
     let record = fs::read_dir(info).unwrap().next().unwrap().unwrap().path();

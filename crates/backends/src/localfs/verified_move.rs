@@ -1,0 +1,118 @@
+//! Linux cross-filesystem regular-file move. Never trust a mapping's size and
+//! time match as authorization to remove a source. Keep both inodes open.
+use super::stable_id::get_stable_id_from_metadata;
+use iris_core_domain::types::object::StableId;
+use iris_core_domain::types::read_handle::ReadHandle;
+use iris_platform_integration::trash::TrashSource;
+use std::fs::{File, Metadata};
+use std::io::{self, Read};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::sync::OnceLock;
+use tokio_util::sync::CancellationToken;
+
+pub struct VerifiedMove {
+    source: TrashSource,
+    cancel: CancellationToken,
+    verified: OnceLock<(File, Metadata)>,
+}
+
+fn check_cancel(cancel: &CancellationToken) -> io::Result<()> {
+    if cancel.is_cancelled() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    Ok(())
+}
+
+impl VerifiedMove {
+    pub fn open(path: &Path, cancel: CancellationToken) -> io::Result<Self> {
+        let source = TrashSource::open(path)?;
+        if !source.metadata().is_file() {
+            return Err(io::Error::other("move requires a regular file"));
+        }
+        Ok(Self {
+            source,
+            cancel,
+            verified: OnceLock::new(),
+        })
+    }
+
+    pub fn metadata(&self) -> &Metadata {
+        self.source.metadata()
+    }
+
+    pub fn read(&self) -> io::Result<ReadHandle> {
+        Ok(ReadHandle {
+            stream: Box::pin(tokio::fs::File::from_std(self.source.reader()?)),
+            content_length: Some(self.metadata().len()),
+            content_range: None,
+        })
+    }
+
+    pub(super) fn verify(&self, mut stage: File) -> io::Result<()> {
+        let mut original = self.source.reader()?;
+        let mut left = vec![0; 256 * 1024];
+        let mut right = vec![0; left.len()];
+        let before = stage.metadata()?;
+        if before.len() != self.metadata().len() {
+            return Err(io::Error::other("wrong move length"));
+        }
+        let mut remaining = before.len();
+        while remaining != 0 {
+            check_cancel(&self.cancel)?;
+            let n = remaining.min(left.len() as u64) as usize;
+            original.read_exact(&mut left[..n])?;
+            stage.read_exact(&mut right[..n])?;
+            if left[..n] != right[..n] {
+                return Err(io::Error::other("move verification failed"));
+            }
+            remaining -= n as u64;
+        }
+        let after = stage.metadata()?;
+        if (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec()) {
+            return Err(io::Error::other("stage changed during verification"));
+        }
+        use std::os::unix::fs::PermissionsExt;
+        // A move must not publish a private source with broader read access.
+        let mode = before.mode() & self.metadata().mode() & 0o666;
+        if mode != before.mode() & 0o777 {
+            stage.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            if stage.metadata()?.mode() & 0o777 != mode {
+                return Err(io::Error::other("cannot preserve file permissions"));
+            }
+        }
+        stage.set_modified(self.metadata().modified()?)?;
+        stage.sync_all()?;
+        let verified = stage.metadata()?;
+        self.verified
+            .set((stage, verified))
+            .map_err(|_| io::Error::other("move already verified"))?;
+        check_cancel(&self.cancel)
+    }
+
+    /// Only after the no-replace install has succeeded. An interrupted commit
+    /// leaves the complete destination and never retries source disposition.
+    pub fn finish(self, dst: &Path) -> io::Result<StableId> {
+        let (file, verified) = self
+            .verified
+            .into_inner()
+            .ok_or_else(|| io::Error::other("missing verified stage"))?;
+        let id = get_stable_id_from_metadata(dst, &verified).map_err(io::Error::other)?;
+        self.source.trash_if(|| {
+            let installed = std::fs::symlink_metadata(dst)?;
+            if !installed.is_file()
+                || installed.dev() != verified.dev()
+                || installed.ino() != verified.ino()
+                || installed.len() != verified.len()
+                || installed.modified()? != verified.modified()?
+                || file.metadata()?.nlink() == 0
+            {
+                return Err(io::Error::other(
+                    "verified destination changed; source retained",
+                ));
+            }
+            check_cancel(&self.cancel)
+        })?;
+        Ok(id)
+    }
+}

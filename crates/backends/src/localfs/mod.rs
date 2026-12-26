@@ -7,3 +7,6 @@ pub use staged_write::StagingError;
 
 #[cfg(all(test, windows))]
 mod windows_handle_tests;
+
+#[cfg(target_os = "linux")]
+pub mod verified_move;
