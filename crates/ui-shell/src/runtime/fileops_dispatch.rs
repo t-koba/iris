@@ -1,5 +1,6 @@
 use super::drive_transfer_move::drive_adapter;
 use super::*;
+use crate::undo::CopyReceipt;
 use iris_backends::google_drive::GoogleDriveAdapter;
 use iris_backends::localfs::adapter::metadata_result;
 use iris_backends::localfs::stable_id::get_stable_id_from_metadata;
@@ -622,24 +623,46 @@ impl AppRuntime {
         if self.is_virtual_display_path(&object.display_path) {
             self.reconcile_remote_deletion(&resolved, &object_ref);
         } else {
-            self.purge_local_display_path_prefix(&resolved.backend_id, &object.display_path);
-            self.remember_negative_path(
-                &resolved.backend_id,
-                &object.display_path,
-                NegativeCacheKind::MissingPath,
-            );
+            self.record_local_deletion(&resolved, &object.display_path);
         }
         Ok(())
+    }
+
+    fn record_local_deletion(&self, resolved: &ResolvedBackend, path: &str) {
+        self.purge_local_display_path_prefix(&resolved.backend_id, path);
+        self.remember_negative_path(&resolved.backend_id, path, NegativeCacheKind::MissingPath);
     }
 
     pub(crate) async fn delete_copy_revision(
         &self,
         display_path: &Path,
-        guard: &iris_core_domain::types::operation::CopyUndoGuard,
+        receipt: &CopyReceipt,
         guidance: &BackendErrorGuidance,
     ) -> Result<(), String> {
         let display_path_text = display_path.to_string_lossy();
         let resolved = self.resolve_backend(display_path);
+        let CopyReceipt::Remote(guard) = receipt else {
+            if resolved.kind != VolumeKind::Local
+                || !resolved.adapter.capabilities().can_trash
+                || self.is_virtual_display_path(&display_path_text)
+                || display_path.to_str().is_none()
+            {
+                return Err("the copy no longer resolves to local Trash".into());
+            }
+            let path = display_path.to_owned();
+            let receipt = receipt.clone();
+            tokio::task::spawn_blocking(move || {
+                // Batch preflight can be minutes old. Recheck after waiting for the
+                // worker, immediately before the (still path-based) OS operation.
+                receipt.validate_local(&path)?;
+                iris_platform_integration::trash::trash_file(&path)
+                    .map_err(|error| error.to_string())
+            })
+            .await
+            .map_err(|error| error.to_string())??;
+            self.record_local_deletion(&resolved, &display_path_text);
+            return Ok(());
+        };
         if resolved.kind == VolumeKind::Local || resolved.backend_id != guard.object.backend_id {
             return Err(
                 "the copied revision no longer resolves to its original remote backend".into(),
@@ -661,12 +684,7 @@ impl AppRuntime {
         if self.is_virtual_display_path(&display_path_text) {
             self.reconcile_remote_deletion(&resolved, &object);
         } else {
-            self.purge_local_display_path_prefix(&resolved.backend_id, &display_path_text);
-            self.remember_negative_path(
-                &resolved.backend_id,
-                &display_path_text,
-                NegativeCacheKind::MissingPath,
-            );
+            self.record_local_deletion(&resolved, &display_path_text);
         }
         Ok(())
     }

@@ -147,11 +147,9 @@ fn validate_undo_op(op: &UndoableOp, target: UndoValidationTarget) -> Result<(),
             if matches!(target, UndoValidationTarget::Destination) {
                 match &item.copy_undo_guard {
                     Some(CopyReceipt::Remote(_)) if is_remote_undo_path(path) => continue,
-                    Some(CopyReceipt::Local { link, .. })
-                        if !is_remote_undo_path(path)
-                            && CopyReceipt::local(path, *link) == item.copy_undo_guard =>
-                    {
-                        continue
+                    Some(receipt @ CopyReceipt::Local { .. }) if !is_remote_undo_path(path) => {
+                        receipt.validate_local(path)?;
+                        continue;
                     }
                     _ => {
                         return Err(format!(
@@ -410,20 +408,6 @@ async fn create_folder_path(path: PathBuf, guidance: &BackendErrorGuidance) -> R
         .map(|_| ())
 }
 
-async fn delete_paths(
-    paths: Vec<PathBuf>,
-    prefer_trash: bool,
-    guidance: &BackendErrorGuidance,
-) -> Result<(), String> {
-    let mut refs = Vec::with_capacity(paths.len());
-    for path in paths {
-        refs.push(pending_object_ref(&path));
-    }
-    app_runtime()
-        .delete_objects(&refs, prefer_trash, guidance)
-        .await
-}
-
 async fn delete_empty_directories(
     paths: Vec<PathBuf>,
     guidance: &BackendErrorGuidance,
@@ -438,7 +422,9 @@ async fn delete_empty_directories(
             {
                 return Err(format!("{} is not empty", path.display()));
             }
-            delete_paths(vec![path], false, guidance).await?;
+            app_runtime()
+                .delete_objects(&[pending_object_ref(&path)], false, guidance)
+                .await?;
         } else {
             let mut entries = tokio::fs::read_dir(&path)
                 .await

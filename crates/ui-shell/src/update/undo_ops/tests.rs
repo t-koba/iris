@@ -300,8 +300,19 @@ async fn copy_undo_rejects_replacement_before_batch_completion() {
     assert_eq!(fs::read(unrelated).unwrap(), b"keep");
     op.items.remove(0);
     assert!(validate_undo_op(&op, UndoValidationTarget::Destination).is_ok());
-    fs::write(second, b"after-change").unwrap();
-    assert!(validate_undo_op(&op, UndoValidationTarget::Destination).is_err());
+    // A later item changes after successful preflight, while Undo is in progress.
+    fs::write(&second, b"after-change").unwrap();
+    let runtime = app_runtime();
+    let error = runtime
+        .delete_copy_revision(
+            &second,
+            op.items[0].copy_undo_guard.as_ref().unwrap(),
+            &runtime.backend_error_guidance(),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.contains("changed since"), "{error}");
+    assert_eq!(fs::read(second).unwrap(), b"after-change");
 }
 
 #[tokio::test]

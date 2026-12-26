@@ -20,6 +20,13 @@ pub(crate) enum CopyReceipt {
 }
 
 impl CopyReceipt {
+    pub(crate) fn validate_local(&self, path: &std::path::Path) -> Result<(), String> {
+        match self {
+            Self::Local { link, .. } if Self::local(path, *link).as_ref() == Some(self) => Ok(()),
+            _ => Err(format!("{} changed since the operation", path.display())),
+        }
+    }
+
     pub(crate) fn local(path: &std::path::Path, link: bool) -> Option<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;

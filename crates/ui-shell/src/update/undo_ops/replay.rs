@@ -142,18 +142,14 @@ pub(crate) fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message
             Task::perform(
                 async move {
                     validate_undo_op(&op_for_task, UndoValidationTarget::Destination)?;
-                    let mut local_paths = Vec::new();
                     for item in &op_for_task.items {
-                        if let Some(CopyReceipt::Remote(guard)) = &item.copy_undo_guard {
-                            app_runtime()
-                                .delete_copy_revision(&item.destination_path, guard, &guidance)
-                                .await?;
-                        } else {
-                            local_paths.push(item.destination_path.clone());
-                        }
-                    }
-                    if !local_paths.is_empty() {
-                        delete_paths(local_paths, true, &guidance).await?;
+                        let receipt = item
+                            .copy_undo_guard
+                            .as_ref()
+                            .ok_or("missing copy receipt")?;
+                        app_runtime()
+                            .delete_copy_revision(&item.destination_path, receipt, &guidance)
+                            .await?;
                     }
                     Ok(())
                 },
