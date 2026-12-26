@@ -238,6 +238,15 @@ impl WriteDestination {
         dst: &Path,
         resolution: &ConflictResolution,
     ) -> Result<PathBuf, BackendError> {
+        self.install_stream(dst, resolution, false)
+    }
+
+    pub(super) fn install_stream(
+        self,
+        dst: &Path,
+        resolution: &ConflictResolution,
+        network_mount: bool,
+    ) -> Result<PathBuf, BackendError> {
         #[cfg(unix)]
         self.stage
             .verify(
@@ -246,6 +255,20 @@ impl WriteDestination {
                     .ok_or_else(|| internal(io::Error::other("missing stage directory")))?,
             )
             .map_err(internal)?;
+        // NFS LINK creates a name without replacement (RFC 1813 §3.3.15,
+        // RFC 7530 §13.1.4.3). Never retry an uncertain result under a
+        // different name or with RENAME, even for a previously absent overwrite.
+        #[cfg(unix)]
+        if network_mount && self.overwrite_identity.is_none() {
+            return install_with_conflict_using(
+                &self.path,
+                dst,
+                &ConflictResolution::Fail,
+                |_, candidate| self.stage.link(candidate),
+            );
+        }
+        #[cfg(windows)]
+        let _ = network_mount;
         if matches!(resolution, ConflictResolution::Overwrite) {
             commit_staged_overwrite(&self, dst)?;
             return Ok(dst.to_path_buf());

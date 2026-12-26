@@ -286,24 +286,37 @@ async fn streamed_overwrite_refuses_existing_symlink() {
 }
 
 #[tokio::test]
-async fn nfs_non_overwrite_fails_closed_without_mutation() {
+async fn nfs_publishes_only_complete_staged_files_without_replacement() {
     let temp = TempDir::new().expect("tempdir");
     let backend_id = BackendId("nfs-conflict-test".into());
     let adapter = LocalFsAdapter::nfs_mount(temp.path().into(), backend_id.clone());
     let src = file_ref(&backend_id, "src");
     let dst = file_ref(&backend_id, "dst");
     std::fs::write(temp.path().join("src"), b"source").expect("source");
+    let path = temp.path().join("dst");
+    let stage = WriteDestination::new(&path, &ConflictResolution::Fail).unwrap();
+    std::fs::write(stage.path(), b"late").unwrap();
+    adapter
+        .write_object(&dst, b"first".to_vec(), ConflictResolution::Fail)
+        .await
+        .unwrap();
+    assert!(matches!(
+        stage.install_stream(&path, &ConflictResolution::Fail, true),
+        Err(BackendError::Conflict { .. })
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), b"first");
+    std::fs::remove_file(&path).unwrap();
+    assert!(matches!(
+        adapter
+            .write_object(&dst, b"new".to_vec(), ConflictResolution::Rename)
+            .await,
+        Err(BackendError::Unsupported { .. })
+    ));
     for mode in [
         ConflictResolution::Fail,
         ConflictResolution::Skip,
         ConflictResolution::Rename,
     ] {
-        assert!(matches!(
-            adapter
-                .write_object(&dst, b"new".to_vec(), mode.clone())
-                .await,
-            Err(BackendError::Unsupported { .. })
-        ));
         assert!(matches!(
             adapter
                 .copy(

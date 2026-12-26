@@ -192,7 +192,15 @@ impl BackendAdapter for LocalFsAdapter {
     ) -> Result<WriteOutcome, BackendError> {
         reject_pinned_path_operation(dst)?;
         let dst_path = self.resolve(dst)?;
-        self.check_conflict_support(&on_conflict)?;
+        // Only an exact, fully staged file can use exclusive LINK on NFS.
+        if !cfg!(unix)
+            || !matches!(
+                on_conflict,
+                ConflictResolution::Fail | ConflictResolution::Skip
+            )
+        {
+            self.check_conflict_support(&on_conflict)?;
+        }
         Self::early_conflict(&dst_path, &dst.display_path, &on_conflict)?;
         debug!(
             backend_id = %self.backend_id,
@@ -237,6 +245,7 @@ impl BackendAdapter for LocalFsAdapter {
             None
         };
         let overwrite = matches!(on_conflict, ConflictResolution::Overwrite);
+        let network_mount = self.network_mount;
         let (installed_path, staged_id) = tokio::task::spawn_blocking(move || {
             let mut target = target;
             if let Some(length) = uploaded {
@@ -244,7 +253,7 @@ impl BackendAdapter for LocalFsAdapter {
             }
             let staged_id = target.install_id(&on_conflict);
             target
-                .install(&dst_path, &on_conflict)
+                .install_stream(&dst_path, &on_conflict, network_mount)
                 .map(|path| (path, staged_id))
         })
         .await

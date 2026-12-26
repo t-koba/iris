@@ -232,7 +232,7 @@ impl LocalFsAdapter {
         }
     }
 
-    /// NFS mutations with Fail/Skip/Rename fail closed; server-side exclusion is unverified.
+    /// On Unix, new streamed files require an exclusive hard link. No rename-based exclusion.
     pub fn nfs_mount(root: PathBuf, backend_id: BackendId) -> Self {
         Self {
             root,

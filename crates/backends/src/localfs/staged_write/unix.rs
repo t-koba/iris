@@ -163,13 +163,17 @@ impl Stage {
         Ok(())
     }
 
+    pub fn link(&self, dst: &Path) -> io::Result<()> {
+        Ok(fs::linkat(&self.dir, "data", CWD, dst, AtFlags::empty())?)
+    }
+
     pub fn publish(&self, dst: &Path) -> io::Result<()> {
         match fs::renameat_with(&self.dir, "data", CWD, dst, fs::RenameFlags::NOREPLACE) {
             Ok(()) => Ok(()),
             // Some mounts support LINK but not renameat2(NOREPLACE).
             Err(
                 rustix::io::Errno::NOTSUP | rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS,
-            ) => Ok(fs::linkat(&self.dir, "data", CWD, dst, AtFlags::empty())?),
+            ) => self.link(dst),
             Err(e) => Err(e.into()),
         }
     }
