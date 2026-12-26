@@ -363,6 +363,27 @@ fn queued_success_does_not_advance_the_resumed_job() {
     assert_completion_ignored_after_resume(item_done());
 }
 
+#[tokio::test]
+async fn absent_conflict_check_cannot_authorize_a_later_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("source");
+    let dst = dir.path().join("destination");
+    std::fs::write(&src, b"new").unwrap();
+    let mut state = AppState::default();
+    let (job, checked) = check_one_item_copy(&mut state, &src, &dst, None).await;
+    assert!(matches!(
+        checked,
+        Message::ConflictCheckCompleted(_, _, Ok(None))
+    ));
+    std::fs::write(&dst, b"winner").unwrap();
+    let results = collect_task_messages(update(&mut state, checked)).await;
+    assert_eq!(std::fs::read(&dst).unwrap(), b"winner");
+    assert!(results
+        .iter()
+        .any(|m| matches!(m, Message::PendingItemCompleted(_, _, _, Err(_)))));
+    drop(update(&mut state, Message::AbortJob(job)));
+}
+
 #[test]
 fn first_transfer_failure_keeps_its_launch_locale() {
     use crate::i18n::{initialize, tr};

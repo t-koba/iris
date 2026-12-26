@@ -192,7 +192,7 @@ pub fn process_pending_operation(state: &mut AppState) -> Task<Message> {
     }
 
     // No conflict policy yet: check conflicts one file at a time.
-    if pending.remember_resolution.is_none() {
+    let Some(resolution) = pending.remember_resolution.clone() else {
         let Some(index) = pending.next_index() else {
             return Task::none();
         };
@@ -223,12 +223,7 @@ pub fn process_pending_operation(state: &mut AppState) -> Task<Message> {
             },
             move |result| Message::ConflictCheckCompleted(job_id.clone(), index, result),
         );
-    }
-
-    let resolution = pending
-        .remember_resolution
-        .clone()
-        .unwrap_or(ConflictResolution::Overwrite);
+    };
     let base_bytes = state
         .jobs
         .iter()

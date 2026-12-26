@@ -106,10 +106,33 @@ async fn start_one_item_copy(
     expect_conflict: bool,
     undo_action: Option<PendingUndoAction>,
 ) -> (JobId, Message) {
+    let (job_id, checked) = check_one_item_copy(state, source, destination, undo_action).await;
+    let transfer = update(state, checked);
+    assert_eq!(state.active_dialog.is_some(), expect_conflict);
+    let task = if expect_conflict {
+        // Overwrite merges the children into the directory that was already there.
+        file_ops::apply_conflict_resolution(state, ConflictResolution::Overwrite)
+    } else {
+        transfer
+    };
+    let completion = collect_task_messages(task)
+        .await
+        .into_iter()
+        .find(|message| matches!(message, Message::PendingItemCompleted(..)))
+        .expect("item completion");
+    (job_id, completion)
+}
+
+async fn check_one_item_copy(
+    state: &mut AppState,
+    source: &std::path::Path,
+    destination: &std::path::Path,
+    undo_action: Option<PendingUndoAction>,
+) -> (JobId, Message) {
     let start = start_pending_file_operation_with_undo_action(
         state,
         vec![PendingFileItem::new(
-            local_entry(source.to_str().unwrap(), true).object_ref,
+            local_entry(source.to_str().unwrap(), source.is_dir()).object_ref,
             destination.to_str().unwrap().to_owned(),
         )],
         false,
@@ -136,20 +159,7 @@ async fn start_one_item_copy(
         .into_iter()
         .find(|message| matches!(message, Message::ConflictCheckCompleted(..)))
         .expect("conflict check");
-    let transfer = update(state, checked);
-    assert_eq!(state.active_dialog.is_some(), expect_conflict);
-    let task = if expect_conflict {
-        // Overwrite merges the children into the directory that was already there.
-        file_ops::apply_conflict_resolution(state, ConflictResolution::Overwrite)
-    } else {
-        transfer
-    };
-    let completion = collect_task_messages(task)
-        .await
-        .into_iter()
-        .find(|message| matches!(message, Message::PendingItemCompleted(..)))
-        .expect("item completion");
-    (job_id, completion)
+    (job_id, checked)
 }
 
 fn next_job(state: &mut AppState, base: u64) -> JobId {

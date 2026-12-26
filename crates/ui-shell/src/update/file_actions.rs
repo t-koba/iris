@@ -706,7 +706,8 @@ fn handle_conflict_check_completed(state: &mut AppState, message: Message) -> Ta
             });
         }
         Ok(None) => {
-            return file_ops::apply_conflict_resolution(state, ConflictResolution::Overwrite);
+            // Absence never grants consent to replace a later arrival.
+            return file_ops::apply_conflict_resolution(state, ConflictResolution::Fail);
         }
         Err(error) => {
             fail_pending_job(state, &job_id, failure_title, &error);

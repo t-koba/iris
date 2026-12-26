@@ -11,7 +11,12 @@ impl AppRuntime {
         resolution: &ConflictResolution,
         guidance: &BackendErrorGuidance,
     ) -> Result<Option<ObjectRef>, String> {
+        let create_only = matches!(resolution, ConflictResolution::Fail);
         if !self.is_virtual_display_path(&path.to_string_lossy()) {
+            if create_only {
+                // mkdir itself rejects any entry that won the race, including a folder.
+                return create_local_directory_if_missing(resolved, path).await;
+            }
             // Check the entry itself at each level, including mounted shares. A
             // cached stat of the target cannot authorize writing children here.
             match tokio::fs::symlink_metadata(path).await {
@@ -24,8 +29,10 @@ impl AppRuntime {
             }
             return create_local_directory_if_missing(resolved, path).await;
         }
-        let create_only = matches!(resolution, ConflictResolution::Fail) && resolved.is_webdav();
-        if !create_only && self.path_exists(path, guidance).await? {
+        if !(create_only && resolved.is_webdav()) && self.path_exists(path, guidance).await? {
+            if create_only {
+                return Err(guidance.conflict.clone());
+            }
             return Ok(None);
         }
 

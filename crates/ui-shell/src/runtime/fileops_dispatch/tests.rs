@@ -264,6 +264,16 @@ async fn local_created_directory_listing_resolves_root_relative_display_path() {
         .unwrap()
         .expect("directory created");
     assert!(Path::new(&object.display_path).is_relative());
+    // A competing directory must not turn create-only into a merge.
+    assert!(runtime
+        .create_transfer_directory(
+            &resolved,
+            &path,
+            &ConflictResolution::Fail,
+            &runtime.backend_error_guidance()
+        )
+        .await
+        .is_err());
     fs::write(path.join("child.txt"), b"child").unwrap();
 
     let children = runtime
