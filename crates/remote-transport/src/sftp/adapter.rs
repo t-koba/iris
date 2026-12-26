@@ -104,49 +104,67 @@ impl Connected {
             .map_err(|_| internal(io::Error::other("SFTP listing probes shut down")))?;
         let path = &object.key.stable_id.0;
         // LSTAT preserves link identity whenever the server reports type bits.
-        let attrs = match self.client.lstat(path).await {
-            Ok(attrs) => attrs,
+        match self.client.lstat(path).await {
+            Ok(attrs) if !attrs.file_type().is_other() => return Ok((attrs.file_type(), true)),
+            Ok(_) => (),
+            // Servers without LSTAT can still establish navigability.
+            Err(SftpError::Status(status))
+                if status.status_code == SftpStatusCode::OpUnsupported =>
+            {
+                ()
+            }
             Err(error) => {
-                check_untyped_status(error, object)?;
+                check_probe_failure(error, object)?;
                 return Ok((FileType::Other, false));
             }
-        };
-        let kind = attrs.file_type();
-        if !kind.is_other() {
-            return Ok((kind, true));
         }
-        // READDIR/LSTAT gave no type. OPENDIR success proves navigability but
-        // cannot rule out a symlink; a status failure proves neither type nor access.
-        let cursor = match self.client.open_dir(path).await {
-            Ok(cursor) => cursor,
-            Err(error) => {
-                check_untyped_status(error, object)?;
-                return Ok((FileType::Other, false));
-            }
+        let kind = if probe_directory(&self.client, path, object).await? {
+            FileType::Dir
+        } else {
+            FileType::Other
         };
-        cursor
-            .close()
-            .await
-            .map_err(|error| protocol_error(error, object, "determine listed entry type"))?;
-        Ok((FileType::Dir, false))
+        Ok((kind, false))
     }
 }
 
-/// Status failures cannot establish a type. Every other failure, including
-/// connection loss and protocol errors, propagates as [`BackendError`].
-fn check_untyped_status(error: SftpError, object: &ObjectRef) -> Result<(), BackendError> {
+// OPENDIR proves navigability, not type: the entry could be a symlink.
+async fn probe_directory(
+    client: &SftpClient,
+    path: &str,
+    object: &ObjectRef,
+) -> Result<bool, BackendError> {
+    match client.open_dir(path).await {
+        Ok(cursor) => {
+            cursor
+                .close()
+                .await
+                .map_err(|error| protocol_error(error, object, "close directory probe"))?;
+            Ok(true)
+        }
+        Err(error) => {
+            check_probe_failure(error, object)?;
+            Ok(false)
+        }
+    }
+}
+
+// Optional probes may be refused locally (negotiated handle/packet limits)
+// or by the server. Connection loss and malformed replies still fail the page.
+fn check_probe_failure(error: SftpError, object: &ObjectRef) -> Result<(), BackendError> {
     match &error {
+        SftpError::Limited(_) => Ok(()),
         SftpError::Status(status)
             if matches!(
                 status.status_code,
                 SftpStatusCode::NoSuchFile
                     | SftpStatusCode::PermissionDenied
                     | SftpStatusCode::Failure
+                    | SftpStatusCode::OpUnsupported
             ) =>
         {
             Ok(())
         }
-        _ => Err(protocol_error(error, object, "determine listed entry type")),
+        _ => Err(protocol_error(error, object, "determine entry type")),
     }
 }
 
@@ -209,7 +227,7 @@ impl SftpAdapter {
                 if relative_to_root("/", &root).is_none() {
                     return Err(invalid_input("SFTP server returned a non-canonical root"));
                 }
-                probe_directory(&client, &root)
+                require_directory(&client, &root)
                     .await
                     .map_err(|error| protocol_error(error, &configured, "verify root directory"))?;
                 Ok(Connected {
@@ -584,7 +602,7 @@ impl BackendAdapter for SftpAdapter {
     }
 }
 
-async fn probe_directory(client: &SftpClient, path: &str) -> Result<(), SftpError> {
+async fn require_directory(client: &SftpClient, path: &str) -> Result<(), SftpError> {
     client.open_dir(path).await?.close().await
 }
 
@@ -607,20 +625,7 @@ async fn metadata(
     let attrs = stat_attributes(client, path, object).await?;
     let kind = attrs.file_type();
     let (is_dir, is_type_known) = if kind.is_other() {
-        // OPENDIR success proves a directory; a per-object status failure does
-        // not prove either a regular file or that it cannot be read.
-        match client.open_dir(path).await {
-            Ok(cursor) => {
-                cursor.close().await.map_err(|error| {
-                    protocol_error(error, object, "determine type by opening directory")
-                })?;
-                (true, false)
-            }
-            Err(error) => {
-                check_untyped_status(error, object)?;
-                (false, false)
-            }
-        }
+        (probe_directory(client, path, object).await?, false)
     } else {
         (kind.is_dir(), true)
     };

@@ -36,7 +36,7 @@ This is Iris's first public release. **Keep backups of irreplaceable data** and 
 
 ### SFTP and mounted shares
 
-Direct SFTP browsing is read-only. When a server omits file types, Iris checks several entries in parallel, starting another as each finishes. After a disconnect or a timeout opening a file or folder, select the location again. Connection setup times out after 30 seconds.
+Direct SFTP browsing is read-only. When a server omits file types, Iris checks entries in parallel. Unsupported checks or server limits leave the type unknown rather than hiding the folder listing. After a disconnect or a timeout opening a file or folder, select the location again. Connection setup times out after 30 seconds.
 
 For mounted SMB/NFS shares, **enable SSH transfers only if both paths refer to the same files and changes are visible in both directions**. Eligible copies and moves use SFTP in either direction. Iris checks the temporary upload file through both paths before sending your data.
 
@@ -86,7 +86,7 @@ Iris はローカルディスク、ネットワーク共有（SMB/NFS）、読�
 
 #### SFTP とマウントした共有
 
-SFTP への直接接続は読み取り専用です。サーバーがファイルの種類を返さない場合、複数の項目を並行して調べ、確認が済むたびに次の項目に進みます。切断された場合やファイル・フォルダーを開く際にタイムアウトした場合は、接続先を選び直してください。接続の待ち時間は 30 秒です。
+SFTP への直接接続は読み取り専用です。サーバーがファイルの種類を返さない場合、複数の項目を並行して調べます。確認操作が未対応の場合やサーバーの上限に達した場合も、種類を未確定のまま一覧を表示します。切断された場合やファイル・フォルダーを開く際にタイムアウトした場合は、接続先を選び直してください。接続の待ち時間は 30 秒です。
 
 マウントした SMB/NFS 共有では、**両方のパスが同じファイルを指し、変更が双方向に反映される場合に限り** SSH 転送を有効にしてください。条件を満たすコピーや移動は双方向に SFTP を使います。アップロード前に両方のパスから一時ファイルを確認します。
 

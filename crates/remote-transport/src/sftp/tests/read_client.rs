@@ -183,7 +183,8 @@ impl russh_sftp::server::Handler for ReadServer {
             | "/root/shrunk"
             | "/root/grew"
             | "/root/replaced" => attributes(&path),
-            "/root/sparse/probed-link-dir" | "/root/sparse/ambiguous" => FileAttributes::empty(),
+            "/root/sparse/probed-link-dir" => return Err(StatusCode::OpUnsupported.into()),
+            "/root/sparse/ambiguous" => FileAttributes::empty(),
             "/root/sparse/denied" => return Err(StatusCode::PermissionDenied.into()),
             "/root/offline/offline" => return Err(StatusCode::ConnectionLost.into()),
             "/root/offline-dir/probed-offline" => FileAttributes::empty(),
