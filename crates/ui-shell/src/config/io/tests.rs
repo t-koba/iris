@@ -98,11 +98,15 @@ async fn sftp_credential_round_trip_preserves_mount_mappings() {
     mapping.host = "mount.example.test".into();
     mapping.remote_base_path = "/files".into();
     mapping.local_mount_path = dir.path().to_string_lossy().into_owned();
-    mapping.auth = SshAuthKind::Password;
+    mapping.auth = SshAuthKind::DefaultKey;
     mapping.ssh_password = "synthetic-old".into();
-    change_mapping_at(dir.path(), MappingChange::Save(mapping.clone()), &store)
-        .await
-        .unwrap();
+    change_mapping_at(
+        dir.path(),
+        MappingChange::save(mapping.clone(), &[]),
+        &store,
+    )
+    .await
+    .unwrap();
     let secret = "synthetic-password";
     let saved = save_sftp_location_at(dir.path(), password_location(), Some(secret.into()), &store)
         .await
@@ -128,14 +132,25 @@ async fn sftp_credential_round_trip_preserves_mount_mappings() {
     replacement.host = "new.example.test".into();
     replacement.ssh_password = "synthetic-new".into();
     store.0.lock().unwrap().fail_after_write = true;
-    assert!(
-        change_mapping_at(dir.path(), MappingChange::Save(replacement.clone()), &store)
-            .await
-            .is_err()
-    );
+    assert!(change_mapping_at(
+        dir.path(),
+        MappingChange::save(replacement.clone(), &loaded.remote_transport_mappings),
+        &store
+    )
+    .await
+    .is_err());
     store.0.lock().unwrap().unavailable = true;
     let unavailable = load_config_at(Some(dir.path()), &store).await;
     assert_eq!(unavailable.remote_transport_secret_warnings.len(), 1);
+    let mut edit = unavailable.remote_transport_mappings[0].clone();
+    edit.notes = "edited offline".into();
+    change_mapping_at(
+        dir.path(),
+        MappingChange::save(edit, &unavailable.remote_transport_mappings),
+        &store,
+    )
+    .await
+    .unwrap();
     save_config_at(dir.path(), unavailable, &store)
         .await
         .unwrap();
@@ -145,15 +160,30 @@ async fn sftp_credential_round_trip_preserves_mount_mappings() {
         state.fail_after_write = false;
     }
     let recovered = load_config_at(Some(dir.path()), &store).await;
+    assert_eq!(
+        recovered.remote_transport_mappings[0].notes,
+        "edited offline"
+    );
     assert_eq!(recovered.remote_transport_mappings[0].host, mapping.host);
     assert_eq!(
         recovered.remote_transport_mappings[0].ssh_password,
         mapping.ssh_password
     );
-    let (updated, _) = change_mapping_at(dir.path(), MappingChange::Save(replacement), &store)
-        .await
-        .unwrap();
+    let (updated, _) = change_mapping_at(
+        dir.path(),
+        MappingChange::save(replacement, &recovered.remote_transport_mappings),
+        &store,
+    )
+    .await
+    .unwrap();
     assert_eq!(updated[0].ssh_password, "synthetic-new");
+    let mut cleared = updated[0].clone();
+    cleared.ssh_password.clear();
+    let (without_passphrase, _) =
+        change_mapping_at(dir.path(), MappingChange::save(cleared, &updated), &store)
+            .await
+            .unwrap();
+    assert!(without_passphrase[0].ssh_password.is_empty());
     change_mapping_at(dir.path(), MappingChange::Remove(mapping.id), &store)
         .await
         .unwrap();

@@ -169,7 +169,8 @@ pub fn cancel_edit(state: &mut AppState) {
 fn save_edit(state: &mut AppState) -> Task<Message> {
     if let Some(buffer) = &state.remote_transport_edit_buffer {
         if buffer.validate().is_ok() {
-            let change_request = MappingChange::Save(buffer.clone());
+            let change_request =
+                MappingChange::save(buffer.clone(), &state.remote_transport_mappings);
             return change(state, change_request);
         }
     }

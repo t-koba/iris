@@ -645,10 +645,29 @@ async fn retry_pending_sftp_deletions(
 }
 
 pub(crate) enum MappingChange {
-    Save(RemoteTransportMapping),
+    Save {
+        mapping: RemoteTransportMapping,
+        unchanged_secret: bool,
+    },
     Remove(String),
     Toggle(RemoteTransportMapping),
     Detect(Vec<RemoteTransportMapping>),
+}
+
+impl MappingChange {
+    pub(crate) fn save(
+        mapping: RemoteTransportMapping,
+        current: &[RemoteTransportMapping],
+    ) -> Self {
+        // An empty field after a keyring failure is not a request to erase a key.
+        let unchanged_secret = current
+            .iter()
+            .any(|old| old.id == mapping.id && old.ssh_password == mapping.ssh_password);
+        Self::Save {
+            mapping,
+            unchanged_secret,
+        }
+    }
 }
 
 pub type LoadedMappings = (
@@ -675,15 +694,28 @@ async fn change_mapping_at(
     let mappings = &mut updated.remote_transport_mappings;
     let mut credential = None;
     match change {
-        MappingChange::Save(mapping) => {
+        MappingChange::Save {
+            mapping,
+            unchanged_secret,
+        } => {
             mapping.validate().map_err(|error| error.to_string())?;
             let mut file = RemoteTransportMappingFile::from(&mapping);
-            if !mapping.ssh_password.is_empty() {
+            let existing = mappings.iter_mut().find(|m| m.id == file.id);
+            if let Some(old) = existing.as_ref().filter(|old| {
+                unchanged_secret
+                    && old.host == file.host
+                    && old.ssh_port == file.ssh_port
+                    && old.ssh_username == file.ssh_username
+                    && old.auth == file.auth
+                    && old.ssh_identity_file == file.ssh_identity_file
+            }) {
+                file.ssh_secret_ref = old.ssh_secret_ref.clone();
+            } else if !mapping.ssh_password.is_empty() {
                 let reference = fresh_reference()?;
                 credential = Some((format!("ssh:{reference}"), mapping.ssh_password));
                 file.ssh_secret_ref = Some(reference);
             }
-            if let Some(old) = mappings.iter_mut().find(|m| m.id == file.id) {
+            if let Some(old) = existing {
                 *old = file;
             } else {
                 mappings.push(file);
