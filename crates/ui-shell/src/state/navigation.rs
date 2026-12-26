@@ -192,6 +192,7 @@ pub struct PaneState {
     pub showing_recursive_results: bool,
     pub filter_cancellation_token: Option<CancellationToken>,
     pub(crate) metadata_listing: Arc<()>,
+    pub(crate) metadata_scan_start: usize,
     pub metadata_hydration_inflight: HashSet<ObjectKey>,
     pub last_click: Option<(EntryIndex, Instant)>,
     pub view_mode: ViewMode,
@@ -304,6 +305,7 @@ impl Default for PaneState {
             showing_recursive_results: false,
             filter_cancellation_token: None,
             metadata_listing: Arc::new(()),
+            metadata_scan_start: 0,
             metadata_hydration_inflight: HashSet::new(),
             last_click: None,
             view_mode: ViewMode::List,
@@ -461,6 +463,7 @@ impl PaneState {
     }
 
     pub fn sort_entries(&mut self) {
+        self.metadata_scan_start = 0;
         self.rebuild_visible_indices();
     }
 
@@ -477,6 +480,7 @@ impl PaneState {
     // must reject them even if it contains exactly the same object keys.
     pub(crate) fn reset_metadata_requests(&mut self) {
         self.metadata_listing = Arc::new(());
+        self.metadata_scan_start = 0;
         self.metadata_hydration_inflight.clear();
     }
 
@@ -597,6 +601,15 @@ impl PaneState {
         if let Some(token) = self.filter_cancellation_token.take() {
             token.cancel();
         }
+    }
+
+    /// A stat can resolve missing attributes but cannot change the name.
+    pub(crate) fn metadata_candidate(&self, entry: &ListEntry) -> bool {
+        self.showing_recursive_results
+            || (matches_name(entry, &self.filter_model)
+                && (!entry.is_type_known
+                    || self.filter_model.kinds.is_empty()
+                    || self.filter_model.kinds.contains(&list_entry_kind(entry))))
     }
 
     pub fn entry_matches_filter(&self, index: usize) -> bool {
@@ -732,6 +745,7 @@ impl PaneState {
     pub fn set_filter_query(&mut self, query: String) {
         let parsed = parse_filter_tokens(&query);
         self.filter_query = query;
+        self.metadata_scan_start = 0;
         self.filter_model = parsed.model;
         self.filter_warnings = parsed.warnings;
         self.rebuild_visible_indices();

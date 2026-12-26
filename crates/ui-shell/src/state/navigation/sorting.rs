@@ -234,10 +234,13 @@ pub(super) fn file_group_key(entry: &ListEntry) -> u8 {
     u8::from(!entry.is_dir)
 }
 
+pub(super) fn matches_name(entry: &ListEntry, model: &FilterModel) -> bool {
+    model.text.trim().is_empty()
+        || iris_search::filter::fuzzy_name_score(&entry.name, &model.text).is_some()
+}
+
 pub(super) fn entry_matches_model(entry: &ListEntry, model: &FilterModel) -> bool {
-    if !model.text.trim().is_empty()
-        && iris_search::filter::fuzzy_name_score(&entry.name, &model.text).is_none()
-    {
+    if !matches_name(entry, model) {
         return false;
     }
     if !model.kinds.is_empty() && !model.kinds.contains(&list_entry_kind(entry)) {

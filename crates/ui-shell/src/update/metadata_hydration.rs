@@ -15,24 +15,7 @@ pub(crate) fn schedule_visible_metadata_hydration(
     state: &mut AppState,
     pane_idx: usize,
 ) -> Task<Message> {
-    let target_refs = visible_pending_metadata_targets(state, pane_idx);
-    if target_refs.is_empty() {
-        return Task::none();
-    }
-
-    let mut targets = Vec::with_capacity(target_refs.len());
-    {
-        let pane = state.pane_mut(pane_idx);
-        for object_ref in target_refs {
-            if pane
-                .metadata_hydration_inflight
-                .insert(object_ref.key.clone())
-            {
-                targets.push(object_ref);
-            }
-        }
-    }
-
+    let targets = reserve_metadata_targets(state, pane_idx);
     if targets.is_empty() {
         return Task::none();
     }
@@ -121,43 +104,49 @@ fn metadata_affects_visible_projection(pane: &crate::state::PaneState) -> bool {
     pane.filter_model.size.is_some() || pane.filter_model.date.is_some()
 }
 
-fn visible_pending_metadata_targets(state: &AppState, pane_idx: usize) -> Vec<ObjectRef> {
+fn reserve_metadata_targets(state: &mut AppState, pane_idx: usize) -> Vec<ObjectRef> {
     let pane = state.pane(pane_idx);
-    if metadata_affects_sort_order(pane.sort_key) {
-        return pane
-            .entries
-            .iter()
-            .filter(|entry| {
-                entry.metadata_pending()
-                    && !pane
-                        .metadata_hydration_inflight
-                        .contains(&entry.object_ref.key)
-            })
-            .take(METADATA_HYDRATION_BATCH_LIMIT)
-            .map(|entry| entry.object_ref.clone())
-            .collect();
+    let need_values =
+        metadata_affects_sort_order(pane.sort_key) || metadata_affects_visible_projection(pane);
+    let visible_len = pane.visible_indices().len();
+    let (first, last) = visible_index_range(state, pane_idx, visible_len);
+    let start = first.saturating_sub(METADATA_HYDRATION_OVERSCAN);
+    let end = (last + METADATA_HYDRATION_OVERSCAN).min(visible_len);
+    let pane = state.pane_mut(pane_idx);
+    let mut targets = Vec::new();
+    // Keep visible rows responsive even while sorting or filtering a large folder.
+    let scan = need_values || !pane.filter_model.kinds.is_empty();
+    let background_end = if scan { pane.entries.len() } else { 0 };
+    for (pos, background) in (start..end)
+        .map(|i| (i, false))
+        .chain((pane.metadata_scan_start..background_end).map(|i| (i, true)))
+    {
+        if pane.metadata_hydration_inflight.len() >= METADATA_HYDRATION_BATCH_LIMIT {
+            break;
+        }
+        // Rows missing filter values may not be visible until their stat arrives.
+        // Storage is append-only for this listing; sorting changes only indices.
+        let index = if background {
+            pane.metadata_scan_start = pos + 1;
+            pos
+        } else {
+            pane.visible_indices()[pos] as usize
+        };
+        let entry = &pane.entries[index];
+        if !entry.metadata_pending()
+            || (background
+                && ((!need_values && entry.is_type_known) || !pane.metadata_candidate(entry)))
+        {
+            continue;
+        }
+        if pane
+            .metadata_hydration_inflight
+            .insert(entry.object_ref.key.clone())
+        {
+            targets.push(entry.object_ref.clone());
+        }
     }
-    let visible_indices = pane.visible_indices();
-    if visible_indices.is_empty() {
-        return Vec::new();
-    }
-
-    let (visible_start, visible_end) = visible_index_range(state, pane_idx, visible_indices.len());
-    let start = visible_start.saturating_sub(METADATA_HYDRATION_OVERSCAN);
-    let end = (visible_end + METADATA_HYDRATION_OVERSCAN).min(visible_indices.len());
-
-    visible_indices[start..end]
-        .iter()
-        .filter_map(|index| pane.entry(*index))
-        .filter(|entry| {
-            entry.metadata_pending()
-                && !pane
-                    .metadata_hydration_inflight
-                    .contains(&entry.object_ref.key)
-        })
-        .take(METADATA_HYDRATION_BATCH_LIMIT)
-        .map(|entry| entry.object_ref.clone())
-        .collect()
+    targets
 }
 
 async fn hydrate_metadata(
@@ -320,7 +309,7 @@ mod tests {
             .metadata_hydration_inflight
             .insert(inflight_key);
 
-        let targets = visible_pending_metadata_targets(&state, 0);
+        let targets = reserve_metadata_targets(&mut state, 0);
 
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].display_path, "/tmp/a.txt");
@@ -412,7 +401,8 @@ mod tests {
         state.pane_mut(0).set_filter_query("size:>10".to_string());
         assert!(state.pane(0).visible_indices().is_empty());
 
-        let object_ref = state.pane(0).entries[0].object_ref.clone();
+        let mut targets = reserve_metadata_targets(&mut state, 0);
+        let object_ref = targets.pop().expect("size filter must stat hidden rows");
         let _ = apply_metadata_hydration(
             &mut state,
             0,
