@@ -8,7 +8,6 @@ fn mk(local: &str, remote: &str, host: &str) -> RemoteTransportMapping {
         ssh_port: 22,
         ssh_username: "user".into(),
         remote_base_path: remote.into(),
-        transport: RemoteTransportKind::Auto,
         auth: SshAuthKind::Agent,
         ssh_identity_file: String::new(),
         ssh_password: String::new(),
@@ -77,15 +76,6 @@ fn lookup_ignores_disabled_entries() {
 }
 
 #[test]
-fn lookup_ignores_disabled_transport() {
-    let mut mappings = vec![mk("/Volumes/share", "/data/share", "host-b")];
-    mappings[0].transport = RemoteTransportKind::Disabled;
-    assert!(
-        MappingTable::lookup_for_local_path(&mappings, Path::new("/Volumes/share/a")).is_none()
-    );
-}
-
-#[test]
 fn merge_preserves_user_edits() {
     let mut existing = vec![mk("/Volumes/share", "/custom/data", "user-host")];
     let auto = vec![mk("/Volumes/share", "/auto/path", "auto-host")];
@@ -115,53 +105,10 @@ fn validate_rejects_bad_inputs() {
     m.local_mount_path = "/Volumes/share".into();
     assert!(m.validate().is_err());
     m.host = "host".into();
-    m.transport = RemoteTransportKind::Sftp;
     assert!(m.validate().is_err());
     m.remote_base_path = "data/rel".into();
     assert!(m.validate().is_err());
     m.remote_base_path = "/data/share".into();
-    assert!(m.validate().is_ok());
-}
-
-#[test]
-fn ssh_target_formatting() {
-    let m = mk("/Volumes/share", "/data", "host");
-    assert_eq!(m.ssh_target(), "user@host");
-
-    let mut m2 = m;
-    m2.ssh_username = String::new();
-    assert_eq!(m2.ssh_target(), "host");
-}
-
-#[test]
-fn rsync_ssh_spec_with_nonstandard_port() {
-    let mut m = mk("/Volumes/photo", "/volume1/photo", "nas.local");
-    m.ssh_port = 2222;
-    m.ssh_username = "admin".into();
-
-    let spec = m
-        .rsync_ssh_spec_for(Path::new("/Volumes/photo/2024/raw"))
-        .unwrap();
-    assert_eq!(spec, "admin@nas.local:/volume1/photo/2024/raw");
-
-    let shell = m.rsync_ssh_remote_shell().unwrap();
-    assert_eq!(shell, "ssh -p 2222");
-}
-
-#[test]
-fn rsync_ssh_port_22_omits_remote_shell() {
-    let m = mk("/Volumes/share", "/data", "host");
-    assert!(m.rsync_ssh_remote_shell().is_none());
-}
-
-#[test]
-fn auto_mode_requires_ssh_config() {
-    let mut m = RemoteTransportMapping::new_user_defined();
-    m.local_mount_path = "/Volumes/share".into();
-    m.host = "nas.local".into();
-    m.transport = RemoteTransportKind::Auto;
-    assert!(m.validate().is_err());
-    m.remote_base_path = "/volume1/share".into();
     assert!(m.validate().is_ok());
 }
 
@@ -183,15 +130,6 @@ fn password_mode_requires_password() {
     assert!(m.validate().is_err());
     m.ssh_password = "secret".into();
     assert!(m.validate().is_ok());
-}
-
-#[test]
-fn configured_rsync_ssh_name_parses() {
-    assert_eq!(
-        RemoteTransportKind::from_config_str("RsyncSsh"),
-        Some(RemoteTransportKind::RsyncSsh)
-    );
-    assert_eq!(RemoteTransportKind::from_config_str("Rsync"), None);
 }
 
 #[test]

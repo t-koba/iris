@@ -1,12 +1,14 @@
 #![no_main]
 
-use iris_remote_transport::{
-    MappingTable, RemoteTransportKind, RemoteTransportMapping, SshAuthKind,
-};
+use iris_remote_transport::{MappingTable, RemoteTransportMapping, SshAuthKind};
 use libfuzzer_sys::fuzz_target;
 use std::path::Path;
 
-fn build_mapping(local_mount_path: &str, host: &str, remote_base_path: &str) -> RemoteTransportMapping {
+fn build_mapping(
+    local_mount_path: &str,
+    host: &str,
+    remote_base_path: &str,
+) -> RemoteTransportMapping {
     RemoteTransportMapping {
         id: RemoteTransportMapping::new_id(),
         local_mount_path: local_mount_path.to_string(),
@@ -14,7 +16,6 @@ fn build_mapping(local_mount_path: &str, host: &str, remote_base_path: &str) -> 
         ssh_port: 22,
         ssh_username: "bench".to_string(),
         remote_base_path: remote_base_path.to_string(),
-        transport: RemoteTransportKind::Auto,
         auth: SshAuthKind::Agent,
         ssh_identity_file: String::new(),
         ssh_password: String::new(),
@@ -37,7 +38,7 @@ fuzz_target!(|data: &[u8]| {
         }
         let mut mapping = build_mapping(local, host, remote);
         if index % 3 == 0 {
-            mapping.transport = RemoteTransportKind::Disabled;
+            mapping.enabled = false;
         }
         mappings.push(mapping);
     }

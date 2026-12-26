@@ -334,7 +334,6 @@ pub enum RemoteTransportMessage {
     SaveEdit,
     SecretDeleted(Result<(), String>),
     EditField(crate::remote_transport::EditField, String),
-    EditTransport(crate::remote_transport::RemoteTransportKind),
     EditAuth(crate::remote_transport::SshAuthKind),
 }
 

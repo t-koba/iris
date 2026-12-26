@@ -460,7 +460,6 @@ pub(in crate::sftp) fn mapping_with_auth(auth: SshAuthKind) -> RemoteTransportMa
         ssh_port: 2222,
         ssh_username: "alice".into(),
         remote_base_path: "/volume1/share".into(),
-        transport: RemoteTransportKind::Sftp,
         auth,
         ssh_identity_file: "/Users/alice/.ssh/id_ed25519".into(),
         ssh_password: "top-secret-passphrase".into(),

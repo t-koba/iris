@@ -28,10 +28,6 @@ pub fn handle(state: &mut AppState, message: RemoteTransportMessage) -> Task<Mes
             edit_field(state, field, value);
             Task::none()
         }
-        RemoteTransportMessage::EditTransport(kind) => {
-            edit_transport(state, kind);
-            Task::none()
-        }
         RemoteTransportMessage::EditAuth(auth) => {
             edit_auth(state, auth);
             Task::none()
@@ -163,12 +159,6 @@ pub fn save_edit(state: &mut AppState) -> Task<Message> {
 pub fn edit_field(state: &mut AppState, field: crate::remote_transport::EditField, value: String) {
     if let Some(buffer) = state.remote_transport_edit_buffer.as_mut() {
         field.apply(buffer, value);
-    }
-}
-
-pub fn edit_transport(state: &mut AppState, kind: crate::remote_transport::RemoteTransportKind) {
-    if let Some(buffer) = state.remote_transport_edit_buffer.as_mut() {
-        buffer.transport = kind;
     }
 }
 

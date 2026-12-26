@@ -3,7 +3,7 @@ use super::io::{
     schema_version_quarantine_reason,
 };
 use super::model::*;
-use crate::remote_transport::{RemoteTransportKind, RemoteTransportMapping, SshAuthKind};
+use crate::remote_transport::{RemoteTransportMapping, SshAuthKind};
 use crate::state::{ListColumnKind, ListColumnSpec};
 use serde_json::{json, Value};
 
@@ -295,7 +295,6 @@ fn serde_connections_do_not_persist_plain_ssh_passwords() {
         ssh_port: 22,
         ssh_username: String::new(),
         remote_base_path: "/volume1/multimedia".into(),
-        transport: RemoteTransportKind::RsyncSsh,
         auth: SshAuthKind::Password,
         ssh_identity_file: String::new(),
         ssh_password: "daemon-secret".into(),
@@ -326,7 +325,6 @@ fn serde_connections_do_not_persist_plain_ssh_passwords() {
         .into_mapping()
         .expect("parse mapping");
     assert_eq!(mapping.host, "qnap.local");
-    assert_eq!(mapping.transport, RemoteTransportKind::RsyncSsh);
     assert_eq!(mapping.auth, SshAuthKind::Password);
     assert!(mapping.ssh_password.is_empty());
 }
@@ -488,7 +486,6 @@ fn ssh_secret_load_success_restores_password() {
         ssh_port: 22,
         ssh_username: "iris".into(),
         remote_base_path: "/share".into(),
-        transport: RemoteTransportKind::Sftp,
         auth: SshAuthKind::Password,
         ssh_identity_file: String::new(),
         ssh_password: String::new(),
@@ -513,7 +510,6 @@ fn ssh_secret_load_failure_disables_mapping_and_warns() {
         ssh_port: 22,
         ssh_username: "iris".into(),
         remote_base_path: "/share".into(),
-        transport: RemoteTransportKind::Sftp,
         auth: SshAuthKind::Password,
         ssh_identity_file: String::new(),
         ssh_password: String::new(),
@@ -572,7 +568,6 @@ fn remote_transport_config_rejects_unknown_transport_and_auth() {
         ssh_port: 22,
         ssh_username: "iris".into(),
         remote_base_path: "/share".into(),
-        transport: RemoteTransportKind::Sftp,
         auth: SshAuthKind::Agent,
         ssh_identity_file: String::new(),
         ssh_password: String::new(),
@@ -591,7 +586,7 @@ fn remote_transport_config_rejects_unknown_transport_and_auth() {
         serde_json::Value::String("Scp".to_string());
     let error =
         serde_json::from_value::<ConnectionsFile>(invalid_transport).expect_err("transport");
-    assert!(error.to_string().contains("unknown remote transport"));
+    assert!(error.to_string().contains("unknown field"));
 
     let mut invalid_auth = serde_json::to_value(&file).expect("connections json");
     invalid_auth["remote_transport_mappings"][0]["auth"] =

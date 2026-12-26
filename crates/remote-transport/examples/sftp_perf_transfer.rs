@@ -1,6 +1,6 @@
 use iris_remote_transport::{
-    execute_sftp_plan, RemoteTransportKind, RemoteTransportMapping, SftpTransferDirection,
-    SftpTransferEntry, SftpTransferPlan, SshAuthKind, DEFAULT_SFTP_PIPELINE_DEPTH,
+    execute_sftp_plan, RemoteTransportMapping, SftpTransferDirection, SftpTransferEntry,
+    SftpTransferPlan, SshAuthKind, DEFAULT_SFTP_PIPELINE_DEPTH,
 };
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -42,7 +42,6 @@ async fn run(args: Args) -> Result<(), String> {
         ssh_port: args.port,
         ssh_username: args.user.clone(),
         remote_base_path: "/".to_string(),
-        transport: RemoteTransportKind::Sftp,
         auth: SshAuthKind::Password,
         ssh_identity_file: String::new(),
         ssh_password: args.password.clone(),

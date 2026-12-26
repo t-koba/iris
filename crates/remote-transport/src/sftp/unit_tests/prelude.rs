@@ -17,7 +17,7 @@ pub(super) use super::super::super::connection::{
 #[cfg(windows)]
 pub(super) use super::super::super::connection::{AGENT_CONNECT_TIMEOUT, OPENSSH_AGENT_PIPE};
 pub(super) use super::super::super::*;
-pub(super) use crate::{RemoteTransportKind, SshAuthKind};
+pub(super) use crate::SshAuthKind;
 pub(super) use russh::keys::Algorithm;
 pub(super) use russh_sftp::protocol::{Attrs, Data, File, Handle, Name, Packet, Status, Version};
 pub(super) use russh_sftp::server::StatusReply;

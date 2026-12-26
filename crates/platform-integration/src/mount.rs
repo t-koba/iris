@@ -55,7 +55,7 @@ pub struct NetworkMountRequest {
     pub username: Option<String>,
 }
 
-/// Remote server behind a mount point, used for direct rsync-over-SSH transfers.
+/// Remote server behind a mount point, used for SFTP mapping suggestions.
 #[derive(Clone, Debug)]
 pub struct RemoteMountInfo {
     pub server: String,

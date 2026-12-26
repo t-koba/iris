@@ -1,7 +1,6 @@
 //! Read-only SFTP access through [`SftpClient`] and [`SftpAdapter`], plus direct transfers
 //! for SMB/NFS mount points mapped to SSH hosts.
 //!
-//! Copying through a mount is much slower than SFTP / rsync over SSH to the same server.
 //! Auto-detection from the OS mount table only seeds suggestions; the user-edited table is the
 //! source of truth, since mount tables differ per OS, are unavailable on Windows and lack SSH ports.
 
@@ -14,61 +13,6 @@ pub use sftp::{
     SftpError, SftpMetadata, SftpStatusCode, SftpTransferDirection, SftpTransferEntry,
     SftpTransferPlan, DEFAULT_SFTP_PIPELINE_DEPTH, MAX_SFTP_PIPELINE_DEPTH,
 };
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RemoteTransportKind {
-    /// Try SFTP, then rsync over SSH.
-    Auto,
-    /// Native SFTP (pure Rust `russh` + `russh-sftp`); no external command needed.
-    Sftp,
-    /// External `rsync -e 'ssh -p PORT' user@host:/path/`, e.g. for Synology DSM or Linux servers.
-    RsyncSsh,
-    /// Mapping kept but not used for transfers.
-    Disabled,
-}
-
-impl RemoteTransportKind {
-    pub const ALL: [RemoteTransportKind; 4] = [
-        RemoteTransportKind::Auto,
-        RemoteTransportKind::Sftp,
-        RemoteTransportKind::RsyncSsh,
-        RemoteTransportKind::Disabled,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            RemoteTransportKind::Auto => "Auto (SFTP -> rsync)",
-            RemoteTransportKind::Sftp => "SFTP (native)",
-            RemoteTransportKind::RsyncSsh => "rsync over SSH",
-            RemoteTransportKind::Disabled => "Disabled",
-        }
-    }
-
-    pub fn as_config_str(self) -> &'static str {
-        match self {
-            RemoteTransportKind::Auto => "Auto",
-            RemoteTransportKind::Sftp => "Sftp",
-            RemoteTransportKind::RsyncSsh => "RsyncSsh",
-            RemoteTransportKind::Disabled => "Disabled",
-        }
-    }
-
-    pub fn from_config_str(s: &str) -> Option<Self> {
-        match s {
-            "Auto" => Some(RemoteTransportKind::Auto),
-            "Sftp" => Some(RemoteTransportKind::Sftp),
-            "RsyncSsh" => Some(RemoteTransportKind::RsyncSsh),
-            "Disabled" => Some(RemoteTransportKind::Disabled),
-            _ => None,
-        }
-    }
-}
-
-impl std::fmt::Display for RemoteTransportKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.label())
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SshAuthKind {
@@ -171,7 +115,6 @@ pub enum RemoteTransportValidationError {
     EmptyHost,
     InvalidSshPort,
     EmptyRemoteBasePath,
-    SshRemoteBasePathNotAbsolute,
     RemoteBasePathNotAbsolute,
     EmptyIdentityFile,
     IdentityFileNotAbsolute,
@@ -188,9 +131,6 @@ impl std::fmt::Display for RemoteTransportValidationError {
             RemoteTransportValidationError::EmptyHost => "host is empty",
             RemoteTransportValidationError::InvalidSshPort => "SSH port must be at least 1",
             RemoteTransportValidationError::EmptyRemoteBasePath => "remote base path is empty",
-            RemoteTransportValidationError::SshRemoteBasePathNotAbsolute => {
-                "remote base path must start with `/` in SSH mode"
-            }
             RemoteTransportValidationError::RemoteBasePathNotAbsolute => {
                 "remote base path must start with `/`"
             }
@@ -205,7 +145,7 @@ impl std::fmt::Display for RemoteTransportValidationError {
 
 impl std::error::Error for RemoteTransportValidationError {}
 
-/// Maps a local mount path to a remote SSH / rsync target.
+/// Maps a local mount path to a remote SFTP target.
 #[derive(Clone)]
 pub struct RemoteTransportMapping {
     /// Stable id used by the UI to edit or delete the mapping.
@@ -218,7 +158,6 @@ pub struct RemoteTransportMapping {
     /// Empty means the current local user.
     pub ssh_username: String,
     pub remote_base_path: String,
-    pub transport: RemoteTransportKind,
     pub auth: SshAuthKind,
     /// Used with `IdentityFile` authentication.
     pub ssh_identity_file: String,
@@ -236,7 +175,6 @@ impl std::fmt::Debug for RemoteTransportMapping {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RemoteTransportMapping")
             .field("ssh_port", &self.ssh_port)
-            .field("transport", &self.transport)
             .field("auth", &self.auth)
             .field("ssh_password", &"[redacted]")
             .field("enabled", &self.enabled)
@@ -267,7 +205,6 @@ impl RemoteTransportMapping {
             ssh_port: 22,
             ssh_username: String::new(),
             remote_base_path: String::new(),
-            transport: RemoteTransportKind::Auto,
             auth: SshAuthKind::Agent,
             ssh_identity_file: String::new(),
             ssh_password: String::new(),
@@ -313,30 +250,6 @@ impl RemoteTransportMapping {
         Some(remote)
     }
 
-    /// `user@host`, or just `host` when no user name is set.
-    pub fn ssh_target(&self) -> String {
-        if self.ssh_username.is_empty() {
-            self.host.clone()
-        } else {
-            format!("{}@{}", self.ssh_username, self.host)
-        }
-    }
-
-    /// rsync argument `user@host:path`.
-    pub fn rsync_ssh_spec_for(&self, local: &Path) -> Option<String> {
-        let remote = self.remote_path_for(local)?;
-        Some(format!("{}:{}", self.ssh_target(), remote))
-    }
-
-    /// SSH command for rsync's `-e`; `None` on port 22 so the flag is omitted.
-    pub fn rsync_ssh_remote_shell(&self) -> Option<String> {
-        if self.ssh_port == 22 {
-            None
-        } else {
-            Some(format!("ssh -p {}", self.ssh_port))
-        }
-    }
-
     pub fn validate(&self) -> Result<(), RemoteTransportValidationError> {
         if self.local_mount_path.trim().is_empty() {
             return Err(RemoteTransportValidationError::EmptyLocalMountPath);
@@ -348,35 +261,16 @@ impl RemoteTransportMapping {
             return Err(RemoteTransportValidationError::EmptyHost);
         }
 
-        match self.transport {
-            RemoteTransportKind::Sftp | RemoteTransportKind::RsyncSsh => {
-                if self.ssh_port == 0 {
-                    return Err(RemoteTransportValidationError::InvalidSshPort);
-                }
-                if self.remote_base_path.trim().is_empty() {
-                    return Err(RemoteTransportValidationError::EmptyRemoteBasePath);
-                }
-                if !self.remote_base_path.starts_with('/') {
-                    return Err(RemoteTransportValidationError::SshRemoteBasePathNotAbsolute);
-                }
-                self.validate_auth_fields()?;
-            }
-            RemoteTransportKind::Auto => {
-                // Auto prefers SSH-based transports, so it needs SSH settings.
-                if self.ssh_port == 0 {
-                    return Err(RemoteTransportValidationError::InvalidSshPort);
-                }
-                if self.remote_base_path.trim().is_empty() {
-                    return Err(RemoteTransportValidationError::EmptyRemoteBasePath);
-                }
-                if !self.remote_base_path.starts_with('/') {
-                    return Err(RemoteTransportValidationError::RemoteBasePathNotAbsolute);
-                }
-                self.validate_auth_fields()?;
-            }
-            RemoteTransportKind::Disabled => {}
+        if self.ssh_port == 0 {
+            return Err(RemoteTransportValidationError::InvalidSshPort);
         }
-        Ok(())
+        if self.remote_base_path.trim().is_empty() {
+            return Err(RemoteTransportValidationError::EmptyRemoteBasePath);
+        }
+        if !self.remote_base_path.starts_with('/') {
+            return Err(RemoteTransportValidationError::RemoteBasePathNotAbsolute);
+        }
+        self.validate_auth_fields()
     }
 
     fn validate_auth_fields(&self) -> Result<(), RemoteTransportValidationError> {
@@ -473,7 +367,6 @@ pub fn seed_from_mount_table() -> Vec<RemoteTransportMapping> {
             ssh_port: 22,
             ssh_username: remote.username.clone().unwrap_or_default(),
             remote_base_path: remote_base,
-            transport: RemoteTransportKind::Auto,
             auth: SshAuthKind::Agent,
             ssh_identity_file: String::new(),
             ssh_password: String::new(),
@@ -500,7 +393,7 @@ impl MappingTable {
     ) -> Option<&'a RemoteTransportMapping> {
         mappings
             .iter()
-            .filter(|m| m.enabled && m.transport != RemoteTransportKind::Disabled)
+            .filter(|m| m.enabled)
             .filter(|m| m.covers(path))
             .max_by_key(|m| m.local_mount_path.len())
     }

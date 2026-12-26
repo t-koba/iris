@@ -12,7 +12,7 @@ Rust と [iced](https://iced.rs) で作ったクロスプラットフォーム�
 - **接続先**: ローカル、NFS マウント、SMB2/3（OS のマウントを使わない独自クライアント）、SFTP、S3、pCloud、Google Drive、OneDrive、HTTPS WebDAV。
   Google Drive の OAuth 設定、権限、制限は [日本語ガイド](docs/google-drive-ja.md) / [English guide](docs/google-drive.md)、OneDrive の接続方法は [日本語ガイド](docs/onedrive-ja.md) / [English guide](docs/onedrive.md)、WebDAV の設定、対応操作、制限は [日本語ガイド](docs/webdav-ja.md) / [English guide](docs/webdav.md)、直接 SFTP を閲覧する方法は [日本語ガイド](docs/sftp-ja.md) / [English guide](docs/sftp.md) を参照してください。
   Linux では GIO（`gio mount`・デスクトップのファイルマネージャー）でマウントした共有もボリュームに表示します
-- **ダウンロード**: SMB/NFS 共有の SFTP または自動マッピングを有効にすると、別のローカルディスクへの通常ファイルのコピーで SSH 経由で読み取ります。サイズと更新日時だけを照合するため、SSH 側が同じファイルを指すことを確認してください。読み取りを開始できないときや移動、アップロード、rsync 専用の設定ではマウントを使います。
+- **ダウンロード**: SMB/NFS 共有の SFTP マッピングを有効にすると、別のローカルディスクへの通常ファイルのコピーで SSH 経由で読み取ります。サイズと更新日時だけを照合するため、SSH 側が同じファイルを指すことを確認してください。読み取りを開始できないときや移動やアップロードではマウントを使います。
 - **プレビュー**: JPEG・PNG・GIF・BMP・TIFF・WebP・ICO・AVIF・JPEG 2000・JPEG XR・JPEG XL・HEIC/HEIF、
   RAW の埋め込みプレビュー（ARW・CR3・DNG・NEF・NRW。`raw-full` では CR2・ORF・RAF・RW2・X3F も）、動画（FFmpeg）、PDF
   Linux では、ローカルと確認できるファイルシステム、および NFS/SMB/SSHFS/DAV/GIO など対応するネットワークマウントで自動プレビューを行います。Iris が種類を確認できないマウント（未確認の FUSE など）では、意図しないクラウドダウンロードを防ぐためプレビューを行いません。対応サービスには Iris の接続機能も使えます。

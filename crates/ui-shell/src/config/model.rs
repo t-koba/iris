@@ -1,4 +1,4 @@
-use crate::remote_transport::{RemoteTransportKind, RemoteTransportMapping, SshAuthKind};
+use crate::remote_transport::{RemoteTransportMapping, SshAuthKind};
 use crate::state::{
     normalize_notification_timeout_secs, CacheEncryptionPolicy, ListColumnSpec, PreviewPosition,
     PropertiesPosition, DEFAULT_MEMORY_BUDGET_LIMIT_BYTES, DEFAULT_NOTIFICATION_TIMEOUT_SECS,
@@ -654,8 +654,6 @@ pub(crate) struct RemoteTransportMappingFile {
     pub(crate) ssh_port: u16,
     pub(crate) ssh_username: String,
     pub(crate) remote_base_path: String,
-    #[serde(deserialize_with = "deserialize_transport_config")]
-    pub(crate) transport: String,
     #[serde(deserialize_with = "deserialize_auth_config")]
     pub(crate) auth: String,
     pub(crate) ssh_identity_file: String,
@@ -675,7 +673,6 @@ impl From<&RemoteTransportMapping> for RemoteTransportMappingFile {
             ssh_port: mapping.ssh_port,
             ssh_username: mapping.ssh_username.clone(),
             remote_base_path: mapping.remote_base_path.clone(),
-            transport: mapping.transport.as_config_str().to_string(),
             auth: mapping.auth.as_config_str().to_string(),
             ssh_identity_file: mapping.ssh_identity_file.clone(),
             ssh_secret_ref: (!mapping.ssh_password.is_empty()).then(|| mapping.id.clone()),
@@ -688,8 +685,6 @@ impl From<&RemoteTransportMapping> for RemoteTransportMappingFile {
 
 impl RemoteTransportMappingFile {
     pub(crate) fn into_mapping(self) -> Result<RemoteTransportMapping, String> {
-        let transport = RemoteTransportKind::from_config_str(&self.transport)
-            .ok_or_else(|| format!("unknown remote transport '{}'", self.transport))?;
         let auth = SshAuthKind::from_config_str(&self.auth)
             .ok_or_else(|| format!("unknown SSH auth '{}'", self.auth))?;
         Ok(RemoteTransportMapping {
@@ -699,7 +694,6 @@ impl RemoteTransportMappingFile {
             ssh_port: self.ssh_port,
             ssh_username: self.ssh_username,
             remote_base_path: self.remote_base_path,
-            transport,
             auth,
             ssh_identity_file: self.ssh_identity_file,
             ssh_password: String::new(),
@@ -708,16 +702,6 @@ impl RemoteTransportMappingFile {
             notes: self.notes,
         })
     }
-}
-
-fn deserialize_transport_config<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = String::deserialize(deserializer)?;
-    RemoteTransportKind::from_config_str(&value)
-        .map(|_| value.clone())
-        .ok_or_else(|| de::Error::custom(format!("unknown remote transport '{value}'")))
 }
 
 fn deserialize_auth_config<'de, D>(deserializer: D) -> Result<String, D::Error>

@@ -1,6 +1,6 @@
 use super::*;
 use crate::config::sftp_credentials::load_sftp_credential_with;
-use crate::remote_transport::{RemoteTransportKind, SshAuthKind};
+use crate::remote_transport::SshAuthKind;
 use async_trait::async_trait;
 use std::sync::Mutex as StdMutex;
 
@@ -94,7 +94,6 @@ async fn sftp_credential_round_trip_preserves_mount_mappings() {
     let dir = tempfile::tempdir().unwrap();
     let store = MemoryStore::default();
     let mut mapping = RemoteTransportMapping::new_user_defined();
-    mapping.transport = RemoteTransportKind::RsyncSsh;
     mapping.host = "mount.example.test".into();
     mapping.local_mount_path = "/mount".into();
     let config = LayoutConfig {

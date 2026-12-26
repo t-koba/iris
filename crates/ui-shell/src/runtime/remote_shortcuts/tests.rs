@@ -7,7 +7,6 @@ fn mapping(root: &Path) -> crate::remote_transport::RemoteTransportMapping {
         ssh_port: 2222,
         ssh_username: "admin".into(),
         remote_base_path: "/volume1/data".into(),
-        transport: crate::remote_transport::RemoteTransportKind::Sftp,
         auth: crate::remote_transport::SshAuthKind::Agent,
         ssh_identity_file: String::new(),
         ssh_password: String::new(),
@@ -15,17 +14,6 @@ fn mapping(root: &Path) -> crate::remote_transport::RemoteTransportMapping {
         auto_detected: false,
         notes: String::new(),
     }
-}
-
-fn runtime_with_mapping(
-    root: &Path,
-    transport: crate::remote_transport::RemoteTransportKind,
-) -> Arc<AppRuntime> {
-    let runtime = AppRuntime::initialize();
-    let mut map = mapping(root);
-    map.transport = transport;
-    runtime.set_remote_transport_mappings(vec![map]);
-    runtime
 }
 
 #[test]
@@ -43,10 +31,8 @@ fn remote_transport_mapping_classifies_by_destination_path() {
             .expect("local destination parent"),
     )
     .unwrap();
-    let runtime = runtime_with_mapping(
-        &mount,
-        crate::remote_transport::RemoteTransportKind::RsyncSsh,
-    );
+    let runtime = AppRuntime::initialize();
+    runtime.set_remote_transport_mappings(vec![mapping(&mount)]);
 
     assert!(runtime.has_remote_destination_transport_mapping(&source));
     assert!(runtime.has_remote_destination_transport_mapping(&destination));

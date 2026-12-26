@@ -14,11 +14,10 @@ of photos, RAW images, video, and PDFs.
   SFTP, S3, pCloud, Google Drive, OneDrive, and HTTPS WebDAV. See the [Google Drive guides](docs/google-drive.md) for OAuth scopes
   and limits, the [OneDrive guide](docs/onedrive.md), the [WebDAV guide](docs/webdav.md), and the [SFTP guide](docs/sftp.md). On Linux, shares mounted through
   GIO (`gio mount` or the desktop file manager) also appear as volumes.
-- **Mapped downloads:** enable an SFTP or Auto mapping to read regular files from a mounted
+- **Mapped downloads:** enable an SFTP mapping to read regular files from a mounted
   SMB/NFS share over SSH when copying to a separate local disk. Verify that the SSH folder
   points to the same files: size and modification time are checked, not content identity.
-  If the stream cannot be opened, Iris reads through the mount instead. Moves, uploads and
-  rsync-only mappings use the mount.
+  If the stream cannot be opened, Iris reads through the mount instead. Moves and uploads use the mount.
 - **Previews:** JPEG, PNG, GIF, BMP, TIFF, WebP, ICO, AVIF, JPEG 2000, JPEG XR, JPEG XL, and
   HEIC/HEIF; embedded RAW previews for ARW, CR3, DNG, NEF, and NRW (CR2, ORF, RAF, RW2, and X3F are
   also available with `raw-full`); video thumbnails through FFmpeg; and PDFs.

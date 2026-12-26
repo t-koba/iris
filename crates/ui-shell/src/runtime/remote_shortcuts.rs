@@ -16,16 +16,9 @@ impl AppRuntime {
         src: &Path,
         dst: &Path,
     ) -> Option<(iris_core_domain::types::read_handle::ReadHandle, SystemTime)> {
-        use crate::remote_transport::RemoteTransportKind;
         let (None, Some(mapping)) = self.lookup_transport_mappings(dst, src) else {
             return None;
         };
-        if !matches!(
-            mapping.transport,
-            RemoteTransportKind::Sftp | RemoteTransportKind::Auto
-        ) {
-            return None;
-        }
         mapping.validate().ok()?;
         let remote = mapping.remote_path_for(src)?;
         let meta = tokio::fs::symlink_metadata(src).await.ok()?;

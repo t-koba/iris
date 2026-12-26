@@ -3,7 +3,7 @@ use iris_core_domain::types::metadata::MetadataLevel;
 use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef, StableId};
 use iris_core_domain::types::progress::ProgressInfo;
 use iris_core_domain::types::transfer::{JobId, JobState};
-use iris_remote_transport::{RemoteTransportKind, SshAuthKind};
+use iris_remote_transport::SshAuthKind;
 use iris_ui_shell::state::{
     AppState, CacheEncryptionPolicy, CloudConnectFormState, DialogState, JobDisplayInfo,
     NetworkConnectFormState, Notification, NotificationAction, NotificationSeverity, PaneState,
@@ -487,7 +487,6 @@ pub fn sample_remote_mapping() -> iris_remote_transport::RemoteTransportMapping 
         ssh_port: 2222,
         ssh_username: "iris".into(),
         remote_base_path: "/volume1/photo".into(),
-        transport: RemoteTransportKind::Sftp,
         auth: SshAuthKind::Agent,
         ssh_identity_file: String::new(),
         ssh_password: String::new(),

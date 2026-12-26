@@ -1,7 +1,7 @@
 use crate::i18n::tr;
 use crate::messages::{Message, RemoteTransportMessage, SettingsMessage};
 use crate::remote_transport::{
-    RemoteTransportKind, RemoteTransportMapping, RemoteTransportValidationError, SshAuthKind,
+    RemoteTransportMapping, RemoteTransportValidationError, SshAuthKind,
 };
 use crate::views::theme;
 use iced::widget::{
@@ -91,13 +91,6 @@ pub(super) fn build_remote_transport_row<'a>(
     .align_y(iced::Alignment::Center);
 
     let transport_line = row![
-        text(format!(
-            "{}: {}",
-            tr("settings-remote-transfer-transport-label"),
-            tr(mapping.transport.label_key())
-        ))
-        .size(10)
-        .style(theme::muted_text_style),
         iced::widget::space::horizontal(),
         checkbox(mapping.enabled)
             .label(tr("settings-remote-transfer-enabled"))
@@ -142,66 +135,17 @@ fn labeled_input<'a>(
         .align_y(iced::Alignment::Center)
 }
 
-fn labeled_picker<'a, T, F>(
-    label: String,
-    options: &'static [T],
-    selected: T,
-    on_select: F,
-) -> iced::widget::Row<'a, Message>
-where
-    T: RemoteOptionLabel + 'static,
-    F: Fn(T) -> Message + 'a,
-{
-    let options = options
-        .iter()
-        .copied()
-        .map(LocalizedRemoteOption)
-        .collect::<Vec<_>>();
-    let picker = pick_list(
-        options,
-        Some(LocalizedRemoteOption(selected)),
-        move |option| on_select(option.0),
-    )
-    .text_size(11)
-    .padding(4);
-
-    row![text(label).size(11).width(Length::Fixed(140.0)), picker,]
-        .spacing(6)
-        .align_y(iced::Alignment::Center)
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct LocalizedRemoteOption<T>(T);
+struct LocalizedAuth(SshAuthKind);
 
-impl<T: RemoteOptionLabel> fmt::Display for LocalizedRemoteOption<T> {
+impl fmt::Display for LocalizedAuth {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&tr(self.0.label_key()))
-    }
-}
-
-trait RemoteOptionLabel: Copy + PartialEq + Eq {
-    fn label_key(self) -> &'static str;
-}
-
-impl RemoteOptionLabel for RemoteTransportKind {
-    fn label_key(self) -> &'static str {
-        match self {
-            RemoteTransportKind::Auto => "remote-transport-kind-auto",
-            RemoteTransportKind::Sftp => "remote-transport-kind-sftp",
-            RemoteTransportKind::RsyncSsh => "remote-transport-kind-rsync-ssh",
-            RemoteTransportKind::Disabled => "remote-transport-kind-disabled",
-        }
-    }
-}
-
-impl RemoteOptionLabel for SshAuthKind {
-    fn label_key(self) -> &'static str {
-        match self {
+        f.write_str(&tr(match self.0 {
             SshAuthKind::Agent => "remote-transport-auth-agent",
             SshAuthKind::DefaultKey => "remote-transport-auth-default-key",
             SshAuthKind::IdentityFile => "remote-transport-auth-identity-file",
             SshAuthKind::Password => "remote-transport-auth-password",
-        }
+        }))
     }
 }
 
@@ -284,18 +228,20 @@ pub(super) fn build_remote_transport_edit_form<'a>(
             Field::RemoteBase,
             None
         ),
-        labeled_picker(
-            tr("settings-remote-transfer-transport"),
-            RemoteTransportKind::ALL.as_slice(),
-            buffer.transport,
-            |kind| RemoteTransportMessage::EditTransport(kind).into(),
-        ),
-        labeled_picker(
-            tr("settings-remote-transfer-ssh-auth"),
-            SshAuthKind::ALL.as_slice(),
-            buffer.auth,
-            |auth| RemoteTransportMessage::EditAuth(auth).into(),
-        ),
+        row![
+            text(tr("settings-remote-transfer-ssh-auth"))
+                .size(11)
+                .width(Length::Fixed(140.0)),
+            pick_list(
+                SshAuthKind::ALL.map(LocalizedAuth).to_vec(),
+                Some(LocalizedAuth(buffer.auth)),
+                |auth| RemoteTransportMessage::EditAuth(auth.0).into()
+            )
+            .text_size(11)
+            .padding(4)
+        ]
+        .spacing(6)
+        .align_y(iced::Alignment::Center),
         labeled_input(
             tr("settings-remote-transfer-identity-file"),
             "/Users/name/.ssh/id_ed25519",
@@ -338,9 +284,6 @@ fn remote_transport_validation_message(error: RemoteTransportValidationError) ->
         }
         RemoteTransportValidationError::EmptyRemoteBasePath => {
             "remote-transfer-validation-empty-remote-base-path"
-        }
-        RemoteTransportValidationError::SshRemoteBasePathNotAbsolute => {
-            "remote-transfer-validation-ssh-remote-base-path-not-absolute"
         }
         RemoteTransportValidationError::RemoteBasePathNotAbsolute => {
             "remote-transfer-validation-remote-base-path-not-absolute"
