@@ -303,11 +303,7 @@ impl BackendAdapter for LocalFsAdapter {
             } else {
                 &target
             };
-            let id = if network_mount {
-                None
-            } else {
-                target.committed_id()
-            };
+            let id = target.committed_id();
             // The last read can precede a slow flush, attribute refresh or
             // verification. Once installation begins, settle it normally.
             if let Some(control) = control {
@@ -320,9 +316,17 @@ impl BackendAdapter for LocalFsAdapter {
         .map_err(|e| BackendError::Internal(Box::new(e)))??;
         let mut destination =
             self.make_object_ref(&installed_path, dst.parent_stable_id.clone())?;
-        if let Some(id) = stable_id.as_ref() {
-            destination.key.stable_id = id.clone();
-        }
+        // A mount ID can guard this metadata update without becoming a
+        // persistent Undo receipt across reconnects.
+        let stable_id = if network_mount {
+            destination.context = stable_id.map(move_pin::native_file_context);
+            None
+        } else {
+            if let Some(id) = &stable_id {
+                destination.key.stable_id = id.clone();
+            }
+            stable_id
+        };
         Ok(WriteOutcome {
             ticket: self.next_ticket(OperationKind::Copy),
             destination: Some(destination),
@@ -467,6 +471,36 @@ impl BackendAdapter for LocalFsAdapter {
             .map_err(|e| Self::object_error(parent, "create directory", e))?;
 
         self.make_object_ref(&new_dir, Some(parent.key.stable_id.clone()))
+    }
+
+    async fn set_installed_file_mtime(
+        &self,
+        installed: &ObjectRef,
+        mtime: std::time::SystemTime,
+    ) -> Result<(), BackendError> {
+        use iris_platform_integration::file_times::{open_for_times, preserve_modified_time_of};
+        reject_pinned_path_operation(installed)?;
+        let path = self.resolve(installed)?;
+        let expected = if self.network_mount {
+            move_pin::native_file_id(installed).ok_or(BackendError::Unsupported {
+                operation: "preserve mount timestamp without install identity",
+            })?
+        } else {
+            &installed.key.stable_id
+        }
+        .clone();
+        tokio::task::spawn_blocking(move || {
+            let file = open_for_times(&path).map_err(|e| BackendError::Internal(Box::new(e)))?;
+            if crate::localfs::staged_write::stable_id_from_opened_target(&path, &file)? != expected
+            {
+                return Err(conflict_for(&path.to_string_lossy()));
+            }
+            preserve_modified_time_of(&file, mtime)
+                .map(|_| ())
+                .map_err(|e| BackendError::Internal(Box::new(e)))
+        })
+        .await
+        .map_err(|e| BackendError::Internal(Box::new(e)))?
     }
 
     async fn set_mtime(

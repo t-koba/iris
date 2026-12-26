@@ -39,7 +39,7 @@ pub trait RangeWriteSession: Send + Sync {
         Ok(None)
     }
 
-    /// Native ID retained by a no-replace installation, when known before commit.
+    /// Native ID of the resulting file, when known before commit. Does not authorize Undo.
     fn install_id(&self) -> Option<StableId> {
         None
     }
@@ -334,6 +334,16 @@ pub trait BackendAdapter: Send + Sync + std::any::Any {
     }
 
     async fn mkdir(&self, parent: &ObjectRef, name: &str) -> Result<ObjectRef, BackendError>;
+
+    /// Preserve a relay file's time using the write result. Backends with
+    /// native install identities must check them before modifying the file.
+    async fn set_installed_file_mtime(
+        &self,
+        installed: &ObjectRef,
+        mtime: std::time::SystemTime,
+    ) -> Result<(), BackendError> {
+        self.set_mtime(installed, mtime).await
+    }
 
     /// Gives an object that a copy just created the source's modification time.
     ///

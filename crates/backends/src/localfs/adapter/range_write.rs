@@ -35,7 +35,13 @@ impl RangeWriteSession for PersistentLocalRangeWrite {
 
     fn install_id(&self) -> Option<StableId> {
         match &*self.stage {
-            PersistentRangeFile::Staged(stage) => get_stable_id(&stage.path()).ok(),
+            PersistentRangeFile::Staged(stage) => {
+                crate::localfs::staged_write::stable_id_from_opened_target(
+                    &stage.path(),
+                    &stage.data,
+                )
+                .ok()
+            }
             PersistentRangeFile::Installed(_) => None,
         }
     }
@@ -139,7 +145,7 @@ pub(super) struct LocalRangeWrite {
 #[async_trait]
 impl RangeWriteSession for LocalRangeWrite {
     fn install_id(&self) -> Option<StableId> {
-        self.target.install_id(&self.on_conflict)
+        self.target.committed_id()
     }
 
     async fn write_range(

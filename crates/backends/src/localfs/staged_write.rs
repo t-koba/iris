@@ -489,10 +489,8 @@ fn capture_regular_identity(dst: &Path) -> Result<StableId, BackendError> {
     }
 }
 
-/// Read the stable identity from an already-opened destination handle. The
-/// handle was opened no-follow, so this describes the exact object that will
-/// be truncated, not whatever path currently resolves to.
-fn stable_id_from_opened_target(
+/// Identify the exact open file, not whatever its path currently resolves to.
+pub(super) fn stable_id_from_opened_target(
     dst: &Path,
     target: &std::fs::File,
 ) -> Result<StableId, BackendError> {

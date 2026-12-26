@@ -118,7 +118,7 @@ pub(super) async fn preserve_destination_mtime(
     dst: &ObjectRef,
     mtime: SystemTime,
 ) {
-    match dst_backend.set_mtime(dst, mtime).await {
+    match dst_backend.set_installed_file_mtime(dst, mtime).await {
         Ok(()) | Err(BackendError::Unsupported { .. }) => {}
         Err(error) => warn!(
             dst_path_hash = %iris_core_domain::observability::path_hash(&dst.display_path),

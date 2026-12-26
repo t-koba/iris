@@ -66,10 +66,11 @@ pub fn preserve_modified_time_of(file: &File, mtime: SystemTime) -> io::Result<b
     Ok(true)
 }
 
+/// Open without following the final link for use with `preserve_modified_time_of`.
 /// `futimens` only needs ownership, not write access, so a read-only descriptor works for files
 /// (including read-only ones) and directories alike.
 #[cfg(unix)]
-fn open_for_times(path: &Path) -> io::Result<File> {
+pub fn open_for_times(path: &Path) -> io::Result<File> {
     use rustix::fs::{open, Mode, OFlags};
 
     // A FIFO could replace the checked entry before open.
@@ -79,7 +80,7 @@ fn open_for_times(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(windows)]
-fn open_for_times(path: &Path) -> io::Result<File> {
+pub fn open_for_times(path: &Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
@@ -93,7 +94,7 @@ fn open_for_times(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open_for_times(_: &Path) -> io::Result<File> {
+pub fn open_for_times(_: &Path) -> io::Result<File> {
     Err(io::ErrorKind::Unsupported.into())
 }
 

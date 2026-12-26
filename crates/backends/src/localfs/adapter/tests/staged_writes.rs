@@ -57,6 +57,18 @@ async fn streamed_write_returns_native_identity_for_the_committed_file() {
         .expect("native local write returns the committed file identity");
     assert_eq!(adapter.get_stable_id(&dst).await.unwrap(), committed_id);
     assert!(outcome.etag.is_none());
+
+    // The public name may be reused between installation and the relay's
+    // best-effort timestamp update. Never stamp the replacement.
+    let path = temp.path().join("committed.txt");
+    std::fs::rename(&path, temp.path().join("held")).unwrap();
+    std::fs::write(&path, b"different").unwrap();
+    let modified = path.metadata().unwrap().modified().unwrap();
+    assert!(adapter
+        .set_installed_file_mtime(&outcome.destination.unwrap(), std::time::UNIX_EPOCH)
+        .await
+        .is_err());
+    assert_eq!(path.metadata().unwrap().modified().unwrap(), modified);
 }
 
 #[tokio::test]
