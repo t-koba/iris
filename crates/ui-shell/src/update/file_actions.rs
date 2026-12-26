@@ -446,15 +446,20 @@ fn handle_perform_delete(state: &mut AppState) -> Task<Message> {
     state.active_dialog = None;
     let failure_title = tr("notification-delete-failed-title");
     state.active_pane_mut().clear_selection();
-    // Trash bypasses the adapter and flattens refs into paths for undo.
-    if let Some(error) = targets
-        .iter()
-        .find_map(|target| target.ensure_operable().err())
-    {
+    // Recheck the whole selection before any mutation, including local Trash
+    // which bypasses the adapter to collect restoration receipts.
+    let check = app_runtime().delete_modes(&targets).and_then(|modes| {
+        if (use_trash && modes.can_trash) || (!use_trash && modes.can_permanently_delete) {
+            Ok(())
+        } else {
+            Err(tr("delete-mode-unavailable"))
+        }
+    });
+    if let Err(error) = check {
         return Task::done(Message::DeleteCompleted {
             trashed_items: Vec::new(),
             failure_title,
-            result: Err(error.to_string()),
+            result: Err(error),
         });
     }
     if use_trash && can_record_local_trash_undo(&targets) {

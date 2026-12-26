@@ -443,6 +443,7 @@ notification-batch-rename-failed-body = 名前変更できない項目があり�
 notification-batch-rename-failed-many = { $count } 件の名前変更に失敗しました。
 notification-create-folder-failed-title = フォルダ作成失敗
 notification-open-default-app-failed-title = 既定アプリ起動失敗
+delete-mode-unavailable = 選択した項目に共通の削除方法がないか、確認した削除方法が利用できなくなりました。
 notification-delete-failed-title = 削除失敗
 notification-undo-failed-title = 元に戻せませんでした
 notification-redo-failed-title = やり直せませんでした

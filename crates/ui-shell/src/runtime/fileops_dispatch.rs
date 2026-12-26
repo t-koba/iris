@@ -432,6 +432,9 @@ impl AppRuntime {
                 }
             }
         }
+        if !modes.can_trash && !modes.can_permanently_delete {
+            return Err(crate::i18n::tr("delete-mode-unavailable"));
+        }
         Ok(modes)
     }
 
@@ -572,15 +575,13 @@ impl AppRuntime {
         let resolved = self.resolve_backend(path);
         let object_ref = self.source_object_ref(object, &resolved)?;
         let capabilities = resolved.adapter.capabilities();
-        let use_backend_trash =
-            capabilities.can_trash && (use_trash || !capabilities.can_permanently_delete);
-        let mode = if use_backend_trash {
-            DeleteMode::Trash
-        } else {
-            DeleteMode::Permanent
+        let mode = match use_trash {
+            true if capabilities.can_trash => DeleteMode::Trash,
+            false if capabilities.can_permanently_delete => DeleteMode::Permanent,
+            _ => return Err(crate::i18n::tr("delete-mode-unavailable")),
         };
         // Trash the exact folder as one backend operation so its contents remain recoverable.
-        if !use_backend_trash
+        if !use_trash
             && self.is_directory_object(object).await?
             && resolved.kind != VolumeKind::Local
         {

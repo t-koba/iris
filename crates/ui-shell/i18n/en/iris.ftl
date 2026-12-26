@@ -447,6 +447,7 @@ notification-batch-rename-failed-body = Some items could not be renamed.
 notification-batch-rename-failed-many = { $count } item(s) could not be renamed.
 notification-create-folder-failed-title = Folder creation failed
 notification-open-default-app-failed-title = Default app launch failed
+delete-mode-unavailable = The selected items do not support a common deletion method or the confirmed method is no longer available.
 notification-delete-failed-title = Delete failed
 notification-undo-failed-title = Undo failed
 notification-redo-failed-title = Redo failed

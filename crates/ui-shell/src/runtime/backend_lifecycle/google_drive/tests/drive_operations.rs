@@ -482,8 +482,9 @@ async fn create_folder_with_slash_keeps_identity_and_undo_preserves_folder() {
         assert!(undo.unwrap_err().contains("the folder was preserved"));
         let sibling = entries.into_iter().find(|entry| entry.object_ref.key.stable_id.0 == "sibling-id").unwrap();
         let sibling = [sibling.object_ref];
+        assert!(runtime.delete_objects(&sibling, false, &guidance).await.is_err());
         let (deleted, ()) = tokio::join!(
-            runtime.delete_objects(&sibling, false, &guidance),
+            runtime.delete_objects(&sibling, true, &guidance),
             serve_trash("sibling-id"),
         );
         deleted.unwrap();

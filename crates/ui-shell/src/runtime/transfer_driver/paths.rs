@@ -594,10 +594,16 @@ impl AppRuntime {
                 .await?;
                 if all_children_applied {
                     // No revision token binds a recursively copied folder to its descendants.
-                    if src_resolved.adapter.capabilities().can_conditional_trash {
+                    let capabilities = src_resolved.adapter.capabilities();
+                    if capabilities.can_conditional_trash {
                         return Err("Move cannot safely remove the source directory; source and copied destination were kept".into());
                     }
-                    self.delete_object(source, false, context.guidance).await?;
+                    self.delete_object(
+                        source,
+                        !capabilities.can_permanently_delete,
+                        context.guidance,
+                    )
+                    .await?;
                 }
             }
 

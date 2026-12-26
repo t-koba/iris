@@ -20,7 +20,7 @@ Verify the matching `.sha256` file before installation. Read the OS warnings at 
 
 This is Iris's first public release. **Keep backups of irreplaceable data** and try operations on disposable copies first. Available operations vary by connection.
 
-- **Deletion:** Check the paths and whether deletion is permanent before confirming. For large selections Iris previews only the first five paths.
+- **Deletion:** Check the paths and whether deletion is permanent before confirming. If Trash becomes unavailable, Iris stops rather than deleting permanently. For large selections Iris previews only the first five paths.
 - **Moves:** For copy-then-delete moves, Iris checks the destination before deleting the source. S3 moves cannot be undone and require a non-null version ID on standard AWS endpoints.
 - **Overwrites:** Allow extra space for the previous contents on local disks and NFS. On Linux and macOS, overwrites need a private staging folder. New files on Unix NFS mounts require hard links. If recovery fails, check the backup location in the error before retrying.
 - **Links:** Iris copies local symbolic links as links or refuses them rather than uploading their targets. Folder merges and overwrites do not follow local destination links. On macOS, restoring from Trash leaves any new entry at the original path untouched, even a broken link.
@@ -55,7 +55,7 @@ Iris はローカルディスク、ネットワーク共有（SMB/NFS）、読�
 
 初めての公開リリースです。**重要なデータはバックアップ**し、まず不要なコピーで操作を試してください。接続先によって利用できる操作が異なります。
 
-- **削除:** 確認画面でパスと完全削除かどうかを確認してください。多数選択した場合、表示されるパスは先頭の 5 件のみです。
+- **削除:** 確認画面でパスと完全削除かどうかを確認してください。ゴミ箱が利用できなくなっても、完全削除に切り替えず停止します。多数選択した場合、表示されるパスは先頭の 5 件のみです。
 - **移動:** コピー後に元を削除する場合、削除前にコピー先を検証します。S3 の移動は元に戻せません。標準 AWS エンドポイントでは null ではないバージョン ID が必要です。
 - **上書き:** Linux・macOS の NFS で新規作成するにはハードリンクが必要です。 ローカルディスクと NFS では元の内容を保存する空き容量が必要です。Linux と macOS では所有者専用の一時フォルダーも必要です。復元に失敗したら、再試行前にエラーに表示されたバックアップ先を確認してください。
 - **リンク:** ローカルのシンボリックリンクはリンクとしてコピーできない場合、リンク先をアップロードせずエラーにします。フォルダーの統合や上書きでは転送先のローカルリンクをたどりません。macOS ではゴミ箱から戻す際、元の場所に同名の項目があれば、リンク切れでも置き換えません。

@@ -328,6 +328,7 @@ mod delete_folder_trash_contract {
 
     #[derive(Default)]
     struct TrashFolderProbe {
+        trash_disabled: std::sync::atomic::AtomicBool,
         list_calls: AtomicUsize,
         delete_calls: Mutex<Vec<(String, &'static str)>>,
     }
@@ -460,7 +461,7 @@ mod delete_folder_trash_contract {
 
         fn capabilities(&self) -> CapabilitySet {
             CapabilitySet {
-                can_trash: true,
+                can_trash: !self.trash_disabled.load(Ordering::SeqCst),
                 can_permanently_delete: true,
                 ..CapabilitySet::default()
             }
@@ -516,6 +517,11 @@ mod delete_folder_trash_contract {
             .await
             .unwrap();
 
+        adapter.trash_disabled.store(true, Ordering::SeqCst);
+        assert!(runtime
+            .delete_objects(&[folder], true, &guidance)
+            .await
+            .is_err());
         assert_eq!(adapter.list_calls.load(Ordering::SeqCst), 0);
         assert_eq!(
             *adapter.delete_calls.lock().unwrap(),
