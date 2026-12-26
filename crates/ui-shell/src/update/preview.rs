@@ -683,7 +683,7 @@ mod tests {
 
     #[test]
     fn text_preview_limits_characters_but_counts_only_complete_utf8() {
-        let text = "写".repeat(TEXT_PREVIEW_CHARS);
+        let text = "\u{00e9}".repeat(TEXT_PREVIEW_CHARS);
         assert!(matches!(
             text_preview(text.as_bytes(), Some(text.len() as u64)),
             PreviewData::Text {
@@ -692,7 +692,7 @@ mod tests {
                 ..
             }
         ));
-        let longer = format!("{text}\n文");
+        let longer = format!("{text}\n\u{00e9}");
         assert!(
             matches!(text_preview(longer.as_bytes(), Some(longer.len() as u64)),
             PreviewData::Text { truncated: true, counts: Some((2, n)), .. } if n == TEXT_PREVIEW_CHARS + 2)
