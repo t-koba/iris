@@ -491,13 +491,10 @@ async fn local_directory_move_to_drive_fails_closed_before_overwrite() {
         if with_child {
             std::fs::write(&source_file, AFTER).unwrap();
         }
-        let source_ref = ObjectRef {
-            display_path: source.path().to_str().unwrap().into(),
-            ..fixture
-                .runtime
-                .object_ref_for_drop_path(source.path())
-                .unwrap()
-        };
+        let source_ref = fixture
+            .runtime
+            .object_ref_for_drop_path(source.path())
+            .unwrap();
         let job_id = fixture.track_pending_job(9_101_006 + index as u64);
         let (outcome, receipts) = Arc::clone(&fixture.runtime)
             .apply_pending_item_recording(

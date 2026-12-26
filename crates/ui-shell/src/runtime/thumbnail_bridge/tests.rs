@@ -527,8 +527,7 @@ async fn missing_session_cache_never_falls_back_to_plaintext() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = temp.path().join("sample.png");
     image::RgbImage::new(32, 32).save(&path).unwrap();
-    let mut object = runtime.object_ref_for_drop_path(&path).unwrap();
-    object.display_path = path.to_str().unwrap().into();
+    let object = runtime.object_ref_for_drop_path(&path).unwrap();
     let hint = ThumbnailHint {
         max_dimension: 16,
         preferred_formats: vec![ImageFormat::Jpeg],

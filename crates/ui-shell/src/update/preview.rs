@@ -458,8 +458,7 @@ mod tests {
         )
         .unwrap();
         let runtime = app_runtime();
-        let mut object = runtime.object_ref_for_drop_path(&path).unwrap();
-        object.display_path = path.to_str().unwrap().to_owned();
+        let object = runtime.object_ref_for_drop_path(&path).unwrap();
 
         let visual = load_video_preview(
             runtime,
@@ -517,8 +516,7 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
 
         let runtime = app_runtime();
-        let mut object = runtime.object_ref_for_drop_path(&path).unwrap();
-        object.display_path = path.to_str().unwrap().to_owned();
+        let object = runtime.object_ref_for_drop_path(&path).unwrap();
         let preview = load_video_preview(
             runtime,
             &object,
@@ -549,9 +547,7 @@ mod tests {
         )
         .unwrap();
         let runtime = app_runtime();
-        let mut object = runtime.object_ref_for_drop_path(&path).unwrap();
-        // Selection entries carry absolute display paths, unlike adapter references.
-        object.display_path = path.to_str().unwrap().to_owned();
+        let object = runtime.object_ref_for_drop_path(&path).unwrap();
         let cached = iced_image::Handle::from_rgba(1, 1, vec![1, 2, 3, 255]);
         let mode = PreviewLoadMode {
             wants_visual: true,
@@ -598,8 +594,7 @@ mod tests {
         }
 
         let runtime = app_runtime();
-        let mut object = runtime.object_ref_for_drop_path(&path).unwrap();
-        object.display_path = path.to_str().unwrap().to_owned();
+        let object = runtime.object_ref_for_drop_path(&path).unwrap();
         let cached = iced_image::Handle::from_rgba(1, 1, vec![1, 2, 3, 255]);
         let preview = load_pdf_preview(
             runtime,

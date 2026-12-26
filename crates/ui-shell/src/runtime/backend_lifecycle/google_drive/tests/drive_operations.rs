@@ -76,8 +76,7 @@ impl DriveRelayFixture {
         Result<TransferItemOutcome, TransferFailure>,
         Vec<crate::undo::UndoItem>,
     ) {
-        let mut source = self.runtime.object_ref_for_drop_path(&self.source).unwrap();
-        source.display_path = self.source.to_string_lossy().into_owned();
+        let source = self.runtime.object_ref_for_drop_path(&self.source).unwrap();
         Arc::clone(&self.runtime)
             .apply_pending_item_recording(
                 JobId(job),
@@ -296,8 +295,7 @@ async fn directory_copy_into_a_folder_shortcut_preserves_escaped_child_names() {
             .0
             .starts_with("pending:"));
 
-        let mut source = runtime.object_ref_for_drop_path(&source_dir).unwrap();
-        source.display_path = source_dir.to_string_lossy().into_owned();
+        let source = runtime.object_ref_for_drop_path(&source_dir).unwrap();
         let item = PendingFileItem::new(source, directory_string.clone());
         let (result, ()) = tokio::join!(
             Arc::clone(runtime).apply_pending_item(

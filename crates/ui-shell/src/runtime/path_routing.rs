@@ -300,8 +300,14 @@ impl AppRuntime {
     }
 
     pub fn object_ref_for_drop_path(&self, path: &Path) -> Result<ObjectRef, String> {
-        let resolved = self.resolve_backend(path);
-        self.object_ref_for_path(path, &resolved)
+        // Pending transfers use absolute UI paths, just like pane selections.
+        // Only the adapter receives a path relative to its registered root.
+        let mut source = self.object_ref_for_display_path(path, false)?;
+        source
+            .ensure_operable()
+            .map_err(|error| error.to_string())?;
+        source.display_path = path.to_string_lossy().into_owned();
+        Ok(source)
     }
 
     pub(super) fn source_object_ref(

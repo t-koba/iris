@@ -46,13 +46,15 @@ async fn failed_ssh_setup_is_shared_by_siblings_but_not_the_next_copy() {
     std::fs::create_dir(&mount).unwrap();
     let src = mount.join("photo.jpg");
     std::fs::write(&src, b"jpeg").unwrap();
-    let dst = temp.path().join("copy.jpg");
     let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut map = mapping(&mount);
     map.host = "127.0.0.1".into();
     map.ssh_port = server.local_addr().unwrap().port();
     map.auth = crate::remote_transport::SshAuthKind::DefaultKey;
-    let runtime = AppRuntime::initialize();
+    let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
+    runtime
+        .register_network_mount(&mount, NetworkMountProtocol::Nfs)
+        .unwrap();
     runtime.set_remote_transport_mappings(vec![map]);
     let attempts = std::sync::atomic::AtomicUsize::new(0);
     let reject = async {
@@ -63,11 +65,29 @@ async fn failed_ssh_setup_is_shared_by_siblings_but_not_the_next_copy() {
         }
     };
     let copy = async {
-        let cancel = CancellationToken::new();
+        let source = runtime.object_ref_for_drop_path(&src).unwrap();
         for job in [JobId(1), JobId(2)] {
-            let read = || runtime.mapped_download(&job, &cancel, &src, &dst);
-            let (a, b) = tokio::join!(read(), read());
-            assert!(a.is_none() && b.is_none() && read().await.is_none());
+            let copy_item = |index| {
+                let dst = temp.path().join(format!("copy-{}-{index}.jpg", job.0));
+                runtime.clone().apply_pending_item(
+                    job.clone(),
+                    index,
+                    PendingFileItem::new(source.clone(), dst.to_string_lossy().into_owned()),
+                    false,
+                    ConflictResolution::Fail,
+                    0,
+                )
+            };
+            let (a, b) = tokio::join!(copy_item(0), copy_item(1));
+            for result in [a, b, copy_item(2).await] {
+                let outcome = result.unwrap();
+                assert!(outcome.undoable && outcome.install_receipt.is_some());
+                assert_eq!(
+                    std::fs::read(outcome.installed_path.unwrap()).unwrap(),
+                    b"jpeg"
+                );
+            }
+            runtime.complete_job(&job);
         }
     };
     tokio::select! {
