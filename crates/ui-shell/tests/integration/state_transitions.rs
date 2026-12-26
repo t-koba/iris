@@ -7,7 +7,8 @@ use iris_ui_shell::messages::{
     ConflictMessage, DialogMessage, Message, PaneMessage, SettingsMessage, SidebarMessage,
 };
 use iris_ui_shell::state::{
-    PreviewData, PreviewPosition, PropertiesPosition, SettingsSection, SidebarDropTarget,
+    DialogState, PreviewData, PreviewPosition, PropertiesPosition, SettingsSection,
+    SidebarDropTarget,
 };
 
 #[test]
@@ -201,14 +202,6 @@ fn primary_messages_keep_state_transitions_stable() {
         Message::Dialog(DialogMessage::Close),
     );
 
-    let state = state_with_conflict_dialog();
-    let Some(iris_ui_shell::state::DialogState::Conflict { prompt, .. }) = &state.active_dialog
-    else {
-        unreachable!()
-    };
-    let toggle = Message::Conflict(prompt.clone(), ConflictMessage::ToggleRememberChoice);
-    run_transition("transition__conflict_toggle_remember", state, toggle);
-
     run_transition(
         "transition__delete_toggle_use_trash",
         state_with_delete_dialog(),
@@ -226,6 +219,26 @@ fn primary_messages_keep_state_transitions_stable() {
         sample_state(),
         Message::ModifiersChanged(iced::keyboard::Modifiers::SHIFT),
     );
+}
+
+#[test]
+fn applying_to_all_keeps_the_same_conflict_open() {
+    let mut state = state_with_conflict_dialog();
+    let Some(DialogState::Conflict {
+        prompt,
+        remember_choice: false,
+    }) = &state.active_dialog
+    else {
+        panic!("expected a single-file conflict");
+    };
+    let original = prompt.clone();
+    let toggle = Message::Conflict(original.clone(), ConflictMessage::ToggleRememberChoice);
+    let _ = iris_ui_shell::update::update(&mut state, toggle);
+    assert!(matches!(
+        &state.active_dialog,
+        Some(DialogState::Conflict { prompt, remember_choice: true })
+            if std::sync::Arc::ptr_eq(prompt, &original)
+    ));
 }
 
 #[test]
