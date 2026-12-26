@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -305,14 +306,27 @@ def cargo_about_config(target: str, tree_output: str) -> str:
 def run_json(argv: list[str], output: Path, *, timeout: int = 300) -> tuple[dict, str]:
     env = os.environ.copy()
     env["CARGO_TERM_COLOR"] = "never"
-    try:
-        result = subprocess.run([*argv, "--output-file", str(output)], cwd=ROOT, env=env,
-                                capture_output=True, timeout=timeout, check=False)
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise ValueError(f"could not run {argv[0]}: {error}") from error
-    require(len(result.stdout) <= MAX_CARGO_ABOUT_BYTES
-            and len(result.stderr) <= MAX_CARGO_ABOUT_BYTES,
-            "Cargo notice command output exceeds the bounded size")
+    delays = json.loads(POLICY.read_text(encoding="utf-8"))["cargo_notice_retry_seconds"]
+    require(isinstance(delays, list) and all(type(d) is int and d >= 0 for d in delays),
+            "invalid Cargo notice retry delays")
+    deadline = time.monotonic() + timeout
+    for delay in [*delays, None]:
+        try:
+            result = subprocess.run([*argv, "--output-file", str(output)], cwd=ROOT, env=env,
+                                    capture_output=True, timeout=deadline - time.monotonic(), check=False)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise ValueError(f"could not run {argv[0]}: {error}") from error
+        require(len(result.stdout) <= MAX_CARGO_ABOUT_BYTES
+                and len(result.stderr) <= MAX_CARGO_ABOUT_BYTES,
+                "Cargo notice command output exceeds the bounded size")
+        # cargo-about can exit successfully with generic SPDX text after a failed fetch.
+        # Never merge attempts or replace the checks on the final catalog.
+        if (delay is None or time.monotonic() + delay >= deadline
+                or not re.search(rb"http status: (?:408|429|500|502|503|504)\b", result.stderr)):
+            break
+        output.unlink(missing_ok=True)
+        print(f"Retrying upstream license retrieval in {delay}s", file=sys.stderr)
+        time.sleep(delay)
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).decode("utf-8", "replace")[:4096].strip()
         raise ValueError("Cargo license resolution failed; unresolved crates must be resolved, not skipped"

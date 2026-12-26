@@ -355,18 +355,20 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "pinned bytes"):
             notices.load_font_notices()
 
-    def test_cargo_about_json_uses_output_file(self):
+    def test_cargo_about_discards_fallback_catalog_after_transient_fetch_failure(self):
         output = self.root / "about.json"
+        warnings = iter([b"failed to send request: http status: 503", b""])
 
         def run(argv, **kwargs):
             self.assertEqual(argv[-2:], ["--output-file", str(output)])
-            self.assertTrue(kwargs["capture_output"])
-            output.write_text('{"crates": []}', encoding="utf-8")
-            return notices.subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
+            self.assertFalse(output.exists())
+            warning = next(warnings)
+            output.write_text(json.dumps({"fallback": bool(warning)}), encoding="utf-8")
+            return notices.subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=warning)
 
-        with patch.object(notices.subprocess, "run", side_effect=run):
+        with patch.object(notices.subprocess, "run", side_effect=run), patch.object(notices.time, "sleep"):
             self.assertEqual(notices.run_json(["cargo", "about", "generate"], output),
-                             ({"crates": []}, ""))
+                             ({"fallback": False}, ""))
 
     def test_cargo_authors_are_not_used_as_copyright_evidence(self):
         self.package["authors"] = ["Alpha Author"]
