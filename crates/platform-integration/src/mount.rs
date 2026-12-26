@@ -91,7 +91,7 @@ pub fn list_mounted_volumes() -> Result<Vec<MountedVolume>, PlatformError> {
 pub fn is_local_filesystem(path: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {
-        let Ok(table) = std::fs::read_to_string("/proc/mounts") else {
+        let Ok(table) = linux_mount_table() else {
             return false;
         };
         is_local_linux_mount(path, &table)
@@ -183,25 +183,18 @@ fn is_known_local_linux_filesystem(fs: &str) -> bool {
 #[cfg(target_os = "linux")]
 fn is_linux_mount_allowed(
     path: &Path,
-    table: &str,
+    table: &[u8],
     filesystem_is_allowed: fn(&str) -> bool,
 ) -> bool {
-    let candidates = table
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            fields.next()?;
-            let mount = PathBuf::from(unescape_proc_mount_path(fields.next()?));
-            let fs = fields.next()?;
-            path.starts_with(&mount)
-                .then_some((mount, filesystem_is_allowed(fs)))
-        })
+    let candidates = linux_mounts(table)
+        .filter(|entry| path.starts_with(&entry.root))
+        .map(|entry| (entry.root, filesystem_is_allowed(entry.fs)))
         .collect();
     is_longest_mount_allowed(candidates)
 }
 
 #[cfg(target_os = "linux")]
-fn is_local_linux_mount(path: &Path, table: &str) -> bool {
+fn is_local_linux_mount(path: &Path, table: &[u8]) -> bool {
     is_linux_mount_allowed(path, table, is_known_local_linux_filesystem)
 }
 
@@ -215,7 +208,7 @@ fn is_known_local_or_network_linux_filesystem(fs: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn is_known_local_or_network_linux_mount(path: &Path, table: &str) -> bool {
+fn is_known_local_or_network_linux_mount(path: &Path, table: &[u8]) -> bool {
     is_linux_mount_allowed(path, table, is_known_local_or_network_linux_filesystem)
 }
 
@@ -227,7 +220,7 @@ pub fn is_known_local_or_network_filesystem(path: &Path) -> bool {
     if let Some(known_network_mount) = known_gvfs_network_path(path) {
         return known_network_mount;
     }
-    let Ok(table) = std::fs::read_to_string("/proc/mounts") else {
+    let Ok(table) = linux_mount_table() else {
         return false;
     };
     is_known_local_or_network_linux_mount(path, &table)
@@ -775,29 +768,69 @@ fn macos_remote_mount(entry: &libc::statfs) -> Option<RemoteMountInfo> {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_volume(line: &str) -> Option<MountedVolume> {
-    let mut fields = line.split_ascii_whitespace();
-    let source = fields.next()?;
-    let mount_path = PathBuf::from(unescape_proc_mount_path(fields.next()?));
-    let fs = fields.next()?;
+fn linux_mount_table() -> std::io::Result<Vec<u8>> {
+    std::fs::read("/proc/self/mounts")
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxMount<'a> {
+    root: PathBuf,
+    fs: &'a str,
+    source: &'a [u8],
+    options: &'a [u8],
+}
+
+// Linux show_vfsmnt separates fields with literal spaces. Neither Unicode
+// whitespace nor invalid UTF-8 splits a native name or hides a deeper mount.
+#[cfg(target_os = "linux")]
+fn linux_mounts(table: &[u8]) -> impl Iterator<Item = LinuxMount<'_>> {
+    table.split(|&b| b == b'\n').filter_map(|line| {
+        let mut fields = line.split(|&b| b == b' ');
+        let source = fields.next()?;
+        let root = PathBuf::from(proc_field(fields.next()?));
+        let fs = std::str::from_utf8(fields.next()?).unwrap_or_default();
+        Some(LinuxMount {
+            root,
+            fs,
+            source,
+            options: fields.next().unwrap_or_default(),
+        })
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_mount_root(path: &Path) -> std::io::Result<PathBuf> {
+    let table = linux_mount_table()?;
+    linux_mounts(&table)
+        .map(|entry| entry.root)
+        .filter(|root| path.starts_with(root))
+        .max_by_key(|root| root.components().count())
+        .ok_or_else(|| std::io::Error::other("missing source mount"))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_volume(entry: LinuxMount<'_>) -> Option<MountedVolume> {
+    let LinuxMount {
+        root: mount_path,
+        fs,
+        source,
+        options,
+    } = entry;
     if is_linux_system_mount(&mount_path, fs) {
         return None;
     }
     let kind = linux_volume_kind(fs);
     let remote = match kind {
         VolumeKind::Smb => {
-            let username = fields
-                .next()
-                .unwrap_or_default()
-                .split(',')
-                .find_map(|opt| opt.strip_prefix("username="))
-                .map(unescape_proc_mount_path);
-            smb_mount_info(
-                unescape_proc_mount_path(source).trim_start_matches("//"),
-                username,
-            )
+            let username = options
+                .split(|&b| b == b',')
+                .find_map(|opt| opt.strip_prefix(b"username="))
+                .and_then(|user| proc_field(user).into_string().ok());
+            proc_field(source)
+                .to_str()
+                .and_then(|name| smb_mount_info(name.trim_start_matches("//"), username))
         }
-        VolumeKind::Nfs => nfs_mount_info(&unescape_proc_mount_path(source)),
+        VolumeKind::Nfs => proc_field(source).to_str().and_then(nfs_mount_info),
         _ => None,
     };
     Some(MountedVolume {
@@ -815,10 +848,10 @@ fn linux_volume(line: &str) -> Option<MountedVolume> {
 
 #[cfg(target_os = "linux")]
 fn list_mounted_volumes_linux() -> Result<Vec<MountedVolume>, PlatformError> {
-    let mounts = std::fs::read_to_string("/proc/mounts").map_err(|error| PlatformError::Mount {
-        message: format!("failed to read /proc/mounts: {error}"),
+    let mounts = linux_mount_table().map_err(|error| PlatformError::Mount {
+        message: format!("failed to read /proc/self/mounts: {error}"),
     })?;
-    let mut volumes: Vec<_> = mounts.lines().filter_map(linux_volume).collect();
+    let mut volumes: Vec<_> = linux_mounts(&mounts).filter_map(linux_volume).collect();
     volumes.extend(gvfs_volumes());
 
     sort_mounted_volumes(&mut volumes);
@@ -975,12 +1008,27 @@ fn is_linux_system_mount(mount_path: &Path, fs_type: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn unescape_proc_mount_path(value: &str) -> String {
-    value
-        .replace("\\040", " ")
-        .replace("\\011", "\t")
-        .replace("\\012", "\n")
-        .replace("\\134", "\\")
+fn proc_field(mut field: &[u8]) -> std::ffi::OsString {
+    use std::os::unix::ffi::OsStringExt;
+    let mut bytes = Vec::with_capacity(field.len());
+    while let Some(i) = field.iter().position(|&b| b == b'\\') {
+        bytes.extend_from_slice(&field[..i]);
+        field = &field[i + 1..];
+        bytes.push(match field.get(..3) {
+            Some(b"040") => b' ',
+            Some(b"011") => b'\t',
+            Some(b"012") => b'\n',
+            Some(b"134") => b'\\',
+            Some(b"043") => b'#',
+            _ => {
+                bytes.push(b'\\');
+                continue;
+            }
+        });
+        field = &field[3..];
+    }
+    bytes.extend_from_slice(field);
+    std::ffi::OsString::from_vec(bytes)
 }
 
 #[cfg(target_os = "windows")]
@@ -1086,13 +1134,18 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn cloud_fuse_mounts_are_not_confirmed_local() {
-        let table = "disk / ext4 rw 0 0\ncloud /mnt/cloud fuse.rclone rw 0 0\n";
+        use std::os::unix::ffi::OsStrExt;
+        let table = b"disk / ext4 rw 0 0\ncloud /mnt/cloud\xc2\xa0drive fuse.rclone rw 0 0\nusb /mnt/\xff fuse.unknown rw 0 0\n";
+        assert!(!is_local_linux_mount(
+            Path::new(std::ffi::OsStr::from_bytes(b"/mnt/\xff/photo")),
+            table
+        ));
         assert!(is_local_linux_mount(
             Path::new("/home/user/photo.jpg"),
             table
         ));
         assert!(!is_local_linux_mount(
-            Path::new("/mnt/cloud/photo.jpg"),
+            Path::new("/mnt/cloud\u{a0}drive/photo.jpg"),
             table
         ));
     }
@@ -1107,7 +1160,8 @@ mod tests {
             "server:/photos /mnt/sshfs fuse.sshfs rw 0 0\n",
             "server /mnt/dav davfs rw 0 0\n",
             "cloud /mnt/cloud fuse.rclone rw 0 0\n",
-        );
+        )
+        .as_bytes();
         for path in [
             "/home/user/photo.jpg",
             "/mnt/nfs/photo.jpg",
@@ -1156,25 +1210,21 @@ mod tests {
             share_path: "/My Photos".into(),
             username: None,
         };
-        let mut volumes = vec![
-            linux_volume(r"other:/My\040Photos /mnt/a nfs rw").unwrap(),
-            linux_volume(r"nas:/My\040Photos /mnt/My\040Photos nfs4 rw").unwrap(),
-        ];
+        let table = b"other:/My\\040Photos /mnt/a nfs rw\nnas:/My\\040Photos /mnt/My\\040Photos nfs4 rw\n//nas/Team\\040Photos /mnt/b cifs rw,username=user\n";
+        let mut volumes: Vec<_> = linux_mounts(table).filter_map(linux_volume).collect();
+        let smb = volumes[2].remote.as_ref().unwrap();
+        assert_eq!(smb.remote_path, "Team Photos");
+        assert_eq!(smb.username.as_deref(), Some("user"));
         assert_eq!(
             find_existing_network_mount(&volumes, &request)
                 .unwrap()
                 .mount_path,
             Path::new("/mnt/My Photos")
         );
-        volumes.push(linux_volume(r"/dev/sdb /mnt/My\040Photos ext4 rw").unwrap());
+        volumes
+            .extend(linux_mounts(b"/dev/\xff /mnt/My\\040Photos ext4 rw").filter_map(linux_volume));
         sort_mounted_volumes(&mut volumes);
         assert!(find_existing_network_mount(&volumes, &request).is_none());
-        let smb = linux_volume(r"//nas/Team\040Photos /mnt/b cifs rw,username=user")
-            .unwrap()
-            .remote
-            .unwrap();
-        assert_eq!(smb.remote_path, "Team Photos");
-        assert_eq!(smb.username.as_deref(), Some("user"));
     }
 
     #[test]

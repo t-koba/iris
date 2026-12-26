@@ -354,14 +354,7 @@ fn trash_root(path: &Path, dev: u64) -> io::Result<(File, PathBuf)> {
     if home.metadata()?.dev() == dev {
         return Ok((owned_dir(&home, "Trash")?, path.to_owned()));
     }
-    let table = std::fs::read_to_string("/proc/self/mounts")?;
-    let top = table
-        .lines()
-        .filter_map(|line| line.split_whitespace().nth(1))
-        .map(|p| PathBuf::from(crate::mount::unescape_proc_mount_path(p)))
-        .filter(|p| path.starts_with(p))
-        .max_by_key(|p| p.components().count())
-        .ok_or_else(|| io::Error::other("missing source mount"))?;
+    let top = crate::mount::linux_mount_root(path)?;
     let dir = File::from(fs::open(&top, DIRECTORY, Mode::empty())?);
     if dir.metadata()?.dev() != dev {
         return Err(io::Error::other("source mount changed"));
