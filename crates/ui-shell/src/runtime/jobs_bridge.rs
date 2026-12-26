@@ -820,10 +820,6 @@ mod tests {
         std::fs::write(&source, b"retained payload").unwrap();
         let mut object =
             crate::test_support::local_entry(source.to_str().unwrap(), false).object_ref;
-        #[cfg(windows)]
-        {
-            object.key.backend_id = local_backend_for_path(&source).0;
-        }
         object.local_path_is_lossy = lossy;
         PendingFileItem::new(object, destination.to_str().unwrap().to_owned())
     }

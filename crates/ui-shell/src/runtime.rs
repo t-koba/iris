@@ -720,7 +720,7 @@ fn default_local_root() -> PathBuf {
 }
 
 #[cfg(windows)]
-fn local_backend_for_path(path: &Path) -> (BackendId, PathBuf) {
+pub(crate) fn local_backend_for_path(path: &Path) -> (BackendId, PathBuf) {
     use std::path::{Component, Prefix};
 
     let mut components = path.components();

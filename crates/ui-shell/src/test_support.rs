@@ -11,6 +11,9 @@ pub(crate) fn local_object_ref(path: &str) -> ObjectRef {
         context: None,
         local_path_is_lossy: false,
         key: ObjectKey {
+            #[cfg(windows)]
+            backend_id: crate::runtime::local_backend_for_path(std::path::Path::new(path)).0,
+            #[cfg(not(windows))]
             backend_id: BackendId("local".to_string()),
             stable_id: StableId(path.to_string()),
         },

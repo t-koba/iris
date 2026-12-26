@@ -820,7 +820,7 @@ jobs:
         shell: bash
         run: |
           tests=(
-            update::jobs::tests::move_and_retry::move_inspection_binds_checks_and_operations_to_one_selection_and_attempt
+            update::tests::transfers::restarted_transfers_only_undo_fresh_installs
             runtime::jobs_bridge::tests::move_inspection_pages_recorded_names_without_files
             update::undo_ops::tests::trash_redo_passes_fresh_receipts_to_next_undo
             runtime::directory::tests::local_breadcrumbs_start_at_the_drive
