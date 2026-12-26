@@ -308,25 +308,11 @@ where
 {
     loop {
         wait_for_resume_or_cancel(pause_rx.clone(), cancel_token.clone()).await?;
-        {
-            let operation_future = operation();
-            tokio::pin!(operation_future);
-            loop {
-                tokio::select! {
-                    result = &mut operation_future => return result,
-                    () = cancel_token.cancelled() => return transfer_canceled(),
-                    changed = pause_rx.changed() => {
-                        changed.map_err(|_| {
-                            BackendError::Internal(Box::new(std::io::Error::new(
-                                std::io::ErrorKind::BrokenPipe,
-                                "pause control channel closed",
-                            )))
-                        })?;
-                        if *pause_rx.borrow() {
-                            break;
-                        }
-                    }
-                }
+        tokio::select! {
+            result = operation() => return result,
+            () = cancel_token.cancelled() => return transfer_canceled(),
+            paused = wait_for_pause_state(&mut pause_rx, true) => {
+                paused.map_err(|error| BackendError::Internal(Box::new(error)))?;
             }
         }
     }
@@ -391,23 +377,29 @@ pub(crate) async fn wait_for_resume_or_cancel(
     mut pause_rx: watch::Receiver<bool>,
     cancel_token: CancellationToken,
 ) -> Result<(), BackendError> {
-    loop {
-        if cancel_token.is_cancelled() {
-            return transfer_canceled();
-        }
-        if !*pause_rx.borrow() {
-            return Ok(());
-        }
-        tokio::select! {
-            changed = pause_rx.changed() => changed.map_err(|_| {
-                BackendError::Internal(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "pause control channel closed",
-                )))
-            })?,
-            () = cancel_token.cancelled() => return transfer_canceled(),
+    tokio::select! {
+        biased;
+        () = cancel_token.cancelled() => transfer_canceled(),
+        resumed = wait_for_pause_state(&mut pause_rx, false) => {
+            resumed.map_err(|error| BackendError::Internal(Box::new(error)))
         }
     }
+}
+
+pub(crate) async fn wait_for_pause_state(
+    pause: &mut watch::Receiver<bool>,
+    paused: bool,
+) -> std::io::Result<()> {
+    pause
+        .wait_for(|state| *state == paused)
+        .await
+        .map(|_| ())
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "pause control channel closed",
+            )
+        })
 }
 
 pub(crate) fn transfer_canceled<T>() -> Result<T, BackendError> {

@@ -30,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info_span, warn, Instrument};
 
 type CancelFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
-type PauseFuture = Pin<Box<dyn Future<Output = Result<(), watch::error::RecvError>> + Send>>;
+type PauseFuture = Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>>;
 
 #[derive(Debug)]
 pub struct TransferResult {
@@ -163,41 +163,20 @@ impl AsyncRead for ProgressReader {
         }
 
         while *this.pause_rx.borrow() {
-            if this.wait_for_resume.is_none() {
+            let resume = this.wait_for_resume.get_or_insert_with(|| {
                 let mut pause_rx = this.pause_rx.clone();
-                this.wait_for_resume = Some(Box::pin(async move {
-                    loop {
-                        pause_rx.changed().await?;
-                        if !*pause_rx.borrow() {
-                            return Ok(());
-                        }
-                    }
-                }));
-            }
-
-            match this
-                .wait_for_resume
-                .as_mut()
-                .expect("pause future must exist")
-                .as_mut()
-                .poll(cx)
-            {
-                Poll::Ready(Ok(())) => {
-                    this.wait_for_resume = None;
-                }
-                Poll::Ready(Err(_)) => {
-                    return Poll::Ready(Err(std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        "pause control channel closed",
-                    )));
-                }
-                Poll::Pending => return Poll::Pending,
-            }
-
+                Box::pin(
+                    async move { crate::chunked::wait_for_pause_state(&mut pause_rx, false).await },
+                )
+            });
+            std::task::ready!(resume.as_mut().poll(cx))?;
+            this.wait_for_resume = None;
             if this.cancel_token.is_cancelled() {
                 return this.canceled();
             }
         }
+        // Resume can wake the reader before it polls the waiter again.
+        this.wait_for_resume = None;
 
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
