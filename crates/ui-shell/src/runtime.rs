@@ -18,9 +18,11 @@ mod remote_paths;
 mod remote_shortcuts;
 #[cfg(windows)]
 pub(crate) use remote_shortcuts::MoveConnection;
+mod media_worker;
 mod retained_move;
 #[cfg(target_os = "linux")]
 pub(crate) mod shared_thumbnail_cache;
+pub use media_worker::run_media_worker;
 mod thumbnail_bridge;
 mod transfer_driver;
 mod transfer_verify;

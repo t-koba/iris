@@ -533,7 +533,10 @@ fn classify_content_type(content_type: Option<&str>) -> Option<MediaFormat> {
     }
 }
 
-fn classify_for_local_path(file_path: &Path, content_type: Option<&str>) -> Option<MediaFormat> {
+pub fn classify_for_local_path(
+    file_path: &Path,
+    content_type: Option<&str>,
+) -> Option<MediaFormat> {
     let by_extension = MediaFormat::from_path(file_path);
     // RAW extensions win over MIME so DNG is not treated as image/tiff.
     if by_extension == Some(MediaFormat::Raw) {

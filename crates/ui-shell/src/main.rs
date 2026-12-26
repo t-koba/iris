@@ -28,6 +28,9 @@ const MATERIAL_SYMBOLS_OUTLINED: &[u8] =
     include_bytes!("../../../assets/fonts/MaterialSymbolsOutlined-subset.ttf");
 
 fn main() -> iced::Result {
+    if iris_ui_shell::runtime::run_media_worker() {
+        return Ok(());
+    }
     iris_ui_shell::observability::init_tracing();
 
     let builder = application(app::init, app::update, app::view)
