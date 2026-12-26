@@ -176,7 +176,7 @@ pub fn process_pending_operation(state: &mut AppState) -> Task<Message> {
         return Task::none();
     }
 
-    if pending.conflict_check_pending {
+    if pending.conflict_check.is_some() {
         return Task::none();
     }
 
@@ -190,6 +190,10 @@ pub fn process_pending_operation(state: &mut AppState) -> Task<Message> {
 
     // No conflict policy yet: check conflicts one file at a time.
     let Some(resolution) = pending.remember_resolution.clone() else {
+        // Resume can also enter here while the previous item is still running.
+        if pending.in_flight != 0 {
+            return Task::none();
+        }
         let Some(index) = pending.next_index() else {
             return Task::none();
         };
@@ -200,10 +204,10 @@ pub fn process_pending_operation(state: &mut AppState) -> Task<Message> {
             return dispatch_pending_item(pending, index, ConflictResolution::Fail);
         }
         let item = pending.items[index].clone();
-        let job_id = pending.job_id.clone();
+        let request = std::sync::Arc::new(());
         let failure_title = tr("file-operation-failed-title");
         if let Some(pending) = &mut state.pending_operation {
-            pending.conflict_check_pending = true;
+            pending.conflict_check = Some(request.clone());
             pending.failure_titles.insert(index, failure_title);
         }
         let guidance = app_runtime().backend_error_guidance();
@@ -213,7 +217,7 @@ pub fn process_pending_operation(state: &mut AppState) -> Task<Message> {
                     .conflict_metadata(&item.source, &item.destination_path, &guidance)
                     .await
             },
-            move |result| Message::ConflictCheckCompleted(job_id.clone(), index, result),
+            move |result| Message::ConflictCheckCompleted(request.clone(), result),
         );
     };
 
@@ -448,7 +452,7 @@ pub fn apply_conflict_resolution(
     let Some(index) = pending.take_next_index() else {
         return Task::none();
     };
-    pending.conflict_check_pending = false;
+    pending.conflict_check = None;
     dispatch_pending_item(pending, index, resolution)
 }
 

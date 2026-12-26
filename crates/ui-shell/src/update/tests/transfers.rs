@@ -512,7 +512,7 @@ async fn absent_conflict_check_cannot_authorize_a_later_overwrite() {
     let (job, checked) = check_one_item_copy(&mut state, &src, &dst, None).await;
     assert!(matches!(
         checked,
-        Message::ConflictCheckCompleted(_, _, Ok(None))
+        Message::ConflictCheckCompleted(_, Ok(None))
     ));
     std::fs::write(&dst, b"winner").unwrap();
     let results = collect_task_messages(update(&mut state, checked)).await;
@@ -520,6 +520,30 @@ async fn absent_conflict_check_cannot_authorize_a_later_overwrite() {
     assert!(results
         .iter()
         .any(|m| matches!(m, Message::PendingItemCompleted(_, _, _, Err(_)))));
+    drop(update(&mut state, JobMessage::Cancel(job).into()));
+}
+
+#[tokio::test]
+async fn resume_rechecks_the_destination_before_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("source");
+    let dst = dir.path().join("destination");
+    std::fs::write(&src, b"new").unwrap();
+    let mut state = AppState::default();
+    let (job, old) = check_one_item_copy(&mut state, &src, &dst, None).await;
+    drop(update(&mut state, JobMessage::Pause(job.clone()).into()));
+    std::fs::write(&dst, b"winner").unwrap();
+    let resumed = update(&mut state, JobMessage::Resume(job.clone()).into());
+    assert!(collect_task_messages(update(&mut state, old))
+        .await
+        .is_empty());
+    for result in collect_task_messages(resumed).await {
+        drop(update(&mut state, result));
+    }
+    assert!(matches!(
+        state.active_dialog,
+        Some(DialogState::Conflict { .. })
+    ));
     drop(update(&mut state, JobMessage::Cancel(job).into()));
 }
 
@@ -541,9 +565,16 @@ fn first_transfer_failure_keeps_its_launch_locale() {
     let stat_error = tr("backend-error-permission");
     // Construct (but never poll) the conflict check and the first transfer it dispatches.
     drop(process_pending_operation(&mut state));
+    let request = state
+        .pending_operation
+        .as_ref()
+        .unwrap()
+        .conflict_check
+        .clone()
+        .unwrap();
     drop(update(
         &mut state,
-        Message::ConflictCheckCompleted(job_id.clone(), 0, Ok(None)),
+        Message::ConflictCheckCompleted(request, Ok(None)),
     ));
     assert_eq!(state.pending_operation.as_ref().unwrap().in_flight, 1);
     let dispatch_generation = app_runtime().cancel_generation(&job_id);
@@ -692,9 +723,16 @@ fn skip_after_a_failed_conflict_check_moves_past_that_file() {
     }
     let _ = process_pending_operation(&mut state);
 
+    let request = state
+        .pending_operation
+        .as_ref()
+        .unwrap()
+        .conflict_check
+        .clone()
+        .unwrap();
     let _ = update(
         &mut state,
-        Message::ConflictCheckCompleted(job_id.clone(), 0, Err("unreachable".to_string())),
+        Message::ConflictCheckCompleted(request, Err("unreachable".to_string())),
     );
     let skip = Message::NotificationChoice(
         state.notifications.last().unwrap().id,
@@ -706,7 +744,7 @@ fn skip_after_a_failed_conflict_check_moves_past_that_file() {
     let pending = state.pending_operation.as_ref().expect("pending");
     assert_eq!(pending.next_index(), Some(1));
     assert_eq!(pending.in_flight, 0);
-    assert!(pending.conflict_check_pending);
+    assert!(pending.conflict_check.is_some());
 }
 
 #[test]

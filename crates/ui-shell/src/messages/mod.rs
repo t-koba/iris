@@ -555,7 +555,7 @@ pub enum Message {
         result: Result<(), String>,
     },
     OpenObjectCompleted(Result<(), String>),
-    ConflictCheckCompleted(JobId, usize, Result<Option<ConflictMetadata>, String>),
+    ConflictCheckCompleted(Arc<()>, Result<Option<ConflictMetadata>, String>),
     /// Windows-only retained Move preparation outcome. The trailing job is the
     /// earlier retained job the new prompt supersedes when confirmed.
     #[cfg(windows)]

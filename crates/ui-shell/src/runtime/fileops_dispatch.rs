@@ -498,11 +498,15 @@ impl AppRuntime {
         let path = Path::new(path);
         let resolved = self.resolve_backend(path);
         let display_path = path.to_string_lossy();
-        if self.negative_cache_contains(
-            &resolved.backend_id,
-            &display_path,
-            NegativeCacheKind::MissingPath,
-        ) {
+        // A transfer decision needs a fresh lookup: another process may have
+        // created the destination since a previous check (including before Pause).
+        if !refresh_transfer_parent
+            && self.negative_cache_contains(
+                &resolved.backend_id,
+                &display_path,
+                NegativeCacheKind::MissingPath,
+            )
+        {
             return Ok(None);
         }
         if resolved.kind == VolumeKind::Local

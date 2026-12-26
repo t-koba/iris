@@ -241,7 +241,8 @@ pub struct PendingFileOperation {
     pub in_flight: usize,
     /// Only settled items, never the live aggregate that includes ongoing transfers.
     pub(crate) committed_bytes: u64,
-    pub conflict_check_pending: bool,
+    /// Identity of the next item's probe, retained through its conflict dialog.
+    pub(crate) conflict_check: Option<std::sync::Arc<()>>,
     pub undo_action: Option<PendingUndoAction>,
     /// Items that failed and wait for Retry, Skip or Abort; nothing new starts meanwhile.
     pub failed: Vec<usize>,
@@ -285,7 +286,7 @@ impl PendingFileOperation {
             job_id,
             in_flight: 0,
             committed_bytes: 0,
-            conflict_check_pending: false,
+            conflict_check: None,
             undo_action,
             failed: Vec::new(),
             retry: Vec::new(),

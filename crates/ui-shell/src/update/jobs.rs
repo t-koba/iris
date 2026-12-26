@@ -284,6 +284,19 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
             {
                 job.state = JobState::Paused;
                 reset_job_speed(job);
+                // Recheck the destination on resume. A reply queued before
+                // Pause must not authorize a dispatch even after Resume.
+                if let Some(pending) = state
+                    .pending_operation
+                    .as_mut()
+                    .filter(|p| p.job_id == job_id)
+                {
+                    pending.conflict_check = None;
+                    if matches!(&state.active_dialog, Some(DialogState::Conflict { prompt, .. }) if prompt.job_id == job_id)
+                    {
+                        state.active_dialog = None;
+                    }
+                }
                 app_runtime().pause_job(&job_id);
             }
         }

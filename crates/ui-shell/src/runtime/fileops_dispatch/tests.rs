@@ -7,9 +7,7 @@ async fn overwrite_distinguishes_empty_files_from_folders() {
     let path = dir.path().join("empty");
     fs::write(&path, []).unwrap();
     let runtime = app_runtime();
-    let source = runtime
-        .object_ref_for_path(&path, &runtime.resolve_backend(&path))
-        .unwrap();
+    let source = runtime.object_ref_for_drop_path(&path).unwrap();
     let conflict = runtime
         .conflict_metadata(
             &source,

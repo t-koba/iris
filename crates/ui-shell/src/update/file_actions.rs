@@ -681,15 +681,23 @@ fn handle_pending_item_completed(state: &mut AppState, message: Message) -> Task
 }
 
 fn handle_conflict_check_completed(state: &mut AppState, message: Message) -> Task<Message> {
-    let Message::ConflictCheckCompleted(job_id, task_index, result) = message else {
+    let Message::ConflictCheckCompleted(request, result) = message else {
         return Task::none();
     };
     let Some(pending) = &mut state.pending_operation else {
         return Task::none();
     };
-    if pending.job_id != job_id || pending.next_index() != Some(task_index) {
+    if !pending
+        .conflict_check
+        .as_ref()
+        .is_some_and(|current| std::sync::Arc::ptr_eq(current, &request))
+    {
         return Task::none();
     }
+    let Some(task_index) = pending.next_index() else {
+        return Task::none();
+    };
+    let job_id = pending.job_id.clone();
     let failure_title = pending
         .failure_titles
         .remove(&task_index)
@@ -699,7 +707,7 @@ fn handle_conflict_check_completed(state: &mut AppState, message: Message) -> Ta
         // again and Skip moves past it.
         let _ = pending.take_next_index();
         pending.failed.push(task_index);
-        pending.conflict_check_pending = false;
+        pending.conflict_check = None;
     }
     match result {
         Ok(Some(conflict)) => {

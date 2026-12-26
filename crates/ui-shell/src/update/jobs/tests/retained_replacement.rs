@@ -136,7 +136,7 @@ fn retained_replacement_persisted_supersedes_only_after_successful_persist() {
         .expect("replacement pending operation");
     assert!(pending.persisted, "the replacement is marked persisted");
     assert!(
-        pending.conflict_check_pending,
+        pending.conflict_check.is_some(),
         "the replacement's pending operation is processed as the Persisted arm does"
     );
     app_runtime().cancel_job(&new_id);
@@ -263,7 +263,7 @@ fn retained_replacement_persist_success_clears_backup_and_starts_replacement() {
     assert_eq!(pending.job_id, new_id);
     assert!(pending.persisted);
     assert!(
-        pending.conflict_check_pending,
+        pending.conflict_check.is_some(),
         "the replacement is processed as the Persisted arm does"
     );
     app_runtime().cancel_job(&new_id);

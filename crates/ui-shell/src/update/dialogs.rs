@@ -58,7 +58,7 @@ pub fn handle_conflict(
         return Task::none();
     };
     if all != *remember_choice
-        || !pending.conflict_check_pending
+        || pending.conflict_check.is_none()
         || pending.job_id != prompt.job_id
         || pending.next_index() != Some(prompt.index)
     {
