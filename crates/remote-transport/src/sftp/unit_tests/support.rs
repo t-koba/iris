@@ -6,11 +6,15 @@
 use super::prelude::*;
 
 use crate::RemoteTransportMapping;
+use russh_sftp::protocol::{Attrs, Packet};
 use std::collections::BTreeMap;
 #[derive(Clone, Default)]
 pub(super) struct MemorySftpServer {
     pub(super) files: Arc<TokioMutex<HashMap<String, Vec<u8>>>>,
     listed: bool,
+    // One shared stage for exercising failed server-side durability.
+    stage: Option<std::path::PathBuf>,
+    advertise_sync: bool,
 }
 
 pub(in crate::sftp) fn memory_ok(id: u32) -> Status {
@@ -34,7 +38,52 @@ impl russh_sftp::server::Handler for MemorySftpServer {
         _version: u32,
         _extensions: HashMap<String, String>,
     ) -> Result<Version, Self::Error> {
-        Ok(Version::new())
+        let mut version = Version::new();
+        if self.advertise_sync {
+            version
+                .extensions
+                .insert("fsync@openssh.com".into(), "1".into());
+        }
+        Ok(version)
+    }
+
+    async fn extended(
+        &mut self,
+        _: u32,
+        request: String,
+        _: Vec<u8>,
+    ) -> Result<Packet, Self::Error> {
+        assert_eq!(request, "fsync@openssh.com");
+        Err(StatusCode::PermissionDenied.into())
+    }
+
+    async fn lstat(&mut self, id: u32, _: String) -> Result<Attrs, Self::Error> {
+        let meta = self
+            .stage
+            .as_ref()
+            .ok_or(StatusCode::NoSuchFile)?
+            .metadata()
+            .unwrap();
+        Ok(Attrs {
+            id,
+            attrs: (&meta).into(),
+        })
+    }
+
+    async fn fstat(&mut self, id: u32, _: HandleId) -> Result<Attrs, Self::Error> {
+        self.lstat(id, String::new()).await
+    }
+
+    async fn write(
+        &mut self,
+        id: u32,
+        _: HandleId,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Result<Status, Self::Error> {
+        assert_eq!(offset, 0);
+        std::fs::write(self.stage.as_ref().unwrap(), data).unwrap();
+        Ok(memory_ok(id))
     }
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
         self.listed = false;
@@ -110,6 +159,13 @@ impl russh_sftp::server::Handler for MemorySftpServer {
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
+        if let Some(stage) = &self.stage {
+            assert_eq!(offset, 0);
+            return Ok(Data {
+                id,
+                data: std::fs::read(stage).unwrap(),
+            });
+        }
         let files = self.files.lock().await;
         let file = files
             .get(std::str::from_utf8(handle.as_bytes()).unwrap())
@@ -144,5 +200,46 @@ pub(in crate::sftp) fn mapping_with_auth(auth: SshAuthKind) -> RemoteTransportMa
         enabled: true,
         auto_detected: false,
         notes: String::new(),
+    }
+}
+
+#[tokio::test]
+async fn move_falls_back_before_writing_but_fails_after_rejected_sync() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut stage = tokio::fs::File::from_std(file.reopen().unwrap());
+    let mut input = &b"payload"[..];
+    for advertise_sync in [false, true] {
+        let (stream, server) = tokio::io::duplex(4096);
+        russh_sftp::server::run(
+            server,
+            MemorySftpServer {
+                stage: Some(file.path().to_owned()),
+                advertise_sync,
+                ..Default::default()
+            },
+        )
+        .await;
+        let client = SftpClient::init(stream, None).await.unwrap();
+        let result = client
+            .try_upload_stage(
+                "/stage",
+                &mut stage,
+                Pin::<&mut &[u8]>::new(&mut input),
+                7,
+                StageUpload::Move { readback: None },
+            )
+            .await;
+        if !advertise_sync {
+            assert!(!result.unwrap());
+            assert_eq!(input, b"payload");
+            assert_eq!(file.as_file().metadata().unwrap().len(), 0);
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error.get_ref().and_then(|e| e.downcast_ref::<SftpError>()),
+                Some(SftpError::Status(status)) if status.status_code == StatusCode::PermissionDenied)
+            );
+            assert_eq!(std::fs::read(file.path()).unwrap(), b"payload");
+        }
     }
 }
