@@ -429,7 +429,6 @@ pub fn state_with_delete_dialog() -> AppState {
     let mut state = sample_state();
     state.active_dialog = Some(DialogState::DeleteConfirmation {
         targets: vec![object_ref("local-main", "/Users/test/Pictures/photo.jpg")],
-        target_names: vec!["photo.jpg".into()],
         use_trash: true,
         can_choose_mode: true,
     });
@@ -537,14 +536,14 @@ fn pane_snapshot(pane: &PaneState) -> PaneSnapshot {
 fn dialog_snapshot(dialog: Option<&DialogState>) -> Option<DialogSnapshot> {
     dialog.map(|dialog| match dialog {
         DialogState::DeleteConfirmation {
-            target_names,
+            targets,
             use_trash,
             ..
         } => DialogSnapshot {
             kind: "DeleteConfirmation".into(),
             summary: format!(
                 "targets={}, use_trash={}",
-                target_names.join(", "),
+                targets.iter().map(|t| t.display_path.as_str()).collect::<Vec<_>>().join(", "),
                 use_trash
             ),
         },

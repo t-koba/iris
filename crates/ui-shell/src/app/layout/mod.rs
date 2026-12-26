@@ -100,11 +100,10 @@ fn view_with_dialog<'a>(
 ) -> Element<'a, Message> {
     let dialog_content = match dialog {
         DialogState::DeleteConfirmation {
-            target_names,
+            targets,
             use_trash,
             can_choose_mode,
-            ..
-        } => dialogs::view_delete_dialog(target_names, *use_trash, *can_choose_mode),
+        } => dialogs::view_delete_dialog(targets, *use_trash, *can_choose_mode),
         DialogState::CreateFolder { input_value } => {
             dialogs::view_create_folder_dialog(input_value, &state.active_pane().current_path)
         }

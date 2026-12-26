@@ -14,7 +14,7 @@
     "thumbnail_cache_limit_mib": 48,
     "active_dialog": {
       "kind": "DeleteConfirmation",
-      "summary": "targets=photo.jpg, use_trash=true"
+      "summary": "targets=/Users/test/Pictures/photo.jpg, use_trash=true"
     },
     "clipboard": null,
     "notifications": [
@@ -136,7 +136,7 @@
     "thumbnail_cache_limit_mib": 48,
     "active_dialog": {
       "kind": "DeleteConfirmation",
-      "summary": "targets=photo.jpg, use_trash=false"
+      "summary": "targets=/Users/test/Pictures/photo.jpg, use_trash=false"
     },
     "clipboard": null,
     "notifications": [

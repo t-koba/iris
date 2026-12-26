@@ -105,7 +105,6 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
         Message::DeleteSelected => {
             let pi = state.active_pane;
             let refs = state.pane(pi).selected_object_refs();
-            let names = state.pane(pi).selected_names();
             if !refs.is_empty() {
                 let modes = match app_runtime().delete_modes(&refs) {
                     Ok(modes) => modes,
@@ -122,7 +121,6 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                 let (use_trash, can_choose_mode) = delete_dialog_modes(modes);
                 state.active_dialog = Some(DialogState::DeleteConfirmation {
                     targets: refs,
-                    target_names: names,
                     use_trash,
                     can_choose_mode,
                 });
@@ -304,9 +302,7 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                 return update(state, Message::Refresh);
             }
         },
-        m @ Message::PerformDelete => {
-            return handle_perform_delete(state, m);
-        }
+        Message::PerformDelete => return handle_perform_delete(state),
         Message::OpenObjectCompleted(Err(error)) => {
             state.add_notification(
                 NotificationSeverity::Error,
@@ -438,71 +434,63 @@ mod delete_policy_tests {
     }
 }
 
-fn handle_perform_delete(state: &mut AppState, message: Message) -> Task<Message> {
-    let Message::PerformDelete = message else {
+fn handle_perform_delete(state: &mut AppState) -> Task<Message> {
+    let Some(DialogState::DeleteConfirmation {
+        targets, use_trash, ..
+    }) = &mut state.active_dialog
+    else {
         return Task::none();
     };
-    let delete_info = if let Some(DialogState::DeleteConfirmation {
-        targets, use_trash, ..
-    }) = &state.active_dialog
-    {
-        Some((targets.clone(), *use_trash))
-    } else {
-        None
-    };
-
+    let targets = std::mem::take(targets);
+    let use_trash = *use_trash;
     state.active_dialog = None;
-    if let Some((targets, use_trash)) = delete_info {
-        let failure_title = tr("notification-delete-failed-title");
-        state.active_pane_mut().clear_selection();
-        // Trash bypasses the adapter and flattens refs into paths for undo.
-        if let Some(error) = targets
-            .iter()
-            .find_map(|target| target.ensure_operable().err())
-        {
-            return Task::done(Message::DeleteCompleted {
-                trashed_items: Vec::new(),
-                failure_title,
-                result: Err(error.to_string()),
-            });
-        }
-        if use_trash && can_record_local_trash_undo(&targets) {
-            let paths = targets
-                .iter()
-                .map(|target| PathBuf::from(&target.display_path))
-                .collect();
-            return Task::perform(trash_paths_for_undo(paths), move |result| match result {
-                Ok(outcome) => {
-                    let result = outcome.failure_message().map_or(Ok(()), Err);
-                    Message::DeleteCompleted {
-                        trashed_items: outcome.items,
-                        failure_title,
-                        result,
-                    }
-                }
-                Err(error) => Message::DeleteCompleted {
-                    trashed_items: Vec::new(),
-                    failure_title,
-                    result: Err(error),
-                },
-            });
-        }
-        let guidance = app_runtime().backend_error_guidance();
-        return Task::perform(
-            async move {
-                app_runtime()
-                    .delete_objects(&targets, use_trash, &guidance)
-                    .await
-            },
-            move |result| Message::DeleteCompleted {
-                trashed_items: Vec::new(),
-                failure_title,
-                result,
-            },
-        );
-    }
+    let failure_title = tr("notification-delete-failed-title");
     state.active_pane_mut().clear_selection();
-    update(state, Message::Refresh)
+    // Trash bypasses the adapter and flattens refs into paths for undo.
+    if let Some(error) = targets
+        .iter()
+        .find_map(|target| target.ensure_operable().err())
+    {
+        return Task::done(Message::DeleteCompleted {
+            trashed_items: Vec::new(),
+            failure_title,
+            result: Err(error.to_string()),
+        });
+    }
+    if use_trash && can_record_local_trash_undo(&targets) {
+        let paths = targets
+            .into_iter()
+            .map(|target| PathBuf::from(target.display_path))
+            .collect();
+        return Task::perform(trash_paths_for_undo(paths), move |result| match result {
+            Ok(outcome) => {
+                let result = outcome.failure_message().map_or(Ok(()), Err);
+                Message::DeleteCompleted {
+                    trashed_items: outcome.items,
+                    failure_title,
+                    result,
+                }
+            }
+            Err(error) => Message::DeleteCompleted {
+                trashed_items: Vec::new(),
+                failure_title,
+                result: Err(error),
+            },
+        });
+    }
+    let guidance = app_runtime().backend_error_guidance();
+    Task::perform(
+        async move {
+            app_runtime()
+                .delete_objects(&targets, use_trash, &guidance)
+                .await
+        },
+        move |result| Message::DeleteCompleted {
+            trashed_items: Vec::new(),
+            failure_title,
+            result,
+        },
+    )
 }
 
 fn handle_drive_transfer_receipts_completed(

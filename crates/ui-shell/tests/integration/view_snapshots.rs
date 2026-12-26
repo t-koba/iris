@@ -64,13 +64,12 @@ fn major_views_render_stable_snapshots() {
 
     let delete_state = state_with_delete_dialog();
     if let Some(DialogState::DeleteConfirmation {
-        target_names,
+        targets,
         use_trash,
         can_choose_mode,
-        ..
     }) = &delete_state.active_dialog
     {
-        let _ = dialogs::view_delete_dialog(target_names, *use_trash, *can_choose_mode);
+        let _ = dialogs::view_delete_dialog(targets, *use_trash, *can_choose_mode);
     }
     snapshot_view("view__dialog_delete", "dialog_delete", &delete_state);
 

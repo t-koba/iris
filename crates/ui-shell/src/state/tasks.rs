@@ -25,7 +25,6 @@ pub enum ClipboardContent {
 pub enum DialogState {
     DeleteConfirmation {
         targets: Vec<ObjectRef>,
-        target_names: Vec<String>,
         use_trash: bool,
         can_choose_mode: bool,
     },

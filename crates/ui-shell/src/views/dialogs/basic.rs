@@ -6,11 +6,11 @@ use iced::widget::{button, checkbox, column, container, row, scrollable, text, t
 use iced::{Element, Length};
 
 pub fn view_delete_dialog(
-    target_names: &[String],
+    targets: &[iris_core_domain::types::object::ObjectRef],
     use_trash: bool,
     can_choose_mode: bool,
 ) -> Element<'_, Message> {
-    let mut content = column![].spacing(12).padding(theme::DIALOG_PADDING);
+    let mut content = column![].spacing(10);
 
     let title = if use_trash {
         tr("delete-title-trash")
@@ -20,39 +20,37 @@ pub fn view_delete_dialog(
     content = content.push(text(title).size(16));
     content = content.push(iced::widget::rule::horizontal(1));
 
-    let message = if target_names.len() == 1 {
-        tr_with(
-            "delete-confirm-one",
-            &[("target", (&target_names[0]).into())],
-        )
+    let question = if targets.len() == 1 {
+        tr("delete-confirm-one")
     } else {
-        tr_with(
-            "delete-confirm-many",
-            &[("count", target_names.len().into())],
-        )
+        tr_with("delete-confirm-many", &[("count", targets.len().into())])
     };
-    content = content.push(text(message).size(13));
+    content = content.push(text(question).size(13));
 
-    if target_names.len() > 1 && target_names.len() <= 5 {
-        let list_text = target_names.join("\n");
+    // Keep the warning and actions reachable even for long, nested paths.
+    let mut paths = column![].spacing(6).padding(8);
+    let preview = &targets[..targets.len().min(5)];
+    for target in preview {
+        let path = &target.display_path;
+        let label = if path.chars().any(char::is_control) {
+            format!("{path:?}")
+        } else {
+            path.clone()
+        };
+        paths = paths.push(text(label).size(12).wrapping(text::Wrapping::WordOrGlyph));
+    }
+    content = content.push(
+        container(scrollable(paths).width(Length::Fill))
+            .max_height(130)
+            .style(theme::dialog_card_style),
+    );
+    if targets.len() > preview.len() {
         content = content.push(
-            container(text(list_text).size(11))
-                .padding(8)
-                .style(theme::dialog_card_style),
-        );
-    } else if target_names.len() > 5 {
-        let preview: Vec<_> = target_names.iter().take(3).cloned().collect();
-        let list_text = tr_with(
-            "delete-preview-more",
-            &[
-                ("items", preview.join("\n").into()),
-                ("count", (target_names.len() - 3).into()),
-            ],
-        );
-        content = content.push(
-            container(text(list_text).size(11))
-                .padding(8)
-                .style(theme::dialog_card_style),
+            text(tr_with(
+                "delete-preview-more",
+                &[("count", (targets.len() - preview.len()).into())],
+            ))
+            .size(12),
         );
     }
 
@@ -89,7 +87,7 @@ pub fn view_delete_dialog(
     content = content.push(buttons);
 
     container(content)
-        .width(Length::Fixed(350.0))
+        .width(Length::Fixed(440.0))
         .padding(theme::DIALOG_PADDING)
         .style(theme::dialog_card_style)
         .into()
