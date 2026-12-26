@@ -8,14 +8,14 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsHandle, AsRawHandle};
 use windows_sys::Win32::Foundation::GENERIC_READ;
 use windows_sys::Win32::Storage::FileSystem::{
-    FileAttributeTagInfo, FileDispositionInfo, FileDispositionInfoEx, FileStandardInfo,
-    FileStreamInfo, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+    FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx,
+    FileStandardInfo, FileStreamInfo, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
     GetVolumeInformationByHandleW, SetFileInformationByHandle, DELETE, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_FLAG_DELETE,
-    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_INFO_BY_HANDLE_CLASS,
-    FILE_NAME_NORMALIZED, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
-    VOLUME_NAME_DOS, VOLUME_NAME_GUID,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
+    FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
+    FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_INFO_BY_HANDLE_CLASS, FILE_NAME_NORMALIZED, FILE_SHARE_MODE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_STANDARD_INFO, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
 };
 
 pub fn open_for_disposition(path: &Path, sharing: FILE_SHARE_MODE) -> io::Result<File> {
@@ -77,6 +77,10 @@ fn require_unnamed_stream_only(handle: &File) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+impl FileInformationRecord for FILE_BASIC_INFO {
+    const CLASS: FILE_INFO_BY_HANDLE_CLASS = FileBasicInfo;
 }
 
 impl FileInformationRecord for FILE_STANDARD_INFO {
@@ -923,10 +927,55 @@ fn share_parent(
     Err(io::Error::other("missing file name"))
 }
 
+// The alias lives only while a confirmed Move owns the pin. Never remove
+// the last name or a replacement, even on cancellation or a failed repin.
+struct ShareAlias {
+    path: PathBuf,
+    id: String,
+}
+
+impl ShareAlias {
+    fn check(&self) -> io::Result<()> {
+        let link = File::options()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&self.path)?;
+        require_plain_regular_file(&link)?;
+        if stable_id_string(&link)? != self.id {
+            return Err(io::Error::other("share read alias changed"));
+        }
+        Ok(())
+    }
+
+    fn remove(&self) -> io::Result<()> {
+        let link = pin_file(&self.path)?;
+        require_plain_regular_file(&link)?;
+        if stable_id_string(&link)? != self.id
+            || file_link_count(&link)? < 2
+            || Path::new(&normalized_path(&link, VOLUME_NAME_DOS)?) != self.path
+        {
+            return Err(io::Error::other("cannot identify temporary share link"));
+        }
+        mark_for_deletion(&link)
+    }
+}
+
+impl Drop for ShareAlias {
+    fn drop(&mut self) {
+        if let Err(error) = self.remove() {
+            tracing::warn!(%error, "could not remove temporary share link");
+        }
+    }
+}
+
 /// Unlike an NTFS pin, this live SMB hold never authorizes deletion or
 /// automatic recovery after reconnect. Only rename within the same parent.
 pub struct ShareSource {
+    // Release the deny-delete pin before removing the link, but keep all
+    // parent directory holds until after cleanup.
     file: File,
+    alias: Option<ShareAlias>,
+    change_time: i64,
     directory: File,
     _chain: Vec<File>,
     original: PathBuf,
@@ -965,8 +1014,11 @@ impl ShareSource {
             return Err(io::Error::other("selected share file changed"));
         }
         let metadata = file.metadata()?;
+        let change_time = file_information::<FILE_BASIC_INFO>(&file)?.ChangeTime;
         let source = Self {
             file,
+            alias: None,
+            change_time,
             directory,
             _chain: chain,
             original,
@@ -979,16 +1031,63 @@ impl ShareSource {
 
     fn validate(&self) -> io::Result<()> {
         require_plain_regular_file(&self.file)?;
-        require_single_link(file_link_count(&self.file)?)?;
+        let links = file_link_count(&self.file)?;
+        if let Some(alias) = &self.alias {
+            alias.check()?;
+            if links != 2 {
+                return Err(io::Error::other("unexpected share links"));
+            }
+        } else {
+            require_single_link(links)?;
+        }
         require_unnamed_stream_only(&self.file)?;
         let current = self.file.metadata()?;
-        if current.len() != self.metadata.len()
+        if file_information::<FILE_BASIC_INFO>(&self.file)?.ChangeTime != self.change_time
+            || current.len() != self.metadata.len()
             || current.modified()? != self.metadata.modified()?
             || Path::new(&normalized_path(&self.file, VOLUME_NAME_DOS)?) != self.original
         {
             return Err(io::Error::other("share source changed"));
         }
         Ok(())
+    }
+
+    /// Bind an SSH open to a fresh name for this exact file. SMB hard-link
+    /// creation needs DELETE sharing. Bridge the two exclusive pins with a
+    /// read hold denying writes; recheck the live ID before using either name.
+    /// Unsupported shares use only the mounted reader.
+    pub fn prepare_read_alias(&mut self) -> io::Result<Option<String>> {
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
+        self.validate()?;
+        let id = stable_id_string(&self.file)?;
+        let name = format!(".{}", new_recovery_name()?);
+        let path = self.original.with_file_name(&name);
+        let anchor = File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&self.original)?;
+        if stable_id_string(&anchor)? != id {
+            return Err(io::Error::other("share source changed"));
+        }
+        self.file = anchor;
+        if std::fs::hard_link(&self.original, &path).is_ok() {
+            self.alias = Some(ShareAlias {
+                path,
+                id: id.clone(),
+            });
+        }
+        let pin = pin_file(&self.original)?;
+        if stable_id_string(&pin)? != id {
+            return Err(io::Error::other("share source replaced during SSH setup"));
+        }
+        if self.alias.is_some() {
+            // The new link updates ChangeTime before the first SSH read.
+            self.change_time = file_information::<FILE_BASIC_INFO>(&pin)?.ChangeTime;
+        }
+        self.file = pin;
+        self.validate()?;
+        Ok(self.alias.as_ref().map(|_| name))
     }
 
     pub fn paths(&self) -> (&Path, &Path) {

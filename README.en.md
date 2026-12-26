@@ -21,7 +21,8 @@ of photos, RAW images, video, and PDFs.
   On Linux and macOS, moving to a new name verifies the staged file before sending the original
   to Trash. For downloads, a temporary hard link can avoid reading the file again over the mount.
   Windows supports a confirmed single-file move between NTFS and a supported mapped share drive.
-  Recover local originals in Jobs; share originals stay beside the old name with `.iris-recovery`
+  For moves from a share, SSH requires temporary hard links. Recover local originals in Jobs;
+  share originals stay in the original folder with `.iris-recovery`
   appended and must be restored or removed manually.
 - **Previews:** JPEG, PNG, GIF, BMP, TIFF, WebP, ICO, AVIF, JPEG 2000, JPEG XR, JPEG XL, and
   HEIC/HEIF; embedded RAW previews for ARW, CR3, DNG, NEF, and NRW (CR2, ORF, RAF, RW2, and X3F are

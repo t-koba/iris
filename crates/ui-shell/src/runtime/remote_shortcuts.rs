@@ -56,14 +56,13 @@ impl AppRuntime {
         &self,
         job: &JobId,
         cancel: &CancellationToken,
-        (source, src): (&ResolvedBackend, &ObjectRef),
+        (source, path): (&ResolvedBackend, &Path),
         #[cfg(any(target_os = "linux", target_os = "macos"))] verification: Option<
             &Arc<iris_backends::localfs::verified_move::VerifiedMove>,
         >,
         destination: &ResolvedBackend,
         dst: &Path,
     ) -> Option<MappedCopy> {
-        let path = Path::new(&src.display_path);
         let (upload, download) = self.lookup_transport_mappings(dst, path);
         let (mapping, uploading) = match (upload, download) {
             (Some(mapping), None) if source.kind == VolumeKind::Local => (mapping, true),

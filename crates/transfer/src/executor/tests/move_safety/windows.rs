@@ -568,24 +568,49 @@ async fn retained_proposal_success_restores_after_restart() {
             source_root.path().to_owned(),
             BackendId("local-pin-src".into()),
         );
-        let download = |bytes: Vec<u8>| {
+        let returned = source_root.path().join("returned.bin");
+        for interrupted in [true, false] {
             let held = local
                 .reserve_move_destination(std::path::Path::new("returned.bin"))
                 .unwrap();
             let proposal =
                 crate::executor::ShareMove::new(ShareSource::open(&root, &selected).unwrap(), held);
-            let stream = ReadHandle {
-                content_length: Some(bytes.len() as u64),
-                content_range: None,
-                stream: Box::pin(std::io::Cursor::new(bytes)),
-            };
-            proposal.confirm(Some(stream), &control, &tx)
-        };
-        let returned = source_root.path().join("returned.bin");
-        assert!(download(vec![0; payload.len()]).await.is_err());
-        assert!(!returned.exists());
-        assert!(original.exists());
-        download(payload.to_vec()).await.unwrap();
+            let opened = std::sync::atomic::AtomicBool::new(false);
+            let result = proposal
+                .confirm(
+                    |name| async {
+                        // Never consult the ordinary (possibly mis-mapped) name:
+                        // only the fresh, identity-checked link may supply the stream.
+                        assert_ne!(name, "moved.bin");
+                        let path = parent.join(name);
+                        let mut bytes = fs::read(&path).await.unwrap();
+                        assert_eq!(bytes.as_slice(), payload);
+                        assert!(fs::write(&path, b"changed").await.is_err());
+                        opened.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let length = bytes.len() as u64;
+                        if interrupted {
+                            bytes.pop();
+                        }
+                        Some(ReadHandle {
+                            content_length: Some(length),
+                            content_range: None,
+                            stream: Box::pin(std::io::Cursor::new(bytes)),
+                        })
+                    },
+                    &control,
+                    &tx,
+                )
+                .await;
+            assert!(opened.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
+            if interrupted {
+                assert!(result.is_err());
+                assert!(!returned.exists());
+                assert_eq!(fs::read(&original).await.unwrap(), payload);
+            } else {
+                result.unwrap();
+            }
+        }
         assert_eq!(fs::read(returned).await.unwrap(), payload);
         assert!(!original.exists());
         assert_eq!(

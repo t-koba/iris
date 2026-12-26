@@ -681,12 +681,23 @@ impl AppRuntime {
                 let result = match proposal {
                     RetainedProposal::Share(proposal) => {
                         let cancel = control.cancel_token();
-                        let mapped = tokio::select! {
-                            _ = cancel.cancelled() => None,
-                            mapped = self.mapped_copy(context.job_id, &cancel, (&src_resolved, src), &dst_resolved, dst) => mapped,
-                        };
                         proposal
-                            .confirm(mapped.and_then(|copy| copy.download), control, progress_tx)
+                            .confirm(
+                                |name| async {
+                                    let alias = src_path.with_file_name(name);
+                                    self.mapped_copy(
+                                        context.job_id,
+                                        &cancel,
+                                        (&src_resolved, &alias),
+                                        &dst_resolved,
+                                        dst,
+                                    )
+                                    .await?
+                                    .download
+                                },
+                                control,
+                                progress_tx,
+                            )
                             .await
                     }
                     RetainedProposal::Local(mut proposal) => {
@@ -703,7 +714,7 @@ impl AppRuntime {
                             proposal.set_stage_transport(upload);
                         }
                         proposal.confirm(control, progress_tx).await
-                        }
+                    }
                 }
                 .map_err(|error| relay_transfer_error(error, context.guidance))?;
                 self.invalidate_transfer_path(dst, &dst_resolved, &dst_ref);
@@ -868,7 +879,7 @@ impl AppRuntime {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err("transfer canceled".into()),
-                handle = self.mapped_copy(context.job_id, &cancel, (&src_resolved, src),
+                handle = self.mapped_copy(context.job_id, &cancel, (&src_resolved, src_path),
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
                     verification.as_ref(), &dst_resolved, dst) => handle,
             }

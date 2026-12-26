@@ -25,36 +25,53 @@ impl ShareMove {
         (source, self.destination.physical_path(), recovery)
     }
 
-    pub async fn confirm(
-        mut self,
-        download: Option<ReadHandle>,
+    /// The transport may open only the supplied random sibling, never the
+    /// original mapped name: size and mtime alone cannot prove identity.
+    pub async fn confirm<F: Future<Output = Option<ReadHandle>>>(
+        self,
+        open: impl FnOnce(String) -> F,
         control: &TransferControl,
         progress: &watch::Sender<ProgressInfo>,
     ) -> Result<TransferResult, BackendError> {
         control.check_cancelled()?;
-        let length = self.source.metadata().len();
-        let modified = self.source.metadata().modified().map_err(internal)?;
-        let mounted = self.source.reader().map_err(internal)?;
-        let (input, comparison) = match download {
-            Some(input) if input.content_length == Some(length) => (input, Some(mounted)),
+        let (mut proposal, alias) = tokio::task::spawn_blocking(move || {
+            let mut proposal = self;
+            proposal
+                .source
+                .prepare_read_alias()
+                .map(|alias| (proposal, alias))
+        })
+        .await
+        .map_err(|e| internal(io::Error::other(e)))?
+        .map_err(internal)?;
+        control.check_cancelled()?;
+        let length = proposal.source.metadata().len();
+        let modified = proposal.source.metadata().modified().map_err(internal)?;
+        let cancel = control.cancel_token();
+        let download = match alias {
+            Some(name) => tokio::select! {
+                _ = cancel.cancelled() => return transfer_canceled(),
+                result = open(name) => result,
+            },
+            None => None,
+        };
+        let input = match download {
+            Some(input) if input.content_length == Some(length) => input,
             Some(_) => return Err(internal(io::Error::other("mapped source length changed"))),
-            None => (
-                ReadHandle {
-                    stream: Box::pin(tokio::fs::File::from_std(mounted)),
-                    content_length: Some(length),
-                    content_range: None,
-                },
-                None,
-            ),
+            None => ReadHandle {
+                stream: Box::pin(tokio::fs::File::from_std(
+                    proposal.source.reader().map_err(internal)?,
+                )),
+                content_length: Some(length),
+                content_range: None,
+            },
         };
         let digest = Arc::new(OnceLock::new());
-        let cancel = control.cancel_token();
-        self.destination.set_stage_transport(CheckedDownload {
-            comparison,
+        proposal.destination.set_stage_transport(CheckedDownload {
             digest: digest.clone(),
             cancel: cancel.clone(),
         });
-        let (adapter, dst) = self.destination.relay_target();
+        let (adapter, dst) = proposal.destination.relay_target();
         let mut result = client_relay_copy_from_handle(
             input,
             Some(modified),
@@ -77,7 +94,10 @@ impl ShareMove {
             .get()
             .ok_or_else(|| internal(io::Error::other("missing source checksum")))?;
         let (proposal, installed) = tokio::task::spawn_blocking(move || {
-            self.destination.hold_install(&id).map(|file| (self, file))
+            proposal
+                .destination
+                .hold_install(&id)
+                .map(|file| (proposal, file))
         })
         .await
         .map_err(|e| internal(io::Error::other(e)))?
@@ -108,7 +128,6 @@ fn internal(error: io::Error) -> BackendError {
 }
 
 struct CheckedDownload {
-    comparison: Option<std::fs::File>,
     digest: Arc<OnceLock<[u8; 32]>>,
     cancel: CancellationToken,
 }
@@ -122,27 +141,13 @@ impl StageTransport for CheckedDownload {
         mut input: Pin<&mut (dyn AsyncRead + Send)>,
         length: u64,
     ) -> io::Result<bool> {
-        let mut mounted = self
-            .comparison
-            .as_ref()
-            .map(std::fs::File::try_clone)
-            .transpose()?
-            .map(tokio::fs::File::from_std);
         let mut hash = Sha256::new();
         let mut payload = vec![0; 256 * 1024];
-        let mut check = vec![0; payload.len()];
         let mut remaining = length;
         while remaining > 0 {
             let n = remaining.min(payload.len() as u64) as usize;
             let chunk = &mut payload[..n];
-            if let Some(file) = &mut mounted {
-                tokio::try_join!(input.read_exact(chunk), file.read_exact(&mut check[..n]))?;
-                if chunk != &check[..n] {
-                    return Err(io::Error::other("mapped source differs from selected file"));
-                }
-            } else {
-                input.read_exact(chunk).await?;
-            }
+            input.read_exact(chunk).await?;
             hash.update(&*chunk);
             stage.write_all(chunk).await?;
             remaining -= n as u64;
