@@ -96,6 +96,7 @@ pub enum ConflictMessage {
     SkipAll,
     OverwriteAll,
     ToggleRememberChoice,
+    Cancel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -428,7 +429,10 @@ pub enum Message {
     SidebarContextOpenInNewWindow,
 
     Dialog(DialogMessage),
-    Conflict(ConflictMessage),
+    Conflict(
+        std::sync::Arc<crate::state::ConflictPrompt>,
+        ConflictMessage,
+    ),
 
     Job(JobMessage),
 
@@ -598,12 +602,6 @@ impl From<DirectoryMessage> for Message {
 impl From<DialogMessage> for Message {
     fn from(value: DialogMessage) -> Self {
         Self::Dialog(value)
-    }
-}
-
-impl From<ConflictMessage> for Message {
-    fn from(value: ConflictMessage) -> Self {
-        Self::Conflict(value)
     }
 }
 

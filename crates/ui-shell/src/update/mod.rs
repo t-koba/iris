@@ -412,7 +412,7 @@ fn dispatch(state: &mut AppState, message: Message) -> Task<Message> {
         }
 
         Message::Dialog(message) => dialogs::handle_dialog(state, message),
-        Message::Conflict(message) => dialogs::handle_conflict(state, message),
+        Message::Conflict(prompt, message) => dialogs::handle_conflict(state, &prompt, message),
         Message::Job(message) => jobs::handle(state, message),
 
         Message::ThumbnailReady(key, thumb) => {

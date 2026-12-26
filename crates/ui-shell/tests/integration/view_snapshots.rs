@@ -97,24 +97,11 @@ fn major_views_render_stable_snapshots() {
 
     let conflict_state = state_with_conflict_dialog();
     if let Some(DialogState::Conflict {
-        source,
-        destination_path,
-        source_size,
-        destination_size,
-        source_mtime,
-        destination_mtime,
+        prompt,
         remember_choice,
     }) = &conflict_state.active_dialog
     {
-        let _ = conflict_dialog::view_conflict_dialog(
-            &source.display_path,
-            destination_path,
-            *source_size,
-            *destination_size,
-            *source_mtime,
-            *destination_mtime,
-            *remember_choice,
-        );
+        let _ = conflict_dialog::view_conflict_dialog(prompt, *remember_choice);
     }
     snapshot_view("view__dialog_conflict", "dialog_conflict", &conflict_state);
 

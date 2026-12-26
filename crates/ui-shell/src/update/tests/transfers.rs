@@ -509,12 +509,16 @@ fn dismissing_the_conflict_question_stops_the_transfer() {
     }
     let _ = process_pending_operation(&mut state);
     state.active_dialog = Some(DialogState::Conflict {
-        source: local_entry("/src/0", false).object_ref,
-        destination_path: "/dst/0".to_string(),
-        source_size: Some(1),
-        destination_size: Some(2),
-        source_mtime: None,
-        destination_mtime: None,
+        prompt: std::sync::Arc::new(crate::state::ConflictPrompt {
+            job_id: job_id.clone(),
+            index: 0,
+            source_path: "/src/0".into(),
+            destination_path: "/dst/0".to_string(),
+            source_size: Some(1),
+            destination_size: Some(2),
+            source_mtime: None,
+            destination_mtime: None,
+        }),
         remember_choice: false,
     });
 
@@ -916,7 +920,20 @@ async fn renamed_conflict_destination_is_journaled_and_undone() {
     );
 
     // The user picks Rename: the runtime installs a numbered sibling, never the occupied path.
-    let transfer = file_ops::apply_conflict_resolution(&mut state, ConflictResolution::Rename);
+    use crate::messages::ConflictMessage;
+    let Some(DialogState::Conflict { prompt, .. }) = state.active_dialog.as_ref() else {
+        panic!("missing conflict")
+    };
+    let rename = Message::Conflict(prompt.clone(), ConflictMessage::Rename);
+    let stale = Message::Conflict(prompt.clone(), ConflictMessage::OverwriteAll);
+    let transfer = update(&mut state, rename);
+    drop(update(&mut state, stale));
+    assert!(state
+        .pending_operation
+        .as_ref()
+        .unwrap()
+        .remember_resolution
+        .is_none());
     drain_completion_tasks(transfer, &mut state).await;
 
     assert!(!source.exists(), "the source was moved");

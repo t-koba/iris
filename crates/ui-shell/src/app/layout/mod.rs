@@ -109,22 +109,9 @@ fn view_with_dialog<'a>(
         }
         DialogState::Error { title, message } => dialogs::view_error_dialog(title, message),
         DialogState::Conflict {
-            source,
-            destination_path,
-            source_size,
-            destination_size,
-            source_mtime,
-            destination_mtime,
+            prompt,
             remember_choice,
-        } => conflict_dialog::view_conflict_dialog(
-            &source.display_path,
-            destination_path,
-            *source_size,
-            *destination_size,
-            *source_mtime,
-            *destination_mtime,
-            *remember_choice,
-        ),
+        } => conflict_dialog::view_conflict_dialog(prompt, *remember_choice),
         DialogState::Settings {
             selected_section,
             cache_encryption_policy,

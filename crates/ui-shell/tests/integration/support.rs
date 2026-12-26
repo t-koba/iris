@@ -414,12 +414,16 @@ pub fn state_with_cloud_dialog() -> AppState {
 pub fn state_with_conflict_dialog() -> AppState {
     let mut state = sample_state();
     state.active_dialog = Some(DialogState::Conflict {
-        source: object_ref("local-main", "/Users/test/Pictures/photo.jpg"),
-        destination_path: "/Volumes/NAS/photo.jpg".into(),
-        source_size: Some(512_000),
-        destination_size: Some(256_000),
-        source_mtime: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
-        destination_mtime: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_300)),
+        prompt: std::sync::Arc::new(iris_ui_shell::state::ConflictPrompt {
+            job_id: JobId(1),
+            index: 0,
+            source_path: "/Users/test/Pictures/photo.jpg".into(),
+            destination_path: "/Volumes/NAS/photo.jpg".into(),
+            source_size: Some(512_000),
+            destination_size: Some(256_000),
+            source_mtime: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+            destination_mtime: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_300)),
+        }),
         remember_choice: false,
     });
     state
@@ -556,14 +560,14 @@ fn dialog_snapshot(dialog: Option<&DialogState>) -> Option<DialogSnapshot> {
             summary: format!("{title}: {message}"),
         },
         DialogState::Conflict {
-            destination_path,
+            prompt,
             remember_choice,
             ..
         } => DialogSnapshot {
             kind: "Conflict".into(),
             summary: format!(
                 "destination={}, remember={}",
-                destination_path, remember_choice
+                prompt.destination_path, remember_choice
             ),
         },
         DialogState::Settings {

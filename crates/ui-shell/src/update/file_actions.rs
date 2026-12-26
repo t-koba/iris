@@ -696,12 +696,16 @@ fn handle_conflict_check_completed(state: &mut AppState, message: Message) -> Ta
                 pending.drive_targets.entry(task_index).or_insert(target);
             }
             state.active_dialog = Some(DialogState::Conflict {
-                source: conflict.source,
-                destination_path: conflict.destination_path,
-                source_size: conflict.source_size,
-                destination_size: conflict.destination_size,
-                source_mtime: conflict.source_mtime,
-                destination_mtime: conflict.destination_mtime,
+                prompt: std::sync::Arc::new(crate::state::ConflictPrompt {
+                    job_id,
+                    index: task_index,
+                    source_path: conflict.source.display_path,
+                    destination_path: conflict.destination_path,
+                    source_size: conflict.source_size,
+                    destination_size: conflict.destination_size,
+                    source_mtime: conflict.source_mtime,
+                    destination_mtime: conflict.destination_mtime,
+                }),
                 remember_choice: false,
             });
         }

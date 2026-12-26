@@ -21,6 +21,19 @@ pub enum ClipboardContent {
     Cut(Vec<ObjectRef>),
 }
 
+/// One specific review, shared with its buttons. Retries create a fresh prompt.
+#[derive(Debug)]
+pub struct ConflictPrompt {
+    pub job_id: JobId,
+    pub index: usize,
+    pub source_path: String,
+    pub destination_path: String,
+    pub source_size: Option<u64>,
+    pub destination_size: Option<u64>,
+    pub source_mtime: Option<SystemTime>,
+    pub destination_mtime: Option<SystemTime>,
+}
+
 #[derive(Clone, Debug)]
 pub enum DialogState {
     DeleteConfirmation {
@@ -36,12 +49,7 @@ pub enum DialogState {
         message: String,
     },
     Conflict {
-        source: ObjectRef,
-        destination_path: String,
-        source_size: Option<u64>,
-        destination_size: Option<u64>,
-        source_mtime: Option<SystemTime>,
-        destination_mtime: Option<SystemTime>,
+        prompt: std::sync::Arc<ConflictPrompt>,
         remember_choice: bool,
     },
     Settings {

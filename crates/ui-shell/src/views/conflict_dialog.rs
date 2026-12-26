@@ -1,20 +1,26 @@
 use crate::format::{format_size, format_time};
 use crate::i18n::{tr, tr_with};
-use crate::messages::{ConflictMessage, DialogMessage, Message};
+use crate::messages::{ConflictMessage, Message};
+use crate::state::ConflictPrompt;
 use crate::views::theme;
 use iced::widget::{button, checkbox, column, container, row, text};
 use iced::{Element, Length};
-use std::time::SystemTime;
+use std::sync::Arc;
 
-pub fn view_conflict_dialog<'a>(
-    source_path: &'a str,
-    destination_path: &'a str,
-    source_size: Option<u64>,
-    destination_size: Option<u64>,
-    source_mtime: Option<SystemTime>,
-    destination_mtime: Option<SystemTime>,
+pub fn view_conflict_dialog(
+    prompt: &Arc<ConflictPrompt>,
     remember_choice: bool,
-) -> Element<'a, Message> {
+) -> Element<'_, Message> {
+    let ConflictPrompt {
+        ref source_path,
+        ref destination_path,
+        source_size,
+        destination_size,
+        source_mtime,
+        destination_mtime,
+        ..
+    } = **prompt;
+    let answer = move |choice| Message::Conflict(prompt.clone(), choice);
     let mut content = column![].spacing(12).padding(theme::DIALOG_PADDING);
 
     content = content.push(text(tr("conflict-title")).size(16));
@@ -55,51 +61,55 @@ pub fn view_conflict_dialog<'a>(
         content = content.push(text(comparison).size(10));
     }
 
-    let actions = row![
-        iced::widget::space::horizontal(),
-        button(text(tr("action-skip")).size(12))
-            .on_press(ConflictMessage::Skip.into())
-            .padding(8),
-        button(text(tr("common-rename")).size(12))
-            .on_press(ConflictMessage::Rename.into())
-            .padding(8),
-        button(text(tr("conflict-overwrite")).size(12))
-            .on_press(ConflictMessage::Overwrite.into())
-            .padding(8)
-            .style(button::danger),
-    ]
-    .spacing(8);
-
-    content = content.push(actions);
-
     content = content.push(
         checkbox(remember_choice)
             .label(tr("conflict-apply-to-all"))
-            .on_toggle(|_| ConflictMessage::ToggleRememberChoice.into())
+            .on_toggle(move |_| answer(ConflictMessage::ToggleRememberChoice))
             .text_size(11),
     );
 
-    if remember_choice {
-        let batch_actions = row![
-            iced::widget::space::horizontal(),
-            button(text(tr("conflict-skip-all")).size(11))
-                .on_press(ConflictMessage::SkipAll.into())
-                .padding(6),
-            button(text(tr("conflict-overwrite-all")).size(11))
-                .on_press(ConflictMessage::OverwriteAll.into())
-                .padding(6)
-                .style(button::danger),
-        ]
-        .spacing(8);
-
-        content = content.push(batch_actions);
+    let (skip_label, skip, overwrite_label, overwrite) = if remember_choice {
+        (
+            "conflict-skip-all",
+            ConflictMessage::SkipAll,
+            "conflict-overwrite-all",
+            ConflictMessage::OverwriteAll,
+        )
+    } else {
+        (
+            "action-skip",
+            ConflictMessage::Skip,
+            "conflict-overwrite",
+            ConflictMessage::Overwrite,
+        )
+    };
+    let mut actions = row![
+        iced::widget::space::horizontal(),
+        button(text(tr(skip_label)).size(12))
+            .on_press(answer(skip))
+            .padding(8),
+    ]
+    .spacing(8);
+    if !remember_choice {
+        actions = actions.push(
+            button(text(tr("common-rename")).size(12))
+                .on_press(answer(ConflictMessage::Rename))
+                .padding(8),
+        );
     }
+    let actions = actions.push(
+        button(text(tr(overwrite_label)).size(12))
+            .on_press(answer(overwrite))
+            .padding(8)
+            .style(button::danger),
+    );
+    content = content.push(actions);
 
     content = content.push(
         row![
             iced::widget::space::horizontal(),
             button(text(tr("common-cancel")).size(11))
-                .on_press(DialogMessage::Close.into())
+                .on_press(answer(ConflictMessage::Cancel))
                 .padding(6)
                 .style(button::secondary),
         ]

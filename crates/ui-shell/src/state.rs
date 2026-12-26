@@ -46,9 +46,9 @@ pub use settings::{
 };
 pub use tasks::{
     BatchRenameDialogState, BatchRenameEntry, BatchRenameMode, BatchRenamePreviewItem,
-    ClipboardContent, ContextMenuKind, ContextMenuState, DialogState, JobDisplayInfo, Notification,
-    NotificationAction, NotificationSeverity, PendingFileItem, PendingFileOperation,
-    PendingUndoAction,
+    ClipboardContent, ConflictPrompt, ContextMenuKind, ContextMenuState, DialogState,
+    JobDisplayInfo, Notification, NotificationAction, NotificationSeverity, PendingFileItem,
+    PendingFileOperation, PendingUndoAction,
 };
 
 pub(crate) struct PatternPrompt {

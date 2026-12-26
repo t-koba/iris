@@ -201,11 +201,13 @@ fn primary_messages_keep_state_transitions_stable() {
         Message::Dialog(DialogMessage::Close),
     );
 
-    run_transition(
-        "transition__conflict_toggle_remember",
-        state_with_conflict_dialog(),
-        Message::Conflict(ConflictMessage::ToggleRememberChoice),
-    );
+    let state = state_with_conflict_dialog();
+    let Some(iris_ui_shell::state::DialogState::Conflict { prompt, .. }) = &state.active_dialog
+    else {
+        unreachable!()
+    };
+    let toggle = Message::Conflict(prompt.clone(), ConflictMessage::ToggleRememberChoice);
+    run_transition("transition__conflict_toggle_remember", state, toggle);
 
     run_transition(
         "transition__delete_toggle_use_trash",
