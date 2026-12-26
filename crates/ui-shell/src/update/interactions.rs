@@ -43,15 +43,15 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             let origin = state.mouse_position.unwrap_or(iced::Point::ORIGIN);
             let sources: Vec<_> = {
                 let pane_state = state.pane(pane);
-                let indices: Vec<_> = if pane_state.selected_indices.contains(&index) {
-                    pane_state.selected_indices.iter().copied().collect()
+                if pane_state.selected_indices.contains(&index) {
+                    pane_state
+                        .selected_indices
+                        .iter()
+                        .filter_map(|&i| pane_state.entry(i).cloned())
+                        .collect()
                 } else {
-                    vec![index]
-                };
-                indices
-                    .iter()
-                    .filter_map(|&entry_index| pane_state.entry(entry_index).cloned())
-                    .collect()
+                    pane_state.entry(index).cloned().into_iter().collect()
+                }
             };
             state.dnd_state = if sources.is_empty() {
                 DndState::Idle
@@ -63,81 +63,16 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                 }
             };
         }
-        Message::DragHover(target) => match (&mut state.dnd_state, target) {
-            (
-                DndState::Pressed {
-                    target: current, ..
-                },
-                target,
-            )
-            | (
-                DndState::Dragging {
-                    target: current, ..
-                },
-                target,
-            )
-            | (
-                DndState::ExternalDragging {
-                    target: current, ..
-                },
-                target,
-            ) => {
-                *current = Some(target);
+        Message::DragHover(target) => state.dnd_state.set_target(Some(target)),
+        Message::DragLeave(target) => {
+            // A late leave must not clear the next folder's hover.
+            if state.dnd_state.target() == Some(&target) {
+                state.dnd_state.set_target(match target {
+                    DndTarget::Entry { pane, .. } => Some(DndTarget::PaneDirectory { pane }),
+                    DndTarget::PaneDirectory { .. } => None,
+                });
             }
-            (DndState::Idle, _) => {}
-        },
-        Message::DragLeave(target) => match (&mut state.dnd_state, target) {
-            (
-                DndState::Pressed {
-                    target: current, ..
-                },
-                DndTarget::Entry { pane, key },
-            )
-            | (
-                DndState::Dragging {
-                    target: current, ..
-                },
-                DndTarget::Entry { pane, key },
-            )
-            | (
-                DndState::ExternalDragging {
-                    target: current, ..
-                },
-                DndTarget::Entry { pane, key },
-            ) => {
-                if *current
-                    == Some(DndTarget::Entry {
-                        pane,
-                        key: key.clone(),
-                    })
-                {
-                    *current = Some(DndTarget::PaneDirectory { pane });
-                }
-            }
-            (
-                DndState::Pressed {
-                    target: current, ..
-                },
-                DndTarget::PaneDirectory { pane },
-            )
-            | (
-                DndState::Dragging {
-                    target: current, ..
-                },
-                DndTarget::PaneDirectory { pane },
-            )
-            | (
-                DndState::ExternalDragging {
-                    target: current, ..
-                },
-                DndTarget::PaneDirectory { pane },
-            ) => {
-                if *current == Some(DndTarget::PaneDirectory { pane }) {
-                    *current = None;
-                }
-            }
-            (DndState::Idle, _) => {}
-        },
+        }
         Message::DragEnd => {
             state.dnd_state = DndState::Idle;
             state.pending_external_drop_paths.clear();
@@ -588,14 +523,14 @@ fn handle_mouse_moved(state: &mut AppState, message: Message) -> Task<Message> {
         sources,
         origin,
         target,
-    } = &state.dnd_state
+    } = &mut state.dnd_state
     {
         let dx = position.x - origin.x;
         let dy = position.y - origin.y;
         if (dx * dx + dy * dy).sqrt() >= crate::input::dnd::DRAG_THRESHOLD_PX {
             state.dnd_state = DndState::Dragging {
-                sources: sources.clone(),
-                target: target.clone(),
+                sources: std::mem::take(sources),
+                target: target.take(),
             };
         }
     } else if matches!(state.dnd_state, DndState::ExternalDragging { .. })

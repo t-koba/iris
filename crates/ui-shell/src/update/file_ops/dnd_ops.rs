@@ -29,18 +29,13 @@ pub fn current_dnd_operation(state: &AppState) -> Option<DndOperation> {
 }
 
 pub fn perform_dnd_drop(state: &mut AppState) -> Task<Message> {
-    let (source_entries, target) = match &state.dnd_state {
-        DndState::Dragging {
-            sources,
-            target: Some(target),
-        } => (sources.clone(), target.clone()),
-        _ => {
-            state.dnd_state = DndState::Idle;
-            return Task::none();
-        }
+    let DndState::Dragging {
+        sources: source_entries,
+        target: Some(target),
+    } = std::mem::take(&mut state.dnd_state)
+    else {
+        return Task::none();
     };
-
-    state.dnd_state = DndState::Idle;
 
     let target_dir = match dnd_target_directory(state, &target) {
         Ok(Some(path)) => path,
@@ -70,9 +65,9 @@ pub fn perform_dnd_drop(state: &mut AppState) -> Task<Message> {
     let mut skipped = 0usize;
 
     for entry in source_entries {
-        let source_path = PathBuf::from(&entry.object_ref.display_path);
+        let source_path = Path::new(&entry.object_ref.display_path);
 
-        if is_pointless_drop(&source_path, entry.is_dir, &target_dir, is_move) {
+        if is_pointless_drop(source_path, entry.is_dir, &target_dir, is_move) {
             skipped += 1;
             continue;
         }
@@ -256,16 +251,23 @@ fn drop_acts_on_the_pressed_files_after_the_listing_reorders() {
     let beta_entry = listed_entry(&beta, false);
 
     let mut state = AppState::default();
-    state.pane_mut(0).entries = vec![alpha_entry.clone(), beta_entry];
+    state.pane_mut(0).entries = vec![alpha_entry, beta_entry];
     state.pane_mut(0).current_path = dest.to_string_lossy().into_owned();
-    state.dnd_state = DndState::Dragging {
-        sources: vec![alpha_entry],
-        target: Some(DndTarget::PaneDirectory { pane: 0 }),
-    };
-    // A refresh during the drag reorders the rows.
+    use crate::update::interactions::handle;
+    let _ = handle(&mut state, Message::DragStart { pane: 0, index: 0 });
+    let _ = handle(
+        &mut state,
+        Message::DragHover(DndTarget::PaneDirectory { pane: 0 }),
+    );
+    // A refresh reorders the rows before the pointer crosses the drag threshold.
     state.pane_mut(0).entries.reverse();
-
-    let _ = perform_dnd_drop(&mut state);
+    let _ = handle(&mut state, Message::MouseMoved(iced::Point::new(24., 24.)));
+    let _ = handle(
+        &mut state,
+        Message::DragLeave(DndTarget::PaneDirectory { pane: 1 }),
+    );
+    let _ = handle(&mut state, Message::ResizeEnd);
+    assert!(matches!(state.dnd_state, DndState::Idle));
     let pending = state.pending_operation.expect("drop queues a transfer");
     assert_eq!(pending.items.len(), 1);
     assert_eq!(
