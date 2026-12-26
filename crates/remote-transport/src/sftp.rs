@@ -93,17 +93,21 @@ impl SftpClient {
         home_override: Option<&Path>,
     ) -> Result<Self, String> {
         options.validate()?;
-        let ssh = connect_ssh_with(
-            options,
-            &options.resolved_username()?,
-            known_hosts_path,
-            home_override,
-        )
-        .await?;
-        let stream = open_sftp_channel(&ssh).await?;
-        Self::init(stream, Some(ssh))
-            .await
-            .map_err(|error| format!("failed to initialize SFTP session: {error}"))
+        tokio::time::timeout(options.setup_timeout, async {
+            let ssh = connect_ssh_with(
+                options,
+                &options.resolved_username()?,
+                known_hosts_path,
+                home_override,
+            )
+            .await?;
+            let stream = open_sftp_channel(&ssh).await?;
+            Self::init(stream, Some(ssh))
+                .await
+                .map_err(|error| format!("failed to initialize SFTP session: {error}"))
+        })
+        .await
+        .map_err(|_| "SFTP connection timed out".to_owned())?
     }
 
     async fn init(

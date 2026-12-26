@@ -225,6 +225,7 @@ fn connection_options(
         return Err("saved SFTP password is unavailable");
     }
     Ok(SftpConnectionOptions {
+        setup_timeout: SftpConnectionOptions::DEFAULT_SETUP_TIMEOUT,
         host: location.host.clone(),
         port: location.port,
         username: location.username.clone(),

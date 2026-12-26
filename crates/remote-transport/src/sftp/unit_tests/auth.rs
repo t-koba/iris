@@ -32,6 +32,7 @@ fn default_key_auth_uses_the_configured_passphrase() {
         .write_openssh_file(&path, russh::keys::ssh_key::LineEnding::LF)
         .expect("write encrypted key");
     let options = SftpConnectionOptions {
+        setup_timeout: SftpConnectionOptions::DEFAULT_SETUP_TIMEOUT,
         host: "localhost".into(),
         port: 22,
         username: "synthetic-user".into(),
@@ -256,6 +257,7 @@ async fn sftp_connect_enforces_known_hosts_before_auth_and_default_key_passphras
     .expect("record mismatched host key");
 
     let options_with = |password_value: &str| SftpConnectionOptions {
+        setup_timeout: Duration::from_secs(10),
         host: "127.0.0.1".into(),
         port,
         username: "synthetic-user".into(),
@@ -275,17 +277,26 @@ async fn sftp_connect_enforces_known_hosts_before_auth_and_default_key_passphras
             password.load(Ordering::Relaxed),
         )
     };
+    // A TCP endpoint may accept without ever sending its SSH banner.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut stalled = options_with("");
+    stalled.port = silent.local_addr().unwrap().port();
+    stalled.setup_timeout = Duration::from_millis(50);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), SftpClient::connect(&stalled))
+            .await
+            .expect("silent server kept login pending")
+            .err()
+            .as_deref(),
+        Some("SFTP connection timed out")
+    );
+
     async fn bounded_connect(
         options: &SftpConnectionOptions,
         known_hosts: &Path,
         home: &Path,
     ) -> Result<SftpClient, String> {
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            SftpClient::connect_with_paths(options, Some(known_hosts), Some(home)),
-        )
-        .await
-        .expect("loopback SSH stays bounded")
+        SftpClient::connect_with_paths(options, Some(known_hosts), Some(home)).await
     }
 
     // Matching host key proceeds to the intended public-key path and

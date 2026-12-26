@@ -54,6 +54,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         add(fixture.to_owned(), target, output.to_owned(), moved)?;
     }
     let options = SftpConnectionOptions {
+        setup_timeout: SftpConnectionOptions::DEFAULT_SETUP_TIMEOUT,
         host: "127.0.0.1".into(),
         port: port.parse()?,
         username: env::var("IRIS_FIXTURE_USER")?,

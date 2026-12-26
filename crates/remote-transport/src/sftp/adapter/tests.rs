@@ -12,6 +12,7 @@ fn new_adapter(root: &str) -> Result<SftpAdapter, BackendError> {
     SftpAdapter::new(
         BackendId("memory".into()),
         SftpConnectionOptions {
+            setup_timeout: SftpConnectionOptions::DEFAULT_SETUP_TIMEOUT,
             host: "memory.invalid".into(),
             port: 22,
             username: String::new(),

@@ -24,6 +24,8 @@ pub(super) type SshHandle = client::Handle<KnownHostsHandler>;
 /// SSH connection settings for SFTP, independent of a local mount or remote base path.
 #[derive(Clone, PartialEq)]
 pub struct SftpConnectionOptions {
+    /// Total wait for SSH login and SFTP initialization.
+    pub setup_timeout: Duration,
     pub host: String,
     pub port: u16,
     /// Login name. Empty or whitespace-only uses `USER`, then `USERNAME`.
@@ -38,6 +40,7 @@ pub struct SftpConnectionOptions {
 impl From<&RemoteTransportMapping> for SftpConnectionOptions {
     fn from(mapping: &RemoteTransportMapping) -> Self {
         Self {
+            setup_timeout: Self::DEFAULT_SETUP_TIMEOUT,
             host: mapping.host.clone(),
             port: mapping.ssh_port,
             username: if mapping.ssh_username.trim().is_empty() {
@@ -53,6 +56,8 @@ impl From<&RemoteTransportMapping> for SftpConnectionOptions {
 }
 
 impl SftpConnectionOptions {
+    pub const DEFAULT_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
+
     pub(super) fn validate(&self) -> Result<(), String> {
         self.validate_on(cfg!(unix) || cfg!(windows))
     }
@@ -307,6 +312,11 @@ pub(super) async fn open_sftp_channel(
 pub(super) fn ssh_client_config() -> client::Config {
     let mut config = client::Config::default();
     config.keepalive_interval = Some(Duration::from_secs(KEEPALIVE_SECS));
+    // During key exchange russh cannot observe the last handle being
+    // dropped. Bound a silent session even after setup was canceled.
+    config.inactivity_timeout = Some(Duration::from_secs(
+        KEEPALIVE_SECS * (config.keepalive_max as u64 + 1),
+    ));
     config.nodelay = true;
     // Largest inbound channel frame accepted without a russh diagnostic.
     // One SFTP message may span multiple frames in either direction.
