@@ -536,12 +536,14 @@ pub enum Message {
         kind: UndoOpKind,
         items: Vec<UndoItem>,
     },
+    /// On error `op` holds only retries; `redo_op` contains only confirmed successes.
     UndoCompleted {
         op: crate::undo::UndoableOp,
         redo_op: Option<crate::undo::UndoableOp>,
         failure_title: String,
         result: Result<(), String>,
     },
+    /// On error `op` holds only retries; `undo_op` contains only confirmed successes.
     RedoCompleted {
         op: crate::undo::UndoableOp,
         undo_op: Option<crate::undo::UndoableOp>,

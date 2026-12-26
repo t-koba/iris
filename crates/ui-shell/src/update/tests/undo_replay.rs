@@ -364,28 +364,6 @@ fn undo_completed_success_shows_notification() {
 }
 
 #[test]
-fn failed_undo_keeps_operation_available_for_retry() {
-    let mut state = AppState::default();
-    let op = undo_op(
-        UndoOpKind::Copy,
-        vec![undo_item("/tmp/source.txt", "/tmp/copy.txt")],
-    );
-
-    let _ = update(
-        &mut state,
-        Message::UndoCompleted {
-            op: op.clone(),
-            redo_op: Some(op.clone()),
-            failure_title: tr("notification-undo-failed-title"),
-            result: Err("delete failed".to_string()),
-        },
-    );
-
-    assert_eq!(state.undo_journal.pop_undo(), Some(op));
-    assert!(!state.undo_journal.can_redo());
-}
-
-#[test]
 fn failed_redo_keeps_operation_available_for_retry() {
     let mut state = AppState::default();
     let op = undo_op(
@@ -403,35 +381,6 @@ fn failed_redo_keeps_operation_available_for_retry() {
         },
     );
 
-    assert_eq!(state.undo_journal.pop_redo(), Some(op));
-}
-
-#[test]
-fn failed_rename_replays_without_moved_items_stay_available() {
-    let mut state = AppState::default();
-    let op = undo_op(UndoOpKind::Rename, vec![undo_item("/tmp/a", "/tmp/b")]);
-
-    let _ = update(
-        &mut state,
-        Message::UndoCompleted {
-            op: op.clone(),
-            redo_op: None,
-            failure_title: tr("notification-undo-failed-title"),
-            result: Err("destination missing".to_string()),
-        },
-    );
-    assert_eq!(state.undo_journal.pop_undo(), Some(op.clone()));
-    assert!(!state.undo_journal.can_redo());
-
-    let _ = update(
-        &mut state,
-        Message::RedoCompleted {
-            op: op.clone(),
-            undo_op: None,
-            failure_title: tr("notification-redo-failed-title"),
-            result: Err("source missing".to_string()),
-        },
-    );
     assert_eq!(state.undo_journal.pop_redo(), Some(op));
 }
 

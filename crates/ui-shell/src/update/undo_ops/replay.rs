@@ -114,6 +114,24 @@ pub(super) fn replay_drive_transfer_move(op: UndoableOp, undo: bool) -> Task<Mes
     )
 }
 
+async fn undo_copies(
+    op: &UndoableOp,
+    guidance: &BackendErrorGuidance,
+) -> Result<(), (std::ops::Range<usize>, String)> {
+    validate_undo_op(op, UndoValidationTarget::Destination).map_err(|error| (0..0, error))?;
+    for (index, item) in op.items.iter().enumerate() {
+        let receipt = item
+            .copy_undo_guard
+            .as_ref()
+            .ok_or_else(|| (0..index, "missing copy receipt".to_string()))?;
+        app_runtime()
+            .delete_copy_revision(&item.destination_path, receipt, guidance)
+            .await
+            .map_err(|error| (0..index, error))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message> {
     match op.kind {
         UndoOpKind::DriveOverwrite | UndoOpKind::DriveMoveOverwrite => {
@@ -136,29 +154,14 @@ pub(crate) fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message
             )
         }
         UndoOpKind::Copy => {
-            let op_for_task = op.clone();
             let failure_title = tr("notification-undo-failed-title");
             let guidance = app_runtime().backend_error_guidance();
             Task::perform(
                 async move {
-                    validate_undo_op(&op_for_task, UndoValidationTarget::Destination)?;
-                    for item in &op_for_task.items {
-                        let receipt = item
-                            .copy_undo_guard
-                            .as_ref()
-                            .ok_or("missing copy receipt")?;
-                        app_runtime()
-                            .delete_copy_revision(&item.destination_path, receipt, &guidance)
-                            .await?;
-                    }
-                    Ok(())
+                    let outcome = undo_copies(&op, &guidance).await;
+                    batch_completion(ReplayDirection::Undo, op, outcome, failure_title)
                 },
-                move |result| Message::UndoCompleted {
-                    op: op.clone(),
-                    redo_op: Some(op),
-                    failure_title,
-                    result,
-                },
+                |message| message,
             )
         }
         UndoOpKind::DriveMove | UndoOpKind::Rename => {
@@ -171,7 +174,7 @@ pub(crate) fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message
             let failure_title = tr("notification-undo-failed-title");
             let guidance = app_runtime().backend_error_guidance();
             Task::perform(
-                async move { replay_rename(op, RenameDirection::Undo, &guidance, failure_title).await },
+                async move { replay_rename(op, ReplayDirection::Undo, &guidance, failure_title).await },
                 |message| message,
             )
         }
@@ -190,8 +193,8 @@ pub(crate) fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message
             Task::perform(
                 async move { delete_empty_directories(paths, &guidance).await },
                 move |result| Message::UndoCompleted {
-                    op: op.clone(),
-                    redo_op: Some(op),
+                    redo_op: result.is_ok().then(|| op.clone()),
+                    op,
                     failure_title,
                     result,
                 },
@@ -243,7 +246,7 @@ pub(crate) fn perform_redo(state: &mut AppState, op: UndoableOp) -> Task<Message
             let failure_title = tr("notification-redo-failed-title");
             let guidance = app_runtime().backend_error_guidance();
             Task::perform(
-                async move { replay_rename(op, RenameDirection::Redo, &guidance, failure_title).await },
+                async move { replay_rename(op, ReplayDirection::Redo, &guidance, failure_title).await },
                 |message| message,
             )
         }
@@ -263,8 +266,8 @@ pub(crate) fn perform_redo(state: &mut AppState, op: UndoableOp) -> Task<Message
             Task::perform(
                 async move { create_folder_path(item.destination_path, &guidance).await },
                 move |result| Message::RedoCompleted {
-                    op: op.clone(),
-                    undo_op: Some(op),
+                    undo_op: result.is_ok().then(|| op.clone()),
+                    op,
                     failure_title,
                     result,
                 },

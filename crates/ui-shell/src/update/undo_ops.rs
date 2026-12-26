@@ -286,7 +286,7 @@ async fn rename_path(
 }
 
 #[derive(Clone, Copy)]
-enum RenameDirection {
+enum ReplayDirection {
     Undo,
     Redo,
 }
@@ -295,26 +295,25 @@ enum RenameDirection {
 // the items into what moved and what still needs to be retried.
 async fn replay_rename(
     op: UndoableOp,
-    direction: RenameDirection,
+    direction: ReplayDirection,
     guidance: &BackendErrorGuidance,
     failure_title: String,
 ) -> Message {
-    let mut indices = (0..op.items.len()).collect::<Vec<_>>();
-    if matches!(direction, RenameDirection::Undo) {
-        indices.reverse();
-    }
-    let mut completed = vec![false; op.items.len()];
-    let mut error = None;
-    for index in indices {
+    let count = op.items.len();
+    for offset in 0..count {
+        let index = match direction {
+            ReplayDirection::Undo => count - 1 - offset,
+            ReplayDirection::Redo => offset,
+        };
         let item = &op.items[index];
         let (from, to) = match direction {
-            RenameDirection::Undo => (&item.destination_path, &item.source_path),
-            RenameDirection::Redo => (&item.source_path, &item.destination_path),
+            ReplayDirection::Undo => (&item.destination_path, &item.source_path),
+            ReplayDirection::Redo => (&item.source_path, &item.destination_path),
         };
         let result = if let Some(receipt) = &item.exact_move {
             let (from, to) = match direction {
-                RenameDirection::Undo => (&receipt.after, &receipt.before),
-                RenameDirection::Redo => (&receipt.before, &receipt.after),
+                ReplayDirection::Undo => (&receipt.after, &receipt.before),
+                ReplayDirection::Redo => (&receipt.before, &receipt.after),
             };
             app_runtime()
                 .replay_exact_drive_move(from, to, guidance)
@@ -322,76 +321,49 @@ async fn replay_rename(
         } else {
             rename_path(from.clone(), to.clone(), guidance).await
         };
-        if let Err(failure) = result {
-            error = Some(failure);
-            break;
-        }
-        completed[index] = true;
-    }
-    let mut moved = Vec::new();
-    let mut remaining = Vec::new();
-    for (index, item) in op.items.iter().cloned().enumerate() {
-        if completed[index] {
-            moved.push(item);
-        } else {
-            remaining.push(item);
+        if let Err(error) = result {
+            let completed = match direction {
+                ReplayDirection::Undo => index + 1..count,
+                ReplayDirection::Redo => 0..index,
+            };
+            return batch_completion(direction, op, Err((completed, error)), failure_title);
         }
     }
-    rename_completion(direction, op, moved, remaining, error, failure_title)
+    batch_completion(direction, op, Ok(()), failure_title)
 }
 
-fn rename_completion(
-    direction: RenameDirection,
-    op: UndoableOp,
-    moved: Vec<UndoItem>,
-    remaining: Vec<UndoItem>,
-    error: Option<String>,
+// On failure, move just the confirmed successes to the opposite stack. Draining
+// preserves journal order even when replay ran backwards (Rename Undo).
+fn batch_completion(
+    direction: ReplayDirection,
+    mut op: UndoableOp,
+    outcome: Result<(), (std::ops::Range<usize>, String)>,
     failure_title: String,
 ) -> Message {
-    match error {
-        None => {
-            let completed = op.clone();
-            match direction {
-                RenameDirection::Undo => Message::UndoCompleted {
-                    op,
-                    redo_op: Some(completed),
-                    failure_title,
-                    result: Ok(()),
-                },
-                RenameDirection::Redo => Message::RedoCompleted {
-                    op,
-                    undo_op: Some(completed),
-                    failure_title,
-                    result: Ok(()),
-                },
-            }
-        }
-        Some(error) => {
-            // The opposite slot holds only entries that moved (possibly none),
-            // while `op` keeps the failed and unattempted entries for retry.
-            let moved = Some(UndoableOp {
-                items: moved,
-                ..op.clone()
+    let (opposite, result) = match outcome {
+        Ok(()) => (Some(op.clone()), Ok(())),
+        Err((completed, error)) => {
+            let moved = (!completed.is_empty()).then(|| UndoableOp {
+                kind: op.kind.clone(),
+                items: op.items.drain(completed).collect(),
+                performed_at: op.performed_at,
             });
-            let retry = UndoableOp {
-                items: remaining,
-                ..op
-            };
-            match direction {
-                RenameDirection::Undo => Message::UndoCompleted {
-                    op: retry,
-                    redo_op: moved,
-                    failure_title,
-                    result: Err(error),
-                },
-                RenameDirection::Redo => Message::RedoCompleted {
-                    op: retry,
-                    undo_op: moved,
-                    failure_title,
-                    result: Err(error),
-                },
-            }
+            (moved, Err(error))
         }
+    };
+    match direction {
+        ReplayDirection::Undo => Message::UndoCompleted {
+            op,
+            redo_op: opposite,
+            failure_title,
+            result,
+        },
+        ReplayDirection::Redo => Message::RedoCompleted {
+            op,
+            undo_op: opposite,
+            failure_title,
+            result,
+        },
     }
 }
 

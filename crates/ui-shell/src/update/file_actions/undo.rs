@@ -4,7 +4,6 @@ use super::refresh_after_replay;
 use crate::i18n::tr;
 use crate::messages::Message;
 use crate::state::{AppState, DialogState, NotificationAction, NotificationSeverity};
-use crate::undo::UndoOpKind;
 use crate::update::undo_ops::{
     perform_redo, perform_undo, record_undo_op, redo_success_message, remote_copy_undo_unavailable,
     undo_requires_remote_confirmation, undo_success_message,
@@ -82,11 +81,11 @@ pub(super) fn handle(state: &mut AppState, msg: Message) -> Task<Message> {
             result,
         } => {
             let refresh = refresh_after_replay(state, &op);
+            if let Some(completed) = redo_op.filter(|op| !op.items.is_empty()) {
+                state.undo_journal.push_redo(completed);
+            }
             match result {
                 Ok(()) => {
-                    if let Some(redo_op) = redo_op {
-                        state.undo_journal.push_redo(redo_op);
-                    }
                     state.add_notification(
                         NotificationSeverity::Info,
                         tr("notification-undo-completed-title"),
@@ -95,14 +94,6 @@ pub(super) fn handle(state: &mut AppState, msg: Message) -> Task<Message> {
                     );
                 }
                 Err(error) => {
-                    // Partial Rename and Trash replay keep moved items in the
-                    // opposite slot and failed/unattempted items in `op`.
-                    if op.kind == UndoOpKind::Rename || op.kind == UndoOpKind::TrashDelete {
-                        if let Some(moved) = redo_op.filter(|moved| !moved.items.is_empty()) {
-                            state.undo_journal.push_redo(moved);
-                        }
-                    }
-                    // The failed undo did not happen; keep it available for a retry.
                     state.undo_journal.push_undo_from_redo(op);
                     state.add_notification(
                         NotificationSeverity::Warning,
@@ -121,11 +112,11 @@ pub(super) fn handle(state: &mut AppState, msg: Message) -> Task<Message> {
             result,
         } => {
             let refresh = refresh_after_replay(state, undo_op.as_ref().unwrap_or(&op));
+            if let Some(completed) = undo_op.filter(|op| !op.items.is_empty()) {
+                state.undo_journal.push_undo_from_redo(completed);
+            }
             match result {
                 Ok(()) => {
-                    if let Some(undo_op) = undo_op {
-                        state.undo_journal.push_undo_from_redo(undo_op);
-                    }
                     state.add_notification(
                         NotificationSeverity::Info,
                         tr("notification-redo-completed-title"),
@@ -134,14 +125,6 @@ pub(super) fn handle(state: &mut AppState, msg: Message) -> Task<Message> {
                     );
                 }
                 Err(error) => {
-                    // Partial Rename and Trash replay keep moved items in the
-                    // opposite slot and failed/unattempted items in `op`.
-                    if op.kind == UndoOpKind::Rename || op.kind == UndoOpKind::TrashDelete {
-                        if let Some(moved) = undo_op.filter(|moved| !moved.items.is_empty()) {
-                            state.undo_journal.push_undo_from_redo(moved);
-                        }
-                    }
-                    // The failed redo did not happen; keep it available for a retry.
                     state.undo_journal.push_redo(op);
                     state.add_notification(
                         NotificationSeverity::Warning,
