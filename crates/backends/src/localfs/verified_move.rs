@@ -1,11 +1,12 @@
 //! Linux cross-filesystem regular-file move. Never trust a mapping's size and
 //! time match as authorization to remove a source. Keep both inodes open.
 use super::stable_id::get_stable_id_from_metadata;
+use super::staged_write::WriteDestination;
 use iris_core_domain::types::object::StableId;
 use iris_core_domain::types::read_handle::ReadHandle;
 use iris_platform_integration::trash::TrashSource;
-use std::fs::{File, Metadata};
-use std::io::{self, Read};
+use std::fs::Metadata;
+use std::io::{self, Read, Seek};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -14,7 +15,9 @@ use tokio_util::sync::CancellationToken;
 pub struct VerifiedMove {
     source: TrashSource,
     cancel: CancellationToken,
-    verified: OnceLock<(File, Metadata)>,
+    // Keep the cleanup owner, not a second open file: NFS can leave a
+    // .nfs entry if the private name is unlinked before the last close.
+    verified: OnceLock<(WriteDestination, Metadata)>,
 }
 
 fn check_cancel(cancel: &CancellationToken) -> io::Result<()> {
@@ -49,7 +52,9 @@ impl VerifiedMove {
         })
     }
 
-    pub(super) fn verify(&self, mut stage: File) -> io::Result<()> {
+    pub(super) fn verify(&self, target: WriteDestination) -> io::Result<&WriteDestination> {
+        let mut stage = target.verification_file()?;
+        stage.rewind()?;
         let mut original = self.source.reader()?;
         let mut left = vec![0; 256 * 1024];
         let mut right = vec![0; left.len()];
@@ -74,26 +79,27 @@ impl VerifiedMove {
         }
         use std::os::unix::fs::PermissionsExt;
         // A move must not publish a private source with broader read access.
-        let mode = before.mode() & self.metadata().mode() & 0o666;
-        if mode != before.mode() & 0o777 {
+        let mode = (before.mode() | 0o111) & self.metadata().mode() & 0o777;
+        if mode != before.mode() & 0o7777 {
             stage.set_permissions(std::fs::Permissions::from_mode(mode))?;
-            if stage.metadata()?.mode() & 0o777 != mode {
+            if stage.metadata()?.mode() & 0o7777 != mode {
                 return Err(io::Error::other("cannot preserve file permissions"));
             }
         }
         stage.set_modified(self.metadata().modified()?)?;
         stage.sync_all()?;
         let verified = stage.metadata()?;
+        check_cancel(&self.cancel)?;
         self.verified
-            .set((stage, verified))
+            .set((target, verified))
             .map_err(|_| io::Error::other("move already verified"))?;
-        check_cancel(&self.cancel)
+        Ok(&self.verified.get().expect("just verified").0)
     }
 
     /// Only after the no-replace install has succeeded. An interrupted commit
     /// leaves the complete destination and never retries source disposition.
     pub fn finish(self, dst: &Path) -> io::Result<StableId> {
-        let (file, verified) = self
+        let (target, verified) = self
             .verified
             .into_inner()
             .ok_or_else(|| io::Error::other("missing verified stage"))?;
@@ -105,7 +111,7 @@ impl VerifiedMove {
                 || installed.ino() != verified.ino()
                 || installed.len() != verified.len()
                 || installed.modified()? != verified.modified()?
-                || file.metadata()?.nlink() == 0
+                || target.verification_file()?.metadata()?.nlink() == 0
             {
                 return Err(io::Error::other(
                     "verified destination changed; source retained",

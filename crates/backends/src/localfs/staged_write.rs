@@ -219,8 +219,8 @@ impl WriteDestination {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn verification_reader(&self) -> io::Result<File> {
-        self.stage.reader()
+    pub(super) fn verification_file(&self) -> io::Result<&File> {
+        self.stage.data()
     }
 
     /// Bind Copy Undo to the staged file, never to a later occupant of the public path.
@@ -247,7 +247,7 @@ impl WriteDestination {
     }
 
     pub(super) fn install_stream(
-        self,
+        &self,
         dst: &Path,
         resolution: &ConflictResolution,
         network_mount: bool,
@@ -275,7 +275,7 @@ impl WriteDestination {
         #[cfg(windows)]
         let _ = network_mount;
         if matches!(resolution, ConflictResolution::Overwrite) {
-            commit_staged_overwrite(&self, dst)?;
+            commit_staged_overwrite(self, dst)?;
             return Ok(dst.to_path_buf());
         }
         #[cfg(unix)]

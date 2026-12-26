@@ -199,6 +199,8 @@ async fn mapped_ssh_container() {
             .clone()
             .apply_pending_item(JobId(job), 0, item, true, ConflictResolution::Fail, 0)
     };
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o750)).unwrap();
     let moved = mount.join("moved");
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     SSH_READY
@@ -206,6 +208,11 @@ async fn mapped_ssh_container() {
             let result = move_file(3, &source, &moved, None).await.unwrap();
             assert!(result.undoable && !source.exists() && rx.try_recv().unwrap());
             assert_eq!(fs::read(&moved).unwrap(), payload);
+            assert_eq!(
+                fs::metadata(&moved).unwrap().permissions().mode() & 0o7111,
+                0o110
+            );
+            assert_eq!(fs::read_dir(&mount).unwrap().count(), 3);
             let Some(crate::undo::InstallReceipt::Local {
                 source: receipt, ..
             }) = result.install_receipt
@@ -216,6 +223,10 @@ async fn mapped_ssh_container() {
             let reversed = move_file(4, &moved, &source, Some(receipt)).await.unwrap();
             assert!(reversed.undoable && !moved.exists() && !rx.try_recv().unwrap());
             assert_eq!(fs::read(&source).unwrap(), payload);
+            assert_eq!(
+                fs::metadata(&source).unwrap().permissions().mode() & 0o7111,
+                0o110
+            );
             runtime.complete_job(&JobId(4));
         })
         .await;

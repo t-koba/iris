@@ -304,6 +304,7 @@ async fn nfs_publishes_only_complete_staged_files_without_replacement() {
         stage.install_stream(&path, &ConflictResolution::Fail, true),
         Err(BackendError::Conflict { .. })
     ));
+    drop(stage);
     assert_eq!(std::fs::read(&path).unwrap(), b"first");
     std::fs::remove_file(&path).unwrap();
     assert!(matches!(

@@ -254,17 +254,18 @@ impl BackendAdapter for LocalFsAdapter {
                 target.refresh_upload(length)?;
             }
             #[cfg(target_os = "linux")]
-            if let Some(check) = verification {
+            let target = if let Some(check) = &verification {
                 if !matches!(on_conflict, ConflictResolution::Fail) {
                     return Err(BackendError::Unsupported {
                         operation: "verified move requires a new destination",
                     });
                 }
-                target
-                    .verification_reader()
-                    .and_then(|file| check.verify(file))
-                    .map_err(|e| BackendError::Internal(Box::new(e)))?;
-            }
+                check
+                    .verify(target)
+                    .map_err(|e| BackendError::Internal(Box::new(e)))?
+            } else {
+                &target
+            };
             let staged_id = target.install_id(&on_conflict);
             target
                 .install_stream(&dst_path, &on_conflict, network_mount)
