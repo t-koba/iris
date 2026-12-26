@@ -46,16 +46,27 @@ pub fn is_boot_volume_path(path: &Path) -> bool {
 pub fn same_filesystem(src: &Path, dst: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
 
-    let src_dev = std::fs::metadata(src).ok().map(|metadata| metadata.dev());
-    let dst_anchor = if dst.exists() {
-        dst
-    } else {
-        dst.parent().unwrap_or(dst)
+    let Ok(source) = src.metadata() else {
+        return false;
     };
-    let dst_dev = std::fs::metadata(dst_anchor)
-        .ok()
-        .map(|metadata| metadata.dev());
-    src_dev == dst_dev
+    // A new name belongs to its parent. Other errors (including a failed
+    // mount lookup) are not evidence that the parent is the destination.
+    let target = match dst.metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            dst.parent().and_then(|parent| parent.metadata().ok())
+        }
+        result => result.ok(),
+    };
+    target.is_some_and(|meta| meta.dev() == source.dev())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn invalid_paths_do_not_inherit_the_parent_device_or_match_each_other() {
+    let file = std::env::current_exe().unwrap();
+    let invalid = file.join("child");
+    assert!(!same_filesystem(&file, &invalid));
+    assert!(!same_filesystem(&invalid, &invalid.join("other")));
 }
 
 #[cfg(not(unix))]

@@ -33,7 +33,7 @@ After restarting, reconnect the drive or account (same drive letter on Windows),
 
 Select an SFTP location again to reconnect if the server closes the SFTP session or the SSH connection. Setup times out after 30 seconds. Whole-file SFTP downloads can request several blocks at once. For mounted SMB/NFS shares, enable SSH transfers **only if both paths refer to the same files and changes are visible in both directions**. Eligible copies and moves use SFTP in either direction. Uploads check that SSH can see the temporary file on the share before reading your data. If the SSH server lacks write synchronization, Moves use the mount. If synchronization fails after upload, Iris stops and keeps the original. On Linux and macOS, Iris verifies downloads for Moves against the data it read from the share. It uses the mount if it cannot open the original over SSH through a temporary hard link. When moving to a share over SSH, Iris reads back the uploaded file over the network while checking it against the original.
 
-- **Linux and macOS:** Moving a regular file to a new name on another disk verifies and saves the copy before sending the original to Trash. Overwrites require a private staging folder. New files on NFS require hard links.
+- **Linux and macOS:** For regular files on local disks, Iris checks that both paths are on the same filesystem before choosing a direct rename. Moving a regular file to a new name on another disk verifies and saves the copy before sending the original to Trash. Overwrites require a private staging folder. New files on NFS require hard links.
 - **Windows:** Confirm each file separately when moving between NTFS and a mapped share. Retained originals use recovery, not Undo. Restore a local original via **Jobs → View Move records**. On the share, rename the `.iris-recovery` file back to its original name.
 
 ## Tested environments
@@ -77,7 +77,7 @@ Iris はローカルディスク、ネットワーク共有（SMB/NFS）、読�
 
 SFTP セッションまたは SSH 接続が切れたら SFTP 接続先を再選択して再接続できます。接続の待ち時間は 30 秒です。SFTP でファイル全体を読み込むときは複数のブロックを並行して要求できます。マウントした SMB/NFS 共有では、**両方のパスが同じファイルを指し、変更が双方向に反映される場合に限り** SSH 転送を有効にしてください。条件を満たすコピーや移動は双方向に SFTP を使います。アップロードでは原本を読み込む前に、共有上の一時ファイルが SSH からも見えることを確認します。SSH サーバーが書き込みの同期に対応しない場合、共有への移動にはマウントを使います。転送後の同期に失敗した場合は移動を中止し、原本を残します。Linux と macOS では共有から移動する際、保存したファイルを共有から読み取ったデータと照合します。一時ハードリンクを SSH から開けない場合はマウントを使います。SSH 経由で共有へ移動するときは、転送したファイルをネットワーク経由で読み戻しながら元ファイルと照合します。
 
-- **Linux・macOS:** 通常ファイルを別のディスクの新しい名前に移動する場合は、コピーを照合・保存してから原本をゴミ箱に移します。上書きには非公開の作業フォルダー、NFS での新規作成にはハードリンクが必要です。
+- **Linux・macOS:** ローカルディスク上の通常ファイルは、同一ファイルシステム上と確認できた場合に直接の名前変更を選びます。通常ファイルを別のディスクの新しい名前に移動する場合は、コピーを照合・保存してから原本をゴミ箱に移します。上書きには非公開の作業フォルダー、NFS での新規作成にはハードリンクが必要です。
 - **Windows:** NTFS と共有ドライブの間で移動するときはファイルごとに確認します。保持した原本は「元に戻す」ではなく、ローカルなら「ジョブ」→「移動記録を表示」から復元します。共有上では `.iris-recovery` の付いたファイルを元の名前に戻してください。
 
 ### テスト済み環境
