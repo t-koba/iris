@@ -514,7 +514,7 @@ async fn remote_source_marks_catalog_sizes_as_cached_even_when_missing() {
 }
 
 #[tokio::test]
-async fn missing_session_cache_never_falls_back_to_plaintext() {
+async fn cache_failures_preserve_previews_and_encryption_policy() {
     let temp = tempfile::tempdir().unwrap();
     let mut runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
     Arc::get_mut(&mut runtime).unwrap().session_cache.take();
@@ -549,6 +549,28 @@ async fn missing_session_cache_never_falls_back_to_plaintext() {
         let file = dir.read_dir().unwrap().next().transpose().unwrap();
         assert_eq!(file.map(|f| f.path()), entry.map(|e| e.cache_file_path));
     }
+
+    let token = CancellationToken::new();
+    let preview = || runtime.generate_thumbnail(&object, &hint, Some("image/png"), &token);
+    assert_eq!(preview().await.unwrap().source, ThumbnailSource::Cached);
+
+    // Make the private cache unreadable and unwritable, even as root.
+    let saved = temp.path().join("saved-cache");
+    std::fs::rename(&dir, &saved).unwrap();
+    std::fs::write(&dir, b"not a directory").unwrap();
+    let fresh = preview().await.unwrap();
+    assert_ne!(fresh.source, ThumbnailSource::Cached);
+    assert!(!fresh.data.is_empty());
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::rename(saved, &dir).unwrap();
+    assert_eq!(preview().await.unwrap().source, ThumbnailSource::Cached);
+
+    // A truncated entry is regenerated and its old file retired.
+    let old = dir.read_dir().unwrap().next().unwrap().unwrap().path();
+    std::fs::write(&old, b"broken").unwrap();
+    assert_ne!(preview().await.unwrap().source, ThumbnailSource::Cached);
+    assert!(!old.exists());
+    assert_eq!(dir.read_dir().unwrap().count(), 1);
 }
 
 #[test]
@@ -572,46 +594,16 @@ fn persistent_thumbnail_is_current_rejects_stale_thumbnail_after_metadata_update
 
 #[test]
 fn encrypted_session_key_tracks_source_changes() {
-    let object = ObjectRef {
-        context: None,
-        local_path_is_lossy: false,
-        key: ObjectKey {
-            backend_id: BackendId("local".to_string()),
-            stable_id: StableId("inode-1".to_string()),
-        },
-        parent_stable_id: None,
-        display_path: "/tmp/photo.jpg".to_string(),
+    let key = |size, secs| {
+        thumbnail_session_cache_key(
+            256,
+            &test_cached_object(
+                Some(size),
+                Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)),
+            ),
+        )
     };
-    let first_mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
-    let second_mtime = first_mtime + Duration::from_secs(1);
-
-    let original = thumbnail_session_cache_key(
-        &object,
-        256,
-        &test_cached_object(Some(10), Some(first_mtime)),
-    );
-    assert_eq!(
-        original,
-        thumbnail_session_cache_key(
-            &object,
-            256,
-            &test_cached_object(Some(10), Some(first_mtime))
-        )
-    );
-    assert_ne!(
-        original,
-        thumbnail_session_cache_key(
-            &object,
-            256,
-            &test_cached_object(Some(11), Some(first_mtime))
-        )
-    );
-    assert_ne!(
-        original,
-        thumbnail_session_cache_key(
-            &object,
-            256,
-            &test_cached_object(Some(10), Some(second_mtime))
-        )
-    );
+    assert_eq!(key(10, 100), key(10, 100));
+    assert_ne!(key(10, 100), key(11, 100));
+    assert_ne!(key(10, 100), key(10, 101));
 }

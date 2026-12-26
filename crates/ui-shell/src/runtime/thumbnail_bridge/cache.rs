@@ -1,16 +1,8 @@
-//! Cache keys, persistent thumbnail paths and decoding of cached thumbnail bytes.
+//! Cache keys, source revisions and decoding of cached thumbnail bytes.
 
 use super::*;
-fn thumbnail_extension(format: &ImageFormat) -> &'static str {
-    match format {
-        ImageFormat::Jpeg => "jpg",
-        ImageFormat::Png => "png",
-        ImageFormat::WebP => "webp",
-    }
-}
 
 pub(super) fn thumbnail_session_cache_key(
-    object: &ObjectRef,
     dimension: u32,
     source_metadata: &CachedObject,
 ) -> String {
@@ -34,30 +26,8 @@ pub(super) fn thumbnail_session_cache_key(
         .collect::<String>();
     format!(
         "thumb:{}:{}:{}:{}",
-        object.key.backend_id.0, object.key.stable_id.0, dimension, stamp
+        source_metadata.backend_id, source_metadata.stable_id, dimension, stamp
     )
-}
-
-pub(super) fn persistent_thumbnail_path(
-    base_dir: &Path,
-    object: &ObjectRef,
-    dimension: u32,
-    format: &ImageFormat,
-) -> PathBuf {
-    use sha2::{Digest, Sha256};
-
-    let mut hasher = Sha256::new();
-    hasher.update(object.key.backend_id.0.as_bytes());
-    hasher.update([0]);
-    hasher.update(object.key.stable_id.0.as_bytes());
-    hasher.update([0]);
-    hasher.update(dimension.to_le_bytes());
-    let digest = hasher.finalize();
-    let digest = digest
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    base_dir.join(format!("{digest}.{}", thumbnail_extension(format)))
 }
 
 pub(super) fn persistent_thumbnail_is_current(

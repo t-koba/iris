@@ -197,7 +197,7 @@ where
 }
 
 async fn load_preview_thumbnail(
-    runtime: &AppRuntime,
+    runtime: &std::sync::Arc<AppRuntime>,
     object_ref: &ObjectRef,
     format: MediaFormat,
 ) -> Option<ThumbnailResult> {
@@ -225,7 +225,7 @@ async fn load_preview_thumbnail(
 }
 
 async fn load_video_preview(
-    runtime: &AppRuntime,
+    runtime: &std::sync::Arc<AppRuntime>,
     object: &ObjectRef,
     mode: PreviewLoadMode,
     cached_thumbnail: Option<iced_image::Handle>,
@@ -262,7 +262,7 @@ async fn load_video_preview(
 }
 
 async fn load_pdf_preview(
-    runtime: &AppRuntime,
+    runtime: &std::sync::Arc<AppRuntime>,
     object: &ObjectRef,
     mode: PreviewLoadMode,
     cached_thumbnail: Option<iced_image::Handle>,

@@ -9,11 +9,16 @@ use std::panic::AssertUnwindSafe;
 use tokio_util::sync::CancellationToken;
 
 use cache::{
-    persistent_thumbnail_is_current, persistent_thumbnail_path, thumbnail_result_from_cached_bytes,
+    persistent_thumbnail_is_current, thumbnail_result_from_cached_bytes,
     thumbnail_session_cache_key,
 };
 
 mod cache;
+
+enum ThumbnailCache {
+    Session(String),
+    Persistent(CachedObject),
+}
 
 const THUMBNAIL_CACHE_MAINTENANCE_INTERVAL: u64 = 64;
 
@@ -249,7 +254,7 @@ impl AppRuntime {
         fields(path = %object.display_path, max_dimension = hint.max_dimension)
     )]
     pub async fn generate_thumbnail(
-        &self,
+        self: &Arc<Self>,
         object: &ObjectRef,
         hint: &ThumbnailHint,
         content_type: Option<&str>,
@@ -265,7 +270,7 @@ impl AppRuntime {
     }
 
     async fn generate_thumbnail_inner(
-        &self,
+        self: &Arc<Self>,
         object: &ObjectRef,
         hint: &ThumbnailHint,
         content_type: Option<&str>,
@@ -283,29 +288,36 @@ impl AppRuntime {
                 .map(|(metadata, size)| (Some(metadata), size))
                 .unwrap_or((None, SourceSize::Unavailable)),
         };
-        let encrypt = self.should_encrypt_cache(path, resolved.kind);
-
-        let persistent = source_metadata.as_ref().filter(|_| !encrypt);
-        let session = self
-            .session_cache
-            .as_ref()
-            .filter(|_| encrypt)
-            .zip(source_metadata.as_ref())
-            .map(|(cache, metadata)| {
-                (
-                    cache,
-                    thumbnail_session_cache_key(object, hint.max_dimension, metadata),
-                )
-            });
-        let cached = if let Some((cache, key)) = &session {
-            Self::load_session_thumbnail(cache, key)
-        } else if let Some(metadata) = persistent {
-            self.load_persistent_thumbnail(object, hint, metadata)
-        } else {
-            Ok(None)
-        };
-        if let Some(cached) = cached.map_err(ThumbnailGenerationError::Failed)? {
-            return Ok(cached);
+        let dimension = hint.max_dimension;
+        let mut cache = None;
+        if let Some(metadata) = source_metadata {
+            let runtime = Arc::clone(self);
+            let kind = resolved.kind;
+            // Even the automatic encryption policy can require filesystem I/O.
+            let lookup = tokio::task::spawn_blocking(move || {
+                if runtime.should_encrypt_cache(Path::new(&metadata.display_path), kind) {
+                    let session = runtime.session_cache.as_ref()?;
+                    let key = thumbnail_session_cache_key(dimension, &metadata);
+                    let hit = session.read(&key).ok().and_then(|bytes| {
+                        let result = thumbnail_result_from_cached_bytes(Path::new(""), bytes, None);
+                        if result.is_none() {
+                            let _ = session.remove(&key);
+                        }
+                        result
+                    });
+                    Some((hit, ThumbnailCache::Session(key)))
+                } else {
+                    let hit = runtime.load_persistent_thumbnail(dimension, &metadata);
+                    Some((hit, ThumbnailCache::Persistent(metadata)))
+                }
+            })
+            .await;
+            if let Ok(Some((hit, target))) = lookup {
+                if let Some(hit) = hit {
+                    return Ok(hit);
+                }
+                cache = Some(target);
+            }
         }
 
         // Keep synchronous local filesystem checks and decodes off async workers.
@@ -318,7 +330,7 @@ impl AppRuntime {
             let content_type = content_type.map(str::to_owned);
             let cancel_token = cancel_token.clone();
             #[cfg(target_os = "linux")]
-            let use_shared_cache = persistent.is_some();
+            let use_shared_cache = matches!(cache, Some(ThumbnailCache::Persistent(_)));
             tokio::task::spawn_blocking(move || {
                 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                 if !local_source_may_be_opened(&path, local_source_may_hydrate) {
@@ -381,33 +393,40 @@ impl AppRuntime {
         if cancel_token.is_cancelled() {
             return Err(ThumbnailGenerationError::Canceled);
         }
-        if let Some((cache, cache_key)) = session {
-            cache
-                .put(&cache_key, &generated.data)
-                .map_err(|error| ThumbnailGenerationError::Failed(error.to_string()))?;
-        } else if let Some(metadata) = persistent {
-            self.store_persistent_thumbnail(object, hint, &generated, metadata)
-                .map_err(ThumbnailGenerationError::Failed)?;
-        }
+        let Some(target) = cache else {
+            return Ok(generated);
+        };
+        // Cache failures (including a lost blocking task) must not discard a
+        // usable preview. Share the buffer until the writer has finished.
+        let generated = Arc::new(generated);
+        let thumbnail = Arc::clone(&generated);
+        let runtime = Arc::clone(self);
         #[cfg(target_os = "linux")]
-        if resolved.kind == VolumeKind::Local {
-            // Publish only against the revision captured before generation;
-            // if the source changed underneath decoding, the store refuses.
-            if let Some(metadata) = persistent {
-                if let (Some(mtime), Some(size)) = (metadata.mtime, metadata.size) {
-                    Self::store_shared_thumbnail_blocking(
-                        path,
-                        hint.max_dimension,
-                        &generated,
-                        mtime,
-                        size,
-                    )
-                    .await;
+        let local = resolved.kind == VolumeKind::Local;
+        let _ = tokio::task::spawn_blocking(move || match target {
+            ThumbnailCache::Session(key) => {
+                if let Some(session) = &runtime.session_cache {
+                    let _ = session.put(&key, &thumbnail.data);
                 }
             }
-        }
-
-        Ok(generated)
+            ThumbnailCache::Persistent(metadata) => {
+                let _ = runtime.store_persistent_thumbnail(dimension, &thumbnail, &metadata);
+                #[cfg(target_os = "linux")]
+                if local {
+                    if let (Some(mtime), Some(size)) = (metadata.mtime, metadata.size) {
+                        super::shared_thumbnail_cache::store_generated(
+                            Path::new(&metadata.display_path),
+                            dimension,
+                            &thumbnail,
+                            mtime,
+                            size,
+                        );
+                    }
+                }
+            }
+        })
+        .await;
+        Ok(Arc::unwrap_or_clone(generated))
     }
 
     pub async fn read_object_prefix(&self, object: &ObjectRef, max_len: usize) -> Option<Vec<u8>> {
@@ -616,7 +635,10 @@ impl AppRuntime {
             return Ok((snapshot, size));
         }
 
-        if let Some(cached) = self.cached_remote_source_metadata(object, content_type) {
+        if let Some(cached) = self
+            .cached_remote_source_metadata(object, content_type)
+            .await
+        {
             return Ok((cached, SourceSize::Cached));
         }
 
@@ -644,16 +666,23 @@ impl AppRuntime {
         Ok((snapshot, size))
     }
 
-    fn cached_remote_source_metadata(
+    async fn cached_remote_source_metadata(
         &self,
         object: &ObjectRef,
         content_type: Option<&str>,
     ) -> Option<CachedObject> {
-        let mut cached = self
-            .catalog()
-            .get_object(&object.key.backend_id.0, &object.key.stable_id.0)
-            .ok()
-            .flatten()?;
+        let catalog = Arc::clone(&self.catalog);
+        let key = object.key.clone();
+        let mut cached = tokio::task::spawn_blocking(move || {
+            catalog
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_object(&key.backend_id.0, &key.stable_id.0)
+                .ok()
+                .flatten()
+        })
+        .await
+        .ok()??;
 
         if cached
             .last_accessed
@@ -676,62 +705,21 @@ impl AppRuntime {
 
     fn load_persistent_thumbnail(
         &self,
-        object: &ObjectRef,
-        hint: &ThumbnailHint,
-        source_metadata: &CachedObject,
-    ) -> Result<Option<ThumbnailResult>, String> {
-        let thumbnail_entry = self
+        dimension: u32,
+        metadata: &CachedObject,
+    ) -> Option<ThumbnailResult> {
+        let entry = self
             .catalog()
-            .get_thumbnail(
-                &object.key.backend_id.0,
-                &object.key.stable_id.0,
-                hint.max_dimension,
-            )
-            .map_err(|error| error.to_string())?;
-        let Some(thumbnail_entry) = thumbnail_entry else {
-            return Ok(None);
-        };
-        if !persistent_thumbnail_is_current(&thumbnail_entry, source_metadata)
-            || !thumbnail_entry.cache_file_path.exists()
-        {
-            return Ok(None);
+            .get_thumbnail(&metadata.backend_id, &metadata.stable_id, dimension)
+            .ok()??;
+        if !persistent_thumbnail_is_current(&entry, metadata) {
+            return None;
         }
-
-        let bytes = iris_thumb_preview::io::read_media(Path::new(&thumbnail_entry.cache_file_path))
-            .map_err(|error| {
-                format!(
-                    "failed to read cached thumbnail {}: {}",
-                    thumbnail_entry.cache_file_path.display(),
-                    error
-                )
-            })?;
-        Ok(thumbnail_result_from_cached_bytes(
-            &thumbnail_entry.cache_file_path,
-            bytes,
-            Some(thumbnail_entry.format),
-        ))
-    }
-
-    #[cfg(target_os = "linux")]
-    async fn store_shared_thumbnail_blocking(
-        path: &Path,
-        max_dimension: u32,
-        generated: &ThumbnailResult,
-        mtime: SystemTime,
-        size: u64,
-    ) {
-        let path = path.to_path_buf();
-        let generated = generated.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            super::shared_thumbnail_cache::store_generated(
-                &path,
-                max_dimension,
-                &generated,
-                mtime,
-                size,
-            )
-        })
-        .await;
+        let bytes = iris_thumb_preview::io::read_media(&entry.cache_file_path).ok()?;
+        if bytes.len() as u64 != entry.byte_size {
+            return None;
+        }
+        thumbnail_result_from_cached_bytes(&entry.cache_file_path, bytes, Some(entry.format))
     }
 
     #[cfg(target_os = "linux")]
@@ -746,53 +734,27 @@ impl AppRuntime {
         thumbnail_result_from_cached_bytes(path, bytes, Some(ImageFormat::Png))
     }
 
-    fn load_session_thumbnail(
-        cache: &SessionCache,
-        cache_key: &str,
-    ) -> Result<Option<ThumbnailResult>, String> {
-        match cache.read(cache_key) {
-            Ok(bytes) => {
-                let result = thumbnail_result_from_cached_bytes(Path::new(""), bytes, None);
-                if result.is_none() {
-                    let _ = cache.remove(cache_key);
-                }
-                Ok(result)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.to_string()),
-        }
-    }
-
     fn store_persistent_thumbnail(
         &self,
-        object: &ObjectRef,
-        hint: &ThumbnailHint,
+        dimension: u32,
         generated: &ThumbnailResult,
         source_metadata: &CachedObject,
-    ) -> Result<(), String> {
-        let Some(dir) = self.cache_dir("thumbnail-cache") else {
-            return Ok(());
-        };
-        let cache_file_path =
-            persistent_thumbnail_path(&dir, object, hint.max_dimension, &generated.format);
-
-        if let Some(parent) = cache_file_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        }
-        std::fs::write(&cache_file_path, &generated.data).map_err(|error| {
-            format!(
-                "failed to write cached thumbnail {}: {}",
-                cache_file_path.display(),
-                error
-            )
-        })?;
-
+    ) -> Option<()> {
+        use std::io::Write;
+        let dir = self.cache_dir("thumbnail-cache")?;
+        std::fs::create_dir_all(&dir).ok()?;
+        // Each revision owns its bytes. Publish the new path only after the
+        // complete write; dropping the temporary path rolls back a failed insert.
+        let mut file = tempfile::NamedTempFile::new_in(&dir).ok()?;
+        file.write_all(&generated.data).ok()?;
+        let path = file.into_temp_path();
+        path.to_str()?;
         let thumbnail_entry = ThumbnailEntry {
-            backend_id: object.key.backend_id.0.clone(),
-            stable_id: object.key.stable_id.0.clone(),
-            dimension: hint.max_dimension,
+            backend_id: source_metadata.backend_id.clone(),
+            stable_id: source_metadata.stable_id.clone(),
+            dimension,
             format: generated.format.clone(),
-            cache_file_path: cache_file_path.clone(),
+            cache_file_path: path.to_path_buf(),
             byte_size: generated.data.len() as u64,
             generated_at: SystemTime::now(),
             source_size: source_metadata.size,
@@ -804,31 +766,31 @@ impl AppRuntime {
             let catalog = self.catalog();
             let previous = catalog
                 .get_thumbnail(
-                    &object.key.backend_id.0,
-                    &object.key.stable_id.0,
-                    hint.max_dimension,
+                    &source_metadata.backend_id,
+                    &source_metadata.stable_id,
+                    dimension,
                 )
-                .map_err(|error| error.to_string())?;
-            catalog
-                .upsert_object(source_metadata)
-                .map_err(|error| error.to_string())?;
-            catalog
-                .upsert_thumbnail(&thumbnail_entry)
-                .map_err(|error| error.to_string())?;
+                .ok()?;
+            catalog.upsert_object(source_metadata).ok()?;
+            let published = path.keep().ok()?;
+            if catalog.upsert_thumbnail(&thumbnail_entry).is_err() {
+                let _ = std::fs::remove_file(published);
+                return None;
+            }
             let writes = self.thumbnail_cache_writes.fetch_add(1, Ordering::Relaxed);
             if writes == 0 || (writes + 1).is_multiple_of(THUMBNAIL_CACHE_MAINTENANCE_INTERVAL) {
                 let _ = catalog.evict();
             }
             previous
                 .map(|entry| entry.cache_file_path)
-                .filter(|path| path != &cache_file_path)
+                .filter(|path| path.parent() == Some(dir.as_path()) && path != &published)
         };
 
         if let Some(previous_thumbnail_path) = previous_thumbnail_path {
             let _ = std::fs::remove_file(previous_thumbnail_path);
         }
 
-        Ok(())
+        Some(())
     }
 
     fn should_encrypt_cache(&self, source_path: &Path, kind: VolumeKind) -> bool {
