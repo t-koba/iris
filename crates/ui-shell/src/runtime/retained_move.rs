@@ -159,7 +159,7 @@ async fn prepare_retained_proposal_inner(
 ) -> Result<Option<(Proposal, RetainedMoveReview)>, String> {
     use iris_backends::localfs::move_pin::windows::ShareSource;
     enum Source {
-        Share(ShareSource),
+        Share(Box<ShareSource>),
         Local(std::sync::Arc<LocalFsAdapter>),
     }
     let runtime = super::app_runtime();
@@ -198,21 +198,20 @@ async fn prepare_retained_proposal_inner(
         if from_share && to_share {
             return Err("Retained Move requires a local endpoint".into());
         }
-        let relative = relative.to_owned();
         let selected = runtime.source_object_ref(&source, &src_resolved)?;
 
         let dst_adapter = LocalFsAdapter::new(dst_resolved.root_path, dst_resolved.backend_id);
         let reservation = if to_share {
-            dst_adapter.reserve_share_destination(&relative)
+            dst_adapter.reserve_share_destination(relative)
         } else {
-            dst_adapter.reserve_move_destination(&relative)
+            dst_adapter.reserve_move_destination(relative)
         }
         .map_err(|error| error.to_string())?;
         let origin = if from_share {
-            Source::Share(
+            Source::Share(Box::new(
                 ShareSource::open(&src_resolved.root_path, &selected)
                     .map_err(|error| error.to_string())?,
-            )
+            ))
         } else {
             Source::Local(std::sync::Arc::new(LocalFsAdapter::new(
                 src_resolved.root_path,
@@ -228,7 +227,7 @@ async fn prepare_retained_proposal_inner(
     };
     let proposal = match origin {
         Source::Share(source) => Proposal::Share(Box::new(
-            iris_transfer::executor::ShareMove::new(source, reservation),
+            iris_transfer::executor::ShareMove::new(*source, reservation),
         )),
         Source::Local(adapter) => Proposal::Local(Box::new(
             iris_transfer::executor::RetainedMoveProposal::propose(
