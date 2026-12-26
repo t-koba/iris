@@ -696,43 +696,67 @@ async fn pinned_relay_refuses_destinations_without_current_write_identity() {
 }
 
 #[tokio::test]
-async fn server_move_cancellation_during_destination_currentness_keeps_source() {
-    let control = TransferControl::new();
-    let mut backend = MockBackend::new("versioned", false);
-    backend.versioned = true;
-    backend.cancel_during_destination_currentness = Some(control.clone());
-    backend.put("a.bin", b"pinned bytes");
-    let src = make_ref("versioned", "a.bin");
-    let mut dst = make_ref("versioned", "b.bin");
-    dst.key.stable_id = StableId("b.bin".into());
-    let (tx, rx) = watch::channel(ProgressInfo::single_file(0, None, false));
+async fn server_move_interruptions_during_destination_currentness_keep_source() {
+    for pause in [false, true] {
+        let control = TransferControl::new();
+        let mut backend = MockBackend::new("versioned", false);
+        backend.versioned = true;
+        let request = control.clone();
+        backend.on_destination_check = Some(Box::new(move || {
+            if pause {
+                request.pause()
+            } else {
+                request.cancel()
+            }
+        }));
+        backend.put("a.bin", b"pinned bytes");
+        let src = make_ref("versioned", "a.bin");
+        let mut dst = make_ref("versioned", "b.bin");
+        dst.key.stable_id = StableId("b.bin".into());
+        let (tx, rx) = watch::channel(ProgressInfo::single_file(0, None, false));
 
-    let result = move_via_copy_with_verify_and_control(
-        &backend,
-        &src,
-        &backend,
-        &dst,
-        &tx,
-        MoveCopyOptions {
-            server_side: true,
-            control: Some(&control),
-            ..MoveCopyOptions::default()
-        },
-    )
-    .await;
+        let transfer = move_via_copy_with_verify_and_control(
+            &backend,
+            &src,
+            &backend,
+            &dst,
+            &tx,
+            MoveCopyOptions {
+                server_side: true,
+                control: Some(&control),
+                ..MoveCopyOptions::default()
+            },
+        );
+        tokio::pin!(transfer);
+        if pause {
+            let mut paused = control.pause_receiver();
+            tokio::select! {
+                biased;
+                result = &mut transfer => panic!("move finished while paused: {result:?}"),
+                changed = paused.changed() => changed.unwrap(),
+            }
+            assert!(backend.removed_revision.lock().unwrap().is_none());
+            backend.stale_destination.store(1, Ordering::Relaxed);
+            control.resume();
+            assert!(transfer.await.is_err());
+            assert_eq!(backend.destination_current_calls.load(Ordering::Relaxed), 2);
+        } else {
+            let result = transfer.await;
 
-    let Err(BackendError::Internal(error)) = result else {
-        panic!("expected cancellation during currentness probe, got {result:?}");
-    };
-    assert_eq!(
-        error.downcast_ref::<std::io::Error>().unwrap().kind(),
-        std::io::ErrorKind::Interrupted
-    );
-    assert_eq!(error.to_string(), "transfer canceled");
-    assert_eq!(backend.destination_current_calls.load(Ordering::Relaxed), 1);
-    assert!(backend.removed_revision.lock().unwrap().is_none());
-    assert_eq!(backend.pin_release_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(rx.borrow().files_completed, 0);
+            let Err(BackendError::Internal(error)) = result else {
+                panic!("expected cancellation during currentness probe, got {result:?}");
+            };
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::Interrupted
+            );
+            assert_eq!(error.to_string(), "transfer canceled");
+            assert_eq!(backend.destination_current_calls.load(Ordering::Relaxed), 1);
+        }
+        assert!(backend.removed_revision.lock().unwrap().is_none());
+        assert_eq!(backend.pin_release_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(rx.borrow().files_completed, 0);
+    }
 }
 
 #[tokio::test]

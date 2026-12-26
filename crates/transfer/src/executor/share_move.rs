@@ -82,7 +82,7 @@ impl ShareMove {
             Some(control),
         )
         .await?;
-        control.check_cancelled()?;
+        control.wait_until_running().await?;
         let id = result
             .destination
             .as_ref()
@@ -110,6 +110,8 @@ impl ShareMove {
         if &actual != expected {
             return Err(internal(io::Error::other("installed file changed")));
         }
+        // Both files remain held against changes until the rename.
+        control.wait_until_running().await?;
         tokio::task::spawn_blocking(move || {
             let kept = proposal.source.retain(&cancel);
             drop((installed, proposal.destination));

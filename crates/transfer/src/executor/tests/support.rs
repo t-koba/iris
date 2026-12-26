@@ -126,7 +126,7 @@ pub(super) struct MockBackend {
     pub(super) conditional_trash_etag: Option<Mutex<Option<String>>>,
     pub(super) versioned: bool,
     pub(super) cancel_during_server_copy: Option<TransferControl>,
-    pub(super) cancel_during_destination_currentness: Option<TransferControl>,
+    pub(super) on_destination_check: Option<Box<dyn Fn() + Send + Sync>>,
     pub(super) removed_revision: Mutex<Option<Vec<u8>>>,
     pub(super) pin_release_calls: AtomicU32,
     pub(super) pin_drop_counter: Option<Arc<AtomicU32>>,
@@ -190,7 +190,7 @@ impl MockBackend {
             conditional_trash_etag: None,
             versioned: false,
             cancel_during_server_copy: None,
-            cancel_during_destination_currentness: None,
+            on_destination_check: None,
             removed_revision: Mutex::new(None),
             pin_release_calls: AtomicU32::new(0),
             pin_drop_counter: None,
@@ -899,8 +899,8 @@ impl BackendAdapter for MockBackend {
     ) -> Result<(), BackendError> {
         self.destination_current_calls
             .fetch_add(1, Ordering::Relaxed);
-        if let Some(control) = &self.cancel_during_destination_currentness {
-            control.cancel();
+        if let Some(action) = &self.on_destination_check {
+            action();
         }
         if self.stale_destination.load(Ordering::Relaxed) != 0 {
             return Err(BackendError::Internal(Box::new(std::io::Error::other(

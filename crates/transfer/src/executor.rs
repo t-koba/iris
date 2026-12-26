@@ -770,80 +770,81 @@ async fn execute_copy_delete_move(
                 .destination_etag
                 .as_deref()
                 .is_some_and(is_strong_http_etag);
-        let verify_span = info_span!("transfer.verify");
-        let verification = async {
-            if checksum_destination {
-                let handle = src_backend.read(source, None).await?;
-                let checksum = read_sha256(handle.stream)
-                    .await
-                    .map_err(|error| BackendError::Internal(Box::new(error)))?;
-                Ok(Ok(Some(checksum)))
-            } else {
-                verify_copy(
-                    src_backend,
-                    source,
-                    dst_backend,
-                    copy_result.destination.as_ref().unwrap_or(dst),
-                    user_requested_strong_verify || pinned.is_some() || !server_side,
-                    high_risk_path,
-                )
-                .await
+        // Only repeat read-only checks, never the copy. A destination may
+        // have been replaced while the user had the job paused.
+        let verify = || {
+            async {
+                let checksum = if checksum_destination {
+                    let handle = src_backend.read(source, None).await?;
+                    Some(
+                        read_sha256(handle.stream)
+                            .await
+                            .map_err(|error| BackendError::Internal(Box::new(error)))?,
+                    )
+                } else {
+                    verify_copy(
+                        src_backend,
+                        source,
+                        dst_backend,
+                        copy_result.destination.as_ref().unwrap_or(dst),
+                        user_requested_strong_verify || pinned.is_some() || !server_side,
+                        high_risk_path,
+                    )
+                    .await?
+                    .map_err(|reason| {
+                        BackendError::Internal(Box::new(std::io::Error::other(reason)))
+                    })?
+                };
+                if !server_side {
+                    if let Some(control) = control {
+                        control.wait_until_running().await?;
+                    }
+                    verify_relay_move_destination_current(dst_backend, &copy_result, checksum)
+                        .await?;
+                }
+                if pinned.is_some() {
+                    if let Some(control) = control {
+                        control.check_cancelled()?;
+                    }
+                    // For a versioned server copy the destination key must still
+                    // resolve to the exact verified VersionId.
+                    src_backend
+                        .verify_pinned_move_destination_current(
+                            source,
+                            copy_result.destination.as_ref().unwrap_or(dst),
+                        )
+                        .await?;
+                }
+                Ok::<_, BackendError>(())
             }
-        }
-        .instrument(verify_span);
-        let verdict = if let Some(control) = control {
-            let cancel_token = control.cancel_token();
-            tokio::select! {
-                biased;
-                () = cancel_token.cancelled() => return transfer_canceled(),
-                verdict = verification => verdict?,
-            }
-        } else {
-            verification.await?
+            .instrument(info_span!("transfer.verify"))
         };
-        let verified_checksum = match verdict {
-            Ok(checksum) => checksum,
-            Err(reason) => {
-                return Err(BackendError::Internal(Box::new(std::io::Error::other(
-                    reason,
-                ))));
-            }
-        };
-
-        // Cancellation can arrive in the same poll that completes verification. Keep both
-        // copies unless deletion has already begun; never interrupt an issued delete.
         if let Some(control) = control {
-            control.check_cancelled()?;
-        }
-        if !server_side {
-            let currentness =
-                verify_relay_move_destination_current(dst_backend, &copy_result, verified_checksum);
-            if let Some(control) = control {
-                let cancel_token = control.cancel_token();
+            let cancel = control.cancel_token();
+            loop {
+                control.wait_until_running().await?;
                 tokio::select! {
                     biased;
-                    () = cancel_token.cancelled() => return transfer_canceled(),
-                    result = currentness => result?,
+                    () = cancel.cancelled() => return transfer_canceled(),
+                    result = verify() => result?,
                 }
+                // A request can arrive in the poll that finishes verification.
                 control.check_cancelled()?;
-            } else {
-                currentness.await?;
+                if !*control.pause_tx.borrow() {
+                    break;
+                }
+                #[cfg(windows)]
+                if reservation_holder.is_some() {
+                    // The one-shot installation read holds the file against
+                    // writes and replacement through the retention handoff.
+                    control.wait_until_running().await?;
+                    break;
+                }
             }
+        } else {
+            verify().await?;
         }
         if let Some(source_pin) = pinned.as_ref() {
-            // Same-backend destination currentness after exact verification: the
-            // destination key must still resolve to the captured VersionId.
-            // Fail-closed keeps the pinned source on supersession or ambiguity.
-            src_backend
-                .verify_pinned_move_destination_current(
-                    source,
-                    copy_result.destination.as_ref().unwrap_or(dst),
-                )
-                .await?;
-            // Cancellation during the probe must still prevent deletion.
-            if let Some(control) = control {
-                control.check_cancelled()?;
-            }
             copy_result.removed_pinned_source = true;
             #[cfg(windows)]
             if let Some(reservation) = reservation_holder.take() {

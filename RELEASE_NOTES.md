@@ -27,7 +27,7 @@ This is Iris's first public release. **Keep backups of irreplaceable data** and 
 
 ### Transfers and recovery
 
-**Jobs** shows transfer progress. “Finishing…” means Iris has read all the bytes but the job is still running. A paused SSH upload can still report errors for data already sent. Cancel doesn’t roll back completed files. If a move stops, **check both locations** before retrying.
+**Jobs** shows transfer progress. “Finishing…” means Iris has read all the bytes but the job is still running. Pause takes effect at safe checkpoints. A move can finish verifying a file while paused, but waits before removing the original. Cancel doesn’t roll back completed files. If a move stops, **check both locations** before retrying.
 
 After restarting, reconnect the drive or account (same drive letter on Windows), then choose **Resume** in **Jobs**. Undo covers only files transferred after resuming. Wait for each Undo or Redo to finish. On Linux, undoing a file copy requires a user-owned Trash on the same filesystem.
 
@@ -71,7 +71,7 @@ Iris はローカルディスク、ネットワーク共有（SMB/NFS）、読�
 
 #### 転送と復旧
 
-進捗は「ジョブ」で確認できます。「完了処理中…」は全バイトの読み取り後も処理が続いている状態です。SSH アップロードの一時停止中も送信済みのデータに対するエラーは通知されます。キャンセルしても転送済みのファイルは残ります。移動が中断した場合は再試行の前に**移動元と移動先の両方を確認**してください。
+進捗は「ジョブ」で確認できます。「完了処理中…」は全バイトの読み取り後も処理が続いている状態です。一時停止は安全に中断できる時点で反映されます。移動中は照合が終わっても、再開するまで元ファイルの削除を待ちます。キャンセルしても転送済みのファイルは残ります。移動が中断した場合は再試行の前に**移動元と移動先の両方を確認**してください。
 
 再起動後はドライブやアカウントに再接続し（Windows では同じドライブ文字）、「ジョブ」で「再開」を選びます。元に戻せるのは再開後の転送分だけです。「元に戻す」「やり直す」は 1 回ずつ完了を待ってください。Linux でコピーを元に戻すには、同じファイルシステム上に自分が所有するゴミ箱が必要です。
 
